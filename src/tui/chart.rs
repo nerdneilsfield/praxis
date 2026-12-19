@@ -15,6 +15,8 @@ use ratatui::{
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use std::borrow::Cow;
+use std::collections::HashMap;
 use tui_chart::{
     Axis, BarChart, BarGroup, BarOrientation, Heatmap, Histogram, LegendPosition, LineChart,
     LineMode, PALETTE, PieChart, PieSlice, Series,
@@ -401,7 +403,12 @@ fn vega_lite(source: &str) -> Option<(Option<String>, Chart)> {
             let (theta, color) = (theta.as_ref()?, color.as_ref()?);
             Chart::Pie(
                 rows.iter()
-                    .map(|r| Some((text(r, &color.field)?, number(r, &theta.field)?)))
+                    .map(|r| {
+                        Some((
+                            text_cow(r, &color.field)?.into_owned(),
+                            number(r, &theta.field)?,
+                        ))
+                    })
                     .collect::<Option<_>>()?,
             )
         }
@@ -425,11 +432,11 @@ fn vega_lite(source: &str) -> Option<(Option<String>, Chart)> {
     Some((title, chart))
 }
 
-fn text(row: &Map<String, Value>, field: &str) -> Option<String> {
+fn text_cow<'a>(row: &'a Map<String, Value>, field: &str) -> Option<Cow<'a, str>> {
     match row.get(field)? {
-        Value::String(s) => Some(s.clone()),
-        Value::Number(n) => Some(n.to_string()),
-        Value::Bool(b) => Some(b.to_string()),
+        Value::String(s) => Some(Cow::Borrowed(s.as_str())),
+        Value::Number(n) => Some(Cow::Owned(n.to_string())),
+        Value::Bool(b) => Some(Cow::Owned(b.to_string())),
         _ => None,
     }
 }
@@ -451,16 +458,23 @@ fn quantitative(rows: &[Map<String, Value>], channel: &Channel) -> bool {
     }
 }
 
-/// Distinct values in order of first appearance.
-fn distinct(rows: &[Map<String, Value>], field: &str) -> Option<Vec<String>> {
+/// Distinct values in order of first appearance with an O(1) lookup index.
+fn distinct_index(
+    rows: &[Map<String, Value>],
+    field: &str,
+) -> Option<(Vec<String>, HashMap<String, usize>)> {
     let mut seen = Vec::new();
+    let mut index = HashMap::new();
     for row in rows {
-        let value = text(row, field)?;
-        if !seen.contains(&value) {
-            seen.push(value);
+        let value = text_cow(row, field)?;
+        if !index.contains_key(value.as_ref()) {
+            let owned = value.into_owned();
+            let pos = seen.len();
+            index.insert(owned.clone(), pos);
+            seen.push(owned);
         }
     }
-    Some(seen)
+    Some((seen, index))
 }
 
 fn lines(
@@ -473,37 +487,37 @@ fn lines(
     let categories = if quantitative(rows, x) {
         None
     } else {
-        Some(distinct(rows, &x.field)?)
+        Some(distinct_index(rows, &x.field)?)
     };
-    let groups = match color {
-        Some(c) => distinct(rows, &c.field)?,
-        None => vec![y.field.clone()],
-    };
-    let mut series = Vec::new();
-    for group in &groups {
-        let mut points = Vec::new();
-        for row in rows {
-            if color.is_some_and(|c| text(row, &c.field).as_deref() != Some(group.as_str())) {
-                continue;
-            }
-            let at = match &categories {
-                Some(categories) => {
-                    let name = text(row, &x.field)?;
-                    categories.iter().position(|c| *c == name)? as f64
-                }
-                None => number(row, &x.field)?,
-            };
-            points.push((at, number(row, &y.field)?));
+    let (groups, group_index) = match color {
+        Some(c) => distinct_index(rows, &c.field)?,
+        None => {
+            let mut m = HashMap::with_capacity(1);
+            m.insert(y.field.clone(), 0);
+            (vec![y.field.clone()], m)
         }
-        series.push(LineSeries {
-            name: group.clone(),
-            data: points,
-        });
+    };
+    let mut series_data: Vec<Vec<(f64, f64)>> = vec![Vec::new(); groups.len()];
+    for row in rows {
+        let g = match color {
+            Some(c) => *group_index.get(text_cow(row, &c.field)?.as_ref())?,
+            None => 0,
+        };
+        let at = match &categories {
+            Some((_, idx)) => *idx.get(text_cow(row, &x.field)?.as_ref())? as f64,
+            None => number(row, &x.field)?,
+        };
+        series_data[g].push((at, number(row, &y.field)?));
     }
+    let series = groups
+        .into_iter()
+        .zip(series_data)
+        .map(|(name, data)| LineSeries { name, data })
+        .collect();
     Some(Chart::Lines {
         mode,
         series,
-        labels: categories,
+        labels: categories.map(|(labels, _)| labels),
         y_bounds: None,
     })
 }
@@ -519,10 +533,14 @@ fn bars(
     } else {
         (y, x, Orientation::Horizontal)
     };
-    let categories = distinct(rows, &category.field)?;
-    let names = match color {
-        Some(c) => distinct(rows, &c.field)?,
-        None => vec![value.field.clone()],
+    let (categories, cat_index) = distinct_index(rows, &category.field)?;
+    let (names, name_index) = match color {
+        Some(c) => distinct_index(rows, &c.field)?,
+        None => {
+            let mut m = HashMap::with_capacity(1);
+            m.insert(value.field.clone(), 0);
+            (vec![value.field.clone()], m)
+        }
     };
     let mut groups: Vec<BarData> = categories
         .iter()
@@ -532,13 +550,9 @@ fn bars(
         })
         .collect();
     for row in rows {
-        let at = categories
-            .iter()
-            .position(|c| Some(c) == text(row, &category.field).as_ref())?;
+        let at = *cat_index.get(text_cow(row, &category.field)?.as_ref())?;
         let series = match color {
-            Some(c) => names
-                .iter()
-                .position(|n| Some(n) == text(row, &c.field).as_ref())?,
+            Some(c) => *name_index.get(text_cow(row, &c.field)?.as_ref())?,
             None => 0,
         };
         groups[at].values[series] += number(row, &value.field)?;
@@ -551,16 +565,12 @@ fn bars(
 }
 
 fn heat(rows: &[Map<String, Value>], x: &Channel, y: &Channel, color: &Channel) -> Option<Chart> {
-    let cols = distinct(rows, &x.field)?;
-    let names = distinct(rows, &y.field)?;
+    let (cols, col_index) = distinct_index(rows, &x.field)?;
+    let (names, name_index) = distinct_index(rows, &y.field)?;
     let mut cells = vec![vec![0.0; cols.len()]; names.len()];
     for row in rows {
-        let r = names
-            .iter()
-            .position(|n| Some(n) == text(row, &y.field).as_ref())?;
-        let c = cols
-            .iter()
-            .position(|n| Some(n) == text(row, &x.field).as_ref())?;
+        let r = *name_index.get(text_cow(row, &y.field)?.as_ref())?;
+        let c = *col_index.get(text_cow(row, &x.field)?.as_ref())?;
         cells[r][c] = number(row, &color.field)?;
     }
     Some(Chart::Heat {

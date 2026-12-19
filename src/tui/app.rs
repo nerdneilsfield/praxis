@@ -66,6 +66,10 @@ pub enum FilePrompt {
         doc_id: u64,
         buf: String,
     },
+    LogFilter {
+        doc_id: u64,
+        buf: String,
+    },
 }
 
 fn apply_file_read_result(
@@ -2042,6 +2046,19 @@ impl App {
                             }
                         }
                     }
+                    FilePrompt::LogFilter { doc_id, buf } => {
+                        let trimmed = buf.trim().to_owned();
+                        if let Some(shown) = self
+                            .file_mut(doc_id)
+                            .map(|d| d.set_log_filter(trimmed.clone()))
+                        {
+                            self.hint = Some(if trimmed.is_empty() {
+                                "已清除日志过滤".into()
+                            } else {
+                                format!("日志过滤已应用 · 匹配 {shown} 行（不改文件）")
+                            });
+                        }
+                    }
                 },
                 KeyCode::Backspace => {
                     let next = match prompt {
@@ -2072,6 +2089,10 @@ impl App {
                         FilePrompt::TableExport { doc_id, mut buf } => {
                             buf.pop();
                             FilePrompt::TableExport { doc_id, buf }
+                        }
+                        FilePrompt::LogFilter { doc_id, mut buf } => {
+                            buf.pop();
+                            FilePrompt::LogFilter { doc_id, buf }
                         }
                     };
                     self.file_prompt = Some(next);
@@ -2105,6 +2126,10 @@ impl App {
                         FilePrompt::TableExport { doc_id, mut buf } => {
                             buf.push(ch);
                             FilePrompt::TableExport { doc_id, buf }
+                        }
+                        FilePrompt::LogFilter { doc_id, mut buf } => {
+                            buf.push(ch);
+                            FilePrompt::LogFilter { doc_id, buf }
                         }
                     };
                     self.file_prompt = Some(next);
@@ -2915,6 +2940,55 @@ impl App {
                         if let Some(doc) = self.file_mut(fid) {
                             doc.open_conflict_diff();
                         }
+                        return Vec::new();
+                    }
+                    KeyCode::Char('c')
+                        if key.modifiers.is_empty()
+                            && self.file(fid).is_some_and(|d| files::is_image(&d.path)) =>
+                    {
+                        if let Some(doc) = self.file(fid) {
+                            let cite = files::cite_text(doc);
+                            self.hint = Some(format!("已复制图片引用：{cite}"));
+                            return vec![(fid, Effect::Copy(cite))];
+                        }
+                        return Vec::new();
+                    }
+                    KeyCode::Char('+' | '=')
+                        if self.file(fid).is_some_and(|d| files::is_image(&d.path)) =>
+                    {
+                        if let Some(doc) = self.file_mut(fid) {
+                            let z = doc.zoom_image(Some(1.25));
+                            self.hint = Some(format!("缩放 {:.0}%", z * 100.0));
+                        }
+                        return Vec::new();
+                    }
+                    KeyCode::Char('-')
+                        if self.file(fid).is_some_and(|d| files::is_image(&d.path)) =>
+                    {
+                        if let Some(doc) = self.file_mut(fid) {
+                            let z = doc.zoom_image(Some(0.8));
+                            self.hint = Some(format!("缩放 {:.0}%", z * 100.0));
+                        }
+                        return Vec::new();
+                    }
+                    KeyCode::Char('0')
+                        if key.modifiers.is_empty()
+                            && self.file(fid).is_some_and(|d| files::is_image(&d.path)) =>
+                    {
+                        if let Some(doc) = self.file_mut(fid) {
+                            let z = doc.zoom_image(None);
+                            self.hint = Some(format!("缩放 {:.0}%", z * 100.0));
+                        }
+                        return Vec::new();
+                    }
+                    KeyCode::Char('F')
+                        if self.file(fid).is_some_and(|d| files::is_log(&d.path)) =>
+                    {
+                        let buf = self
+                            .file(fid)
+                            .map(|d| d.log_filter.clone())
+                            .unwrap_or_default();
+                        self.file_prompt = Some(FilePrompt::LogFilter { doc_id: fid, buf });
                         return Vec::new();
                     }
                     KeyCode::Char('R') if has_conflict => {

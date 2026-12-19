@@ -3779,6 +3779,11 @@ fn file_footer_override(app: &App, fid: u64) -> Option<String> {
                     "导出筛选/选区（新文件相对路径，不影响原文件）：{buf}▏ · Enter 导出 · Esc 取消"
                 ));
             }
+            super::app::FilePrompt::LogFilter { doc_id, buf } if *doc_id == fid => {
+                return Some(format!(
+                    "日志过滤（关键词，空清除）：{buf}▏ · Enter 应用 · Esc 取消"
+                ));
+            }
             _ => {}
         }
     }

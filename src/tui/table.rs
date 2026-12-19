@@ -657,7 +657,8 @@ impl TableData {
                 }
             }
             ChartKind::Line | ChartKind::Scatter => {
-                let mut pairs = Vec::new();
+                let mut pairs: Vec<(&str, Option<serde_json::Number>, serde_json::Number)> =
+                    Vec::new();
                 for r in rows {
                     let rx = self.value_at(r, x_col).trim();
                     let ry = self.value_at(r, y_col).trim();
@@ -672,21 +673,28 @@ impl TableData {
                     if let Ok(xv) = rx.parse::<f64>()
                         && let Some(xn) = serde_json::Number::from_f64(xv)
                     {
-                        pairs.push((serde_json::Value::Number(xn), serde_json::Value::Number(yn)));
+                        pairs.push((rx, Some(xn), yn));
                     } else if kind == ChartKind::Scatter || rx.is_empty() {
                         skipped += 1;
                     } else {
                         numeric_x_all = false;
-                        pairs.push((
-                            serde_json::Value::String(rx.to_owned()),
-                            serde_json::Value::Number(yn),
-                        ));
+                        pairs.push((rx, None, yn));
                     }
                 }
-                for (xv, yv) in pairs {
+                for (raw_x, num_x, yv) in pairs {
+                    // Only emit JSON numbers when EVERY kept row is numeric; otherwise
+                    // keep verbatim raw strings so `001` and `1` never merge under nominal X.
+                    let xv = if numeric_x_all {
+                        match num_x {
+                            Some(n) => serde_json::Value::Number(n),
+                            None => serde_json::Value::String(raw_x.to_owned()),
+                        }
+                    } else {
+                        serde_json::Value::String(raw_x.to_owned())
+                    };
                     let mut obj = serde_json::Map::new();
                     obj.insert(x_name.clone(), xv);
-                    obj.insert(y_name.clone(), yv);
+                    obj.insert(y_name.clone(), serde_json::Value::Number(yv));
                     values.push(serde_json::Value::Object(obj));
                 }
             }

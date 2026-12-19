@@ -187,8 +187,39 @@ pub fn is_markdown(path: &str) -> bool {
     lower.ends_with(".md") || lower.ends_with(".markdown") || lower.ends_with(".mdx")
 }
 
+pub fn is_json(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".json")
+}
+
+pub fn is_mermaid(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".mmd") || lower.ends_with(".mermaid")
+}
+
+pub fn is_svg(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".svg")
+}
+
+pub fn is_image(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".gif")
+}
+
+pub fn is_diff(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".diff") || lower.ends_with(".patch")
+}
+
+pub fn is_log(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".log")
+}
+
 pub fn default_mode(path: &str) -> ViewMode {
-    if is_markdown(path) {
+    if is_markdown(path) || is_json(path) || is_mermaid(path) || is_svg(path) || is_image(path) {
         ViewMode::Preview
     } else if table::is_tabular(path) {
         ViewMode::Table
@@ -342,6 +373,16 @@ pub struct FileDoc {
     pub conflict_diff_open: bool,
     /// Last rendered body height for page scrolling.
     pub viewport_rows: usize,
+    /// Decoded metadata `(width, height, byte_len, format)` for raster image files.
+    pub image_meta: Option<(u32, u32, usize, String)>,
+    /// Cached `ImageRef` for standalone raster image preview.
+    pub image_ref: Option<ImageRef>,
+    /// Current zoom factor (`0.25..=4.0`) for standalone image preview.
+    pub image_zoom: f32,
+    /// Decoded raster image waiting to be inserted into `Pictures` on the next draw.
+    pending_image: Option<(String, image::DynamicImage)>,
+    /// Non-destructive case-insensitive line filter for `.log` files.
+    pub log_filter: String,
 }
 
 impl std::fmt::Debug for FileDoc {
@@ -423,6 +464,11 @@ impl FileDoc {
             conflict_viewed_rev: None,
             conflict_diff_open: false,
             viewport_rows: 20,
+            image_meta: None,
+            image_ref: None,
+            image_zoom: 1.0,
+            pending_image: None,
+            log_filter: String::new(),
         }
     }
 
@@ -465,6 +511,10 @@ impl FileDoc {
             if self.state == FileState::Loading {
                 self.mode = default_mode(&self.path);
             }
+        }
+        if is_image(&self.path) {
+            self.load_image_bytes(bytes);
+            return;
         }
         self.revision = sha256;
         let decoded = match std::str::from_utf8(bytes) {
@@ -512,6 +562,10 @@ impl FileDoc {
         self.path = canon_path;
         self.title = basename(&self.path);
         self.revision = Some(revision);
+        if is_image(&self.path) {
+            self.load_image_bytes(bytes);
+            return;
+        }
         match decode_text_bytes(bytes) {
             Ok((text, has_bom, crlf, trailing_newline)) => {
                 self.has_bom = has_bom;
@@ -660,9 +714,83 @@ impl FileDoc {
         }
     }
 
+    fn load_image_bytes(&mut self, bytes: &[u8]) {
+        use sha2::{Digest, Sha256};
+        self.baseline_bytes = bytes.to_vec();
+        self.text.clear();
+        self.line_count = 0;
+        self.editing = false;
+        self.editor = None;
+        self.preview_cache = None;
+        let fmt_name = image::guess_format(bytes)
+            .map(|f| format!("{f:?}").to_ascii_uppercase())
+            .unwrap_or_else(|_| "IMAGE".into());
+        match image::load_from_memory(bytes) {
+            Ok(img) => {
+                let sha = format!("{:x}", Sha256::digest(bytes));
+                let w = img.width();
+                let h = img.height();
+                let img_ref = ImageRef {
+                    sha256: sha.clone(),
+                    mime: match fmt_name.as_str() {
+                        "JPEG" => "image/jpeg".into(),
+                        "WEBP" => "image/webp".into(),
+                        "GIF" => "image/gif".into(),
+                        _ => "image/png".into(),
+                    },
+                    width: w,
+                    height: h,
+                    name: Some(self.title.clone()),
+                };
+                self.image_meta = Some((w, h, bytes.len(), fmt_name));
+                self.image_ref = Some(img_ref);
+                self.pending_image = Some((sha, img));
+                self.content_rev += 1;
+                self.mode = ViewMode::Preview;
+                self.state = FileState::Ready;
+            }
+            Err(err) => {
+                self.image_meta = None;
+                self.image_ref = None;
+                self.pending_image = None;
+                self.state = FileState::Error(format!("图片解码失败：{err}"));
+            }
+        }
+    }
+
+    pub fn zoom_image(&mut self, factor: Option<f32>) -> f32 {
+        self.image_zoom = match factor {
+            Some(mult) => (self.image_zoom * mult).clamp(0.25, 4.0),
+            None => 1.0,
+        };
+        self.content_rev += 1;
+        self.preview_cache = None;
+        self.image_zoom
+    }
+
+    pub fn set_log_filter(&mut self, query: String) -> usize {
+        self.log_filter = query;
+        self.scroll = 0;
+        self.filtered_line_count()
+    }
+
+    fn filtered_line_count(&self) -> usize {
+        if !is_log(&self.path) || self.log_filter.is_empty() {
+            return self.line_count;
+        }
+        let needle = self.log_filter.to_lowercase();
+        self.text
+            .lines()
+            .filter(|line| line.to_lowercase().contains(&needle))
+            .count()
+    }
+
     pub fn enter_edit(&mut self) -> Result<(), &'static str> {
         if self.artifact_id.is_some() {
             return Err("归档产物为只读，不能编辑");
+        }
+        if is_image(&self.path) {
+            return Err("图片文件为只读，不支持文本编辑");
         }
         if self.state != FileState::Ready {
             return Err("文件未就绪，暂不可编辑");
@@ -1210,6 +1338,9 @@ impl FileDoc {
         if self.artifact_id.is_some() {
             return Err("归档产物为只读，不能写回");
         }
+        if is_image(&self.path) {
+            return Err("图片文件为只读，不支持文本写回");
+        }
         if self.state != FileState::Ready {
             return Err("文件未就绪");
         }
@@ -1306,6 +1437,11 @@ impl FileDoc {
             self.outline = markdown::headings(&self.text);
             self.links = markdown::links(&self.text);
             self.checkboxes = markdown::checkboxes(&self.text);
+        } else if is_json(&self.path) {
+            let (outline, ..) = build_json_tree(&self.text);
+            self.outline = outline;
+            self.links.clear();
+            self.checkboxes.clear();
         } else {
             self.outline.clear();
             self.links.clear();
@@ -1314,7 +1450,11 @@ impl FileDoc {
     }
 
     pub fn toggle_mode(&mut self) -> Option<ViewMode> {
-        if is_markdown(&self.path) {
+        if is_markdown(&self.path)
+            || is_json(&self.path)
+            || is_mermaid(&self.path)
+            || is_svg(&self.path)
+        {
             self.mode = match self.mode {
                 ViewMode::Preview => ViewMode::Source,
                 _ => ViewMode::Preview,
@@ -1516,6 +1656,8 @@ impl FileDoc {
             self.conflict_diff_lines().len()
         } else if self.mode == ViewMode::Preview && self.rendered_len > 0 {
             self.rendered_len
+        } else if is_log(&self.path) && !self.log_filter.is_empty() {
+            self.filtered_line_count()
         } else {
             self.line_count
         };
@@ -1920,6 +2062,123 @@ fn map_source_line_to_preview(
     Some(prev_ren + (source_line.saturating_sub(prev_src) * ren_span) / src_span)
 }
 
+fn build_json_tree(
+    source: &str,
+) -> (
+    Vec<markdown::Heading>,
+    Vec<Line<'static>>,
+    Vec<Option<usize>>,
+) {
+    const MAX_JSON_PATHS: usize = 512;
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(source) else {
+        return (
+            Vec::new(),
+            vec![Line::styled(
+                "JSON 解析失败（按 p 切换到源码查看）",
+                theme::fg(theme::palette().error),
+            )],
+            Vec::new(),
+        );
+    };
+    struct Acc {
+        outline: Vec<markdown::Heading>,
+        lines: Vec<Line<'static>>,
+        heading_rows: Vec<Option<usize>>,
+    }
+
+    fn find_key_line(source: &str, key: &str) -> usize {
+        let needle = format!("\"{key}\"");
+        source
+            .lines()
+            .position(|l| l.contains(&needle))
+            .map_or(1, |i| i + 1)
+    }
+
+    fn walk(
+        source: &str,
+        val: &serde_json::Value,
+        path: String,
+        label: &str,
+        depth: usize,
+        acc: &mut Acc,
+    ) {
+        if acc.lines.len() >= MAX_JSON_PATHS {
+            return;
+        }
+        let indent = "  ".repeat(depth);
+        let row = acc.lines.len();
+        let src_line = find_key_line(source, label);
+        match val {
+            serde_json::Value::Object(map) => {
+                acc.lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{indent}{label}"),
+                        theme::accent().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!(" {{{}}}", map.len()), theme::muted()),
+                ]));
+                acc.outline.push(markdown::Heading {
+                    level: (depth + 1).min(6) as u8,
+                    anchor: path.clone(),
+                    text: format!("{path} {{{}}}", map.len()),
+                    source_line: src_line,
+                });
+                acc.heading_rows.push(Some(row));
+                for (k, v) in map {
+                    let child_path = format!("{path}.{k}");
+                    walk(source, v, child_path, k, depth + 1, acc);
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                acc.lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("{indent}{label}"),
+                        theme::accent().add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!(" [{}]", arr.len()), theme::muted()),
+                ]));
+                acc.outline.push(markdown::Heading {
+                    level: (depth + 1).min(6) as u8,
+                    anchor: path.clone(),
+                    text: format!("{path} [{}]", arr.len()),
+                    source_line: src_line,
+                });
+                acc.heading_rows.push(Some(row));
+                for (idx, v) in arr.iter().enumerate() {
+                    let child_path = format!("{path}[{idx}]");
+                    let child_label = format!("[{idx}]");
+                    walk(source, v, child_path, &child_label, depth + 1, acc);
+                }
+            }
+            other => {
+                let preview = match other {
+                    serde_json::Value::String(s) => format!("\"{s}\""),
+                    other => other.to_string(),
+                };
+                acc.lines.push(Line::from(vec![
+                    Span::styled(format!("{indent}{label}: "), theme::accent()),
+                    Span::raw(preview.clone()),
+                ]));
+                acc.outline.push(markdown::Heading {
+                    level: (depth + 1).min(6) as u8,
+                    anchor: path.clone(),
+                    text: format!("{path} = {preview}"),
+                    source_line: src_line,
+                });
+                acc.heading_rows.push(Some(row));
+            }
+        }
+    }
+
+    let mut acc = Acc {
+        outline: Vec::new(),
+        lines: Vec::new(),
+        heading_rows: Vec::new(),
+    };
+    walk(source, &val, "$".into(), "$", 0, &mut acc);
+    (acc.outline, acc.lines, acc.heading_rows)
+}
+
 fn build_preview_cache(
     doc: &FileDoc,
     width: u16,
@@ -1927,6 +2186,129 @@ fn build_preview_cache(
     pics: Option<&Pictures>,
     key: (u16, u16, usize, u64, bool),
 ) -> PreviewCache {
+    if is_json(&doc.path) {
+        let (_, lines, heading_rows) = build_json_tree(&doc.text);
+        return PreviewCache {
+            key,
+            lines,
+            slots: Vec::new(),
+            rich_wanted: Vec::new(),
+            doc_image_slots: Vec::new(),
+            heading_rows,
+        };
+    }
+    if is_mermaid(&doc.path) {
+        let wrapped = format!("```mermaid\n{}\n```", doc.text);
+        let (lines, slots, rich_wanted) =
+            markdown::render_rich(&wrapped, width, Some(height), pics);
+        return PreviewCache {
+            key,
+            lines,
+            slots: slots.into_iter().map(|s| (s.line, s.image)).collect(),
+            rich_wanted,
+            doc_image_slots: Vec::new(),
+            heading_rows: Vec::new(),
+        };
+    }
+    if is_svg(&doc.path) {
+        let slot_cols = width.saturating_sub(3);
+        let svg_key = format!("svg:{}:{}", doc.content_rev, usize::from(theme::is_light()));
+        if let Some(pics) = pics
+            && pics.supports_rich_images()
+            && let Some(img_ref) = pics.rich_image(&svg_key)
+            && pics.has_rich_image(&img_ref.sha256)
+        {
+            let n = usize::from(pics.inline_rich(&img_ref, slot_cols).1.max(1));
+            let mut lines = vec![Line::styled(
+                format!(
+                    "[SVG · {}×{} px · {} B · p 源码]",
+                    img_ref.width,
+                    img_ref.height,
+                    doc.text.len()
+                ),
+                theme::muted(),
+            )];
+            let slot_row = lines.len();
+            lines.extend((0..n).map(|_| Line::raw("")));
+            return PreviewCache {
+                key,
+                lines,
+                slots: vec![(slot_row, img_ref)],
+                rich_wanted: Vec::new(),
+                doc_image_slots: Vec::new(),
+                heading_rows: Vec::new(),
+            };
+        }
+        let mut lines = vec![Line::styled(
+            format!(
+                "[SVG 预览 · {} B · 图形不可用或未就绪时显示源码，按 p 切源码]",
+                doc.text.len()
+            ),
+            theme::muted(),
+        )];
+        for line in doc.text.lines().take(20) {
+            lines.push(Line::raw(line.to_owned()));
+        }
+        return PreviewCache {
+            key,
+            lines,
+            slots: Vec::new(),
+            rich_wanted: Vec::new(),
+            doc_image_slots: Vec::new(),
+            heading_rows: Vec::new(),
+        };
+    }
+    if is_image(&doc.path) {
+        let Some((w, h, bytes_len, ref fmt)) = doc.image_meta else {
+            return PreviewCache {
+                key,
+                lines: vec![Line::styled("（图片未就绪）", theme::muted())],
+                slots: Vec::new(),
+                rich_wanted: Vec::new(),
+                doc_image_slots: Vec::new(),
+                heading_rows: Vec::new(),
+            };
+        };
+        let mut lines = vec![Line::styled(
+            format!(
+                "[图片 · {fmt} · {w}×{h} px · {bytes_len} B · 缩放 {:.0}% · +/-/0 缩放 · c 复制引用 · @ 引用]",
+                doc.image_zoom * 100.0
+            ),
+            theme::bold(),
+        )];
+        let slot_cols = width.saturating_sub(3);
+        if let Some(img_ref) = doc.image_ref.clone()
+            && let Some(pics) = pics
+            && pics.supports_rich_images()
+            && pics.has_rich_image(&img_ref.sha256)
+        {
+            let scaled_cols =
+                ((f32::from(slot_cols) * doc.image_zoom).round() as u16).clamp(4, slot_cols.max(4));
+            let n = usize::from(pics.inline_rich(&img_ref, scaled_cols).1.max(1));
+            let row = lines.len();
+            lines.extend((0..n).map(|_| Line::raw("")));
+            return PreviewCache {
+                key,
+                lines,
+                slots: vec![(row, img_ref)],
+                rich_wanted: Vec::new(),
+                doc_image_slots: Vec::new(),
+                heading_rows: Vec::new(),
+            };
+        }
+        lines.push(Line::styled(
+            "当前终端未启用图片协议（已降级为元数据视图）",
+            theme::muted(),
+        ));
+        return PreviewCache {
+            key,
+            lines,
+            slots: Vec::new(),
+            rich_wanted: Vec::new(),
+            doc_image_slots: Vec::new(),
+            heading_rows: Vec::new(),
+        };
+    }
     let (rewritten, doc_imgs) = markdown::extract_doc_images(&doc.text);
     let resolved_rels: Vec<Option<String>> = doc_imgs
         .iter()
@@ -2090,15 +2472,24 @@ fn draw_source_body(doc: &mut FileDoc, body: Rect, buffer: &mut Buffer) {
     let gutter_digits = doc.line_count.max(1).to_string().len();
     let gutter_width = gutter_digits + 2;
     let text_room = usize::from(body.width).saturating_sub(gutter_width);
+    let log_needle =
+        (is_log(&doc.path) && !doc.log_filter.is_empty()).then(|| doc.log_filter.to_lowercase());
+    let diff_mode = is_diff(&doc.path);
     let mut rendered = Vec::with_capacity(usize::from(body.height));
-    for (offset, line) in doc
+    let filtered: Vec<(usize, &str)> = doc
         .text
         .lines()
+        .enumerate()
+        .filter(|(_, line)| {
+            log_needle
+                .as_ref()
+                .is_none_or(|n| line.to_lowercase().contains(n))
+        })
         .skip(doc.scroll)
         .take(usize::from(body.height))
-        .enumerate()
-    {
-        let num = doc.scroll + offset + 1;
+        .collect();
+    for (zero_idx, line) in filtered {
+        let num = zero_idx + 1;
         let clean = line.trim_end_matches('\r');
         let line_matches: Vec<(usize, usize)> = doc
             .search_matches
@@ -2112,11 +2503,38 @@ fn draw_source_body(doc: &mut FileDoc, body: Rect, buffer: &mut Buffer) {
             theme::muted()
         };
         let mut row_spans = vec![Span::styled(format!("{num:>gutter_digits$}  "), num_style)];
-        row_spans.extend(highlight_spans(clean, &line_matches, doc.left, text_room));
+        if diff_mode && line_matches.is_empty() {
+            let style = if clean.starts_with("diff --git")
+                || clean.starts_with("index ")
+                || clean.starts_with("--- ")
+                || clean.starts_with("+++ ")
+            {
+                theme::bold()
+            } else if clean.starts_with("@@") {
+                theme::accent()
+            } else if clean.starts_with('+') {
+                theme::fg(theme::palette().ok)
+            } else if clean.starts_with('-') {
+                theme::fg(theme::palette().error)
+            } else {
+                Style::default()
+            };
+            row_spans.push(Span::styled(
+                slice_columns(clean, doc.left, text_room),
+                style,
+            ));
+        } else {
+            row_spans.extend(highlight_spans(clean, &line_matches, doc.left, text_room));
+        }
         rendered.push(Line::from(row_spans));
     }
     if rendered.is_empty() {
-        rendered.push(Line::styled("（空文件）", theme::muted()));
+        let msg = if log_needle.is_some() {
+            "（无匹配日志行）"
+        } else {
+            "（空文件）"
+        };
+        rendered.push(Line::styled(msg, theme::muted()));
     }
     Paragraph::new(rendered).render(body, buffer);
 }
@@ -2291,6 +2709,35 @@ fn draw_inner(
             }
         }
         FileState::Ready if body.height > 0 && doc.mode == ViewMode::Preview => {
+            if let Some(ref mut pics) = pics {
+                if let Some((sha, img)) = doc.pending_image.take()
+                    && let Some(img_ref) = doc.image_ref.clone()
+                {
+                    pics.insert_rich(sha, Some((img_ref, img)));
+                }
+                if is_svg(&doc.path) && pics.supports_rich_images() {
+                    let svg_key =
+                        format!("svg:{}:{}", doc.content_rev, usize::from(theme::is_light()));
+                    if pics.rich_image(&svg_key).is_none()
+                        && let Ok((png, w, h)) = super::vector_diagram::rasterize_svg(
+                            &doc.text,
+                            !theme::is_light(),
+                            super::vector_diagram::DEFAULT_PNG_SCALE,
+                            1280,
+                        )
+                        && let Ok(img) = image::load_from_memory(&png)
+                    {
+                        let img_ref = ImageRef {
+                            sha256: svg_key.clone(),
+                            mime: "image/png".into(),
+                            width: w,
+                            height: h,
+                            name: Some(doc.title.clone()),
+                        };
+                        pics.insert_rich(svg_key, Some((img_ref, img)));
+                    }
+                }
+            }
             let pics_rev = pics.as_deref().map_or(0, |p| p.revision);
             let width = body.width.max(1);
             let height = body.height.max(1);
@@ -2465,6 +2912,20 @@ fn draw_inner(
             }
         } else if md {
             "Esc 返回 · e 编辑 · Ctrl+S 保存 · / 搜索 · p 模式 · x 任务 · Ctrl+X w 关闭"
+        } else if is_json(&doc.path) {
+            "Esc 返回 · e 编辑 · p 树↔源码 · o 路径定位 · / 搜索 · Ctrl+X w 关闭"
+        } else if is_mermaid(&doc.path) || is_svg(&doc.path) {
+            "Esc 返回 · e 编辑 · p 预览↔源码 · Ctrl+S 保存 · Ctrl+X w 关闭"
+        } else if is_image(&doc.path) {
+            "Esc 返回 · +/-/0 缩放 · c 复制引用 · @ 引用 · Ctrl+X w 关闭"
+        } else if is_diff(&doc.path) {
+            "Esc 返回 · / 搜索 · f 跟随 · r 刷新 · Ctrl+X w 关闭"
+        } else if is_log(&doc.path) {
+            if doc.log_filter.is_empty() {
+                "Esc 返回 · F 过滤 · f 跟随 · / 搜索 · r 刷新 · Ctrl+X w 关闭"
+            } else {
+                "Esc 返回 · F 改过滤(空清除) · f 跟随 · / 搜索 · Ctrl+X w 关闭"
+            }
         } else {
             "Esc 返回 · e 编辑 · Ctrl+S 保存 · / 搜索 · S 替换 · A 另存 · Ctrl+X w 关闭"
         };

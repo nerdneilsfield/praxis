@@ -9934,3 +9934,206 @@ fn f4c_review_fixes_empty_filter_header_only_transitive_sort_and_col_recompute()
     cols.apply_action(TableAction::DuplicateCol).unwrap();
     assert_eq!(cols.view_rows, vec![2], "duplicated col B now has x");
 }
+
+#[test]
+fn f4e_json_mermaid_svg_image_diff_log_and_f4d_fixes() {
+    use super::table::{ChartKind, TableData};
+
+    let buf_text = |term: &Terminal<TestBackend>| {
+        let buf = term.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                let mut row = String::new();
+                let mut x = 0;
+                while x < buf.area.width {
+                    let sym = buf[(x, y)].symbol();
+                    row.push_str(sym);
+                    x += unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+                }
+                row
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    // F4d fix #1: Nominal X line chart keeps `001`, `1`, and `control` distinct.
+    let mixed_x = "x,y\n001,10\n1,20\ncontrol,30\n";
+    let mtbl = TableData::parse_bytes(mixed_x.as_bytes(), b',').unwrap();
+    let (spec, pts, sk) = mtbl.build_chart_spec(ChartKind::Line).unwrap();
+    assert_eq!((pts, sk), (3, 0));
+    let parsed: serde_json::Value = serde_json::from_str(&spec).unwrap();
+    assert_eq!(parsed["encoding"]["x"]["type"], "nominal");
+    let xs: Vec<&str> = parsed["data"]["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["x"].as_str().unwrap())
+        .collect();
+    assert_eq!(xs, vec!["001", "1", "control"]);
+
+    // F4d fix #2: 100k distinct bar categories parse in O(N) without quadratic hang.
+    let t0 = std::time::Instant::now();
+    let mut big_buf = String::with_capacity(2_200_000);
+    big_buf.push_str("cat,val\n");
+    for i in 0..100_000 {
+        big_buf.push_str(&format!("k{i},{}\n", i % 17));
+    }
+    let big_tbl = TableData::parse_bytes(big_buf.as_bytes(), b',').unwrap();
+    let (bar_spec, bpts, bsk) = big_tbl.build_chart_spec(ChartKind::Bar).unwrap();
+    assert_eq!((bpts, bsk), (100_000, 0));
+    assert!(super::chart::parse("vega-lite", &bar_spec).is_some());
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(10),
+        "100k distinct categories took {:?}",
+        t0.elapsed()
+    );
+
+    let mut term = Terminal::new(TestBackend::new(80, 14)).unwrap();
+    let mut app = app();
+    app.cfg.fullscreen = true;
+
+    // 1. JSON tree + path outline jump + Source toggle.
+    let eff = app.open_file("cfg.json");
+    let (jid, jreq) = match eff.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        jid,
+        jreq.epoch,
+        jreq.base_edit_gen,
+        Ok((
+            "cfg.json".into(),
+            "j1".into(),
+            br#"{"app":{"name":"praxis"},"items":[10,20]}"#.to_vec(),
+        )),
+    );
+    assert_eq!(app.file(jid).unwrap().mode, super::files::ViewMode::Preview);
+    assert!(
+        app.file(jid)
+            .unwrap()
+            .outline
+            .iter()
+            .any(|h| h.anchor == "$.app.name")
+    );
+    term.draw(|f| view::fullscreen(&mut app, f)).unwrap();
+    let jscreen = buf_text(&term);
+    assert!(jscreen.contains("name: \"praxis\""), "{jscreen}");
+    app.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+    assert_eq!(app.file(jid).unwrap().mode, super::files::ViewMode::Source);
+
+    // 2. Standalone Mermaid: edit source then return to Preview reflects unsaved buffer.
+    let eff_m = app.open_file("flow.mmd");
+    let (mid, mreq) = match eff_m.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        mid,
+        mreq.epoch,
+        mreq.base_edit_gen,
+        Ok((
+            "flow.mmd".into(),
+            "m1".into(),
+            b"graph LR\n  A-->B\n".to_vec(),
+        )),
+    );
+    assert_eq!(app.file(mid).unwrap().mode, super::files::ViewMode::Preview);
+    app.key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+    app.file_mut(mid).unwrap().paste_edit("\n  B-->C");
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.file(mid).unwrap().is_dirty());
+    term.draw(|f| view::fullscreen(&mut app, f)).unwrap();
+    let mscreen = buf_text(&term);
+    assert!(mscreen.contains('C'), "{mscreen}");
+
+    // 3. Standalone SVG renders metadata fallback cleanly when image protocol is off.
+    let eff_s = app.open_file("icon.svg");
+    let (sid, sreq) = match eff_s.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        sid,
+        sreq.epoch,
+        sreq.base_edit_gen,
+        Ok((
+            "icon.svg".into(),
+            "s1".into(),
+            br#"<svg width="20" height="20"></svg>"#.to_vec(),
+        )),
+    );
+    term.draw(|f| view::fullscreen(&mut app, f)).unwrap();
+    let sscreen = buf_text(&term);
+    assert!(sscreen.contains("SVG 预览"), "{sscreen}");
+
+    // 4. PNG image opens read-only through same entry, supports zoom, copy ref, and off fallback.
+    let mut png_bytes = Vec::new();
+    let img = image::RgbaImage::from_pixel(4, 3, image::Rgba([255, 0, 0, 255]));
+    img.write_to(
+        &mut std::io::Cursor::new(&mut png_bytes),
+        image::ImageFormat::Png,
+    )
+    .unwrap();
+    let eff_i = app.open_file("pic.png");
+    let (iid, ireq) = match eff_i.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        iid,
+        ireq.epoch,
+        ireq.base_edit_gen,
+        Ok(("pic.png".into(), "i1".into(), png_bytes)),
+    );
+    assert!(app.file_mut(iid).unwrap().enter_edit().is_err());
+    app.key(KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE));
+    assert!(app.file(iid).unwrap().image_zoom > 1.0);
+    let copy_eff = app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+    assert!(matches!(copy_eff.as_slice(), [(_, Effect::Copy(s))] if s == "@pic.png"));
+    term.draw(|f| view::fullscreen(&mut app, f)).unwrap();
+    let iscreen = buf_text(&term);
+    assert!(iscreen.contains("4×3 px"), "{iscreen}");
+    assert!(iscreen.contains("降级为元数据视图"), "{iscreen}");
+
+    // 5. Diff coloring & Log filtering never dirty or mutate file contents.
+    let eff_d = app.open_file("change.diff");
+    let (did, dreq) = match eff_d.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    let diff_raw = b"@@ -1 +1 @@\n-old\n+new\n";
+    app.finish_file_read(
+        did,
+        dreq.epoch,
+        dreq.base_edit_gen,
+        Ok(("change.diff".into(), "d1".into(), diff_raw.to_vec())),
+    );
+    term.draw(|f| view::fullscreen(&mut app, f)).unwrap();
+    assert!(!app.file(did).unwrap().is_dirty());
+    assert_eq!(app.file(did).unwrap().current_bytes(), diff_raw);
+
+    let eff_l = app.open_file("run.log");
+    let (lid, lreq) = match eff_l.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    let log_raw = b"INFO start\nERROR boom\nINFO done\n";
+    app.finish_file_read(
+        lid,
+        lreq.epoch,
+        lreq.base_edit_gen,
+        Ok(("run.log".into(), "l1".into(), log_raw.to_vec())),
+    );
+    app.key(KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT));
+    for ch in "error".chars() {
+        app.key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    term.draw(|f| view::fullscreen(&mut app, f)).unwrap();
+    let lscreen = buf_text(&term);
+    assert!(lscreen.contains("ERROR boom"), "{lscreen}");
+    assert!(!lscreen.contains("INFO start"), "{lscreen}");
+    assert!(!app.file(lid).unwrap().is_dirty());
+    assert_eq!(app.file(lid).unwrap().current_bytes(), log_raw);
+}

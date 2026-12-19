@@ -929,9 +929,8 @@ impl Driver {
                             super::app::FilePrompt::SaveAs { buf, .. }
                             | super::app::FilePrompt::Search { buf, .. }
                             | super::app::FilePrompt::TableFilter { buf, .. }
-                            | super::app::FilePrompt::TableExport { buf, .. } => {
-                                buf.push_str(&clean)
-                            }
+                            | super::app::FilePrompt::TableExport { buf, .. }
+                            | super::app::FilePrompt::LogFilter { buf, .. } => buf.push_str(&clean),
                             super::app::FilePrompt::ReplaceFind { find, .. } => {
                                 find.push_str(&clean)
                             }
