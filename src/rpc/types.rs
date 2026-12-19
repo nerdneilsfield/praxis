@@ -1149,6 +1149,32 @@ pub struct WorkspaceCompleteResult {
     pub entries: Vec<String>,
 }
 
+/// Maximum raw file bytes transferred by `workspace/fileRead`.
+/// Base64 expands 6 MiB to 8 MiB, staying inside jsonrpsee's 10 MiB default frame cap.
+pub const MAX_FILE_RPC_BYTES: usize = 6 * 1024 * 1024;
+
+/// Parameters for `workspace/fileRead`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceFileReadParams {
+    pub workspace: String,
+    pub path: String,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+    #[serde(default)]
+    pub if_revision: Option<String>,
+}
+
+/// Result for `workspace/fileRead`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceFileReadResult {
+    pub path: String,
+    pub revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unchanged: bool,
+}
+
 /// Client environment overrides forwarded for `config/show`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ConfigEnvParams {

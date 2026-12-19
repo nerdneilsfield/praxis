@@ -8,6 +8,7 @@ use super::{
     app::{App, Effects, Selection},
     commands::Query,
     editor::EditorImage,
+    files,
     popup::{self, JobRequest, JobUpdate, PickerKind, Popup, SessionInfo},
     state::{Effect, InboxAction, Reply, WorkerConfig},
     term::Term,
@@ -16,7 +17,7 @@ use super::{
 use crate::{
     ControlOp, Result, TurnOp, history, images,
     rpc::{
-        client::{RpcClient, RpcClientError, RpcTarget, rpc_error, watch_to_event},
+        client::{RpcClient, RpcClientError, RpcTarget, rpc_error, rpc_error_code, watch_to_event},
         format as rpc_format,
         types::{
             AuthStatusParams, AuthStatusResult, ConfigShowParams, ControlApplyParams,
@@ -35,7 +36,8 @@ use crate::{
             SessionsListResult, TrustStatusKind, TurnCancelParams, TurnCancelResult,
             TurnStartParams, TurnStartResult, WatchNotification, WorkspaceCompleteParams,
             WorkspaceCompleteResult, WorkspaceConfigParams, WorkspaceDiffParams,
-            WorkspaceDiffResult, WorkspaceGitResult, WorkspaceTrustParams, WorkspaceTrustResult,
+            WorkspaceDiffResult, WorkspaceFileReadParams, WorkspaceFileReadResult,
+            WorkspaceGitResult, WorkspaceTrustParams, WorkspaceTrustResult,
         },
     },
     schedule::format_local,
@@ -209,6 +211,13 @@ enum Msg {
         super::diff::Request,
         std::result::Result<Box<WorkspaceDiffResult>, String>,
     ),
+    FileReadDone {
+        id: u64,
+        epoch: u64,
+        fallback: Option<String>,
+        workspace: String,
+        result: std::result::Result<WorkspaceFileReadResult, (Option<String>, String)>,
+    },
     CompleteDone(u64, String, Vec<String>),
     /// What the user has to open or type in the browser to log in.
     #[cfg(feature = "local")]
@@ -835,9 +844,11 @@ impl Driver {
             Event::Key(key) => self.app.key(key),
             Event::Paste(text) => {
                 self.app.leader = false;
-                if self.app.board.is_none() {
-                    // After `/image ` the paste is the argument, not an attachment.
-                    let wants_path = self.app.editor.text().trim_start().starts_with("/image");
+                if self.app.board.is_none() && self.app.active_file.is_none() {
+                    // After `/image ` or `/open ` the paste is the argument, not an attachment.
+                    let draft = self.app.editor.text();
+                    let trimmed = draft.trim_start();
+                    let wants_path = trimmed.starts_with("/image") || trimmed.starts_with("/open");
                     let path = images::pasted_path(&text)
                         .filter(|_| self.app.popups.is_empty() && !wants_path);
                     match path {
@@ -943,7 +954,7 @@ impl Driver {
                 effort,
             } => {
                 let mut effects = Vec::new();
-                let is_active = self.app.id == id;
+                let is_active = self.app.active_file.is_none() && self.app.id == id;
                 if let Some(tab) = self.app.find(id)
                     && tab.session.as_deref() == Some(&session)
                 {
@@ -983,7 +994,7 @@ impl Driver {
                 effects
             }
             Msg::SubEvent(id, session, event) => {
-                let is_active = self.app.id == id;
+                let is_active = self.app.active_file.is_none() && self.app.id == id;
                 let spawned = (event.kind == "agent_spawned").then(|| event.payload.clone());
                 if let Some(tab) = self.app.find(id)
                     && tab.session.as_deref() == Some(&session)
@@ -1023,7 +1034,7 @@ impl Driver {
                 Vec::new()
             }
             Msg::SubDelta(id, session, turn_id, delta, kind) => {
-                let is_active = self.app.id == id;
+                let is_active = self.app.active_file.is_none() && self.app.id == id;
                 if let Some(tab) = self.app.find(id)
                     && tab.session.as_deref() == Some(&session)
                     && tab.accepts_delta(turn_id.as_deref())
@@ -1539,6 +1550,59 @@ impl Driver {
                 }
                 Vec::new()
             }
+            Msg::FileReadDone {
+                id,
+                epoch,
+                fallback,
+                workspace,
+                result,
+            } => match result {
+                Ok(read) => {
+                    let decoded = read
+                        .bytes_base64
+                        .as_deref()
+                        .ok_or_else(|| "daemon 返回了空的 unchanged 响应".to_owned())
+                        .and_then(|b64| {
+                            base64::engine::general_purpose::STANDARD
+                                .decode(b64)
+                                .map_err(|e| format!("无法解码文件内容: {e}"))
+                        })
+                        .map(|bytes| (read.path, read.revision, bytes));
+                    self.app.finish_file_read(id, epoch, decoded);
+                    Vec::new()
+                }
+                Err((Some(code), _)) if code == "not_found" && fallback.is_some() => {
+                    let path = fallback.unwrap();
+                    if let Some(doc) = self.app.file_mut(id)
+                        && doc.epoch == epoch
+                    {
+                        doc.path = path.clone();
+                        doc.title = path
+                            .rsplit('/')
+                            .find(|p| !p.is_empty())
+                            .unwrap_or(&path)
+                            .to_owned();
+                        doc.target_line = None;
+                        vec![(
+                            id,
+                            Effect::ReadFile(files::FileReadRequest {
+                                id,
+                                epoch,
+                                workspace,
+                                path,
+                                fallback: None,
+                                if_revision: None,
+                            }),
+                        )]
+                    } else {
+                        Vec::new()
+                    }
+                }
+                Err((_, message)) => {
+                    self.app.finish_file_read(id, epoch, Err(message));
+                    Vec::new()
+                }
+            },
             #[cfg(feature = "local")]
             Msg::LoginPrompt(text) => {
                 self.app.notice(text);
@@ -1671,6 +1735,7 @@ impl Driver {
     fn sync_alt(&mut self) -> Result<()> {
         let want = self.app.cfg.fullscreen
             || self.app.board.is_some()
+            || self.app.active_file.is_some()
             || self.app.popups.last().is_some_and(Popup::fullscreen);
         if want && self.alt.is_none() {
             self.term.writer().flush()?;
@@ -2624,7 +2689,41 @@ impl Driver {
                 });
             }
             // The app handles these itself.
-            Effect::Close | Effect::Board => {}
+            Effect::Close | Effect::Board | Effect::OpenFile(_) => {}
+            Effect::ReadFile(req) => {
+                let workspace = req.workspace.clone();
+                let fallback = req.fallback.clone();
+                let id = req.id;
+                let epoch = req.epoch;
+                tokio::spawn(async move {
+                    let result = async {
+                        let client = rpc_connect(&target, client)
+                            .await
+                            .map_err(|e| (None, e.to_string()))?;
+                        let read: WorkspaceFileReadResult = client
+                            .request(
+                                "workspace/fileRead",
+                                WorkspaceFileReadParams {
+                                    workspace: req.workspace,
+                                    path: req.path,
+                                    origin: None,
+                                    if_revision: req.if_revision,
+                                },
+                            )
+                            .await
+                            .map_err(|e| (rpc_error_code(&e), rpc_error(e).to_string()))?;
+                        Ok(read)
+                    }
+                    .await;
+                    let _ = tx.send(Msg::FileReadDone {
+                        id,
+                        epoch,
+                        fallback,
+                        workspace,
+                        result,
+                    });
+                });
+            }
             Effect::Diff(request) => {
                 tokio::spawn(async move {
                     let res = async {

@@ -120,7 +120,7 @@ pub fn plan(app: &App, size: Size) -> Plan {
     let (bx, bw) = row(full);
     let compact = app.compact_inline();
     let asking = matches!(app.popups.last(), Some(Popup::Ask(_)));
-    let mut show_tabs = !compact || app.tabs().len() > 1;
+    let mut show_tabs = !compact || app.entries().len() > 1;
     let mut tab_rows = u16::from(show_tabs);
     // The tab bar, optional dynamic line, status bar and hint line. Inline
     // mode leaves the terminal's last row alone (`Term::draw`); the hint
@@ -397,22 +397,42 @@ fn blit(rows: &Buffer, skip: u16, area: Rect, buffer: &mut Buffer) {
 /// One row of tab names, each with its mark, and where each tab is on it. A
 /// narrow screen shortens the names.
 fn tab_bar(app: &App, width: u16) -> (Line<'static>, Vec<(u16, u16)>) {
-    let tabs = app.tabs();
-    let names: Vec<String> = tabs
-        .iter()
-        .map(|tab| {
-            tab.name
-                .clone()
-                .filter(|name| !name.is_empty())
-                .or_else(|| tab.title.clone())
-                .unwrap_or_else(|| "新会话".to_owned())
-        })
-        .collect();
-    let marks: Vec<Option<&str>> = tabs.iter().map(App::mark).collect();
-    let fixed: usize = (0..tabs.len())
+    let entries = app.entries();
+    let active_entry = app.active_entry();
+    let mut names: Vec<String> = Vec::with_capacity(entries.len());
+    let mut marks: Vec<Option<&str>> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match *entry {
+            super::app::TabEntry::Session(id) => {
+                if let Some(tab) = app.tabs().iter().find(|t| t.id == id) {
+                    names.push(
+                        tab.name
+                            .clone()
+                            .filter(|name| !name.is_empty())
+                            .or_else(|| tab.title.clone())
+                            .unwrap_or_else(|| "新会话".to_owned()),
+                    );
+                    marks.push(App::mark(tab));
+                } else {
+                    names.push("新会话".to_owned());
+                    marks.push(None);
+                }
+            }
+            super::app::TabEntry::File(id) => {
+                let title = app
+                    .file(id)
+                    .map(|doc| doc.title.clone())
+                    .unwrap_or_else(|| "文件".to_owned());
+                names.push(title);
+                marks.push(None);
+            }
+        }
+    }
+    let count = entries.len().max(1);
+    let fixed: usize = (0..entries.len())
         .map(|index| (index + 1).to_string().len() + 1 + marks[index].map_or(0, |_| 2))
         .sum::<usize>()
-        + 2 * (tabs.len() - 1);
+        + 2 * count.saturating_sub(1);
     let wanted: usize = names
         .iter()
         .map(|name| Span::raw(name.as_str()).width())
@@ -420,7 +440,7 @@ fn tab_bar(app: &App, width: u16) -> (Line<'static>, Vec<(u16, u16)>) {
     let room = if fixed + wanted <= usize::from(width) {
         usize::MAX
     } else {
-        (usize::from(width).saturating_sub(fixed) / tabs.len()).max(2)
+        (usize::from(width).saturating_sub(fixed) / count).max(2)
     };
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut spots = Vec::new();
@@ -434,7 +454,7 @@ fn tab_bar(app: &App, width: u16) -> (Line<'static>, Vec<(u16, u16)>) {
         } else {
             name.clone()
         };
-        let style = if index == app.active() {
+        let style = if index == active_entry {
             theme::selected()
         } else {
             theme::muted()
@@ -456,6 +476,7 @@ fn tab_bar(app: &App, width: u16) -> (Line<'static>, Vec<(u16, u16)>) {
     }
     let used = Line::from(spans.clone()).width();
     if app.cfg.fullscreen
+        && app.active_file.is_none()
         && !app.todo.is_empty()
         && let Some(room) = usize::from(width).checked_sub(used + 2)
     {
@@ -3471,6 +3492,19 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
         .enumerate()
         .map(|(index, &(x, width))| (Rect::new(area.x + plan.bx + x, area.y, width, 1), index))
         .collect();
+    if let Some(fid) = app.active_file {
+        app.layout.todo_heads.clear();
+        if let Some(doc) = app.file_mut(fid) {
+            let body = Rect::new(
+                area.x,
+                area.y + 1,
+                area.width,
+                area.height.saturating_sub(1),
+            );
+            super::files::draw(doc, body, buffer);
+        }
+        return;
+    }
     let height = area.height.saturating_sub(1 + below);
     let m = margin(area.width);
     let sidebar_width = sidebar_width(app, area.width);
@@ -3630,14 +3664,14 @@ fn symbols(buffer: &Buffer, area: Rect) -> Vec<Vec<String>> {
         .collect()
 }
 
-fn header(buffer: &mut Buffer, area: Rect, text: &str) {
+pub(super) fn header(buffer: &mut Buffer, area: Rect, text: &str) {
     let m = margin(area.width);
     let width = area.width.saturating_sub(2 * m).max(1);
     cut(Line::styled(text.to_owned(), theme::bold()), width)
         .render(Rect::new(area.x + m, area.y, width, 1), buffer);
 }
 
-fn footer(buffer: &mut Buffer, area: Rect, text: &str) {
+pub(super) fn footer(buffer: &mut Buffer, area: Rect, text: &str) {
     let m = margin(area.width);
     let width = area.width.saturating_sub(2 * m).max(1);
     cut(Line::styled(text.to_owned(), theme::muted()), width)

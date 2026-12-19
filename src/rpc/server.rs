@@ -198,6 +198,11 @@ pub fn build_module(ctx: RpcContext) -> RpcModule<RpcContext> {
         "workspace/complete",
         handlers::workspace_complete,
     );
+    register_blocking(
+        &mut module,
+        "workspace/fileRead",
+        handlers::workspace_file_read,
+    );
     register_blocking_default(&mut module, "config/show", handlers::config_show);
     register_blocking_default(&mut module, "daemon/logs", handlers::daemon_logs);
     register_blocking_default(&mut module, "skills/list", handlers::skills_list);

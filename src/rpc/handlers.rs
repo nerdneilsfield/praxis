@@ -14,13 +14,13 @@ use super::{
         GroupSendResult, GroupSent, InboxDismissParams, InboxDismissResult, InboxQueueParams,
         InboxQueueResult, InboxRedirectParams, InboxRedirectResult, InboxSteerParams,
         InboxSteerResult, JobInfo, JobsGetParams, JobsListParams, JobsListResult, JobsReadParams,
-        JobsReadResult, JobsStartParams, JobsStopParams, ModelsListParams, Origin, RpcErrorCode,
-        RpcErrorData, ScheduleAddParams, ScheduleInfo, ScheduleListParams, ScheduleListResult,
-        ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult, SessionBlobParams,
-        SessionBlobResult, SessionBtwCancelParams, SessionBtwParams, SessionBtwResult,
-        SessionCreateParams, SessionCreateResult, SessionDiscardResult, SessionEnqueueParams,
-        SessionEvent, SessionExportParams, SessionExportResult, SessionForkParams,
-        SessionForkResult, SessionHistoryPageParams, SessionHistoryPageResult,
+        JobsReadResult, JobsStartParams, JobsStopParams, MAX_FILE_RPC_BYTES, ModelsListParams,
+        Origin, RpcErrorCode, RpcErrorData, ScheduleAddParams, ScheduleInfo, ScheduleListParams,
+        ScheduleListResult, ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult,
+        SessionBlobParams, SessionBlobResult, SessionBtwCancelParams, SessionBtwParams,
+        SessionBtwResult, SessionCreateParams, SessionCreateResult, SessionDiscardResult,
+        SessionEnqueueParams, SessionEvent, SessionExportParams, SessionExportResult,
+        SessionForkParams, SessionForkResult, SessionHistoryPageParams, SessionHistoryPageResult,
         SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionImportParams,
         SessionImportPreviewParams, SessionImportPreviewResult, SessionImportResult,
         SessionNameParams, SessionNameResult, SessionPeerControlParams, SessionPeerStatusResult,
@@ -31,8 +31,9 @@ use super::{
         SessionWorktreeRemoveParams, SessionsListParams, SessionsListResult, TrustStatusKind,
         TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult, UiPanelInfo,
         UiPanelsParams, UiPanelsResult, WorkspaceCompleteParams, WorkspaceCompleteResult,
-        WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceGitResult,
-        WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams, WorkspaceTrustResult,
+        WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceFileReadParams,
+        WorkspaceFileReadResult, WorkspaceGitResult, WorkspaceListParams, WorkspaceListResult,
+        WorkspaceTrustParams, WorkspaceTrustResult,
     },
 };
 use crate::{
@@ -1511,6 +1512,140 @@ pub(super) fn workspace_diff(
         params.path.as_deref(),
     )
     .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))
+}
+
+pub(super) fn resolve_workspace_file(
+    root: &Path,
+    raw: &str,
+) -> std::result::Result<(PathBuf, String), ErrorObjectOwned> {
+    use std::path::Component;
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            "file path is empty or invalid",
+        ));
+    }
+    let rel = Path::new(raw);
+    if rel.is_absolute() {
+        return Err(rpc_error(
+            RpcErrorCode::Denied,
+            "file path must be relative to workspace",
+        ));
+    }
+    let mut clean = PathBuf::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => clean.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(rpc_error(
+                    RpcErrorCode::Denied,
+                    "file path escapes workspace",
+                ));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(rpc_error(RpcErrorCode::Invalid, "file path is empty"));
+    }
+    let resolved = root.join(&clean).canonicalize().map_err(|e| {
+        let code = if e.kind() == std::io::ErrorKind::NotFound {
+            RpcErrorCode::NotFound
+        } else {
+            RpcErrorCode::Failed
+        };
+        rpc_error(code, format!("cannot open {raw}: {e}"))
+    })?;
+    if !resolved.starts_with(root) {
+        return Err(rpc_error(
+            RpcErrorCode::Denied,
+            "file path escapes workspace",
+        ));
+    }
+    let stripped = resolved
+        .strip_prefix(root)
+        .map_err(|_| rpc_error(RpcErrorCode::Denied, "file path escapes workspace"))?;
+    let canon_rel = stripped
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    Ok((resolved, canon_rel))
+}
+
+pub(super) fn workspace_file_read(
+    svc: &Service,
+    params: WorkspaceFileReadParams,
+) -> std::result::Result<WorkspaceFileReadResult, ErrorObjectOwned> {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+
+    let ws = expand_path(&params.workspace);
+    check_origin(svc, params.origin.as_ref(), Permission::Read, Some(&ws))?;
+    let root = ws
+        .canonicalize()
+        .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?;
+    let (resolved, canon_rel) = resolve_workspace_file(&root, &params.path)?;
+    let file = std::fs::File::open(&resolved).map_err(|e| {
+        let code = if e.kind() == std::io::ErrorKind::NotFound {
+            RpcErrorCode::NotFound
+        } else {
+            RpcErrorCode::Failed
+        };
+        rpc_error(code, format!("cannot read {canon_rel}: {e}"))
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        rpc_error(
+            RpcErrorCode::Failed,
+            format!("cannot stat {canon_rel}: {e}"),
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            format!("{canon_rel} is not a regular file"),
+        ));
+    }
+    if meta.len() > MAX_FILE_RPC_BYTES as u64 {
+        return Err(rpc_error(
+            RpcErrorCode::Limit,
+            format!(
+                "file {canon_rel} is {} bytes (limit {MAX_FILE_RPC_BYTES} bytes)",
+                meta.len()
+            ),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_FILE_RPC_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            rpc_error(
+                RpcErrorCode::Failed,
+                format!("cannot read {canon_rel}: {e}"),
+            )
+        })?;
+    if bytes.len() > MAX_FILE_RPC_BYTES {
+        return Err(rpc_error(
+            RpcErrorCode::Limit,
+            format!("file {canon_rel} exceeds RPC limit ({MAX_FILE_RPC_BYTES} bytes)"),
+        ));
+    }
+    let revision = format!("{:x}", Sha256::digest(&bytes));
+    if params.if_revision.as_deref() == Some(revision.as_str()) {
+        return Ok(WorkspaceFileReadResult {
+            path: canon_rel,
+            revision,
+            bytes_base64: None,
+            unchanged: true,
+        });
+    }
+    Ok(WorkspaceFileReadResult {
+        path: canon_rel,
+        revision,
+        bytes_base64: Some(base64::engine::general_purpose::STANDARD.encode(&bytes)),
+        unchanged: false,
+    })
 }
 
 pub(super) fn workspace_complete(

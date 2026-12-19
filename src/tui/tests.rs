@@ -7494,3 +7494,80 @@ fn rich_inline_is_viewport_bounded_stabilizes_keeps_anchor_and_copies_source() {
         .expect("copy effect for rich formula");
     assert!(copied.contains("= \\frac{"), "{copied}");
 }
+
+#[test]
+fn open_file_tab_preserves_busy_draft_stream_and_deduplicates() {
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    let session_id = app.id;
+    app.begin(Some("t1".into()));
+    app.editor.set("keep my draft");
+
+    // Open a Chinese/space path with :42 while the session turn is running.
+    let effects = app.open_file("笔记 目录/测试 计划.md:42");
+    let (file_id, req) = match effects.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile effect, got {} effects", other.len()),
+    };
+    assert_eq!(req.path, "笔记 目录/测试 计划.md");
+    assert_eq!(app.active_file, Some(file_id));
+    assert_eq!(app.entries().len(), 2);
+    assert_eq!(app.open_sessions().0, vec!["s1".to_owned()]);
+
+    // Deliver a simulated background stream delta to the hidden session.
+    let is_active = app.active_file.is_none() && app.id == session_id;
+    assert!(!is_active);
+    if let Some(tab) = app.find(session_id) {
+        tab.delta("后台流式内容");
+        tab.unseen = Some(super::state::Unseen::Done);
+    }
+
+    // Complete the file read with 60 lines and confirm it jumps to line 42.
+    let body: String = (1..=60).map(|i| format!("第 {i} 行内容\n")).collect();
+    app.finish_file_read(
+        file_id,
+        req.epoch,
+        Ok((
+            req.path.clone(),
+            "abcdef0123456789".into(),
+            body.into_bytes(),
+        )),
+    );
+    assert_eq!(app.file(file_id).unwrap().scroll, 41);
+
+    // Reopening the same path focuses the existing tab instead of duplicating it.
+    let dup = app.open_file("./笔记 目录/测试 计划.md:10");
+    assert!(dup.is_empty());
+    assert_eq!(app.entries().len(), 2);
+    assert_eq!(app.active_file, Some(file_id));
+    assert_eq!(app.file(file_id).unwrap().scroll, 9);
+
+    // Render the file view with tab bar and verify header + line 10 appear.
+    let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
+    terminal
+        .draw(|frame| view::fullscreen(&mut app, frame))
+        .unwrap();
+    let buf = terminal.backend().buffer();
+    let rendered: String = (0..buf.area.height)
+        .map(|y| {
+            let mut row = String::new();
+            let mut x = 0;
+            while x < buf.area.width {
+                let sym = buf[(x, y)].symbol();
+                row.push_str(sym);
+                x += unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+            }
+            row
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("测试 计划.md"), "{rendered}");
+    assert!(rendered.contains("10  第 10 行内容"), "{rendered}");
+
+    // Returning via Esc restores the session draft and shows streamed output.
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.active_file, None);
+    assert_eq!(app.editor.text(), "keep my draft");
+    assert!(app.tail().contains("后台流式内容"));
+    assert_eq!(app.tabs().len(), 1);
+}

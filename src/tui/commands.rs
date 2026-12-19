@@ -129,6 +129,8 @@ pub enum Command {
     },
     /// `/jobs`: list background processes and child sessions.
     Jobs,
+    /// `/open <path[:line]>`: open a workspace file in a tab.
+    OpenFile(String),
 }
 
 const GOAL_USAGE: &str = "用法: /goal [--check <COMMAND>] [<text>|clear]";
@@ -413,6 +415,7 @@ pub fn parse(input: &str) -> Result<Command> {
                     .into()
             }),
         "/jobs" => bare(Command::Jobs),
+        "/open" => Ok(Command::OpenFile(text_arg("/open <路径[:行]>")?)),
         "/fork" => Ok(Command::Fork((!arg.is_empty()).then(|| arg.to_owned()))),
         "/btw" if arg.is_empty() => Ok(Command::Btw(BtwCommand::Open)),
         "/btw" if matches!(arg, "clear" | "new") => Ok(Command::Btw(BtwCommand::Clear)),
@@ -571,6 +574,7 @@ impl Command {
                 | Command::Plan
                 | Command::Permissions
                 | Command::Trust(_)
+                | Command::OpenFile(_)
         )
     }
 
@@ -707,6 +711,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "/jobs",
         "查看后台任务、进程与子会话",
         "列出持久任务与本会话的临时进程、子会话。\nEnter 查看持久任务日志，向上滚动暂停，End 继续跟随，s 停止任务，Esc 返回。",
+    ),
+    (
+        "/open",
+        "打开工作区文件 · <路径[:行]>",
+        "在独立标签页中打开工作区 UTF-8 文本文件，支持中文、空格路径与可选 `:行号`。\n按 Esc 返回来源会话，Ctrl+X w 关闭当前文件标签页。",
     ),
     (
         "/todo",
@@ -1134,6 +1143,7 @@ pub fn takes_argument(name: &str) -> bool {
             | "/grill"
             | "/logout"
             | "/name"
+            | "/open"
     )
 }
 

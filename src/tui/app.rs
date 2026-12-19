@@ -8,6 +8,7 @@ use super::{
     cell::{Cell, Detail},
     commands::{self, PaletteAction},
     editor::EditorSnapshot,
+    files::{self, FileDoc, FileReadRequest},
     markdown,
     pictures::Pictures,
     popup::{self, ConfirmKind, Pager, PagerSource, PickerKind, PickerRow, Popup},
@@ -29,6 +30,13 @@ use std::{
     ops::{Deref, DerefMut},
     time::{Duration, Instant},
 };
+
+/// Entry shown in the tab bar, keeping session and file tabs in a single stable order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabEntry {
+    Session(u64),
+    File(u64),
+}
 
 /// The model and the effort a session was given.
 pub type Selection = (Option<String>, Option<String>);
@@ -97,6 +105,12 @@ pub struct App {
     pub link: Link,
     tabs: Vec<Tab>,
     active: usize,
+    /// Open workspace files shown alongside session tabs.
+    pub files: Vec<FileDoc>,
+    /// When `Some`, focus is on the file with this id while `tabs[active]` stays the fallback session.
+    pub active_file: Option<u64>,
+    /// Tab bar order of session and file tabs by stable id.
+    entries: Vec<TabEntry>,
     /// Sessions the board shows that have no tab. They live while it is open.
     peeks: Vec<Tab>,
     next_id: u64,
@@ -190,6 +204,9 @@ impl App {
             link: Link::Connecting,
             tabs: vec![first],
             active: 0,
+            files: Vec::new(),
+            active_file: None,
+            entries: vec![TabEntry::Session(0)],
             peeks: Vec::new(),
             next_id: 1,
             waiting: Vec::new(),
@@ -232,8 +249,29 @@ impl App {
         &self.tabs
     }
 
+    #[cfg(test)]
     pub fn active(&self) -> usize {
         self.active
+    }
+
+    pub fn entries(&self) -> &[TabEntry] {
+        &self.entries
+    }
+
+    pub fn active_entry(&self) -> usize {
+        let target = match self.active_file {
+            Some(id) => TabEntry::File(id),
+            None => TabEntry::Session(self.tabs[self.active].id),
+        };
+        self.entries.iter().position(|e| *e == target).unwrap_or(0)
+    }
+
+    pub fn file(&self, id: u64) -> Option<&FileDoc> {
+        self.files.iter().find(|doc| doc.id == id)
+    }
+
+    pub fn file_mut(&mut self, id: u64) -> Option<&mut FileDoc> {
+        self.files.iter_mut().find(|doc| doc.id == id)
     }
 
     pub(super) fn compact_inline(&self) -> bool {
@@ -374,12 +412,24 @@ impl App {
             && blank.initial.is_none()
             && tab.session.is_some()
         {
+            let old_id = blank.id;
             self.tabs[0] = tab;
             self.active = 0;
+            if let Some(slot) = self
+                .entries
+                .iter_mut()
+                .find(|e| **e == TabEntry::Session(old_id))
+            {
+                *slot = TabEntry::Session(id);
+            } else {
+                self.entries.insert(0, TabEntry::Session(id));
+            }
         } else {
             self.tabs.push(tab);
             self.active = self.tabs.len() - 1;
+            self.entries.push(TabEntry::Session(id));
         }
+        self.active_file = None;
         self.shown();
         id
     }
@@ -388,7 +438,9 @@ impl App {
     fn shown(&mut self) {
         let compact = self.compact_inline();
         let tab = &mut self.tabs[self.active];
-        tab.unseen = None;
+        if self.active_file.is_none() {
+            tab.unseen = None;
+        }
         if !compact {
             tab.printed = 0;
         }
@@ -404,23 +456,207 @@ impl App {
         self.leave();
         self.close_board();
         self.peeks.clear();
-        if index < self.tabs.len() && index != self.active {
+        let left_file = self.active_file.take().is_some();
+        if index < self.tabs.len() && (index != self.active || left_file) {
             self.active = index;
             self.shown();
         }
     }
 
-    fn step(&mut self, forward: bool) {
-        let count = self.tabs.len();
-        self.switch(if forward {
-            (self.active + 1) % count
+    pub fn switch_entry(&mut self, index: usize) {
+        let Some(&entry) = self.entries.get(index) else {
+            return;
+        };
+        match entry {
+            TabEntry::Session(id) => {
+                if let Some(pos) = self.tabs.iter().position(|tab| tab.id == id) {
+                    self.switch(pos);
+                }
+            }
+            TabEntry::File(id) => self.switch_file(id),
+        }
+    }
+
+    pub fn switch_file(&mut self, id: u64) {
+        if !self.files.iter().any(|doc| doc.id == id) {
+            return;
+        }
+        self.leave();
+        self.close_board();
+        self.peeks.clear();
+        if self.active_file != Some(id) {
+            self.active_file = Some(id);
+            self.body = None;
+            if !self.compact_inline() {
+                self.reflow = true;
+            }
+        }
+    }
+
+    pub fn return_from_file(&mut self) {
+        let Some(fid) = self.active_file else {
+            return;
+        };
+        let origin = self.file(fid).and_then(|doc| doc.origin_session);
+        self.active_file = None;
+        if let Some(origin_id) = origin
+            && let Some(pos) = self.tabs.iter().position(|tab| tab.id == origin_id)
+        {
+            self.active = pos;
+        }
+        self.shown();
+    }
+
+    /// Open a workspace file tab, deduplicating by connection, workspace, and normalized path.
+    pub fn open_file(&mut self, raw: &str) -> Effects {
+        let (primary, line, fallback) = files::split_path_line(raw);
+        let workspace = self.cfg.workspace.to_string_lossy().into_owned();
+        let exact_match = fallback
+            .as_deref()
+            .is_some_and(|full| self.workspace_files.iter().any(|f| f == full));
+        let (chosen, line, fallback) = if exact_match {
+            (fallback.unwrap_or(primary), None, None)
         } else {
-            (self.active + count - 1) % count
+            (primary, line, fallback)
+        };
+        let norm = files::normalize_rel(&chosen, &workspace);
+        if norm.is_empty() {
+            self.hint = Some("文件路径不能为空".into());
+            return Vec::new();
+        }
+        let norm_fallback = fallback.map(|fb| files::normalize_rel(&fb, &workspace));
+        let origin_session = Some(self.tabs[self.active].id);
+        let remote = self.cfg.remote.clone();
+        if let Some(existing) = self
+            .files
+            .iter_mut()
+            .find(|doc| doc.matches_key(&remote, &workspace, &norm))
+        {
+            let id = existing.id;
+            existing.origin_session = origin_session;
+            if let Some(line) = line {
+                existing.target_line = Some(line);
+                if existing.state == files::FileState::Ready {
+                    existing.jump_to_line(line);
+                    existing.target_line = None;
+                }
+            }
+            self.switch_file(id);
+            return Vec::new();
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let doc = FileDoc::new(
+            id,
+            remote,
+            workspace.clone(),
+            norm.clone(),
+            line,
+            origin_session,
+        );
+        let epoch = doc.epoch;
+        self.files.push(doc);
+        self.entries.push(TabEntry::File(id));
+        self.switch_file(id);
+        vec![(
+            id,
+            Effect::ReadFile(FileReadRequest {
+                id,
+                epoch,
+                workspace,
+                path: norm,
+                fallback: norm_fallback,
+                if_revision: None,
+            }),
+        )]
+    }
+
+    pub fn finish_file_read(
+        &mut self,
+        id: u64,
+        epoch: u64,
+        result: Result<(String, String, Vec<u8>), String>,
+    ) {
+        let Some(doc) = self.file_mut(id) else {
+            return;
+        };
+        if doc.epoch != epoch {
+            return;
+        }
+        match result {
+            Ok((canon_path, revision, bytes)) => {
+                // Deduplicate again if the daemon canonicalized a symlink/alias to an already open doc.
+                let remote = doc.remote.clone();
+                let workspace = doc.workspace.clone();
+                let target_line = doc.target_line;
+                let origin_session = doc.origin_session;
+                if let Some(dup_id) = self
+                    .files
+                    .iter()
+                    .find(|other| {
+                        other.id != id && other.matches_key(&remote, &workspace, &canon_path)
+                    })
+                    .map(|other| other.id)
+                {
+                    self.files.retain(|d| d.id != id);
+                    self.entries.retain(|e| *e != TabEntry::File(id));
+                    if let Some(dup) = self.file_mut(dup_id) {
+                        dup.origin_session = origin_session;
+                        if let Some(line) = target_line {
+                            if dup.state == files::FileState::Ready {
+                                dup.jump_to_line(line);
+                            } else {
+                                dup.target_line = Some(line);
+                            }
+                        }
+                    }
+                    if self.active_file == Some(id) {
+                        self.active_file = Some(dup_id);
+                    }
+                    return;
+                }
+                if let Some(doc) = self.file_mut(id) {
+                    doc.apply_read(canon_path, revision, &bytes);
+                }
+            }
+            Err(message) => doc.apply_error(message),
+        }
+    }
+
+    fn step(&mut self, forward: bool) {
+        let count = self.entries.len();
+        if count == 0 {
+            return;
+        }
+        let current = self.active_entry();
+        self.switch_entry(if forward {
+            (current + 1) % count
+        } else {
+            (current + count - 1) % count
         });
+    }
+
+    fn close_active_file(&mut self) -> Effects {
+        let Some(fid) = self.active_file.take() else {
+            return Vec::new();
+        };
+        let origin = self.file(fid).and_then(|doc| doc.origin_session);
+        self.files.retain(|doc| doc.id != fid);
+        self.entries.retain(|entry| *entry != TabEntry::File(fid));
+        if let Some(origin_id) = origin
+            && let Some(pos) = self.tabs.iter().position(|tab| tab.id == origin_id)
+        {
+            self.active = pos;
+        }
+        self.shown();
+        Vec::new()
     }
 
     /// The shown tab goes away; its session carries on in the daemon.
     pub fn close(&mut self) -> Effects {
+        if self.active_file.is_some() {
+            return self.close_active_file();
+        }
         self.restore_palette_draft();
         let closed_id = self.tabs[self.active].id;
         let cancel_btw = self.tabs[self.active].btw.pending.is_some();
@@ -435,9 +671,19 @@ impl App {
                 .insert((self.cfg.remote.clone(), session), tab.editor.snapshot());
         }
         self.tabs.remove(self.active);
+        let removed_entry = self
+            .entries
+            .iter()
+            .position(|entry| *entry == TabEntry::Session(closed_id));
+        if let Some(pos) = removed_entry {
+            self.entries.remove(pos);
+        }
         if self.tabs.is_empty() {
             let tab = self.make(None, Default::default(), None);
+            let new_id = tab.id;
             self.tabs.push(tab);
+            let at = removed_entry.unwrap_or(0).min(self.entries.len());
+            self.entries.insert(at, TabEntry::Session(new_id));
         }
         self.active = self.active.min(self.tabs.len() - 1);
         self.shown();
@@ -583,6 +829,7 @@ impl App {
         if key.code == KeyCode::Enter
             && key.modifiers.is_empty()
             && !self.leader
+            && self.active_file.is_none()
             && self.tabs[self.active].popups.is_empty()
             && self.popups.is_empty()
             && self.board.is_none()
@@ -597,6 +844,7 @@ impl App {
         if ctrl
             && key.code == KeyCode::Char('d')
             && self.board.is_none()
+            && self.active_file.is_none()
             && self.popups.is_empty()
             && self.tabs[self.active].popups.is_empty()
             && self.tabs[self.active].editor.text().is_empty()
@@ -691,13 +939,14 @@ impl App {
         let question = key.code == KeyCode::Char('?')
             && !ctrl
             && !key.modifiers.contains(KeyModifiers::ALT)
+            && self.active_file.is_none()
             && self.popups.is_empty()
             && self.editor.text().is_empty();
         if key.code == KeyCode::F(1) || question {
             self.help();
             return Vec::new();
         }
-        if self.cfg.fullscreen && self.popups.is_empty() {
+        if self.cfg.fullscreen && self.popups.is_empty() && self.active_file.is_none() {
             let page = usize::from(self.layout.timeline.height.saturating_sub(1).max(1));
             match key.code {
                 KeyCode::PageUp | KeyCode::PageDown
@@ -738,7 +987,7 @@ impl App {
         if key.modifiers.contains(KeyModifiers::ALT) {
             match key.code {
                 KeyCode::Char(digit @ '1'..='9') => {
-                    self.switch(digit as usize - '1' as usize);
+                    self.switch_entry(digit as usize - '1' as usize);
                     return Vec::new();
                 }
                 KeyCode::Left => {
@@ -753,6 +1002,19 @@ impl App {
                 _ => {}
             }
         }
+        if let Some(fid) = self.active_file
+            && self.popups.is_empty()
+            && self.tabs[self.active].popups.is_empty()
+        {
+            if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+                self.return_from_file();
+                return Vec::new();
+            }
+            if let Some(doc) = self.file_mut(fid) {
+                doc.key(key);
+            }
+            return Vec::new();
+        }
         let effects = self.tabs[self.active].key(key, &mut self.link);
         if !self.cfg.fullscreen && self.jump_cell.is_some() {
             self.popups.push(Popup::Pager(Pager::new(
@@ -765,7 +1027,7 @@ impl App {
 
     pub fn palette_action(&self, name: &str) -> Result<PaletteAction, &'static str> {
         if let Some(&(_, _, action)) = commands::NAV_KEYS.iter().find(|(id, ..)| *id == name) {
-            if matches!(action, PaletteAction::Leader(_)) && self.tabs.len() < 2 {
+            if matches!(action, PaletteAction::Leader(_)) && self.entries.len() < 2 {
                 return Err("没有其他标签页");
             }
             return Ok(action);
@@ -782,9 +1044,10 @@ impl App {
             }
             KeyCode::Char('k') => self.open_palette(),
             KeyCode::Char('w') => return self.close(),
-            KeyCode::Char(digit @ '1'..='9') => self.switch(digit as usize - '1' as usize),
+            KeyCode::Char(digit @ '1'..='9') => self.switch_entry(digit as usize - '1' as usize),
             KeyCode::Char('h') | KeyCode::Left => self.step(false),
             KeyCode::Char('l') | KeyCode::Right => self.step(true),
+            _ if self.active_file.is_some() => {}
             KeyCode::Char('e') => {
                 return vec![(id, Effect::Edit(self.tabs[self.active].editor.expanded()))];
             }
@@ -992,6 +1255,31 @@ impl App {
                 return Vec::new();
             }
         }
+        if let Some(fid) = self.active_file {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    if let Some(doc) = self.file_mut(fid) {
+                        doc.scroll_by(-3);
+                    }
+                    return Vec::new();
+                }
+                MouseEventKind::ScrollDown => {
+                    if let Some(doc) = self.file_mut(fid) {
+                        doc.scroll_by(3);
+                    }
+                    return Vec::new();
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some(&(_, index)) =
+                        self.layout.tabs.iter().find(|(rect, _)| rect.contains(at))
+                    {
+                        self.switch_entry(index);
+                    }
+                    return Vec::new();
+                }
+                _ => return Vec::new(),
+            }
+        }
         match mouse.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 let up = mouse.kind == MouseEventKind::ScrollUp;
@@ -1012,7 +1300,7 @@ impl App {
                 self.drag = None;
                 let tab = self.layout.tabs.iter().find(|(rect, _)| rect.contains(at));
                 if let Some(&(_, index)) = tab {
-                    self.switch(index);
+                    self.switch_entry(index);
                 } else if let Some((_, name)) = self
                     .layout
                     .todo_heads
@@ -1118,6 +1406,7 @@ impl App {
                 },
                 Effect::Close => out.extend(self.close()),
                 Effect::Board => out.extend(self.open_board()),
+                Effect::OpenFile(target) => out.extend(self.open_file(&target)),
                 effect => out.push((id, effect)),
             }
         }
@@ -1785,7 +2074,10 @@ impl App {
             }
             _ => {}
         }
-        let active = self.tabs[self.active].id;
+        let active = self
+            .active_file
+            .is_none()
+            .then(|| self.tabs[self.active].id);
         let Some(tab) = self
             .tabs
             .iter_mut()
@@ -1796,7 +2088,7 @@ impl App {
         };
         let id = tab.id;
         let effects = tab.watch(event);
-        if id == active {
+        if Some(id) == active {
             tab.unseen = None;
         }
         tag(id, effects)
@@ -1914,6 +2206,7 @@ impl App {
 
     pub fn visible_read(&mut self) -> Option<crate::rpc::types::MarkReadParams> {
         if self.pending_read == 0
+            || self.active_file.is_some()
             || self.pictures.preview.is_some()
             || self.board.is_some()
             || !self.popups.is_empty()

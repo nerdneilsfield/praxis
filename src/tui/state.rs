@@ -313,6 +313,10 @@ pub enum Effect {
     Peek(String),
     /// Read the board's rows again.
     Refresh,
+    /// Open a workspace file tab (raw `/open` argument).
+    OpenFile(String),
+    /// Fetch a workspace file over RPC for a file tab.
+    ReadFile(super::files::FileReadRequest),
     Diff(super::diff::Request),
     Quit,
 }
@@ -4443,6 +4447,7 @@ impl Tab {
                 )));
                 vec![Effect::Diff(request)]
             }
+            Command::OpenFile(target) => vec![Effect::OpenFile(target)],
             Command::Revert => {
                 let session = self.session.clone().ok_or("没有活动会话")?;
                 self.plain_result = true;

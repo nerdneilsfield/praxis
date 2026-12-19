@@ -8,14 +8,15 @@ use praxis::{
         PROTOCOL_VERSION, build_id,
         client::RpcClient,
         types::{
-            DecisionAnswerParams, DecisionAnswerResult, InboxQueueParams, InboxQueueResult, Origin,
-            ScheduleListParams, ScheduleListResult, ScheduleRunsParams, ScheduleRunsResult,
-            SessionBlobParams, SessionBlobResult, SessionBtwCancelParams, SessionBtwNotification,
-            SessionBtwParams, SessionBtwResult, SessionCreateParams, SessionCreateResult,
-            SessionHistoryPageParams, SessionHistoryPageResult, SessionHistoryParams,
-            SessionHistoryResult, SessionIdParams, SessionNotification, SessionPendingResult,
-            SessionRunState, SessionsListParams, TrustStatusKind, TurnStartParams, TurnStartResult,
-            WatchNotification, WorkspaceTrustParams, WorkspaceTrustResult,
+            DecisionAnswerParams, DecisionAnswerResult, InboxQueueParams, InboxQueueResult,
+            MAX_FILE_RPC_BYTES, Origin, ScheduleListParams, ScheduleListResult, ScheduleRunsParams,
+            ScheduleRunsResult, SessionBlobParams, SessionBlobResult, SessionBtwCancelParams,
+            SessionBtwNotification, SessionBtwParams, SessionBtwResult, SessionCreateParams,
+            SessionCreateResult, SessionHistoryPageParams, SessionHistoryPageResult,
+            SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionNotification,
+            SessionPendingResult, SessionRunState, SessionsListParams, TrustStatusKind,
+            TurnStartParams, TurnStartResult, WatchNotification, WorkspaceFileReadParams,
+            WorkspaceFileReadResult, WorkspaceTrustParams, WorkspaceTrustResult,
         },
     },
 };
@@ -7742,5 +7743,160 @@ async fn r2_portable_export_preview_cancel_and_import() -> Result<()> {
             .iter()
             .any(|e| { e.kind == "artifact_added" && e.payload["missing"] == json!(true) })
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_file_read_respects_boundaries_and_revision() -> Result<()> {
+    use base64::Engine as _;
+
+    let root = TempDir::new()?;
+    let (ws, state, _cfg, _guard) = setup_gateway_daemon(&root.path, "http://127.0.0.1:9")?;
+    let nested = ws.join("笔记 目录");
+    fs::create_dir_all(&nested)?;
+    let target = nested.join("测试 计划.md");
+    let body = "第一行\n第二行\n";
+    fs::write(&target, body)?;
+
+    let outside = root.path.join("outside.txt");
+    fs::write(&outside, "secret")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, ws.join("escape.txt"))?;
+
+    let big = ws.join("huge.bin");
+    fs::write(&big, vec![b'a'; MAX_FILE_RPC_BYTES + 1])?;
+
+    let sock = daemon::socket_path(&state);
+    let client =
+        RpcClient::connect_unix(&sock, "praxis-f1a", "0.1.0", Some(build_id().into())).await?;
+    let ws_str = ws.display().to_string();
+
+    let before: praxis::rpc::types::SessionsListResult = client
+        .request(
+            "sessions/list",
+            SessionsListParams {
+                workspace: Some(ws_str.clone()),
+                all: None,
+                config: None,
+                origin: None,
+            },
+        )
+        .await?;
+
+    let read: WorkspaceFileReadResult = client
+        .request(
+            "workspace/fileRead",
+            WorkspaceFileReadParams {
+                workspace: ws_str.clone(),
+                path: "./笔记 目录/测试 计划.md".into(),
+                origin: None,
+                if_revision: None,
+            },
+        )
+        .await?;
+    assert!(!read.unchanged);
+    assert_eq!(read.path, "笔记 目录/测试 计划.md");
+    let decoded =
+        base64::engine::general_purpose::STANDARD.decode(read.bytes_base64.expect("file bytes"))?;
+    assert_eq!(std::str::from_utf8(&decoded)?, body);
+
+    let unchanged: WorkspaceFileReadResult = client
+        .request(
+            "workspace/fileRead",
+            WorkspaceFileReadParams {
+                workspace: ws_str.clone(),
+                path: "笔记 目录/测试 计划.md".into(),
+                origin: None,
+                if_revision: Some(read.revision.clone()),
+            },
+        )
+        .await?;
+    assert!(unchanged.unchanged);
+    assert!(unchanged.bytes_base64.is_none());
+    assert_eq!(unchanged.revision, read.revision);
+
+    let err_parent = client
+        .request::<_, WorkspaceFileReadResult>(
+            "workspace/fileRead",
+            WorkspaceFileReadParams {
+                workspace: ws_str.clone(),
+                path: "../outside.txt".into(),
+                origin: None,
+                if_revision: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        praxis::rpc::client::rpc_error_code(&err_parent).as_deref(),
+        Some("denied")
+    );
+
+    #[cfg(unix)]
+    {
+        let err_link = client
+            .request::<_, WorkspaceFileReadResult>(
+                "workspace/fileRead",
+                WorkspaceFileReadParams {
+                    workspace: ws_str.clone(),
+                    path: "escape.txt".into(),
+                    origin: None,
+                    if_revision: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            praxis::rpc::client::rpc_error_code(&err_link).as_deref(),
+            Some("denied")
+        );
+    }
+
+    let err_big = client
+        .request::<_, WorkspaceFileReadResult>(
+            "workspace/fileRead",
+            WorkspaceFileReadParams {
+                workspace: ws_str.clone(),
+                path: "huge.bin".into(),
+                origin: None,
+                if_revision: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        praxis::rpc::client::rpc_error_code(&err_big).as_deref(),
+        Some("limit")
+    );
+
+    let err_missing = client
+        .request::<_, WorkspaceFileReadResult>(
+            "workspace/fileRead",
+            WorkspaceFileReadParams {
+                workspace: ws_str.clone(),
+                path: "missing.md".into(),
+                origin: None,
+                if_revision: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        praxis::rpc::client::rpc_error_code(&err_missing).as_deref(),
+        Some("not_found")
+    );
+
+    let after: praxis::rpc::types::SessionsListResult = client
+        .request(
+            "sessions/list",
+            SessionsListParams {
+                workspace: Some(ws_str),
+                all: None,
+                config: None,
+                origin: None,
+            },
+        )
+        .await?;
+    assert_eq!(before.sessions.len(), after.sessions.len());
     Ok(())
 }

@@ -364,6 +364,14 @@ pub fn document() -> Value {
     add("workspace/complete", p, r);
 
     let p = generator
+        .subschema_for::<types::WorkspaceFileReadParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::WorkspaceFileReadResult>()
+        .to_value();
+    add("workspace/fileRead", p, r);
+
+    let p = generator
         .subschema_for::<types::ConfigShowParams>()
         .to_value();
     add("config/show", p, json!({ "type": "object" }));

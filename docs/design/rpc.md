@@ -123,6 +123,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `workspace/git` | `workspace`、`scope?`、`revision?`、`path?`、`origin?` | `{branch, commit, subject, added, removed}`，需 `read` |
 | `workspace/diff` | `workspace`、`scope?`（`head` \| `staged` \| `unstaged` \| `untracked` \| `commit`）、`revision?`、`path?`、`origin?` | `{branch, base, target, files, remaining_bytes, diff, status}`（`status` 取 `"changes"`、`"clean"`、`"empty_repository"`、`"not_repository"`），需 `read` |
 | `workspace/complete` | `workspace`、`prefix`、`recursive?`、`origin?` | `{entries: [...]}`，需 `read`；带 `origin` 时禁止绝对路径，目录不存在或解析到工作区外时都返回空列表 |
+| `workspace/fileRead` | `workspace`、`path`、`if_revision?`、`origin?` | `{path, revision, bytes_base64}` 或 `{path, revision, unchanged: true}`（`revision` 为原始字节 SHA-256 十六进制），需 `read`；仅接受工作区内规范解析后的普通文件，拒绝 `..`、绝对路径与越界符号链接，单次上限 `MAX_FILE_RPC_BYTES`（6 MiB，超限返回 `limit`） |
 | `config/show` | `workspace?`、`config?`、`sources?`、`state_dir_cli?`、`env?`、`origin?` | `{fields, report}`，兼容 `praxis config show --json` |
 | `skills/list` | `workspace?`、`config?`、`origin?` | 与 `praxis skills --json` 相同 |
 | `mcp/list` | `workspace?`、`config?`、`origin?` | 与 `praxis mcp --json` 相同 |
