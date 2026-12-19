@@ -586,8 +586,9 @@ fn escaped(text: &str) -> String {
 fn diagram_lines(source: &str, width: usize) -> Result<Vec<Line<'static>>, String> {
     // Fit the viewport around the drawing. Constraining node layout can
     // overlap long labels and lose the right side of a branch.
+    let gap = if width < 60 { 1 } else { 2 };
     let options = mermaid_text::RenderOptions {
-        gaps_override: Some((2, 2)),
+        gaps_override: Some((gap, gap)),
         ..Default::default()
     };
     let art = mermaid_text::render_with_options(source, &options).map_err(|e| e.to_string())?;
@@ -1320,6 +1321,33 @@ mod tests {
         );
         let narrow = text(markdown, 12);
         assert!(narrow.contains("展开") && !narrow.contains("A[Start]"));
+    }
+
+    #[test]
+    fn mermaid_text_layout_keeps_flow_and_sequence_content_on_narrow_width() {
+        let flow = super::diagram_lines(
+            "flowchart LR\n  A[输入] --> B{检查}\n  B -->|是| C[输出]\n  B -->|否| D[重试]",
+            40,
+        )
+        .unwrap();
+        let flow_text = flow
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(flow_text.contains("输入") && flow_text.contains("检查"));
+
+        let sequence = super::diagram_lines(
+            "sequenceDiagram\n  participant U as 用户\n  participant P as Praxis\n  U->>P: 发送\n  P-->>U: 回复",
+            40,
+        )
+        .unwrap();
+        let sequence_text = sequence
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(sequence_text.contains("用户") && sequence_text.contains("发送"));
     }
 
     #[test]
