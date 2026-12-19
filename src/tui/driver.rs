@@ -940,6 +940,14 @@ impl Driver {
                     {
                         if doc.editing {
                             doc.paste_edit(&text);
+                        } else if doc.table_editing() {
+                            match doc.table_paste_cell(&text) {
+                                Ok(()) => {
+                                    self.app.hint =
+                                        Some("已粘贴到当前单元格（Enter 提交，Esc 取消）".into());
+                                }
+                                Err(err) => self.app.hint = Some(err),
+                            }
                         } else if doc.mode == super::files::ViewMode::Table {
                             match doc.table_paste_tsv(&text) {
                                 Ok(()) => {

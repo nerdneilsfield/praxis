@@ -9421,3 +9421,151 @@ fn f4b_multiselect_tsv_paste_structure_freeze_widths_and_f4a_fixes() {
     assert_eq!(reparsed.rows.len(), n0 + 1);
     assert_eq!(reparsed.max_cols, c0 + 1);
 }
+
+#[test]
+fn f4b_review_fixes_mouse_commit_cell_paste_and_blank_tsv_row() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    let mut term = Terminal::new(TestBackend::new(80, 16)).unwrap();
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    let raw = "c1,c2\na1,b1\na2,b2\na3,b3\na4,b4\n";
+    let eff = app.open_file("fix.csv");
+    let (fid, req) = match eff.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        fid,
+        req.epoch,
+        req.base_edit_gen,
+        Ok(("fix.csv".into(), "r1".into(), raw.as_bytes().to_vec())),
+    );
+    term.draw(|f| view::fullscreen(&mut app, f)).unwrap();
+
+    // 1. P1: Editing A2 then clicking B2 commits A2 first and leaves B2 untouched.
+    let (b2_x, b2_y) = {
+        let t = app.file(fid).unwrap().table.as_ref().unwrap();
+        let (_, x0, _) = t.last_cols.iter().find(|&&(c, _, _)| c == 1).unwrap();
+        (*x0, t.last_rect.y + 2)
+    };
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Char('9'), KeyModifiers::NONE));
+    assert!(app.file(fid).unwrap().table_editing());
+    app.mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: b2_x,
+        row: b2_y,
+        modifiers: KeyModifiers::NONE,
+    });
+    {
+        let t = app.file(fid).unwrap().table.as_ref().unwrap();
+        assert!(t.cell_edit.is_none());
+        assert_eq!(t.cursor, (1, 1));
+        assert_eq!(t.rows[1], vec!["a9", "b1"]);
+    }
+    // Pressing Enter/Ctrl+S now must NOT write A2's text into B2.
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        app.file(fid).unwrap().table.as_ref().unwrap().rows[1],
+        vec!["a9", "b1"]
+    );
+
+    // 1b. P1: Editing B2 then mouse wheel ScrollDown commits B2 first, leaving target row untouched.
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Char('8'), KeyModifiers::NONE));
+    app.mouse(MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column: b2_x,
+        row: b2_y,
+        modifiers: KeyModifiers::NONE,
+    });
+    {
+        let t = app.file(fid).unwrap().table.as_ref().unwrap();
+        assert!(t.cell_edit.is_none());
+        assert_eq!(t.cursor, (4, 1));
+        assert_eq!(t.rows[1][1], "b8");
+        assert_eq!(t.rows[4][1], "b4");
+    }
+
+    // 2. P1: Paste while editing a cell stays inside `cell_edit` (Tab/newline included),
+    //    never alters neighbor cells, Esc cancels cleanly, Enter commits verbatim.
+    app.key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        app.file_mut(fid)
+            .unwrap()
+            .table_paste_tsv("X\tY\nZ\tW")
+            .is_err()
+    );
+    app.file_mut(fid)
+        .unwrap()
+        .table_paste_cell("\tmid\nline2")
+        .unwrap();
+    // Esc discards pasted text without touching current or neighbor cells.
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(
+        app.file(fid).unwrap().table.as_ref().unwrap().rows[1],
+        vec!["a9", "b8"]
+    );
+    // Enter -> paste -> Enter commits Tab & newline inside A2 only (B2 and A3 untouched).
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.file_mut(fid)
+        .unwrap()
+        .table_paste_cell("\tX\nY")
+        .unwrap();
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        app.file(fid).unwrap().table.as_ref().unwrap().rows[1],
+        vec!["a9\tX\nY", "b8"]
+    );
+    assert_eq!(
+        app.file(fid).unwrap().table.as_ref().unwrap().rows[2],
+        vec!["a2", "b2"]
+    );
+
+    // 3. P2: Single-column Excel paste `甲\n\n乙` preserves blank middle row across 3 rows.
+    let eff_p = app.open_file("paste.csv");
+    let (pid, preq) = match eff_p.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        pid,
+        preq.epoch,
+        preq.base_edit_gen,
+        Ok((
+            "paste.csv".into(),
+            "p1".into(),
+            b"v\nr1\nr2\nr3\nr4\n".to_vec(),
+        )),
+    );
+    app.file_mut(pid)
+        .unwrap()
+        .table_paste_tsv("甲\n\n乙")
+        .unwrap();
+    let rows = &app.file(pid).unwrap().table.as_ref().unwrap().rows;
+    assert_eq!(rows[1], vec!["甲"]);
+    assert_eq!(
+        rows[2],
+        vec![""],
+        "blank line must clear row 2 instead of being skipped"
+    );
+    assert_eq!(rows[3], vec!["乙"]);
+    assert_eq!(rows[4], vec!["r4"]);
+
+    // Trailing newline after `甲\n\n乙\n` must NOT create a 4th row; quoted multiline blank line stays inside field.
+    app.file_mut(pid).unwrap().undo_edit();
+    app.file_mut(pid)
+        .unwrap()
+        .table_paste_tsv("\"p1\n\np2\"\n\n乙\n")
+        .unwrap();
+    let rows = &app.file(pid).unwrap().table.as_ref().unwrap().rows;
+    assert_eq!(rows[1], vec!["p1\n\np2"]);
+    assert_eq!(rows[2], vec![""]);
+    assert_eq!(rows[3], vec!["乙"]);
+    assert_eq!(rows[4], vec!["r4"]);
+}

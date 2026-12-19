@@ -3098,6 +3098,12 @@ impl App {
                 MouseEventKind::ScrollUp => {
                     if let Some(doc) = self.file_mut(fid) {
                         if is_table {
+                            if doc.table_editing()
+                                && let Err(err) = doc.commit_table_edit()
+                            {
+                                self.hint = Some(err);
+                                return Vec::new();
+                            }
                             if let Some(t) = doc.table.as_mut() {
                                 t.cursor.0 = t
                                     .cursor
@@ -3116,6 +3122,12 @@ impl App {
                 MouseEventKind::ScrollDown => {
                     if let Some(doc) = self.file_mut(fid) {
                         if is_table {
+                            if doc.table_editing()
+                                && let Err(err) = doc.commit_table_edit()
+                            {
+                                self.hint = Some(err);
+                                return Vec::new();
+                            }
                             if let Some(t) = doc.table.as_mut() {
                                 t.cursor.0 = t
                                     .cursor
@@ -3134,10 +3146,16 @@ impl App {
                     return Vec::new();
                 }
                 MouseEventKind::Drag(MouseButton::Left) if is_table => {
-                    if let Some(doc) = self.file_mut(fid)
-                        && let Some(t) = doc.table.as_mut()
-                    {
-                        t.mouse_drag(at.x, at.y);
+                    if let Some(doc) = self.file_mut(fid) {
+                        if doc.table_editing()
+                            && let Err(err) = doc.commit_table_edit()
+                        {
+                            self.hint = Some(err);
+                            return Vec::new();
+                        }
+                        if let Some(t) = doc.table.as_mut() {
+                            t.mouse_drag(at.x, at.y);
+                        }
                     }
                     return Vec::new();
                 }
@@ -3149,11 +3167,20 @@ impl App {
                     } else if self.layout.file_pane.width > 0 && self.layout.timeline.contains(at) {
                         self.active_file = None;
                         self.tabs[self.active].unseen = None;
-                    } else if is_table
-                        && let Some(doc) = self.file_mut(fid)
-                        && let Some(t) = doc.table.as_mut()
-                    {
-                        t.mouse_down(at.x, at.y);
+                    } else if is_table && let Some(doc) = self.file_mut(fid) {
+                        let same_cell = doc.table.as_ref().is_some_and(|t| {
+                            t.hit_test(at.x, at.y) == Some((Some(t.cursor.0), Some(t.cursor.1)))
+                        });
+                        if !same_cell
+                            && doc.table_editing()
+                            && let Err(err) = doc.commit_table_edit()
+                        {
+                            self.hint = Some(err);
+                            return Vec::new();
+                        }
+                        if let Some(t) = doc.table.as_mut() {
+                            t.mouse_down(at.x, at.y);
+                        }
                     }
                     return Vec::new();
                 }

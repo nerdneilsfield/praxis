@@ -359,24 +359,35 @@ impl TableData {
     }
 
     /// Paste a TSV rectangle starting at `self.cursor` atomically using the `csv` crate.
-    /// Rejects out-of-range pastes without making any partial edits.
+    /// Rejects out-of-range pastes without making any partial edits, and preserves empty
+    /// lines (e.g. single-column Excel paste `甲\n\n乙`) while honoring quoted newlines.
     pub fn paste_tsv(&mut self, raw: &str) -> Result<String, String> {
         if raw.is_empty() || self.rows.is_empty() {
             return Err("粘贴内容为空或表格为空".into());
         }
         check_unclosed_quote_bytes(raw.as_bytes(), b'\t')?;
-        let mut reader = csv::ReaderBuilder::new()
-            .delimiter(b'\t')
-            .has_headers(false)
-            .flexible(true)
-            .quoting(true)
-            .from_reader(raw.as_bytes());
         let mut parsed: Vec<Vec<String>> = Vec::new();
         let mut paste_cols = 0usize;
-        for rec in reader.records() {
-            let rec = rec.map_err(|e| format!("TSV 粘贴解析失败: {e}"))?;
-            paste_cols = paste_cols.max(rec.len());
-            parsed.push(rec.iter().map(str::to_owned).collect());
+        for rec_bytes in split_tsv_records(raw.as_bytes()) {
+            let row = if rec_bytes.is_empty() {
+                vec![String::new()]
+            } else {
+                let mut reader = csv::ReaderBuilder::new()
+                    .delimiter(b'\t')
+                    .has_headers(false)
+                    .flexible(true)
+                    .quoting(true)
+                    .from_reader(rec_bytes);
+                let Some(rec) = reader.records().next() else {
+                    parsed.push(vec![String::new()]);
+                    paste_cols = paste_cols.max(1);
+                    continue;
+                };
+                let rec = rec.map_err(|e| format!("TSV 粘贴解析失败: {e}"))?;
+                rec.iter().map(str::to_owned).collect()
+            };
+            paste_cols = paste_cols.max(row.len());
+            parsed.push(row);
         }
         if parsed.is_empty() {
             return Err("粘贴内容为空".into());
@@ -726,6 +737,9 @@ impl TableData {
     }
 
     pub fn mouse_down(&mut self, col: u16, row: u16) {
+        if self.cell_edit.is_some() {
+            return;
+        }
         let Some((r_opt, c_opt)) = self.hit_test(col, row) else {
             return;
         };
@@ -749,6 +763,9 @@ impl TableData {
     }
 
     pub fn mouse_drag(&mut self, col: u16, row: u16) {
+        if self.cell_edit.is_some() {
+            return;
+        }
         if let Some((Some(ri), Some(ci))) = self.hit_test(col, row) {
             if self.anchor.is_none() {
                 self.anchor = Some(self.cursor);
@@ -872,6 +889,54 @@ impl TableData {
         self.ensure_cursor_visible();
         Ok(None)
     }
+}
+
+fn split_tsv_records(bytes: &[u8]) -> Vec<&[u8]> {
+    let mut records = Vec::new();
+    let mut in_quote = false;
+    let mut at_field_start = true;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quote {
+            if b == b'"' {
+                if bytes.get(i + 1) == Some(&b'"') {
+                    i += 2;
+                    continue;
+                }
+                in_quote = false;
+            }
+        } else if b == b'"' && at_field_start {
+            in_quote = true;
+            at_field_start = false;
+        } else if b == b'\t' {
+            at_field_start = true;
+        } else if b == b'\n' {
+            let end = if i > start && bytes[i - 1] == b'\r' {
+                i - 1
+            } else {
+                i
+            };
+            records.push(&bytes[start..end]);
+            start = i + 1;
+            at_field_start = true;
+        } else if b == b'\r' {
+            // Standalone CR outside quotes (old Mac paste) acts as record separator when not CRLF.
+            if bytes.get(i + 1) != Some(&b'\n') {
+                records.push(&bytes[start..i]);
+                start = i + 1;
+                at_field_start = true;
+            }
+        } else {
+            at_field_start = false;
+        }
+        i += 1;
+    }
+    if start < bytes.len() {
+        records.push(&bytes[start..]);
+    }
+    records
 }
 
 fn detect_record_crlf(bytes: &[u8], delimiter: u8) -> bool {

@@ -826,9 +826,26 @@ impl FileDoc {
         table.copy_selection_tsv()
     }
 
+    pub fn table_paste_cell(&mut self, raw: &str) -> Result<(), String> {
+        if self.artifact_id.is_some() {
+            return Err("归档产物为只读，不能编辑".into());
+        }
+        let Some(table) = self.table.as_mut() else {
+            return Err("当前不是表格视图".into());
+        };
+        let Some(buf) = table.cell_edit.as_mut() else {
+            return Err("当前未在编辑单元格".into());
+        };
+        buf.push_str(&raw.replace("\r\n", "\n").replace('\r', "\n"));
+        Ok(())
+    }
+
     pub fn table_paste_tsv(&mut self, raw: &str) -> Result<(), String> {
         if self.artifact_id.is_some() {
             return Err("归档产物为只读，不能编辑".into());
+        }
+        if self.table_editing() {
+            return Err("正在编辑单元格，不能执行区域粘贴".into());
         }
         let Some(table) = self.table.as_mut() else {
             return Err("当前不是表格视图".into());
