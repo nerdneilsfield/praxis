@@ -8,7 +8,7 @@
 use super::{chart_svg, latex_image};
 use crate::{Result, images::ImageRef};
 use image::DynamicImage;
-use mermaid_to_svg::{MermaidTheme, render_mermaid_to_svg};
+use mermaid_to_svg::render_mermaid_to_svg;
 use resvg::{tiny_skia, usvg};
 use sha2::{Digest, Sha256};
 use std::{
@@ -85,30 +85,6 @@ pub(super) fn render_key(kind: &str, source: &str, dark: bool) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-fn mermaid_theme(dark: bool) -> MermaidTheme {
-    if dark {
-        let mut t = MermaidTheme::dark();
-        t.background = "#202630".into();
-        t.node_fill = "#283241".into();
-        t.node_stroke = "#70D8DC".into();
-        t.text_color = "#E3E8EF".into();
-        t.edge_color = "#A9B5C7".into();
-        t.subgraph_fill = "#192029".into();
-        t.subgraph_stroke = "#475569".into();
-        t
-    } else {
-        let mut t = MermaidTheme::light();
-        t.background = "#EEF2F6".into();
-        t.node_fill = "#FFFFFF".into();
-        t.node_stroke = "#006873".into();
-        t.text_color = "#202832".into();
-        t.edge_color = "#4B5563".into();
-        t.subgraph_fill = "#E2F1F2".into();
-        t.subgraph_stroke = "#7A8B99".into();
-        t
-    }
-}
-
 fn chart_has_bar_in_xychart(source: &str) -> bool {
     let trimmed = source.trim_start();
     trimmed.starts_with("xychart-beta")
@@ -137,7 +113,7 @@ pub(super) fn render_svg(
         {
             return Ok(svg);
         }
-        let theme = mermaid_theme(dark);
+        let theme = super::diagram::mermaid_theme(dark);
         render_mermaid_to_svg(source, Some(&theme)).map_err(|e| e.to_string())
     }));
     let svg = match result {

@@ -22,6 +22,7 @@ mod cell;
 mod chart;
 mod chart_svg;
 mod commands;
+mod diagram;
 mod diff;
 mod driver;
 mod editor;

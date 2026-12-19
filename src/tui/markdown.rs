@@ -942,7 +942,7 @@ impl Diagram {
             return "Vega-Lite".into();
         }
         let mut title = "Mermaid".to_owned();
-        if let Ok(kind) = mermaid_text::detect::detect(&self.source) {
+        if let Some(kind) = super::diagram::detect_mermaid(&self.source) {
             title.push_str(&format!(" · {kind:?}"));
         }
         if let Some(label) = self.source.lines().find_map(|line| {

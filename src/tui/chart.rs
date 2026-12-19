@@ -40,16 +40,19 @@ pub(super) enum Orientation {
     Horizontal,
 }
 
+#[derive(Clone)]
 pub(super) struct LineSeries {
     pub(super) name: String,
     pub(super) data: Vec<(f64, f64)>,
 }
 
+#[derive(Clone)]
 pub(super) struct BarData {
     pub(super) label: String,
     pub(super) values: Vec<f64>,
 }
 
+#[derive(Clone)]
 pub(super) enum Chart {
     Pie(Vec<(String, f64)>),
     Lines {
@@ -97,7 +100,7 @@ pub fn render(info: &str, source: &str, width: usize) -> Option<Vec<Line<'static
     };
     let area = Rect::new(0, 0, width, height);
     let mut buffer = Buffer::empty(area);
-    draw(chart, area, &mut buffer);
+    draw(chart.clone(), area, &mut buffer);
     let mut lines = Vec::new();
     if let Some(title) = title {
         lines.push(Line::styled(
@@ -105,8 +108,105 @@ pub fn render(info: &str, source: &str, width: usize) -> Option<Vec<Line<'static
             Style::new().add_modifier(Modifier::BOLD),
         ));
     }
+    lines.extend(summary_lines(&chart, usize::from(width)));
     lines.extend(read_back(&buffer));
     Some(lines)
+}
+
+fn summary_lines(chart: &Chart, width: usize) -> Vec<Line<'static>> {
+    let text = match chart {
+        Chart::Pie(slices) => {
+            let legend = slices
+                .iter()
+                .take(4)
+                .map(|(name, value)| format!("{name} {}", compact_number(*value)))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            if slices.len() > 4 {
+                format!("图例 {legend} · +{} 项", slices.len() - 4)
+            } else {
+                format!("图例 {legend}")
+            }
+        }
+        Chart::Lines {
+            series, y_bounds, ..
+        } => {
+            let names = series
+                .iter()
+                .map(|series| series.name.as_str())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let range = y_bounds
+                .map(|(min, max)| {
+                    format!(" · 值域 {}–{}", compact_number(min), compact_number(max))
+                })
+                .unwrap_or_default();
+            format!("图例 {names}{range}")
+        }
+        Chart::Bars { names, groups, .. } => {
+            let peak = groups
+                .iter()
+                .flat_map(|group| group.values.iter().map(move |value| (&group.label, *value)))
+                .max_by(|(_, a), (_, b)| a.total_cmp(b));
+            let peak = peak
+                .map(|(label, value)| format!(" · 峰值 {label} {}", compact_number(value)))
+                .unwrap_or_default();
+            format!("图例 {}{peak}", names.join(" · "))
+        }
+        Chart::Heat { rows, cols, .. } => format!("{}×{} 数据", rows.len(), cols.len()),
+        Chart::Hist(values) => {
+            let (min, max) = match values.iter().fold(None, |range, value| match range {
+                None => Some((*value, *value)),
+                Some((min, max)) => Some((min.min(*value), max.max(*value))),
+            }) {
+                Some(range) => range,
+                None => return vec![Line::styled("空数据", Style::default().fg(Color::DarkGray))],
+            };
+            format!(
+                "{} 个值 · 值域 {}–{}",
+                values.len(),
+                compact_number(min),
+                compact_number(max)
+            )
+        }
+    };
+    vec![Line::styled(
+        truncate_summary(&text, width),
+        Style::default().fg(Color::DarkGray),
+    )]
+}
+
+fn compact_number(value: f64) -> String {
+    if value.abs() >= 1_000_000_000.0 {
+        format!("{:.1}B", value / 1_000_000_000.0)
+    } else if value.abs() >= 1_000_000.0 {
+        format!("{:.1}M", value / 1_000_000.0)
+    } else if value.abs() >= 1_000.0 {
+        format!("{:.1}K", value / 1_000.0)
+    } else if value.fract() == 0.0 {
+        format!("{value:.0}")
+    } else {
+        format!("{value:.2}")
+    }
+}
+
+fn truncate_summary(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_owned();
+    }
+    let max = width.saturating_sub(1);
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1);
+        if used + cw > max {
+            break;
+        }
+        used += cw;
+        out.push(ch);
+    }
+    out.push('…');
+    out
 }
 
 fn draw(chart: Chart, area: Rect, buffer: &mut Buffer) {
@@ -682,6 +782,31 @@ mod tests {
             .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
             .collect();
         assert!(rows.iter().any(|r| r.contains("苹果")), "{rows:#?}");
+    }
+
+    #[test]
+    fn chart_has_compact_legend_and_numeric_summary() {
+        let lines = render(
+            "vega-lite",
+            r#"{"data":{"values":[{"kind":"训练","value":1200},{"kind":"验证","value":2400000}]},
+            "mark":"bar","title":"损失","encoding":{"x":{"field":"kind","type":"nominal"},"y":{"field":"value","type":"quantitative"}}}"#,
+            42,
+        )
+        .unwrap();
+        let text = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("图例"));
+        assert!(text.contains("峰值"));
+        assert!(text.contains("2.4M"));
+        assert!(lines.iter().all(|line| line.width() <= 42));
     }
 
     #[test]
