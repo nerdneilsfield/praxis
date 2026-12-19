@@ -3286,13 +3286,8 @@ fn serve_local_session(
                     return Ok(vec![crate::worktree::details(&history.state, &session)?]);
                 }
                 if let Some(view) = view {
-                    return history::recap::read(
-                        &history::open_state(&history.state)?,
-                        &session,
-                        &view,
-                        before,
-                        limit,
-                    );
+                    let db = history::open_state(&history.state)?;
+                    return history::recap::read(&db, &session, &view, before, limit);
                 }
                 peer_history(
                     &history.state,
@@ -3318,15 +3313,9 @@ fn serve_local_session(
         Request::SessionStatus { session } => {
             let result = agents.status(&history.state, &session).and_then(|mut row| {
                 if row["status"] == "running" {
+                    let db = history::open_state(&history.state)?;
                     let mut events = crate::history::peer_events(
-                        &history::open_state(&history.state)?,
-                        &session,
-                        None,
-                        None,
-                        1,
-                        false,
-                        None,
-                        None,
+                        &db, &session, None, None, 1, false, None, None,
                     )?;
                     if let Some(event) = events.pop() {
                         let mut progress = json!({"phase": event.kind});

@@ -11,9 +11,11 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     fs::{self, File},
+    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
 };
 
 /// Serializes the lifecycle events of every session: one is persisted and
@@ -161,7 +163,7 @@ impl ProcessEmitter {
 }
 
 pub(crate) struct History {
-    pub db: Connection,
+    pub db: PooledConnection,
     pub workspace: PathBuf,
     pub state: PathBuf,
     pub(crate) session: String,
@@ -182,6 +184,168 @@ pub(crate) struct History {
 
 /// Serializes SQLite schema creation/migration inside this process.
 static MIGRATE: Mutex<()> = Mutex::new(());
+
+const SCHEMA_VERSION: i64 = 20;
+const MAX_POOLED_DBS: usize = 16;
+const MAX_IDLE_PER_DB: usize = 8;
+const MAX_MIGRATED_KEYS: usize = 128;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DbKey {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+fn file_id(meta: &fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(not(unix))]
+fn file_id(_meta: &fs::Metadata) -> (u64, u64) {
+    (0, 0)
+}
+
+fn db_key(path: &Path) -> Option<DbKey> {
+    let meta = fs::metadata(path).ok()?;
+    let (dev, ino) = file_id(&meta);
+    Some(DbKey {
+        path: path.to_path_buf(),
+        dev,
+        ino,
+    })
+}
+
+struct DbPool {
+    /// Ordered from least-recently-used (front) to most-recently-used (back).
+    entries: Vec<(DbKey, Vec<Connection>)>,
+}
+
+impl DbPool {
+    fn take(&mut self, key: &DbKey) -> (Option<Connection>, Vec<Connection>) {
+        let mut evicted = Vec::new();
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == key) {
+            let last = self.entries.len() - 1;
+            if pos != last {
+                let entry = self.entries.remove(pos);
+                self.entries.push(entry);
+            }
+            let conn = self.entries.last_mut().and_then(|(_, conns)| conns.pop());
+            return (conn, evicted);
+        }
+        // Close idle connections left over from a deleted/replaced file at the same path.
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries[i].0.path == key.path {
+                evicted.extend(self.entries.remove(i).1);
+            } else {
+                i += 1;
+            }
+        }
+        (None, evicted)
+    }
+
+    fn put(&mut self, key: DbKey, conn: Connection) -> Vec<Connection> {
+        let mut evicted = Vec::new();
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            let last = self.entries.len() - 1;
+            if pos != last {
+                let entry = self.entries.remove(pos);
+                self.entries.push(entry);
+            }
+            let conns = &mut self.entries.last_mut().unwrap().1;
+            if conns.len() < MAX_IDLE_PER_DB {
+                conns.push(conn);
+            } else {
+                evicted.push(conn);
+            }
+            return evicted;
+        }
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries[i].0.path == key.path {
+                evicted.extend(self.entries.remove(i).1);
+            } else {
+                i += 1;
+            }
+        }
+        while self.entries.len() >= MAX_POOLED_DBS {
+            evicted.extend(self.entries.remove(0).1);
+        }
+        self.entries.push((key, vec![conn]));
+        evicted
+    }
+}
+
+static POOL: LazyLock<Mutex<DbPool>> = LazyLock::new(|| {
+    Mutex::new(DbPool {
+        entries: Vec::new(),
+    })
+});
+
+static MIGRATED: LazyLock<Mutex<HashSet<DbKey>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn is_migrated(key: &DbKey) -> bool {
+    MIGRATED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(key)
+}
+
+fn mark_migrated(key: DbKey) {
+    let mut migrated = MIGRATED.lock().unwrap_or_else(|e| e.into_inner());
+    if migrated.len() >= MAX_MIGRATED_KEYS {
+        migrated.clear();
+    }
+    migrated.insert(key);
+}
+
+/// A pooled SQLite connection returned to the process-wide pool on drop.
+pub(crate) struct PooledConnection {
+    key: Option<DbKey>,
+    conn: Option<Connection>,
+}
+
+impl Deref for PooledConnection {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        self.conn
+            .as_ref()
+            .expect("pooled connection already dropped")
+    }
+}
+
+impl DerefMut for PooledConnection {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.conn
+            .as_mut()
+            .expect("pooled connection already dropped")
+    }
+}
+
+impl Drop for PooledConnection {
+    fn drop(&mut self) {
+        let Some(conn) = self.conn.take() else {
+            return;
+        };
+        if !conn.is_autocommit()
+            && (conn.execute_batch("ROLLBACK").is_err() || !conn.is_autocommit())
+        {
+            return;
+        }
+        let Some(key) = self.key.take() else {
+            return;
+        };
+        let evicted = POOL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .put(key, conn);
+        drop(evicted);
+    }
+}
 
 fn project_key(workspace: &Path) -> Result<String> {
     Ok(crate::config::project_root(workspace)?
@@ -213,7 +377,7 @@ fn backfill_projects(db: &Connection) -> Result<()> {
 }
 
 /// Schema steps in order: the first creates version 3, each later one adds one.
-const MIGRATIONS: [&str; 17] = [
+const MIGRATIONS: [&str; 18] = [
     include_str!("../migrations/001.sql"),
     include_str!("../migrations/002.sql"),
     include_str!("../migrations/003.sql"),
@@ -231,12 +395,23 @@ const MIGRATIONS: [&str; 17] = [
     include_str!("../migrations/015.sql"),
     include_str!("../migrations/016.sql"),
     include_str!("../migrations/017.sql"),
+    include_str!("../migrations/018.sql"),
 ];
 
-pub(crate) fn connect(state: &Path) -> Result<Connection> {
-    let mut db = Connection::open(state.join("history.db"))?;
+fn open_configured(db_path: &Path) -> Result<Connection> {
+    let db = Connection::open(db_path)?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
-    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != 19 {
+    db.execute_batch(
+        "PRAGMA synchronous = NORMAL;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -16000;
+         PRAGMA mmap_size = 268435456;",
+    )?;
+    Ok(db)
+}
+
+fn ensure_migrated(db: &mut Connection) -> Result<()> {
+    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != SCHEMA_VERSION {
         let _guard = MIGRATE.lock().unwrap_or_else(|e| e.into_inner());
         // WAL cannot be turned on inside a transaction.
         db.execute_batch("PRAGMA journal_mode=WAL")?;
@@ -246,16 +421,68 @@ pub(crate) fn connect(state: &Path) -> Result<Connection> {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let step = match tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
                 0 => 0,
-                v @ 3..=18 => v - 2,
-                19 => break,
+                v @ 3..=19 => v - 2,
+                SCHEMA_VERSION => break,
                 v => return Err(format!("unsupported history schema {v}").into()),
             };
             tx.execute_batch(MIGRATIONS[step as usize])?;
             tx.commit()?;
         }
     }
-    backfill_projects(&db)?;
-    Ok(db)
+    backfill_projects(db)?;
+    Ok(())
+}
+
+pub(crate) fn connect(state: &Path) -> Result<PooledConnection> {
+    let raw_path = state.join("history.db");
+    let mut key = db_key(&raw_path);
+    if let Some(k) = &key {
+        let (pooled, evicted) = POOL.lock().unwrap_or_else(|e| e.into_inner()).take(k);
+        drop(evicted);
+        if let Some(mut db) = pooled {
+            if !is_migrated(k) {
+                ensure_migrated(&mut db)?;
+                mark_migrated(k.clone());
+            }
+            return Ok(PooledConnection {
+                key: Some(k.clone()),
+                conn: Some(db),
+            });
+        }
+    }
+    let db_path = raw_path.canonicalize().unwrap_or(raw_path);
+    if let Some(k) = db_key(&db_path)
+        && key.as_ref() != Some(&k)
+    {
+        let (pooled, evicted) = POOL.lock().unwrap_or_else(|e| e.into_inner()).take(&k);
+        drop(evicted);
+        if let Some(mut db) = pooled {
+            if !is_migrated(&k) {
+                ensure_migrated(&mut db)?;
+                mark_migrated(k.clone());
+            }
+            return Ok(PooledConnection {
+                key: Some(k),
+                conn: Some(db),
+            });
+        }
+        key = Some(k);
+    }
+    let mut db = open_configured(&db_path)?;
+    if key.is_none() {
+        let resolved = db_path.canonicalize().unwrap_or_else(|_| db_path.clone());
+        key = db_key(&resolved);
+    }
+    if !key.as_ref().is_some_and(is_migrated) {
+        ensure_migrated(&mut db)?;
+        if let Some(k) = &key {
+            mark_migrated(k.clone());
+        }
+    }
+    Ok(PooledConnection {
+        key,
+        conn: Some(db),
+    })
 }
 
 /// The time an event is written: RFC 3339 local time to the second.
@@ -623,8 +850,7 @@ pub fn pending_inbox(state: &Path, session: &str) -> Result<Vec<InboxEntry>> {
              WHERE session_id=?1
                AND kind IN ('user_message','inbox_dismissed')
                AND json_extract(payload,'$.source_seq') IS NOT NULL
-           )
-         ORDER BY COALESCE(CAST(json_extract(payload,'$.order_seq') AS INTEGER), seq), seq",
+           )",
         params![session],
     )?;
     let order: Option<String> = db
@@ -842,11 +1068,8 @@ pub(crate) fn read_page(
 }
 
 pub fn require_workspace(workspace: &Path, state: &Path, id: &str) -> Result<()> {
-    check_workspace(
-        &connect(&state.canonicalize()?)?,
-        &workspace.canonicalize()?,
-        id,
-    )
+    let db = connect(&state.canonicalize()?)?;
+    check_workspace(&db, &workspace.canonicalize()?, id)
 }
 
 fn check_workspace(db: &rusqlite::Connection, workspace: &Path, id: &str) -> Result<()> {
@@ -1102,7 +1325,7 @@ pub fn name_taken(state: &Path, name: &str) -> Result<bool> {
     )?)
 }
 
-pub(crate) fn open_state(state: &Path) -> Result<Connection> {
+pub(crate) fn open_state(state: &Path) -> Result<PooledConnection> {
     if !state.join("history.db").exists() {
         return Err("unknown session".into());
     }
@@ -2216,14 +2439,12 @@ pub(crate) fn usage_windows(
         .enumerate()
         .map(|(i, (_, secs))| {
             cutoffs.push(now_ms - secs * 1000);
-            format!("json_extract(payload,'$.at')>=?{}", i + 2)
+            format!("at>=?{}", i + 2)
         })
         .chain(["1".to_owned()]);
     for cond in conds {
-        let sum = |field: &str| {
-            format!("COALESCE(sum(CASE WHEN {cond} THEN json_extract(payload,'$.{field}') END),0)")
-        };
-        let priced = format!("count(CASE WHEN {cond} THEN json_extract(payload,'$.cost_usd') END)");
+        let sum = |field: &str| format!("COALESCE(sum(CASE WHEN {cond} THEN {field} END),0)");
+        let priced = format!("count(CASE WHEN {cond} THEN cost_usd END)");
         columns.push_str(&format!(
             "count(CASE WHEN {cond} THEN 1 END), {}, {}, {}, {}, \
              CASE WHEN count(CASE WHEN {cond} THEN 1 END)={priced} THEN {} END,",
@@ -2235,9 +2456,18 @@ pub(crate) fn usage_windows(
         ));
     }
     let sql = format!(
-        "SELECT {} 0 FROM events JOIN sessions ON sessions.id=events.session_id
-         WHERE kind='model_usage' AND (?1 IS NULL OR sessions.project IN (SELECT value FROM json_each(?1)))",
-        columns
+        "WITH u AS MATERIALIZED (
+            SELECT
+                json_extract(events.payload,'$.at') AS at,
+                json_extract(events.payload,'$.input_tokens') AS input_tokens,
+                json_extract(events.payload,'$.cached_input_tokens') AS cached_input_tokens,
+                json_extract(events.payload,'$.cache_creation_tokens') AS cache_creation_tokens,
+                json_extract(events.payload,'$.output_tokens') AS output_tokens,
+                json_extract(events.payload,'$.cost_usd') AS cost_usd
+            FROM events JOIN sessions ON sessions.id=events.session_id
+            WHERE kind='model_usage' AND (?1 IS NULL OR sessions.project IN (SELECT value FROM json_each(?1)))
+         )
+         SELECT {columns} 0 FROM u"
     );
     let names = USAGE_WINDOWS.iter().map(|(name, _)| *name).chain(["all"]);
     if !state.join("history.db").exists() {
@@ -2805,15 +3035,16 @@ pub fn recover(state: &Path) -> Result<Vec<String>> {
         return Ok(Vec::new());
     }
     let state = state.canonicalize()?;
-    let db = connect(&state)?;
+    let mut db = connect(&state)?;
     let ids: Vec<String> = {
         let mut stmt = db.prepare("SELECT id FROM sessions ORDER BY rowid")?;
         stmt.query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    let mut marked = Vec::new();
+    let mut locks = Vec::new();
+    let mut pending = Vec::new();
     for id in ids {
-        let Some(_lock) = try_lock(&state, &id)? else {
+        let Some(lock) = try_lock(&state, &id)? else {
             continue;
         };
         let events = query_events(
@@ -2828,27 +3059,39 @@ pub fn recover(state: &Path) -> Result<Vec<String>> {
         if execs.is_empty() && procs.is_empty() {
             continue;
         }
-        let mut seq: i64 = db.query_row(
+        locks.push(lock);
+        pending.push((id, execs, procs));
+    }
+    if pending.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let ts = now();
+    let mut marked = Vec::with_capacity(pending.len());
+    for (id, execs, procs) in pending {
+        let mut seq: i64 = tx.query_row(
             "SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id=?1",
             [&id],
             |r| r.get(0),
         )?;
         for (turn, payload) in execs {
             seq += 1;
-            db.execute(
+            tx.execute(
                 "INSERT INTO events(session_id,seq,turn_id,kind,payload,at) VALUES (?1,?2,?3,?4,?5,?6)",
-                params![id, seq, turn, "execution_finished", payload.to_string(), now()],
+                params![id, seq, turn, "execution_finished", payload.to_string(), ts],
             )?;
         }
         for (turn, payload) in procs {
             seq += 1;
-            db.execute(
+            tx.execute(
                 "INSERT INTO events(session_id,seq,turn_id,kind,payload,at) VALUES (?1,?2,?3,?4,?5,?6)",
-                params![id, seq, turn, "process_exited", payload.to_string(), now()],
+                params![id, seq, turn, "process_exited", payload.to_string(), ts],
             )?;
         }
         marked.push(id);
     }
+    tx.commit()?;
+    drop(locks);
     Ok(marked)
 }
 
@@ -3991,7 +4234,7 @@ pub(crate) fn recover_jobs(state: &Path) -> Result<Vec<JobRow>> {
     if !state.join("history.db").exists() {
         return Ok(Vec::new());
     }
-    let db = connect(&state.canonicalize()?)?;
+    let mut db = connect(&state.canonicalize()?)?;
     let mut stmt = db.prepare(&format!(
         "SELECT {JOB_COLUMNS} FROM jobs WHERE state IN ('starting', 'running')"
     ))?;
@@ -3999,14 +4242,19 @@ pub(crate) fn recover_jobs(state: &Path) -> Result<Vec<JobRow>> {
         .query_map([], job_from_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
     let ended_at = crate::schedule::now_millis();
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     for row in &rows {
-        db.execute(
+        tx.execute(
             "UPDATE jobs SET state='interrupted', reason='进程状态未知', ended_at=?2
              WHERE id=?1 AND state IN ('starting', 'running')",
             params![row.id, ended_at],
         )?;
     }
+    tx.commit()?;
     let mut recovered = Vec::with_capacity(rows.len());
     for mut row in rows {
         row.state = "interrupted".into();
