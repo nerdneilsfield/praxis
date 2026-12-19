@@ -491,9 +491,21 @@ struct MeasuredInput {
     input_tokens: usize,
 }
 
+struct CachedSnapshot {
+    id: String,
+    snapshot: context::Snapshot,
+    instructions: String,
+    tools: Value,
+}
+
+const IMAGE_CACHE_CAP: usize = 32;
+
 /// One conversation in one workspace, opened by a single writer at a time.
 pub struct Session {
     pub(crate) kernels: std::sync::Arc<std::sync::Mutex<runtime::Kernels>>,
+    /// Persistent Python interpreter for `before_execution` / `after_execution` hooks,
+    /// initialized lazily on the first Python hook invocation.
+    hook_kernels: Option<runtime::Kernels>,
     history: History,
     fixed: SessionConfig,
     catalog: ModelCatalog,
@@ -522,6 +534,14 @@ pub struct Session {
     sandbox_noted: i64,
     /// The seq of the newest compaction request of the model already acted on.
     compact_noted: i64,
+    /// Watermark up to which execution/process records are known closed.
+    checked_seq: i64,
+    /// Cached snapshot and its derived `instructions` / `tools` keyed by `snapshot_id`.
+    snapshot_cache: Mutex<Option<Arc<CachedSnapshot>>>,
+    /// Raw JSON string last parsed by `sync_session_config`.
+    stored_config_cache: Option<String>,
+    /// Bounded LRU cache of history image Base64 payloads keyed by `sha256`.
+    image_cache: Mutex<VecDeque<(String, String)>>,
     /// Last reliable provider-reported input token count for the active model and epoch.
     measured: Option<MeasuredInput>,
 }
@@ -608,6 +628,8 @@ fn pinned_item(seq: i64, text: &str) -> PromptItem {
     )
 }
 
+type SummaryWithPinned = (context_budget::CompactedSummary, Vec<(i64, String)>);
+
 impl Session {
     #[allow(clippy::too_many_arguments)]
     fn from_history(
@@ -651,6 +673,7 @@ impl Session {
             hooks,
             notes: Vec::new(),
             kernels: Default::default(),
+            hook_kernels: None,
             inbox: None,
             local: std::sync::Arc::new(LocalAgents::new(max_running)),
             hosted: false,
@@ -660,6 +683,10 @@ impl Session {
             mode_noted,
             sandbox_noted,
             compact_noted: 0,
+            checked_seq: 0,
+            snapshot_cache: Mutex::new(None),
+            stored_config_cache: None,
+            image_cache: Mutex::new(VecDeque::new()),
             measured: None,
         })
     }
@@ -1089,10 +1116,34 @@ impl Session {
         Ok(model)
     }
 
+    fn cached_snapshot(&self) -> Result<Arc<CachedSnapshot>> {
+        let id = self.history.snapshot_id()?;
+        if let Some(cached) = self.snapshot_cache.lock().unwrap().as_ref()
+            && cached.id == id
+        {
+            return Ok(Arc::clone(cached));
+        }
+        let snapshot = self.history.snapshot()?;
+        let instructions = snapshot.instructions();
+        let tools = snapshot.tools();
+        let cached = Arc::new(CachedSnapshot {
+            id,
+            snapshot,
+            instructions,
+            tools,
+        });
+        *self.snapshot_cache.lock().unwrap() = Some(Arc::clone(&cached));
+        Ok(cached)
+    }
+
     /// Pick up a model or effort change made through the model's own session
     /// handle before the next model request.
     fn sync_session_config(&mut self, model: &mut impl Provider) -> Result<()> {
-        let stored: SessionConfig = serde_json::from_str(&self.history.stored_config()?)?;
+        let raw = self.history.stored_config()?;
+        if self.stored_config_cache.as_deref() == Some(raw.as_str()) {
+            return Ok(());
+        }
+        let stored: SessionConfig = serde_json::from_str(&raw)?;
         let mut stored_model = stored.model;
         self.catalog
             .add_env_references(&mut stored_model.env_references);
@@ -1112,6 +1163,7 @@ impl Session {
             model.set_fallbacks(fallbacks);
         }
         self.fixed.sandbox = stored.sandbox;
+        self.stored_config_cache = Some(raw);
         Ok(())
     }
 
@@ -1449,11 +1501,59 @@ impl Session {
             .collect()
     }
 
+    fn load_image_cached(&self, image: &ImageRef) -> Result<String> {
+        {
+            let mut cache = self.image_cache.lock().unwrap();
+            if let Some(pos) = cache.iter().position(|(key, _)| key == &image.sha256) {
+                let entry = cache.remove(pos).unwrap();
+                let data = entry.1.clone();
+                cache.push_back(entry);
+                return Ok(data);
+            }
+        }
+        let data = images::load(&self.history.state, image)?;
+        let mut cache = self.image_cache.lock().unwrap();
+        if !cache.iter().any(|(key, _)| key == &image.sha256) {
+            if cache.len() >= IMAGE_CACHE_CAP {
+                cache.pop_front();
+            }
+            cache.push_back((image.sha256.clone(), data.clone()));
+        }
+        Ok(data)
+    }
+
+    fn inline_images(&self, item: &mut Value) {
+        let Some(Value::Array(images)) = item.get_mut("images").map(Value::take) else {
+            return;
+        };
+        let mut inlined = Vec::new();
+        for (index, image) in images.into_iter().enumerate() {
+            let Ok(image) = serde_json::from_value::<ImageRef>(image) else {
+                continue;
+            };
+            match self.load_image_cached(&image) {
+                Ok(data) => inlined.push(json!({
+                    "mime": image.mime,
+                    "data": data,
+                    "name": image.name,
+                })),
+                Err(_) => {
+                    let text = item["content"].as_str().unwrap_or_default();
+                    item["content"] =
+                        format!("{text}\n{} (file is gone)", image.label(index + 1)).into();
+                }
+            }
+        }
+        if !inlined.is_empty() {
+            item["images"] = inlined.into();
+        }
+    }
+
     /// The items as the model gets them: the images with their bytes.
     fn request_values(&self, items: &[PromptItem]) -> Vec<Value> {
         let mut values = context_budget::values(items);
         for value in &mut values {
-            images::inline(&self.history.state, value);
+            self.inline_images(value);
         }
         values
     }
@@ -1513,7 +1613,7 @@ impl Session {
 
     pub fn context_json(&self) -> Result<Value> {
         let stats = self.context_stats()?;
-        let snapshot = self.history.snapshot()?;
+        let cached = self.cached_snapshot()?;
         let pinned: Vec<Value> = self
             .pinned()?
             .into_iter()
@@ -1550,7 +1650,10 @@ impl Session {
             json!(stats.compacted_through_seq),
         );
         obj.insert("folded_through_seq".into(), json!(self.folded_through()?));
-        obj.insert("documents".into(), context::documents_json(&snapshot));
+        obj.insert(
+            "documents".into(),
+            context::documents_json(&cached.snapshot),
+        );
         obj.insert("pinned".into(), json!(pinned));
         Ok(Value::Object(obj))
     }
@@ -1594,6 +1697,7 @@ impl Session {
         self.fixed.sandbox = config.sandbox.clone();
         self.skills = Skills::from_config(config);
         self.hooks = Hooks::from_config(config);
+        self.hook_kernels = None;
         self.mcp = mcp;
         Ok(())
     }
@@ -1601,17 +1705,17 @@ impl Session {
     /// Line and estimated token counts of the memory entries in the snapshot
     /// this session currently uses.
     pub fn report(&self) -> Result<String> {
-        let snapshot = self.history.snapshot()?;
-        Ok(context::report(&snapshot))
+        let cached = self.cached_snapshot()?;
+        Ok(context::report(&cached.snapshot))
     }
 
     pub fn context_stats(&self) -> Result<ContextStats> {
-        let snapshot = self.history.snapshot()?;
+        let cached = self.cached_snapshot()?;
         let history = self.restore()?;
         let items = self.view(&history)?;
         let budget = self.context_budget();
         let estimated_tokens =
-            context_budget::estimate(&snapshot.instructions(), &snapshot.tools(), &items);
+            context_budget::estimate(&cached.instructions, &cached.tools, &items);
         let (measured_input_tokens, budget_input, budget_estimated) =
             self.input_for_budget(estimated_tokens)?;
         let auto_compact_at = context_budget::auto_compact_threshold(
@@ -1674,7 +1778,7 @@ impl Session {
         request: Option<&str>,
         in_turn: Option<(bool, &[PromptItem])>,
         reason: CompactReason,
-    ) -> Result<Option<context_budget::CompactedSummary>> {
+    ) -> Result<Option<SummaryWithPinned>> {
         let started = Instant::now();
         let (auto, settled) = in_turn.unwrap_or((false, history));
         let mut payload = json!({
@@ -1686,7 +1790,7 @@ impl Session {
             .event_in(&tail.turn, "compact_started", &payload)?;
         payload["start_seq"] = self.history.written_seq().into();
         let result = (|| -> Result<_> {
-            let mut compacted =
+            let (mut compacted, pinned) =
                 self.build_summary(model, history, before, tail, request, settled)?;
             payload["estimated_before"] = compacted.estimated_before.into();
             payload["estimated_after"] = compacted.estimated_after.into();
@@ -1711,7 +1815,7 @@ impl Session {
             payload["duration_ms"] = json!(started.elapsed().as_millis());
             cancellation
                 .while_running(|| self.record_compact(&tail.turn, &compacted, payload.clone()))?;
-            Ok(Some(compacted))
+            Ok(Some((compacted, pinned)))
         })();
         if !matches!(result, Ok(Some(_))) {
             payload["duration_ms"] = json!(started.elapsed().as_millis());
@@ -1734,16 +1838,16 @@ impl Session {
         tail: &checkpoint::PromptUnit,
         request: Option<&str>,
         settled: &[PromptItem],
-    ) -> Result<context_budget::CompactedSummary> {
-        let snapshot = self.history.snapshot()?;
-        let tools = snapshot.tools();
-        let instructions = snapshot.instructions();
+    ) -> Result<(context_budget::CompactedSummary, Vec<(i64, String)>)> {
+        let cached = self.cached_snapshot()?;
+        let tools = &cached.tools;
+        let instructions = &cached.instructions;
         let items = self.view(history)?;
         let turn = &tail.turn;
         let summary = if let Some(model) = model {
             // The summarizer reads the settled part only.
             let settled_view = self.view(settled)?;
-            let summary_estimate = context_budget::estimate(&instructions, &tools, &settled_view);
+            let summary_estimate = context_budget::estimate(instructions, tools, &settled_view);
             let summary_max_output = context_budget::summary_output_budget(
                 self.fixed.model.context_window,
                 self.fixed.model.reserve_output_tokens,
@@ -1798,20 +1902,23 @@ impl Session {
         let (_, source_to_seq) = before[before.len() - 1].seq_range();
         let source_from_seq = previous_from.map_or(first_from, |from| first_from.min(from));
         let tail_start_seq = tail.first_seq();
-        let pinned_items: Vec<PromptItem> = self
-            .pinned()?
-            .into_iter()
+        let pinned = self.pinned()?;
+        let pinned_items: Vec<PromptItem> = pinned
+            .iter()
             .filter(|(seq, _)| *seq < tail_start_seq)
-            .map(|(seq, text)| pinned_item(seq, &text))
+            .map(|(seq, text)| pinned_item(*seq, text))
             .collect();
-        Ok(context_budget::compacted_summary(
-            &items,
-            summary,
-            &pinned_items,
-            tail,
-            (source_from_seq, source_to_seq),
-            &instructions,
-            &tools,
+        Ok((
+            context_budget::compacted_summary(
+                &items,
+                summary,
+                &pinned_items,
+                tail,
+                (source_from_seq, source_to_seq),
+                instructions,
+                tools,
+            ),
+            pinned,
         ))
     }
 
@@ -1851,7 +1958,7 @@ impl Session {
             turn: turn.clone(),
             items: input[split..].to_vec(),
         };
-        let Some(compacted) = self.summarize(
+        let Some((compacted, pinned)) = self.summarize(
             model,
             input,
             &before,
@@ -1869,7 +1976,7 @@ impl Session {
             compacted.source_from_seq,
             compacted.source_to_seq,
         )];
-        for (seq, text) in self.pinned()? {
+        for (seq, text) in pinned {
             if seq < compacted.tail_start_seq {
                 next.push(pinned_item(seq, &text));
             }
@@ -2266,9 +2373,9 @@ impl Session {
             self.append_todo_note(input)?;
             self.append_mode_note(input)?;
             self.append_sandbox_note(input)?;
-            let snapshot = self.history.snapshot()?;
-            let instructions = snapshot.instructions();
-            let tools = snapshot.tools();
+            let cached = self.cached_snapshot()?;
+            let instructions = &cached.instructions;
+            let tools = &cached.tools;
             let request = self.compact_request()?;
             let threshold = context_budget::auto_compact_threshold(
                 self.fixed.model.context_window,
@@ -2284,11 +2391,11 @@ impl Session {
                     CompactReason::ModelRequest,
                 )?;
                 let view = self.request_view(input)?;
-                let last_estimate = context_budget::estimate(&instructions, &tools, &view);
+                let last_estimate = context_budget::estimate(instructions, tools, &view);
                 (view, last_estimate)
             } else {
                 let view = self.request_view(input)?;
-                let last_estimate = context_budget::estimate(&instructions, &tools, &view);
+                let last_estimate = context_budget::estimate(instructions, tools, &view);
                 if auto_compact
                     && let Some(at) = threshold
                     && last_estimate >= at
@@ -2303,7 +2410,7 @@ impl Session {
                         CompactReason::Threshold,
                     )?;
                     let view = self.request_view(input)?;
-                    let last_estimate = context_budget::estimate(&instructions, &tools, &view);
+                    let last_estimate = context_budget::estimate(instructions, tools, &view);
                     (view, last_estimate)
                 } else {
                     (view, last_estimate)
@@ -2903,11 +3010,16 @@ impl Session {
         config: &SessionConfig,
     ) -> (bool, String) {
         match event {
-            // One of the session's interpreters, with the host connection of
-            // a program of the model, so a hook can use `praxis`.
+            // Persistent hook interpreter, with the host connection of a program
+            // of the model, so a hook can use `praxis`. Each event runs in a
+            // fresh namespace dict and closes its event loop afterwards.
             HookEvent::BeforeExecution | HookEvent::AfterExecution => {
+                let wrapped = format!(
+                    "def _praxis_run_hook(_source):\n    import os\n    _cwd = os.getcwd()\n    _ns = {{\"__name__\": \"__main__\", \"praxis\": globals().get(\"praxis\")}}\n    try:\n        exec(compile(_source, \"<praxis-hook>\", \"exec\"), _ns)\n    finally:\n        _loop = _ns.get(\"loop\")\n        if _loop is not None and not _loop.is_closed():\n            _loop.close()\n        if os.path.isdir(_cwd) and os.getcwd() != _cwd:\n            os.chdir(_cwd)\n_praxis_run_hook({})\ndel _praxis_run_hook\n",
+                    json!(program)
+                );
                 let mut execute = Execute {
-                    command: program.to_owned(),
+                    command: wrapped,
                     reset: false,
                     python: true,
                     timeout_ms: Some(hooks::TIMEOUT.as_millis() as u64),
@@ -2917,7 +3029,9 @@ impl Session {
                     context_status: json!({}),
                     operations: Vec::new(),
                 };
-                let mut kernels = runtime::Kernels::default();
+                let kernels = self
+                    .hook_kernels
+                    .get_or_insert_with(runtime::Kernels::default);
                 match kernels.execute(
                     &mut self.history,
                     &mut execute,
@@ -2931,11 +3045,23 @@ impl Session {
                     &self.catalog,
                     self.confirm.as_ref(),
                 ) {
-                    Ok(output) => (
-                        output["timedOut"] == true,
-                        output["output"].as_str().unwrap_or_default().to_owned(),
-                    ),
-                    Err(error) => (false, error.to_string()),
+                    Ok(output) => {
+                        let timed_out = output["timedOut"] == true;
+                        let failed = timed_out
+                            || output["exitCode"].as_i64().is_some_and(|code| code != 0)
+                            || output.get("error").is_some();
+                        if failed {
+                            self.hook_kernels = None;
+                        }
+                        (
+                            timed_out,
+                            output["output"].as_str().unwrap_or_default().to_owned(),
+                        )
+                    }
+                    Err(error) => {
+                        self.hook_kernels = None;
+                        (false, error.to_string())
+                    }
                 }
             }
             // There is no host connection at the end of a turn: a plain
@@ -3007,13 +3133,10 @@ impl Session {
         let result = (|| {
             self.mark_unknown()?;
             self.cancellation.check()?;
-            let snapshot = self.history.snapshot()?;
+            let cached = self.cached_snapshot()?;
             let input = self.restore()?;
-            let estimate = context_budget::estimate(
-                &snapshot.instructions(),
-                &snapshot.tools(),
-                &self.view(&input)?,
-            );
+            let estimate =
+                context_budget::estimate(&cached.instructions, &cached.tools, &self.view(&input)?);
             let meter = self.meter(estimate)?;
             let event = json!({"python": python, "command": command});
             let mut program = Execute {
@@ -3082,9 +3205,9 @@ impl Session {
     ) -> Result<String> {
         self.mark_unknown()?;
         self.cancellation.check()?;
-        let snapshot = self.history.snapshot()?;
+        let cached = self.cached_snapshot()?;
         let scope = if global { "global" } else { "project" };
-        let dir = context::memory_dir(&snapshot, scope)?;
+        let dir = context::memory_dir(&cached.snapshot, scope)?;
         // The workspace and the configuration directory are the trusted
         // roots; only the components below them are checked for links.
         let root = if global {
@@ -3103,8 +3226,8 @@ impl Session {
             self.history.last_seq(),
             self.history.turn_id().to_owned(),
         ));
-        let instructions = snapshot.instructions();
-        let tools = snapshot.tools();
+        let instructions = &cached.instructions;
+        let tools = &cached.tools;
         let request_input = self.request_values(&self.view(&input)?);
         let response = model.respond(json!({
             "input": request_input,
@@ -3167,12 +3290,12 @@ impl Session {
         let result = (|| {
             self.mark_unknown()?;
             self.cancellation.check()?;
-            let snapshot = self.history.snapshot()?;
+            let cached = self.cached_snapshot()?;
             let request = json!({"role":"user","content":refine::distill_instruction(goal)});
             self.history.event("user_message", &request)?;
             let mut input = self.request_values(&self.view(&self.restore()?)?);
             input.push(request);
-            let response=model.respond(json!({"input":input,"instructions":snapshot.instructions(),"tools":snapshot.tools(),"tool_choice":"none","turn_id":self.history.turn_id(),"store":false,"stream":true}))?;
+            let response=model.respond(json!({"input":input,"instructions":&cached.instructions,"tools":&cached.tools,"tool_choice":"none","turn_id":self.history.turn_id(),"store":false,"stream":true}))?;
             self.record_response_usage(&response, "distill", None)?;
             self.cancellation.check()?;
             self.history
@@ -3332,18 +3455,69 @@ impl Session {
         result
     }
 
+    fn events_since(
+        &self,
+        after: i64,
+        upto: i64,
+        kind_a: &str,
+        kind_b: &str,
+    ) -> Result<Vec<history::Event>> {
+        let mut stmt = self.history.db.prepare(
+            "SELECT rowid,seq,turn_id,kind,payload,at FROM events \
+             WHERE session_id=?1 AND seq>?2 AND seq<=?3 AND kind IN (?4,?5) ORDER BY seq",
+        )?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![self.id(), after, upto, kind_a, kind_b],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|(cursor, seq, turn, kind, payload, at)| {
+                Ok(history::Event {
+                    cursor,
+                    seq,
+                    turn,
+                    kind,
+                    payload: serde_json::from_str(&payload)?,
+                    at,
+                })
+            })
+            .collect()
+    }
+
     /// Close the records of executions and background processes that started
     /// and never finished. Such an execution is never run again.
     fn mark_unknown(&mut self) -> Result<()> {
-        let events = self.history.execution_events()?;
+        let upto = self.history.last_seq();
+        if upto <= self.checked_seq {
+            return Ok(());
+        }
+        let events = self.events_since(
+            self.checked_seq,
+            upto,
+            "execution_started",
+            "execution_finished",
+        )?;
         for (turn, payload) in unfinished_executions(&events) {
             self.history
                 .event_in(&turn, "execution_finished", &payload)?;
         }
-        let process_events = self.history.process_events()?;
+        let process_events =
+            self.events_since(self.checked_seq, upto, "process_started", "process_exited")?;
         for (turn, payload) in unfinished_processes(&process_events) {
             self.history.event_in(&turn, "process_exited", &payload)?;
         }
+        self.checked_seq = upto;
         Ok(())
     }
 
@@ -3615,11 +3789,11 @@ impl Session {
                 "btw",
             ));
         }
-        let snapshot = self.history.snapshot()?;
+        let cached = self.cached_snapshot()?;
         let response = model.respond(json!({
             "input": context_budget::values(&view),
-            "instructions": snapshot.instructions(),
-            "tools": snapshot.tools(),
+            "instructions": &cached.instructions,
+            "tools": &cached.tools,
             "tool_choice": "none",
             "turn_id": "btw",
             "store": false,

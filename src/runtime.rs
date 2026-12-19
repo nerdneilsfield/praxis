@@ -45,7 +45,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
-        Arc, OnceLock,
+        Arc, LazyLock, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -78,6 +78,49 @@ pub(crate) fn exit_code(status: ExitStatus) -> i32 {
 }
 
 const GOAL_CHECK_TIMEOUT: Duration = Duration::from_secs(600);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+const HTTP_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const IPC_POLL_BACKOFF_MS: [libc::c_int; 4] = [2, 5, 15, 25];
+const MAX_UNLIMITED_LINES: usize = 10_000;
+const MAX_UNLIMITED_BYTES: usize = 4 * 1024 * 1024;
+
+static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("praxis-runtime")
+        .enable_all()
+        .build()
+        .expect("failed to build shared runtime")
+});
+
+static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .tcp_keepalive(Some(HTTP_TCP_KEEPALIVE))
+        .pool_idle_timeout(HTTP_POOL_IDLE_TIMEOUT)
+        .timeout(HTTP_TIMEOUT)
+        .build()
+        .expect("failed to build shared HTTP client")
+});
+
+fn poll_ipc(channel: &UnixDatagram, pending: &[(UnixStream, Vec<u8>)], timeout_ms: libc::c_int) {
+    let mut fds = Vec::with_capacity(1 + pending.len());
+    fds.push(libc::pollfd {
+        fd: channel.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    for (stream, _) in pending {
+        fds.push(libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+    }
+    let _ = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+}
 
 struct GoalCheck {
     exit_code: i32,
@@ -221,9 +264,9 @@ for line in control:
 fn install_praxis(history: &History) -> Result<std::path::PathBuf> {
     use sha2::{Digest, Sha256};
     const SOURCE: &str = include_str!("python/praxis/__init__.py");
-    let dir = history
-        .state
-        .join(format!("{:x}", Sha256::digest(SOURCE.as_bytes())));
+    static HASH: LazyLock<String> =
+        LazyLock::new(|| format!("{:x}", Sha256::digest(SOURCE.as_bytes())));
+    let dir = history.state.join(HASH.as_str());
     let file = dir.join("praxis").join("__init__.py");
     if !file.is_file() {
         let parent = file.parent().unwrap();
@@ -483,10 +526,12 @@ impl Kernels {
             UnixStream,
             mpsc::Receiver<std::result::Result<Fetched, String>>,
         )> = Vec::new();
+        let mut searches: Vec<(UnixStream, mpsc::Receiver<WebSearchUpdate>)> = Vec::new();
         type AskReply = std::result::Result<Option<Value>, String>;
         let mut proposals: Vec<mpsc::Receiver<(UnixStream, AskReply)>> = Vec::new();
         // Set when this execution ends: a `user.ask` it left waiting is over.
         let ended = Arc::new(AtomicBool::new(false));
+        let mut idle_step = 0usize;
         let outcome = thread::scope(|scope| -> Result<_> {
             loop {
                 if cancel.is_cancelled() {
@@ -513,32 +558,64 @@ impl Kernels {
                 {
                     break Ok((code as i32, false, true, None));
                 }
-                pending.extend(
-                    host::receive(&kernel.channel)?
-                        .into_iter()
-                        .map(|stream| (stream, Vec::new())),
-                );
+                let received = host::receive(&kernel.channel)?;
+                let mut activity = !received.is_empty();
+                pending.extend(received.into_iter().map(|stream| (stream, Vec::new())));
                 let ready = take_requests(&mut pending, &token)?;
-                if ready.is_empty() {
-                    thread::sleep(Duration::from_millis(3));
+                if !ready.is_empty() {
+                    activity = true;
                 }
                 // A fetch answers when its request returns, so that the
                 // connection it came in on does not hold the loop.
                 for (stream, fetched) in std::mem::take(&mut fetches) {
                     match fetched.try_recv() {
-                        Ok(result) => host::respond(
-                            stream,
-                            result
-                                .map_err(Into::into)
-                                .and_then(|fetched| store(history, fetched, options.result_bytes)),
-                        ),
+                        Ok(result) => {
+                            activity = true;
+                            host::respond(
+                                stream,
+                                result.map_err(Into::into).and_then(|fetched| {
+                                    store(history, fetched, options.result_bytes)
+                                }),
+                            );
+                        }
                         Err(mpsc::TryRecvError::Empty) => fetches.push((stream, fetched)),
-                        Err(mpsc::TryRecvError::Disconnected) => {}
+                        Err(mpsc::TryRecvError::Disconnected) => activity = true,
+                    }
+                }
+                for (stream, rx) in std::mem::take(&mut searches) {
+                    let mut current = Some((stream, rx));
+                    while let Some((stream, rx)) = current.take() {
+                        match rx.try_recv() {
+                            Ok(WebSearchUpdate::Call(event)) => {
+                                activity = true;
+                                let _ = history.event("web_search_call", &json!(event));
+                                current = Some((stream, rx));
+                            }
+                            Ok(WebSearchUpdate::Done(event)) => {
+                                activity = true;
+                                if event.error.is_some() {
+                                    let _ = history.event("web_search_failed", &json!(event));
+                                } else {
+                                    let _ = history.event("web_search_result", &json!(event));
+                                    let _ = history.event("web_search_finished", &json!(event));
+                                }
+                                let reply = serde_json::to_value(&event)
+                                    .map(|mut out| {
+                                        out["ok"] = json!(event.error.is_none());
+                                        out
+                                    })
+                                    .map_err(Into::into);
+                                host::respond(stream, reply);
+                            }
+                            Err(mpsc::TryRecvError::Empty) => searches.push((stream, rx)),
+                            Err(mpsc::TryRecvError::Disconnected) => activity = true,
+                        }
                     }
                 }
                 for rx in std::mem::take(&mut proposals) {
                     match rx.try_recv() {
                         Ok((stream, result)) => {
+                            activity = true;
                             let reply = ask_value(result, "the user declined the plan").and_then(
                                 |answers| {
                                     let first = &answers[0];
@@ -556,7 +633,7 @@ impl Kernels {
                             host::respond(stream, reply);
                         }
                         Err(mpsc::TryRecvError::Empty) => proposals.push(rx),
-                        Err(mpsc::TryRecvError::Disconnected) => {}
+                        Err(mpsc::TryRecvError::Disconnected) => activity = true,
                     }
                 }
                 for (stream, req) in ready {
@@ -839,30 +916,45 @@ impl Kernels {
                             });
                             fetches.push((stream, rx));
                         }
+                        Request::WebSearch {
+                            query,
+                            limit,
+                            backend,
+                        } => match prepare_web_search(
+                            history,
+                            config,
+                            &query,
+                            limit.unwrap_or(5).clamp(1, 20),
+                            backend.as_deref(),
+                        ) {
+                            Err(event) => {
+                                let reply = serde_json::to_value(&event)
+                                    .map(|mut out| {
+                                        out["ok"] = json!(false);
+                                        out
+                                    })
+                                    .map_err(Into::into);
+                                host::respond(stream, reply);
+                            }
+                            Ok(prepared) => {
+                                let web = config.web.clone();
+                                let (tx, rx) = mpsc::channel();
+                                scope.spawn(move || {
+                                    execute_web_search(
+                                        prepared,
+                                        &web,
+                                        mcp,
+                                        &cancellation,
+                                        deadline,
+                                        tx,
+                                    );
+                                });
+                                searches.push((stream, rx));
+                            }
+                        },
                         req => {
                             let result = (|| -> Result<Value> {
                                 Ok(match req {
-                                    Request::WebSearch {
-                                        query,
-                                        limit,
-                                        backend,
-                                    } => {
-                                        let event = run_web_search(
-                                            history,
-                                            config,
-                                            mcp,
-                                            WebSearchArgs {
-                                                query: &query,
-                                                limit: limit.unwrap_or(5).clamp(1, 20),
-                                                backend_override: backend.as_deref(),
-                                            },
-                                            &cancellation,
-                                            deadline,
-                                        );
-                                        let mut out = serde_json::to_value(&event)?;
-                                        out["ok"] = json!(event.error.is_none());
-                                        out
-                                    }
                                     Request::HistorySearch(mut params) => {
                                         let session = &mut params.scope.session_id;
                                         if hosted {
@@ -1216,12 +1308,20 @@ impl Kernels {
                                     | Request::ArtifactsList { .. }
                                     | Request::ArtifactsGet { .. }
                                     | Request::ArtifactsRead { .. }
-                                    | Request::WebFetch { .. } => unreachable!(),
+                                    | Request::WebFetch { .. }
+                                    | Request::WebSearch { .. } => unreachable!(),
                                 })
                             })();
                             host::respond(stream, result);
                         }
                     }
+                }
+                if activity {
+                    idle_step = 0;
+                } else {
+                    let timeout = IPC_POLL_BACKOFF_MS[idle_step];
+                    idle_step = (idle_step + 1).min(IPC_POLL_BACKOFF_MS.len() - 1);
+                    poll_ipc(&kernel.channel, &pending, timeout);
                 }
             }
         });
@@ -1277,13 +1377,8 @@ fn fetch(url: &str, raw: bool, limit: usize, cancellation: &Cancellation) -> Res
         )
         .into());
     }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    runtime.block_on(async {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()?;
+    RUNTIME.block_on(async {
+        let client = &*HTTP_CLIENT;
         let request = async {
             let mut response = client.get(target).send().await?;
             let content_type = response
@@ -1321,11 +1416,7 @@ fn fetch(url: &str, raw: bool, limit: usize, cancellation: &Cancellation) -> Res
         };
         tokio::select! {
             fetched = request => Ok(fetched?),
-            _ = async {
-                while !cancellation.is_cancelled() {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            } => Err("turn cancelled".into()),
+            () = cancellation.cancelled() => Err("turn cancelled".into()),
         }
     })
 }
@@ -1337,11 +1428,13 @@ fn find_mcp_search_tool(
     deadline: Option<Instant>,
 ) -> Option<(String, String)> {
     let cfg = mcp.config();
+    let pref = preferred.filter(|s| !s.trim().is_empty()).filter(|s| {
+        cfg.servers
+            .get(*s)
+            .is_some_and(|srv| srv.enabled.unwrap_or(true))
+    });
     let mut order: Vec<String> = Vec::new();
-    if let Some(pref) = preferred.filter(|s| !s.trim().is_empty())
-        && cfg.servers.contains_key(pref)
-        && cfg.servers[pref].enabled.unwrap_or(true)
-    {
+    if let Some(pref) = pref {
         order.push(pref.to_owned());
     }
     if cfg.servers.contains_key("magpie")
@@ -1355,14 +1448,40 @@ fn find_mcp_search_tool(
             order.push(name.clone());
         }
     }
+    let find_in = |tools: &Value| {
+        tools.as_array().into_iter().flatten().find_map(|t| {
+            let name = t["name"].as_str()?;
+            crate::web_search::is_mcp_search_tool(name).then(|| name.to_owned())
+        })
+    };
+    let mut checked = HashSet::new();
+    if let Some(pref) = pref {
+        checked.insert(pref.to_owned());
+        if let Ok(tools) = mcp.tools(pref, cancellation, deadline)
+            && let Some(tool) = find_in(&tools)
+        {
+            return Some((pref.to_owned(), tool));
+        }
+    }
+    for server in &order {
+        if checked.contains(server) {
+            continue;
+        }
+        if let Some(tools) = mcp.cached_tools(server) {
+            checked.insert(server.clone());
+            if let Some(tool) = find_in(&tools) {
+                return Some((server.clone(), tool));
+            }
+        }
+    }
     for server in order {
+        if checked.contains(&server) {
+            continue;
+        }
         let Ok(tools) = mcp.tools(&server, cancellation, deadline) else {
             continue;
         };
-        if let Some(tool) = tools.as_array().into_iter().flatten().find_map(|t| {
-            let name = t["name"].as_str()?;
-            crate::web_search::is_mcp_search_tool(name).then(|| name.to_owned())
-        }) {
+        if let Some(tool) = find_in(&tools) {
             return Some((server, tool));
         }
     }
@@ -1416,14 +1535,9 @@ fn praxis_backend_search(
         ),
         None => None,
     };
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
     let label = format!("praxis:{backend_lc}");
-    let body = runtime.block_on(async {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()?;
+    let body = RUNTIME.block_on(async {
+        let client = &*HTTP_CLIENT;
         let req = async {
             let mut builder = match backend_lc.as_str() {
                 "brave" => client.get(target),
@@ -1459,11 +1573,9 @@ fn praxis_backend_search(
         };
         tokio::select! {
             res = req => res,
-            _ = async {
-                while !cancellation.is_cancelled() {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            } => Err::<Value, Box<dyn std::error::Error>>("turn cancelled".into()),
+            () = cancellation.cancelled() => {
+                Err::<Value, Box<dyn std::error::Error>>("turn cancelled".into())
+            }
         }
     })?;
     Ok(crate::web_search::parse_search_results(
@@ -1471,25 +1583,27 @@ fn praxis_backend_search(
     ))
 }
 
-struct WebSearchArgs<'a> {
-    query: &'a str,
+struct PreparedWebSearch {
+    session_id: Option<String>,
+    turn_id: Option<String>,
+    call_id: String,
+    query: String,
     limit: usize,
-    backend_override: Option<&'a str>,
+    mode: crate::config::WebMode,
 }
 
-fn run_web_search(
+enum WebSearchUpdate {
+    Call(crate::web_search::WebSearchEvent),
+    Done(crate::web_search::WebSearchEvent),
+}
+
+fn prepare_web_search(
     history: &mut History,
     config: &SessionConfig,
-    mcp: &Mcp,
-    args: WebSearchArgs<'_>,
-    cancellation: &Cancellation,
-    deadline: Option<Instant>,
-) -> crate::web_search::WebSearchEvent {
-    let WebSearchArgs {
-        query,
-        limit,
-        backend_override,
-    } = args;
+    query: &str,
+    limit: usize,
+    backend_override: Option<&str>,
+) -> std::result::Result<PreparedWebSearch, Box<crate::web_search::WebSearchEvent>> {
     let call_id = format!("ws-{}", uuid::Uuid::new_v4().simple());
     let turn_id = Some(history.turn_id().to_owned());
     let session_id = Some(history.session.clone());
@@ -1507,7 +1621,7 @@ fn run_web_search(
             error: Some("web search is disabled (web.mode = \"off\")".into()),
         };
         let _ = history.event("web_search_failed", &json!(event));
-        return event;
+        return Err(Box::new(event));
     }
     let mode = match backend_override
         .map(str::trim)
@@ -1533,7 +1647,7 @@ fn run_web_search(
                 error: Some(format!("unknown web.search backend `{other}`")),
             };
             let _ = history.event("web_search_failed", &json!(event));
-            return event;
+            return Err(Box::new(event));
         }
     };
     if trimmed.is_empty() {
@@ -1549,7 +1663,7 @@ fn run_web_search(
             error: Some("web.search query must not be empty".into()),
         };
         let _ = history.event("web_search_failed", &json!(event));
-        return event;
+        return Err(Box::new(event));
     }
     let _ = history.event(
         "web_search_started",
@@ -1561,16 +1675,37 @@ fn run_web_search(
             "provider_executed": false,
         }),
     );
+    Ok(PreparedWebSearch {
+        session_id,
+        turn_id,
+        call_id,
+        query: trimmed.to_owned(),
+        limit,
+        mode,
+    })
+}
+
+fn execute_web_search(
+    prepared: PreparedWebSearch,
+    web: &crate::config::Web,
+    mcp: &Mcp,
+    cancellation: &Cancellation,
+    deadline: Option<Instant>,
+    tx: mpsc::Sender<WebSearchUpdate>,
+) {
+    let PreparedWebSearch {
+        session_id,
+        turn_id,
+        call_id,
+        query,
+        limit,
+        mode,
+    } = prepared;
     let mcp_tool = if matches!(
         mode,
         crate::config::WebMode::Auto | crate::config::WebMode::Mcp
     ) {
-        find_mcp_search_tool(
-            mcp,
-            config.web.mcp_server.as_deref(),
-            cancellation,
-            deadline,
-        )
+        find_mcp_search_tool(mcp, web.mcp_server.as_deref(), cancellation, deadline)
     } else {
         None
     };
@@ -1579,14 +1714,14 @@ fn run_web_search(
         mode,
         &crate::web_search::SearchCapability::Unknown,
         mcp_pair,
-        config.web.backend.as_deref(),
+        web.backend.as_deref(),
     );
     let mut event = crate::web_search::WebSearchEvent {
         session_id,
         turn_id,
         call_id,
         backend: "none".into(),
-        query: trimmed.to_owned(),
+        query: query.clone(),
         provider_executed: false,
         results: Vec::new(),
         citations: Vec::new(),
@@ -1595,11 +1730,11 @@ fn run_web_search(
     match selected {
         crate::web_search::SearchCapability::Mcp { server, tool } => {
             event.backend = format!("mcp:{server}:{tool}");
-            let _ = history.event("web_search_call", &json!(event));
+            let _ = tx.send(WebSearchUpdate::Call(event.clone()));
             match mcp.call(
                 &server,
                 &tool,
-                &json!({"query": trimmed}),
+                &json!({"query": query}),
                 cancellation,
                 deadline,
             ) {
@@ -1615,7 +1750,7 @@ fn run_web_search(
                     let (results, citations) = crate::web_search::parse_search_results(
                         &val,
                         &event.backend,
-                        trimmed,
+                        &query,
                         limit,
                     );
                     event.results = results;
@@ -1626,8 +1761,8 @@ fn run_web_search(
         }
         crate::web_search::SearchCapability::PraxisBackend { backend } => {
             event.backend = format!("praxis:{backend}");
-            let _ = history.event("web_search_call", &json!(event));
-            match praxis_backend_search(&config.web, &backend, trimmed, limit, cancellation) {
+            let _ = tx.send(WebSearchUpdate::Call(event.clone()));
+            match praxis_backend_search(web, &backend, &query, limit, cancellation) {
                 Ok((results, citations)) => {
                     event.results = results;
                     event.citations = citations;
@@ -1653,13 +1788,7 @@ fn run_web_search(
             );
         }
     }
-    if event.error.is_some() {
-        let _ = history.event("web_search_failed", &json!(event));
-    } else {
-        let _ = history.event("web_search_result", &json!(event));
-        let _ = history.event("web_search_finished", &json!(event));
-    }
-    event
+    let _ = tx.send(WebSearchUpdate::Done(event));
 }
 
 /// Whether a `Content-Type` says the body is text a program can read.
@@ -2414,7 +2543,24 @@ fn store_artifact_bytes(
     explicit_mime: Option<&str>,
 ) -> Result<crate::rpc::types::ArtifactInfo> {
     use base64::{Engine, engine::general_purpose::STANDARD};
-    let bytes = STANDARD.decode(data_b64.trim()).map_err(|err| {
+    let trimmed = data_b64.trim();
+    let padding = trimmed
+        .as_bytes()
+        .iter()
+        .rev()
+        .take(2)
+        .take_while(|&&b| b == b'=')
+        .count();
+    let estimated_bytes = (trimmed.len() / 4)
+        .saturating_mul(3)
+        .saturating_sub(padding);
+    if estimated_bytes > MAX_ARTIFACT_BYTES {
+        return Err(host::failure(
+            "invalid",
+            format!("artifacts file exceeds {MAX_ARTIFACT_BYTES} bytes limit"),
+        ));
+    }
+    let bytes = STANDARD.decode(trimmed).map_err(|err| {
         host::failure(
             "invalid",
             format!("artifacts data is invalid base64: {err}"),
@@ -3470,10 +3616,7 @@ where
     P: Serialize + Send,
     R: DeserializeOwned,
 {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    rt.block_on(async {
+    RUNTIME.block_on(async {
         let client = connect_host_rpc(state).await?;
         client.request(method, params).await.map_err(rpc_failure)
     })
@@ -3530,6 +3673,7 @@ async fn next_sub_item<T: DeserializeOwned>(
         }
         tokio::select! {
             item = sub.next() => return item,
+            () = cancel.cancelled() => return None,
             _ = tokio::time::sleep(Duration::from_millis(50)) => {}
         }
     }
@@ -3544,13 +3688,7 @@ fn stream_daemon_wait(
     cancel: Cancellation,
     stream: UnixStream,
 ) {
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return;
-    };
-    rt.block_on(async {
+    RUNTIME.block_on(async {
         let client = match connect_host_rpc(state).await {
             Ok(client) => client,
             Err(error) => {
@@ -3615,13 +3753,7 @@ fn stream_daemon_ask(
     cancel: Cancellation,
     stream: UnixStream,
 ) {
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return;
-    };
-    rt.block_on(async {
+    RUNTIME.block_on(async {
         let client = match connect_host_rpc(state).await {
             Ok(client) => client,
             Err(error) => {
@@ -3677,13 +3809,7 @@ fn stream_daemon_sleep(
     cancel: Cancellation,
     stream: UnixStream,
 ) {
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return;
-    };
-    rt.block_on(async {
+    RUNTIME.block_on(async {
         let client = match connect_host_rpc(state).await {
             Ok(client) => client,
             Err(error) => {
@@ -3753,13 +3879,7 @@ fn stream_daemon_group_wait(
     cancel: Cancellation,
     stream: UnixStream,
 ) {
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return;
-    };
-    rt.block_on(async {
+    RUNTIME.block_on(async {
         let client = match connect_host_rpc(state).await {
             Ok(client) => client,
             Err(error) => {
@@ -3879,13 +3999,7 @@ fn stream_daemon_events(
     cancel: Cancellation,
     mut stream: UnixStream,
 ) {
-    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    else {
-        return;
-    };
-    rt.block_on(async {
+    RUNTIME.block_on(async {
         let client = match connect_host_rpc(state).await {
             Ok(client) => client,
             Err(error) => {
@@ -4068,9 +4182,13 @@ fn output_lines(
     let mut reader = BufReader::new(file);
     let mut lines = Vec::new();
     let mut bytes = Vec::new();
+    let mut total_bytes = 0usize;
     let mut next = offset;
     let mut held = false;
-    while limit.is_none_or(|n| lines.len() < n) {
+    while limit.map_or_else(
+        || lines.len() < MAX_UNLIMITED_LINES && total_bytes < MAX_UNLIMITED_BYTES,
+        |n| lines.len() < n,
+    ) {
         bytes.clear();
         if reader.read_until(b'\n', &mut bytes)? == 0 {
             break;
@@ -4082,7 +4200,9 @@ fn output_lines(
         next += bytes.len() as u64;
         let line = String::from_utf8_lossy(&bytes);
         if contains.as_ref().is_none_or(|s| line.contains(s)) {
-            lines.push(line.trim_end_matches(['\n', '\r']).to_owned());
+            let text = line.trim_end_matches(['\n', '\r']).to_owned();
+            total_bytes = total_bytes.saturating_add(text.len());
+            lines.push(text);
         }
     }
     Ok(OutputPage {

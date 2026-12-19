@@ -26,8 +26,10 @@ use std::{
 };
 use tokio::runtime::Runtime;
 
-const CANCEL_POLL: Duration = Duration::from_millis(25);
 const CANCEL_TIMEOUT: Duration = Duration::from_millis(100);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
     tokio::runtime::Builder::new_multi_thread()
         .thread_name("praxis-mcp")
@@ -76,6 +78,11 @@ impl std::fmt::Display for Timeout {
 
 impl std::error::Error for Timeout {}
 
+struct ConnectedServer {
+    client: Arc<RunningService<RoleClient, ()>>,
+    tools: Mutex<Option<Value>>,
+}
+
 pub(crate) struct Mcp {
     config: McpConfig,
     workspace: std::path::PathBuf,
@@ -83,7 +90,9 @@ pub(crate) struct Mcp {
     env_references: Vec<String>,
     /// Shared so that calls from concurrent programs run side by side; the
     /// lock is held only to look up, connect or drop a server.
-    servers: Mutex<BTreeMap<String, Arc<RunningService<RoleClient, ()>>>>,
+    servers: Mutex<BTreeMap<String, Arc<ConnectedServer>>>,
+    /// Per-server singleflight locks so concurrent callers never spawn duplicate processes.
+    init_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl Mcp {
@@ -99,6 +108,7 @@ impl Mcp {
             execution: execution.clone(),
             env_references: env_references.to_vec(),
             servers: Mutex::new(BTreeMap::new()),
+            init_locks: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -122,7 +132,19 @@ impl Mcp {
         if self.env_references != env_references {
             self.env_references = env_references.to_vec();
             self.servers.get_mut().unwrap().clear();
+            self.init_locks.get_mut().unwrap().clear();
         }
+    }
+
+    pub(crate) fn cached_tools(&self, server: &str) -> Option<Value> {
+        let entry = self
+            .servers
+            .lock()
+            .unwrap()
+            .get(server)
+            .filter(|entry| !entry.client.peer().is_transport_closed())
+            .cloned()?;
+        entry.tools.lock().unwrap().clone()
     }
 
     pub(crate) fn tools(
@@ -131,7 +153,10 @@ impl Mcp {
         cancellation: &Cancellation,
         deadline: Option<Instant>,
     ) -> Result<Value> {
-        let client = self.ensure(server, cancellation, deadline)?;
+        let entry = self.ensure(server, cancellation, deadline)?;
+        if let Some(cached) = entry.tools.lock().unwrap().clone() {
+            return Ok(cached);
+        }
         let (deadline, server_timeout) = request_deadline(&self.config.servers[server], deadline)?;
         let mut cursor = None;
         let mut tools = Vec::new();
@@ -141,7 +166,7 @@ impl Mcp {
             ));
             let result = self.request(
                 server,
-                &client,
+                &entry.client,
                 wire_request,
                 cancellation,
                 deadline,
@@ -156,7 +181,9 @@ impl Mcp {
                 break;
             }
         }
-        Ok(serde_json::to_value(tools)?)
+        let value = serde_json::to_value(tools)?;
+        *entry.tools.lock().unwrap() = Some(value.clone());
+        Ok(value)
     }
 
     pub(crate) fn call(
@@ -167,7 +194,7 @@ impl Mcp {
         cancellation: &Cancellation,
         deadline: Option<Instant>,
     ) -> Result<Value> {
-        let client = self.ensure(server, cancellation, deadline)?;
+        let entry = self.ensure(server, cancellation, deadline)?;
         let (deadline, server_timeout) = request_deadline(&self.config.servers[server], deadline)?;
         let arguments: Map<String, Value> = match arguments {
             Value::Null => Map::new(),
@@ -179,7 +206,7 @@ impl Mcp {
         ));
         let result = self.request(
             server,
-            &client,
+            &entry.client,
             wire_request,
             cancellation,
             deadline,
@@ -242,9 +269,24 @@ impl Mcp {
     /// Forget a broken connection unless another caller already replaced it.
     fn drop_server(&self, name: &str, client: &Arc<RunningService<RoleClient, ()>>) {
         let mut servers = self.servers.lock().unwrap();
-        if servers.get(name).is_some_and(|c| Arc::ptr_eq(c, client)) {
+        if servers
+            .get(name)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.client, client))
+        {
             servers.remove(name);
         }
+    }
+
+    fn live_server(&self, name: &str) -> Option<Arc<ConnectedServer>> {
+        let mut servers = self.servers.lock().unwrap();
+        if let Some(entry) = servers
+            .get(name)
+            .filter(|entry| !entry.client.peer().is_transport_closed())
+        {
+            return Some(Arc::clone(entry));
+        }
+        servers.remove(name);
+        None
     }
 
     fn ensure(
@@ -252,16 +294,11 @@ impl Mcp {
         name: &str,
         cancellation: &Cancellation,
         deadline: Option<Instant>,
-    ) -> Result<Arc<RunningService<RoleClient, ()>>> {
-        let mut servers = self.servers.lock().unwrap();
-        if let Some(client) = servers
-            .get(name)
-            .filter(|client| !client.peer().is_transport_closed())
-        {
+    ) -> Result<Arc<ConnectedServer>> {
+        if let Some(entry) = self.live_server(name) {
             cancellation.check()?;
-            return Ok(client.clone());
+            return Ok(entry);
         }
-        servers.remove(name);
         let server = self
             .config
             .servers
@@ -273,20 +310,30 @@ impl Mcp {
         }
         cancellation.check()?;
         let (deadline, server_timeout) = request_deadline(&server, deadline)?;
+        let init_lock = {
+            let mut locks = self.init_locks.lock().unwrap();
+            locks
+                .entry(name.to_owned())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
         let workspace = self.workspace.clone();
         let execution = self.execution.clone();
         let env_references = self.env_references.clone();
-        drop(servers);
-        let client = RUNTIME.block_on(cancellable(
+        let result = RUNTIME.block_on(cancellable(
             cancellation,
             deadline,
             server_timeout,
             async move {
-                match (server.transport, server.url.as_deref()) {
+                let _guard = init_lock.lock().await;
+                if let Some(entry) = self.live_server(name) {
+                    return Ok::<_, Box<dyn std::error::Error>>(entry);
+                }
+                let client = match (server.transport, server.url.as_deref()) {
                     (Some(McpTransport::Stdio), _) | (None, None) => {
                         let command = command(&server, &workspace, &execution, &env_references)?;
                         let transport = TokioChildProcess::new(command)?;
-                        Ok::<_, Box<dyn std::error::Error>>(().serve(transport).await?)
+                        ().serve(transport).await?
                     }
                     (Some(McpTransport::StreamableHttp), _) | (None, Some(_)) => {
                         let url = server
@@ -298,30 +345,26 @@ impl Mcp {
                             http_client(&server)?,
                             config,
                         );
-                        Ok::<_, Box<dyn std::error::Error>>(().serve(transport).await?)
+                        ().serve(transport).await?
                     }
-                }
+                };
+                tracing::debug!(server = %name, "connected MCP server");
+                let entry = Arc::new(ConnectedServer {
+                    client: Arc::new(client),
+                    tools: Mutex::new(None),
+                });
+                let mut servers = self.servers.lock().unwrap();
+                servers.insert(name.to_owned(), Arc::clone(&entry));
+                Ok(entry)
             },
         ));
-        let client = match client {
-            Ok(client) => {
-                tracing::debug!(server = %name, "connected MCP server");
-                Arc::new(client)
-            }
+        match result {
+            Ok(entry) => Ok(entry),
             Err(error) => {
                 tracing::warn!(server = %name, "MCP server connection failed: {error}");
-                return Err(error);
+                Err(error)
             }
-        };
-        let mut servers = self.servers.lock().unwrap();
-        if let Some(existing) = servers
-            .get(name)
-            .filter(|c| !c.peer().is_transport_closed())
-        {
-            return Ok(existing.clone());
         }
-        servers.insert(name.to_owned(), client.clone());
-        Ok(client)
     }
 }
 
@@ -365,6 +408,9 @@ fn http_client(server: &McpServer) -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .default_headers(headers)
         .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .tcp_keepalive(Some(TCP_KEEPALIVE))
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
         .build()?)
 }
 
@@ -378,24 +424,21 @@ where
     F: Future<Output = std::result::Result<T, E>>,
     E: std::fmt::Display,
 {
+    cancellation.check()?;
     let mut future = Box::pin(future);
-    loop {
-        tokio::select! {
-            result = &mut future => {
-                return result.map_err(|error| error.to_string().into());
-            }
-            _ = tokio::time::sleep(CANCEL_POLL) => {
-                if let Err(error) = cancellation.check() {
-                    drop(future);
-                    tokio::task::yield_now().await;
-                    return Err(error);
-                }
-            },
-            _ = wait_until(deadline) => {
-                drop(future);
-                tokio::task::yield_now().await;
-                return Err(Box::new(Timeout { execute: !server_timeout }));
-            },
+    tokio::select! {
+        result = &mut future => {
+            result.map_err(|error| error.to_string().into())
+        }
+        () = cancellation.cancelled() => {
+            drop(future);
+            tokio::task::yield_now().await;
+            Err("turn cancelled".into())
+        }
+        () = wait_until(deadline) => {
+            drop(future);
+            tokio::task::yield_now().await;
+            Err(Box::new(Timeout { execute: !server_timeout }))
         }
     }
 }
@@ -419,22 +462,18 @@ async fn request(
         .await
         .map_err(RequestError::Service)?;
     let received = {
-        let mut response = &mut handle.rx;
-        loop {
-            tokio::select! {
-                result = &mut response => {
-                    break result.map_err(|_| RequestError::Service(ServiceError::TransportClosed));
-                }
-                _ = tokio::time::sleep(CANCEL_POLL) => {
-                    if cancellation.is_cancelled() {
-                        break Err(RequestError::Cancelled { notified: false });
-                    }
-                }
-                _ = wait_until(deadline) => {
-                    break Err(RequestError::Timeout(Timeout {
-                        execute: !server_timeout,
-                    }));
-                }
+        let response = &mut handle.rx;
+        tokio::select! {
+            result = response => {
+                result.map_err(|_| RequestError::Service(ServiceError::TransportClosed))
+            }
+            () = cancellation.cancelled() => {
+                Err(RequestError::Cancelled { notified: false })
+            }
+            () = wait_until(deadline) => {
+                Err(RequestError::Timeout(Timeout {
+                    execute: !server_timeout,
+                }))
             }
         }
     };

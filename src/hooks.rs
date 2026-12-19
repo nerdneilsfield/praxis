@@ -20,8 +20,9 @@ use std::{
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{Arc, Mutex},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// A hook that has not ended by then is stopped.
@@ -40,12 +41,35 @@ pub(crate) enum Verdict {
     Block(String),
 }
 
+#[derive(Debug)]
+struct FileStamp {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+#[derive(Debug)]
+struct DirStamp {
+    dir: PathBuf,
+    exists: bool,
+    modified: Option<SystemTime>,
+    files: Vec<FileStamp>,
+}
+
+#[derive(Debug, Default)]
+struct PlanCache {
+    initialized: bool,
+    dirs: Vec<DirStamp>,
+    files: Vec<(PathBuf, String)>,
+}
+
 /// The hooks of a session: the `[[hooks]]` of the configuration, and the
 /// directories Python hooks are looked for in.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Hooks {
     commands: Vec<Hook>,
     python: Vec<PathBuf>,
+    cache: Arc<Mutex<PlanCache>>,
 }
 
 /// The hooks to run for one event: the command hooks, and the Python files
@@ -79,6 +103,7 @@ impl Hooks {
         Self {
             commands: config.hooks.clone(),
             python,
+            cache: Arc::new(Mutex::new(PlanCache::default())),
         }
     }
 
@@ -86,21 +111,20 @@ impl Hooks {
         // A file counts when its text has the definition. Whether the
         // function is really there is for the interpreter to say.
         let definition = format!("def {}(", event.as_str());
-        let mut files = Vec::new();
-        for dir in &self.python {
-            let Ok(entries) = std::fs::read_dir(dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().is_some_and(|extension| extension == "py")
-                    && std::fs::read_to_string(&path).is_ok_and(|text| text.contains(&definition))
-                {
-                    files.push(path);
-                }
-            }
+        let mut cache = self.cache.lock().unwrap();
+        if !cache.initialized || !dirs_fresh(&cache.dirs) {
+            let (dirs, files) = scan_python_dirs(&self.python);
+            cache.initialized = true;
+            cache.dirs = dirs;
+            cache.files = files;
         }
-        files.sort();
+        let files = cache
+            .files
+            .iter()
+            .filter(|(_, text)| text.contains(&definition))
+            .map(|(path, _)| path.clone())
+            .collect();
+        drop(cache);
         Plan {
             commands: self
                 .commands
@@ -111,6 +135,85 @@ impl Hooks {
             files,
         }
     }
+}
+
+fn dirs_fresh(dirs: &[DirStamp]) -> bool {
+    for stamp in dirs {
+        match std::fs::metadata(&stamp.dir) {
+            Err(_) if !stamp.exists => continue,
+            Ok(meta) if stamp.exists => {
+                let Some(modified) = stamp.modified else {
+                    return false;
+                };
+                if meta.modified().ok() != Some(modified) {
+                    return false;
+                }
+                for file in &stamp.files {
+                    let Some(file_modified) = file.modified else {
+                        return false;
+                    };
+                    let Ok(file_meta) = std::fs::metadata(&file.path) else {
+                        return false;
+                    };
+                    if file_meta.modified().ok() != Some(file_modified)
+                        || file_meta.len() != file.len
+                    {
+                        return false;
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn scan_python_dirs(dirs: &[PathBuf]) -> (Vec<DirStamp>, Vec<(PathBuf, String)>) {
+    let mut stamps = Vec::with_capacity(dirs.len());
+    let mut files = Vec::new();
+    for dir in dirs {
+        let Ok(dir_meta) = std::fs::metadata(dir) else {
+            stamps.push(DirStamp {
+                dir: dir.clone(),
+                exists: false,
+                modified: None,
+                files: Vec::new(),
+            });
+            continue;
+        };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            stamps.push(DirStamp {
+                dir: dir.clone(),
+                exists: true,
+                modified: None,
+                files: Vec::new(),
+            });
+            continue;
+        };
+        let mut dir_files = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|extension| extension == "py") {
+                let meta = std::fs::metadata(&path).ok();
+                dir_files.push(FileStamp {
+                    modified: meta.as_ref().and_then(|m| m.modified().ok()),
+                    len: meta.as_ref().map_or(0, std::fs::Metadata::len),
+                    path: path.clone(),
+                });
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    files.push((path, text));
+                }
+            }
+        }
+        stamps.push(DirStamp {
+            dir: dir.clone(),
+            exists: true,
+            modified: dir_meta.modified().ok(),
+            files: dir_files,
+        });
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    (stamps, files)
 }
 
 /// Prepare a hook process: in the session's sandbox and workspace, with the
@@ -190,12 +293,16 @@ pub(crate) fn run(
     thread::spawn(move || {
         let _ = stdin.write_all(input.as_bytes());
     });
+    const POLL_BACKOFF_MS: [u64; 3] = [2, 5, 20];
+    let mut idle_step = 0usize;
     let deadline = Instant::now() + timeout;
     let code = loop {
         if let Some(code) = group.observe_exit(&child)? {
             break Some(code);
         }
-        if cancellation.wait(Duration::from_millis(20)) || Instant::now() >= deadline {
+        let wait = Duration::from_millis(POLL_BACKOFF_MS[idle_step]);
+        idle_step = (idle_step + 1).min(POLL_BACKOFF_MS.len() - 1);
+        if cancellation.wait(wait) || Instant::now() >= deadline {
             break None;
         }
     };

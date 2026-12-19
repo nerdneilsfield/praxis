@@ -1,11 +1,14 @@
 use crate::Result;
 use std::{
+    future::poll_fn,
     io,
     mem::MaybeUninit,
     process::{Child, ExitStatus},
     sync::{Arc, Condvar, Mutex, MutexGuard},
+    task::Poll,
     time::{Duration, Instant},
 };
+use tokio::sync::Notify;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Phase {
@@ -25,6 +28,7 @@ struct State {
 struct Inner {
     state: Mutex<State>,
     wake: Condvar,
+    notify: Notify,
 }
 
 #[derive(Clone)]
@@ -73,6 +77,7 @@ impl Cancellation {
                 user_cancelled: false,
             }),
             wake: Condvar::new(),
+            notify: Notify::new(),
         })
     }
 
@@ -104,16 +109,71 @@ impl Cancellation {
             .is_some_and(|deadline| Instant::now() >= deadline)
     }
 
-    pub(crate) fn is_cancelled(&self) -> bool {
+    fn cancel_state(&self) -> Phase {
         match self.state().phase {
-            Phase::Completed => false,
-            Phase::Cancelled => true,
+            Phase::Completed => Phase::Completed,
+            Phase::Cancelled => Phase::Cancelled,
             Phase::Running => {
-                self.expired()
+                if self.expired()
                     || self
                         .ancestors
                         .iter()
                         .any(|ancestor| ancestor.state.lock().unwrap().phase == Phase::Cancelled)
+                {
+                    Phase::Cancelled
+                } else {
+                    Phase::Running
+                }
+            }
+        }
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel_state() == Phase::Cancelled
+    }
+
+    /// Wait until this cancellation (or an ancestor) is cancelled, or its deadline expires.
+    pub(crate) async fn cancelled(&self) {
+        match self.cancel_state() {
+            Phase::Cancelled => return,
+            Phase::Completed => std::future::pending::<()>().await,
+            Phase::Running => {}
+        }
+        let mut waiters = Vec::with_capacity(1 + self.ancestors.len());
+        loop {
+            waiters.push(Box::pin(self.inner.notify.notified()));
+            for ancestor in self.ancestors.iter() {
+                waiters.push(Box::pin(ancestor.notify.notified()));
+            }
+            for waiter in &mut waiters {
+                waiter.as_mut().enable();
+            }
+            match self.cancel_state() {
+                Phase::Cancelled => return,
+                Phase::Completed => std::future::pending::<()>().await,
+                Phase::Running => {}
+            }
+            let wait_any = poll_fn(|cx| {
+                for waiter in &mut waiters {
+                    if waiter.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(());
+                    }
+                }
+                Poll::Pending
+            });
+            match self.deadline {
+                Some(deadline) => {
+                    tokio::select! {
+                        () = wait_any => {}
+                        () = tokio::time::sleep_until(deadline.into()) => {}
+                    }
+                }
+                None => wait_any.await,
+            }
+            match self.cancel_state() {
+                Phase::Cancelled => return,
+                Phase::Completed => std::future::pending::<()>().await,
+                Phase::Running => waiters.clear(),
             }
         }
     }
@@ -162,6 +222,7 @@ impl Cancellation {
         }
         state.groups.clear();
         self.inner.wake.notify_all();
+        self.inner.notify.notify_waiters();
         true
     }
 
@@ -223,6 +284,9 @@ impl Cancellation {
         }
         state.groups.clear();
         self.inner.wake.notify_all();
+        if state.phase == Phase::Cancelled {
+            self.inner.notify.notify_waiters();
+        }
     }
 
     /// Wait briefly for cancellation without blocking the confirmation thread
