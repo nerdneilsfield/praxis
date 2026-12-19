@@ -463,15 +463,15 @@ fn distinct_index(
     rows: &[Map<String, Value>],
     field: &str,
 ) -> Option<(Vec<String>, HashMap<String, usize>)> {
-    let mut seen = Vec::new();
-    let mut index = HashMap::new();
+    let mut seen = Vec::with_capacity(rows.len().min(1024));
+    let mut index = HashMap::with_capacity(rows.len().min(1024));
     for row in rows {
         let value = text_cow(row, field)?;
-        if !index.contains_key(value.as_ref()) {
-            let owned = value.into_owned();
+        use std::collections::hash_map::Entry;
+        if let Entry::Vacant(entry) = index.entry(value.as_ref().to_owned()) {
             let pos = seen.len();
-            index.insert(owned.clone(), pos);
-            seen.push(owned);
+            seen.push(entry.key().clone());
+            entry.insert(pos);
         }
     }
     Some((seen, index))
