@@ -1688,7 +1688,7 @@ fn dynamic_max_tokens_and_summary_cap_over_openai_completions() {
     assert_eq!(bodies[0]["max_tokens"], 128_000);
     let shrunk = bodies[1]["max_tokens"].as_u64().expect("shrunk max_tokens");
     assert!(
-        shrunk < 100_000 && shrunk >= 4_096,
+        (4_096..100_000).contains(&shrunk),
         "expected ~100K shrunk budget with margin, got {shrunk}"
     );
     assert_eq!(bodies[2]["max_tokens"], 32_768);

@@ -1880,7 +1880,7 @@ async fn events_watch_receives_lifecycle_and_unwatches() -> Result<()> {
             let text = payload["text"]
                 .as_str()
                 .ok_or("compact turn_finished missing payload.text")?;
-            assert!(text.contains("input tokens"), "unexpected report: {text}");
+            assert!(text.contains("window tokens"), "unexpected report: {text}");
             break;
         }
     }
