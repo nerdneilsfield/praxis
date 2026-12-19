@@ -403,7 +403,9 @@ impl Provider for Chat {
         // A request with `"stream": false` (compaction) is not the assistant's answer: nothing streams.
         let quiet = request["stream"] == false;
         let requested_max_output = request["max_output_tokens"]
-            .as_u64().map(usize::try_from).transpose()?;
+            .as_u64()
+            .map(usize::try_from)
+            .transpose()?;
         let raw_tools = request["tools"].as_array().cloned().unwrap_or_default();
         let requested_hosted = request["hosted_web_search"]
             .get("tool_name")
@@ -539,7 +541,8 @@ impl Provider for Chat {
                     tools.push(json!({"type": tool_name}));
                     tools
                 });
-                let max_tokens = requested_max_output.map_or(route.max_tokens, |cap| cap.min(route.max_tokens));
+                let max_tokens =
+                    requested_max_output.map_or(route.max_tokens, |cap| cap.min(route.max_tokens));
                 let mut options = request_options(route.api, max_tokens, effort.as_deref())?;
                 if let Some(tools) = merged_tools {
                     let mut extra = serde_json::Map::new();

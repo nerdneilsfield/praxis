@@ -2603,11 +2603,21 @@ impl Session {
                 if empty_replies >= 3 {
                     return Err("model returned empty responses repeatedly".into());
                 }
-                if auto_compact && last_estimate > context_budget::auto_compact_threshold(
-                    self.context_budget(), self.fixed.context.auto_compact,
-                ).unwrap_or(usize::MAX) {
+                if auto_compact
+                    && last_estimate
+                        > context_budget::auto_compact_threshold(
+                            self.context_budget(),
+                            self.fixed.context.auto_compact,
+                        )
+                        .unwrap_or(usize::MAX)
+                {
                     self.compact_or_fold_on_overflow(
-                        model, input, None, &mut auto_compact, true, CompactReason::Threshold,
+                        model,
+                        input,
+                        None,
+                        &mut auto_compact,
+                        true,
+                        CompactReason::Threshold,
                     )?;
                 }
                 if let Some(inbox) = &mut self.inbox {
