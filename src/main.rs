@@ -1,3 +1,6 @@
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[cfg(feature = "local")]
 use clap::ArgGroup;
 use clap::{Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
