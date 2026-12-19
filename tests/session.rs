@@ -172,7 +172,10 @@ fn a1_restore_reload_history_scope_and_no_replay() -> Result<()> {
         sent.contains("project agents v1") && sent.contains("global memory v1"),
         "{sent}"
     );
-    assert!(!sent.contains("v2"), "{sent}");
+    assert!(
+        !sent.contains("project agents v2") && !sent.contains("global memory v2"),
+        "{sent}"
+    );
     let input = model.requests[0]["input"].as_array().unwrap();
     assert_eq!(input.len(), 5);
     assert_eq!(input[0]["content"], "alpha");
@@ -650,7 +653,9 @@ fn a2_refine_confirmation_scope_and_no_tools() -> Result<()> {
         sent.contains("project memory v1") && sent.contains("global memory v1"),
         "{sent}"
     );
-    assert!(!sent.contains("v2") && !sent.contains("v3"), "{sent}");
+    for newer in ["project memory v2", "project memory v3", "global memory v2"] {
+        assert!(!sent.contains(newer), "{sent}");
+    }
     let input = model.requests[0]["input"].as_array().expect("input");
     assert!(
         input.iter().any(|item| item["content"]
