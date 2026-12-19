@@ -607,6 +607,9 @@ fn escaped(text: &str) -> String {
 }
 
 fn diagram_lines(source: &str, width: usize) -> Result<Vec<Line<'static>>, String> {
+    if let Some(lines) = sequence_diagram_lines(source, width) {
+        return Ok(lines);
+    }
     // Fit the viewport around the drawing. Constraining node layout can
     // overlap long labels and lose the right side of a branch.
     let gap = if width < 60 { 1 } else { 2 };
@@ -663,6 +666,158 @@ fn diagram_lines(source: &str, width: usize) -> Result<Vec<Line<'static>>, Strin
         lines = clipped;
     }
     Ok(lines)
+}
+
+fn sequence_diagram_lines(source: &str, width: usize) -> Option<Vec<Line<'static>>> {
+    if !source.trim_start().starts_with("sequenceDiagram") {
+        return None;
+    }
+    let mut participants = Vec::<(String, String)>::new();
+    let mut messages = Vec::<(String, String, String, String)>::new();
+    let mut structure = Vec::<String>::new();
+    for raw in source.lines().skip(1) {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line
+            .strip_prefix("participant ")
+            .or_else(|| line.strip_prefix("actor "))
+        {
+            let (id, label) = rest
+                .split_once(" as ")
+                .map_or((rest.trim(), rest.trim()), |(id, label)| {
+                    (id.trim(), label.trim())
+                });
+            if !participants.iter().any(|(known, _)| known == id) {
+                participants.push((id.to_owned(), label.to_owned()));
+            }
+            continue;
+        }
+        let arrows = ["-->>", "--x", "-)", "->>", "->", "-->", "-x"];
+        if let Some((at, arrow)) = arrows
+            .iter()
+            .filter_map(|arrow| line.find(arrow).map(|at| (at, *arrow)))
+            .min_by_key(|(at, _)| *at)
+        {
+            let from = line[..at].trim();
+            let rest = &line[at + arrow.len()..];
+            let (to, body) = rest
+                .split_once(':')
+                .map_or((rest.trim(), ""), |(to, body)| (to.trim(), body.trim()));
+            if !from.is_empty() && !to.is_empty() {
+                for id in [from, to] {
+                    if !participants.iter().any(|(known, _)| known == id) {
+                        participants.push((id.to_owned(), id.to_owned()));
+                    }
+                }
+                messages.push((
+                    from.to_owned(),
+                    arrow.to_owned(),
+                    to.to_owned(),
+                    body.to_owned(),
+                ));
+                continue;
+            }
+        }
+        if matches!(
+            line.split_whitespace().next(),
+            Some("loop" | "alt" | "else" | "opt" | "par" | "and" | "critical" | "break" | "end")
+        ) || line.starts_with("Note ")
+        {
+            structure.push(line.to_owned());
+        }
+    }
+    if participants.is_empty() || messages.is_empty() {
+        return None;
+    }
+    let label = |id: &str| -> String {
+        participants
+            .iter()
+            .find(|(known, _)| known == id)
+            .map_or_else(|| id.to_owned(), |(_, label)| label.clone())
+    };
+    let max_participant = participants
+        .iter()
+        .map(|(_, label)| label.width())
+        .max()
+        .unwrap_or(1)
+        .min(18);
+    let mut lines = vec![Line::styled(
+        format!(
+            "参与者 {}",
+            participants
+                .iter()
+                .map(|(_, label)| fit_sequence(label, max_participant))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        ),
+        theme::muted(),
+    )];
+    let narrow = width < 72;
+    let mut structure_index = 0;
+    for (from, arrow, to, body) in messages {
+        while let Some(item) = structure.get(structure_index) {
+            if item.starts_with("Note ") {
+                lines.push(Line::styled(
+                    fit_sequence(item, width.max(16)),
+                    theme::muted(),
+                ));
+            } else {
+                lines.push(Line::styled(
+                    format!("┄ {}", fit_sequence(item, width.saturating_sub(2).max(8))),
+                    theme::muted(),
+                ));
+            }
+            structure_index += 1;
+            if structure_index >= structure.len() {
+                break;
+            }
+        }
+        let from = fit_sequence(&label(&from), max_participant);
+        let to = fit_sequence(&label(&to), max_participant);
+        let arrow = match arrow.as_str() {
+            "-->>" | "->>" => "──▶",
+            "--x" | "-x" => "──✕",
+            "-)" => "──➜",
+            _ => "──▶",
+        };
+        if narrow {
+            lines.push(Line::raw(format!("{from} {arrow} {to}")));
+            if !body.is_empty() {
+                lines.push(Line::raw(format!(
+                    "  {}",
+                    fit_sequence(&body, width.saturating_sub(2).max(8))
+                )));
+            }
+        } else {
+            let middle = format!("{from} {arrow} {to}");
+            let body_width = width.saturating_sub(middle.width() + 3);
+            lines.push(Line::raw(format!(
+                "{middle}  {}",
+                fit_sequence(&body, body_width.max(8))
+            )));
+        }
+    }
+    Some(lines)
+}
+
+fn fit_sequence(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in text.chars() {
+        let char_width = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1);
+        if used + char_width + 1 > width {
+            break;
+        }
+        used += char_width;
+        out.push(ch);
+    }
+    out.push('…');
+    out
 }
 
 fn mermaid_semantic_summary(source: &str) -> Option<String> {
@@ -1449,6 +1604,17 @@ mod tests {
             .join("\n");
         assert!(sequence_text.contains("用户") && sequence_text.contains("发送"));
         assert!(sequence_text.contains("参与者"));
+        assert!(sequence_text.contains("──▶"));
+        let wide = super::diagram_lines(
+            "sequenceDiagram\n  participant U as 用户\n  participant P as Praxis\n  U->>P: 这是一条很长的消息，需要在终端中折行",
+            100,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        assert!(wide.contains("用户") && wide.contains("Praxis") && wide.contains("消息"));
     }
 
     #[test]
