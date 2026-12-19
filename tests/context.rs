@@ -766,3 +766,74 @@ fn large_window_does_not_compact_at_140k_or_on_empty_replies() -> Result<()> {
     assert_eq!(starts, 0);
     Ok(())
 }
+
+#[test]
+fn context_status_is_ephemeral_updates_after_compact_and_stays_out_of_history() -> Result<()> {
+    let dir = root("ephem-c7");
+    let root = dir.path();
+    let workspace = root.join("work");
+    let config_dir = root.join("config");
+    fs::create_dir_all(&workspace)?;
+    fs::create_dir_all(config_dir.join("memories"))?;
+    fs::write(
+        config_dir.join("config.toml"),
+        "[model]\nname='local'\nbase_url='http://127.0.0.1:1/v1'\napi_key_env=''\ncontext_window=400000\nreserve_output_tokens=128000\n[context]\nauto_compact=0.1\n",
+    )?;
+    let cfg = Config::load(Options {
+        workspace: Some(workspace),
+        config: Some(config_dir.join("config.toml")),
+        state_dir: Some(root.join("state")),
+        ..Default::default()
+    })?;
+    let mut session = Session::create(&cfg)?;
+    let id = session.id().to_owned();
+    let mut model = Fixture {
+        replies: VecDeque::from([
+            reply("one"),
+            call(
+                "c",
+                "praxis host session compact --instructions 'keep marker'",
+            ),
+            reply("two"),
+        ]),
+        compactions: VecDeque::from([reply("COMPACTED-SUMMARY")]),
+        requests: vec![],
+    };
+    session.turn(&mut model, &long("first").repeat(20))?;
+    session.turn(&mut model, "second")?;
+
+    let first_status = &model.requests[0]["context_status"];
+    assert_eq!(first_status["window"], 400_000);
+    assert_eq!(first_status["auto_compact_at"], 360_000);
+    assert_eq!(first_status["max_output"], 128_000);
+    assert!(first_status.get("measured_input").is_none());
+
+    let compact_req = model
+        .requests
+        .iter()
+        .find(|r| r["tool_choice"] == "none")
+        .expect("compaction request");
+    assert!(compact_req.get("context_status").is_none());
+    assert!(
+        !compact_req["input"].to_string().contains("context_status"),
+        "context_status leaked into compaction input"
+    );
+
+    let after_status = &model.requests.last().unwrap()["context_status"];
+    assert!(
+        after_status["estimated_input"].as_u64().unwrap()
+            < first_status["estimated_input"].as_u64().unwrap(),
+        "expected status to reflect smaller context after compaction: before={first_status} after={after_status}"
+    );
+    assert!(after_status.get("measured_input").is_none());
+
+    let db = Connection::open(root.join("state/history.db"))?;
+    let mut stmt = db.prepare(
+        "SELECT kind, payload FROM events WHERE session_id=?1 AND (instr(payload, '[context_status ') > 0 OR instr(payload, '\"context_status\"') > 0)",
+    )?;
+    let leaked: Vec<(String, String)> = stmt
+        .query_map([&id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert!(leaked.is_empty(), "leaked events: {leaked:?}");
+    Ok(())
+}

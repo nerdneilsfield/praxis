@@ -2167,12 +2167,21 @@ impl Session {
                 budget_input,
                 budget_estimated,
             );
+            let context_status = context_budget::status_json(
+                self.fixed.model.context_window,
+                last_estimate,
+                _measured_input,
+                threshold,
+                self.fixed.model.reserve_output_tokens,
+                max_output_tokens,
+            );
             let meter = self.meter(last_estimate)?;
             let request_input = self.request_values(&view);
             self.history.mark_seen();
             let response = match model.respond(json!({
                 "input": request_input,
                 "meter":meter,
+                "context_status": context_status,
                 "instructions": instructions,
                 "tools": tools,
                 "tool_choice": "auto",

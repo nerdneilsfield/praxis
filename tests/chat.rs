@@ -1690,4 +1690,8 @@ fn dynamic_max_tokens_and_summary_cap_over_openai_completions() {
         "expected ~100K shrunk budget with margin, got {shrunk}"
     );
     assert_eq!(bodies[2]["max_tokens"], 32_768);
+    let body1 = bodies[1].to_string();
+    assert!(body1.contains("context_status window=400K"), "{body1}");
+    assert!(body1.contains("measured_input=300K"), "{body1}");
+    assert!(!bodies[2].to_string().contains("context_status"));
 }

@@ -1050,12 +1050,22 @@ fn request_from(request: Value) -> Result<(ChatRequest, Option<ToolChoice>)> {
     let input = request["input"]
         .as_array()
         .ok_or("model request has no input array")?;
+    let status_line = request
+        .get("context_status")
+        .and_then(crate::context_budget::format_status_line);
     let with_meter = |index: usize, mut text: String| {
-        if index + 1 == input.len()
-            && let Some(meter) = request["meter"].as_str()
-        {
-            text.push_str("\n\n");
-            text.push_str(meter);
+        if index + 1 == input.len() {
+            let has_meter = if let Some(meter) = request["meter"].as_str() {
+                text.push_str("\n\n");
+                text.push_str(meter);
+                true
+            } else {
+                false
+            };
+            if let Some(status) = status_line.as_deref() {
+                text.push_str(if has_meter { "\n" } else { "\n\n" });
+                text.push_str(status);
+            }
         }
         text
     };

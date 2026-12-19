@@ -60,6 +60,74 @@ pub fn summary_output_budget(
     dynamic_output_budget(context_window, cap, input_tokens, estimated)
 }
 
+pub fn remaining_before_compact(threshold: Option<usize>, input_tokens: usize) -> Option<usize> {
+    threshold.map(|at| at.saturating_sub(input_tokens))
+}
+
+/// Build the short-lived, structured context status object sent with one model request.
+/// Unavailable optional values are omitted rather than fabricated.
+pub fn status_json(
+    context_window: usize,
+    estimated_input: usize,
+    measured_input: Option<usize>,
+    auto_compact_at: Option<usize>,
+    max_output: usize,
+    current_output_budget: usize,
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("window".into(), json!(context_window));
+    obj.insert("estimated_input".into(), json!(estimated_input));
+    if let Some(measured) = measured_input {
+        obj.insert("measured_input".into(), json!(measured));
+    }
+    if let Some(at) = auto_compact_at {
+        obj.insert("auto_compact_at".into(), json!(at));
+        obj.insert(
+            "remaining_before_compact".into(),
+            json!(
+                remaining_before_compact(Some(at), measured_input.unwrap_or(estimated_input))
+                    .unwrap_or(0)
+            ),
+        );
+    }
+    obj.insert("max_output".into(), json!(max_output));
+    obj.insert("current_output_budget".into(), json!(current_output_budget));
+    Value::Object(obj)
+}
+
+/// Render a compact single-line fallback text block from `status_json`.
+pub fn format_status_line(status: &Value) -> Option<String> {
+    let obj = status.as_object()?;
+    let fmt = |v: &Value| crate::rpc::format::compact(v.as_u64().unwrap_or_default());
+    let mut parts = Vec::with_capacity(7);
+    if let Some(v) = obj.get("window") {
+        parts.push(format!("window={}", fmt(v)));
+    }
+    if let Some(v) = obj.get("estimated_input") {
+        parts.push(format!("estimated_input={}", fmt(v)));
+    }
+    if let Some(v) = obj.get("measured_input") {
+        parts.push(format!("measured_input={}", fmt(v)));
+    }
+    if let Some(v) = obj.get("auto_compact_at") {
+        parts.push(format!("auto_compact_at={}", fmt(v)));
+    }
+    if let Some(v) = obj.get("remaining_before_compact") {
+        parts.push(format!("remaining_before_compact={}", fmt(v)));
+    }
+    if let Some(v) = obj.get("max_output") {
+        parts.push(format!("max_output={}", fmt(v)));
+    }
+    if let Some(v) = obj.get("current_output_budget") {
+        parts.push(format!("current_output_budget={}", fmt(v)));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("[context_status {}]", parts.join(" ")))
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContextStats {
     pub context_window: usize,
@@ -244,6 +312,33 @@ mod tests {
         assert_eq!(
             summary_output_budget(400_000, 16_000, 100_000, false),
             16_000
+        );
+    }
+
+    #[test]
+    fn status_json_omits_missing_measured_and_formats_compactly() {
+        let without = status_json(400_000, 140_000, None, Some(360_000), 128_000, 128_000);
+        assert!(without.get("measured_input").is_none());
+        assert_eq!(without["remaining_before_compact"], 220_000);
+        let line = format_status_line(&without).unwrap();
+        assert!(line.contains("window=400K"), "{line}");
+        assert!(line.contains("auto_compact_at=360K"), "{line}");
+        assert!(!line.contains("measured_input"), "{line}");
+
+        let with = status_json(
+            400_000,
+            140_000,
+            Some(300_000),
+            Some(360_000),
+            128_000,
+            100_000,
+        );
+        assert_eq!(with["measured_input"], 300_000);
+        assert_eq!(with["remaining_before_compact"], 60_000);
+        assert!(
+            format_status_line(&with)
+                .unwrap()
+                .contains("measured_input=300K")
         );
     }
 }
