@@ -37,6 +37,33 @@ impl TextDelta {
     }
 }
 
+#[derive(Debug, Clone)]
+enum UndoEntry {
+    Text(TextDelta),
+    Cell(table::CellEdit),
+}
+
+impl UndoEntry {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Text(d) => d.byte_len(),
+            Self::Cell(c) => c.prev.as_deref().map_or(0, str::len) + c.next.len(),
+        }
+    }
+}
+
+fn line_at<'a>(text: &'a str, offsets: &[usize], idx: usize) -> Option<&'a str> {
+    let &start = offsets.get(idx)?;
+    let end = offsets.get(idx + 1).copied().unwrap_or(text.len());
+    let slice = &text[start..end];
+    Some(
+        slice
+            .strip_suffix('\n')
+            .unwrap_or(slice)
+            .trim_end_matches('\r'),
+    )
+}
+
 fn compute_delta(
     before: &str,
     after: &str,
@@ -354,6 +381,12 @@ pub struct FileDoc {
     pub baseline_text: String,
     /// Cached `self.text != self.baseline_text`, updated whenever either field changes.
     dirty: bool,
+    /// True when `self.text` is synchronized with `self.table` (or no table edit is pending).
+    table_text_synced: bool,
+    /// Net un-saved single-cell edits relative to baseline (`Some(0)` = clean, `None` = diverged).
+    table_cell_delta: Option<isize>,
+    /// `edit_gen` snapshot captured at `begin_save`.
+    save_edit_gen: u64,
     /// Exact disk bytes corresponding to `revision`, used for lossless no-op saves.
     pub baseline_bytes: Vec<u8>,
     /// Monotonic edit generation, incremented on every buffer change.
@@ -362,13 +395,15 @@ pub struct FileDoc {
     pub editing: bool,
     editor: Option<TextArea<'static>>,
     /// Single cross-operation delta undo/redo stack (bounded by count and total byte budget).
-    undo_stack: Vec<TextDelta>,
-    redo_stack: Vec<TextDelta>,
+    undo_stack: Vec<UndoEntry>,
+    redo_stack: Vec<UndoEntry>,
     undo_bytes: usize,
     /// Single in-flight save snapshot.
     pub saving: Option<InFlightSave>,
     /// External disk version `(revision, bytes)` detected while dirty or on `Conflict`.
     pub conflict: Option<(String, Vec<u8>)>,
+    /// Cached conflict unified diff keyed by `(content_rev, disk_rev)`.
+    conflict_diff_cache: Option<((u64, String), Vec<Line<'static>>)>,
     /// Conflict revision explicitly opened and viewed in the diff view (required for `O`).
     pub conflict_viewed_rev: Option<String>,
     /// Whether the conflict unified diff view is currently displayed.
@@ -385,6 +420,10 @@ pub struct FileDoc {
     pending_image: Option<(String, image::DynamicImage)>,
     /// Non-destructive case-insensitive line filter for `.log` files.
     pub log_filter: String,
+    /// Cached 0-based matching line indices keyed by `(content_rev, log_filter)`.
+    log_filter_cache: Option<((u64, String), Vec<usize>)>,
+    /// Cached line start byte offsets keyed by `content_rev`.
+    line_offsets: Option<(u64, Vec<usize>)>,
 }
 
 impl std::fmt::Debug for FileDoc {
@@ -455,6 +494,9 @@ impl FileDoc {
             trailing_newline: false,
             baseline_text: String::new(),
             dirty: false,
+            table_text_synced: true,
+            table_cell_delta: Some(0),
+            save_edit_gen: 0,
             baseline_bytes: Vec::new(),
             edit_gen: 0,
             editing: false,
@@ -464,6 +506,7 @@ impl FileDoc {
             undo_bytes: 0,
             saving: None,
             conflict: None,
+            conflict_diff_cache: None,
             conflict_viewed_rev: None,
             conflict_diff_open: false,
             viewport_rows: 20,
@@ -472,6 +515,8 @@ impl FileDoc {
             image_zoom: 1.0,
             pending_image: None,
             log_filter: String::new(),
+            log_filter_cache: None,
+            line_offsets: None,
         }
     }
 
@@ -551,6 +596,8 @@ impl FileDoc {
                     text.to_owned()
                 };
                 self.sync_dirty();
+                self.table_text_synced = true;
+                self.table_cell_delta = Some(0);
                 self.line_count = count_lines(&self.text);
                 self.content_rev += 1;
                 self.preview_cache = None;
@@ -595,10 +642,13 @@ impl FileDoc {
                 self.baseline_bytes = bytes.to_vec();
                 self.text = text;
                 self.dirty = false;
+                self.table_text_synced = true;
+                self.table_cell_delta = Some(0);
                 self.line_count = count_lines(&self.text);
                 self.content_rev += 1;
                 self.preview_cache = None;
                 self.conflict = None;
+                self.conflict_diff_cache = None;
                 self.conflict_viewed_rev = None;
                 self.conflict_diff_open = false;
                 self.undo_stack.clear();
@@ -662,6 +712,17 @@ impl FileDoc {
     }
 
     pub fn current_bytes(&self) -> Vec<u8> {
+        if table::is_tabular(&self.path)
+            && let Some(table) = &self.table
+            && !self.table_text_synced
+        {
+            if self.table_cell_delta == Some(0) {
+                return self.baseline_bytes.clone();
+            }
+            if let Ok(bytes) = table.serialize_bytes(self.has_bom, self.trailing_newline) {
+                return bytes;
+            }
+        }
         if self.text == self.baseline_text {
             return self.baseline_bytes.clone();
         }
@@ -680,10 +741,45 @@ impl FileDoc {
         self.dirty = self.text != self.baseline_text;
     }
 
+    fn flush_table_text_only(&mut self) {
+        if self.table_text_synced {
+            return;
+        }
+        let Some(table) = &self.table else {
+            self.table_text_synced = true;
+            return;
+        };
+        if self.table_cell_delta == Some(0) {
+            self.text = self.baseline_text.clone();
+            self.line_count = count_lines(&self.text);
+            self.sync_dirty();
+            self.table_text_synced = true;
+            self.preview_cache = None;
+            return;
+        }
+        if let Ok(serialized) = table.serialize() {
+            self.text = serialized;
+            self.line_count = count_lines(&self.text);
+            self.sync_dirty();
+            self.table_text_synced = true;
+            self.preview_cache = None;
+            if !self.search_query.is_empty() {
+                self.refresh_search_matches();
+            }
+        }
+    }
+
     pub fn is_dirty(&self) -> bool {
-        self.state == FileState::Ready
-            && self.artifact_id.is_none()
-            && (self.dirty || self.table_editing())
+        if self.state != FileState::Ready || self.artifact_id.is_some() {
+            return false;
+        }
+        if self.table_editing() {
+            return true;
+        }
+        if self.table.is_some() && !self.table_text_synced {
+            return self.table_cell_delta != Some(0);
+        }
+        self.dirty
     }
 
     /// Discard unsaved local edits and restore the buffer to the saved baseline.
@@ -696,11 +792,14 @@ impl FileDoc {
             self.baseline_text = text.clone();
             self.text = text;
             self.dirty = false;
+            self.table_text_synced = true;
+            self.table_cell_delta = Some(0);
             self.line_count = count_lines(&self.text);
             self.edit_gen += 1;
             self.content_rev += 1;
             self.preview_cache = None;
             self.conflict = None;
+            self.conflict_diff_cache = None;
             self.conflict_viewed_rev = None;
             self.conflict_diff_open = false;
             self.undo_stack.clear();
@@ -736,6 +835,8 @@ impl FileDoc {
 
     fn apply_editor_text(&mut self, next: String) {
         self.text = next;
+        self.table_text_synced = true;
+        self.table_cell_delta = None;
         self.sync_dirty();
         self.line_count = count_lines(&self.text);
         self.edit_gen += 1;
@@ -807,12 +908,61 @@ impl FileDoc {
     pub fn set_log_filter(&mut self, query: String) -> usize {
         self.log_filter = query;
         self.scroll = 0;
+        self.ensure_log_filter_cache();
         self.filtered_line_count()
+    }
+
+    fn ensure_log_filter_cache(&mut self) {
+        if !is_log(&self.path) || self.log_filter.is_empty() {
+            self.log_filter_cache = None;
+            return;
+        }
+        if self
+            .log_filter_cache
+            .as_ref()
+            .is_some_and(|((rev, q), _)| *rev == self.content_rev && q == &self.log_filter)
+        {
+            return;
+        }
+        let needle = self.log_filter.to_lowercase();
+        let indices: Vec<usize> = self
+            .text
+            .lines()
+            .enumerate()
+            .filter_map(|(i, line)| line.to_lowercase().contains(&needle).then_some(i))
+            .collect();
+        self.log_filter_cache = Some(((self.content_rev, self.log_filter.clone()), indices));
+    }
+
+    fn ensure_line_offsets(&mut self) {
+        if self
+            .line_offsets
+            .as_ref()
+            .is_some_and(|(rev, _)| *rev == self.content_rev)
+        {
+            return;
+        }
+        let mut offsets = Vec::with_capacity(self.line_count.saturating_add(1));
+        if !self.text.is_empty() {
+            offsets.push(0);
+            for (i, b) in self.text.bytes().enumerate() {
+                if b == b'\n' && i + 1 < self.text.len() {
+                    offsets.push(i + 1);
+                }
+            }
+        }
+        self.line_offsets = Some((self.content_rev, offsets));
     }
 
     fn filtered_line_count(&self) -> usize {
         if !is_log(&self.path) || self.log_filter.is_empty() {
             return self.line_count;
+        }
+        if let Some(((rev, q), indices)) = &self.log_filter_cache
+            && *rev == self.content_rev
+            && q == &self.log_filter
+        {
+            return indices.len();
         }
         let needle = self.log_filter.to_lowercase();
         self.text
@@ -831,6 +981,7 @@ impl FileDoc {
         if self.state != FileState::Ready {
             return Err("文件未就绪，暂不可编辑");
         }
+        self.flush_table_text_only();
         self.ensure_editor();
         self.editing = true;
         self.conflict_diff_open = false;
@@ -855,11 +1006,11 @@ impl FileDoc {
         self.undo_bytes
     }
 
-    fn push_undo_delta(&mut self, delta: TextDelta) {
+    fn push_undo_entry(&mut self, entry: UndoEntry) {
         for dropped in self.redo_stack.drain(..) {
             self.undo_bytes = self.undo_bytes.saturating_sub(dropped.byte_len());
         }
-        let cost = delta.byte_len();
+        let cost = entry.byte_len();
         if cost > MAX_UNDO_BYTES {
             self.undo_stack.clear();
             self.undo_bytes = 0;
@@ -872,7 +1023,11 @@ impl FileDoc {
             self.undo_bytes = self.undo_bytes.saturating_sub(oldest.byte_len());
         }
         self.undo_bytes += cost;
-        self.undo_stack.push(delta);
+        self.undo_stack.push(entry);
+    }
+
+    fn push_undo_delta(&mut self, delta: TextDelta) {
+        self.push_undo_entry(UndoEntry::Text(delta));
     }
 
     fn set_text_and_sync(&mut self, next: String, cursor: (usize, usize)) {
@@ -981,6 +1136,8 @@ impl FileDoc {
             self.push_undo_delta(delta);
         }
         self.text = next;
+        self.table_text_synced = true;
+        self.table_cell_delta = None;
         self.sync_dirty();
         self.editor = None;
         self.line_count = count_lines(&self.text);
@@ -1020,6 +1177,7 @@ impl FileDoc {
         if self.table_editing() {
             return Err("正在编辑单元格，不能执行区域粘贴".into());
         }
+        self.flush_table_text_only();
         let Some(table) = self.table.as_mut() else {
             return Err("当前不是表格视图".into());
         };
@@ -1095,6 +1253,9 @@ impl FileDoc {
         if self.artifact_id.is_some() && !view_only {
             return Err("归档产物为只读，不能编辑".into());
         }
+        if !view_only {
+            self.flush_table_text_only();
+        }
         let Some(table) = self.table.as_mut() else {
             return Err("当前不是表格视图".into());
         };
@@ -1108,19 +1269,32 @@ impl FileDoc {
         self.mode == ViewMode::Table && self.table.as_ref().is_some_and(|t| t.cell_edit.is_some())
     }
 
-    /// Commit any active table cell edit into `self.text` and the shared undo stack.
+    /// Commit any active table cell edit without re-serializing the entire CSV/TSV buffer.
     pub fn commit_table_edit(&mut self) -> Result<bool, String> {
+        if self.artifact_id.is_some() {
+            let has_edit = self.table.as_ref().is_some_and(|t| t.cell_edit.is_some());
+            if has_edit
+                && let Some(table) = self.table.as_mut()
+                && table.commit_edit_cell().is_some()
+            {
+                return Err("归档产物为只读，不能编辑".into());
+            }
+            return Ok(false);
+        }
         let Some(table) = self.table.as_mut() else {
             return Ok(false);
         };
-        if let Some(serialized) = table.commit_edit()? {
-            if self.artifact_id.is_some() {
-                return Err("归档产物为只读，不能编辑".into());
-            }
-            self.apply_table_serialized(serialized);
-            return Ok(true);
-        }
-        Ok(false)
+        let Some(edit) = table.commit_edit_cell() else {
+            return Ok(false);
+        };
+        self.push_undo_entry(UndoEntry::Cell(edit));
+        self.table_cell_delta = self.table_cell_delta.filter(|&d| d >= 0).map(|d| d + 1);
+        self.table_text_synced = false;
+        self.dirty = true;
+        self.edit_gen += 1;
+        self.content_rev += 1;
+        self.preview_cache = None;
+        Ok(true)
     }
 
     /// Forward a key to the CSV/TSV grid; commits changes into the shared undo stack.
@@ -1135,6 +1309,9 @@ impl FileDoc {
         {
             return Err("归档产物为只读，不能编辑".into());
         }
+        if self.table_editing() && key.code == KeyCode::Enter && key.modifiers.is_empty() {
+            return self.commit_table_edit();
+        }
         let Some(table) = self.table.as_mut() else {
             return Ok(false);
         };
@@ -1147,43 +1324,96 @@ impl FileDoc {
     }
 
     fn apply_atomic_text(&mut self, next: String) {
+        self.flush_table_text_only();
         let cursor = self.editor_cursor();
         let Some(delta) = compute_delta(&self.text, &next, cursor, cursor) else {
             return;
         };
         self.push_undo_delta(delta);
+        self.table_text_synced = true;
+        self.table_cell_delta = None;
         self.set_text_and_sync(next, cursor);
     }
 
     /// Undo the latest edit on the single delta undo stack (works in both view and edit mode).
     pub fn undo_edit(&mut self) -> bool {
-        let Some(delta) = self.undo_stack.pop() else {
+        let Some(entry) = self.undo_stack.pop() else {
             return false;
         };
-        let mut prev = self.text.clone();
-        prev.replace_range(
-            delta.start..delta.start + delta.inserted.len(),
-            &delta.removed,
-        );
-        let cursor = delta.before_cursor;
-        self.redo_stack.push(delta);
-        self.set_text_and_sync(prev, cursor);
+        match entry {
+            UndoEntry::Text(delta) => {
+                let mut prev = self.text.clone();
+                prev.replace_range(
+                    delta.start..delta.start + delta.inserted.len(),
+                    &delta.removed,
+                );
+                let cursor = delta.before_cursor;
+                self.redo_stack.push(UndoEntry::Text(delta));
+                self.table_text_synced = true;
+                self.table_cell_delta = None;
+                self.set_text_and_sync(prev, cursor);
+            }
+            UndoEntry::Cell(edit) => {
+                if let Some(table) = self.table.as_mut() {
+                    table.apply_cell_edit(&edit, true);
+                }
+                self.table_cell_delta = self.table_cell_delta.map(|d| d - 1);
+                self.table_text_synced = false;
+                self.dirty = self.table_cell_delta != Some(0);
+                self.edit_gen += 1;
+                self.content_rev += 1;
+                self.preview_cache = None;
+                if self.mode != ViewMode::Table || self.editor.is_some() {
+                    self.flush_table_text_only();
+                    if self.editor.is_some() {
+                        let cursor = self.editor_cursor();
+                        self.set_text_and_sync(self.text.clone(), cursor);
+                    }
+                }
+                self.redo_stack.push(UndoEntry::Cell(edit));
+            }
+        }
         true
     }
 
     /// Redo the latest undone edit on the single delta undo stack.
     pub fn redo_edit(&mut self) -> bool {
-        let Some(delta) = self.redo_stack.pop() else {
+        let Some(entry) = self.redo_stack.pop() else {
             return false;
         };
-        let mut next = self.text.clone();
-        next.replace_range(
-            delta.start..delta.start + delta.removed.len(),
-            &delta.inserted,
-        );
-        let cursor = delta.after_cursor;
-        self.undo_stack.push(delta);
-        self.set_text_and_sync(next, cursor);
+        match entry {
+            UndoEntry::Text(delta) => {
+                let mut next = self.text.clone();
+                next.replace_range(
+                    delta.start..delta.start + delta.removed.len(),
+                    &delta.inserted,
+                );
+                let cursor = delta.after_cursor;
+                self.undo_stack.push(UndoEntry::Text(delta));
+                self.table_text_synced = true;
+                self.table_cell_delta = None;
+                self.set_text_and_sync(next, cursor);
+            }
+            UndoEntry::Cell(edit) => {
+                if let Some(table) = self.table.as_mut() {
+                    table.apply_cell_edit(&edit, false);
+                }
+                self.table_cell_delta = self.table_cell_delta.map(|d| d + 1);
+                self.table_text_synced = false;
+                self.dirty = self.table_cell_delta != Some(0);
+                self.edit_gen += 1;
+                self.content_rev += 1;
+                self.preview_cache = None;
+                if self.mode != ViewMode::Table || self.editor.is_some() {
+                    self.flush_table_text_only();
+                    if self.editor.is_some() {
+                        let cursor = self.editor_cursor();
+                        self.set_text_and_sync(self.text.clone(), cursor);
+                    }
+                }
+                self.undo_stack.push(UndoEntry::Cell(edit));
+            }
+        }
         true
     }
 
@@ -1257,16 +1487,17 @@ impl FileDoc {
         if find.is_empty() || self.artifact_id.is_some() || self.state != FileState::Ready {
             return 0;
         }
-        if self.mode == ViewMode::Table
-            && let Some(table) = self.table.as_mut()
-        {
-            return match table.replace_all_cells(find, with) {
-                Ok(Some((count, serialized))) => {
-                    self.apply_table_serialized(serialized);
-                    count
-                }
-                _ => 0,
-            };
+        if self.mode == ViewMode::Table && self.table.is_some() {
+            self.flush_table_text_only();
+            if let Some(table) = self.table.as_mut() {
+                return match table.replace_all_cells(find, with) {
+                    Ok(Some((count, serialized))) => {
+                        self.apply_table_serialized(serialized);
+                        count
+                    }
+                    _ => 0,
+                };
+            }
         }
         let count = self.text.matches(find).count();
         if count == 0 {
@@ -1390,6 +1621,7 @@ impl FileDoc {
         if self.saving.is_some() {
             return Err("正在保存中，请稍候");
         }
+        self.flush_table_text_only();
         let bytes = self.current_bytes();
         if bytes.len() > crate::rpc::types::MAX_FILE_RPC_BYTES {
             return Err("文件超出 RPC 大小限制，无法保存");
@@ -1401,6 +1633,7 @@ impl FileDoc {
         } else {
             override_revision.or_else(|| self.revision.clone())
         };
+        self.save_edit_gen = self.edit_gen;
         self.saving = Some(InFlightSave {
             snapshot_text: self.text.clone(),
             snapshot_bytes: bytes.clone(),
@@ -1426,7 +1659,14 @@ impl FileDoc {
         self.revision = Some(new_rev);
         self.baseline_text = save.snapshot_text;
         self.baseline_bytes = save.snapshot_bytes;
-        self.sync_dirty();
+        if self.edit_gen == self.save_edit_gen {
+            self.table_cell_delta = Some(0);
+            self.table_text_synced = true;
+            self.dirty = false;
+        } else {
+            self.table_cell_delta = None;
+            self.sync_dirty();
+        }
         if save.save_as_target.is_some() {
             // Invalidate in-flight reads and image/preview caches tied to the old directory/path.
             self.epoch += 1;
@@ -1437,6 +1677,7 @@ impl FileDoc {
             self.refresh_markdown_index();
         }
         self.conflict = None;
+        self.conflict_diff_cache = None;
         self.conflict_viewed_rev = None;
         self.conflict_diff_open = false;
         (save.refresh_after, !self.is_dirty())
@@ -1532,6 +1773,7 @@ impl FileDoc {
             return Ok(());
         }
         if self.mode == ViewMode::Table && mode == ViewMode::Source {
+            self.flush_table_text_only();
             self.table_error = None;
             self.mode = ViewMode::Source;
             self.preview_cache = None;
@@ -1688,6 +1930,8 @@ impl FileDoc {
         };
         self.conflict_viewed_rev = Some(rev.clone());
         self.conflict_diff_open = true;
+        self.conflict_diff_cache = None;
+        self.ensure_conflict_diff_cache();
         self.scroll = 0;
         self.left = 0;
         true
@@ -1698,14 +1942,14 @@ impl FileDoc {
         let Some((rev, bytes)) = self.conflict.take() else {
             return false;
         };
+        self.conflict_diff_cache = None;
         let path = self.path.clone();
         self.edit_gen += 1;
         self.apply_read(path, rev, &bytes);
         true
     }
 
-    /// True when the conflict diff view is open and has scrollable lines.
-    pub fn conflict_diff_lines(&self) -> Vec<Line<'static>> {
+    fn compute_conflict_diff_lines(&self) -> Vec<Line<'static>> {
         let Some((disk_rev, disk_bytes)) = &self.conflict else {
             return Vec::new();
         };
@@ -1734,9 +1978,35 @@ impl FileDoc {
         rows
     }
 
+    fn ensure_conflict_diff_cache(&mut self) {
+        self.flush_table_text_only();
+        let Some((disk_rev, _)) = &self.conflict else {
+            self.conflict_diff_cache = None;
+            return;
+        };
+        if self
+            .conflict_diff_cache
+            .as_ref()
+            .is_some_and(|((rev, d_rev), _)| *rev == self.content_rev && d_rev == disk_rev)
+        {
+            return;
+        }
+        let disk_rev = disk_rev.clone();
+        let rows = self.compute_conflict_diff_lines();
+        self.conflict_diff_cache = Some(((self.content_rev, disk_rev), rows));
+    }
+
     pub fn max_scroll(&self) -> usize {
         let total = if self.conflict_diff_open {
-            self.conflict_diff_lines().len()
+            if let Some((disk_rev, _)) = &self.conflict
+                && let Some(((rev, d_rev), rows)) = &self.conflict_diff_cache
+                && *rev == self.content_rev
+                && d_rev == disk_rev
+            {
+                rows.len()
+            } else {
+                self.compute_conflict_diff_lines().len()
+            }
         } else if self.mode == ViewMode::Preview && self.rendered_len > 0 {
             self.rendered_len
         } else if is_log(&self.path) && !self.log_filter.is_empty() {
@@ -2724,7 +2994,7 @@ fn build_preview_cache(
 
 fn highlight_spans(
     line: &str,
-    matches: &[(usize, usize)],
+    matches: &[(usize, usize, usize)],
     left: usize,
     room: usize,
 ) -> Vec<Span<'static>> {
@@ -2736,7 +3006,11 @@ fn highlight_spans(
     let mut col = 0usize;
     let mut used = 0usize;
     let mut push_segment = |seg: &str, style: Style| {
-        for ch in seg.chars() {
+        let mut out_start: Option<usize> = None;
+        let mut out_end = 0usize;
+        let mut clipped_left = false;
+        let mut hit_limit = false;
+        for (idx, ch) in seg.char_indices() {
             let w = ch.width().unwrap_or(0);
             if col + w <= left {
                 col += w;
@@ -2744,22 +3018,39 @@ fn highlight_spans(
             }
             if col < left {
                 if used < room {
-                    spans.push(Span::styled(" ", style));
+                    clipped_left = true;
                     used += 1;
                 }
                 col += w;
                 continue;
             }
             if used + w > room {
-                return false;
+                hit_limit = true;
+                break;
             }
-            spans.push(Span::styled(ch.to_string(), style));
+            if out_start.is_none() {
+                out_start = Some(idx);
+            }
+            out_end = idx + ch.len_utf8();
             used += w;
             col += w;
         }
-        true
+        if clipped_left {
+            if let Some(s) = out_start {
+                let mut text = String::with_capacity(1 + out_end - s);
+                text.push(' ');
+                text.push_str(&seg[s..out_end]);
+                spans.push(Span::styled(text, style));
+            } else {
+                spans.push(Span::styled(" ", style));
+            }
+        } else if let Some(s) = out_start {
+            spans.push(Span::styled(seg[s..out_end].to_owned(), style));
+        }
+        !hit_limit
     };
-    for &(start, end) in matches {
+    let hl = Style::default().add_modifier(Modifier::REVERSED);
+    for &(_, start, end) in matches {
         if start > cursor
             && start <= line.len()
             && !push_segment(&line[cursor..start], Style::default())
@@ -2767,7 +3058,6 @@ fn highlight_spans(
             return spans;
         }
         if start <= end && end <= line.len() {
-            let hl = Style::default().add_modifier(Modifier::REVERSED);
             if !push_segment(&line[start..end], hl) {
                 return spans;
             }
@@ -2785,6 +3075,11 @@ fn draw_source_body(doc: &mut FileDoc, body: Rect, buffer: &mut Buffer) {
     if let Some(line) = doc.target_line.take() {
         doc.jump_to_line(line);
     }
+    let filtered_log = is_log(&doc.path) && !doc.log_filter.is_empty();
+    if filtered_log {
+        doc.ensure_log_filter_cache();
+    }
+    doc.ensure_line_offsets();
     if doc.follow {
         doc.scroll = doc.max_scroll();
     } else {
@@ -2793,30 +3088,37 @@ fn draw_source_body(doc: &mut FileDoc, body: Rect, buffer: &mut Buffer) {
     let gutter_digits = doc.line_count.max(1).to_string().len();
     let gutter_width = gutter_digits + 2;
     let text_room = usize::from(body.width).saturating_sub(gutter_width);
-    let log_needle =
-        (is_log(&doc.path) && !doc.log_filter.is_empty()).then(|| doc.log_filter.to_lowercase());
     let diff_mode = is_diff(&doc.path);
-    let mut rendered = Vec::with_capacity(usize::from(body.height));
-    let filtered: Vec<(usize, &str)> = doc
-        .text
-        .lines()
-        .enumerate()
-        .filter(|(_, line)| {
-            log_needle
-                .as_ref()
-                .is_none_or(|n| line.to_lowercase().contains(n))
-        })
-        .skip(doc.scroll)
-        .take(usize::from(body.height))
-        .collect();
-    for (zero_idx, line) in filtered {
+    let take = usize::from(body.height);
+    let mut rendered = Vec::with_capacity(take);
+    let Some((_, offsets)) = doc.line_offsets.as_ref() else {
+        return;
+    };
+    let visible_indices: Vec<usize> = if filtered_log {
+        doc.log_filter_cache
+            .as_ref()
+            .map(|(_, indices)| {
+                indices
+                    .iter()
+                    .skip(doc.scroll)
+                    .take(take)
+                    .copied()
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        let end = (doc.scroll + take).min(offsets.len());
+        (doc.scroll..end).collect()
+    };
+    for zero_idx in visible_indices {
+        let Some(clean) = line_at(&doc.text, offsets, zero_idx) else {
+            continue;
+        };
         let num = zero_idx + 1;
-        let clean = line.trim_end_matches('\r');
-        let line_matches: Vec<(usize, usize)> = doc
-            .search_matches
-            .iter()
-            .filter_map(|&(l, s, e)| (l == num).then_some((s, e)))
-            .collect();
+        let match_start = doc.search_matches.partition_point(|&(l, _, _)| l < num);
+        let match_end =
+            match_start + doc.search_matches[match_start..].partition_point(|&(l, _, _)| l == num);
+        let line_matches = &doc.search_matches[match_start..match_end];
         let is_hl = doc.highlight_line == Some(num) || !line_matches.is_empty();
         let num_style = if is_hl {
             theme::accent().add_modifier(Modifier::BOLD)
@@ -2845,12 +3147,12 @@ fn draw_source_body(doc: &mut FileDoc, body: Rect, buffer: &mut Buffer) {
                 style,
             ));
         } else {
-            row_spans.extend(highlight_spans(clean, &line_matches, doc.left, text_room));
+            row_spans.extend(highlight_spans(clean, line_matches, doc.left, text_room));
         }
         rendered.push(Line::from(row_spans));
     }
     if rendered.is_empty() {
-        let msg = if log_needle.is_some() {
+        let msg = if filtered_log {
             "（无匹配日志行）"
         } else {
             "（空文件）"
@@ -2917,6 +3219,13 @@ fn draw_inner(
         "源码"
     };
     let follow_tag = if doc.follow { " [跟随]" } else { "" };
+    if doc.state == FileState::Ready {
+        if doc.conflict_diff_open {
+            doc.ensure_conflict_diff_cache();
+        } else if is_log(&doc.path) && !doc.log_filter.is_empty() {
+            doc.ensure_log_filter_cache();
+        }
+    }
     let header_text = match &doc.state {
         FileState::Loading => format!("{tag}{} · 正在读取…", doc.path),
         FileState::Ready => format!(
@@ -2951,12 +3260,17 @@ fn draw_inner(
             }
         }
         FileState::Ready if body.height > 0 && doc.conflict_diff_open => {
-            let rows = doc.conflict_diff_lines();
-            let visible: Vec<Line<'static>> = rows
-                .into_iter()
-                .skip(doc.scroll)
-                .take(usize::from(body.height))
-                .collect();
+            let visible: Vec<Line<'static>> = doc
+                .conflict_diff_cache
+                .as_ref()
+                .map(|(_, rows)| {
+                    rows.iter()
+                        .skip(doc.scroll)
+                        .take(usize::from(body.height))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
             Paragraph::new(visible).render(body, buffer);
         }
         FileState::Ready if body.height > 0 && doc.editing => {

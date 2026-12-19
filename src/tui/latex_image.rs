@@ -251,6 +251,7 @@ fn run_sandboxed(
 
     let mut child = cmd.spawn().map_err(|e| format!("启动 TeX 命令失败：{e}"))?;
     let pid = child.id();
+    let mut poll_ms = 2u64;
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
@@ -273,7 +274,13 @@ fn run_sandboxed(
                 let _ = child.wait();
                 return Err("TeX 渲染超时".into());
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(15)),
+            Ok(None) => {
+                std::thread::sleep(Duration::from_millis(poll_ms));
+                poll_ms = match poll_ms {
+                    2 => 5,
+                    _ => 15,
+                };
+            }
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();

@@ -11,8 +11,35 @@ use ratatui_image::{
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 
+const MAX_CACHED_FILES: usize = 24;
+const MAX_DRAWN_SLOTS: usize = 24;
 const MAX_RICH_IMAGES: usize = 128;
 const MAX_RICH_FAILED: usize = 256;
+
+fn promote_lru<K: Eq + std::hash::Hash + Clone>(
+    order: &mut VecDeque<K>,
+    used: &HashSet<K>,
+    max_len: usize,
+    mut remove: impl FnMut(&K),
+) {
+    if !used.is_empty() {
+        order.retain(|k| !used.contains(k));
+        for k in used {
+            order.push_back(k.clone());
+        }
+    }
+    while order.len() > max_len {
+        let Some(front) = order.front() else {
+            break;
+        };
+        if used.contains(front) {
+            break;
+        }
+        if let Some(evicted) = order.pop_front() {
+            remove(&evicted);
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub(super) struct RichRequest {
@@ -40,7 +67,9 @@ pub struct Pictures {
     pub zoom: u16,
     pub offset: (u16, u16),
     files: HashMap<String, DynamicImage>,
+    files_order: VecDeque<String>,
     drawn: HashMap<(u64, String), DrawnSlot>,
+    drawn_order: VecDeque<(u64, String)>,
     /// The `(pane, sha)` slots drawn in the frame being painted.
     used: HashSet<(u64, String)>,
     used_files: HashSet<String>,
@@ -72,7 +101,9 @@ impl Pictures {
             zoom: 1,
             offset: (0, 0),
             files: HashMap::new(),
+            files_order: VecDeque::new(),
             drawn: HashMap::new(),
+            drawn_order: VecDeque::new(),
             used: HashSet::new(),
             used_files: HashSet::new(),
             asked: HashSet::new(),
@@ -110,6 +141,7 @@ impl Pictures {
             _ => ProtocolType::Halfblocks,
         });
         self.drawn.clear();
+        self.drawn_order.clear();
     }
 
     pub fn label(&self) -> String {
@@ -183,6 +215,7 @@ impl Pictures {
                         self.rich_refs.remove(&oldest);
                         self.rich_images.remove(&oldest);
                         self.drawn.retain(|(_, sha), _| sha != &oldest);
+                        self.drawn_order.retain(|(_, sha)| sha != &oldest);
                         self.rich_sources.remove(&oldest);
                     }
                     self.rich_order.push_back(key.clone());
@@ -237,15 +270,23 @@ impl Pictures {
     }
 
     pub fn open_cached(&mut self, sha256: &str) -> bool {
-        let Some(file) = self.files.get(sha256) else {
+        let Some(file) = self
+            .rich_images
+            .get(sha256)
+            .or_else(|| self.files.get(sha256))
+        else {
             return false;
         };
+        let (width, height) = (file.width(), file.height());
+        let rich = self.rich_refs.get(sha256);
+        let mime = rich.map_or_else(|| "image/png".into(), |r| r.mime.clone());
+        let name = rich.and_then(|r| r.name.clone());
         self.open(ImageRef {
             sha256: sha256.to_owned(),
-            mime: "image/png".into(),
-            width: file.width(),
-            height: file.height(),
-            name: None,
+            mime,
+            width,
+            height,
+            name,
         });
         true
     }
@@ -316,6 +357,8 @@ impl Pictures {
     pub fn insert(&mut self, sha256: String, file: Option<DynamicImage>) {
         self.asked.remove(&sha256);
         if let Some(file) = file {
+            self.files_order.retain(|k| k != &sha256);
+            self.files_order.push_back(sha256.clone());
             self.files.insert(sha256, file);
         }
     }
@@ -325,8 +368,21 @@ impl Pictures {
     }
 
     pub fn frame_done(&mut self) {
-        self.drawn.retain(|key, _| self.used.contains(key));
-        self.files.retain(|sha, _| self.used_files.contains(sha));
+        self.used.retain(|k| self.drawn.contains_key(k));
+        self.used_files.retain(|k| self.files.contains_key(k));
+        let drawn = &mut self.drawn;
+        promote_lru(&mut self.drawn_order, &self.used, MAX_DRAWN_SLOTS, |k| {
+            drawn.remove(k);
+        });
+        let files = &mut self.files;
+        promote_lru(
+            &mut self.files_order,
+            &self.used_files,
+            MAX_CACHED_FILES,
+            |k| {
+                files.remove(k);
+            },
+        );
         self.used.clear();
         self.used_files.clear();
     }
@@ -354,14 +410,16 @@ impl Pictures {
     ) {
         let sha = &image.sha256;
         let key = (pane, sha.clone());
-        self.used.insert(key.clone());
-        self.used_files.insert(sha.clone());
         let Some(file) = self.files.get(sha).or_else(|| self.rich_images.get(sha)) else {
             if self.asked.insert(sha.clone()) {
                 self.missing.push(sha.clone());
             }
             return;
         };
+        if self.files.contains_key(sha) {
+            self.used_files.insert(sha.clone());
+        }
+        self.used.insert(key.clone());
         let clip = Rect::new(offset.0, offset.1, area.width, area.height);
         if self
             .drawn
@@ -378,7 +436,15 @@ impl Pictures {
             let h = px(clip.bottom(), full.1, image.height)
                 .saturating_sub(y)
                 .max(1);
-            let protocol = self.picker.new_resize_protocol(file.crop_imm(x, y, w, h));
+            let view = if x == 0 && y == 0 && w == file.width() && h == file.height() {
+                file.clone()
+            } else {
+                file.crop_imm(x, y, w, h)
+            };
+            let protocol = self.picker.new_resize_protocol(view);
+            if !self.drawn.contains_key(&key) {
+                self.drawn_order.push_back(key.clone());
+            }
             self.drawn.insert(key.clone(), (clip, full, protocol));
         }
         let (_, _, protocol) = self.drawn.get_mut(&key).unwrap();

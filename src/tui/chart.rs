@@ -597,11 +597,11 @@ fn distinct_index(
     let mut index = HashMap::with_capacity(rows.len().min(1024));
     for row in rows {
         let value = text_cow(row, field)?;
-        use std::collections::hash_map::Entry;
-        if let Entry::Vacant(entry) = index.entry(value.as_ref().to_owned()) {
+        if !index.contains_key(value.as_ref()) {
+            let owned = value.into_owned();
             let pos = seen.len();
-            seen.push(entry.key().clone());
-            entry.insert(pos);
+            seen.push(owned.clone());
+            index.insert(owned, pos);
         }
     }
     Some((seen, index))

@@ -3,7 +3,8 @@
 
 use crate::{Result, rpc::types::ImageInput};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use image::{DynamicImage, ImageFormat, ImageReader, imageops::FilterType};
+use fast_image_resize::{FilterType as FirFilterType, ResizeAlg, ResizeOptions, Resizer};
+use image::{DynamicImage, ImageFormat, ImageReader};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -60,6 +61,19 @@ fn extension(mime: &str) -> &'static str {
     format_of(mime).map_or("bin", |format| format.extensions_str()[0])
 }
 
+fn fit_within(width: u32, height: u32, max_edge: u32) -> (u32, u32) {
+    let (w, h) = (f64::from(width), f64::from(height));
+    let scale = f64::from(max_edge) / w.max(h);
+    (
+        ((w * scale).round() as u32).max(1),
+        ((h * scale).round() as u32).max(1),
+    )
+}
+
+fn lanczos3_options() -> ResizeOptions {
+    ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FirFilterType::Lanczos3))
+}
+
 /// Decode the bytes of a png, jpeg, gif or webp file and shrink it when its
 /// long edge is above 2048 px. The result is the file to keep and its mime.
 fn normalize(bytes: Vec<u8>) -> Result<(Vec<u8>, &'static str)> {
@@ -69,15 +83,22 @@ fn normalize(bytes: Vec<u8>) -> Result<(Vec<u8>, &'static str)> {
     if format_of(mime).is_none() {
         return Err(format!("{mime} is not supported; use png, jpeg, gif or webp").into());
     }
-    let image = reader.decode()?;
-    if image.width().max(image.height()) <= MAX_EDGE {
+    let (width, height) = reader.into_dimensions()?;
+    if width.max(height) <= MAX_EDGE {
         return Ok((bytes, mime));
     }
-    let image = image.resize(MAX_EDGE, MAX_EDGE, FilterType::Lanczos3);
+    let mut reader = ImageReader::new(Cursor::new(&bytes));
+    reader.set_format(format);
+    let image = reader.decode()?;
+    let (dst_w, dst_h) = fit_within(image.width(), image.height(), MAX_EDGE);
+    let mut dst = DynamicImage::new(dst_w, dst_h, image.color());
+    Resizer::new()
+        .resize(&image, &mut dst, &lanczos3_options())
+        .map_err(|e| format!("image resize failed: {e}"))?;
     let (image, format) = if format == ImageFormat::Jpeg {
-        (DynamicImage::from(image.to_rgb8()), ImageFormat::Jpeg)
+        (DynamicImage::from(dst.to_rgb8()), ImageFormat::Jpeg)
     } else {
-        (image, ImageFormat::Png)
+        (dst, ImageFormat::Png)
     };
     let mut out = Cursor::new(Vec::new());
     image.write_to(&mut out, format)?;
@@ -96,10 +117,24 @@ pub fn encode(bytes: Vec<u8>, name: Option<String>) -> Result<ImageInput> {
 
 /// An image from an RGBA8 pixel buffer, such as the clipboard's.
 pub fn from_rgba(width: u32, height: u32, pixels: Vec<u8>) -> Result<ImageInput> {
-    let image = image::RgbaImage::from_raw(width, height, pixels).ok_or("bad clipboard image")?;
+    let raw = image::RgbaImage::from_raw(width, height, pixels).ok_or("bad clipboard image")?;
+    let image = if width.max(height) > MAX_EDGE {
+        let (dst_w, dst_h) = fit_within(width, height, MAX_EDGE);
+        let mut dst = image::RgbaImage::new(dst_w, dst_h);
+        Resizer::new()
+            .resize(&raw, &mut dst, &lanczos3_options())
+            .map_err(|e| format!("image resize failed: {e}"))?;
+        dst
+    } else {
+        raw
+    };
     let mut png = Cursor::new(Vec::new());
     image.write_to(&mut png, ImageFormat::Png)?;
-    encode(png.into_inner(), None)
+    Ok(ImageInput {
+        mime: "image/png".to_owned(),
+        data: STANDARD.encode(png.into_inner()),
+        name: None,
+    })
 }
 
 /// Read an image file.

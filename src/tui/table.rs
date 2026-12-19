@@ -15,7 +15,7 @@ use ratatui::{
 };
 use std::cmp::Ordering;
 use std::collections::HashSet;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
 
 pub fn is_tabular(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
@@ -133,6 +133,17 @@ impl TableAction {
 }
 
 #[derive(Debug, Clone)]
+pub(super) struct CellEdit {
+    pub row: usize,
+    pub col: usize,
+    pub prev_len: usize,
+    pub prev: Option<String>,
+    pub next: String,
+}
+
+type AutoWidthCache = ((usize, u64, usize), Vec<Option<usize>>);
+
+#[derive(Debug, Clone)]
 pub struct TableData {
     pub delimiter: u8,
     /// True when the source file uses CRLF (`\r\n`) as its record separator.
@@ -163,6 +174,12 @@ pub struct TableData {
     pub sort_spec: Option<(usize, bool)>,
     /// Ordered raw row indices when `has_view_transform()` is true (empty = identity).
     pub view_rows: Vec<usize>,
+    /// Reverse index mapping raw row index -> visible slot when `has_view_transform()` is true.
+    raw_to_vis: Vec<Option<usize>>,
+    /// Monotonic view revision bumped whenever `view_rows`, header, or cell contents change.
+    view_rev: u64,
+    /// Per-column auto width cache keyed by `(scroll_row, view_rev, sample_rows)`.
+    auto_col_width_cache: Option<AutoWidthCache>,
     /// Last rendered number of visible data rows (for PageUp/PageDown).
     pub viewport_rows: usize,
     /// Last rendered number of scrollable columns (for horizontal scroll).
@@ -183,37 +200,11 @@ impl TableData {
         }
         let has_blank = check_unclosed_quote_bytes(body, delimiter)?;
         let record_crlf = detect_record_crlf(body, delimiter);
-        let mut rows = Vec::new();
-        let mut max_cols = 0usize;
-        if has_blank {
-            for rec_bytes in split_delimited_records(body, delimiter) {
-                let row = if rec_bytes.is_empty() {
-                    vec![String::new()]
-                } else {
-                    let mut reader = csv::ReaderBuilder::new()
-                        .delimiter(delimiter)
-                        .has_headers(false)
-                        .flexible(true)
-                        .quoting(true)
-                        .from_reader(rec_bytes);
-                    match reader.records().next() {
-                        Some(rec) => {
-                            let rec = rec.map_err(|err| {
-                                let loc = err
-                                    .position()
-                                    .map(|p| format!("第 {} 行（字节 {}）", p.line(), p.byte()))
-                                    .unwrap_or_else(|| "未知位置".to_owned());
-                                format!("表格解析失败 · {loc}: {err}")
-                            })?;
-                            rec.iter().map(str::to_owned).collect()
-                        }
-                        None => vec![String::new()],
-                    }
-                };
-                max_cols = max_cols.max(row.len());
-                rows.push(row);
-            }
+        let (rows, max_cols) = if has_blank {
+            parse_records_preserving_blanks(body, delimiter)
         } else {
+            let mut rows = Vec::new();
+            let mut max_cols = 0usize;
             let mut reader = csv::ReaderBuilder::new()
                 .delimiter(delimiter)
                 .has_headers(false)
@@ -231,7 +222,8 @@ impl TableData {
                 max_cols = max_cols.max(record.len());
                 rows.push(record.iter().map(str::to_owned).collect());
             }
-        }
+            (rows, max_cols)
+        };
         let has_header = true;
         let first_data = if has_header && rows.len() > 1 { 1 } else { 0 };
         Ok(Self {
@@ -251,6 +243,9 @@ impl TableData {
             filter_query: String::new(),
             sort_spec: None,
             view_rows: Vec::new(),
+            raw_to_vis: Vec::new(),
+            view_rev: 0,
+            auto_col_width_cache: None,
             viewport_rows: 16,
             viewport_cols: 4,
             last_rect: Rect::default(),
@@ -350,7 +345,7 @@ impl TableData {
 
     pub fn vis_pos_of_raw(&self, raw: usize) -> Option<usize> {
         if self.has_view_transform() {
-            self.view_rows.iter().position(|&r| r == raw)
+            self.raw_to_vis.get(raw).copied().flatten()
         } else {
             let start = self.data_start();
             (raw >= start && raw < self.rows.len()).then(|| raw - start)
@@ -386,8 +381,11 @@ impl TableData {
 
     /// Recompute the visible-slot -> raw-row identity mapping without mutating `self.rows`.
     pub fn recompute_view(&mut self) {
+        self.view_rev = self.view_rev.wrapping_add(1);
+        self.auto_col_width_cache = None;
         if !self.has_view_transform() {
             self.view_rows.clear();
+            self.raw_to_vis.clear();
             return;
         }
         let query = self.filter_query.trim();
@@ -415,29 +413,37 @@ impl TableData {
         }
         if let Some((sort_col, asc)) = self.sort_spec {
             let rows = &self.rows;
-            out.sort_by(|&ra, &rb| {
-                let a = rows
-                    .get(ra)
-                    .and_then(|row| row.get(sort_col))
-                    .map_or("", String::as_str)
-                    .trim();
-                let b = rows
-                    .get(rb)
-                    .and_then(|row| row.get(sort_col))
-                    .map_or("", String::as_str)
-                    .trim();
-                match (a.is_empty(), b.is_empty()) {
-                    (true, true) => Ordering::Equal,
-                    (true, false) => Ordering::Greater,
-                    (false, true) => Ordering::Less,
-                    (false, false) => {
-                        let ord = cmp_field_values(a, b);
-                        if asc { ord } else { ord.reverse() }
-                    }
+            let mut keyed: Vec<(usize, Option<SortKey<'_>>)> = out
+                .into_iter()
+                .map(|r| {
+                    let s = rows
+                        .get(r)
+                        .and_then(|row| row.get(sort_col))
+                        .map_or("", String::as_str)
+                        .trim();
+                    let key = (!s.is_empty()).then(|| parse_sort_key(s));
+                    (r, key)
+                })
+                .collect();
+            keyed.sort_by(|(_, ka), (_, kb)| match (ka, kb) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (Some(a), Some(b)) => {
+                    let ord = cmp_sort_keys(*a, *b);
+                    if asc { ord } else { ord.reverse() }
                 }
             });
+            out = keyed.into_iter().map(|(r, _)| r).collect();
+        }
+        let mut raw_to_vis = vec![None; self.rows.len()];
+        for (vis, &raw) in out.iter().enumerate() {
+            if let Some(slot) = raw_to_vis.get_mut(raw) {
+                *slot = Some(vis);
+            }
         }
         self.view_rows = out;
+        self.raw_to_vis = raw_to_vis;
     }
 
     pub fn set_filter(&mut self, query: String) {
@@ -645,25 +651,31 @@ impl TableData {
             y_name = format!("{y_name}_y");
         }
         let mut skipped = 0usize;
+        let total_points;
         let mut values = Vec::new();
         let mut numeric_x_all = true;
         match kind {
             ChartKind::Histogram => {
+                let mut nums = Vec::new();
                 for r in rows {
                     let raw = self.value_at(r, y_col).trim();
                     if let Ok(v) = raw.parse::<f64>()
                         && let Some(num) = serde_json::Number::from_f64(v)
                     {
-                        let mut obj = serde_json::Map::new();
-                        obj.insert(y_name.clone(), serde_json::Value::Number(num));
-                        values.push(serde_json::Value::Object(obj));
+                        nums.push(num);
                     } else {
                         skipped += 1;
                     }
                 }
+                total_points = nums.len();
+                for idx in stride_indices(nums.len(), MAX_CHART_POINTS) {
+                    let mut obj = serde_json::Map::new();
+                    obj.insert(y_name.clone(), serde_json::Value::Number(nums[idx].clone()));
+                    values.push(serde_json::Value::Object(obj));
+                }
             }
             ChartKind::Line | ChartKind::Scatter => {
-                let mut pairs: Vec<(&str, Option<serde_json::Number>, serde_json::Number)> =
+                let mut pairs: Vec<(&str, Option<serde_json::Number>, serde_json::Number, f64)> =
                     Vec::new();
                 for r in rows {
                     let rx = self.value_at(r, x_col).trim();
@@ -679,32 +691,37 @@ impl TableData {
                     if let Ok(xv) = rx.parse::<f64>()
                         && let Some(xn) = serde_json::Number::from_f64(xv)
                     {
-                        pairs.push((rx, Some(xn), yn));
+                        pairs.push((rx, Some(xn), yn, yv));
                     } else if kind == ChartKind::Scatter || rx.is_empty() {
                         skipped += 1;
                     } else {
                         numeric_x_all = false;
-                        pairs.push((rx, None, yn));
+                        pairs.push((rx, None, yn, yv));
                     }
                 }
-                for (raw_x, num_x, yv) in pairs {
+                total_points = pairs.len();
+                let keep = downsample_indices(&pairs, MAX_CHART_POINTS, |p| p.3);
+                values.reserve(keep.len());
+                for idx in keep {
+                    let (raw_x, num_x, yv, _) = &pairs[idx];
                     // Only emit JSON numbers when EVERY kept row is numeric; otherwise
                     // keep verbatim raw strings so `001` and `1` never merge under nominal X.
                     let xv = if numeric_x_all {
                         match num_x {
-                            Some(n) => serde_json::Value::Number(n),
-                            None => serde_json::Value::String(raw_x.to_owned()),
+                            Some(n) => serde_json::Value::Number(n.clone()),
+                            None => serde_json::Value::String((*raw_x).to_owned()),
                         }
                     } else {
-                        serde_json::Value::String(raw_x.to_owned())
+                        serde_json::Value::String((*raw_x).to_owned())
                     };
                     let mut obj = serde_json::Map::new();
                     obj.insert(x_name.clone(), xv);
-                    obj.insert(y_name.clone(), serde_json::Value::Number(yv));
+                    obj.insert(y_name.clone(), serde_json::Value::Number(yv.clone()));
                     values.push(serde_json::Value::Object(obj));
                 }
             }
             ChartKind::Bar => {
+                let mut bars: Vec<(&str, serde_json::Number, f64)> = Vec::new();
                 for r in rows {
                     let rx = self.value_at(r, x_col).trim();
                     let ry = self.value_at(r, y_col).trim();
@@ -720,15 +737,21 @@ impl TableData {
                         skipped += 1;
                         continue;
                     };
+                    bars.push((rx, yn, yv));
+                }
+                total_points = bars.len();
+                let keep = downsample_indices(&bars, MAX_CHART_POINTS, |b| b.2);
+                values.reserve(keep.len());
+                for idx in keep {
+                    let (rx, yn, _) = &bars[idx];
                     let mut obj = serde_json::Map::new();
-                    obj.insert(x_name.clone(), serde_json::Value::String(rx.to_owned()));
-                    obj.insert(y_name.clone(), serde_json::Value::Number(yn));
+                    obj.insert(x_name.clone(), serde_json::Value::String((*rx).to_owned()));
+                    obj.insert(y_name.clone(), serde_json::Value::Number(yn.clone()));
                     values.push(serde_json::Value::Object(obj));
                 }
             }
         }
-        let plotted = values.len();
-        if plotted == 0 {
+        if total_points == 0 {
             return Err("选区没有可绘制的有效数值（空值与非数值已跳过）".into());
         }
         let (title, spec) = match kind {
@@ -788,12 +811,9 @@ impl TableData {
                 }),
             ),
         };
-        let json = serde_json::to_string_pretty(&spec)
-            .map_err(|e| format!("生成图表规格失败 ({title}): {e}"))?;
-        if super::chart::parse("vega-lite", &json).is_none() {
-            return Err("生成的图表规格未能通过图表解析器校验".into());
-        }
-        Ok((json, plotted, skipped))
+        let json =
+            serde_json::to_string(&spec).map_err(|e| format!("生成图表规格失败 ({title}): {e}"))?;
+        Ok((json, total_points, skipped))
     }
 
     /// Export visible selection (when `anchor` is set) or full filtered/sorted view as CSV/TSV bytes.
@@ -905,23 +925,71 @@ impl TableData {
         self.col_widths[col] = next;
     }
 
-    fn auto_col_width(&self, col: usize) -> usize {
+    fn col_width_cache_key(&self) -> (usize, u64, usize) {
+        (self.scroll_row, self.view_rev, self.viewport_rows.max(16))
+    }
+
+    fn ensure_col_width_cache(&mut self) {
+        let key = self.col_width_cache_key();
+        if self
+            .auto_col_width_cache
+            .as_ref()
+            .is_none_or(|(k, _)| *k != key)
+        {
+            self.auto_col_width_cache = Some((key, vec![None; self.max_cols]));
+        }
+    }
+
+    fn cached_effective_col_width(&mut self, col: usize) -> usize {
+        if let Some(w) = self.col_widths.get(col).copied().filter(|&w| w > 0) {
+            return w;
+        }
+        self.ensure_col_width_cache();
+        if let Some((_, widths)) = &self.auto_col_width_cache
+            && let Some(Some(w)) = widths.get(col)
+        {
+            return *w;
+        }
+        let w = self.compute_auto_col_width(col);
+        if let Some((_, widths)) = &mut self.auto_col_width_cache {
+            if col >= widths.len() {
+                widths.resize(col + 1, None);
+            }
+            widths[col] = Some(w);
+        }
+        w
+    }
+
+    fn compute_auto_col_width(&self, col: usize) -> usize {
         let header_w = if self.has_header && !self.rows.is_empty() {
-            col_label(col).len() + 1 + single_line_preview(self.value_at(0, col)).width()
+            col_label(col).len() + 1 + preview_width(self.value_at(0, col))
         } else {
             col_label(col).len()
         };
-        let start = self.data_start();
-        let sample_end =
-            (start + self.scroll_row + self.viewport_rows.max(16)).min(self.rows.len());
+        let vis_len = self.visible_len();
+        let vis_start = self.scroll_row;
+        let vis_end = (vis_start + self.viewport_rows.max(16)).min(vis_len);
         let mut best = header_w.max(8);
-        for row in start + self.scroll_row..sample_end {
-            let w = single_line_preview(self.value_at(row, col)).width();
-            best = best.max(w);
+        for vis in vis_start..vis_end {
+            if let Some(raw) = self.raw_row_at_vis(vis) {
+                best = best.max(preview_width(self.value_at(raw, col)));
+            }
         }
         best.clamp(6, 32)
     }
 
+    fn auto_col_width(&self, col: usize) -> usize {
+        let key = self.col_width_cache_key();
+        if let Some((k, widths)) = &self.auto_col_width_cache
+            && *k == key
+            && let Some(Some(w)) = widths.get(col)
+        {
+            return *w;
+        }
+        self.compute_auto_col_width(col)
+    }
+
+    #[cfg(test)]
     pub fn effective_col_width(&self, col: usize) -> usize {
         match self.col_widths.get(col).copied().unwrap_or(0) {
             0 => self.auto_col_width(col),
@@ -965,29 +1033,7 @@ impl TableData {
             return Err("粘贴内容为空或表格为空".into());
         }
         check_unclosed_quote_bytes(raw.as_bytes(), b'\t')?;
-        let mut parsed: Vec<Vec<String>> = Vec::new();
-        let mut paste_cols = 0usize;
-        for rec_bytes in split_delimited_records(raw.as_bytes(), b'\t') {
-            let row = if rec_bytes.is_empty() {
-                vec![String::new()]
-            } else {
-                let mut reader = csv::ReaderBuilder::new()
-                    .delimiter(b'\t')
-                    .has_headers(false)
-                    .flexible(true)
-                    .quoting(true)
-                    .from_reader(rec_bytes);
-                let Some(rec) = reader.records().next() else {
-                    parsed.push(vec![String::new()]);
-                    paste_cols = paste_cols.max(1);
-                    continue;
-                };
-                let rec = rec.map_err(|e| format!("TSV 粘贴解析失败: {e}"))?;
-                rec.iter().map(str::to_owned).collect()
-            };
-            paste_cols = paste_cols.max(row.len());
-            parsed.push(row);
-        }
+        let (parsed, paste_cols) = parse_records_preserving_blanks(raw.as_bytes(), b'\t');
         if parsed.is_empty() {
             return Err("粘贴内容为空".into());
         }
@@ -1373,29 +1419,78 @@ impl TableData {
         self.cell_edit = None;
     }
 
-    /// Commit any active cell edit. Returns `Ok(Some(serialized))` only when the
-    /// field value actually changed (padding short rows only when writing beyond row end).
-    pub fn commit_edit(&mut self) -> Result<Option<String>, String> {
-        let Some(next) = self.cell_edit.take() else {
-            return Ok(None);
-        };
+    /// Commit any active cell edit without serializing the whole table.
+    /// Returns `Some(CellEdit)` only when the field value actually changed.
+    pub(super) fn commit_edit_cell(&mut self) -> Option<CellEdit> {
+        let next = self.cell_edit.take()?;
         let (r, c) = self.cursor;
         if r >= self.rows.len() || self.vis_pos_of_raw(r).is_none() {
-            return Ok(None);
+            return None;
         }
-        let existing = self.rows[r].get(c).map(String::as_str);
-        if existing == Some(next.as_str()) {
-            return Ok(None);
+        let existing = self.rows[r].get(c).cloned();
+        if existing.as_deref() == Some(next.as_str()) {
+            return None;
         }
-        if c >= self.rows[r].len() {
+        let prev_len = self.rows[r].len();
+        if c >= prev_len {
             if next.is_empty() {
-                return Ok(None);
+                return None;
             }
             self.rows[r].resize(c + 1, String::new());
             self.max_cols = self.max_cols.max(c + 1);
         }
-        self.rows[r][c] = next;
-        self.recompute_view();
+        self.rows[r][c] = next.clone();
+        self.view_rev = self.view_rev.wrapping_add(1);
+        self.auto_col_width_cache = None;
+        if self.has_view_transform() {
+            self.recompute_view();
+        }
+        Some(CellEdit {
+            row: r,
+            col: c,
+            prev_len,
+            prev: existing,
+            next,
+        })
+    }
+
+    pub(super) fn apply_cell_edit(&mut self, edit: &CellEdit, undo: bool) {
+        if let Some(row) = self.rows.get_mut(edit.row) {
+            if undo {
+                if edit.col < row.len() {
+                    if let Some(prev) = &edit.prev {
+                        row[edit.col] = prev.clone();
+                    } else {
+                        row.truncate(edit.prev_len);
+                    }
+                }
+            } else {
+                if edit.col >= row.len() {
+                    row.resize(edit.col + 1, String::new());
+                }
+                row[edit.col] = edit.next.clone();
+            }
+        }
+        if undo {
+            if edit.prev.is_none() && edit.col + 1 == self.max_cols {
+                self.recompute_max_cols();
+            }
+        } else {
+            self.max_cols = self.max_cols.max(edit.col + 1);
+        }
+        self.view_rev = self.view_rev.wrapping_add(1);
+        self.auto_col_width_cache = None;
+        if self.has_view_transform() {
+            self.recompute_view();
+        }
+    }
+
+    /// Commit any active cell edit. Returns `Ok(Some(serialized))` only when the
+    /// field value actually changed (padding short rows only when writing beyond row end).
+    pub fn commit_edit(&mut self) -> Result<Option<String>, String> {
+        if self.commit_edit_cell().is_none() {
+            return Ok(None);
+        }
         self.serialize().map(Some)
     }
 
@@ -1644,24 +1739,76 @@ impl TableData {
     }
 }
 
-fn cmp_field_values(a: &str, b: &str) -> Ordering {
-    #[derive(Clone, Copy)]
-    enum SortKey<'a> {
-        Num(f64, Option<i128>),
-        Text(&'a str),
+const MAX_CHART_POINTS: usize = 2_000;
+
+fn stride_indices(len: usize, max_points: usize) -> Vec<usize> {
+    if len <= max_points || max_points <= 1 {
+        return (0..len).collect();
     }
-    fn parse_key(s: &str) -> SortKey<'_> {
-        if let Ok(i) = s.parse::<i128>() {
-            SortKey::Num(if i == 0 { 0.0 } else { i as f64 }, Some(i))
-        } else if let Ok(f) = s.parse::<f64>()
-            && f.is_finite()
-        {
-            SortKey::Num(if f == 0.0 { 0.0 } else { f }, None)
+    (0..max_points)
+        .map(|i| i * (len - 1) / (max_points - 1))
+        .collect()
+}
+
+fn downsample_indices<T>(items: &[T], max_points: usize, y_of: impl Fn(&T) -> f64) -> Vec<usize> {
+    let n = items.len();
+    if n <= max_points {
+        return (0..n).collect();
+    }
+    // Keep min and max Y per bucket in original order so peaks and troughs stay visible.
+    let buckets = (max_points / 2).max(1);
+    let mut out = Vec::with_capacity(buckets * 2);
+    for b in 0..buckets {
+        let start = b * n / buckets;
+        let end = ((b + 1) * n / buckets).max(start + 1).min(n);
+        let mut min_i = start;
+        let mut max_i = start;
+        let mut min_y = y_of(&items[start]);
+        let mut max_y = min_y;
+        for (i, item) in items.iter().enumerate().take(end).skip(start + 1) {
+            let y = y_of(item);
+            if y < min_y {
+                min_y = y;
+                min_i = i;
+            }
+            if y > max_y {
+                max_y = y;
+                max_i = i;
+            }
+        }
+        if min_i <= max_i {
+            out.push(min_i);
+            if max_i != min_i {
+                out.push(max_i);
+            }
         } else {
-            SortKey::Text(s)
+            out.push(max_i);
+            out.push(min_i);
         }
     }
-    match (parse_key(a), parse_key(b)) {
+    out
+}
+
+#[derive(Clone, Copy)]
+enum SortKey<'a> {
+    Num(f64, Option<i128>),
+    Text(&'a str),
+}
+
+fn parse_sort_key(s: &str) -> SortKey<'_> {
+    if let Ok(i) = s.parse::<i128>() {
+        SortKey::Num(if i == 0 { 0.0 } else { i as f64 }, Some(i))
+    } else if let Ok(f) = s.parse::<f64>()
+        && f.is_finite()
+    {
+        SortKey::Num(if f == 0.0 { 0.0 } else { f }, None)
+    } else {
+        SortKey::Text(s)
+    }
+}
+
+fn cmp_sort_keys(a: SortKey<'_>, b: SortKey<'_>) -> Ordering {
+    match (a, b) {
         (SortKey::Num(fa, ia), SortKey::Num(fb, ib)) => fa.total_cmp(&fb).then_with(|| ia.cmp(&ib)),
         (SortKey::Num(..), SortKey::Text(_)) => Ordering::Less,
         (SortKey::Text(_), SortKey::Num(..)) => Ordering::Greater,
@@ -1678,52 +1825,75 @@ fn format_stat(v: f64) -> String {
     }
 }
 
-fn split_delimited_records(bytes: &[u8], delimiter: u8) -> Vec<&[u8]> {
-    let mut records = Vec::new();
-    let mut in_quote = false;
-    let mut at_field_start = true;
-    let mut start = 0usize;
+fn parse_records_preserving_blanks(bytes: &[u8], delimiter: u8) -> (Vec<Vec<String>>, usize) {
+    let mut rows = Vec::new();
+    let mut max_cols = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
-        let b = bytes[i];
-        if in_quote {
-            if b == b'"' {
-                if bytes.get(i + 1) == Some(&b'"') {
-                    i += 2;
-                    continue;
+        let mut row = Vec::new();
+        loop {
+            let field = if bytes.get(i) == Some(&b'"') {
+                i += 1;
+                let mut buf = Vec::new();
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if b == b'"' {
+                        if bytes.get(i + 1) == Some(&b'"') {
+                            buf.push(b'"');
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        buf.push(b);
+                        i += 1;
+                    }
                 }
-                in_quote = false;
-            }
-        } else if b == b'"' && at_field_start {
-            in_quote = true;
-            at_field_start = false;
-        } else if b == delimiter {
-            at_field_start = true;
-        } else if b == b'\n' {
-            let end = if i > start && bytes[i - 1] == b'\r' {
-                i - 1
+                while i < bytes.len()
+                    && bytes[i] != delimiter
+                    && bytes[i] != b'\n'
+                    && bytes[i] != b'\r'
+                {
+                    buf.push(bytes[i]);
+                    i += 1;
+                }
+                String::from_utf8(buf)
+                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
             } else {
-                i
+                let start = i;
+                while i < bytes.len()
+                    && bytes[i] != delimiter
+                    && bytes[i] != b'\n'
+                    && bytes[i] != b'\r'
+                {
+                    i += 1;
+                }
+                std::str::from_utf8(&bytes[start..i])
+                    .unwrap_or_default()
+                    .to_owned()
             };
-            records.push(&bytes[start..end]);
-            start = i + 1;
-            at_field_start = true;
-        } else if b == b'\r' {
-            // Standalone CR outside quotes (old Mac paste) acts as record separator when not CRLF.
-            if bytes.get(i + 1) != Some(&b'\n') {
-                records.push(&bytes[start..i]);
-                start = i + 1;
-                at_field_start = true;
+            row.push(field);
+            if i >= bytes.len() {
+                break;
             }
-        } else {
-            at_field_start = false;
+            if bytes[i] == delimiter {
+                i += 1;
+            } else if bytes[i] == b'\r' {
+                i += 1;
+                if bytes.get(i) == Some(&b'\n') {
+                    i += 1;
+                }
+                break;
+            } else if bytes[i] == b'\n' {
+                i += 1;
+                break;
+            }
         }
-        i += 1;
+        max_cols = max_cols.max(row.len());
+        rows.push(row);
     }
-    if start < bytes.len() {
-        records.push(&bytes[start..]);
-    }
-    records
+    (rows, max_cols)
 }
 
 fn detect_record_crlf(bytes: &[u8], delimiter: u8) -> bool {
@@ -1810,6 +1980,30 @@ fn single_line_preview(raw: &str) -> String {
     raw.replace("\r\n", "↵").replace(['\n', '\r'], "↵")
 }
 
+fn preview_width(raw: &str) -> usize {
+    let mut w = 0usize;
+    let mut prev_cr = false;
+    for ch in raw.chars() {
+        match ch {
+            '\r' => {
+                w += 1;
+                prev_cr = true;
+            }
+            '\n' => {
+                if !prev_cr {
+                    w += 1;
+                }
+                prev_cr = false;
+            }
+            _ => {
+                w += ch.width().unwrap_or(0);
+                prev_cr = false;
+            }
+        }
+    }
+    w
+}
+
 fn fit_cell(text: &str, width: usize) -> String {
     let flat = single_line_preview(text);
     let mut out = String::new();
@@ -1834,12 +2028,13 @@ fn fit_cell(text: &str, width: usize) -> String {
     out
 }
 
-fn fit_scroll_cols(table: &TableData, start_col: usize, avail: usize) -> Vec<(usize, usize)> {
+fn fit_scroll_cols(table: &mut TableData, start_col: usize, avail: usize) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut used = 0usize;
-    for c in start_col..table.max_cols.max(1) {
+    let max_cols = table.max_cols.max(1);
+    for c in start_col..max_cols {
         let sep = usize::from(!out.is_empty());
-        let w = table.effective_col_width(c);
+        let w = table.cached_effective_col_width(c);
         if !out.is_empty() && used + sep + w > avail {
             break;
         }
@@ -1954,7 +2149,7 @@ pub fn draw(table: &mut TableData, body: Rect, buffer: &mut Buffer) {
     let frozen_budget = avail.saturating_sub(reserve_sep + usize::from(frozen < total_cols) * 4);
     for c in 0..frozen {
         let sep = usize::from(!frozen_cols_list.is_empty());
-        let w = table.effective_col_width(c);
+        let w = table.cached_effective_col_width(c);
         if !frozen_cols_list.is_empty() && frozen_used + sep + w > frozen_budget {
             break;
         }

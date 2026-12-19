@@ -94,6 +94,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 rustix = { version = "1.1.6", features = ["net"], optional = true }
 base64 = "0.23"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+fast_image_resize = { version = "5", features = ["image"] }
 arboard = { version = "3.7", features = ["wayland-data-control"] }
 ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
 sysinfo = { version = "0.40", default-features = false, features = ["system"], optional = true }

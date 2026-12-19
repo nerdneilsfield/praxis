@@ -17,7 +17,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         mpsc::{Receiver, Sender, channel},
     },
     thread,
@@ -27,6 +27,10 @@ use std::{
 pub(super) const DEFAULT_PNG_SCALE: f32 = 2.0;
 /// Minimum PNG width so small diagrams stay readable in OS viewers and terminal previews.
 const MIN_PNG_WIDTH_PX: u32 = 1280;
+/// Smaller floor for inline chat diagrams so small figures aren't inflated needlessly.
+const MIN_INLINE_WIDTH_PX: u32 = 720;
+const VECTOR_WORKERS: usize = 2;
+const LATEX_WORKERS: usize = 2;
 /// Hard ceiling on output area (32 MP) and per-axis dimension to bound memory.
 const MAX_OUTPUT_MEGAPIXELS: f32 = 32.0;
 const MAX_OUTPUT_DIMENSION: u32 = 8192;
@@ -383,13 +387,12 @@ fn compute_png_size(base_w: f32, base_h: f32, scale: f32, min_width_px: u32) -> 
     (w, h)
 }
 
-/// Rasterize self-contained SVG into PNG bytes with at least 2x scale and bounded dimensions.
-pub(super) fn rasterize_svg(
+fn rasterize_svg_pixmap(
     svg: &str,
     dark: bool,
     scale: f32,
     min_width_px: u32,
-) -> std::result::Result<(Vec<u8>, u32, u32), String> {
+) -> std::result::Result<tiny_skia::Pixmap, String> {
     let cache = font_cache();
     let opt = usvg::Options {
         font_family: cache.family.clone(),
@@ -422,6 +425,54 @@ pub(super) fn rasterize_svg(
     pixmap.fill(bg);
     let transform = tiny_skia::Transform::from_scale(w as f32 / base_w, h as f32 / base_h);
     resvg::render(&tree, transform, &mut pixmap.as_mut());
+    Ok(pixmap)
+}
+
+fn pixmap_to_image(pixmap: tiny_skia::Pixmap) -> std::result::Result<DynamicImage, String> {
+    let (w, h) = (pixmap.width(), pixmap.height());
+    let mut rgba = pixmap.take();
+    for px in rgba.as_chunks_mut::<4>().0 {
+        let a = px[3];
+        if a == 255 {
+            continue;
+        }
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else {
+            let a16 = u16::from(a);
+            let half = a16 / 2;
+            px[0] = ((u16::from(px[0]) * 255 + half) / a16).min(255) as u8;
+            px[1] = ((u16::from(px[1]) * 255 + half) / a16).min(255) as u8;
+            px[2] = ((u16::from(px[2]) * 255 + half) / a16).min(255) as u8;
+        }
+    }
+    image::RgbaImage::from_raw(w, h, rgba)
+        .map(DynamicImage::ImageRgba8)
+        .ok_or_else(|| format!("无效的 RGBA 图像尺寸 {w}x{h}"))
+}
+
+/// Rasterize self-contained SVG directly to an RGBA `DynamicImage` (no PNG round-trip).
+pub(super) fn rasterize_svg_rgba(
+    svg: &str,
+    dark: bool,
+    scale: f32,
+    min_width_px: u32,
+) -> std::result::Result<DynamicImage, String> {
+    let pixmap = rasterize_svg_pixmap(svg, dark, scale, min_width_px)?;
+    pixmap_to_image(pixmap)
+}
+
+/// Rasterize self-contained SVG into PNG bytes with at least 2x scale and bounded dimensions.
+pub(super) fn rasterize_svg(
+    svg: &str,
+    dark: bool,
+    scale: f32,
+    min_width_px: u32,
+) -> std::result::Result<(Vec<u8>, u32, u32), String> {
+    let pixmap = rasterize_svg_pixmap(svg, dark, scale, min_width_px)?;
+    let (w, h) = (pixmap.width(), pixmap.height());
     let png = pixmap
         .encode_png()
         .map_err(|e| format!("PNG 编码失败：{e}"))?;
@@ -435,6 +486,16 @@ pub(super) fn render_png(
 ) -> std::result::Result<(Vec<u8>, u32, u32), String> {
     let svg = render_svg(kind, source, dark)?;
     rasterize_svg(&svg, dark, DEFAULT_PNG_SCALE, MIN_PNG_WIDTH_PX)
+}
+
+fn render_rgba(
+    kind: &str,
+    source: &str,
+    dark: bool,
+    min_width_px: u32,
+) -> std::result::Result<DynamicImage, String> {
+    let svg = render_svg(kind, source, dark)?;
+    rasterize_svg_rgba(&svg, dark, DEFAULT_PNG_SCALE, min_width_px)
 }
 
 fn save_bytes(dir: &Path, source: &str, ext: &str, bytes: &[u8]) -> Result<PathBuf> {
@@ -462,20 +523,17 @@ fn run_job(job: DiagramJob) -> DiagramResult {
                     .map_err(|e| format!("保存 PNG 失败：{e}"))
             })
         }
-        DiagramAction::Preview => {
-            render_png(&job.kind, &job.source, job.dark).and_then(|(png, w, h)| {
-                let image =
-                    image::load_from_memory(&png).map_err(|e| format!("解码 PNG 失败：{e}"))?;
+        DiagramAction::Preview => render_rgba(&job.kind, &job.source, job.dark, MIN_PNG_WIDTH_PX)
+            .map(|image| {
                 let img_ref = ImageRef {
                     sha256: key.clone(),
                     mime: "image/png".into(),
-                    width: w,
-                    height: h,
+                    width: image.width(),
+                    height: image.height(),
                     name: Some(format!("diagram-{}.png", source_hash12(&job.source))),
                 };
-                Ok(DiagramOutput::Preview(img_ref, image))
-            })
-        }
+                DiagramOutput::Preview(img_ref, image)
+            }),
         DiagramAction::Inline if job.kind == "latex" => {
             latex_image::render_png(&job.source, job.fg, job.dpi).map(|(_, image)| {
                 let img_ref = ImageRef {
@@ -490,22 +548,25 @@ fn run_job(job: DiagramJob) -> DiagramResult {
         }
         DiagramAction::Inline => {
             let rendered = if job.kind == "svg" {
-                rasterize_svg(&job.source, job.dark, DEFAULT_PNG_SCALE, MIN_PNG_WIDTH_PX)
+                rasterize_svg_rgba(
+                    &job.source,
+                    job.dark,
+                    DEFAULT_PNG_SCALE,
+                    MIN_INLINE_WIDTH_PX,
+                )
             } else {
-                render_png(&job.kind, &job.source, job.dark)
+                render_rgba(&job.kind, &job.source, job.dark, MIN_INLINE_WIDTH_PX)
             };
-            rendered.and_then(|(png, w, h)| {
-                let image =
-                    image::load_from_memory(&png).map_err(|e| format!("解码 PNG 失败：{e}"))?;
+            rendered.map(|image| {
                 let prefix = if job.kind == "svg" { "svg" } else { "diagram" };
                 let img_ref = ImageRef {
                     sha256: key.clone(),
                     mime: "image/png".into(),
-                    width: w,
-                    height: h,
+                    width: image.width(),
+                    height: image.height(),
                     name: Some(format!("{prefix}-{}.png", source_hash12(&job.source))),
                 };
-                Ok(DiagramOutput::Preview(img_ref, image))
+                DiagramOutput::Preview(img_ref, image)
             })
         }
     };
@@ -517,13 +578,52 @@ fn run_job(job: DiagramJob) -> DiagramResult {
     }
 }
 
-/// Spawn the single background diagram render worker so UI drawing never blocks.
+fn spawn_pool(prefix: &str, count: usize, rx: Receiver<DiagramJob>, res_tx: Sender<DiagramResult>) {
+    let shared = Arc::new(Mutex::new(rx));
+    for i in 0..count {
+        let rx = Arc::clone(&shared);
+        let res_tx = res_tx.clone();
+        let _ = thread::Builder::new()
+            .name(format!("{prefix}-{i}"))
+            .spawn(move || {
+                loop {
+                    let job = match rx.lock() {
+                        Ok(guard) => match guard.recv() {
+                            Ok(job) => job,
+                            Err(_) => return,
+                        },
+                        Err(_) => return,
+                    };
+                    if res_tx.send(run_job(job)).is_err() {
+                        return;
+                    }
+                }
+            });
+    }
+}
+
+/// Spawn background render pools so slow external `latex` jobs never block fast pure-Rust
+/// vector diagrams (`mermaid`, `vega-lite`, `svg`), keeping UI drawing non-blocking.
 pub(super) fn spawn_worker() -> (Sender<DiagramJob>, Receiver<DiagramResult>) {
     let (tx, rx) = channel::<DiagramJob>();
     let (res_tx, res_rx) = channel::<DiagramResult>();
+    let (vec_tx, vec_rx) = channel::<DiagramJob>();
+    let (latex_tx, latex_rx) = channel::<DiagramJob>();
+    spawn_pool("diagram-vec", VECTOR_WORKERS, vec_rx, res_tx.clone());
+    spawn_pool("diagram-tex", LATEX_WORKERS, latex_rx, res_tx);
     let _ = thread::Builder::new()
-        .name("diagram-render".into())
+        .name("diagram-dispatch".into())
         .spawn(move || {
+            let route = |job: DiagramJob| {
+                let target = if job.kind == "latex" {
+                    &latex_tx
+                } else {
+                    &vec_tx
+                };
+                target.send(job).is_ok()
+            };
+            let mut vec_alive = true;
+            let mut latex_alive = true;
             while let Ok(first) = rx.recv() {
                 // Keep latest queued request when user flips diagrams or presses keys rapidly.
                 let mut latest = first;
@@ -539,13 +639,29 @@ pub(super) fn spawn_worker() -> (Sender<DiagramJob>, Receiver<DiagramResult>) {
                         latest = next;
                         continue;
                     }
-                    if res_tx.send(run_job(latest)).is_err() {
-                        return;
+                    let is_latex = latest.kind == "latex";
+                    if !route(latest) {
+                        if is_latex {
+                            latex_alive = false;
+                        } else {
+                            vec_alive = false;
+                        }
+                        if !vec_alive && !latex_alive {
+                            return;
+                        }
                     }
                     latest = next;
                 }
-                if res_tx.send(run_job(latest)).is_err() {
-                    return;
+                let is_latex = latest.kind == "latex";
+                if !route(latest) {
+                    if is_latex {
+                        latex_alive = false;
+                    } else {
+                        vec_alive = false;
+                    }
+                    if !vec_alive && !latex_alive {
+                        return;
+                    }
                 }
             }
         });
