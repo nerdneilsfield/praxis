@@ -3,7 +3,7 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::json;
 use similar::{ChangeTag, TextDiff};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     env, fs,
     io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -112,23 +112,32 @@ impl Workspace {
         result
     }
 
-    fn complete(&self, history: &mut History, before: Scan) -> Result<()> {
+    fn complete(&self, history: &mut History, mut before: Scan) -> Result<()> {
         let turn = history.turn_id().to_owned();
-        let after = scan(&history.workspace, &history.state)?;
-        let mut paths = BTreeSet::new();
-        paths.extend(before.included.keys().cloned());
-        paths.extend(after.included.keys().cloned());
-        let changes: Vec<Change> = paths
+        let mut after = scan(&history.workspace, &history.state)?;
+        let changed_paths: BTreeSet<String> = before
+            .included
+            .iter()
+            .filter(|(path, old)| {
+                !after.excludes(path.as_str()) && after.included.get(*path) != Some(*old)
+            })
+            .map(|(path, _)| path.clone())
+            .chain(
+                after
+                    .included
+                    .keys()
+                    .filter(|path| {
+                        !before.included.contains_key(*path) && !before.excludes(path.as_str())
+                    })
+                    .cloned(),
+            )
+            .collect();
+        let changes: Vec<Change> = changed_paths
             .into_iter()
-            .filter(|path| !before.excludes(path) && !after.excludes(path))
-            .filter_map(|path| {
-                let old = before.included.get(&path).cloned();
-                let new = after.included.get(&path).cloned();
-                (old != new).then_some(Change {
-                    path,
-                    before: old,
-                    after: new,
-                })
+            .map(|path| Change {
+                before: before.included.remove(&path),
+                after: after.included.remove(&path),
+                path,
             })
             .collect();
         if changes.is_empty() {
@@ -156,18 +165,20 @@ impl Workspace {
             "INSERT INTO workspace_turns(session_id,turn_id,status,created_at) VALUES (?1,?2,'complete',?3)",
             params![history.session, turn, now],
         )?;
-        for change in &changes {
-            for (side, version) in [
-                ("before", change.before.as_ref()),
-                ("after", change.after.as_ref()),
-            ] {
-                let Some(version) = version else {
-                    continue;
-                };
-                tx.execute(
-                    "INSERT INTO workspace_files(session_id,turn_id,side,path,mode,size,data) \
-                     VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                    params![
+        {
+            let mut insert_file = tx.prepare(
+                "INSERT INTO workspace_files(session_id,turn_id,side,path,mode,size,data) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
+            )?;
+            for change in &changes {
+                for (side, version) in [
+                    ("before", change.before.as_ref()),
+                    ("after", change.after.as_ref()),
+                ] {
+                    let Some(version) = version else {
+                        continue;
+                    };
+                    insert_file.execute(params![
                         history.session,
                         turn,
                         side,
@@ -175,8 +186,8 @@ impl Workspace {
                         version.mode as i64,
                         version.data.len() as i64,
                         version.data
-                    ],
-                )?;
+                    ])?;
+                }
             }
         }
         tx.execute(
@@ -224,6 +235,10 @@ fn changed_payload(turn: &str, changes: &[Change]) -> serde_json::Value {
                 return json!({"path": change.path, "status": status, "added": 0,
                     "removed": 0, "binary": true, "diff": null, "truncated": false});
             };
+            if room == 0 {
+                return json!({"path": change.path, "status": status, "added": 0,
+                    "removed": 0, "binary": false, "diff": null, "truncated": true});
+            }
             let lines = TextDiff::from_lines(old, new);
             let (mut added, mut removed) = (0, 0);
             for line in lines.iter_all_changes() {
@@ -301,8 +316,8 @@ pub(crate) fn undo(history: &mut History, approver: &mut impl Approver) -> Resul
     ))
 }
 
-fn prepare(history: &History) -> Result<Prepared> {
-    let turn: String = history
+fn latest_turn(history: &History) -> Result<Option<String>> {
+    history
         .db
         .query_row(
             "SELECT t.turn_id FROM workspace_turns t \
@@ -313,10 +328,14 @@ fn prepare(history: &History) -> Result<Prepared> {
             [&history.session],
             |row| row.get(0),
         )
-        .optional()?
-        .ok_or("no recorded workspace changes")?;
-    let before = load_side(history, &turn, "before")?;
-    let after = load_side(history, &turn, "after")?;
+        .optional()
+        .map_err(Into::into)
+}
+
+fn prepare(history: &History) -> Result<Prepared> {
+    let turn = latest_turn(history)?.ok_or("no recorded workspace changes")?;
+    let before = load_side(history, &turn, "before", None)?;
+    let after = load_side(history, &turn, "after", None)?;
     let mut paths = BTreeSet::new();
     paths.extend(before.keys().cloned());
     paths.extend(after.keys().cloned());
@@ -386,21 +405,33 @@ fn mode(mode: u32) -> String {
     format!("{mode:04o}")
 }
 
-fn load_side(history: &History, turn: &str, side: &str) -> Result<BTreeMap<String, Version>> {
-    let mut stmt = history.db.prepare(
-        "SELECT path,mode,size,data FROM workspace_files \
-         WHERE session_id=?1 AND turn_id=?2 AND side=?3 ORDER BY path",
-    )?;
-    let rows = stmt
-        .query_map(params![history.session, turn, side], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, Vec<u8>>(3)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+fn load_side(
+    history: &History,
+    turn: &str,
+    side: &str,
+    path: Option<&str>,
+) -> Result<BTreeMap<String, Version>> {
+    fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, i64, i64, Vec<u8>)> {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+    }
+    let rows = match path {
+        Some(path) => history
+            .db
+            .prepare_cached(
+                "SELECT path,mode,size,data FROM workspace_files \
+                 WHERE session_id=?1 AND turn_id=?2 AND side=?3 AND path=?4 ORDER BY path",
+            )?
+            .query_map(params![history.session, turn, side, path], map_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+        None => history
+            .db
+            .prepare_cached(
+                "SELECT path,mode,size,data FROM workspace_files \
+                 WHERE session_id=?1 AND turn_id=?2 AND side=?3 ORDER BY path",
+            )?
+            .query_map(params![history.session, turn, side], map_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+    };
     let mut files = BTreeMap::new();
     for (path, stored_mode, size, data) in rows {
         if size < 0 || size as usize != data.len() {
@@ -654,6 +685,10 @@ fn read_version(path: &Path) -> Result<Option<Version>> {
         )
         .into());
     }
+    read_checked(path, &metadata).map(Some)
+}
+
+fn read_checked(path: &Path, metadata: &fs::Metadata) -> Result<Version> {
     let mut file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -674,10 +709,10 @@ fn read_version(path: &Path) -> Result<Option<Version>> {
     if data.len() > MAX_FILE_BYTES || opened.len() as usize != data.len() {
         return Err(format!("undo file changed while it was read: {}", path.display()).into());
     }
-    Ok(Some(Version {
+    Ok(Version {
         mode: opened.mode() & 0o7777,
         data,
-    }))
+    })
 }
 
 fn scan(root: &Path, state: &Path) -> Result<Scan> {
@@ -690,9 +725,10 @@ fn scan(root: &Path, state: &Path) -> Result<Scan> {
         );
     }
     let state = state.strip_prefix(root).ok().map(Path::to_path_buf);
-    let RepositoryPaths { paths, ignored } = match repository_paths(root)? {
+    let mut safe_dirs = HashSet::new();
+    let RepositoryPaths { paths, ignored } = match repository_paths(root, &mut safe_dirs)? {
         Some(paths) => paths,
-        None => walk_paths(root, state.as_deref())?,
+        None => walk_paths(root, state.as_deref(), &mut safe_dirs)?,
     };
     let mut scan = Scan::default();
     let mut total = 0usize;
@@ -707,17 +743,43 @@ fn scan(root: &Path, state: &Path) -> Result<Scan> {
         {
             continue;
         }
-        match fs::symlink_metadata(root.join(relative)) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
+        let rel_path = Path::new(relative);
+        let path = root.join(rel_path);
+        let metadata = if parent_is_safe(root, rel_path, &mut safe_dirs)? {
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) => Some(metadata),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            None
         };
         if scan.included.len() + scan.excluded.len() == MAX_FILES {
             return Err(format!("undo snapshot has more than {MAX_FILES} files").into());
         }
-        let Some(version) = read_candidate(root, Path::new(relative))? else {
+        let Some(metadata) = metadata else {
             scan.excluded.insert(relative.into());
             continue;
+        };
+        if !metadata.file_type().is_file()
+            || metadata.nlink() != 1
+            || metadata.len() > MAX_FILE_BYTES as u64
+        {
+            scan.excluded.insert(relative.into());
+            continue;
+        }
+        // A file the user cannot read is left out like any other unsupported file.
+        let version = match read_checked(&path, &metadata) {
+            Ok(version) => version,
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::PermissionDenied) =>
+            {
+                scan.excluded.insert(relative.into());
+                continue;
+            }
+            Err(error) => return Err(error),
         };
         total = total.saturating_add(version.data.len());
         if total > MAX_WORKSPACE_BYTES {
@@ -732,64 +794,24 @@ fn scan(root: &Path, state: &Path) -> Result<Scan> {
     Ok(scan)
 }
 
-fn read_candidate(root: &Path, relative: &Path) -> Result<Option<Version>> {
-    if !parent_is_safe(root, relative)? {
-        return Ok(None);
-    }
+fn parent_is_safe(root: &Path, relative: &Path, safe_dirs: &mut HashSet<PathBuf>) -> Result<bool> {
     let mut current = root.to_path_buf();
-    let parts: Vec<_> = relative.components().collect();
-    for part in &parts[..parts.len().saturating_sub(1)] {
-        let Component::Normal(name) = part else {
-            return Ok(None);
-        };
-        current.push(name);
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_dir() => {}
-            Ok(_) => return Ok(None),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
+    let mut parts = relative.components().peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            break;
         }
-    }
-    current.push(
-        parts
-            .last()
-            .and_then(|part| part.as_os_str().to_str())
-            .ok_or("undo file name is not UTF-8")?,
-    );
-    let metadata = match fs::symlink_metadata(&current) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    if !metadata.file_type().is_file()
-        || metadata.nlink() != 1
-        || metadata.len() > MAX_FILE_BYTES as u64
-    {
-        return Ok(None);
-    }
-    // A file the user cannot read is left out like any other unsupported file.
-    match read_version(&current) {
-        Err(error)
-            if error
-                .downcast_ref::<io::Error>()
-                .is_some_and(|error| error.kind() == io::ErrorKind::PermissionDenied) =>
-        {
-            Ok(None)
-        }
-        result => result,
-    }
-}
-
-fn parent_is_safe(root: &Path, relative: &Path) -> Result<bool> {
-    let mut current = root.to_path_buf();
-    let parts: Vec<_> = relative.components().collect();
-    for part in &parts[..parts.len().saturating_sub(1)] {
         let Component::Normal(name) = part else {
             return Ok(false);
         };
         current.push(name);
+        if safe_dirs.contains(&current) {
+            continue;
+        }
         match fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(metadata) if metadata.file_type().is_dir() => {
+                safe_dirs.insert(current.clone());
+            }
             Ok(_) => return Ok(false),
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error.into()),
@@ -798,7 +820,11 @@ fn parent_is_safe(root: &Path, relative: &Path) -> Result<bool> {
     Ok(true)
 }
 
-fn walk_paths(root: &Path, state: Option<&Path>) -> Result<RepositoryPaths> {
+fn walk_paths(
+    root: &Path,
+    state: Option<&Path>,
+    safe_dirs: &mut HashSet<PathBuf>,
+) -> Result<RepositoryPaths> {
     let mut ignored = BTreeSet::new();
     let mut pending = vec![root.to_path_buf()];
     let mut paths = Vec::new();
@@ -822,8 +848,9 @@ fn walk_paths(root: &Path, state: Option<&Path>) -> Result<RepositoryPaths> {
                 Err(_) => continue,
             };
             if metadata.file_type().is_dir() {
+                safe_dirs.insert(path.clone());
                 if path.join(".git").exists()
-                    && let Some(repo) = repository_paths(&path)?
+                    && let Some(repo) = repository_paths(&path, safe_dirs)?
                 {
                     paths.extend(repo.paths.into_iter().map(|p| relative.join(p)));
                     ignored.extend(repo.ignored.into_iter().map(|p| relative.join(p)));
@@ -846,7 +873,10 @@ struct RepositoryPaths {
     ignored: BTreeSet<PathBuf>,
 }
 
-fn repository_paths(root: &Path) -> Result<Option<RepositoryPaths>> {
+fn repository_paths(
+    root: &Path,
+    safe_dirs: &mut HashSet<PathBuf>,
+) -> Result<Option<RepositoryPaths>> {
     let Some(normal) = git_paths(
         root,
         &[
@@ -887,7 +917,7 @@ fn repository_paths(root: &Path) -> Result<Option<RepositoryPaths>> {
     let mut ignored: BTreeSet<PathBuf> = hidden.into_iter().collect();
     let mut paths = BTreeSet::new();
     for path in normal {
-        if parent_is_safe(root, &path)? {
+        if parent_is_safe(root, &path, safe_dirs)? {
             paths.insert(path);
         } else {
             ignored.insert(path);
@@ -1083,8 +1113,8 @@ pub(crate) fn diff(history: &History, range: &TurnRange) -> Result<serde_json::V
             continue;
         };
         let event: serde_json::Value = serde_json::from_str(&payload)?;
-        let mut before = load_side(history, turn, "before")?;
-        let mut after = load_side(history, turn, "after")?;
+        let mut before = load_side(history, turn, "before", range.path.as_deref())?;
+        let mut after = load_side(history, turn, "after", range.path.as_deref())?;
         for file in event["files"]
             .as_array()
             .ok_or("invalid snapshot summary")?
@@ -1131,7 +1161,7 @@ pub(crate) fn diff(history: &History, range: &TurnRange) -> Result<serde_json::V
         && blocked.is_empty()
         && turns.len() == 1
         && range.path.is_none()
-        && prepare(history).is_ok_and(|p| p.turn == turns[0]);
+        && latest_turn(history).ok().flatten().as_deref() == Some(turns[0].as_str());
     let net: Vec<_> = changes
         .into_iter()
         .filter(|c| c.before != c.after)
