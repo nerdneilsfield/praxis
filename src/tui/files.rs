@@ -44,6 +44,7 @@ pub struct FileWriteRequest {
 
 #[derive(Clone)]
 pub struct InFlightSave {
+    pub snapshot_text: String,
     pub snapshot_bytes: Vec<u8>,
     pub refresh_after: bool,
     pub save_as: bool,
@@ -246,7 +247,9 @@ pub struct FileDoc {
     pub has_bom: bool,
     pub crlf: bool,
     pub trailing_newline: bool,
-    /// Exact disk bytes corresponding to `revision`, used to compute exact dirty state.
+    /// Exact decoded text corresponding to `baseline_bytes`, keeping mixed EOL files clean.
+    pub baseline_text: String,
+    /// Exact disk bytes corresponding to `revision`, used for lossless no-op saves.
     pub baseline_bytes: Vec<u8>,
     /// Monotonic edit generation, incremented on every buffer change.
     pub edit_gen: u64,
@@ -257,6 +260,8 @@ pub struct FileDoc {
     pub saving: Option<InFlightSave>,
     /// External disk version `(revision, bytes)` detected while dirty or on `Conflict`.
     pub conflict: Option<(String, Vec<u8>)>,
+    /// Conflict revision explicitly opened and viewed in the diff view (required for `O`).
+    pub conflict_viewed_rev: Option<String>,
     /// Whether the conflict unified diff view is currently displayed.
     pub conflict_diff_open: bool,
     /// Last rendered body height for page scrolling.
@@ -322,12 +327,14 @@ impl FileDoc {
             has_bom: false,
             crlf: false,
             trailing_newline: false,
+            baseline_text: String::new(),
             baseline_bytes: Vec::new(),
             edit_gen: 0,
             editing: false,
             editor: None,
             saving: None,
             conflict: None,
+            conflict_viewed_rev: None,
             conflict_diff_open: false,
             viewport_rows: 20,
         }
@@ -411,12 +418,14 @@ impl FileDoc {
                 self.has_bom = has_bom;
                 self.crlf = crlf;
                 self.trailing_newline = trailing_newline;
+                self.baseline_text = text.clone();
                 self.baseline_bytes = bytes.to_vec();
                 self.text = text;
                 self.line_count = count_lines(&self.text);
                 self.content_rev += 1;
                 self.preview_cache = None;
                 self.conflict = None;
+                self.conflict_viewed_rev = None;
                 self.conflict_diff_open = false;
                 if self.editing {
                     let mut area = TextArea::from(self.text.split('\n'));
@@ -456,13 +465,44 @@ impl FileDoc {
     }
 
     pub fn current_bytes(&self) -> Vec<u8> {
+        if self.text == self.baseline_text {
+            return self.baseline_bytes.clone();
+        }
         encode_text_bytes(&self.text, self.has_bom, self.crlf, self.trailing_newline)
     }
 
     pub fn is_dirty(&self) -> bool {
         self.state == FileState::Ready
             && self.artifact_id.is_none()
-            && self.current_bytes() != self.baseline_bytes
+            && self.text != self.baseline_text
+    }
+
+    /// Discard unsaved local edits and restore the buffer to the saved baseline.
+    pub fn discard_edits(&mut self) {
+        if let Ok((text, has_bom, crlf, trailing_newline)) = decode_text_bytes(&self.baseline_bytes)
+        {
+            self.has_bom = has_bom;
+            self.crlf = crlf;
+            self.trailing_newline = trailing_newline;
+            self.baseline_text = text.clone();
+            self.text = text;
+            self.line_count = count_lines(&self.text);
+            self.edit_gen += 1;
+            self.content_rev += 1;
+            self.preview_cache = None;
+            self.conflict = None;
+            self.conflict_viewed_rev = None;
+            self.conflict_diff_open = false;
+            if self.editing {
+                let mut area = TextArea::from(self.text.split('\n'));
+                area.set_line_number_style(theme::muted());
+                area.set_cursor_style(Style::default().add_modifier(Modifier::REVERSED));
+                self.editor = Some(area);
+            } else {
+                self.editor = None;
+            }
+            self.refresh_markdown_index();
+        }
     }
 
     pub fn enter_edit(&mut self) -> Result<(), &'static str> {
@@ -549,6 +589,7 @@ impl FileDoc {
             override_revision.or_else(|| self.revision.clone())
         };
         self.saving = Some(InFlightSave {
+            snapshot_text: self.text.clone(),
             snapshot_bytes: bytes.clone(),
             refresh_after: false,
             save_as,
@@ -570,13 +611,21 @@ impl FileDoc {
             return (false, !self.is_dirty());
         };
         self.revision = Some(new_rev);
+        self.baseline_text = save.snapshot_text;
         self.baseline_bytes = save.snapshot_bytes;
         if save.save_as {
+            // Invalidate in-flight reads/images tied to the old path before switching.
+            self.epoch += 1;
+            self.refreshing = false;
+            self.image_loading.clear();
+            self.image_requests.clear();
+            self.image_gen += 1;
             self.path = canon_path;
             self.title = basename(&self.path);
             self.refresh_markdown_index();
         }
         self.conflict = None;
+        self.conflict_viewed_rev = None;
         self.conflict_diff_open = false;
         (save.refresh_after, !self.is_dirty())
     }
@@ -584,7 +633,12 @@ impl FileDoc {
     /// Record a failed save without clearing dirty state. Returns `true` on `conflict`.
     pub fn finish_save_err(&mut self, code: Option<&str>) -> bool {
         let _ = self.saving.take();
-        code == Some("conflict")
+        let is_conflict = code == Some("conflict");
+        if is_conflict {
+            self.conflict_viewed_rev = None;
+            self.conflict_diff_open = false;
+        }
+        is_conflict
     }
 
     /// Resolve a pending `#anchor` immediately when in Source mode.
@@ -736,11 +790,12 @@ impl FileDoc {
         self.scroll = target.min(self.max_scroll());
     }
 
-    /// Enter conflict diff view or resolve a detected conflict.
+    /// Enter conflict diff view and lock the currently shown revision for explicit `O`.
     pub fn open_conflict_diff(&mut self) -> bool {
-        if self.conflict.is_none() {
+        let Some((rev, _)) = &self.conflict else {
             return false;
-        }
+        };
+        self.conflict_viewed_rev = Some(rev.clone());
         self.conflict_diff_open = true;
         self.scroll = 0;
         self.left = 0;
@@ -1584,7 +1639,11 @@ fn draw_inner(
                 "Enter 固定为标签 · e 编辑 · f 跟随 · r 刷新 · @ 引用 · Esc 关闭"
             }
         } else if doc.conflict.is_some() {
-            "外部冲突 · c 对比 · R 重载 · O 覆盖 · A 另存 · e 编辑 · Ctrl+X w 关闭"
+            if doc.conflict_viewed_rev.is_some() {
+                "外部冲突 · c 对比 · R 重载 · O 覆盖已查看版本 · A 另存 · Ctrl+X w 关闭"
+            } else {
+                "外部冲突 · c 对比 · R 重载 · A 另存 · e 编辑 · Ctrl+X w 关闭"
+            }
         } else if md {
             "Esc 返回 · e 编辑 · Ctrl+S 保存 · p/Tab 预览↔源码 · v 并排 · o 目录 · f 跟随 · r 刷新"
         } else {

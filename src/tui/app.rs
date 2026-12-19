@@ -35,7 +35,7 @@ use std::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingFileAction {
     Close(u64),
-    Quit,
+    Quit(u64),
 }
 
 fn apply_file_read_result(
@@ -57,12 +57,20 @@ fn apply_file_read_result(
     if doc.is_dirty() || doc.edit_gen != base_edit_gen {
         doc.refreshing = false;
         if doc.revision.as_deref() != Some(revision.as_str()) {
-            doc.conflict = Some((revision, bytes.to_vec()));
-            return Some("外部已修改，本地有未保存更改 · c 对比 / R 重载 / O 覆盖 / A 另存");
+            if doc.conflict_diff_open {
+                return Some("磁盘又有新变动（当前对比已锁定） · O 仅覆盖已查看版本");
+            }
+            if doc.conflict.as_ref().map(|(r, _)| r.as_str()) != Some(revision.as_str()) {
+                doc.conflict = Some((revision, bytes.to_vec()));
+                doc.conflict_viewed_rev = None;
+                return Some("外部已修改，本地有未保存更改 · c 对比 / R 重载 / A 另存");
+            }
         }
         return None;
     }
-    doc.apply_refresh(canon_path, revision, bytes);
+    // Keep the tab's original path on refresh so a later symlink replacement never aliases two tabs.
+    let keep_path = doc.path.clone();
+    doc.apply_refresh(keep_path, revision, bytes);
     None
 }
 
@@ -1305,35 +1313,38 @@ impl App {
         }
         match result {
             Ok((canon_path, revision, bytes)) => {
-                // Deduplicate again if the daemon canonicalized a symlink/alias to an already open doc.
-                let remote = doc.remote.clone();
-                let workspace = doc.workspace.clone();
-                let target_line = doc.target_line;
-                let origin_session = doc.origin_session;
-                if let Some(dup_id) = self
-                    .files
-                    .iter()
-                    .find(|other| {
-                        other.id != id && other.matches_key(&remote, &workspace, &canon_path)
-                    })
-                    .map(|other| other.id)
-                {
-                    self.files.retain(|d| d.id != id);
-                    self.entries.retain(|e| *e != TabEntry::File(id));
-                    if let Some(dup) = self.file_mut(dup_id) {
-                        dup.origin_session = origin_session;
-                        if let Some(line) = target_line {
-                            if dup.state == files::FileState::Ready {
-                                dup.jump_to_line(line);
-                            } else {
-                                dup.target_line = Some(line);
+                // Canonical symlink dedup runs ONLY on initial open, never on refresh,
+                // so replacing a dirty file with a symlink never discards its tab/buffer.
+                if doc.state == files::FileState::Loading {
+                    let remote = doc.remote.clone();
+                    let workspace = doc.workspace.clone();
+                    let target_line = doc.target_line;
+                    let origin_session = doc.origin_session;
+                    if let Some(dup_id) = self
+                        .files
+                        .iter()
+                        .find(|other| {
+                            other.id != id && other.matches_key(&remote, &workspace, &canon_path)
+                        })
+                        .map(|other| other.id)
+                    {
+                        self.files.retain(|d| d.id != id);
+                        self.entries.retain(|e| *e != TabEntry::File(id));
+                        if let Some(dup) = self.file_mut(dup_id) {
+                            dup.origin_session = origin_session;
+                            if let Some(line) = target_line {
+                                if dup.state == files::FileState::Ready {
+                                    dup.jump_to_line(line);
+                                } else {
+                                    dup.target_line = Some(line);
+                                }
                             }
                         }
+                        if self.active_file == Some(id) {
+                            self.active_file = Some(dup_id);
+                        }
+                        return;
                     }
-                    if self.active_file == Some(id) {
-                        self.active_file = Some(dup_id);
-                    }
-                    return;
                 }
                 let hint = self.file_mut(id).and_then(|doc| {
                     apply_file_read_result(doc, base_edit_gen, canon_path, revision, &bytes)
@@ -1373,19 +1384,29 @@ impl App {
                 }
                 self.hint = Some("保存期间有新改动，仍未关闭".into());
             }
-            Some(PendingFileAction::Quit) => {
+            Some(PendingFileAction::Quit(_)) => {
                 if !is_clean {
                     self.pending_file_action = None;
                     self.hint = Some("保存期间有新改动，已取消退出".into());
-                } else if let Some(next_dirty) =
-                    self.files.iter().find(|d| d.is_dirty()).map(|d| d.id)
-                {
-                    self.switch_file(next_dirty);
-                    self.hint = Some("还有未保存文件 · s 保存 · d 放弃 · Esc 取消".into());
                 } else {
-                    self.pending_file_action = None;
-                    self.quit = true;
-                    return Vec::new();
+                    let dirty_ids: Vec<u64> = self
+                        .files
+                        .iter()
+                        .filter(|d| d.is_dirty())
+                        .map(|d| d.id)
+                        .collect();
+                    if let Some(&next_dirty) = dirty_ids.first() {
+                        self.switch_file(next_dirty);
+                        self.pending_file_action = Some(PendingFileAction::Quit(next_dirty));
+                        self.hint = Some(format!(
+                            "还有 {} 个未保存文件 · s 保存 · d 放弃 · Esc 取消",
+                            dirty_ids.len()
+                        ));
+                    } else {
+                        self.pending_file_action = None;
+                        self.quit = true;
+                        return Vec::new();
+                    }
                 }
             }
             _ => {}
@@ -1426,9 +1447,8 @@ impl App {
         });
         if matches!(
             self.pending_file_action,
-            Some(PendingFileAction::Close(fid)) if fid == id
-        ) || self.pending_file_action == Some(PendingFileAction::Quit)
-        {
+            Some(PendingFileAction::Close(fid) | PendingFileAction::Quit(fid)) if fid == id
+        ) {
             self.pending_file_action = None;
         }
         if let Some(req) = conflict_req {
@@ -1465,11 +1485,24 @@ impl App {
     }
 
     fn request_quit(&mut self, id: u64) -> Effects {
-        if let Some(dirty_id) = self.files.iter().find(|d| d.is_dirty()).map(|d| d.id) {
+        let dirty_ids: Vec<u64> = self
+            .files
+            .iter()
+            .filter(|d| d.is_dirty())
+            .map(|d| d.id)
+            .collect();
+        if let Some(&first_dirty) = dirty_ids.first() {
             self.file_peek = None;
-            self.switch_file(dirty_id);
-            self.pending_file_action = Some(PendingFileAction::Quit);
-            self.hint = Some("有未保存文件 · s 保存 · d 放弃 · Esc 取消".into());
+            self.switch_file(first_dirty);
+            self.pending_file_action = Some(PendingFileAction::Quit(first_dirty));
+            self.hint = Some(if dirty_ids.len() > 1 {
+                format!(
+                    "有 {} 个未保存文件 · s 保存 · d 放弃 · Esc 取消",
+                    dirty_ids.len()
+                )
+            } else {
+                "有未保存文件 · s 保存 · d 放弃 · Esc 取消".into()
+            });
             return Vec::new();
         }
         vec![(id, Effect::Quit)]
@@ -1619,24 +1652,41 @@ impl App {
                     if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
                 {
                     let target = match action {
-                        PendingFileAction::Close(fid) => Some(fid),
-                        PendingFileAction::Quit => self
-                            .active_file
-                            .filter(|&fid| self.file(fid).is_some_and(FileDoc::is_dirty))
-                            .or_else(|| self.files.iter().find(|d| d.is_dirty()).map(|d| d.id)),
+                        PendingFileAction::Close(fid) | PendingFileAction::Quit(fid) => fid,
                     };
-                    if let Some(fid) = target {
-                        return self.save_file(fid, None, None);
-                    }
-                    self.pending_file_action = None;
+                    return self.save_file(target, None, None);
                 }
                 KeyCode::Char('d' | 'D')
                     if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
                 {
-                    self.pending_file_action = None;
                     match action {
-                        PendingFileAction::Close(fid) => return self.force_close_file(fid),
-                        PendingFileAction::Quit => return vec![(id, Effect::Quit)],
+                        PendingFileAction::Close(fid) => {
+                            self.pending_file_action = None;
+                            return self.force_close_file(fid);
+                        }
+                        PendingFileAction::Quit(fid) => {
+                            if let Some(doc) = self.file_mut(fid) {
+                                doc.discard_edits();
+                            }
+                            let dirty_ids: Vec<u64> = self
+                                .files
+                                .iter()
+                                .filter(|d| d.is_dirty())
+                                .map(|d| d.id)
+                                .collect();
+                            if let Some(&next_dirty) = dirty_ids.first() {
+                                self.switch_file(next_dirty);
+                                self.pending_file_action =
+                                    Some(PendingFileAction::Quit(next_dirty));
+                                self.hint = Some(format!(
+                                    "还有 {} 个未保存文件 · s 保存 · d 放弃 · Esc 取消",
+                                    dirty_ids.len()
+                                ));
+                                return Vec::new();
+                            }
+                            self.pending_file_action = None;
+                            return vec![(id, Effect::Quit)];
+                        }
                     }
                 }
                 KeyCode::Esc | KeyCode::Char('c' | 'C') => {
@@ -2088,12 +2138,11 @@ impl App {
                         }
                     }
                     KeyCode::Char('O') => {
-                        let rev = self
-                            .file(fid)
-                            .and_then(|d| d.conflict.as_ref().map(|(r, _)| r.clone()));
+                        let rev = self.file(fid).and_then(|d| d.conflict_viewed_rev.clone());
                         if rev.is_some() {
                             return self.save_file(fid, rev, None);
                         }
+                        self.hint = Some("请先按 c 查看冲突对比后再覆盖".into());
                     }
                     KeyCode::Char('A') => {
                         self.save_as_input = Some((fid, String::new()));
@@ -2163,12 +2212,11 @@ impl App {
                         return Vec::new();
                     }
                     KeyCode::Char('O') if has_conflict => {
-                        let rev = self
-                            .file(fid)
-                            .and_then(|d| d.conflict.as_ref().map(|(r, _)| r.clone()));
+                        let rev = self.file(fid).and_then(|d| d.conflict_viewed_rev.clone());
                         if rev.is_some() {
                             return self.save_file(fid, rev, None);
                         }
+                        self.hint = Some("请先按 c 查看冲突对比后再覆盖".into());
                         return Vec::new();
                     }
                     KeyCode::Char('p') | KeyCode::Tab if key.modifiers.is_empty() => {
@@ -2695,6 +2743,7 @@ impl App {
                     None => out.push((id, Effect::Open(Some(session)))),
                 },
                 Effect::Close => out.extend(self.close()),
+                Effect::Quit => out.extend(self.request_quit(id)),
                 Effect::Board => out.extend(self.open_board()),
                 Effect::OpenFile(target) => out.extend(self.open_file(&target)),
                 Effect::EditFile(target) => out.extend(self.open_file_edit(&target)),

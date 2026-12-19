@@ -8345,7 +8345,7 @@ fn f3a_edit_save_snapshot_undo_conflict_and_dirty_guards() {
     );
     assert_eq!(
         app.pending_file_action,
-        Some(super::app::PendingFileAction::Quit)
+        Some(super::app::PendingFileAction::Quit(fid))
     );
     let retry_save = app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
     assert!(matches!(retry_save.as_slice(), [(_, Effect::WriteFile(_))]));
@@ -8527,4 +8527,178 @@ fn f2_residual_duplicate_lines_visible_images_eviction_and_gen_order() {
     let refetch = app2.take_doc_image_requests();
     assert_eq!(refetch.len(), 1);
     assert_eq!(refetch[0].4, "docs/fig-a.png");
+}
+
+#[test]
+fn f3a_data_loss_fixes_quit_conflict_symlink_saveas_and_mixed_eol() {
+    let mut app = app();
+    app.cfg.fullscreen = true;
+
+    // 6. Mixed line endings open clean and no-op save preserves exact bytes.
+    let eff_a = app.open_file("a.txt");
+    let (aid, req_a) = match eff_a.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    let mixed = b"a\r\nb\n".to_vec();
+    app.finish_file_read(
+        aid,
+        req_a.epoch,
+        req_a.base_edit_gen,
+        Ok(("a.txt".into(), "r0".into(), mixed.clone())),
+    );
+    assert!(!app.file(aid).unwrap().is_dirty());
+    assert_eq!(app.file(aid).unwrap().current_bytes(), mixed);
+    let noop_save = app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    assert!(matches!(
+        noop_save.as_slice(),
+        [(_, Effect::WriteFile(r))] if r.bytes == mixed
+    ));
+    app.finish_file_save_ok(aid, req_a.epoch, "a.txt".into(), "r0".into());
+
+    // Dirty file A + dirty file B.
+    app.key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.file(aid).unwrap().is_dirty());
+
+    let eff_b = app.open_file("b.txt");
+    let (bid, req_b) = match eff_b.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        bid,
+        req_b.epoch,
+        req_b.base_edit_gen,
+        Ok(("b.txt".into(), "b0".into(), b"orig-b\n".to_vec())),
+    );
+    app.key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Char('B'), KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.file(bid).unwrap().is_dirty());
+
+    // 1. Switch back to chat: /quit, /exit, and double Ctrl+C all route through request_quit.
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.active_file, None);
+    for cmd in ["/quit", "/exit"] {
+        app.editor.set(cmd);
+        let eff = app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(eff.is_empty(), "{cmd} must not emit Effect::Quit");
+        assert_eq!(
+            app.pending_file_action,
+            Some(super::app::PendingFileAction::Quit(aid))
+        );
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.active_file, None);
+    }
+    let _ = app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    let eff_cc = app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert!(
+        eff_cc.is_empty(),
+        "double Ctrl+C must not bypass dirty guard"
+    );
+    assert_eq!(
+        app.pending_file_action,
+        Some(super::app::PendingFileAction::Quit(aid))
+    );
+
+    // 2. Discarding first dirty file on Quit prompts for the second before exiting.
+    let eff_d1 = app.key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert!(eff_d1.is_empty());
+    assert!(!app.file(aid).unwrap().is_dirty());
+    assert!(app.file(bid).unwrap().is_dirty());
+    assert_eq!(
+        app.pending_file_action,
+        Some(super::app::PendingFileAction::Quit(bid))
+    );
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.file(bid).unwrap().is_dirty());
+
+    // 3. Conflict: O refused before viewing diff; after viewing B, polling C keeps B locked.
+    app.switch_file(bid);
+    app.finish_file_read(
+        bid,
+        req_b.epoch,
+        0,
+        Ok(("b.txt".into(), "revB".into(), b"disk-B\n".to_vec())),
+    );
+    let refused = app.key(KeyEvent::new(KeyCode::Char('O'), KeyModifiers::SHIFT));
+    assert!(refused.is_empty(), "O must require viewing diff first");
+    assert!(app.file(bid).unwrap().conflict_viewed_rev.is_none());
+
+    app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+    assert_eq!(
+        app.file(bid).unwrap().conflict_viewed_rev.as_deref(),
+        Some("revB")
+    );
+    // External write C arrives while diff on B is open -> must NOT replace B.
+    app.finish_file_read(
+        bid,
+        req_b.epoch,
+        0,
+        Ok(("b.txt".into(), "revC".into(), b"disk-C\n".to_vec())),
+    );
+    assert_eq!(
+        app.file(bid)
+            .unwrap()
+            .conflict
+            .as_ref()
+            .map(|(r, _)| r.as_str()),
+        Some("revB")
+    );
+    let ov = app.key(KeyEvent::new(KeyCode::Char('O'), KeyModifiers::SHIFT));
+    assert!(matches!(
+        ov.as_slice(),
+        [(_, Effect::WriteFile(r))] if r.expected_revision.as_deref() == Some("revB")
+    ));
+    app.finish_file_save_err(bid, req_b.epoch, Some("conflict".into()), "changed".into());
+    assert!(app.file(bid).unwrap().conflict_viewed_rev.is_none());
+    assert!(!app.file(bid).unwrap().conflict_diff_open);
+
+    // 4. Dirty A refreshed after disk replaced A with symlink to open B must NOT delete A.
+    app.switch_file(aid);
+    app.key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Char('Z'), KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.file(aid).unwrap().is_dirty());
+    app.finish_file_read(
+        aid,
+        req_a.epoch,
+        0,
+        Ok(("b.txt".into(), "b-link".into(), b"orig-b\n".to_vec())),
+    );
+    assert!(
+        app.file(aid).is_some(),
+        "dirty A must never be deleted on refresh"
+    );
+    assert!(app.file(aid).unwrap().text.contains('Z'));
+    assert_eq!(app.file(aid).unwrap().path, "a.txt");
+
+    // 5. Save-As to c.txt bumps epoch so stale in-flight read for a.txt is ignored.
+    let old_epoch = app.file(aid).unwrap().epoch;
+    app.key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT));
+    for ch in "c.txt".chars() {
+        app.key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    let save_as = app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(save_as.as_slice(), [(_, Effect::WriteFile(_))]));
+    app.finish_file_save_ok(aid, old_epoch, "c.txt".into(), "revC-new".into());
+    assert!(app.file(aid).unwrap().epoch > old_epoch);
+    assert_eq!(app.file(aid).unwrap().path, "c.txt");
+    app.finish_file_read(
+        aid,
+        old_epoch,
+        0,
+        Ok(("a.txt".into(), "stale".into(), b"stale-old\n".to_vec())),
+    );
+    assert_eq!(app.file(aid).unwrap().path, "c.txt");
+    assert!(app.file(aid).unwrap().text.contains('Z'));
+
+    // Discard remaining dirty B on Quit -> emits Effect::Quit only once all dirty files are resolved.
+    let eff_q = app.key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+    assert!(eff_q.is_empty());
+    let eff_d2 = app.key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert!(matches!(eff_d2.as_slice(), [(_, Effect::Quit)]));
 }

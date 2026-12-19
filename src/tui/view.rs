@@ -3759,15 +3759,17 @@ fn file_footer_override(app: &App, fid: u64) -> Option<String> {
         ));
     }
     if let Some(action) = app.pending_file_action {
-        let matches_doc = match action {
-            super::app::PendingFileAction::Close(id) => id == fid,
-            super::app::PendingFileAction::Quit => app.active_file == Some(fid),
+        let (target_id, verb) = match action {
+            super::app::PendingFileAction::Close(id) => (id, "关闭前"),
+            super::app::PendingFileAction::Quit(id) => (id, "退出前"),
         };
-        if matches_doc {
-            let verb = match action {
-                super::app::PendingFileAction::Close(_) => "关闭前",
-                super::app::PendingFileAction::Quit => "退出前",
-            };
+        if target_id == fid {
+            let dirty_count = app.files.iter().filter(|d| d.is_dirty()).count();
+            if matches!(action, super::app::PendingFileAction::Quit(_)) && dirty_count > 1 {
+                return Some(format!(
+                    "{verb}有 {dirty_count} 个未保存文件 · s 保存当前 · d 放弃当前 · Esc 取消"
+                ));
+            }
             return Some(format!("{verb}有未保存更改 · s 保存 · d 放弃 · Esc 取消"));
         }
     }
