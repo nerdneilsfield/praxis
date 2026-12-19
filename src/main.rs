@@ -2603,13 +2603,14 @@ fn session_command(
                 }
             }
             Artifacts { reference, output, json } => {
-                let text = praxis::exec::artifacts::browse(
-                    &client, &id, reference.as_deref(), output.as_deref(), json,
-                ).await?;
-                if !json && reference.is_none() && output.is_none() {
-                    out(cli_style::style_artifact_list(&text, cli_style::Style::stdout()))?;
+                let s = cli_style::Style::stdout();
+                if !json && reference.is_none() && output.is_none() && s.enabled() {
+                    let list = praxis::exec::artifacts::list(&client, &id).await?;
+                    out(cli_style::artifact_table(&list.artifacts, s))?;
                 } else {
-                    out(text)?;
+                    out(praxis::exec::artifacts::browse(
+                        &client, &id, reference.as_deref(), output.as_deref(), json,
+                    ).await?)?;
                 }
             }
             Jobs { json } => {

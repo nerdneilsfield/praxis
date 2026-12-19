@@ -447,28 +447,30 @@ pub fn style_goal(report: &str, s: Style) -> String {
         .join("\n")
 }
 
-pub fn style_artifact_list(report: &str, s: Style) -> String {
-    if !s.enabled {
-        return report.to_owned();
+pub fn artifact_table(items: &[crate::rpc::types::ArtifactInfo], s: Style) -> String {
+    if items.is_empty() {
+        return s.dim("暂无产物");
     }
-    if report == "暂无产物" {
-        return s.dim(report);
-    }
-    let rows: Vec<Vec<TableCell>> = report
-        .lines()
-        .map(|line| {
-            let mut cols = line.split("  ");
-            let id = cols.next().unwrap_or_default().to_owned();
-            let name = cols.next().unwrap_or("-").to_owned();
-            let mime = cols.next().unwrap_or("-").to_owned();
-            let size = cols.next().unwrap_or("-").to_owned();
-            let meta = cols.collect::<Vec<_>>().join("  ");
+    let rows: Vec<Vec<TableCell>> = items
+        .iter()
+        .map(|item| {
+            let origin = format!(
+                "session={} turn={}",
+                item.session_id,
+                item.turn_id.as_deref().unwrap_or("-")
+            );
             vec![
-                (id, accent_cell as fn(Style, &str) -> String),
-                (name, plain_cell),
-                (mime, dim_cell),
-                (size, dim_cell),
-                (meta, dim_cell),
+                (item.id.clone(), accent_cell as fn(Style, &str) -> String),
+                (
+                    crate::refine::visible(item.name.as_deref().unwrap_or("-")),
+                    plain_cell,
+                ),
+                (
+                    crate::refine::visible(item.mime.as_deref().unwrap_or("-")),
+                    dim_cell,
+                ),
+                (format!("{} B", item.size), dim_cell),
+                (origin, dim_cell),
             ]
         })
         .collect();
@@ -565,5 +567,29 @@ mod tests {
         assert!(colored.contains("\x1b[1mWindow\x1b[0m"));
         assert!(colored.contains("\x1b[1mRequests\x1b[0m"));
         assert!(colored.contains("\x1b[32m"));
+    }
+
+    #[test]
+    fn artifact_table_keeps_double_space_name_aligned() {
+        let items = vec![crate::rpc::types::ArtifactInfo {
+            id: "art-1".into(),
+            session_id: "s1".into(),
+            turn_id: Some("t2".into()),
+            name: Some("训练  结果.csv".into()),
+            mime: Some("text/csv".into()),
+            size: 128,
+            sha256: Some("abc".into()),
+            created_at: Some(0),
+        }];
+        let plain = artifact_table(&items, Style::new(false));
+        let lines: Vec<&str> = plain.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].starts_with("art-1  训练  结果.csv  text/csv  128 B  session=s1 turn=t2"));
+
+        let colored = artifact_table(&items, Style::new(true));
+        let clines: Vec<&str> = colored.lines().collect();
+        assert!(clines[1].contains(
+            "\x1b[36mart-1\x1b[0m  训练  结果.csv  \x1b[2mtext/csv\x1b[0m  \x1b[2m128 B\x1b[0m"
+        ));
     }
 }
