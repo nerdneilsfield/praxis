@@ -1459,17 +1459,56 @@ impl FileDoc {
         }
     }
 
-    pub fn set_mode(&mut self, mode: ViewMode) {
-        self.mode = mode;
-        self.preview_cache = None;
-        if mode == ViewMode::Table && self.table.is_none() && self.state == FileState::Ready {
-            if self.text == self.baseline_text && !self.baseline_bytes.is_empty() {
-                let raw = self.baseline_bytes.clone();
-                self.sync_table_from_bytes(&raw, false);
-            } else {
-                self.sync_table_from_text(false);
-            }
+    fn switch_to_table(&mut self) -> Result<(), String> {
+        let preserve = self.table.is_some();
+        if self.editing {
+            self.exit_edit();
         }
+        if self.text == self.baseline_text && !self.baseline_bytes.is_empty() {
+            let raw = self.baseline_bytes.clone();
+            self.sync_table_from_bytes(&raw, preserve);
+        } else {
+            self.sync_table_from_text(preserve);
+        }
+        if let Some(err) = self.table_error.clone() {
+            return Err(err);
+        }
+        self.mode = ViewMode::Table;
+        self.preview_cache = None;
+        Ok(())
+    }
+
+    pub fn set_mode(&mut self, mode: ViewMode) -> Result<(), String> {
+        if self.state != FileState::Ready {
+            self.mode = mode;
+            self.preview_cache = None;
+            return Ok(());
+        }
+        if self.mode == ViewMode::Table && self.table_editing() {
+            if let Err(err) = self.commit_table_edit() {
+                self.table_error = Some(err.clone());
+                return Err(err);
+            }
+            self.table_error = None;
+        }
+        if mode == ViewMode::Table && table::is_tabular(&self.path) {
+            if self.mode != ViewMode::Table || self.table.is_none() {
+                return self.switch_to_table();
+            }
+            return Ok(());
+        }
+        if self.mode == ViewMode::Table && mode == ViewMode::Source {
+            self.table_error = None;
+            self.mode = ViewMode::Source;
+            self.preview_cache = None;
+            self.scroll = self.scroll.min(self.max_scroll());
+            return Ok(());
+        }
+        if self.mode != mode {
+            self.mode = mode;
+            self.preview_cache = None;
+        }
+        Ok(())
     }
 
     pub fn toggle_mode(&mut self) -> Option<ViewMode> {
@@ -1488,30 +1527,9 @@ impl FileDoc {
         }
         if table::is_tabular(&self.path) {
             if self.mode == ViewMode::Table {
-                match self.commit_table_edit() {
-                    Ok(_) => {}
-                    Err(err) => {
-                        self.table_error = Some(err);
-                        return None;
-                    }
-                }
-                self.mode = ViewMode::Source;
-                self.table_error = None;
-                self.scroll = self.scroll.min(self.max_scroll());
-                return Some(self.mode);
+                return self.set_mode(ViewMode::Source).ok().map(|()| self.mode);
             }
-            let preserve = self.table.is_some();
-            if self.text == self.baseline_text && !self.baseline_bytes.is_empty() {
-                let raw = self.baseline_bytes.clone();
-                self.sync_table_from_bytes(&raw, preserve);
-            } else {
-                self.sync_table_from_text(preserve);
-            }
-            if self.table_error.is_none() {
-                self.mode = ViewMode::Table;
-                return Some(self.mode);
-            }
-            return None;
+            return self.switch_to_table().ok().map(|()| self.mode);
         }
         None
     }

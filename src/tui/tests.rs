@@ -10699,4 +10699,77 @@ fn f5_review_fixes_log_and_structured_open_file_click() {
     );
     assert_eq!(app.file(cid).unwrap().mode, super::files::ViewMode::Table);
     assert_eq!(app.file(cid).unwrap().table.as_ref().unwrap().cursor.0, 2);
+
+    // 4. Reusing an already-open CSV after Source edits must re-parse `self.text` so Ctrl+S saves new text.
+    assert_eq!(
+        app.file_mut(cid).unwrap().toggle_mode(),
+        Some(super::files::ViewMode::Source)
+    );
+    app.file_mut(cid).unwrap().enter_edit().unwrap();
+    // Move to line 2 (`r1,1`), delete line content, replace with `r1,99`.
+    app.file_mut(cid)
+        .unwrap()
+        .edit_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.file_mut(cid)
+        .unwrap()
+        .edit_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+    app.file_mut(cid)
+        .unwrap()
+        .edit_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    app.file_mut(cid)
+        .unwrap()
+        .edit_key(KeyEvent::new(KeyCode::Char('9'), KeyModifiers::NONE));
+    app.file_mut(cid)
+        .unwrap()
+        .edit_key(KeyEvent::new(KeyCode::Char('9'), KeyModifiers::NONE));
+    app.file_mut(cid).unwrap().exit_edit();
+    assert!(app.file(cid).unwrap().text.contains("r1,99"));
+    app.switch(0);
+    assert!(
+        app.open_file_with_mode("data.csv", "table", None)
+            .is_empty()
+    );
+    assert_eq!(app.file(cid).unwrap().mode, super::files::ViewMode::Table);
+    assert_eq!(
+        app.file(cid).unwrap().table.as_ref().unwrap().rows[1][1],
+        "99",
+        "re-entering Table via structured click must re-parse Source edits"
+    );
+    let saved = String::from_utf8(app.file(cid).unwrap().current_bytes()).unwrap();
+    assert!(saved.contains("r1,99"), "current_bytes lost edit: {saved}");
+
+    // 5a. Active cell edit on A2 -> chat -> click same CSV mode=table line=3 commits A2 first, never overwrites A3.
+    let doc = app.file_mut(cid).unwrap();
+    let tbl = doc.table.as_mut().unwrap();
+    tbl.cursor = (1, 0);
+    tbl.anchor = None;
+    tbl.cell_edit = Some("A2-EDIT".into());
+    app.switch(0);
+    assert!(
+        app.open_file_with_mode("data.csv", "table", Some(3))
+            .is_empty()
+    );
+    let doc = app.file(cid).unwrap();
+    let tbl = doc.table.as_ref().unwrap();
+    assert!(tbl.cell_edit.is_none());
+    assert_eq!(tbl.rows[1][0], "A2-EDIT");
+    assert_eq!(tbl.rows[2][0], "r2");
+    assert_eq!(tbl.cursor.0, 2);
+    assert!(doc.is_dirty());
+
+    // 5b. Active cell edit on A2 -> chat -> click same CSV mode=source commits A2 so text & dirty close-guard hold.
+    let doc = app.file_mut(cid).unwrap();
+    let tbl = doc.table.as_mut().unwrap();
+    tbl.cursor = (1, 0);
+    tbl.anchor = None;
+    tbl.cell_edit = Some("A2-SRC".into());
+    app.switch(0);
+    assert!(
+        app.open_file_with_mode("data.csv", "source", None)
+            .is_empty()
+    );
+    let doc = app.file(cid).unwrap();
+    assert_eq!(doc.mode, super::files::ViewMode::Source);
+    assert!(doc.text.contains("A2-SRC"));
+    assert!(doc.is_dirty());
 }

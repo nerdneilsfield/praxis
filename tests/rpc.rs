@@ -8234,3 +8234,122 @@ async fn f6a_remote_isolation_and_readonly_origin_file_access() -> Result<()> {
     assert_eq!(fs::read(ws_local.join("note.md"))?, b"LOCAL-ONLY");
     Ok(())
 }
+
+#[tokio::test]
+async fn f6a_ssh_proxy_remote_file_isolation() -> Result<()> {
+    use base64::Engine as _;
+    use praxis::rpc::types::{Origin, WorkspaceFileWriteParams, WorkspaceFileWriteResult};
+
+    let root = TempDir::new()?;
+    let extra = "\n[[remote]]\nchannel = \"feishu\"\nuser = \"reader\"\nallow = [\"read\"]\n";
+    let (ws_remote, state, cfg, _guard) =
+        setup_gateway_daemon_with(&root.path, "http://127.0.0.1:9", extra)?;
+    let ws_local = root.path.join("local-ws");
+    fs::create_dir_all(&ws_local)?;
+    fs::write(ws_local.join("note.md"), b"LOCAL-ONLY")?;
+    fs::write(ws_remote.join("note.md"), b"REMOTE-ONLY")?;
+    fs::write(root.path.join("outside.md"), b"SECRET")?;
+    praxis::config::set_project_trust(&state, &ws_remote, true)?;
+
+    let bin_dir = root.path.join("bin");
+    fs::create_dir_all(&bin_dir)?;
+    let ssh_script = bin_dir.join("ssh");
+    fs::write(
+        &ssh_script,
+        format!(
+            "#!/bin/sh\nset -eu\n[ \"$1\" = \"-T\" ]\n[ \"$2\" = \"--\" ]\n[ \"$3\" = \"mock-remote\" ]\nshift 3\ncase \"$*\" in *'.local/bin/env'*'exec praxis daemon proxy'*) ;; *) echo \"unexpected ssh command: $*\" >&2; exit 1 ;; esac\nexec \"{}\" --state-dir \"{}\" --config \"{}\" daemon proxy\n",
+            env!("CARGO_BIN_EXE_praxis"),
+            state.display(),
+            cfg.display(),
+        ),
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&ssh_script, fs::Permissions::from_mode(0o755))?;
+    }
+
+    let mut cmd = tokio::process::Command::new(&ssh_script);
+    cmd.args([
+        "-T",
+        "--",
+        "mock-remote",
+        "exec sh -c '. \"$HOME/.local/bin/env\" 2>/dev/null || true; exec praxis daemon proxy'",
+    ]);
+    let client = RpcClient::connect_stdio_command(
+        &mut cmd,
+        "praxis-f6a-ssh",
+        "0.1.0",
+        Some(build_id().into()),
+    )
+    .await?;
+
+    let ws_remote_str = ws_remote.display().to_string();
+    let remote_read: WorkspaceFileReadResult = client
+        .request(
+            "workspace/fileRead",
+            WorkspaceFileReadParams {
+                workspace: ws_remote_str.clone(),
+                path: "note.md".into(),
+                origin: None,
+                if_revision: None,
+            },
+        )
+        .await?;
+    let bytes =
+        base64::engine::general_purpose::STANDARD.decode(remote_read.bytes_base64.unwrap())?;
+    assert_eq!(bytes, b"REMOTE-ONLY");
+
+    let written: WorkspaceFileWriteResult = client
+        .request(
+            "workspace/fileWrite",
+            WorkspaceFileWriteParams {
+                workspace: ws_remote_str.clone(),
+                path: "note.md".into(),
+                expected_revision: Some(remote_read.revision),
+                bytes_base64: base64::engine::general_purpose::STANDARD.encode(b"REMOTE-VIA-SSH"),
+                origin: None,
+            },
+        )
+        .await?;
+    assert_eq!(fs::read(ws_remote.join("note.md"))?, b"REMOTE-VIA-SSH");
+    assert_eq!(fs::read(ws_local.join("note.md"))?, b"LOCAL-ONLY");
+
+    let origin = Origin {
+        channel: "feishu".into(),
+        user: "reader".into(),
+    };
+    let origin_read: WorkspaceFileReadResult = client
+        .request(
+            "workspace/fileRead",
+            WorkspaceFileReadParams {
+                workspace: ws_remote_str.clone(),
+                path: "note.md".into(),
+                origin: Some(origin.clone()),
+                if_revision: None,
+            },
+        )
+        .await?;
+    assert_eq!(origin_read.revision, written.revision);
+
+    let err_write = client
+        .request::<_, WorkspaceFileWriteResult>(
+            "workspace/fileWrite",
+            WorkspaceFileWriteParams {
+                workspace: ws_remote_str,
+                path: "note.md".into(),
+                expected_revision: Some(written.revision),
+                bytes_base64: base64::engine::general_purpose::STANDARD.encode(b"BLOCKED"),
+                origin: Some(origin),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        praxis::rpc::client::rpc_error_code(&err_write).as_deref(),
+        Some("denied")
+    );
+    assert_eq!(fs::read(ws_remote.join("note.md"))?, b"REMOTE-VIA-SSH");
+    assert_eq!(fs::read(ws_local.join("note.md"))?, b"LOCAL-ONLY");
+    Ok(())
+}

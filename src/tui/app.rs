@@ -1370,7 +1370,12 @@ impl App {
             if origin_session.is_some() {
                 existing.origin_session = origin_session;
             }
-            existing.set_mode(desired_mode);
+            if let Err(err) = existing.set_mode(desired_mode) {
+                self.hint = Some(err);
+                self.file_peek = None;
+                self.switch_file(id);
+                return Vec::new();
+            }
             if let Some(l) = line {
                 existing.target_line = Some(l);
                 if existing.state == files::FileState::Ready {
