@@ -212,6 +212,33 @@ impl Default for Context {
     }
 }
 
+/// Preferred web search routing mode (`[web].mode`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebMode {
+    #[default]
+    Auto,
+    Hosted,
+    Mcp,
+    Praxis,
+    Off,
+}
+
+/// Web search configuration (`[web]`). Credentials remain independent from model login.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Web {
+    pub mode: WebMode,
+    /// Optional Praxis fallback backend id (e.g. `serper`, `tavily`, `brave`).
+    pub backend: Option<String>,
+    /// Optional HTTP endpoint override for the Praxis fallback backend.
+    pub endpoint: Option<String>,
+    /// Optional environment variable holding the search backend API key.
+    pub api_key_env: Option<String>,
+    /// Optional preferred MCP server name for search (e.g. `magpie`).
+    pub mcp_server: Option<String>,
+}
+
 #[cfg(feature = "local")]
 impl Execution {
     pub(crate) fn filter_env(&self, command: &mut Command, env_references: &[String]) {
@@ -272,6 +299,8 @@ pub struct SessionConfig {
     pub goal: Goal,
     #[serde(default)]
     pub context: Context,
+    #[serde(default)]
+    pub web: Web,
     pub sandbox: Sandbox,
     #[serde(default)]
     pub mcp_env_references: Vec<String>,
@@ -452,6 +481,7 @@ struct Global {
     execution: Execution,
     goal: Goal,
     context: Context,
+    web: Web,
     workspaces: BTreeMap<PathBuf, Workspace>,
     decisions: Decisions,
     remote: Vec<Remote>,
@@ -1420,6 +1450,7 @@ pub struct Config {
     pub execution: Execution,
     pub goal: Goal,
     pub context: Context,
+    pub web: Web,
     pub sandbox: Sandbox,
     pub mcp: Mcp,
     pub mcp_env_references: Vec<String>,
@@ -3133,6 +3164,22 @@ impl Config {
             context.auto_compact.to_string(),
             origin("context", "auto_compact"),
         );
+        let web = g.web;
+        if let Some(key_env) = web.api_key_env.as_deref().filter(|k| !k.trim().is_empty()) {
+            env_references.push(key_env.to_owned());
+        }
+        add(
+            "web.mode",
+            match web.mode {
+                WebMode::Auto => "auto",
+                WebMode::Hosted => "hosted",
+                WebMode::Mcp => "mcp",
+                WebMode::Praxis => "praxis",
+                WebMode::Off => "off",
+            }
+            .to_owned(),
+            origin("web", "mode"),
+        );
         let mut sandbox = g.sandbox;
         for root in &mut sandbox.writable_roots {
             *root = PathBuf::from(expand_config_value(
@@ -3239,6 +3286,7 @@ impl Config {
             execution,
             goal,
             context,
+            web,
             sandbox,
             mcp,
             mcp_env_references,
@@ -3271,6 +3319,7 @@ impl Config {
             execution: self.execution.clone(),
             goal: self.goal.clone(),
             context: self.context.clone(),
+            web: self.web.clone(),
             sandbox: self.sandbox.clone(),
             mcp_env_references: self.mcp_env_references.clone(),
             config_path: self.config_explicit.then(|| self.config_path.clone()),
