@@ -623,7 +623,9 @@ fn model_requested_compaction_runs_before_the_next_request_of_the_turn() -> Resu
     assert!(last.contains("SUMMARY-OF-FIRST"));
     assert!(!last.contains("first filler"));
     assert!(last.contains("second"));
-    assert_eq!(compact_events(root, &id)?.len(), 1);
+    let events = compact_events(root, &id)?;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["reason"], "model_request");
     Ok(())
 }
 
@@ -710,8 +712,182 @@ fn recap_preserves_the_automatic_checkpoint_after_a_failed_retry() -> Result<()>
     assert_eq!(session.context_stats()?.compacted_through_seq, kept);
     let events = compact_events(dir.path(), session.id())?;
     assert_eq!(events.len(), 2);
-    assert_eq!(events[0]["reason"], "手动");
-    assert_eq!(events[1]["reason"], "自动");
+    assert_eq!(events[0]["reason"], "manual");
+    assert_eq!(events[1]["reason"], "threshold");
     assert_eq!(events[1]["summary"], "automatic");
+    Ok(())
+}
+
+#[test]
+fn large_window_does_not_compact_at_140k_or_on_empty_replies() -> Result<()> {
+    let dir = root("large-window-c1-c4");
+    let root = dir.path();
+    let workspace = root.join("work");
+    let config_dir = root.join("config");
+    fs::create_dir_all(&workspace)?;
+    fs::create_dir_all(config_dir.join("memories"))?;
+    fs::write(
+        config_dir.join("config.toml"),
+        "[model]\nname='local'\nbase_url='http://127.0.0.1:1/v1'\napi_key_env=''\ncontext_window=400000\nreserve_output_tokens=128000\n[context]\nauto_compact=0.1\n",
+    )?;
+    let cfg = Config::load(Options {
+        workspace: Some(workspace),
+        config: Some(config_dir.join("config.toml")),
+        state_dir: Some(root.join("state")),
+        ..Default::default()
+    })?;
+    assert_eq!(cfg.context_window, 400_000);
+    assert_eq!(cfg.reserve_output_tokens, 128_000);
+    assert_eq!(cfg.context.auto_compact, 0.1);
+
+    let mut session = Session::create(&cfg)?;
+    let id = session.id().to_owned();
+    let big_140k = "a".repeat(560_000);
+    let mut model = Fixture {
+        replies: VecDeque::from([
+            reply("first ok"),
+            json!({"output":[]}),
+            json!({"output":[]}),
+            json!({"output":[]}),
+        ]),
+        compactions: VecDeque::new(),
+        requests: vec![],
+    };
+    session.turn(&mut model, &big_140k)?;
+    let err = session.turn(&mut model, "empty follow-up").unwrap_err();
+    assert!(
+        err.to_string().contains("empty responses repeatedly"),
+        "{err}"
+    );
+    let db = Connection::open(root.join("state/history.db"))?;
+    let starts: i64 = db.query_row(
+        "SELECT COUNT(*) FROM events WHERE session_id=?1 AND kind='compact_started'",
+        [&id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(starts, 0);
+    Ok(())
+}
+
+#[test]
+fn context_status_is_ephemeral_updates_after_compact_and_stays_out_of_history() -> Result<()> {
+    let dir = root("ephem-c7");
+    let root = dir.path();
+    let workspace = root.join("work");
+    let config_dir = root.join("config");
+    fs::create_dir_all(&workspace)?;
+    fs::create_dir_all(config_dir.join("memories"))?;
+    fs::write(
+        config_dir.join("config.toml"),
+        "[model]\nname='local'\nbase_url='http://127.0.0.1:1/v1'\napi_key_env=''\ncontext_window=400000\nreserve_output_tokens=128000\n[context]\nauto_compact=0.1\n",
+    )?;
+    let cfg = Config::load(Options {
+        workspace: Some(workspace),
+        config: Some(config_dir.join("config.toml")),
+        state_dir: Some(root.join("state")),
+        ..Default::default()
+    })?;
+    let mut session = Session::create(&cfg)?;
+    let id = session.id().to_owned();
+    let mut model = Fixture {
+        replies: VecDeque::from([
+            reply("one"),
+            call(
+                "c",
+                "praxis host session compact --instructions 'keep marker'",
+            ),
+            reply("two"),
+        ]),
+        compactions: VecDeque::from([reply("COMPACTED-SUMMARY")]),
+        requests: vec![],
+    };
+    session.turn(&mut model, &long("first").repeat(20))?;
+    session.turn(&mut model, "second")?;
+
+    let first_status = &model.requests[0]["context_status"];
+    assert_eq!(first_status["window"], 400_000);
+    assert_eq!(first_status["auto_compact_at"], 360_000);
+    assert_eq!(first_status["max_output"], 128_000);
+    assert!(first_status.get("measured_input").is_none());
+
+    let compact_req = model
+        .requests
+        .iter()
+        .find(|r| r["tool_choice"] == "none")
+        .expect("compaction request");
+    assert!(compact_req.get("context_status").is_none());
+    assert!(
+        !compact_req["input"].to_string().contains("context_status"),
+        "context_status leaked into compaction input"
+    );
+
+    let after_status = &model.requests.last().unwrap()["context_status"];
+    assert!(
+        after_status["estimated_input"].as_u64().unwrap()
+            < first_status["estimated_input"].as_u64().unwrap(),
+        "expected status to reflect smaller context after compaction: before={first_status} after={after_status}"
+    );
+    assert!(after_status.get("measured_input").is_none());
+
+    let db = Connection::open(root.join("state/history.db"))?;
+    let mut stmt = db.prepare(
+        "SELECT kind, payload FROM events WHERE session_id=?1 AND (instr(payload, '[context_status ') > 0 OR instr(payload, '\"context_status\"') > 0)",
+    )?;
+    let leaked: Vec<(String, String)> = stmt
+        .query_map([&id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert!(leaked.is_empty(), "leaked events: {leaked:?}");
+    Ok(())
+}
+
+#[test]
+fn python_context_status_is_readonly_and_returns_budget_fields() -> Result<()> {
+    let dir = root("py-status-c8");
+    let root = dir.path();
+    let workspace = root.join("work");
+    let config_dir = root.join("config");
+    fs::create_dir_all(&workspace)?;
+    fs::create_dir_all(config_dir.join("memories"))?;
+    fs::write(
+        config_dir.join("config.toml"),
+        "[model]\nname='local'\nbase_url='http://127.0.0.1:1/v1'\napi_key_env=''\ncontext_window=400000\nreserve_output_tokens=128000\n[context]\nauto_compact=0.1\n",
+    )?;
+    let cfg = Config::load(Options {
+        workspace: Some(workspace),
+        config: Some(config_dir.join("config.toml")),
+        state_dir: Some(root.join("state")),
+        ..Default::default()
+    })?;
+    let mut session = Session::create(&cfg)?;
+    let id = session.id().to_owned();
+    let code = r#"import json
+s = await praxis.context.status()
+assert s.window == 400000, s
+assert s.auto_compact_at == 360000, s
+assert s.max_output == 128000, s
+assert s.current_output_budget == 128000, s
+assert s.measured_input is None, s
+assert s.remaining_before_compact == 360000 - s.estimated_input, s
+assert s.last_compaction is None, s
+print("STATUS_OK", s.estimated_input)"#;
+    let mut model = Fixture {
+        replies: VecDeque::from([
+            json!({"output":[{"type":"function_call","name":"python","call_id":"st","arguments":json!({"code":code}).to_string()}]}),
+            reply("done"),
+        ]),
+        compactions: VecDeque::new(),
+        requests: vec![],
+    };
+    session.turn(&mut model, "check status")?;
+    let output = tool_output(model.requests.last().unwrap(), "st");
+    assert!(output.contains("STATUS_OK"), "{output}");
+    assert_eq!(model.requests.len(), 2);
+    let db = Connection::open(root.join("state/history.db"))?;
+    let compacts: i64 = db.query_row(
+        "SELECT COUNT(*) FROM events WHERE session_id=?1 AND kind IN ('compact_started','context_compact')",
+        [&id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(compacts, 0);
     Ok(())
 }

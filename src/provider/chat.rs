@@ -402,6 +402,8 @@ impl Provider for Chat {
         let turn_id = request["turn_id"].as_str().map(str::to_owned);
         // A request with `"stream": false` (compaction) is not the assistant's answer: nothing streams.
         let quiet = request["stream"] == false;
+        let requested_max_output = request["max_output_tokens"]
+            .as_u64().map(usize::try_from).transpose()?;
         let raw_tools = request["tools"].as_array().cloned().unwrap_or_default();
         let requested_hosted = request["hosted_web_search"]
             .get("tool_name")
@@ -537,7 +539,8 @@ impl Provider for Chat {
                     tools.push(json!({"type": tool_name}));
                     tools
                 });
-                let mut options = request_options(route.api, route.max_tokens, effort.as_deref())?;
+                let max_tokens = requested_max_output.map_or(route.max_tokens, |cap| cap.min(route.max_tokens));
+                let mut options = request_options(route.api, max_tokens, effort.as_deref())?;
                 if let Some(tools) = merged_tools {
                     let mut extra = serde_json::Map::new();
                     if effort.as_deref() == Some("persistent")
@@ -1140,12 +1143,22 @@ fn request_from(request: Value) -> Result<(ChatRequest, Option<ToolChoice>)> {
     let input = request["input"]
         .as_array()
         .ok_or("model request has no input array")?;
+    let status_line = request
+        .get("context_status")
+        .and_then(crate::context_budget::format_status_line);
     let with_meter = |index: usize, mut text: String| {
-        if index + 1 == input.len()
-            && let Some(meter) = request["meter"].as_str()
-        {
-            text.push_str("\n\n");
-            text.push_str(meter);
+        if index + 1 == input.len() {
+            let has_meter = if let Some(meter) = request["meter"].as_str() {
+                text.push_str("\n\n");
+                text.push_str(meter);
+                true
+            } else {
+                false
+            };
+            if let Some(status) = status_line.as_deref() {
+                text.push_str(if has_meter { "\n" } else { "\n\n" });
+                text.push_str(status);
+            }
         }
         text
     };
@@ -2868,5 +2881,13 @@ mod tests {
             "unsupported route must not re-send web_search: {}",
             bodies[1]
         );
+    }
+
+    #[test]
+    fn codex_responses_keeps_max_tokens_unset_even_with_dynamic_budget() {
+        let opts = request_options(ModelApi::OpenaiCodexResponses, 32_768, None).unwrap();
+        assert!(opts.max_tokens.is_none());
+        let openai = request_options(ModelApi::OpenaiCompletions, 85_000, None).unwrap();
+        assert_eq!(openai.max_tokens, Some(85_000));
     }
 }

@@ -180,17 +180,41 @@ pub fn goal_report(goal: &Value) -> String {
 }
 
 fn context_stats_line(stats: &Value) -> String {
-    format!(
-        "context ~{} / {} input tokens (window {} minus output reserve {}); source compacted through seq {}",
+    let mut line = format!(
+        "context ~{} / {} window tokens",
         compact(stats["estimated_tokens"].as_u64().unwrap_or_default()),
-        compact(stats["input_budget"].as_u64().unwrap_or_default()),
         compact(stats["context_window"].as_u64().unwrap_or_default()),
-        compact(stats["reserve_output_tokens"].as_u64().unwrap_or_default()),
+    );
+    if let Some(measured) = stats["measured_input_tokens"].as_u64() {
+        line.push_str(&format!(" (measured {})", compact(measured)));
+    }
+    if let Some(at) = stats["auto_compact_at"].as_u64() {
+        line.push_str(&format!(" · compact at {}", compact(at)));
+    }
+    let max_out = stats["max_output_tokens"]
+        .as_u64()
+        .or_else(|| stats["reserve_output_tokens"].as_u64())
+        .unwrap_or_default();
+    if let Some(cur_out) = stats["current_output_budget"].as_u64() {
+        line.push_str(&format!(
+            " · output {}/{}",
+            compact(cur_out),
+            compact(max_out)
+        ));
+    } else {
+        line.push_str(&format!(" · output reserve {}", compact(max_out)));
+    }
+    line.push_str(&format!(
+        "; source compacted through seq {}",
         stats["compacted_through_seq"]
             .as_i64()
             .map(|seq| seq.to_string())
             .unwrap_or_else(|| "none".into()),
-    )
+    ));
+    if let Some(reason) = stats["last_compaction_reason"].as_str() {
+        line.push_str(&format!(" · last {reason}"));
+    }
+    line
 }
 
 pub fn context_report(value: &Value) -> String {

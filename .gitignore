@@ -25,6 +25,7 @@ rustc-ice-*.txt
 /docs/design/Praxis-Agent-Kit.zip
 /dist/
 /praxis-*.tar.gz
+**/.DS_Store
 
 __pycache__/
 *.pyc

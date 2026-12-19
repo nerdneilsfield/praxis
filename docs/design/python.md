@@ -162,6 +162,7 @@ skills.read(name: str) -> str
 
 # 上下文
 context.usage() -> Usage
+context.status() -> ContextStatus
 context.fold(through: int | None = None) -> int
 context.unfold() -> None
 context.compact(instructions: str | None = None) -> None

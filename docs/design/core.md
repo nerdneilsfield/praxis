@@ -184,7 +184,7 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 
 用户通过 TUI 的 `/fold [seq]` 或 CLI 的 `praxis session <ID> fold`、模型通过 `praxis host session fold --through SEQ` 将指定序号及之前的工具结果换成紧凑引用；展开使用 `/unfold`、`praxis session <ID> unfold` 或 `praxis host session unfold`。折叠替换工作视图中的工具输出，第一次替换的位置也可能成为下一次前缀缓存失效的位置。`session context` 分开列出稳定前缀、对话和工具输出占用，并列出占用较大的结果及 `seq`，方便用户与模型据此选择折叠范围。用量统计来自正常请求，折叠本身没有模型调用。
 
-模型调用 `praxis.context.compact(instructions=None)`（或 `praxis host session compact [--instructions TEXT]`）时，程序运行中不能改写上下文，Core 只写入 `context_compact_requested`，在同一回合下一次模型请求前执行压缩：回合之前已结算的回合换成摘要，当前回合原样保留，`instructions` 附在交接请求末尾；同一边界前多次调用以最后一次为准。此外，`[context].auto_compact` 为剩余输入预算比例（默认 `0.1`），每次模型请求前估算占用超过预算的 `1 - auto_compact` 时 Core 自动压缩；某次压缩没有收益（回合之前没有可压缩的回合或摘要不比原文小）时，本回合不再自动压缩。回合内压缩同样写入 `context_compact`，TUI 显示“上下文已压缩”或“上下文已自动压缩”。
+模型调用 `praxis.context.compact(instructions=None)`（或 `praxis host session compact [--instructions TEXT]`）时，程序运行中不能改写上下文，Core 只写入 `context_compact_requested`，在同一回合下一次模型请求前执行压缩：回合之前已结算的回合换成摘要，当前回合原样保留，`instructions` 附在交接请求末尾；同一边界前多次调用以最后一次为准。模型也可调用只读 `praxis.context.status()`（或 `praxis host session context-status`）查询窗口、估算/实测输入、自动阈值、剩余空间、配置最大输出、当前动态输出预算与上次压缩。此外，`[context].auto_compact` 按总上下文窗口计算主动压缩阈值 `context_window - max(round(context_window * auto_compact), min(16384, context_window / 4))`（默认 `0.1`，如 400K 窗口约 360K）；设为 `0` 时关闭主动阈值压缩，但 ContextOverflow 恢复仍有效。`reserve_output_tokens` 兼容既有配置，语义是单次请求最大输出上限；支持 `max_tokens` 的 API 按 `min(configured_max_output, max(4096, context_window - input - headroom))` 动态收缩输出（compact 摘要请求独立封顶 32K），不支持 `max_tokens` 的 API（如 Codex Responses）保持原请求形状。空回复不再触发半预算自动压缩，仅按连续空回复上限重试。每次模型请求动态附加短 `context_status`（不写历史、不进 compact 输入、不伪造 `measured_input`）。压缩事件 `reason` 区分 `threshold`、`model_request`、`context_overflow`、`manual`，TUI 按原因显示不同文案。
 
 显式 `compact` 使用当时可见的工作视图，把交接请求附到历史末尾，保留最近完整回合，不会改写原始历史。若压缩响应因输出上限被截断、意外发出工具调用或仅返回空白内容，Core 把原因写回输入让模型继续重写，直到产出可用摘要。交接摘要保留已折叠部分的来源范围；新检查点生效后，摘要覆盖区内的旧折叠边界随旧窗口结束，最近保留的完整回合按原文恢复。例如折叠到 20，压缩覆盖 1–10、保留 11–20 时，新视图中 1–10 由摘要表示，11–20 恢复原始结果；后续展开只作用于新窗口，早期原文仍可按 `seq` 查询。
 
@@ -266,7 +266,7 @@ G2 变更对比与冲突预览（`src/undo.rs`，服务于 `session/diff` 与 `s
 | `message_unpinned` | 工作视图 | `source_seq` |
 | `context_compact` | 检查点 | `from_seq`、`to_seq`、`summary`、`tail_start_seq`、`reason`、`auto`、`emergency`、`start_seq`、`estimated_before`、`estimated_after`、`duration_ms` |
 | `context_compact_requested` | 工作视图 | 可选 `instructions`（模型调用 `praxis.context.compact()` 的登记，下一次模型请求前由 Core 执行） |
-| `compact_started` | 检查点 | `reason`（`应急`/`模型请求`/`自动`/`手动`）、`auto`、`emergency` |
+| `compact_started` | 检查点 | `reason`（`threshold`/`model_request`/`context_overflow`/`manual`）、`auto`、`emergency` |
 | `compact_failed` | 检查点 | 同 `compact_started` 并带 `start_seq`、可选 `estimated_before`/`estimated_after`、`duration_ms`、`error` |
 | `compact_skipped` | 检查点 | 同 `compact_started` 并带 `start_seq`、`estimated_before`、`estimated_after`、`duration_ms`（摘要未变小时写入） |
 | `artifact_added` | 产物视图 | `id`、`session_id`、`turn_id`、`name`、`mime`、`size`、`sha256`、`created_at` |

@@ -1317,6 +1317,8 @@ fn context_overflow_auto_compacts_and_retries() {
     );
     let compacts = events_of(&g.root, "context_compact");
     assert_eq!(compacts.len(), 1);
+    assert_eq!(compacts[0]["reason"], "context_overflow");
+    assert_eq!(compacts.len(), 1);
     assert_eq!(compacts[0]["auto"], true);
     let bodies = g.bodies.lock().unwrap();
     assert_eq!(bodies.len(), 5);
@@ -1644,4 +1646,54 @@ fn short_rate_limit_failover_still_parks_when_next_account_hits_401() {
     let err = session.turn(&mut model, "hi").unwrap_err();
     server.join().unwrap();
     assert!(err.to_string().contains("resumes in"), "{err}");
+}
+
+#[test]
+fn dynamic_max_tokens_and_summary_cap_over_openai_completions() {
+    let r1 = openai(&[
+        json!({"choices":[{"index":0,"delta":{"content":"first"},"finish_reason":"stop"}]}),
+        json!({"choices":[],"usage":{"prompt_tokens":300_000,"completion_tokens":5}}),
+    ]);
+    let r2 = openai(&[
+        json!({"choices":[{"index":0,"delta":{"content":"second"},"finish_reason":"stop"}]}),
+        json!({"choices":[],"usage":{"prompt_tokens":300_010,"completion_tokens":6}}),
+    ]);
+    let r3 = text_reply("openai-completions", "SUMMARY");
+    let g = scripted::gateway("openai-completions", vec![r1, r2, r3]);
+    let mut models: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(g.root.join("models.json")).unwrap()).unwrap();
+    models["providers"]["local"]["models"][0]["contextWindow"] = 400_000.into();
+    models["providers"]["local"]["models"][0]["maxTokens"] = 128_000.into();
+    fs::write(g.root.join("models.json"), models.to_string()).unwrap();
+    fs::write(
+        g.root.join("config.toml"),
+        "[model]\nname = 'local-chat'\ncontext_window = 400000\nreserve_output_tokens = 128000\n[context]\nauto_compact = 0.0\n",
+    )
+    .unwrap();
+    let cfg = praxis::config::Config::load(praxis::config::Options {
+        workspace: Some(g.root.clone()),
+        config: Some(g.root.join("config.toml")),
+        state_dir: Some(g.root.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut session = praxis::Session::create(&cfg).unwrap();
+    let mut model = session.model().unwrap();
+    assert_eq!(session.turn(&mut model, "first").unwrap(), "first");
+    assert_eq!(session.turn(&mut model, "second").unwrap(), "second");
+    session.compact(&mut model).unwrap();
+
+    let bodies = g.bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 3);
+    assert_eq!(bodies[0]["max_tokens"], 128_000);
+    let shrunk = bodies[1]["max_tokens"].as_u64().expect("shrunk max_tokens");
+    assert!(
+        (4_096..100_000).contains(&shrunk),
+        "expected ~100K shrunk budget with margin, got {shrunk}"
+    );
+    assert_eq!(bodies[2]["max_tokens"], 32_768);
+    let body1 = bodies[1].to_string();
+    assert!(body1.contains("context_status window=400K"), "{body1}");
+    assert!(body1.contains("measured_input=300K"), "{body1}");
+    assert!(!bodies[2].to_string().contains("context_status"));
 }

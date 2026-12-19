@@ -327,6 +327,21 @@ class Usage:
 
 
 @dataclass
+class ContextStatus:
+    """session.context.status 的只读详细状态。"""
+
+    window: int
+    estimated_input: int
+    measured_input: int | None
+    auto_compact_at: int | None
+    remaining_before_compact: int | None
+    max_output: int
+    current_output_budget: int
+    last_compaction: dict | None = None
+    folded_through_seq: int = 0
+
+
+@dataclass
 class Todo:
     """Todo 列表的一项。status 是 pending、in_progress 或 done；phase 是所属阶段名，可为 None。"""
 
@@ -656,6 +671,11 @@ class context:
     async def usage():
         """返回 Usage。meter 是宿主给出的一行摘要，seq 是当前历史序号。"""
         return _take(Usage, await _call("session.context"))
+
+    @staticmethod
+    async def status():
+        """只读返回当前上下文窗口、估算/实测输入、自动压缩阈值、输出预算与上次压缩。"""
+        return _take(ContextStatus, await _call("session.context.status"))
 
     @staticmethod
     async def fold(through=None):

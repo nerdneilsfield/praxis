@@ -201,8 +201,10 @@ pub struct Goal {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Context {
-    /// Compact before a model request once less than this fraction of the
-    /// input budget is left. `0` turns automatic compaction off.
+    /// Compact before a model request once remaining tokens in the total
+    /// context window fall below this fraction (with a minimum headroom on
+    /// larger windows). `0` turns proactive threshold compaction off;
+    /// overflow recovery remains active.
     pub auto_compact: f64,
 }
 

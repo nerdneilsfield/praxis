@@ -437,6 +437,7 @@ pub struct Tab {
     pub effort: Option<String>,
     /// The stored context window, once a turn ended; else the configured one.
     pub context_window: Option<usize>,
+    pub context_threshold: Option<u64>,
     pub capabilities: Value,
     pub title: Option<String>,
     /// The session nickname, when it has one.
@@ -577,6 +578,7 @@ impl Tab {
             model,
             effort,
             context_window: None,
+            context_threshold: None,
             capabilities: Value::Null,
             title: None,
             name: None,
@@ -1267,18 +1269,25 @@ impl Tab {
             "context_compact" => {
                 self.hint = None;
                 use crate::rpc::format::compact;
-                let mut message = if payload["emergency"] == true {
-                    "上下文溢出 · 已本地应急压缩，完整记录仍可查".to_owned()
-                } else if payload["auto"] == true {
-                    "上下文已自动压缩".to_owned()
-                } else {
-                    "上下文已压缩".to_owned()
+                let reason = payload["reason"].as_str();
+                let mut message = match (
+                    payload["emergency"] == true,
+                    reason,
+                    payload["auto"] == true,
+                ) {
+                    (true, _, _) => "自动压缩 · 上下文溢出（应急）".to_owned(),
+                    (false, Some("context_overflow"), _) => "自动压缩 · 上下文溢出".to_owned(),
+                    (false, Some("threshold"), _) => "自动压缩 · 达到阈值".to_owned(),
+                    (false, Some("model_request"), _) => "模型请求压缩".to_owned(),
+                    (false, Some("manual"), _) => "手动压缩".to_owned(),
+                    (false, _, true) => "上下文已自动压缩".to_owned(),
+                    (false, _, false) => "上下文已压缩".to_owned(),
                 };
                 if let Some(after) = payload["estimated_after"].as_u64() {
                     self.context_tokens = after;
                     if let Some(before) = payload["estimated_before"].as_u64() {
                         message.push_str(&format!(
-                            " · 预计 {} → {} tokens",
+                            " · {} → {} tokens",
                             compact(before),
                             compact(after)
                         ));
