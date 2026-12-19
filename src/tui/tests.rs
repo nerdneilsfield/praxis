@@ -7540,7 +7540,7 @@ fn open_file_tab_preserves_busy_draft_stream_and_deduplicates() {
         tab.unseen = Some(super::state::Unseen::Done);
     }
 
-    // Complete the file read with 60 lines and confirm it jumps to line 42.
+    // Complete the file read with 60 lines; Preview keeps target_line 42 until rendered.
     let body: String = (1..=60).map(|i| format!("第 {i} 行内容\n")).collect();
     app.finish_file_read(
         file_id,
@@ -7551,7 +7551,11 @@ fn open_file_tab_preserves_busy_draft_stream_and_deduplicates() {
             body.into_bytes(),
         )),
     );
-    assert_eq!(app.file(file_id).unwrap().scroll, 41);
+    assert_eq!(
+        app.file(file_id).unwrap().mode,
+        super::files::ViewMode::Preview
+    );
+    assert_eq!(app.file(file_id).unwrap().target_line, Some(42));
 
     // Reopening with :10 probes exact literal first, then reuses the open tab at line 10.
     let dup = app.open_file("./笔记 目录/测试 计划.md:10");
@@ -7573,7 +7577,7 @@ fn open_file_tab_preserves_busy_draft_stream_and_deduplicates() {
     assert!(reuse.is_empty());
     assert_eq!(app.entries().len(), 2);
     assert_eq!(app.active_file, Some(file_id));
-    assert_eq!(app.file(file_id).unwrap().scroll, 9);
+    assert_eq!(app.file(file_id).unwrap().target_line, Some(10));
 
     // Outside absolute paths keep their leading `/` so the daemon rejects them.
     assert_eq!(super::files::normalize_rel("/tmp/x", "/tmp/work"), "/tmp/x");
@@ -7586,7 +7590,9 @@ fn open_file_tab_preserves_busy_draft_stream_and_deduplicates() {
         "/tmp/work2/a.md"
     );
 
-    // Render the file view with tab bar and verify header + line 10 appear.
+    // Render the file view in Source mode with tab bar and verify header + line 10 appear.
+    app.file_mut(file_id).unwrap().mode = super::files::ViewMode::Source;
+    app.file_mut(file_id).unwrap().target_line = Some(10);
     let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
     terminal
         .draw(|frame| view::fullscreen(&mut app, frame))
@@ -7698,7 +7704,7 @@ fn f1b_click_drag_diff_cite_and_readonly_artifact() {
             b"l1\nl2\nl3\n".to_vec(),
         )),
     );
-    assert_eq!(app.peek_doc().unwrap().scroll, 1);
+    assert_eq!(app.peek_doc().unwrap().target_line, Some(2));
 
     // Enter promotes peek to a tab without re-reading.
     let promote = app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -7921,7 +7927,7 @@ fn f2a_symlink_peek_dedups_and_truncated_utf8_artifact_renders_prefix() {
     app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert_eq!(app.files.len(), 1);
     assert_eq!(app.active_file, Some(real_id));
-    assert_eq!(app.file(real_id).unwrap().scroll, 1);
+    assert_eq!(app.file(real_id).unwrap().target_line, Some(2));
 
     // Truncated 65536-byte read across 22000 Chinese chars keeps the valid prefix.
     let full = "中".repeat(22_000);
@@ -8005,21 +8011,198 @@ fn f2b_split_width_gate_follow_anchor_and_stop_polling_on_close() {
     );
     assert_eq!(app.file(fid).unwrap().scroll, 2);
 
-    // Enable follow (`f`): jumps to bottom and stays at bottom on external appends.
+    // Enable follow (`f`): shows the tail page (multiple trailing lines + last line).
     app.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
     assert!(app.file(fid).unwrap().follow);
-    assert_eq!(app.file(fid).unwrap().scroll, 59);
+    wide.draw(|frame| view::fullscreen(&mut app, frame))
+        .unwrap();
+    let tail_text = {
+        let buf = wide.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(tail_text.contains("log line 60"), "{tail_text}");
+    assert!(tail_text.contains("log line 55"), "{tail_text}");
     let grown2: String = (1..=80).map(|i| format!("log line {i}\n")).collect();
     app.finish_file_read(
         fid,
         req.epoch,
         Ok(("run.log".into(), "r3".into(), grown2.into_bytes())),
     );
-    assert_eq!(app.file(fid).unwrap().scroll, 79);
+    wide.draw(|frame| view::fullscreen(&mut app, frame))
+        .unwrap();
+    let tail_text2 = {
+        let buf = wide.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(tail_text2.contains("log line 80"), "{tail_text2}");
+    assert!(tail_text2.contains("log line 75"), "{tail_text2}");
+
+    // Non-UTF-8 refresh clears `refreshing` so pressing `r` recovers valid text.
+    app.finish_file_read(
+        fid,
+        req.epoch,
+        Ok(("run.log".into(), "r-bad".into(), vec![0xff, 0xfe])),
+    );
+    assert!(matches!(
+        app.file(fid).unwrap().state,
+        super::files::FileState::Error(_)
+    ));
+    assert!(!app.file(fid).unwrap().refreshing);
+    let retry = app.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert_eq!(retry.len(), 1);
+    app.finish_file_read(
+        fid,
+        req.epoch,
+        Ok(("run.log".into(), "r4".into(), b"recovered\n".to_vec())),
+    );
+    assert!(matches!(
+        app.file(fid).unwrap().state,
+        super::files::FileState::Ready
+    ));
+    assert_eq!(app.file(fid).unwrap().text, "recovered\n");
 
     // Closing the file tab stops polling and clears split_doc.
     app.close();
     assert_eq!(app.split_doc, None);
     assert!(app.visible_file_ids().is_empty());
     assert!(app.next_file_poll_delay().is_none());
+}
+
+#[test]
+fn f2_audit_duplicate_headings_source_anchor_offset_images_and_linear_links() {
+    // 1. O(N) line indexing handles 50k links swiftly.
+    let many: String = (0..50_000).map(|i| format!("[l{i}](a.md)\n")).collect();
+    let t0 = std::time::Instant::now();
+    let links = super::markdown::links(&many);
+    assert_eq!(links.len(), 50_000);
+    assert_eq!(links.last().unwrap().source_line, 50_000);
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        t0.elapsed()
+    );
+
+    // 2. Duplicate headings + TOC link + relative image preview + heading-relative offset.
+    let mut md =
+        String::from("目录：[安装](#安装)\n\n## 安装\n\n第一处安装说明。\n\n![图](图.png)\n\n");
+    for i in 1..=60 {
+        md.push_str(&format!("第一段第 {i} 行内容\n\n"));
+    }
+    md.push_str("## 安装\n\n第二处安装说明。\n");
+
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    app.pictures.set(crate::config::ImageMode::Off);
+    let eff = app.open_file("docs/guide.md");
+    let (fid, req) = match eff.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        fid,
+        req.epoch,
+        Ok((req.path, "g1".into(), md.as_bytes().to_vec())),
+    );
+    let mut term = Terminal::new(TestBackend::new(80, 14)).unwrap();
+    term.draw(|f| view::fullscreen(&mut app, f)).unwrap();
+
+    // Relative image request was queued through workspace/fileRead (not ignored).
+    let img_reqs = app.take_doc_image_requests();
+    assert_eq!(img_reqs.len(), 1);
+    assert_eq!(img_reqs[0].3, "docs/图.png");
+    let img = image::DynamicImage::new_rgba8(16, 16);
+    app.finish_doc_image(
+        fid,
+        req.epoch,
+        "docs/图.png".into(),
+        Ok((
+            crate::images::ImageRef {
+                sha256: "imgsha".into(),
+                mime: "image/png".into(),
+                width: 16,
+                height: 16,
+                name: Some("docs/图.png".into()),
+            },
+            img,
+        )),
+    );
+    term.draw(|f| view::fullscreen(&mut app, f)).unwrap();
+    let img_rendered: String = {
+        let buf = term.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                let mut row = String::new();
+                let mut x = 0;
+                while x < buf.area.width {
+                    let sym = buf[(x, y)].symbol();
+                    row.push_str(sym);
+                    x += unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+                }
+                row
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(
+        img_rendered.contains("图.png") || img_rendered.contains("图片"),
+        "{img_rendered}"
+    );
+
+    // Jump to the SECOND `## 安装` (`#安装-1`) via anchor — must skip TOC and 1st heading.
+    assert!(app.file_mut(fid).unwrap().jump_to_anchor("安装-1"));
+    term.draw(|f| view::fullscreen(&mut app, f)).unwrap();
+    let second_text: String = {
+        let buf = term.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                let mut row = String::new();
+                let mut x = 0;
+                while x < buf.area.width {
+                    let sym = buf[(x, y)].symbol();
+                    row.push_str(sym);
+                    x += unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+                }
+                row
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(second_text.contains("第二处安装说明"), "{second_text}");
+    assert!(!second_text.contains("第一处安装说明"), "{second_text}");
+
+    // Long single section offset preserved across external append.
+    app.file_mut(fid).unwrap().scroll = 50;
+    let grown = format!("{md}\n追加末尾行。\n");
+    app.finish_file_read(
+        fid,
+        req.epoch,
+        Ok(("docs/guide.md".into(), "g2".into(), grown.into_bytes())),
+    );
+    term.draw(|f| view::fullscreen(&mut app, f)).unwrap();
+    assert_eq!(app.file(fid).unwrap().scroll, 50);
+
+    // 3. Cross-document `#anchor` jumps in Source mode too.
+    app.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+    assert_eq!(app.file(fid).unwrap().mode, super::files::ViewMode::Source);
+    app.file_mut(fid).unwrap().pending_anchor = Some("安装-1".into());
+    app.file_mut(fid).unwrap().scroll = 0;
+    term.draw(|f| view::fullscreen(&mut app, f)).unwrap();
+    assert!(
+        app.file(fid).unwrap().scroll > 50,
+        "expected source anchor jump"
+    );
 }

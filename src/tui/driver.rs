@@ -219,6 +219,12 @@ enum Msg {
         workspace: String,
         result: std::result::Result<WorkspaceFileReadResult, (Option<String>, String)>,
     },
+    DocImageDone {
+        id: u64,
+        epoch: u64,
+        path: String,
+        result: std::result::Result<(crate::images::ImageRef, image::DynamicImage), String>,
+    },
     ArtifactReadDone {
         id: u64,
         epoch: u64,
@@ -1651,6 +1657,15 @@ impl Driver {
                     Vec::new()
                 }
             },
+            Msg::DocImageDone {
+                id,
+                epoch,
+                path,
+                result,
+            } => {
+                self.app.finish_doc_image(id, epoch, path, result);
+                Vec::new()
+            }
             Msg::ArtifactReadDone { id, epoch, result } => {
                 self.app.finish_artifact_read(id, epoch, result);
                 Vec::new()
@@ -1837,6 +1852,53 @@ impl Driver {
     /// Fetch the image files the last frame needed, through the connection the
     /// terminal uses for everything else, so a remote daemon works too.
     fn fetch_images(&mut self) {
+        for (doc_id, epoch, workspace, path) in self.app.take_doc_image_requests() {
+            let (target, client) = self.rpc_slot();
+            let tx = self.tx.clone();
+            tokio::spawn(async move {
+                let result = async {
+                    let client = rpc_connect(&target, client)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let read: WorkspaceFileReadResult = client
+                        .request(
+                            "workspace/fileRead",
+                            WorkspaceFileReadParams {
+                                workspace,
+                                path: path.clone(),
+                                origin: None,
+                                if_revision: None,
+                            },
+                        )
+                        .await
+                        .map_err(|e| rpc_error(e).to_string())?;
+                    let b64 = read
+                        .bytes_base64
+                        .ok_or_else(|| "empty image response".to_owned())?;
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(b64.as_bytes())
+                        .map_err(|e| format!("invalid image base64: {e}"))?;
+                    let img = image::load_from_memory(&bytes)
+                        .map_err(|e| format!("unsupported image: {e}"))?;
+                    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+                    let img_ref = crate::images::ImageRef {
+                        sha256,
+                        mime: "image/png".into(),
+                        width: img.width(),
+                        height: img.height(),
+                        name: Some(path.clone()),
+                    };
+                    Ok((img_ref, img))
+                }
+                .await;
+                let _ = tx.send(Msg::DocImageDone {
+                    id: doc_id,
+                    epoch,
+                    path,
+                    result,
+                });
+            });
+        }
         for req in self.app.pictures.take_rich_pending() {
             self.send_diagram_job(vector_diagram::DiagramJob {
                 tab: 0,

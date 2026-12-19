@@ -601,6 +601,13 @@ pub struct DocLink {
     pub source_line: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocImage {
+    pub alt: String,
+    pub dest: String,
+    pub source_line: usize,
+}
+
 /// Convert heading text into a lowercase anchor slug (preserving Unicode letters/digits).
 pub fn slugify(text: &str) -> String {
     let mut out = String::new();
@@ -620,24 +627,30 @@ pub fn slugify(text: &str) -> String {
     out
 }
 
-fn line_at_byte(text: &str, offset: usize) -> usize {
-    let end = offset.min(text.len());
-    text.as_bytes()[..end]
-        .iter()
-        .filter(|&&b| b == b'\n')
-        .count()
-        + 1
+fn line_starts(text: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    for (idx, b) in text.bytes().enumerate() {
+        if b == b'\n' {
+            starts.push(idx + 1);
+        }
+    }
+    starts
+}
+
+fn line_of(starts: &[usize], offset: usize) -> usize {
+    starts.partition_point(|&start| start <= offset)
 }
 
 /// Extract Markdown headings with 1-based source line numbers and deduplicated anchors.
 pub fn headings(text: &str) -> Vec<Heading> {
+    let starts = line_starts(text);
     let mut out = Vec::new();
     let mut seen = std::collections::HashMap::<String, usize>::new();
     let mut current: Option<(u8, usize, String)> = None;
     for (event, range) in Parser::new_ext(text, Options::all()).into_offset_iter() {
         match event {
             Event::Start(Tag::Heading { level, .. }) => {
-                current = Some((level as u8, line_at_byte(text, range.start), String::new()));
+                current = Some((level as u8, line_of(&starts, range.start), String::new()));
             }
             Event::Text(s) | Event::Code(s) => {
                 if let Some((_, _, buf)) = &mut current {
@@ -676,6 +689,7 @@ pub fn headings(text: &str) -> Vec<Heading> {
 
 /// Extract Markdown links (`[label](dest)`) with 1-based source line numbers.
 pub fn links(text: &str) -> Vec<DocLink> {
+    let starts = line_starts(text);
     let mut out = Vec::new();
     let mut current: Option<(String, usize, String)> = None;
     for (event, range) in Parser::new_ext(text, Options::all()).into_offset_iter() {
@@ -683,7 +697,7 @@ pub fn links(text: &str) -> Vec<DocLink> {
             Event::Start(Tag::Link { dest_url, .. }) => {
                 current = Some((
                     dest_url.into_string(),
-                    line_at_byte(text, range.start),
+                    line_of(&starts, range.start),
                     String::new(),
                 ));
             }
@@ -710,6 +724,58 @@ pub fn links(text: &str) -> Vec<DocLink> {
         }
     }
     out
+}
+
+/// Extract Markdown images (`![alt](dest)`) and replace them with private marker tokens
+/// so file previews can render relative workspace images inline without touching chat rendering.
+pub fn extract_doc_images(text: &str) -> (String, Vec<DocImage>) {
+    let starts = line_starts(text);
+    let mut images = Vec::new();
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let mut current: Option<(String, usize, std::ops::Range<usize>, String)> = None;
+    for (event, range) in Parser::new_ext(text, Options::all()).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                current = Some((
+                    dest_url.into_string(),
+                    line_of(&starts, range.start),
+                    range,
+                    String::new(),
+                ));
+            }
+            Event::Text(s) | Event::Code(s) => {
+                if let Some((_, _, _, alt)) = &mut current {
+                    alt.push_str(&s);
+                }
+            }
+            Event::End(TagEnd::Image) => {
+                if let Some((dest, source_line, span, alt)) = current.take() {
+                    let idx = images.len();
+                    images.push(DocImage {
+                        alt: alt.trim().to_owned(),
+                        dest,
+                        source_line,
+                    });
+                    edits.push((span, format!("\n\n\u{e000}docimg-{idx}\n\n")));
+                }
+            }
+            _ => {}
+        }
+    }
+    if edits.is_empty() {
+        return (text.to_owned(), images);
+    }
+    let mut out = String::with_capacity(text.len() + edits.len() * 16);
+    let mut cursor = 0;
+    for (range, replacement) in edits {
+        if range.start >= cursor && range.end <= text.len() {
+            out.push_str(&text[cursor..range.start]);
+            out.push_str(&replacement);
+            cursor = range.end;
+        }
+    }
+    out.push_str(&text[cursor..]);
+    (out, images)
 }
 
 pub fn diagrams(text: &str) -> Vec<Diagram> {

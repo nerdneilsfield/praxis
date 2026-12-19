@@ -10,9 +10,11 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
+    style::Modifier,
     text::{Line, Span},
     widgets::{Paragraph, Widget},
 };
+use std::collections::{HashMap, HashSet};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Request issued by `App` for the driver to fetch a workspace file over RPC.
@@ -130,6 +132,8 @@ struct PreviewCache {
     lines: Vec<Line<'static>>,
     slots: Vec<(usize, ImageRef)>,
     rich_wanted: Vec<(usize, usize, RichRequest)>,
+    /// Rendered row of each heading in `FileDoc::outline`, in document order.
+    heading_rows: Vec<Option<usize>>,
 }
 
 /// An open workspace text file tab.
@@ -152,9 +156,17 @@ pub struct FileDoc {
     pub left: usize,
     pub target_line: Option<usize>,
     pub pending_anchor: Option<String>,
+    /// Relative rendered-row offset preserved below `pending_anchor` across refreshes.
+    pub pending_anchor_offset: usize,
     pub jump_stack: Vec<usize>,
     pub outline: Vec<markdown::Heading>,
     pub links: Vec<markdown::DocLink>,
+    /// Relative image paths resolved for Markdown preview (`None` = failed/unsupported).
+    pub doc_images: HashMap<String, Option<ImageRef>>,
+    /// Relative image paths currently being fetched (single-flight per doc).
+    pub image_loading: HashSet<String>,
+    /// Relative image paths discovered during preview render for the driver to fetch.
+    pub image_requests: Vec<String>,
     pub origin_session: Option<u64>,
     pub epoch: u64,
     pub content_rev: u64,
@@ -210,9 +222,13 @@ impl FileDoc {
             left: 0,
             target_line,
             pending_anchor: None,
+            pending_anchor_offset: 0,
             jump_stack: Vec::new(),
             outline: Vec::new(),
             links: Vec::new(),
+            doc_images: HashMap::new(),
+            image_loading: HashSet::new(),
+            image_requests: Vec::new(),
             origin_session,
             epoch: 1,
             content_rev: 0,
@@ -294,6 +310,7 @@ impl FileDoc {
     }
 
     pub fn apply_read(&mut self, canon_path: String, revision: String, bytes: &[u8]) {
+        self.refreshing = false;
         self.path = canon_path;
         self.title = basename(&self.path);
         self.revision = Some(revision);
@@ -305,10 +322,17 @@ impl FileDoc {
                 self.preview_cache = None;
                 self.refresh_markdown_index();
                 self.state = FileState::Ready;
-                self.refreshing = false;
-                if let Some(line) = self.target_line.take() {
-                    self.jump_to_line(line);
+                if self.mode == ViewMode::Source {
+                    self.resolve_pending_anchor_source();
+                    if let Some(line) = self.target_line.take() {
+                        self.jump_to_line(line);
+                    } else if self.follow {
+                        self.scroll = self.max_scroll();
+                    } else {
+                        self.scroll = self.scroll.min(self.max_scroll());
+                    }
                 } else if self.follow {
+                    self.target_line = None;
                     self.scroll = self.max_scroll();
                 } else {
                     self.scroll = self.scroll.min(self.max_scroll());
@@ -317,8 +341,31 @@ impl FileDoc {
             Err(_) => {
                 self.text.clear();
                 self.line_count = 0;
+                self.preview_cache = None;
                 self.state = FileState::Error("非 UTF-8 文本文件（暂不支持二进制预览）".into());
             }
+        }
+    }
+
+    /// Resolve a pending `#anchor` immediately when in Source mode.
+    pub fn resolve_pending_anchor_source(&mut self) -> bool {
+        if self.mode != ViewMode::Source {
+            return false;
+        }
+        let Some(anchor) = self.pending_anchor.take() else {
+            return false;
+        };
+        self.pending_anchor_offset = 0;
+        let slug = markdown::slugify(&anchor);
+        if let Some(h) = self
+            .outline
+            .iter()
+            .find(|h| h.anchor == anchor || h.anchor == slug)
+        {
+            self.jump_to_line(h.source_line);
+            true
+        } else {
+            false
         }
     }
 
@@ -347,13 +394,14 @@ impl FileDoc {
 
     pub fn jump_to_heading(&mut self, source_line: usize, anchor: Option<String>) {
         self.jump_stack.push(self.scroll);
+        self.pending_anchor_offset = 0;
         if self.mode == ViewMode::Preview {
             if let Some(anchor) = anchor {
                 self.pending_anchor = Some(anchor);
             } else if let Some(h) = self.outline.iter().find(|h| h.source_line == source_line) {
                 self.pending_anchor = Some(h.anchor.clone());
             } else {
-                self.jump_to_line(source_line);
+                self.target_line = Some(source_line);
             }
         } else {
             self.jump_to_line(source_line);
@@ -384,25 +432,34 @@ impl FileDoc {
         }
     }
 
-    /// Apply an external refresh while keeping the user's anchor unless `follow` is enabled.
+    /// Apply an external refresh while keeping the user's anchor + relative offset unless `follow`.
     pub fn apply_refresh(&mut self, canon_path: String, revision: String, bytes: &[u8]) {
         let was_preview = self.mode == ViewMode::Preview;
-        let anchor_heading = if was_preview && !self.follow && !self.outline.is_empty() {
-            self.outline
-                .iter()
-                .rev()
-                .find(|h| h.source_line <= self.scroll.saturating_add(1))
-                .map(|h| h.anchor.clone())
+        let anchor_and_offset = if was_preview && !self.follow {
+            self.preview_cache.as_ref().and_then(|cache| {
+                self.outline
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, h)| {
+                        cache.heading_rows.get(i).copied().flatten().map(|r| (h, r))
+                    })
+                    .rfind(|(_, row)| *row <= self.scroll)
+                    .map(|(h, row)| (h.anchor.clone(), self.scroll - row))
+            })
         } else {
             None
         };
         let saved_scroll = self.scroll;
         self.apply_read(canon_path, revision, bytes);
+        if self.state != FileState::Ready {
+            return;
+        }
         if self.follow {
             self.scroll = self.max_scroll();
-        } else if let Some(anchor) = anchor_heading {
+        } else if let Some((anchor, rel_offset)) = anchor_and_offset {
             if self.outline.iter().any(|h| h.anchor == anchor) {
                 self.pending_anchor = Some(anchor);
+                self.pending_anchor_offset = rel_offset;
             } else {
                 self.scroll = saved_scroll.min(self.max_scroll());
             }
@@ -420,6 +477,19 @@ impl FileDoc {
         self.state = FileState::Error(message);
     }
 
+    pub fn apply_doc_image(&mut self, rel_path: String, img_ref: Option<ImageRef>) {
+        self.image_loading.remove(&rel_path);
+        self.doc_images.insert(rel_path, img_ref);
+        self.preview_cache = None;
+    }
+
+    pub fn invalidate_images(&mut self) {
+        self.doc_images.clear();
+        self.image_loading.clear();
+        self.image_requests.clear();
+        self.preview_cache = None;
+    }
+
     pub fn jump_to_line(&mut self, line: usize) {
         let target = line.saturating_sub(1);
         self.scroll = target.min(self.max_scroll());
@@ -431,7 +501,7 @@ impl FileDoc {
         } else {
             self.line_count
         };
-        total.saturating_sub(1)
+        total.saturating_sub(self.viewport_rows.max(1))
     }
 
     pub fn scroll_by(&mut self, delta: isize) {
@@ -708,15 +778,180 @@ pub fn draw_peek(doc: &mut FileDoc, pics: Option<&mut Pictures>, area: Rect, buf
     draw_inner(doc, pics, area, buffer, true);
 }
 
-fn find_heading_row(lines: &[Line<'static>], text: &str) -> Option<usize> {
-    let needle = text.trim();
-    if needle.is_empty() {
-        return None;
+/// Map each `outline` heading to its exact rendered row in document order.
+/// Only bold heading lines produced by `markdown::render_rich` match, skipping TOC links.
+fn map_heading_rows(lines: &[Line<'static>], outline: &[markdown::Heading]) -> Vec<Option<usize>> {
+    let mut rows = Vec::with_capacity(outline.len());
+    let mut search_from = 0usize;
+    for heading in outline {
+        let needle = heading.text.trim();
+        let found = if needle.is_empty() {
+            None
+        } else {
+            lines[search_from..]
+                .iter()
+                .enumerate()
+                .find_map(|(i, line)| {
+                    if !line.style.add_modifier.contains(Modifier::BOLD) {
+                        return None;
+                    }
+                    let joined: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                    (joined.trim() == needle).then_some(search_from + i)
+                })
+        };
+        if let Some(pos) = found {
+            search_from = pos + 1;
+        }
+        rows.push(found);
     }
-    lines.iter().position(|line| {
+    rows
+}
+
+/// Map a 1-based source line number to a rendered preview row using heading anchors.
+fn map_source_line_to_preview(
+    source_text: &str,
+    source_line: usize,
+    outline: &[markdown::Heading],
+    cache: &PreviewCache,
+) -> usize {
+    let anchors: Vec<(usize, usize)> = outline
+        .iter()
+        .enumerate()
+        .filter_map(|(i, h)| {
+            cache
+                .heading_rows
+                .get(i)
+                .copied()
+                .flatten()
+                .map(|r| (h.source_line, r))
+        })
+        .collect();
+    let total_src = source_text.lines().count().max(1);
+    let total_ren = cache.lines.len().max(1);
+    let (prev_src, prev_ren) = anchors
+        .iter()
+        .copied()
+        .rfind(|(s, _)| *s <= source_line)
+        .unwrap_or((1, 0));
+    let (next_src, next_ren) = anchors
+        .iter()
+        .copied()
+        .find(|(s, _)| *s > source_line)
+        .unwrap_or((total_src.max(prev_src + 1), total_ren));
+    if let Some(raw_line) = source_text.lines().nth(source_line.saturating_sub(1)) {
+        let needle = raw_line.trim().trim_start_matches('#').trim();
+        if !needle.is_empty()
+            && prev_ren < next_ren
+            && next_ren <= cache.lines.len()
+            && let Some((off, _)) =
+                cache.lines[prev_ren..next_ren]
+                    .iter()
+                    .enumerate()
+                    .find(|(_, line)| {
+                        let joined: String =
+                            line.spans.iter().map(|s| s.content.as_ref()).collect();
+                        joined.trim().contains(needle)
+                    })
+        {
+            return prev_ren + off;
+        }
+    }
+    let src_span = next_src.saturating_sub(prev_src).max(1);
+    let ren_span = next_ren.saturating_sub(prev_ren);
+    prev_ren + (source_line.saturating_sub(prev_src) * ren_span) / src_span
+}
+
+fn build_preview_cache(
+    doc: &mut FileDoc,
+    width: u16,
+    height: u16,
+    pics: Option<&Pictures>,
+    key: (u16, u16, usize, u64, bool),
+) -> PreviewCache {
+    let (rewritten, doc_imgs) = markdown::extract_doc_images(&doc.text);
+    let resolved_rels: Vec<Option<String>> = doc_imgs
+        .iter()
+        .map(|img| {
+            resolve_relative_link(&doc.path, &img.dest)
+                .and_then(|(rel, _)| rel)
+                .filter(|rel| !rel.is_empty())
+        })
+        .collect();
+    for rel in resolved_rels.iter().flatten() {
+        if !doc.doc_images.contains_key(rel) && doc.image_loading.insert(rel.clone()) {
+            doc.image_requests.push(rel.clone());
+        }
+    }
+    let (raw_lines, raw_slots, raw_wanted) =
+        markdown::render_rich(&rewritten, width, Some(height), pics);
+    if doc_imgs.is_empty() {
+        let heading_rows = map_heading_rows(&raw_lines, &doc.outline);
+        return PreviewCache {
+            key,
+            lines: raw_lines,
+            slots: raw_slots.into_iter().map(|s| (s.line, s.image)).collect(),
+            rich_wanted: raw_wanted,
+            heading_rows,
+        };
+    }
+
+    let rich_ok = pics.is_some_and(Pictures::supports_rich_images);
+    let slot_cols = width.saturating_sub(3);
+    let mut slot_map: HashMap<usize, ImageRef> =
+        raw_slots.into_iter().map(|s| (s.line, s.image)).collect();
+    let mut wanted_map: HashMap<usize, (usize, RichRequest)> = raw_wanted
+        .into_iter()
+        .map(|(start, span, req)| (start, (span, req)))
+        .collect();
+    let mut lines = Vec::with_capacity(raw_lines.len());
+    let mut slots = Vec::new();
+    let mut rich_wanted = Vec::new();
+
+    for (orig_row, line) in raw_lines.into_iter().enumerate() {
+        if let Some(img) = slot_map.remove(&orig_row) {
+            slots.push((lines.len(), img));
+        }
+        if let Some((span, req)) = wanted_map.remove(&orig_row) {
+            rich_wanted.push((lines.len(), span, req));
+        }
         let joined: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-        joined.trim().contains(needle)
-    })
+        if let Some(rest) = joined.trim().strip_prefix("\u{e000}docimg-")
+            && let Ok(idx) = rest.parse::<usize>()
+            && let Some(info) = doc_imgs.get(idx)
+        {
+            let rel = resolved_rels.get(idx).and_then(Option::as_deref);
+            let loaded = rel.and_then(|r| doc.doc_images.get(r));
+            match (rich_ok, loaded, pics) {
+                (true, Some(Some(img_ref)), Some(pics)) => {
+                    let n = usize::from(pics.inline_rich(img_ref, slot_cols).1.max(1));
+                    slots.push((lines.len(), img_ref.clone()));
+                    lines.extend((0..n).map(|_| Line::raw("")));
+                }
+                (_, Some(None), _) => {
+                    lines.push(Line::styled(
+                        format!("[图片加载失败 · {} ({})]", info.alt, info.dest),
+                        theme::muted(),
+                    ));
+                }
+                _ => {
+                    lines.push(Line::styled(
+                        format!("[图片 · {} ({})]", info.alt, info.dest),
+                        theme::muted(),
+                    ));
+                }
+            }
+            continue;
+        }
+        lines.push(line);
+    }
+    let heading_rows = map_heading_rows(&lines, &doc.outline);
+    PreviewCache {
+        key,
+        lines,
+        slots,
+        rich_wanted,
+        heading_rows,
+    }
 }
 
 fn draw_inner(
@@ -773,6 +1008,12 @@ fn draw_inner(
     };
     super::view::header(buffer, area, &header_text);
 
+    let mut pics = pics;
+    let saved_pics_vp = pics.as_deref_mut().map(|p| {
+        let prev = p.viewport_rows;
+        p.viewport_rows = body.height;
+        prev
+    });
     match &doc.state {
         FileState::Loading => {
             if body.height > 0 {
@@ -795,25 +1036,27 @@ fn draw_inner(
                 .as_ref()
                 .is_none_or(|cache| cache.key != key)
             {
-                let (lines, rich_slots, rich_wanted) =
-                    markdown::render_rich(&doc.text, width, Some(height), pics.as_deref());
-                let slots = rich_slots
-                    .into_iter()
-                    .map(|slot| (slot.line, slot.image))
-                    .collect();
-                doc.rendered_len = lines.len();
-                doc.preview_cache = Some(PreviewCache {
-                    key,
-                    lines,
-                    slots,
-                    rich_wanted,
-                });
+                let cache = build_preview_cache(doc, width, height, pics.as_deref(), key);
+                doc.rendered_len = cache.lines.len();
+                doc.preview_cache = Some(cache);
             }
-            if let Some(anchor) = doc.pending_anchor.take()
+            if let Some(anchor) = doc.pending_anchor.take() {
+                let rel_offset = std::mem::take(&mut doc.pending_anchor_offset);
+                let slug = markdown::slugify(&anchor);
+                if let Some(cache) = &doc.preview_cache
+                    && let Some(idx) = doc
+                        .outline
+                        .iter()
+                        .position(|h| h.anchor == anchor || h.anchor == slug)
+                    && let Some(row) = cache.heading_rows.get(idx).copied().flatten()
+                {
+                    doc.scroll = row.saturating_add(rel_offset).min(doc.max_scroll());
+                }
+            }
+            if let Some(line) = doc.target_line.take()
                 && let Some(cache) = &doc.preview_cache
-                && let Some(heading) = doc.outline.iter().find(|h| h.anchor == anchor)
-                && let Some(row) = find_heading_row(&cache.lines, &heading.text)
             {
+                let row = map_source_line_to_preview(&doc.text, line, &doc.outline, cache);
                 doc.scroll = row.min(doc.max_scroll());
             }
             if doc.follow {
@@ -835,7 +1078,7 @@ fn draw_inner(
                     visible.push(Line::styled("（空文件）", theme::muted()));
                 }
                 Paragraph::new(visible).render(body, buffer);
-                if let Some(pics) = pics {
+                if let Some(ref mut pics) = pics {
                     let saved_vp = pics.viewport_rows;
                     pics.viewport_rows = body.height;
                     for (start, span, req) in &cache.rich_wanted {
@@ -872,6 +1115,15 @@ fn draw_inner(
         }
         FileState::Ready => {
             if body.height > 0 {
+                doc.resolve_pending_anchor_source();
+                if let Some(line) = doc.target_line.take() {
+                    doc.jump_to_line(line);
+                }
+                if doc.follow {
+                    doc.scroll = doc.max_scroll();
+                } else {
+                    doc.scroll = doc.scroll.min(doc.max_scroll());
+                }
                 let gutter_digits = doc.line_count.max(1).to_string().len();
                 let gutter_width = gutter_digits + 2;
                 let text_room = usize::from(body.width).saturating_sub(gutter_width);
@@ -897,6 +1149,9 @@ fn draw_inner(
         }
     }
 
+    if let (Some(pics), Some(prev)) = (pics, saved_pics_vp) {
+        pics.viewport_rows = prev;
+    }
     if area.height >= 2 {
         let md = is_markdown(&doc.path);
         let hint = if peek {

@@ -585,6 +585,9 @@ impl App {
         {
             return Vec::new();
         }
+        if force {
+            doc.invalidate_images();
+        }
         doc.refreshing = true;
         doc.last_check = Some(Instant::now());
         let if_revision = if doc.state == files::FileState::Ready {
@@ -634,6 +637,40 @@ impl App {
             best = Some(best.map_or(wait, |b| b.min(wait)));
         }
         best
+    }
+
+    pub fn take_doc_image_requests(&mut self) -> Vec<(u64, u64, String, String)> {
+        let mut out = Vec::new();
+        for id in self.visible_file_ids() {
+            if let Some(doc) = self.file_or_peek_mut(id) {
+                for path in doc.image_requests.drain(..) {
+                    out.push((doc.id, doc.epoch, doc.workspace.clone(), path));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn finish_doc_image(
+        &mut self,
+        id: u64,
+        epoch: u64,
+        path: String,
+        result: Result<(crate::images::ImageRef, image::DynamicImage), String>,
+    ) {
+        let loaded = match result {
+            Ok((img_ref, img)) => {
+                let key = img_ref.sha256.clone();
+                self.pictures.insert_rich(key, Some((img_ref.clone(), img)));
+                Some(img_ref)
+            }
+            Err(_) => None,
+        };
+        if let Some(doc) = self.file_or_peek_mut(id)
+            && doc.epoch == epoch
+        {
+            doc.apply_doc_image(path, loaded);
+        }
     }
 
     pub fn finish_file_unchanged(&mut self, id: u64, epoch: u64) {
@@ -823,6 +860,10 @@ impl App {
                     && let Some(doc) = self.focused_file_mut()
                 {
                     doc.pending_anchor = Some(anchor);
+                    doc.pending_anchor_offset = 0;
+                    if doc.state == files::FileState::Ready && doc.mode == files::ViewMode::Source {
+                        doc.resolve_pending_anchor_source();
+                    }
                 }
                 eff
             }
@@ -870,7 +911,9 @@ impl App {
             }
             if let Some(line) = initial_line {
                 existing.target_line = Some(line);
-                if existing.state == files::FileState::Ready {
+                if existing.state == files::FileState::Ready
+                    && existing.mode == files::ViewMode::Source
+                {
                     existing.jump_to_line(line);
                     existing.target_line = None;
                 }
@@ -960,7 +1003,7 @@ impl App {
                     dup.origin_session = origin_session;
                 }
                 if let Some(line) = fallback_line {
-                    if dup.state == files::FileState::Ready {
+                    if dup.state == files::FileState::Ready && dup.mode == files::ViewMode::Source {
                         dup.jump_to_line(line);
                         dup.target_line = None;
                     } else {
@@ -970,6 +1013,11 @@ impl App {
             }
             return Vec::new();
         }
+        let saved_mode = self
+            .file_modes
+            .get(&(remote, workspace.clone(), fallback_path.clone()))
+            .copied()
+            .unwrap_or_else(|| files::default_mode(&fallback_path));
         if let Some(doc) = self.file_or_peek_mut(id) {
             doc.path = fallback_path.clone();
             doc.title = fallback_path
@@ -977,6 +1025,7 @@ impl App {
                 .find(|p| !p.is_empty())
                 .unwrap_or(&fallback_path)
                 .to_owned();
+            doc.mode = saved_mode;
             doc.target_line = fallback_line;
         }
         vec![(
@@ -1052,7 +1101,9 @@ impl App {
                             dup.origin_session = doc.origin_session;
                         }
                         if let Some(line) = doc.target_line {
-                            if dup.state == files::FileState::Ready {
+                            if dup.state == files::FileState::Ready
+                                && dup.mode == files::ViewMode::Source
+                            {
                                 dup.jump_to_line(line);
                                 dup.target_line = None;
                             } else {
@@ -1128,7 +1179,9 @@ impl App {
                                 dup.origin_session = origin_session;
                             }
                             if let Some(line) = target_line {
-                                if dup.state == files::FileState::Ready {
+                                if dup.state == files::FileState::Ready
+                                    && dup.mode == files::ViewMode::Source
+                                {
                                     dup.jump_to_line(line);
                                     dup.target_line = None;
                                 } else {
