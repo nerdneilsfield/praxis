@@ -27,14 +27,14 @@ use super::{
         SessionPeersResult, SessionPendingResult, SessionQuestionReplyParams, SessionReplyResult,
         SessionResolveParams, SessionResolveResult, SessionRevertResult, SessionRunState,
         SessionSummary, SessionUnwatchParams, SessionWatchInfo, SessionWatchParams,
-        SessionWatchResult, SessionWatchesParams, SessionWatchesResult,
-        SessionWorktreeRemoveParams, SessionsListParams, SessionsListResult, TrustStatusKind,
-        TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult, UiPanelInfo,
-        UiPanelsParams, UiPanelsResult, WorkspaceCompleteParams, WorkspaceCompleteResult,
-        WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceFileReadParams,
-        WorkspaceFileReadResult, WorkspaceFileWriteParams, WorkspaceFileWriteResult,
-        WorkspaceGitResult, WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams,
-        WorkspaceTrustResult,
+        SessionWatchResult, SessionWatchesParams, SessionWatchesResult, SessionWebSearchesParams,
+        SessionWebSearchesResult, SessionWorktreeRemoveParams, SessionsListParams,
+        SessionsListResult, TrustStatusKind, TurnCancelParams, TurnCancelResult, TurnStartParams,
+        TurnStartResult, UiPanelInfo, UiPanelsParams, UiPanelsResult, WebSearchRecord,
+        WorkspaceCompleteParams, WorkspaceCompleteResult, WorkspaceConfigParams,
+        WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceFileReadParams, WorkspaceFileReadResult,
+        WorkspaceFileWriteParams, WorkspaceFileWriteResult, WorkspaceGitResult,
+        WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams, WorkspaceTrustResult,
     },
 };
 use crate::{
@@ -3163,6 +3163,35 @@ fn artifact_info(row: history::ArtifactRow) -> ArtifactInfo {
         sha256: row.sha256,
         created_at: row.created_at,
     }
+}
+
+pub(super) fn session_web_searches(
+    svc: &Service,
+    params: SessionWebSearchesParams,
+) -> std::result::Result<SessionWebSearchesResult, ErrorObjectOwned> {
+    reject_remote_caller(params.origin.as_ref(), params.caller.as_deref())?;
+    check_origin(svc, params.origin.as_ref(), Permission::Read, None)?;
+    let caller = params.caller.as_deref().unwrap_or("");
+    let target = daemon::caller_target_op(svc, caller, &params.session_id).map_err(map_op_err)?;
+    if params.origin.is_some() {
+        authorize_session(svc, params.origin.as_ref(), Permission::Read, &target, None)?;
+    }
+    let limit = params.limit.unwrap_or(20).clamp(1, 100) as usize;
+    let (rows, has_more, next_before) =
+        daemon::web_search_list_op(svc, &target, params.before, limit).map_err(map_op_err)?;
+    Ok(SessionWebSearchesResult {
+        items: rows
+            .into_iter()
+            .map(|row| WebSearchRecord {
+                seq: row.seq,
+                at: row.at,
+                ok: row.ok,
+                event: row.event,
+            })
+            .collect(),
+        has_more,
+        next_before,
+    })
 }
 
 pub(super) fn artifacts_list(

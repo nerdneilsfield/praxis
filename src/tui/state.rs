@@ -416,6 +416,16 @@ impl Default for BtwState {
 /// Everything that belongs to one open session: what the user is typing, the
 /// records, the messages the daemon holds, the popups and the connection that
 /// follows it. The terminal keeps a list of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebSourceEntry {
+    pub title: String,
+    pub url: String,
+    pub snippet: String,
+    pub published_at: Option<String>,
+    pub backend: String,
+    pub query: String,
+}
+
 pub struct Tab {
     /// Names the tab in messages from the driver; never reused.
     pub id: u64,
@@ -440,6 +450,8 @@ pub struct Tab {
     pub cells: Vec<Cell>,
     /// Structured `(path, mode, line)` targets for `ui_open_file` notices keyed by `cells` index.
     pub open_file_notices: HashMap<usize, (String, String, Option<usize>)>,
+    /// Map from web search `call_id` to its `Cell::WebSearch` index in `cells`.
+    web_searches: HashMap<String, usize>,
     pub rendered: super::view::Timeline,
     pub printed: usize,
     pub panel_updates: Vec<usize>,
@@ -575,6 +587,7 @@ impl Tab {
             question_turns: HashMap::new(),
             cells: Vec::new(),
             open_file_notices: HashMap::new(),
+            web_searches: HashMap::new(),
             rendered: Default::default(),
             printed: 0,
             panel_updates: Vec::new(),
@@ -1468,6 +1481,35 @@ impl Tab {
                     }
                 } else {
                     self.cells.push(panel);
+                }
+            }
+            "web_search_started" => {
+                let call_id = payload["call_id"].as_str().unwrap_or_default().to_owned();
+                if !call_id.is_empty() && !self.web_searches.contains_key(&call_id) {
+                    let event = crate::web_search::WebSearchEvent {
+                        session_id: payload["session_id"].as_str().map(str::to_owned),
+                        turn_id: payload["turn_id"].as_str().map(str::to_owned),
+                        call_id: call_id.clone(),
+                        backend: "searching".into(),
+                        query: payload["query"].as_str().unwrap_or_default().to_owned(),
+                        provider_executed: payload["provider_executed"] == true,
+                        results: Vec::new(),
+                        citations: Vec::new(),
+                        error: None,
+                    };
+                    let idx = self.cells.len();
+                    self.push(Cell::WebSearch(event));
+                    self.web_searches.insert(call_id, idx);
+                }
+            }
+            "web_search_call"
+            | "web_search_result"
+            | "web_search_finished"
+            | "web_search_failed" => {
+                if let Ok(event) =
+                    serde_json::from_value::<crate::web_search::WebSearchEvent>(payload.clone())
+                {
+                    self.apply_web_search(event);
                 }
             }
             _ => {}
@@ -3522,7 +3564,8 @@ impl Tab {
             | PickerKind::FileLinks
             | PickerKind::FileCheckboxes
             | PickerKind::TableActions
-            | PickerKind::FileHandoff => Vec::new(),
+            | PickerKind::FileHandoff
+            | PickerKind::Sources => Vec::new(),
             PickerKind::Permissions => {
                 if id == "auto" {
                     let edit = PermissionsEdit::new(&self.effective_permissions());
@@ -3539,6 +3582,153 @@ impl Tab {
                 }
             }
         }
+    }
+
+    fn apply_web_search(&mut self, event: crate::web_search::WebSearchEvent) {
+        let key = event.call_id.clone();
+        if let Some(&idx) = self.web_searches.get(&key)
+            && let Some(Cell::WebSearch(prev)) = self.cells.get_mut(idx)
+        {
+            if !event.backend.is_empty() && event.backend != "searching" {
+                prev.backend = event.backend;
+            }
+            if !event.query.is_empty() {
+                prev.query = event.query;
+            }
+            prev.provider_executed |= event.provider_executed;
+            if !event.results.is_empty() {
+                prev.results = event.results;
+            }
+            if !event.citations.is_empty() {
+                prev.citations = event.citations;
+            }
+            prev.error = event.error;
+            self.rendered = Default::default();
+            if idx < self.printed && !self.panel_updates.contains(&idx) {
+                self.panel_updates.push(idx);
+            }
+            return;
+        }
+        let idx = self.cells.len();
+        self.push(Cell::WebSearch(event));
+        self.web_searches.insert(key, idx);
+    }
+
+    pub fn web_search_sources(&self, call_id: Option<&str>) -> Vec<WebSourceEntry> {
+        let mut out: Vec<WebSourceEntry> = Vec::new();
+        for cell in &self.cells {
+            let Cell::WebSearch(event) = cell else {
+                continue;
+            };
+            if call_id.is_some_and(|want| event.call_id != want) {
+                continue;
+            }
+            for item in &event.results {
+                if !out.iter().any(|e| e.url == item.url) {
+                    out.push(WebSourceEntry {
+                        title: item.title.clone(),
+                        url: item.url.clone(),
+                        snippet: item.snippet.clone(),
+                        published_at: item.published_at.clone(),
+                        backend: event.backend.clone(),
+                        query: event.query.clone(),
+                    });
+                }
+            }
+            for cite in &event.citations {
+                if !out.iter().any(|e| e.url == cite.url) {
+                    out.push(WebSourceEntry {
+                        title: cite.title.clone().unwrap_or_else(|| cite.url.clone()),
+                        url: cite.url.clone(),
+                        snippet: String::new(),
+                        published_at: None,
+                        backend: event.backend.clone(),
+                        query: event.query.clone(),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    pub fn web_search_sources_markdown(&self, focus_url: Option<&str>) -> String {
+        let entries = self.web_search_sources(None);
+        let mut md = String::from("# 搜索来源与引用\n\n");
+        if let Some(url) = focus_url
+            && let Some(item) = entries.iter().find(|e| e.url == url)
+        {
+            md.push_str(&format!(
+                "## 当前选定来源\n\n- **标题**：{}\n- **URL**：<{}>\n- **后端**：`{}`\n",
+                item.title, item.url, item.backend
+            ));
+            if !item.query.is_empty() {
+                md.push_str(&format!("- **查询**：{}\n", item.query));
+            }
+            if let Some(date) = item.published_at.as_deref().filter(|s| !s.is_empty()) {
+                md.push_str(&format!("- **时间**：{date}\n"));
+            }
+            if !item.snippet.trim().is_empty() {
+                md.push_str(&format!(
+                    "\n> {}\n",
+                    item.snippet.trim().replace('\n', "\n> ")
+                ));
+            }
+            md.push_str("\n---\n\n");
+        }
+        md.push_str("## 全部来源\n\n");
+        for (idx, item) in entries.iter().enumerate() {
+            md.push_str(&format!(
+                "{}. [{}]({})",
+                idx + 1,
+                item.title.replace(['[', ']'], ""),
+                item.url
+            ));
+            if let Some(date) = item.published_at.as_deref().filter(|s| !s.is_empty()) {
+                md.push_str(&format!(" ({date})"));
+            }
+            md.push_str(&format!(" — `{}`\n", item.backend));
+            if !item.snippet.trim().is_empty() {
+                md.push_str(&format!(
+                    "   - {}\n",
+                    item.snippet.trim().replace('\n', " ")
+                ));
+            }
+        }
+        md
+    }
+
+    pub fn open_sources(&mut self, call_id: Option<&str>) {
+        let entries = self.web_search_sources(call_id);
+        if entries.is_empty() {
+            self.notice("当前会话暂无搜索来源");
+            return;
+        }
+        let rows = entries
+            .into_iter()
+            .map(|item| {
+                let group = if item.query.is_empty() {
+                    item.backend.clone()
+                } else {
+                    format!("{} · {}", item.backend, item.query)
+                };
+                PickerRow {
+                    id: item.url.clone(),
+                    search: format!("{} {} {}", item.title, item.url, item.snippet),
+                    line: ratatui::text::Line::from(vec![
+                        ratatui::text::Span::styled(
+                            item.title,
+                            super::theme::accent().add_modifier(ratatui::style::Modifier::BOLD),
+                        ),
+                        ratatui::text::Span::styled(
+                            format!("  {}", item.url),
+                            super::theme::muted(),
+                        ),
+                    ]),
+                    group: Some(group),
+                }
+            })
+            .collect();
+        self.show_picker(PickerKind::Sources, "搜索来源与引用", rows, 0);
     }
 
     pub fn open_outline(&mut self) {
@@ -4283,6 +4473,10 @@ impl Tab {
             }
             Command::Outline => {
                 self.open_outline();
+                Vec::new()
+            }
+            Command::Sources => {
+                self.open_sources(None);
                 Vec::new()
             }
             Command::QueueOpen => {

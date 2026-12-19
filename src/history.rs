@@ -4111,6 +4111,60 @@ fn artifact_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ArtifactRow> {
     })
 }
 
+pub(crate) struct WebSearchRow {
+    pub seq: i64,
+    pub at: String,
+    pub ok: bool,
+    pub event: crate::web_search::WebSearchEvent,
+}
+
+pub(crate) fn list_web_searches(
+    state: &Path,
+    session_id: &str,
+    before: Option<i64>,
+    limit: usize,
+) -> Result<(Vec<WebSearchRow>, bool, Option<i64>)> {
+    if !state.join("history.db").exists() {
+        return Ok((Vec::new(), false, None));
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let cap = limit.clamp(1, 100);
+    let mut stmt = db.prepare(
+        "SELECT seq, at, kind, payload FROM events
+         WHERE session_id=?1
+           AND kind IN ('web_search_result', 'web_search_failed')
+           AND (?2 IS NULL OR seq < ?2)
+         ORDER BY seq DESC
+         LIMIT ?3",
+    )?;
+    let mut rows = Vec::new();
+    let iter = stmt.query_map(params![session_id, before, (cap + 1) as i64], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+        ))
+    })?;
+    for item in iter {
+        let (seq, at, kind, payload) = item?;
+        if let Ok(event) = serde_json::from_str::<crate::web_search::WebSearchEvent>(&payload) {
+            rows.push(WebSearchRow {
+                seq,
+                at,
+                ok: kind == "web_search_result" && event.error.is_none(),
+                event,
+            });
+        }
+    }
+    let has_more = rows.len() > cap;
+    if has_more {
+        rows.truncate(cap);
+    }
+    let next_before = has_more.then(|| rows.last().map(|r| r.seq)).flatten();
+    Ok((rows, has_more, next_before))
+}
+
 pub(crate) fn list_artifacts(
     state: &Path,
     session_id: &str,

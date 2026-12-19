@@ -1655,6 +1655,43 @@ impl App {
         )]
     }
 
+    fn open_sources_workbench(&mut self, focus_url: Option<&str>) {
+        let origin_session = (!self.standalone).then(|| self.tabs[self.active].id);
+        let content = self.tabs[self.active].web_search_sources_markdown(focus_url);
+        let workspace = self.cfg.workspace.to_string_lossy().into_owned();
+        if let Some(existing) = self
+            .files
+            .iter_mut()
+            .find(|doc| doc.artifact_id.as_deref() == Some("web-sources"))
+        {
+            let id = existing.id;
+            existing.mode = files::ViewMode::Preview;
+            existing.scroll = 0;
+            existing.apply_artifact_read(
+                Some("web-sources.md".into()),
+                None,
+                content.as_bytes(),
+                false,
+            );
+            self.switch_file(id);
+            return;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let doc = FileDoc::new_readonly_markdown(
+            id,
+            self.cfg.remote.clone(),
+            workspace,
+            "web-sources".into(),
+            "web-sources.md".into(),
+            &content,
+            origin_session,
+        );
+        self.files.push(doc);
+        self.entries.push(TabEntry::File(id));
+        self.switch_file(id);
+    }
+
     /// Promote the current peek overlay into a tab without re-reading.
     pub fn promote_file_peek(&mut self) {
         let Some(target) = self.file_peek.take() else {
@@ -2365,6 +2402,42 @@ impl App {
                 }
             }
             return Vec::new();
+        }
+        if key.kind == KeyEventKind::Press
+            && let Some(Popup::Picker(p)) = self.popups.last()
+            && p.kind == PickerKind::Sources
+        {
+            let picked = p.current().map(|r| r.id.clone());
+            if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+                self.popups.pop();
+                if let Some(url) = picked {
+                    self.open_sources_workbench(Some(&url));
+                }
+                return Vec::new();
+            }
+            if key.code == KeyCode::Char('y') && key.modifiers == KeyModifiers::CONTROL {
+                if let Some(url) = picked {
+                    self.hint = Some("已复制来源 URL".into());
+                    return vec![(id, Effect::Copy(url))];
+                }
+                return Vec::new();
+            }
+            if key.code == KeyCode::Char('e') && key.modifiers == KeyModifiers::CONTROL {
+                self.popups.pop();
+                if let Some(url) = picked {
+                    let tab = &mut self.tabs[self.active];
+                    let title = tab
+                        .web_search_sources(None)
+                        .into_iter()
+                        .find(|e| e.url == url)
+                        .map(|e| e.title.replace(['[', ']'], ""))
+                        .unwrap_or_else(|| url.clone());
+                    let cite = format!("[{title}]({url})");
+                    tab.editor.insert(&cite);
+                    self.hint = Some("已插入引用".into());
+                }
+                return Vec::new();
+            }
         }
         if key.code == KeyCode::Enter
             && let Some(Popup::Picker(p)) = self.popups.last()
@@ -3509,13 +3582,22 @@ impl App {
         let Some(index) = tab.rendered.cell_at(row, &tab.cells) else {
             return Vec::new();
         };
-        let key = tab.cells.get(index).and_then(|cell| match cell {
-            Cell::Exec(exec) => Some(Tab::exec_key(exec)),
+        let action = tab.cells.get(index).and_then(|cell| match cell {
+            Cell::Exec(exec) => Some(Ok(Tab::exec_key(exec))),
+            Cell::WebSearch(event) if !event.results.is_empty() || !event.citations.is_empty() => {
+                Some(Err(event.call_id.clone()))
+            }
             _ => None,
         });
-        if let Some(key) = key {
-            tab.toggle_exec_key(&key);
-            self.body = Some(index);
+        match action {
+            Some(Ok(key)) => {
+                tab.toggle_exec_key(&key);
+                self.body = Some(index);
+            }
+            Some(Err(call_id)) => {
+                tab.open_sources(Some(&call_id));
+            }
+            None => {}
         }
         Vec::new()
     }

@@ -69,6 +69,15 @@ pub(super) fn timeline(cells: &[Cell], running: Option<&Running>) -> Vec<PickerR
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),
+                Cell::WebSearch(event) => format!(
+                    "搜索 · {} ({})",
+                    if event.query.is_empty() {
+                        event.backend.as_str()
+                    } else {
+                        event.query.as_str()
+                    },
+                    event.results.len()
+                ),
                 Cell::Error(e) => format!("错误 · {e}"),
                 Cell::Compaction(m) => m.clone(),
                 Cell::Exec(e) => {

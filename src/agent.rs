@@ -2199,6 +2199,7 @@ impl Session {
                 Err(error) => return Err(error),
             };
             self.record_response_usage(&response, "turn", None)?;
+            self.persist_web_searches(&response)?;
             self.cancellation.check()?;
             let items = response.output;
             let output_limit = response.output_limit;
@@ -2928,6 +2929,63 @@ impl Session {
         if self.cancellation.is_closed() {
             self.set_cancellation(Cancellation::new());
         }
+    }
+
+    fn persist_web_searches(&mut self, response: &ProviderResponse) -> Result<()> {
+        if response.web_searches.is_empty() && response.citations.is_empty() {
+            return Ok(());
+        }
+        let session_id = Some(self.history.session.clone());
+        let turn_id = Some(self.history.turn_id().to_owned());
+        let mut events = response.web_searches.clone();
+        if events.is_empty() {
+            events.push(crate::web_search::WebSearchEvent {
+                session_id: session_id.clone(),
+                turn_id: turn_id.clone(),
+                call_id: format!("citations-{}", self.history.turn_id()),
+                backend: "hosted:citations".into(),
+                query: String::new(),
+                provider_executed: true,
+                results: Vec::new(),
+                citations: response.citations.clone(),
+                error: None,
+            });
+        } else {
+            let mut missing = Vec::new();
+            for cite in &response.citations {
+                let seen = events
+                    .iter()
+                    .any(|ev| ev.citations.iter().any(|c| c.url == cite.url));
+                if !seen
+                    && !missing
+                        .iter()
+                        .any(|c: &crate::web_search::WebCitation| c.url == cite.url)
+                {
+                    missing.push(cite.clone());
+                }
+            }
+            if !missing.is_empty()
+                && let Some(last) = events.last_mut()
+            {
+                last.citations.extend(missing);
+            }
+        }
+        for mut event in events {
+            if event.session_id.is_none() {
+                event.session_id = session_id.clone();
+            }
+            if event.turn_id.is_none() {
+                event.turn_id = turn_id.clone();
+            }
+            self.history.event("web_search_call", &json!(event))?;
+            if event.error.is_some() {
+                self.history.event("web_search_failed", &json!(event))?;
+            } else {
+                self.history.event("web_search_result", &json!(event))?;
+                self.history.event("web_search_finished", &json!(event))?;
+            }
+        }
+        Ok(())
     }
 
     fn record_response_usage(

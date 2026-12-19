@@ -661,6 +661,14 @@ pub fn document() -> Value {
     add("jobs/stop", p, r);
 
     let p = generator
+        .subschema_for::<types::SessionWebSearchesParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::SessionWebSearchesResult>()
+        .to_value();
+    add("session/webSearches", p, r);
+
+    let p = generator
         .subschema_for::<types::ArtifactsListParams>()
         .to_value();
     let r = generator

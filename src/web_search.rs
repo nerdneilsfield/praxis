@@ -1,6 +1,7 @@
 //! Unified web search capability model, route cache, and normalized result types.
 
 use crate::config::{ModelApi, WebMode};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -273,7 +274,7 @@ pub fn select_backend(
 }
 
 /// Source citation attached to a search result or model answer.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WebCitation {
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -285,7 +286,7 @@ pub struct WebCitation {
 }
 
 /// Normalized search result shared across Hosted, MCP/Magpie, and Praxis backends.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WebSearchResult {
     pub backend: String,
     pub query: String,
@@ -299,7 +300,7 @@ pub struct WebSearchResult {
 }
 
 /// Persisted structured search event payload shared by TUI, Bridge, and praxis-feishu.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WebSearchEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,

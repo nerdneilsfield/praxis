@@ -966,6 +966,9 @@ fn hint_line(app: &App, width: u16) -> Line<'static> {
             "输入绝对路径(逗号分隔) · ↑↓/Tab 切换 · Enter 应用 · Esc 取消"
         }
         Some(Popup::Permissions(_)) => "Space 开关 · ↑↓/Tab 切换 · Enter 应用 · Esc 取消",
+        Some(Popup::Picker(p)) if p.kind == PickerKind::Sources => {
+            "Enter 工作台查看 · Ctrl+Y 复制 URL · Ctrl+E 引用 · Esc 关闭"
+        }
         Some(_) => "↑↓ 选择 · Enter 确认 · Esc 关闭",
         None if !items.is_empty() && app.menu_completing() => {
             "↑↓ 选择 · Tab 补全 · Enter 执行 · Esc 关闭菜单"
@@ -1846,7 +1849,7 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
     let area = frame.area();
     let file_popup_open = matches!(
         app.popups.last(),
-        Some(Popup::Picker(p)) if matches!(p.kind, PickerKind::FileOutline | PickerKind::FileLinks | PickerKind::FileCheckboxes | PickerKind::TableActions | PickerKind::FileHandoff)
+        Some(Popup::Picker(p)) if matches!(p.kind, PickerKind::FileOutline | PickerKind::FileLinks | PickerKind::FileCheckboxes | PickerKind::TableActions | PickerKind::FileHandoff | PickerKind::Sources)
     ) || matches!(
         app.popups.last(),
         Some(Popup::Pager(p)) if matches!(p.source, PagerSource::Diagrams { .. })
