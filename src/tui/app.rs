@@ -968,6 +968,22 @@ impl App {
                 self.hint = None;
                 return;
             }
+            super::table::TableAction::ChartLine => {
+                self.open_table_chart(fid, super::table::ChartKind::Line);
+                return;
+            }
+            super::table::TableAction::ChartBar => {
+                self.open_table_chart(fid, super::table::ChartKind::Bar);
+                return;
+            }
+            super::table::TableAction::ChartScatter => {
+                self.open_table_chart(fid, super::table::ChartKind::Scatter);
+                return;
+            }
+            super::table::TableAction::ChartHistogram => {
+                self.open_table_chart(fid, super::table::ChartKind::Histogram);
+                return;
+            }
             _ => {}
         }
         if let Some(doc) = self.focused_file_mut() {
@@ -992,6 +1008,37 @@ impl App {
                 }
                 Err(err) => self.hint = Some(err),
             }
+        }
+    }
+
+    fn open_table_chart(&mut self, fid: u64, kind: super::table::ChartKind) {
+        let Some(doc) = self.file(fid) else {
+            return;
+        };
+        match doc.table_chart_spec(kind) {
+            Ok((source, plotted, skipped)) => {
+                let mut pager = Pager::new(
+                    "表格图表",
+                    PagerSource::Diagrams {
+                        items: vec![markdown::Diagram {
+                            kind: "vega-lite".into(),
+                            source,
+                        }],
+                        index: 0,
+                        source: false,
+                    },
+                );
+                pager.scroll = 0;
+                self.popups.push(Popup::Pager(pager));
+                self.hint = Some(if skipped > 0 {
+                    format!(
+                        "已绘 {plotted} 点（跳过 {skipped} 条空值/非数值） · p PNG · v SVG · s 源码"
+                    )
+                } else {
+                    format!("已绘 {plotted} 点 · p PNG · v SVG · s 源码")
+                });
+            }
+            Err(err) => self.hint = Some(err),
         }
     }
 
@@ -2646,6 +2693,22 @@ impl App {
                         buf: String::new(),
                     });
                     self.hint = None;
+                    return Vec::new();
+                }
+                if key.code == KeyCode::Char('P')
+                    && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
+                {
+                    let kind = self.file(fid).and_then(|d| d.table.as_ref()).map_or(
+                        super::table::ChartKind::Line,
+                        |t| {
+                            if t.max_cols < 2 {
+                                super::table::ChartKind::Histogram
+                            } else {
+                                super::table::ChartKind::Line
+                            }
+                        },
+                    );
+                    self.open_table_chart(fid, kind);
                     return Vec::new();
                 }
                 if key.modifiers.is_empty() && key.code == KeyCode::Char('/') {

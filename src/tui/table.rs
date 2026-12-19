@@ -69,6 +69,18 @@ pub enum TableAction {
     ApplySort,
     ColumnStats,
     ExportSubset,
+    ChartLine,
+    ChartBar,
+    ChartScatter,
+    ChartHistogram,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChartKind {
+    Line,
+    Bar,
+    Scatter,
+    Histogram,
 }
 
 impl TableAction {
@@ -100,6 +112,10 @@ impl TableAction {
             "export_subset",
             "导出筛选/选区到新文件 (E)",
         ),
+        (Self::ChartLine, "chart_line", "选区绘制折线图 (P)"),
+        (Self::ChartBar, "chart_bar", "选区绘制柱状图"),
+        (Self::ChartScatter, "chart_scatter", "选区绘制散点图"),
+        (Self::ChartHistogram, "chart_hist", "当前列/选区绘制直方图"),
     ];
 
     pub fn from_id(id: &str) -> Option<Self> {
@@ -331,7 +347,7 @@ impl TableData {
             self.view_rows.iter().position(|&r| r == raw)
         } else {
             let start = self.data_start();
-            (raw >= start && raw < self.rows.len()).then_some(raw - start)
+            (raw >= start && raw < self.rows.len()).then(|| raw - start)
         }
     }
 
@@ -576,6 +592,196 @@ impl TableData {
         }
     }
 
+    /// Build a Vega-Lite JSON spec from the visible selection (or visible table),
+    /// skipping empty and non-numeric cells so missing values are never coerced to 0.
+    /// Returns `(vega_lite_json, plotted_points, skipped_rows)`.
+    pub fn build_chart_spec(&self, kind: ChartKind) -> Result<(String, usize, usize), String> {
+        let col_name = |c: usize| -> String {
+            if self.has_header && !self.rows.is_empty() {
+                let h = self.value_at(0, c).trim();
+                if !h.is_empty() {
+                    return h.to_owned();
+                }
+            }
+            col_label(c)
+        };
+        let rows = if self.anchor.is_some() {
+            self.selected_raw_rows()
+        } else {
+            self.visible_raw_rows()
+        };
+        if rows.is_empty() {
+            return Err("当前没有可见数据行可绘图".into());
+        }
+        let (sel_c0, sel_c1) = self.selection_col_range();
+        let (x_col, y_col) = match kind {
+            ChartKind::Histogram => (
+                self.cursor.1,
+                if self.anchor.is_some() && sel_c1 > sel_c0 {
+                    sel_c1
+                } else {
+                    self.cursor.1
+                },
+            ),
+            _ if self.anchor.is_some() && sel_c1 > sel_c0 => (sel_c0, sel_c1),
+            _ if self.max_cols >= 2 => {
+                if self.cursor.1 > 0 {
+                    (0, self.cursor.1)
+                } else {
+                    (0, 1)
+                }
+            }
+            _ => return Err("折线/柱状/散点图至少需要 2 列（请选两列或改用直方图）".into()),
+        };
+        let x_name = col_name(x_col);
+        let mut y_name = col_name(y_col);
+        if kind != ChartKind::Histogram && y_name == x_name {
+            y_name = format!("{y_name}_y");
+        }
+        let mut skipped = 0usize;
+        let mut values = Vec::new();
+        let mut numeric_x_all = true;
+        match kind {
+            ChartKind::Histogram => {
+                for r in rows {
+                    let raw = self.value_at(r, y_col).trim();
+                    if let Ok(v) = raw.parse::<f64>()
+                        && let Some(num) = serde_json::Number::from_f64(v)
+                    {
+                        let mut obj = serde_json::Map::new();
+                        obj.insert(y_name.clone(), serde_json::Value::Number(num));
+                        values.push(serde_json::Value::Object(obj));
+                    } else {
+                        skipped += 1;
+                    }
+                }
+            }
+            ChartKind::Line | ChartKind::Scatter => {
+                let mut pairs = Vec::new();
+                for r in rows {
+                    let rx = self.value_at(r, x_col).trim();
+                    let ry = self.value_at(r, y_col).trim();
+                    let Ok(yv) = ry.parse::<f64>() else {
+                        skipped += 1;
+                        continue;
+                    };
+                    let Some(yn) = serde_json::Number::from_f64(yv) else {
+                        skipped += 1;
+                        continue;
+                    };
+                    if let Ok(xv) = rx.parse::<f64>()
+                        && let Some(xn) = serde_json::Number::from_f64(xv)
+                    {
+                        pairs.push((serde_json::Value::Number(xn), serde_json::Value::Number(yn)));
+                    } else if kind == ChartKind::Scatter || rx.is_empty() {
+                        skipped += 1;
+                    } else {
+                        numeric_x_all = false;
+                        pairs.push((
+                            serde_json::Value::String(rx.to_owned()),
+                            serde_json::Value::Number(yn),
+                        ));
+                    }
+                }
+                for (xv, yv) in pairs {
+                    let mut obj = serde_json::Map::new();
+                    obj.insert(x_name.clone(), xv);
+                    obj.insert(y_name.clone(), yv);
+                    values.push(serde_json::Value::Object(obj));
+                }
+            }
+            ChartKind::Bar => {
+                for r in rows {
+                    let rx = self.value_at(r, x_col).trim();
+                    let ry = self.value_at(r, y_col).trim();
+                    if rx.is_empty() {
+                        skipped += 1;
+                        continue;
+                    }
+                    let Ok(yv) = ry.parse::<f64>() else {
+                        skipped += 1;
+                        continue;
+                    };
+                    let Some(yn) = serde_json::Number::from_f64(yv) else {
+                        skipped += 1;
+                        continue;
+                    };
+                    let mut obj = serde_json::Map::new();
+                    obj.insert(x_name.clone(), serde_json::Value::String(rx.to_owned()));
+                    obj.insert(y_name.clone(), serde_json::Value::Number(yn));
+                    values.push(serde_json::Value::Object(obj));
+                }
+            }
+        }
+        let plotted = values.len();
+        if plotted == 0 {
+            return Err("选区没有可绘制的有效数值（空值与非数值已跳过）".into());
+        }
+        let (title, spec) = match kind {
+            ChartKind::Histogram => (
+                format!("{y_name} 分布"),
+                serde_json::json!({
+                    "title": format!("{y_name} 分布"),
+                    "data": { "values": values },
+                    "mark": "bar",
+                    "encoding": {
+                        "x": { "field": y_name, "bin": true, "type": "quantitative" },
+                        "y": { "aggregate": "count", "type": "quantitative" }
+                    }
+                }),
+            ),
+            ChartKind::Line => {
+                let x_type = if numeric_x_all {
+                    "quantitative"
+                } else {
+                    "nominal"
+                };
+                (
+                    format!("{x_name} / {y_name}"),
+                    serde_json::json!({
+                        "title": format!("{x_name} / {y_name}"),
+                        "data": { "values": values },
+                        "mark": "line",
+                        "encoding": {
+                            "x": { "field": x_name, "type": x_type },
+                            "y": { "field": y_name, "type": "quantitative" }
+                        }
+                    }),
+                )
+            }
+            ChartKind::Scatter => (
+                format!("{x_name} vs {y_name}"),
+                serde_json::json!({
+                    "title": format!("{x_name} vs {y_name}"),
+                    "data": { "values": values },
+                    "mark": "point",
+                    "encoding": {
+                        "x": { "field": x_name, "type": "quantitative" },
+                        "y": { "field": y_name, "type": "quantitative" }
+                    }
+                }),
+            ),
+            ChartKind::Bar => (
+                format!("{x_name} / {y_name}"),
+                serde_json::json!({
+                    "title": format!("{x_name} / {y_name}"),
+                    "data": { "values": values },
+                    "mark": "bar",
+                    "encoding": {
+                        "x": { "field": x_name, "type": "nominal" },
+                        "y": { "field": y_name, "type": "quantitative" }
+                    }
+                }),
+            ),
+        };
+        let json = serde_json::to_string_pretty(&spec)
+            .map_err(|e| format!("生成图表规格失败 ({title}): {e}"))?;
+        if super::chart::parse("vega-lite", &json).is_none() {
+            return Err("生成的图表规格未能通过图表解析器校验".into());
+        }
+        Ok((json, plotted, skipped))
+    }
+
     /// Export visible selection (when `anchor` is set) or full filtered/sorted view as CSV/TSV bytes.
     pub fn export_subset_bytes(&self, delimiter: u8) -> Result<Vec<u8>, String> {
         let mut writer = csv::WriterBuilder::new()
@@ -713,6 +919,9 @@ impl TableData {
     pub fn copy_selection_tsv(&self) -> Result<String, String> {
         let (c0, c1) = self.selection_col_range();
         let rows = self.selected_raw_rows();
+        if rows.is_empty() {
+            return Err("当前无可见行可复制".into());
+        }
         let mut writer = csv::WriterBuilder::new()
             .delimiter(b'\t')
             .has_headers(false)
@@ -850,11 +1059,26 @@ impl TableData {
             TableAction::ApplySort => {
                 return self.apply_sort();
             }
-            TableAction::Filter | TableAction::ColumnStats | TableAction::ExportSubset => {
+            TableAction::Filter
+            | TableAction::ColumnStats
+            | TableAction::ExportSubset
+            | TableAction::ChartLine
+            | TableAction::ChartBar
+            | TableAction::ChartScatter
+            | TableAction::ChartHistogram => {
                 return Ok(None);
             }
             TableAction::InsertRowBelow => {
-                let at = if self.rows.is_empty() { 0 } else { r + 1 };
+                if !self.filter_query.trim().is_empty() && self.visible_len() == 0 {
+                    return Err("筛选结果为空，请先清除筛选再插入行".into());
+                }
+                let at = if self.rows.is_empty() {
+                    0
+                } else if self.visible_len() == 0 {
+                    self.rows.len()
+                } else {
+                    r + 1
+                };
                 let width = self.max_cols.max(1);
                 self.rows.insert(at, vec![String::new(); width]);
                 self.max_cols = self.max_cols.max(width);
@@ -862,6 +1086,9 @@ impl TableData {
                 self.recompute_view();
             }
             TableAction::DuplicateRow => {
+                if self.visible_len() == 0 || self.vis_pos_of_raw(r).is_none() {
+                    return Err("当前无可见行可复制".into());
+                }
                 let Some(src) = self.rows.get(r).cloned() else {
                     return Ok(None);
                 };
@@ -871,10 +1098,10 @@ impl TableData {
             }
             TableAction::DeleteRow => {
                 let mut targets = self.selected_raw_rows();
-                if targets.is_empty() && !self.rows.is_empty() {
-                    targets.push(r);
+                if targets.is_empty() {
+                    return Err("当前无可见行可删除".into());
                 }
-                if targets.is_empty() || targets.iter().any(|&ri| ri < min_row) {
+                if targets.iter().any(|&ri| ri < min_row) {
                     return Err("不能删除表头行（先按 H 切为数据）".into());
                 }
                 targets.sort_unstable();
@@ -940,6 +1167,7 @@ impl TableData {
                 if !self.col_widths.is_empty() {
                     self.col_widths.insert(at.min(self.col_widths.len()), 0);
                 }
+                self.recompute_view();
                 self.cursor.1 = at;
             }
             TableAction::DuplicateCol => {
@@ -964,6 +1192,7 @@ impl TableData {
                     let w = self.col_widths.get(c).copied().unwrap_or(0);
                     self.col_widths.insert(at.min(self.col_widths.len()), w);
                 }
+                self.recompute_view();
                 self.cursor.1 = at;
             }
             TableAction::DeleteCol => {
@@ -1006,6 +1235,7 @@ impl TableData {
                     Some((sc, asc)) if sc == c - 1 => Some((c, asc)),
                     other => other,
                 };
+                self.recompute_view();
                 self.cursor.1 = c - 1;
             }
             TableAction::MoveColRight => {
@@ -1026,6 +1256,7 @@ impl TableData {
                     Some((sc, asc)) if sc == c + 1 => Some((c, asc)),
                     other => other,
                 };
+                self.recompute_view();
                 self.cursor.1 = c + 1;
             }
         }
@@ -1113,7 +1344,10 @@ impl TableData {
     }
 
     pub fn start_edit(&mut self) {
-        if self.rows.is_empty() {
+        if self.rows.is_empty()
+            || self.visible_len() == 0
+            || self.vis_pos_of_raw(self.cursor.0).is_none()
+        {
             return;
         }
         let val = self.value_at(self.cursor.0, self.cursor.1).to_owned();
@@ -1131,7 +1365,7 @@ impl TableData {
             return Ok(None);
         };
         let (r, c) = self.cursor;
-        if r >= self.rows.len() {
+        if r >= self.rows.len() || self.vis_pos_of_raw(r).is_none() {
             return Ok(None);
         }
         let existing = self.rows[r].get(c).map(String::as_str);
@@ -1382,6 +1616,9 @@ impl TableData {
                 self.adjust_col_width(self.cursor.1, 0);
             }
             KeyCode::Enter | KeyCode::Char('e' | 'i') if !ctrl && !alt => {
+                if self.visible_len() == 0 || self.vis_pos_of_raw(self.cursor.0).is_none() {
+                    return Err("当前无可见行可编辑".into());
+                }
                 self.start_edit();
                 return Ok(None);
             }
@@ -1393,16 +1630,28 @@ impl TableData {
 }
 
 fn cmp_field_values(a: &str, b: &str) -> Ordering {
-    if let (Ok(ia), Ok(ib)) = (a.parse::<i128>(), b.parse::<i128>()) {
-        return ia.cmp(&ib);
+    #[derive(Clone, Copy)]
+    enum SortKey<'a> {
+        Num(f64, Option<i128>),
+        Text(&'a str),
     }
-    if let (Ok(fa), Ok(fb)) = (a.parse::<f64>(), b.parse::<f64>())
-        && fa.is_finite()
-        && fb.is_finite()
-    {
-        return fa.total_cmp(&fb);
+    fn parse_key(s: &str) -> SortKey<'_> {
+        if let Ok(i) = s.parse::<i128>() {
+            SortKey::Num(if i == 0 { 0.0 } else { i as f64 }, Some(i))
+        } else if let Ok(f) = s.parse::<f64>()
+            && f.is_finite()
+        {
+            SortKey::Num(if f == 0.0 { 0.0 } else { f }, None)
+        } else {
+            SortKey::Text(s)
+        }
     }
-    a.cmp(b)
+    match (parse_key(a), parse_key(b)) {
+        (SortKey::Num(fa, ia), SortKey::Num(fb, ib)) => fa.total_cmp(&fb).then_with(|| ia.cmp(&ib)),
+        (SortKey::Num(..), SortKey::Text(_)) => Ordering::Less,
+        (SortKey::Text(_), SortKey::Num(..)) => Ordering::Greater,
+        (SortKey::Text(ta), SortKey::Text(tb)) => ta.cmp(tb),
+    }
 }
 
 fn format_stat(v: f64) -> String {

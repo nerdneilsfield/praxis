@@ -9778,3 +9778,159 @@ fn f4c_filter_sort_frozen_paste_apply_stats_and_export() {
     assert!(dup_summary.contains("重复 1"), "{dup_summary}");
     assert!(dup_summary.contains("均值 2"), "{dup_summary}");
 }
+
+#[test]
+fn f4d_table_charts_skip_nulls_and_render_svg_png() {
+    use super::table::{ChartKind, TableData};
+
+    let raw = "epoch,loss\n1,1.5\n2,\n3,0.9\n4,NaN\n5,0.4\n";
+    let mut tbl = TableData::parse_bytes(raw.as_bytes(), b',').unwrap();
+    tbl.cursor.1 = 1; // focus `loss` column so Histogram skips empty & NaN rows too.
+
+    // Line chart skips empty row (epoch 2) and non-finite row (epoch 4) — never coerces to 0!
+    let (line_json, plotted, skipped) = tbl.build_chart_spec(ChartKind::Line).unwrap();
+    assert_eq!(plotted, 3);
+    assert_eq!(skipped, 2);
+    let parsed: serde_json::Value = serde_json::from_str(&line_json).unwrap();
+    assert_eq!(parsed["mark"], "line");
+    let vals = parsed["data"]["values"].as_array().unwrap();
+    assert_eq!(vals.len(), 3);
+    assert_eq!(vals[0]["epoch"], 1.0);
+    assert_eq!(vals[0]["loss"], 1.5);
+    assert_eq!(vals[1]["epoch"], 3.0);
+    assert_eq!(vals[1]["loss"], 0.9);
+    assert_eq!(vals[2]["epoch"], 5.0);
+    assert_eq!(vals[2]["loss"], 0.4);
+
+    // Bar, scatter, histogram all parse cleanly via `chart::parse` and export valid SVG + PNG.
+    for kind in [
+        ChartKind::Line,
+        ChartKind::Bar,
+        ChartKind::Scatter,
+        ChartKind::Histogram,
+    ] {
+        let (spec, pts, sk) = tbl.build_chart_spec(kind).unwrap();
+        assert_eq!(pts, 3, "{kind:?}");
+        assert_eq!(sk, 2, "{kind:?}");
+        let svg = super::vector_diagram::render_svg("vega-lite", &spec, false).unwrap();
+        assert!(svg.contains("<svg") && svg.contains("</svg>"), "{kind:?}");
+        let (png, _, _) = super::vector_diagram::render_png("vega-lite", &spec, false).unwrap();
+        assert!(png.starts_with(b"\x89PNG"), "{kind:?}");
+    }
+
+    // Pressing `P` inside `App` opens the shared Diagrams pager popup without touching the CSV.
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    let eff = app.open_file("train.csv");
+    let (fid, req) = match eff.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        fid,
+        req.epoch,
+        req.base_edit_gen,
+        Ok(("train.csv".into(), "t1".into(), raw.as_bytes().to_vec())),
+    );
+    app.key(KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SHIFT));
+    assert!(matches!(
+        app.popups.last(),
+        Some(super::popup::Popup::Pager(p))
+            if matches!(p.source, super::popup::PagerSource::Diagrams { .. })
+    ));
+    assert!(
+        app.hint
+            .as_deref()
+            .is_some_and(|h| h.contains("已绘 3 点") && h.contains("跳过 2"))
+    );
+    assert!(!app.file(fid).unwrap().is_dirty());
+}
+
+#[test]
+fn f4c_review_fixes_empty_filter_header_only_transitive_sort_and_col_recompute() {
+    use super::table::{TableAction, TableData};
+
+    // 1. P1: Filter with 0 matches must forbid edit/delete/dup/copy on hidden records.
+    let mut empty_view = TableData::parse_bytes(b"id,v\nr1,secret\n", b',').unwrap();
+    empty_view.set_filter("nomatch".into());
+    assert_eq!(empty_view.visible_len(), 0);
+    assert!(empty_view.apply_action(TableAction::DeleteRow).is_err());
+    assert!(empty_view.apply_action(TableAction::DuplicateRow).is_err());
+    assert!(
+        empty_view
+            .apply_action(TableAction::InsertRowBelow)
+            .is_err()
+    );
+    assert!(empty_view.copy_selection_tsv().is_err());
+    assert!(
+        empty_view
+            .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .is_err()
+    );
+    assert!(empty_view.cell_edit.is_none());
+    assert_eq!(empty_view.rows.len(), 2, "hidden row must survive");
+    assert_eq!(empty_view.rows[1], vec!["r1", "secret"]);
+
+    // 2. P1: Header-only CSV (`id,name`) must NOT underflow panic on arrow keys (`raw=0, start=1`).
+    let mut hdr_only = TableData::parse_bytes(b"id,name\n", b',').unwrap();
+    assert_eq!(hdr_only.cursor.0, 0);
+    assert_eq!(hdr_only.data_start(), 1);
+    assert_eq!(hdr_only.vis_pos_of_raw(0), None);
+    let _ = hdr_only.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    let _ = hdr_only.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    let _ = hdr_only.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert!(
+        hdr_only
+            .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .is_err()
+    );
+
+    // 3. P2: Mixed numeric + text sorting (`2`, `10`, `1x`) must be strictly transitive.
+    let mut mixed = TableData::parse_bytes(b"v\n1x\n10\n2\n1x\n2\n10\n", b',').unwrap();
+    mixed.set_sort(Some((0, true)));
+    let sorted: Vec<&str> = mixed
+        .visible_raw_rows()
+        .into_iter()
+        .map(|r| mixed.value_at(r, 0))
+        .collect();
+    assert_eq!(sorted, vec!["2", "2", "10", "10", "1x", "1x"]);
+    mixed.set_sort(Some((0, false)));
+    let desc: Vec<&str> = mixed
+        .visible_raw_rows()
+        .into_iter()
+        .map(|r| mixed.value_at(r, 0))
+        .collect();
+    assert_eq!(desc, vec!["1x", "1x", "10", "10", "2", "2"]);
+
+    // 4. P2: With filter `A=x`, swapping cols A & B, inserting, and duplicating must recompute `view_rows`.
+    let mut cols = TableData::parse_bytes(b"c1,c2\nx,y\ny,x\n", b',').unwrap();
+    cols.set_filter("A=x".into());
+    assert_eq!(cols.view_rows, vec![1]);
+    cols.cursor.1 = 0;
+    cols.apply_action(TableAction::MoveColRight).unwrap();
+    assert_eq!(
+        cols.view_rows,
+        vec![2],
+        "after swapping A<->B, row 2 now has A=x"
+    );
+    let exp = String::from_utf8(cols.export_subset_bytes(b',').unwrap()).unwrap();
+    assert!(exp.contains("x,y"), "{exp}");
+    assert!(!exp.contains("y,x"), "{exp}");
+    // Insert blank column at col 1 (A stays col 0) -> filter A=x still matches row 2;
+    // swap col 0 right into blank col 1 -> A becomes blank, filter A=x matches 0 rows!
+    cols.cursor.1 = 0;
+    cols.apply_action(TableAction::InsertColRight).unwrap();
+    assert_eq!(cols.view_rows, vec![2]);
+    cols.cursor.1 = 0;
+    cols.apply_action(TableAction::MoveColRight).unwrap();
+    assert!(cols.view_rows.is_empty(), "A is now empty after swap");
+    // Move back, duplicate col 0 -> A stays x, B is duplicated x; filter B=x matches row 2.
+    cols.cursor.1 = 1;
+    cols.apply_action(TableAction::MoveColLeft).unwrap();
+    assert_eq!(cols.view_rows, vec![2]);
+    cols.set_filter("B=x".into());
+    assert!(cols.view_rows.is_empty());
+    cols.cursor.1 = 0;
+    cols.apply_action(TableAction::DuplicateCol).unwrap();
+    assert_eq!(cols.view_rows, vec![2], "duplicated col B now has x");
+}

@@ -873,6 +873,16 @@ impl FileDoc {
         Some(table.cycle_sort())
     }
 
+    pub fn table_chart_spec(
+        &self,
+        kind: table::ChartKind,
+    ) -> Result<(String, usize, usize), String> {
+        let Some(table) = self.table.as_ref() else {
+            return Err("当前不是表格视图".into());
+        };
+        table.build_chart_spec(kind)
+    }
+
     pub fn table_stats_summary(&self) -> Option<String> {
         self.table.as_ref().map(TableData::stats_summary)
     }
@@ -910,6 +920,10 @@ impl FileDoc {
                 | table::TableAction::ClearSort
                 | table::TableAction::ColumnStats
                 | table::TableAction::ExportSubset
+                | table::TableAction::ChartLine
+                | table::TableAction::ChartBar
+                | table::TableAction::ChartScatter
+                | table::TableAction::ChartHistogram
         );
         if self.artifact_id.is_some() && !view_only {
             return Err("归档产物为只读，不能编辑".into());
@@ -2427,9 +2441,9 @@ fn draw_inner(
             if doc.table_editing() {
                 "编辑单元格 · Enter 提交 · Shift+Enter 换行 · Ctrl+S 保存 · Esc 取消"
             } else if doc.artifact_id.is_some() {
-                "只读表格 · m 菜单 · f 筛选 · o 排序 · t 统计 · E 导出 · c 复制 · p 源码"
+                "只读表格 · m 菜单 · f 筛选 · o 排序 · t 统计 · P 绘图 · E 导出 · p 源码"
             } else {
-                "Esc 返回 · m 菜单 · Enter 改格 · f 筛选 · o 排序 · t 统计 · E 导出 · p 源码"
+                "Esc 返回 · m 菜单 · Enter 改格 · f 筛选 · o 排序 · t 统计 · P 绘图 · E 导出 · p 源码"
             }
         } else if doc.editing {
             if is_markdown(&doc.path) && body.width >= LIVE_SPLIT_MIN_WIDTH {
