@@ -2085,14 +2085,14 @@ fn draw_btw(app: &mut App, area: Rect, buffer: &mut Buffer) {
         return;
     }
 
-    let max_input = (inner.height / 3)
+    let max_input = (inner.height / 2)
         .max(3)
         .min(inner.height.saturating_sub(1).max(1));
     let editor_height = tab
         .popups
         .last()
         .and_then(|popup| match popup {
-            Popup::Btw(view) => Some(view.editor.height(inner.width, max_input)),
+            Popup::Btw(view) => Some(view.editor.height(inner.width, inner.height)),
             _ => None,
         })
         .unwrap_or(3)

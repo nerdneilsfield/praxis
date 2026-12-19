@@ -1323,7 +1323,14 @@ impl Popup {
             Self::Picker(picker) => {
                 matches!(
                     picker.kind,
-                    PickerKind::Sessions | PickerKind::Palette | PickerKind::Remote
+                    PickerKind::Sessions
+                        | PickerKind::Palette
+                        | PickerKind::Remote
+                        | PickerKind::FileOutline
+                        | PickerKind::FileLinks
+                        | PickerKind::FileCheckboxes
+                        | PickerKind::TableActions
+                        | PickerKind::FileHandoff
                 )
             }
             Self::Confirm(_)

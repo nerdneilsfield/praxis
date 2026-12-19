@@ -787,3 +787,86 @@ fn f1b_files_peek_promote_close_and_standalone_open_without_model() {
     let back = ui.wait("HISTORY-SENTINEL");
     assert!(back.contains("hist-keep"), "{back}");
 }
+
+#[test]
+fn file_workbench_roundtrip() {
+    use super::conversation::{reply_stream, stream};
+    use httpmock::prelude::*;
+    use serde_json::json;
+    use std::fs;
+    for (cols, rows, theme) in [(80, 24, "light"), (180, 40, "dark")] {
+        let server = MockServer::start();
+        let mut ui = Ui::new(cols, rows);
+        local_model(&ui, &server);
+        fs::write(
+            ui.root().join("config.toml"),
+            format!("[tui]\nfullscreen=true\ntheme='{theme}'\n[model]\nname='tui-local'\n"),
+        )
+        .unwrap();
+        let args = json!({"command": "printf '# PLAN\\n\\n- [ ] CHECK-ME\\n' > PLAN.md && printf 'epoch,loss\\n2,20\\n1,10\\n' > metrics.csv"}).to_string();
+        let first = server.mock(|when, then| {
+            when.method(POST).path("/v1/messages").body_excludes("tool_result");
+            then.status(200).header("content-type", "text/event-stream").body(stream("m1","tool_use",10,&[
+                ("content_block_start",json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"write","name":"shell","input":{}}})),
+                ("content_block_delta",json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":args}})),
+                ("content_block_stop",json!({"type":"content_block_stop","index":0}))
+            ]));
+        });
+        let second = server.mock(|when, then| {
+            when.method(POST)
+                .path("/v1/messages")
+                .body_includes("tool_result");
+            then.status(200)
+                .header("content-type", "text/event-stream")
+                .body(reply_stream("FILES-READY"));
+        });
+        ui.start();
+        ui.enter("write the files");
+        ui.wait("FILES-READY");
+        ui.wait_idle();
+        ui.enter("/open PLAN.md");
+        ui.wait("CHECK-ME");
+        ui.send("f");
+        ui.wait("跟随");
+        let plan = ui.workspace.join("PLAN.md");
+        fs::write(&plan, "# PLAN\n\n- [ ] CHECK-ME\n\nAPPENDED\n").unwrap();
+        ui.wait("APPENDED");
+        ui.send("x");
+        ui.wait("切换任务复选框");
+        ui.send("\r");
+        ui.wait("已切换复选框");
+        ui.send("\x13");
+        ui.wait("已保存");
+        assert!(fs::read_to_string(plan).unwrap().contains("[x] CHECK-ME"));
+        ui.send("\x1b");
+        ui.wait("FILES-READY");
+        ui.enter("/open metrics.csv");
+        ui.wait("A2 [CSV]");
+        ui.send("o");
+        ui.wait("升序");
+        ui.send("\x1b[H\x1b[C\r9\r");
+        ui.wait("已更新单元格");
+        ui.send("\x13");
+        ui.wait("已保存");
+        assert_eq!(
+            fs::read_to_string(ui.workspace.join("metrics.csv")).unwrap(),
+            "epoch,loss\n2,20\n1,109\n"
+        );
+        ui.send("\x1b[H\x1b[1;2C\x1b[1;2BP");
+        ui.wait("Vega-Lite · 文本");
+        ui.send("\t");
+        ui.wait("109");
+        ui.send("\x1b");
+        ui.wait("A:epoch");
+        ui.send("@");
+        ui.wait("交接选区");
+        ui.send("\x1b[B\r");
+        ui.wait("原始记录");
+        ui.send("\x1b");
+        ui.wait("FILES-READY");
+        ui.send("\x11");
+        ui.wait_exit();
+        first.assert_calls(1);
+        second.assert_calls(1);
+    }
+}
