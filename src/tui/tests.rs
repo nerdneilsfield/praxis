@@ -10773,3 +10773,82 @@ fn f5_review_fixes_log_and_structured_open_file_click() {
     assert!(doc.text.contains("A2-SRC"));
     assert!(doc.is_dirty());
 }
+
+#[test]
+fn web_search_card_updates_in_place_and_sources_picker_copies_cites_and_opens_workbench() {
+    let mut app = app();
+    app.apply(event(
+        1,
+        "t1",
+        "web_search_started",
+        json!({
+            "call_id": "ws-1",
+            "query": "rust ratatui",
+            "provider_executed": true
+        }),
+    ));
+    assert_eq!(
+        app.cells
+            .iter()
+            .filter(|c| matches!(c, Cell::WebSearch(_)))
+            .count(),
+        1
+    );
+    app.apply(event(
+        2,
+        "t1",
+        "web_search_result",
+        json!({
+            "call_id": "ws-1",
+            "backend": "hosted:web_search",
+            "query": "rust ratatui",
+            "provider_executed": true,
+            "results": [{
+                "backend": "hosted:web_search",
+                "query": "rust ratatui",
+                "title": "Ratatui Docs",
+                "url": "https://ratatui.rs/docs",
+                "snippet": "Terminal UIs"
+            }],
+            "citations": [{
+                "url": "https://example.org/cite",
+                "title": "Example Cite"
+            }]
+        }),
+    ));
+    assert_eq!(
+        app.cells
+            .iter()
+            .filter(|c| matches!(c, Cell::WebSearch(_)))
+            .count(),
+        1
+    );
+    let rendered = app.cells[0]
+        .lines(80, Some(24), Detail::Full, false)
+        .iter()
+        .map(|l| l.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("Ratatui Docs"), "{rendered}");
+    assert!(rendered.contains("https://ratatui.rs/docs"), "{rendered}");
+    assert!(rendered.contains("Example Cite"), "{rendered}");
+
+    // /sources opens picker; Ctrl+Y copies URL; Ctrl+E inserts citation; Enter opens read-only workbench.
+    app.open_sources(None);
+    let copy_eff = app.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+    assert!(
+        matches!(copy_eff.as_slice(), [(_, Effect::Copy(url))] if url == "https://ratatui.rs/docs")
+    );
+    app.key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+    assert!(
+        app.editor
+            .text()
+            .contains("[Ratatui Docs](https://ratatui.rs/docs)")
+    );
+    app.open_sources(None);
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let active_file = app.active_file.expect("sources workbench tab opened");
+    let doc = app.file(active_file).unwrap();
+    assert_eq!(doc.path, "web-sources.md");
+    assert!(doc.text.contains("https://ratatui.rs/docs"));
+}

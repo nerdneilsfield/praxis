@@ -491,6 +491,21 @@ impl FileDoc {
         doc
     }
 
+    pub fn new_readonly_markdown(
+        id: u64,
+        remote: Option<String>,
+        workspace: String,
+        key: String,
+        title: String,
+        content: &str,
+        origin_session: Option<u64>,
+    ) -> Self {
+        let mut doc = Self::new_artifact(id, remote, workspace, key, origin_session);
+        doc.mode = ViewMode::Preview;
+        doc.apply_artifact_read(Some(title), None, content.as_bytes(), false);
+        doc
+    }
+
     pub fn matches_key(&self, remote: &Option<String>, workspace: &str, path: &str) -> bool {
         self.artifact_id.is_none()
             && self.remote == *remote

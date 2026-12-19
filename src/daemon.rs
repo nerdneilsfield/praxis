@@ -5325,6 +5325,15 @@ pub(crate) fn job_stop_op(
 
 const ARTIFACT_MAX_READ_BYTES: usize = 64 * 1024;
 
+pub(crate) fn web_search_list_op(
+    svc: &Service,
+    session_id: &str,
+    before: Option<i64>,
+    limit: usize,
+) -> std::result::Result<(Vec<history::WebSearchRow>, bool, Option<i64>), OpError> {
+    history::list_web_searches(&svc.state, session_id, before, limit).map_err(OpError::classify)
+}
+
 pub(crate) fn artifact_list_op(
     svc: &Service,
     session_id: &str,

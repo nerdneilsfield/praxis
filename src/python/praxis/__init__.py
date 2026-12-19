@@ -27,7 +27,7 @@ import json
 import os
 import socket
 import time
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 
 _OUTSIDE = "praxis 只能在执行中的程序里使用"
 _POLL_SECONDS = 0.05
@@ -731,6 +731,22 @@ class Fetched:
     truncated: bool
 
 
+@dataclass
+class SearchResponse:
+    """web.search 的统一结构化结果。error 非空时可由模型改选其他 backend。"""
+
+    ok: bool
+    backend: str
+    query: str
+    call_id: str
+    results: list = field(default_factory=list)
+    citations: list = field(default_factory=list)
+    provider_executed: bool = False
+    error: str | None = None
+    session_id: str | None = None
+    turn_id: str | None = None
+
+
 class web:
     """网页抓取。请求由宿主发出，不受解释器所在环境的网络限制。"""
 
@@ -743,6 +759,17 @@ class web:
         256 倍，余下丢弃并置 truncated。url 是重定向之后的最终地址。
         """
         return _take(Fetched, await _call("web.fetch", url=url, raw=raw or None))
+
+    @staticmethod
+    async def search(query, *, limit=5, backend=None):
+        """统一搜索接口：优先 MCP/Magpie，其次配置的 Praxis 后端，返回来源 URL 与 citations。
+
+        失败时不抛致命异常，而是返回带 error 的 SearchResponse 供模型改用其他后端。
+        """
+        return _take(
+            SearchResponse,
+            await _call("web.search", query=query, limit=limit, backend=backend),
+        )
 
 
 @dataclass

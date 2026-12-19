@@ -59,6 +59,7 @@ pub enum Command {
     Steer(InboxTarget),
     Redirect(InboxTarget),
     Outline,
+    Sources,
     Rewind,
     Timeline,
     Source(i64),
@@ -514,6 +515,7 @@ pub fn parse(input: &str) -> Result<Command> {
         "/jump" => Ok(Command::Jump(seq("/jump <回复编号>")? as usize)),
         "/rewind" if arg.is_empty() => Ok(Command::Rewind),
         "/outline" if arg.is_empty() => Ok(Command::Outline),
+        "/sources" if arg.is_empty() => Ok(Command::Sources),
         "/queue" if arg.is_empty() => Ok(Command::QueueOpen),
         "/queue" => match parse_inbox_target("/queue [#seq <新内容> | <消息>]")? {
             InboxTarget::Replace { seq, text } => Ok(Command::QueueEdit { seq, text }),
@@ -842,6 +844,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "/outline",
         "按提问或回答搜索并跳转到历史回复 · Ctrl+X o",
         "按时间倒序列出助手回复。输入关键词筛选，PgUp/PgDn 翻页，Enter 跳转，Ctrl+F 分叉，Ctrl+R 重新提问，Esc 关闭。",
+    ),
+    (
+        "/sources",
+        "查看本会话搜索来源与引用",
+        "列出本会话网络搜索的来源标题、URL 与摘录。Enter 在文件工作台打开只读引用视图，Ctrl+Y 复制 URL，Ctrl+E 插入引用到草稿。",
     ),
     (
         "/queue",

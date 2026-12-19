@@ -93,6 +93,8 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 
 网页抓取由宿主直接发出 HTTP 请求：只发 GET，跟随重定向，30 秒超时，只接受 http 和 https。请求不经过解释器所在的进程，所以不受解释器的网络限制。正文最多读取 `[execution].result_bytes` 的 256 倍（默认 4 MiB），余下部分丢弃；`Content-Type` 不是文本类（`text/*`、JSON、XML、JavaScript、YAML）时返回 `invalid`，不做有损解码。HTML 用 htmd 转成 Markdown，正文写入产物存储；返回值里的 `text` 只带前 `[execution].result_bytes` 字节，完整内容用 `output lines <outputId>` 读取，页面被截断或被丢弃时 `truncated` 为真。
 
+统一网络搜索按 `RouteKey`（provider、endpoint、API、model、auth kind）缓存能力，而非只按模型名。`[web].mode` 取 `auto | hosted | mcp | praxis | off`（默认 `auto`）：兼容 Responses 协议且能力未被标为 `Unsupported` 时声明 Provider Hosted `web_search`（失败即按该 route 缓存 `Unsupported`，不在同一请求内静默替换工具集重放），Provider 执行的调用标记 `provider_executed=true` 且不进入本地 runtime；其余情况通过宿主 `web.search` 按 MCP/Magpie -> Praxis 配置后端（`serper`、`tavily`、`brave` 或自定义 HTTP endpoint）执行，密钥经 `web.api_key_env` 读取并受 `env_references` 保护。`web.mode="off"` 拒绝 `backend` 覆盖。结构化结果与引用持久化为 `web_search_started`、`web_search_call`、`web_search_result`、`web_search_finished` 与 `web_search_failed`。
+
 `PRAXIS_HOST` 只提供回连通道，不改变 CLI 命令解析，回合内运行 `praxis exec` 与在终端中含义相同，见 [CLI 宿主命令](cli.md#宿主命令)；sandbox 开启时这类命令连不上 Daemon，见下文“Sandbox 与越权”。模型启动的程序继承会话和回合引用，外部终端仍显式指定会话。
 
 `output lines` 遇到日志末尾尚无换行符的一段时，若写入方仍在写，这一段暂不返回，`nextOffset` 停在它之前，`eof` 为 `true` 表示已读到当前完整末尾；写入方结束后，这一段作为最后一行返回。本次执行的日志在执行返回前视作仍在写，`process start` 的日志在其首进程退出前视作仍在写，其余产物均已写完。

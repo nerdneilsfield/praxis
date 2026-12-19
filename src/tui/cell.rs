@@ -104,6 +104,8 @@ pub enum Cell {
         body: String,
         actions: Vec<String>,
     },
+    /// Structured web search progress, results, and citations.
+    WebSearch(crate::web_search::WebSearchEvent),
 }
 
 /// An execution that has finished.
@@ -149,6 +151,118 @@ impl Change {
             })
             .collect()
     }
+}
+
+fn web_search_lines(
+    event: &crate::web_search::WebSearchEvent,
+    width: u16,
+    detail: Detail,
+) -> Vec<Line<'static>> {
+    let clean = |s: &str| s.replace(['\r', '\n', '\x1b'], " ");
+    let query = clean(event.query.trim());
+    let title = if query.is_empty() {
+        format!("搜索 · {}", clean(&event.backend))
+    } else {
+        format!("搜索 · {} · \"{query}\"", clean(&event.backend))
+    };
+    let mut head = vec![Span::styled(
+        title,
+        theme::accent().add_modifier(Modifier::BOLD),
+    )];
+    if event.provider_executed {
+        head.push(Span::styled("  Provider", theme::muted()));
+    }
+    let status = if let Some(err) = event.error.as_deref() {
+        Span::styled(
+            format!("  失败: {}", clean(err)),
+            theme::fg(theme::palette().error),
+        )
+    } else if event.backend == "searching" {
+        Span::styled("  进行中…", theme::muted())
+    } else {
+        Span::styled(format!("  {} 条结果", event.results.len()), theme::muted())
+    };
+    head.push(status);
+    let mut lines = vec![Line::from(head)];
+    let limit = match detail {
+        Detail::Summary => 3,
+        Detail::Folded => 5,
+        Detail::Light => 8,
+        Detail::Full => event.results.len(),
+    };
+    let max_width = usize::from(width.saturating_sub(BAR_WIDTH));
+    for (idx, item) in event.results.iter().take(limit).enumerate() {
+        let mut label = format!("{}. {}", idx + 1, clean(&item.title));
+        if let Some(date) = item.published_at.as_deref().filter(|s| !s.is_empty()) {
+            label.push_str(&format!(" ({})", clean(date)));
+        }
+        lines.push(Line::styled(
+            label,
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+        lines.push(Line::styled(
+            format!("   {}", clean(&item.url)),
+            theme::accent(),
+        ));
+        if detail != Detail::Summary && !item.snippet.trim().is_empty() {
+            let mut snippet = clean(item.snippet.trim());
+            if detail != Detail::Full && snippet.width() > max_width.saturating_sub(3) {
+                let mut shortened = String::new();
+                for ch in snippet.chars() {
+                    if shortened.width() + ch.to_string().width() + 1 > max_width.saturating_sub(3)
+                    {
+                        break;
+                    }
+                    shortened.push(ch);
+                }
+                shortened.push('…');
+                snippet = shortened;
+            }
+            lines.push(Line::styled(format!("   {snippet}"), theme::muted()));
+        }
+    }
+    if event.results.len() > limit {
+        lines.push(omitted(event.results.len() - limit));
+    }
+    let extra_cites: Vec<_> = event
+        .citations
+        .iter()
+        .filter(|cite| !event.results.iter().any(|r| r.url == cite.url))
+        .collect();
+    if !extra_cites.is_empty() {
+        lines.push(Line::styled(
+            format!(
+                "引用 ({}): {}",
+                extra_cites.len(),
+                extra_cites
+                    .iter()
+                    .take(if detail == Detail::Full {
+                        extra_cites.len()
+                    } else {
+                        3
+                    })
+                    .map(|c| match c.title.as_deref().filter(|s| !s.is_empty()) {
+                        Some(t) => format!("{} ({})", clean(t), clean(&c.url)),
+                        None => clean(&c.url),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            ),
+            theme::muted(),
+        ));
+    }
+    if !event.results.is_empty() || !event.citations.is_empty() {
+        lines.push(Line::styled(
+            "点击或 /sources 查看、复制、引用",
+            theme::muted(),
+        ));
+    }
+    let color = if event.error.is_some() {
+        theme::palette().error
+    } else {
+        theme::palette().accent
+    };
+    separated(card(lines, color))
 }
 
 fn changes(files: &[Change], width: u16, detail: Detail) -> Vec<Line<'static>> {
@@ -637,6 +751,7 @@ impl Cell {
                 ));
                 separated(card(lines, theme::palette().accent))
             }
+            Self::WebSearch(event) => web_search_lines(event, width, detail),
             Self::Panel {
                 revision,
                 title,

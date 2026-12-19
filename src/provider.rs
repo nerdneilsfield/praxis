@@ -82,6 +82,10 @@ pub struct ProviderResponse {
     pub model: Option<String>,
     /// Actual pricing of the model that answered.
     pub pricing: Option<crate::config::ModelPrices>,
+    /// Provider-executed hosted web searches captured from this response.
+    pub web_searches: Vec<crate::web_search::WebSearchEvent>,
+    /// Structured URL citations captured from this response.
+    pub citations: Vec<crate::web_search::WebCitation>,
 }
 
 impl From<Vec<Value>> for ProviderResponse {

@@ -771,6 +771,7 @@ pub enum PickerKind {
     FileCheckboxes,
     TableActions,
     FileHandoff,
+    Sources,
 }
 
 #[derive(Clone)]
@@ -1331,6 +1332,7 @@ impl Popup {
                         | PickerKind::FileCheckboxes
                         | PickerKind::TableActions
                         | PickerKind::FileHandoff
+                        | PickerKind::Sources
                 )
             }
             Self::Confirm(_)

@@ -1993,6 +1993,38 @@ pub struct ArtifactInfo {
     pub created_at: Option<i64>,
 }
 
+/// Parameters for `session/webSearches`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionWebSearchesParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub before: Option<i64>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub caller: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// One persisted search record returned by `session/webSearches`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct WebSearchRecord {
+    pub seq: i64,
+    pub at: String,
+    pub ok: bool,
+    pub event: crate::web_search::WebSearchEvent,
+}
+
+/// Paginated result for `session/webSearches`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionWebSearchesResult {
+    pub items: Vec<WebSearchRecord>,
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before: Option<i64>,
+}
+
 /// Parameters for `artifacts/list`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ArtifactsListParams {

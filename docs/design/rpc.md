@@ -33,7 +33,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 对话、工作区、配置、事件查询与会话管理方法接受可选的 `origin` 并按 [Bridge 信任模型](bridge.md#信任模型) 校验（`check_origin` / `authorize_session`）：
 
 - 一律调用 `reject_remote` 拒绝远程 `origin` 的方法：`daemon/stop`、`workspace/trust`（传入 `set` 时）、`session/markRead`、`schedule/runs`、`session/export`、`session/importPreview`、`session/import`。此外 `jobs/start` 对任何远程 `origin` 直接返回 `denied`，`workspace/complete` 对远程 `origin` 禁止绝对路径，`session/peerHistory` 对远程 `origin` 仅允许 `calls=true` 且不含 `full`、`diff`、`view` 的预览查询。
-- 拒绝远程 `origin` 同时传入 `caller`（`reject_remote_caller`）的方法：`schedule/add`、`schedule/list`、`schedule/remove`、`jobs/list`、`jobs/get`、`jobs/read`、`jobs/stop`、`artifacts/list`、`artifacts/get`、`artifacts/read`、`ui/panels`。
+- 拒绝远程 `origin` 同时传入 `caller`（`reject_remote_caller`）的方法：`schedule/add`、`schedule/list`、`schedule/remove`、`jobs/list`、`jobs/get`、`jobs/read`、`jobs/stop`、`artifacts/list`、`artifacts/get`、`artifacts/read`、`session/webSearches`、`ui/panels`。
 - `daemon/status` 与 `daemon/logs` 需要 `read` 权限；`daemon/status` 带 `origin` 时会话、计数与用量只覆盖已放行项目。
 - `session/revert` 与 `session/discard` 需要 `control` 权限；`session/fork` 需要 `message` 权限（指定 `turn_id` 时还需 `read`）；`auth/status` 需要 `read` 权限。
 - 带 `origin` 的请求一律使用 Daemon 启动时的配置，传入 `config`、`base_url`、`env` 或 `state_dir_cli` 返回 `denied`；`models/list`、`config/show`、`skills/list`、`mcp/list`、`doctor/run` 带 `origin` 时必须传入已放行的 `workspace`（省略返回 `invalid`，未放行返回 `denied`）。远程请求的拒绝信息不含路径，路径不存在与未放行返回同一个 `denied`。
@@ -97,6 +97,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `artifacts/list` | `session_id`、`turn_id?`、`caller?`、`origin?` | `{artifacts: [ArtifactInfo]}`（仅元数据：`id`、`session_id`、`turn_id?`、`name?`、`mime?`、`size`、`sha256?`、`created_at?`）；远程需 `read` 且禁传 `caller` |
 | `artifacts/get` | `ref`、`session_id?`、`caller?`、`origin?` | `ArtifactInfo`（仅元数据）；远程需 `read` 且禁传 `caller`，跨会话 ID 歧义时远程返回 `invalid` 且不泄漏候选会话 ID |
 | `artifacts/read` | `ref`、`session_id?`、`offset?`、`limit?`（默认与上限 64 KiB）、`caller?`、`origin?` | `{id, session_id, name?, mime?, size, sha256?, data, nextOffset, eof, capped}`，`data` 为 base64 原始字节；远程需 `read` 且禁传 `caller` |
+| `session/webSearches` | `session_id`、`before?`、`limit?`（默认 20、上限 100）、`caller?`、`origin?` | `{items: [{seq, at, ok, event: WebSearchEvent}], has_more, next_before?}`（按 `seq` 降序分页读取 `web_search_result`/`web_search_failed`）；远程需 `read` 且禁传 `caller` |
 | `ui/panels` | `session_id`、`caller?`、`origin?` | `{panels: [{id, session_id, turn_id, key?, title, body, actions: [{name, label, kind?}], revision, updated_at}]}`（按首次出现顺序返回每块面板 `id` 的最新持久化状态）；远程需 `read` 且禁传 `caller` |
 | `session/worktreeRemove` | `session_id`、`force?`、`origin?` | `{}`，需 `control`。有活动回合或撤销，或有 `starting`/`running` 持久作业占用该 worktree（`cwd` 在其根目录下）时返回 `busy`；有未提交改动或未合并提交时须 `force=true` 否则返回 `invalid`；删除后保留分支、会话保持只读可查 |
 | `session/peers` | `session_id` | `{sessions: [...]}`；`deny_unknown_fields`，无 `origin` |
