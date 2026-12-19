@@ -10137,3 +10137,233 @@ fn f4e_json_mermaid_svg_image_diff_log_and_f4d_fixes() {
     assert!(!app.file(lid).unwrap().is_dirty());
     assert_eq!(app.file(lid).unwrap().current_bytes(), log_raw);
 }
+
+#[test]
+fn f5a_handoff_citation_btw_draft_and_unsaved_oversized_guard() {
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    let t0 = app.id;
+    app.find(t0).unwrap().session = Some("s1".into());
+    app.find(t0).unwrap().editor.set("原有草稿");
+
+    // 1. Filtered + sorted CSV with non-continuous original records `[4, 2]` (hiding row 3 `r2`).
+    let raw = "id,grp,score\nr1,keep,10\nr2,drop,99\nr3,keep,30\n";
+    let eff = app.open_file("data/metrics.csv");
+    let (fid, req) = match eff.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        fid,
+        req.epoch,
+        req.base_edit_gen,
+        Ok((
+            "data/metrics.csv".into(),
+            "rev1234567890".into(),
+            raw.as_bytes().to_vec(),
+        )),
+    );
+    app.file_mut(fid)
+        .unwrap()
+        .table_set_filter("grp=keep".into());
+    app.file_mut(fid).unwrap().table.as_mut().unwrap().cursor.1 = 2;
+    app.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE)); // desc: r3(raw=3,row=4), r1(raw=1,row=2)
+    app.key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+    app.key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+    app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+
+    let (cite, ref_only) = app.file(fid).unwrap().handoff_citation().unwrap();
+    assert!(!ref_only);
+    assert!(cite.contains("data/metrics.csv"), "{cite}");
+    assert!(cite.contains("rev rev12345"), "{cite}");
+    assert!(cite.contains("原始记录 [4,2]"), "{cite}");
+    assert!(cite.contains("A:id, B:grp, C:score"), "{cite}");
+    assert!(cite.contains("r3\tkeep\t30\nr1\tkeep\t10"), "{cite}");
+    assert!(!cite.contains("r2"), "hidden row must not leak:\n{cite}");
+
+    // Hand off to current session input: keeps original draft, emits NO send effects.
+    let e1 = app.key(KeyEvent::new(KeyCode::Char('@'), KeyModifiers::NONE));
+    assert!(e1.is_empty());
+    let e2 = app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(e2.is_empty(), "handoff must never auto-submit");
+    assert!(app.active_file.is_none());
+    let draft = app.find(t0).unwrap().editor.text().to_owned();
+    assert!(draft.starts_with("原有草稿\n\n"), "{draft}");
+    assert!(draft.contains("原始记录 [4,2]"), "{draft}");
+
+    // Hand off to BTW: preserves existing BTW draft, opens overlay, emits NO send effects.
+    let mut btw_ed = super::editor::Editor::new();
+    btw_ed.set("BTW草稿");
+    app.find(t0).unwrap().btw.draft = Some(btw_ed.snapshot());
+    app.active_file = Some(fid);
+    app.key(KeyEvent::new(KeyCode::Char('@'), KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    let e_btw = app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(e_btw.is_empty(), "BTW handoff must never auto-submit");
+    match app.find(t0).unwrap().popups.last() {
+        Some(super::popup::Popup::Btw(view)) => {
+            let txt = view.editor.text();
+            assert!(txt.starts_with("BTW草稿\n\n"), "{txt}");
+            assert!(txt.contains("原始记录 [4,2]"), "{txt}");
+        }
+        _ => panic!("expected BTW popup"),
+    }
+    app.find(t0).unwrap().close_btw();
+
+    // Hand off to new Agent (`new_py`): opens new tab, pre-fills Python task, leaves tab 0 untouched.
+    app.active_file = Some(fid);
+    app.key(KeyEvent::new(KeyCode::Char('@'), KeyModifiers::NONE));
+    for _ in 0..4 {
+        app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    }
+    let e_new = app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(e_new.is_empty(), "new Agent handoff must never auto-submit");
+    assert_eq!(app.tabs().len(), 2);
+    assert!(app.tabs()[1].editor.text().contains("Python 脚本"));
+    assert!(app.tabs()[1].editor.text().contains("原始记录 [4,2]"));
+    assert!(app.tabs()[0].editor.text().starts_with("原有草稿"));
+
+    // 2. Oversized saved text emits location-only reference; dirty oversized text is rejected!
+    let eff_big = app.open_file("notes.md");
+    let (nid, nreq) = match eff_big.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    let big_line = format!("{}\n", "x".repeat(3000));
+    app.finish_file_read(
+        nid,
+        nreq.epoch,
+        nreq.base_edit_gen,
+        Ok(("notes.md".into(), "nb1".into(), big_line.into_bytes())),
+    );
+    let (big_cite, big_ref_only) = app.file(nid).unwrap().handoff_citation().unwrap();
+    assert!(big_ref_only);
+    assert!(
+        big_cite.contains("notes.md") && big_cite.contains("L1-L1"),
+        "{big_cite}"
+    );
+    assert!(!big_cite.contains("xxx"), "oversized text must not inline");
+
+    // Mutate buffer so it is dirty: oversized handoff MUST refuse to silently cite stale disk.
+    app.file_mut(nid).unwrap().enter_edit().unwrap();
+    app.file_mut(nid).unwrap().paste_edit("dirty");
+    assert!(app.file(nid).unwrap().is_dirty());
+    assert!(app.file(nid).unwrap().handoff_citation().is_err());
+}
+
+#[test]
+fn f4e_review_fixes_svg_key_image_zoom_and_json_paths() {
+    // 1. P2: Two different SVG files both with content_rev=1 must produce distinct cache keys.
+    let k1 = super::files::svg_cache_key(r#"<svg><circle r="1"/></svg>"#, false);
+    let k2 = super::files::svg_cache_key(r#"<svg><rect width="2" height="2"/></svg>"#, false);
+    let k1_light = super::files::svg_cache_key(r#"<svg><circle r="1"/></svg>"#, true);
+    assert_ne!(k1, k2);
+    assert_ne!(k1, k1_light);
+
+    // 2. P2: Zoom helper scales both width and height consistently for `-`, `0`, and `+`.
+    let mut pics = super::pictures::Pictures::new();
+    pics.viewport_rows = 24;
+    let img_ref = crate::images::ImageRef {
+        sha256: "z1".into(),
+        mime: "image/png".into(),
+        width: 4000,
+        height: 2000,
+        name: Some("z.png".into()),
+    };
+    let (w1, h1) = super::files::standalone_image_size(&pics, &img_ref, 60, 1.0);
+    let (w_down, h_down) = super::files::standalone_image_size(&pics, &img_ref, 60, 0.5);
+    let (w_up, h_up) = super::files::standalone_image_size(&pics, &img_ref, 60, 1.5);
+    assert!(w_down < w1 && h_down < h1, "{w_down}x{h_down} vs {w1}x{h1}");
+    assert!(h_up > h1 && w_up >= w1, "{w_up}x{h_up} vs {w1}x{h1}");
+
+    // 3. P2: JSON outline sets source_line=0 (no bogus first-match/line-1 jump), jumps on tree by path,
+    //    and explicitly displays truncation when exceeding 512 paths.
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    let mut term = Terminal::new(TestBackend::new(80, 16)).unwrap();
+    let eff = app.open_file("dup.json");
+    let (jid, jreq) = match eff.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    let mut a_obj = String::new();
+    for i in 0..20 {
+        a_obj.push_str(&format!("    \"p{i}\": {i},\n"));
+    }
+    let dup_json = format!(
+        "{{\n  \"a\": {{\n{a_obj}    \"id\": 1\n  }},\n  \"b\": {{\n    \"id\": 2\n  }}\n}}\n"
+    );
+    app.finish_file_read(
+        jid,
+        jreq.epoch,
+        jreq.base_edit_gen,
+        Ok(("dup.json".into(), "d1".into(), dup_json.as_bytes().to_vec())),
+    );
+    let b_id = app
+        .file(jid)
+        .unwrap()
+        .outline
+        .iter()
+        .find(|h| h.anchor == "$.b.id")
+        .unwrap()
+        .clone();
+    assert_eq!(b_id.source_line, 0, "must not fabricate duplicate-key line");
+    // Even from Source mode, picking `$.b.id` switches back to tree view on exact path.
+    app.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+    assert_eq!(app.file(jid).unwrap().mode, super::files::ViewMode::Source);
+    app.file_mut(jid)
+        .unwrap()
+        .jump_to_heading(b_id.source_line, Some(b_id.anchor.clone()));
+    assert_eq!(app.file(jid).unwrap().mode, super::files::ViewMode::Preview);
+    term.draw(|f| view::fullscreen(&mut app, f)).unwrap();
+    assert!(app.file(jid).unwrap().scroll > 0);
+    let buf = term.backend().buffer();
+    let jumped: String = (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(jumped.contains("id: 2"), "{jumped}");
+
+    // 512-path truncation notice shown explicitly.
+    let mut many = serde_json::Map::new();
+    for i in 0..600 {
+        many.insert(format!("k{i}"), serde_json::Value::Number(i.into()));
+    }
+    let big_json = serde_json::to_vec(&serde_json::Value::Object(many)).unwrap();
+    let eff2 = app.open_file("many.json");
+    let (mid, mreq) = match eff2.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        mid,
+        mreq.epoch,
+        mreq.base_edit_gen,
+        Ok(("many.json".into(), "m1".into(), big_json)),
+    );
+    app.file_mut(mid).unwrap().scroll = usize::MAX;
+    term.draw(|f| view::fullscreen(&mut app, f)).unwrap();
+    let screen = {
+        let buf = term.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                let mut row = String::new();
+                let mut x = 0;
+                while x < buf.area.width {
+                    let sym = buf[(x, y)].symbol();
+                    row.push_str(sym);
+                    x += unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+                }
+                row
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(screen.contains("已截断（仅显示前 512 条路径"), "{screen}");
+}

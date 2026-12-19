@@ -3503,7 +3503,8 @@ impl Tab {
             PickerKind::FileOutline
             | PickerKind::FileLinks
             | PickerKind::FileCheckboxes
-            | PickerKind::TableActions => Vec::new(),
+            | PickerKind::TableActions
+            | PickerKind::FileHandoff => Vec::new(),
             PickerKind::Permissions => {
                 if id == "auto" {
                     let edit = PermissionsEdit::new(&self.effective_permissions());

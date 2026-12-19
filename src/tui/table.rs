@@ -73,6 +73,7 @@ pub enum TableAction {
     ChartBar,
     ChartScatter,
     ChartHistogram,
+    HandoffSelection,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +117,11 @@ impl TableAction {
         (Self::ChartBar, "chart_bar", "选区绘制柱状图"),
         (Self::ChartScatter, "chart_scatter", "选区绘制散点图"),
         (Self::ChartHistogram, "chart_hist", "当前列/选区绘制直方图"),
+        (
+            Self::HandoffSelection,
+            "handoff",
+            "将选区交给输入/BTW/新 Agent (@)",
+        ),
     ];
 
     pub fn from_id(id: &str) -> Option<Self> {
@@ -1073,7 +1079,8 @@ impl TableData {
             | TableAction::ChartLine
             | TableAction::ChartBar
             | TableAction::ChartScatter
-            | TableAction::ChartHistogram => {
+            | TableAction::ChartHistogram
+            | TableAction::HandoffSelection => {
                 return Ok(None);
             }
             TableAction::InsertRowBelow => {

@@ -770,6 +770,7 @@ pub enum PickerKind {
     FileLinks,
     FileCheckboxes,
     TableActions,
+    FileHandoff,
 }
 
 #[derive(Clone)]

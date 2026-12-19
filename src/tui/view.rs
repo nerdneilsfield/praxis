@@ -1846,7 +1846,7 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
     let area = frame.area();
     let file_popup_open = matches!(
         app.popups.last(),
-        Some(Popup::Picker(p)) if matches!(p.kind, PickerKind::FileOutline | PickerKind::FileLinks | PickerKind::FileCheckboxes | PickerKind::TableActions)
+        Some(Popup::Picker(p)) if matches!(p.kind, PickerKind::FileOutline | PickerKind::FileLinks | PickerKind::FileCheckboxes | PickerKind::TableActions | PickerKind::FileHandoff)
     ) || matches!(
         app.popups.last(),
         Some(Popup::Pager(p)) if matches!(p.source, PagerSource::Diagrams { .. })

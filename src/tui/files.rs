@@ -1052,6 +1052,7 @@ impl FileDoc {
                 | table::TableAction::ChartBar
                 | table::TableAction::ChartScatter
                 | table::TableAction::ChartHistogram
+                | table::TableAction::HandoffSelection
         );
         if self.artifact_id.is_some() && !view_only {
             return Err("归档产物为只读，不能编辑".into());
@@ -1496,6 +1497,14 @@ impl FileDoc {
     pub fn jump_to_heading(&mut self, source_line: usize, anchor: Option<String>) {
         self.jump_stack.push(self.scroll);
         self.pending_anchor_offset = 0;
+        if source_line == 0 && is_json(&self.path) {
+            if self.mode == ViewMode::Source {
+                self.mode = ViewMode::Preview;
+                self.preview_cache = None;
+            }
+            self.pending_anchor = anchor;
+            return;
+        }
         if self.mode == ViewMode::Preview {
             if let Some(anchor) = anchor {
                 self.pending_anchor = Some(anchor);
@@ -1849,6 +1858,122 @@ fn slice_columns(text: &str, left: usize, max_width: usize) -> String {
     out
 }
 
+pub const MAX_INLINE_HANDOFF_BYTES: usize = 2048;
+
+impl FileDoc {
+    /// Build a structured F5 citation for the active selection/viewport.
+    /// Small selections attach content inline; oversized selections only reference
+    /// saved disk coordinates, and dirty oversized selections refuse to cite stale disk.
+    pub fn handoff_citation(&self) -> Result<(String, bool), &'static str> {
+        let rev_label = if self.is_dirty() {
+            format!(
+                "rev {}（未保存本地缓冲）",
+                self.revision
+                    .as_deref()
+                    .map(|r| &r[..r.len().min(8)])
+                    .unwrap_or("无")
+            )
+        } else {
+            format!(
+                "rev {}",
+                self.revision
+                    .as_deref()
+                    .map(|r| &r[..r.len().min(8)])
+                    .unwrap_or("无")
+            )
+        };
+        let path_label = match &self.artifact_id {
+            Some(id) => format!("artifact:{id} ({})", self.path),
+            None => self.path.clone(),
+        };
+        if self.mode == ViewMode::Table
+            && let Some(table) = &self.table
+        {
+            let raw_rows = table.selected_raw_rows();
+            if raw_rows.is_empty() {
+                return Err("当前无可见记录可引用");
+            }
+            let (c0, c1) = table.selection_col_range();
+            let row_ids: String = raw_rows
+                .iter()
+                .map(|r| (r + 1).to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let cols_desc: String = (c0..=c1)
+                .map(|c| {
+                    let letter = table::col_label(c);
+                    if table.has_header && !table.rows.is_empty() {
+                        let h = table.value_at(0, c);
+                        if !h.is_empty() {
+                            return format!("{letter}:{h}");
+                        }
+                    }
+                    letter
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let snippet = table.copy_selection_tsv().unwrap_or_default();
+            if snippet.len() <= MAX_INLINE_HANDOFF_BYTES {
+                return Ok((
+                    format!(
+                        "[引用 {path_label} · {rev_label} · 原始记录 [{row_ids}] · 列 {cols_desc}]\n```tsv\n{snippet}\n```"
+                    ),
+                    false,
+                ));
+            }
+            if self.is_dirty() {
+                return Err("选区超出内联预算且存在未保存修改，请先 Ctrl+S 保存或缩小选区");
+            }
+            return Ok((
+                format!(
+                    "[引用 {path_label} · {rev_label} · 原始记录 [{row_ids}] · 列 {cols_desc}（已超出内联预算，请从磁盘按上述记录与列读取）]"
+                ),
+                true,
+            ));
+        }
+        if is_image(&self.path) {
+            let meta = self
+                .image_meta
+                .as_ref()
+                .map(|(w, h, b, f)| format!("{f} {w}×{h} px · {b} B"))
+                .unwrap_or_else(|| "图片".into());
+            return Ok((format!("[引用 {path_label} · {rev_label} · {meta}]"), false));
+        }
+        let total = self.line_count.max(1);
+        let start = if self.editing {
+            self.editor_cursor().0 + 1
+        } else {
+            self.highlight_line
+                .unwrap_or_else(|| self.scroll.saturating_add(1))
+        }
+        .clamp(1, total);
+        let span = self.viewport_rows.clamp(1, 20);
+        let end = (start + span - 1).min(total);
+        let snippet = self
+            .text
+            .lines()
+            .skip(start - 1)
+            .take(end - start + 1)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if snippet.len() <= MAX_INLINE_HANDOFF_BYTES {
+            return Ok((
+                format!("[引用 {path_label} · {rev_label} · L{start}-L{end}]\n```\n{snippet}\n```"),
+                false,
+            ));
+        }
+        if self.is_dirty() {
+            return Err("选区超出内联预算且存在未保存修改，请先 Ctrl+S 保存或缩小选区");
+        }
+        Ok((
+            format!(
+                "[引用 {path_label} · {rev_label} · L{start}-L{end}（已超出内联预算，请从磁盘按行号读取）]"
+            ),
+            true,
+        ))
+    }
+}
+
 pub fn cite_text(doc: &FileDoc) -> String {
     if let Some(id) = &doc.artifact_id {
         format!("@artifact:{id}")
@@ -2062,6 +2187,31 @@ fn map_source_line_to_preview(
     Some(prev_ren + (source_line.saturating_sub(prev_src) * ren_span) / src_span)
 }
 
+pub(super) fn svg_cache_key(source: &str, light: bool) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "svg:{}:{:x}",
+        usize::from(light),
+        Sha256::digest(source.as_bytes())
+    )
+}
+
+pub(super) fn standalone_image_size(
+    pics: &Pictures,
+    image: &ImageRef,
+    base_cols: u16,
+    zoom: f32,
+) -> (u16, u16) {
+    let (base_w, base_h) = pics.inline_rich(image, base_cols);
+    if base_w == 0 || base_h == 0 {
+        return (0, 0);
+    }
+    let max_h = pics.viewport_rows.max(1).saturating_mul(4);
+    let w = ((f32::from(base_w) * zoom).round() as u16).clamp(2, base_cols.max(2));
+    let h = ((f32::from(base_h) * zoom).round() as u16).clamp(1, max_h);
+    (w, h)
+}
+
 fn build_json_tree(
     source: &str,
 ) -> (
@@ -2084,30 +2234,16 @@ fn build_json_tree(
         outline: Vec<markdown::Heading>,
         lines: Vec<Line<'static>>,
         heading_rows: Vec<Option<usize>>,
+        truncated: bool,
     }
 
-    fn find_key_line(source: &str, key: &str) -> usize {
-        let needle = format!("\"{key}\"");
-        source
-            .lines()
-            .position(|l| l.contains(&needle))
-            .map_or(1, |i| i + 1)
-    }
-
-    fn walk(
-        source: &str,
-        val: &serde_json::Value,
-        path: String,
-        label: &str,
-        depth: usize,
-        acc: &mut Acc,
-    ) {
+    fn walk(val: &serde_json::Value, path: String, label: &str, depth: usize, acc: &mut Acc) {
         if acc.lines.len() >= MAX_JSON_PATHS {
+            acc.truncated = true;
             return;
         }
         let indent = "  ".repeat(depth);
         let row = acc.lines.len();
-        let src_line = find_key_line(source, label);
         match val {
             serde_json::Value::Object(map) => {
                 acc.lines.push(Line::from(vec![
@@ -2121,12 +2257,13 @@ fn build_json_tree(
                     level: (depth + 1).min(6) as u8,
                     anchor: path.clone(),
                     text: format!("{path} {{{}}}", map.len()),
-                    source_line: src_line,
+                    // `serde_json::Value` drops line spans; keep 0 so outline jumps by tree path.
+                    source_line: 0,
                 });
                 acc.heading_rows.push(Some(row));
                 for (k, v) in map {
                     let child_path = format!("{path}.{k}");
-                    walk(source, v, child_path, k, depth + 1, acc);
+                    walk(v, child_path, k, depth + 1, acc);
                 }
             }
             serde_json::Value::Array(arr) => {
@@ -2141,13 +2278,13 @@ fn build_json_tree(
                     level: (depth + 1).min(6) as u8,
                     anchor: path.clone(),
                     text: format!("{path} [{}]", arr.len()),
-                    source_line: src_line,
+                    source_line: 0,
                 });
                 acc.heading_rows.push(Some(row));
                 for (idx, v) in arr.iter().enumerate() {
                     let child_path = format!("{path}[{idx}]");
                     let child_label = format!("[{idx}]");
-                    walk(source, v, child_path, &child_label, depth + 1, acc);
+                    walk(v, child_path, &child_label, depth + 1, acc);
                 }
             }
             other => {
@@ -2163,7 +2300,7 @@ fn build_json_tree(
                     level: (depth + 1).min(6) as u8,
                     anchor: path.clone(),
                     text: format!("{path} = {preview}"),
-                    source_line: src_line,
+                    source_line: 0,
                 });
                 acc.heading_rows.push(Some(row));
             }
@@ -2174,8 +2311,15 @@ fn build_json_tree(
         outline: Vec::new(),
         lines: Vec::new(),
         heading_rows: Vec::new(),
+        truncated: false,
     };
-    walk(source, &val, "$".into(), "$", 0, &mut acc);
+    walk(&val, "$".into(), "$", 0, &mut acc);
+    if acc.truncated {
+        acc.lines.push(Line::styled(
+            format!("… 已截断（仅显示前 {MAX_JSON_PATHS} 条路径，按 p 切换源码查看完整内容）"),
+            theme::muted(),
+        ));
+    }
     (acc.outline, acc.lines, acc.heading_rows)
 }
 
@@ -2212,7 +2356,7 @@ fn build_preview_cache(
     }
     if is_svg(&doc.path) {
         let slot_cols = width.saturating_sub(3);
-        let svg_key = format!("svg:{}:{}", doc.content_rev, usize::from(theme::is_light()));
+        let svg_key = svg_cache_key(&doc.text, theme::is_light());
         if let Some(pics) = pics
             && pics.supports_rich_images()
             && let Some(img_ref) = pics.rich_image(&svg_key)
@@ -2282,9 +2426,8 @@ fn build_preview_cache(
             && pics.supports_rich_images()
             && pics.has_rich_image(&img_ref.sha256)
         {
-            let scaled_cols =
-                ((f32::from(slot_cols) * doc.image_zoom).round() as u16).clamp(4, slot_cols.max(4));
-            let n = usize::from(pics.inline_rich(&img_ref, scaled_cols).1.max(1));
+            let (_, n) = standalone_image_size(pics, &img_ref, slot_cols, doc.image_zoom);
+            let n = usize::from(n.max(1));
             let row = lines.len();
             lines.extend((0..n).map(|_| Line::raw("")));
             return PreviewCache {
@@ -2716,8 +2859,7 @@ fn draw_inner(
                     pics.insert_rich(sha, Some((img_ref, img)));
                 }
                 if is_svg(&doc.path) && pics.supports_rich_images() {
-                    let svg_key =
-                        format!("svg:{}:{}", doc.content_rev, usize::from(theme::is_light()));
+                    let svg_key = svg_cache_key(&doc.text, theme::is_light());
                     if pics.rich_image(&svg_key).is_none()
                         && let Ok((png, w, h)) = super::vector_diagram::rasterize_svg(
                             &doc.text,
@@ -2845,7 +2987,11 @@ fn draw_inner(
                         if !pics.has_rich_image(&image.sha256) {
                             continue;
                         }
-                        let size = pics.inline_rich(image, cols);
+                        let size = if is_image(&doc.path) {
+                            standalone_image_size(pics, image, cols, doc.image_zoom)
+                        } else {
+                            pics.inline_rich(image, cols)
+                        };
                         let first = (*start).max(top);
                         let last = (*start + usize::from(size.1)).min(bottom);
                         if first >= last {
@@ -2890,7 +3036,7 @@ fn draw_inner(
             } else if doc.artifact_id.is_some() {
                 "只读表格 · m 菜单 · f 筛选 · o 排序 · t 统计 · P 绘图 · E 导出 · p 源码"
             } else {
-                "Esc 返回 · m 菜单 · Enter 改格 · f 筛选 · o 排序 · t 统计 · P 绘图 · E 导出 · p 源码"
+                "Esc 返回 · m 菜单 · Enter 改格 · f 筛选 · o 排序 · P 绘图 · @ 引用 · p 源码"
             }
         } else if doc.editing {
             if is_markdown(&doc.path) && body.width >= LIVE_SPLIT_MIN_WIDTH {

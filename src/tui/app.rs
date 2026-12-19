@@ -626,6 +626,7 @@ impl App {
                             | PickerKind::FileLinks
                             | PickerKind::FileCheckboxes
                             | PickerKind::TableActions
+                            | PickerKind::FileHandoff
                     )
             )
         });
@@ -988,6 +989,10 @@ impl App {
                 self.open_table_chart(fid, super::table::ChartKind::Histogram);
                 return;
             }
+            super::table::TableAction::HandoffSelection => {
+                self.open_file_handoff();
+                return;
+            }
             _ => {}
         }
         if let Some(doc) = self.focused_file_mut() {
@@ -1012,6 +1017,124 @@ impl App {
                 }
                 Err(err) => self.hint = Some(err),
             }
+        }
+    }
+
+    fn open_file_handoff(&mut self) {
+        if self.standalone {
+            self.hint = Some("独立文件视图没有会话可交接".into());
+            return;
+        }
+        let Some(fid) = self.active_file else {
+            return;
+        };
+        let Some(doc) = self.file(fid) else {
+            return;
+        };
+        if let Err(msg) = doc.handoff_citation() {
+            self.hint = Some(msg.into());
+            return;
+        }
+        let rows = vec![
+            PickerRow {
+                id: "input".into(),
+                search: "input draft 当前 会话 草稿".into(),
+                group: None,
+                line: ratatui::text::Line::raw("插入当前会话输入框（保留草稿，手动提交）"),
+            },
+            PickerRow {
+                id: "btw".into(),
+                search: "btw side 旁路".into(),
+                group: None,
+                line: ratatui::text::Line::raw("交给 BTW 旁路对话（保留草稿，手动提交）"),
+            },
+            PickerRow {
+                id: "new_plain".into(),
+                search: "new agent 新 会话".into(),
+                group: None,
+                line: ratatui::text::Line::raw("新 Agent 会话（预填引用，手动提交）"),
+            },
+            PickerRow {
+                id: "new_clean".into(),
+                search: "clean 清洗 数据 分析".into(),
+                group: None,
+                line: ratatui::text::Line::raw("新 Agent · 清洗/检查这些数据（手动提交）"),
+            },
+            PickerRow {
+                id: "new_py".into(),
+                search: "python py 脚本 生成".into(),
+                group: None,
+                line: ratatui::text::Line::raw("新 Agent · 生成处理 Python 脚本（手动提交）"),
+            },
+        ];
+        self.tabs[self.active].show_picker(PickerKind::FileHandoff, "交接选区给 Agent", rows, 0);
+    }
+
+    fn handle_file_handoff_pick(&mut self, target: &str) {
+        let Some(fid) = self.active_file else {
+            return;
+        };
+        let Some(doc) = self.file(fid) else {
+            return;
+        };
+        let (cite, ref_only) = match doc.handoff_citation() {
+            Ok(pair) => pair,
+            Err(msg) => {
+                self.hint = Some(msg.into());
+                return;
+            }
+        };
+        let append_text = |existing: &str, addition: &str| -> String {
+            if existing.is_empty() {
+                addition.to_owned()
+            } else if existing.ends_with('\n') {
+                format!("{existing}\n{addition}")
+            } else {
+                format!("{existing}\n\n{addition}")
+            }
+        };
+        match target {
+            "input" => {
+                self.active_file = None;
+                let existing = self.tabs[self.active].editor.text().to_owned();
+                let next = append_text(&existing, &cite);
+                self.tabs[self.active].editor.set(&next);
+                self.hint = Some(if ref_only {
+                    "已插入位置引用（超预算未内联，检查后手动 Enter 发送）".into()
+                } else {
+                    "已插入选区引用（保留原草稿，检查后手动 Enter 发送）".into()
+                });
+            }
+            "btw" => {
+                self.active_file = None;
+                self.tabs[self.active].open_btw();
+                if let Some(Popup::Btw(view)) = self.tabs[self.active].popups.last_mut() {
+                    let existing = view.editor.text().to_owned();
+                    let next = append_text(&existing, &cite);
+                    view.editor.set(&next);
+                }
+                self.hint = Some(if ref_only {
+                    "已放入 BTW 草稿（仅位置引用，检查后手动发送）".into()
+                } else {
+                    "已放入 BTW 草稿（保留原草稿，检查后手动发送）".into()
+                });
+            }
+            "new_plain" | "new_clean" | "new_py" => {
+                let prompt = match target {
+                    "new_clean" => format!("请检查并给出清洗方案：\n\n{cite}"),
+                    "new_py" => format!("请生成处理该数据的 Python 脚本：\n\n{cite}"),
+                    _ => cite,
+                };
+                self.active_file = None;
+                self.new_tab(None);
+                self.tabs[self.active].editor.set(&prompt);
+                self.hint = Some(if ref_only {
+                    "已在新会话预填位置引用（未发送，请检查后 Enter 提交）".into()
+                } else {
+                    "已在新会话预填选区引用（未发送，请检查后 Enter 提交）".into()
+                });
+            }
+            _ => {}
         }
     }
 
@@ -2148,6 +2271,7 @@ impl App {
                     | PickerKind::FileLinks
                     | PickerKind::FileCheckboxes
                     | PickerKind::TableActions
+                    | PickerKind::FileHandoff
             )
             && key.modifiers.is_empty()
             && key.kind == KeyEventKind::Press
@@ -2161,6 +2285,7 @@ impl App {
                     PickerKind::FileLinks => return self.handle_file_link_pick(&id),
                     PickerKind::FileCheckboxes => self.handle_file_checkbox_pick(&id),
                     PickerKind::TableActions => self.handle_table_action_pick(&id),
+                    PickerKind::FileHandoff => self.handle_file_handoff_pick(&id),
                     _ => {}
                 }
             }
@@ -2675,6 +2800,10 @@ impl App {
                     self.open_table_actions();
                     return Vec::new();
                 }
+                if key.modifiers.is_empty() && key.code == KeyCode::Char('@') {
+                    self.open_file_handoff();
+                    return Vec::new();
+                }
                 if key.modifiers.is_empty() && key.code == KeyCode::Char('f') {
                     let buf = self
                         .file(fid)
@@ -3013,6 +3142,10 @@ impl App {
                     }
                     KeyCode::Char('o') if key.modifiers.is_empty() => {
                         self.open_file_outline();
+                        return Vec::new();
+                    }
+                    KeyCode::Char('@') if key.modifiers.is_empty() => {
+                        self.open_file_handoff();
                         return Vec::new();
                     }
                     KeyCode::Char('l') if key.modifiers.is_empty() => {
