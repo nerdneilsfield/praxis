@@ -583,7 +583,7 @@ fn escaped(text: &str) -> String {
         .collect()
 }
 
-fn diagram_lines(source: &str) -> Result<Vec<Line<'static>>, String> {
+fn diagram_lines(source: &str, width: usize) -> Result<Vec<Line<'static>>, String> {
     // Fit the viewport around the drawing. Constraining node layout can
     // overlap long labels and lose the right side of a branch.
     let options = mermaid_text::RenderOptions {
@@ -600,10 +600,42 @@ fn diagram_lines(source: &str) -> Result<Vec<Line<'static>>, String> {
         .map(|line| line.len() - line.trim_start_matches(' ').len())
         .min()
         .unwrap_or(0);
-    Ok(art
+    let mut lines: Vec<Line<'static>> = art
         .lines()
         .map(|line| Line::raw(line.get(indent..).unwrap_or_default().trim_end().to_owned()))
-        .collect())
+        .collect();
+    if width < 60 {
+        let mut clipped = Vec::with_capacity(lines.len() + 1);
+        let max = width.max(12);
+        for line in lines {
+            if line.width() <= max {
+                clipped.push(line);
+            } else {
+                let mut text = String::new();
+                let mut used = 0;
+                for ch in line.to_string().chars() {
+                    let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1);
+                    if used + w + 1 > max {
+                        break;
+                    }
+                    used += w;
+                    text.push(ch);
+                }
+                text.push('…');
+                clipped.push(Line::raw(text));
+            }
+        }
+        if clipped.len() > 12 {
+            let hidden = clipped.len() - 12;
+            clipped.truncate(12);
+            clipped.push(Line::styled(
+                format!("… 其余 {hidden} 行，展开查看完整图").to_string(),
+                theme::muted(),
+            ));
+        }
+        lines = clipped;
+    }
+    Ok(lines)
 }
 
 /// Marks the code block that stands for the chart or display math with that number.
@@ -941,7 +973,7 @@ impl Diagram {
             ) {
                 Ok(lines)
             } else if mermaid {
-                diagram_lines(&self.source)
+                diagram_lines(&self.source, room)
             } else {
                 Err("不支持的 Vega-Lite 图表或语法错误".into())
             };
