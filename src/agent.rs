@@ -1808,8 +1808,7 @@ impl Session {
     }
 
     fn context_budget(&self) -> usize {
-        let model = &self.fixed.model;
-        model.context_window - model.reserve_output_tokens
+        self.fixed.model.context_window
     }
 
     /// Answer one message. Nobody is asked, so no program leaves the sandbox.
@@ -2095,11 +2094,15 @@ impl Session {
             let instructions = snapshot.instructions();
             let tools = snapshot.tools();
             let request = self.compact_request()?;
-            let full = auto_compact && {
+            let threshold = context_budget::auto_compact_threshold(
+                self.fixed.model.context_window,
+                self.fixed.context.auto_compact,
+            );
+            let full = if auto_compact && let Some(at) = threshold {
                 let view = self.request_view(input)?;
-                let estimate = context_budget::estimate(&instructions, &tools, &view);
-                estimate as f64
-                    > self.context_budget() as f64 * (1.0 - self.fixed.context.auto_compact)
+                context_budget::estimate(&instructions, &tools, &view) >= at
+            } else {
+                false
             };
             if request.is_some() || full {
                 self.compact_or_fold_on_overflow(
@@ -2341,9 +2344,6 @@ impl Session {
                 empty_replies += 1;
                 if empty_replies >= 3 {
                     return Err("model returned empty responses repeatedly".into());
-                }
-                if auto_compact && last_estimate > self.context_budget() / 2 {
-                    self.compact_or_fold_on_overflow(model, input, None, &mut auto_compact, true)?;
                 }
                 if let Some(inbox) = &mut self.inbox {
                     let steers = inbox.drain_steers();

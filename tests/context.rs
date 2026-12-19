@@ -715,3 +715,54 @@ fn recap_preserves_the_automatic_checkpoint_after_a_failed_retry() -> Result<()>
     assert_eq!(events[1]["summary"], "automatic");
     Ok(())
 }
+
+#[test]
+fn large_window_does_not_compact_at_140k_or_on_empty_replies() -> Result<()> {
+    let dir = root("large-window-c1-c4");
+    let root = dir.path();
+    let workspace = root.join("work");
+    let config_dir = root.join("config");
+    fs::create_dir_all(&workspace)?;
+    fs::create_dir_all(config_dir.join("memories"))?;
+    fs::write(
+        config_dir.join("config.toml"),
+        "[model]\nname='local'\nbase_url='http://127.0.0.1:1/v1'\napi_key_env=''\ncontext_window=400000\nreserve_output_tokens=128000\n[context]\nauto_compact=0.1\n",
+    )?;
+    let cfg = Config::load(Options {
+        workspace: Some(workspace),
+        config: Some(config_dir.join("config.toml")),
+        state_dir: Some(root.join("state")),
+        ..Default::default()
+    })?;
+    assert_eq!(cfg.context_window, 400_000);
+    assert_eq!(cfg.reserve_output_tokens, 128_000);
+    assert_eq!(cfg.context.auto_compact, 0.1);
+
+    let mut session = Session::create(&cfg)?;
+    let id = session.id().to_owned();
+    let big_140k = "a".repeat(560_000);
+    let mut model = Fixture {
+        replies: VecDeque::from([
+            reply("first ok"),
+            json!({"output":[]}),
+            json!({"output":[]}),
+            json!({"output":[]}),
+        ]),
+        compactions: VecDeque::new(),
+        requests: vec![],
+    };
+    session.turn(&mut model, &big_140k)?;
+    let err = session.turn(&mut model, "empty follow-up").unwrap_err();
+    assert!(
+        err.to_string().contains("empty responses repeatedly"),
+        "{err}"
+    );
+    let db = Connection::open(root.join("state/history.db"))?;
+    let starts: i64 = db.query_row(
+        "SELECT COUNT(*) FROM events WHERE session_id=?1 AND kind='compact_started'",
+        [&id],
+        |row| row.get(0),
+    )?;
+    assert_eq!(starts, 0);
+    Ok(())
+}

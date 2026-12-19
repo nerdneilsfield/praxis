@@ -5,6 +5,21 @@ use crate::{
 };
 use serde_json::{Value, json};
 
+pub const DEFAULT_MIN_HEADROOM: usize = 16_384;
+
+/// Automatic compaction threshold computed from the total context window.
+/// Returns `None` when `auto_compact <= 0.0`.
+pub fn auto_compact_threshold(context_window: usize, auto_compact: f64) -> Option<usize> {
+    if !auto_compact.is_finite() || auto_compact <= 0.0 {
+        return None;
+    }
+    let ratio = auto_compact.clamp(0.0, 1.0);
+    let proportional = (context_window as f64 * ratio).round() as usize;
+    let min_headroom = DEFAULT_MIN_HEADROOM.min(context_window / 4);
+    let headroom = proportional.max(min_headroom);
+    Some(context_window.saturating_sub(headroom))
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContextStats {
     pub context_window: usize,
@@ -145,4 +160,18 @@ fn find_output_id(value: &Value) -> Option<String> {
 
 pub(crate) fn values(items: &[PromptItem]) -> Vec<Value> {
     items.iter().map(|item| item.value.clone()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn threshold_uses_total_window_and_respects_zero_and_small_windows() {
+        assert_eq!(auto_compact_threshold(400_000, 0.10), Some(360_000));
+        assert_eq!(auto_compact_threshold(100_000, 0.10), Some(83_616));
+        assert_eq!(auto_compact_threshold(2_500, 0.10), Some(1_875));
+        assert_eq!(auto_compact_threshold(400_000, 0.0), None);
+        assert_eq!(auto_compact_threshold(0, 0.10), Some(0));
+    }
 }
