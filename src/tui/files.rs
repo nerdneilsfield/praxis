@@ -192,6 +192,8 @@ struct PreviewCache {
     lines: Vec<Line<'static>>,
     slots: Vec<(usize, ImageRef)>,
     rich_wanted: Vec<(usize, usize, RichRequest)>,
+    /// Visible-gated workspace document image placeholders/slots `(row, span, rel_path)`.
+    doc_image_slots: Vec<(usize, usize, String)>,
     /// Rendered row of each heading in `FileDoc::outline`, in document order.
     heading_rows: Vec<Option<usize>>,
 }
@@ -225,8 +227,10 @@ pub struct FileDoc {
     pub doc_images: HashMap<String, Option<ImageRef>>,
     /// Relative image paths currently being fetched (single-flight per doc).
     pub image_loading: HashSet<String>,
-    /// Relative image paths discovered during preview render for the driver to fetch.
-    pub image_requests: Vec<String>,
+    /// Monotonic generation incremented on forced image invalidation to drop stale receipts.
+    pub image_gen: u64,
+    /// Relative image paths discovered in the visible viewport for the driver to fetch.
+    pub image_requests: Vec<(u64, String)>,
     pub origin_session: Option<u64>,
     pub epoch: u64,
     pub content_rev: u64,
@@ -305,6 +309,7 @@ impl FileDoc {
             links: Vec::new(),
             doc_images: HashMap::new(),
             image_loading: HashSet::new(),
+            image_gen: 0,
             image_requests: Vec::new(),
             origin_session,
             epoch: 1,
@@ -722,6 +727,7 @@ impl FileDoc {
         self.doc_images.clear();
         self.image_loading.clear();
         self.image_requests.clear();
+        self.image_gen += 1;
         self.preview_cache = None;
     }
 
@@ -1096,13 +1102,23 @@ fn map_heading_rows(lines: &[Line<'static>], outline: &[markdown::Heading]) -> V
     rows
 }
 
-/// Map a 1-based source line number to a rendered preview row using heading anchors.
+/// Map a 1-based source line number to a rendered preview row using heading anchors
+/// and exact duplicate ordinal matching. Returns `None` when duplicate lines cannot be
+/// disambiguated in Preview, signaling the caller to fall back to exact Source positioning.
 fn map_source_line_to_preview(
     source_text: &str,
     source_line: usize,
     outline: &[markdown::Heading],
     cache: &PreviewCache,
-) -> usize {
+) -> Option<usize> {
+    if let Some((idx, _)) = outline
+        .iter()
+        .enumerate()
+        .find(|(_, h)| h.source_line == source_line)
+        && let Some(row) = cache.heading_rows.get(idx).copied().flatten()
+    {
+        return Some(row);
+    }
     let anchors: Vec<(usize, usize)> = outline
         .iter()
         .enumerate()
@@ -1126,32 +1142,63 @@ fn map_source_line_to_preview(
         .iter()
         .copied()
         .find(|(s, _)| *s > source_line)
-        .unwrap_or((total_src.max(prev_src + 1), total_ren));
+        .unwrap_or((total_src.max(prev_src) + 1, total_ren));
     if let Some(raw_line) = source_text.lines().nth(source_line.saturating_sub(1)) {
         let needle = raw_line.trim().trim_start_matches('#').trim();
-        if !needle.is_empty()
-            && prev_ren < next_ren
-            && next_ren <= cache.lines.len()
-            && let Some((off, _)) =
-                cache.lines[prev_ren..next_ren]
+        if !needle.is_empty() && prev_ren < next_ren && next_ren <= cache.lines.len() {
+            let src_matches: Vec<usize> = source_text
+                .lines()
+                .enumerate()
+                .filter_map(|(i, line)| {
+                    let lineno = i + 1;
+                    (lineno >= prev_src
+                        && lineno < next_src
+                        && line.trim().trim_start_matches('#').trim() == needle)
+                        .then_some(lineno)
+                })
+                .collect();
+            let ren_exact: Vec<usize> = cache.lines[prev_ren..next_ren]
+                .iter()
+                .enumerate()
+                .filter_map(|(off, line)| {
+                    let joined: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                    (joined.trim() == needle).then_some(prev_ren + off)
+                })
+                .collect();
+            if src_matches.len() > 1 {
+                if ren_exact.len() == src_matches.len()
+                    && let Some(ord) = src_matches.iter().position(|&n| n == source_line)
+                {
+                    return Some(ren_exact[ord]);
+                }
+                return None;
+            }
+            if src_matches.len() == 1 {
+                if ren_exact.len() == 1 {
+                    return Some(ren_exact[0]);
+                }
+                let ren_contains: Vec<usize> = cache.lines[prev_ren..next_ren]
                     .iter()
                     .enumerate()
-                    .find(|(_, line)| {
+                    .filter_map(|(off, line)| {
                         let joined: String =
                             line.spans.iter().map(|s| s.content.as_ref()).collect();
-                        joined.trim().contains(needle)
+                        joined.trim().contains(needle).then_some(prev_ren + off)
                     })
-        {
-            return prev_ren + off;
+                    .collect();
+                if ren_contains.len() == 1 {
+                    return Some(ren_contains[0]);
+                }
+            }
         }
     }
     let src_span = next_src.saturating_sub(prev_src).max(1);
     let ren_span = next_ren.saturating_sub(prev_ren);
-    prev_ren + (source_line.saturating_sub(prev_src) * ren_span) / src_span
+    Some(prev_ren + (source_line.saturating_sub(prev_src) * ren_span) / src_span)
 }
 
 fn build_preview_cache(
-    doc: &mut FileDoc,
+    doc: &FileDoc,
     width: u16,
     height: u16,
     pics: Option<&Pictures>,
@@ -1166,11 +1213,6 @@ fn build_preview_cache(
                 .filter(|rel| !rel.is_empty())
         })
         .collect();
-    for rel in resolved_rels.iter().flatten() {
-        if !doc.doc_images.contains_key(rel) && doc.image_loading.insert(rel.clone()) {
-            doc.image_requests.push(rel.clone());
-        }
-    }
     let (raw_lines, raw_slots, raw_wanted) =
         markdown::render_rich(&rewritten, width, Some(height), pics);
     if doc_imgs.is_empty() {
@@ -1180,6 +1222,7 @@ fn build_preview_cache(
             lines: raw_lines,
             slots: raw_slots.into_iter().map(|s| (s.line, s.image)).collect(),
             rich_wanted: raw_wanted,
+            doc_image_slots: Vec::new(),
             heading_rows,
         };
     }
@@ -1195,6 +1238,7 @@ fn build_preview_cache(
     let mut lines = Vec::with_capacity(raw_lines.len());
     let mut slots = Vec::new();
     let mut rich_wanted = Vec::new();
+    let mut doc_image_slots = Vec::new();
 
     for (orig_row, line) in raw_lines.into_iter().enumerate() {
         if let Some(img) = slot_map.remove(&orig_row) {
@@ -1211,9 +1255,13 @@ fn build_preview_cache(
             let rel = resolved_rels.get(idx).and_then(Option::as_deref);
             let loaded = rel.and_then(|r| doc.doc_images.get(r));
             match (rich_ok, loaded, pics) {
-                (true, Some(Some(img_ref)), Some(pics)) => {
+                (true, Some(Some(img_ref)), Some(pics)) if pics.has_rich_image(&img_ref.sha256) => {
                     let n = usize::from(pics.inline_rich(img_ref, slot_cols).1.max(1));
-                    slots.push((lines.len(), img_ref.clone()));
+                    let row = lines.len();
+                    slots.push((row, img_ref.clone()));
+                    if let Some(rel) = rel {
+                        doc_image_slots.push((row, n, rel.to_owned()));
+                    }
                     lines.extend((0..n).map(|_| Line::raw("")));
                 }
                 (_, Some(None), _) => {
@@ -1223,6 +1271,10 @@ fn build_preview_cache(
                     ));
                 }
                 _ => {
+                    let row = lines.len();
+                    if let Some(rel) = rel {
+                        doc_image_slots.push((row, 1, rel.to_owned()));
+                    }
                     lines.push(Line::styled(
                         format!("[图片 · {} ({})]", info.alt, info.dest),
                         theme::muted(),
@@ -1239,8 +1291,42 @@ fn build_preview_cache(
         lines,
         slots,
         rich_wanted,
+        doc_image_slots,
         heading_rows,
     }
+}
+
+fn draw_source_body(doc: &mut FileDoc, body: Rect, buffer: &mut Buffer) {
+    doc.resolve_pending_anchor_source();
+    if let Some(line) = doc.target_line.take() {
+        doc.jump_to_line(line);
+    }
+    if doc.follow {
+        doc.scroll = doc.max_scroll();
+    } else {
+        doc.scroll = doc.scroll.min(doc.max_scroll());
+    }
+    let gutter_digits = doc.line_count.max(1).to_string().len();
+    let gutter_width = gutter_digits + 2;
+    let text_room = usize::from(body.width).saturating_sub(gutter_width);
+    let mut rendered = Vec::with_capacity(usize::from(body.height));
+    for (offset, line) in doc
+        .text
+        .lines()
+        .skip(doc.scroll)
+        .take(usize::from(body.height))
+        .enumerate()
+    {
+        let num = doc.scroll + offset + 1;
+        let clean = line.trim_end_matches('\r');
+        let num_span = Span::styled(format!("{num:>gutter_digits$}  "), theme::muted());
+        let visible = slice_columns(clean, doc.left, text_room);
+        rendered.push(Line::from(vec![num_span, Span::raw(visible)]));
+    }
+    if rendered.is_empty() {
+        rendered.push(Line::styled("（空文件）", theme::muted()));
+    }
+    Paragraph::new(rendered).render(body, buffer);
 }
 
 fn draw_inner(
@@ -1263,8 +1349,8 @@ fn draw_inner(
     let rev = doc
         .revision
         .as_deref()
-        .map(|r| &r[..r.len().min(8)])
-        .unwrap_or("-");
+        .map(|r| r[..r.len().min(8)].to_owned())
+        .unwrap_or_else(|| "-".to_owned());
     let tag = if doc.artifact_id.is_some() {
         "[只读归档] "
     } else if peek {
@@ -1372,8 +1458,36 @@ fn draw_inner(
             if let Some(line) = doc.target_line.take()
                 && let Some(cache) = &doc.preview_cache
             {
-                let row = map_source_line_to_preview(&doc.text, line, &doc.outline, cache);
-                doc.scroll = row.min(doc.max_scroll());
+                match map_source_line_to_preview(&doc.text, line, &doc.outline, cache) {
+                    Some(row) => doc.scroll = row.min(doc.max_scroll()),
+                    None => {
+                        doc.mode = ViewMode::Source;
+                        doc.preview_cache = None;
+                        doc.jump_to_line(line);
+                        let src_header = format!(
+                            "{tag}{}{dirty_mark} [源码]{saving_tag}{conflict_tag}{follow_tag} · {} 行 · rev {} · 第 {} 行",
+                            doc.path,
+                            doc.line_count,
+                            rev,
+                            doc.scroll
+                                .saturating_add(1)
+                                .min(doc.max_scroll().saturating_add(1))
+                        );
+                        super::view::header(buffer, area, &src_header);
+                        draw_source_body(doc, body, buffer);
+                        if let (Some(pics), Some(prev)) = (pics, saved_pics_vp) {
+                            pics.viewport_rows = prev;
+                        }
+                        if area.height >= 2 {
+                            super::view::footer(
+                                buffer,
+                                area,
+                                "检测到重复行，已切到源码精确定位 · p/Tab 切预览 · Esc 返回",
+                            );
+                        }
+                        return;
+                    }
+                }
             }
             if doc.follow {
                 doc.scroll = doc.max_scroll();
@@ -1402,8 +1516,26 @@ fn draw_inner(
                             pics.queue_rich(req.clone());
                         }
                     }
+                    if pics.supports_rich_images() {
+                        for (start, span, rel) in &cache.doc_image_slots {
+                            if *start < bottom && *start + *span > top {
+                                let cached_ok = doc
+                                    .doc_images
+                                    .get(rel)
+                                    .and_then(Option::as_ref)
+                                    .is_some_and(|r| pics.has_rich_image(&r.sha256));
+                                let failed = matches!(doc.doc_images.get(rel), Some(None));
+                                if !cached_ok && !failed && doc.image_loading.insert(rel.clone()) {
+                                    doc.image_requests.push((doc.image_gen, rel.clone()));
+                                }
+                            }
+                        }
+                    }
                     let cols = body.width.saturating_sub(3);
                     for (start, image) in &cache.slots {
+                        if !pics.has_rich_image(&image.sha256) {
+                            continue;
+                        }
                         let size = pics.inline_rich(image, cols);
                         let first = (*start).max(top);
                         let last = (*start + usize::from(size.1)).min(bottom);
@@ -1431,36 +1563,7 @@ fn draw_inner(
         }
         FileState::Ready => {
             if body.height > 0 {
-                doc.resolve_pending_anchor_source();
-                if let Some(line) = doc.target_line.take() {
-                    doc.jump_to_line(line);
-                }
-                if doc.follow {
-                    doc.scroll = doc.max_scroll();
-                } else {
-                    doc.scroll = doc.scroll.min(doc.max_scroll());
-                }
-                let gutter_digits = doc.line_count.max(1).to_string().len();
-                let gutter_width = gutter_digits + 2;
-                let text_room = usize::from(body.width).saturating_sub(gutter_width);
-                let mut rendered = Vec::with_capacity(usize::from(body.height));
-                for (offset, line) in doc
-                    .text
-                    .lines()
-                    .skip(doc.scroll)
-                    .take(usize::from(body.height))
-                    .enumerate()
-                {
-                    let num = doc.scroll + offset + 1;
-                    let clean = line.trim_end_matches('\r');
-                    let num_span = Span::styled(format!("{num:>gutter_digits$}  "), theme::muted());
-                    let visible = slice_columns(clean, doc.left, text_room);
-                    rendered.push(Line::from(vec![num_span, Span::raw(visible)]));
-                }
-                if rendered.is_empty() {
-                    rendered.push(Line::styled("（空文件）", theme::muted()));
-                }
-                Paragraph::new(rendered).render(body, buffer);
+                draw_source_body(doc, body, buffer);
             }
         }
     }

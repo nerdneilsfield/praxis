@@ -685,12 +685,12 @@ impl App {
         best
     }
 
-    pub fn take_doc_image_requests(&mut self) -> Vec<(u64, u64, String, String)> {
+    pub fn take_doc_image_requests(&mut self) -> Vec<(u64, u64, u64, String, String)> {
         let mut out = Vec::new();
         for id in self.visible_file_ids() {
             if let Some(doc) = self.file_or_peek_mut(id) {
-                for path in doc.image_requests.drain(..) {
-                    out.push((doc.id, doc.epoch, doc.workspace.clone(), path));
+                for (image_gen, path) in doc.image_requests.drain(..) {
+                    out.push((doc.id, doc.epoch, image_gen, doc.workspace.clone(), path));
                 }
             }
         }
@@ -701,9 +701,16 @@ impl App {
         &mut self,
         id: u64,
         epoch: u64,
+        image_gen: u64,
         path: String,
         result: Result<(crate::images::ImageRef, image::DynamicImage), String>,
     ) {
+        let matches = self
+            .file_or_peek_mut(id)
+            .is_some_and(|doc| doc.epoch == epoch && doc.image_gen == image_gen);
+        if !matches {
+            return;
+        }
         let loaded = match result {
             Ok((img_ref, img)) => {
                 let key = img_ref.sha256.clone();
@@ -714,6 +721,7 @@ impl App {
         };
         if let Some(doc) = self.file_or_peek_mut(id)
             && doc.epoch == epoch
+            && doc.image_gen == image_gen
         {
             doc.apply_doc_image(path, loaded);
         }

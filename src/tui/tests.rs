@@ -8133,27 +8133,9 @@ fn f2_audit_duplicate_headings_source_anchor_offset_images_and_linear_links() {
     let mut term = Terminal::new(TestBackend::new(80, 14)).unwrap();
     term.draw(|f| view::fullscreen(&mut app, f)).unwrap();
 
-    // Relative image request was queued through workspace/fileRead (not ignored).
+    // When ImageMode::Off, relative images are NOT fetched or decoded; placeholder shows.
     let img_reqs = app.take_doc_image_requests();
-    assert_eq!(img_reqs.len(), 1);
-    assert_eq!(img_reqs[0].3, "docs/图.png");
-    let img = image::DynamicImage::new_rgba8(16, 16);
-    app.finish_doc_image(
-        fid,
-        req.epoch,
-        "docs/图.png".into(),
-        Ok((
-            crate::images::ImageRef {
-                sha256: "imgsha".into(),
-                mime: "image/png".into(),
-                width: 16,
-                height: 16,
-                name: Some("docs/图.png".into()),
-            },
-            img,
-        )),
-    );
-    term.draw(|f| view::fullscreen(&mut app, f)).unwrap();
+    assert!(img_reqs.is_empty(), "Off mode must not fetch doc images");
     let img_rendered: String = {
         let buf = term.backend().buffer();
         (0..buf.area.height)
@@ -8376,4 +8358,173 @@ fn f3a_edit_save_snapshot_undo_conflict_and_dirty_guards() {
     app.close();
     app.key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
     assert!(app.files.is_empty());
+}
+
+#[test]
+fn f2_residual_duplicate_lines_visible_images_eviction_and_gen_order() {
+    let buf_text = |term: &Terminal<TestBackend>| -> String {
+        let buf = term.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                let mut row = String::new();
+                let mut x = 0;
+                while x < buf.area.width {
+                    let sym = buf[(x, y)].symbol();
+                    row.push_str(sym);
+                    x += unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+                }
+                row
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    // 1. Two identical "结论" lines separated by 50 paragraphs in the same section.
+    let mut md = String::from("# 分析\n\n结论\n\n");
+    for i in 1..=50 {
+        md.push_str(&format!("中间段落 {i}\n\n"));
+    }
+    let second_line = md.lines().count() + 1;
+    md.push_str("结论\n\n第二处独有尾巴。\n");
+
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    app.pictures.set(crate::config::ImageMode::Off);
+    let eff = app.open_file("docs/dup.md");
+    let (fid, req) = match eff.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        fid,
+        req.epoch,
+        req.base_edit_gen,
+        Ok((req.path.clone(), "d1".into(), md.as_bytes().to_vec())),
+    );
+    app.file_mut(fid).unwrap().target_line = Some(second_line);
+    let mut term = Terminal::new(TestBackend::new(80, 12)).unwrap();
+    term.draw(|f| view::fullscreen(&mut app, f)).unwrap();
+    let second_view = buf_text(&term);
+    assert!(second_view.contains("第二处独有尾巴"), "{second_view}");
+    assert!(!second_view.contains("中间段落 1\n"), "{second_view}");
+
+    // Ambiguous duplicate (extra rendered "结论" from "**结论**") falls back to exact Source line.
+    let amb_src = format!(
+        "# 分析\n\n结论\n\n{}",
+        (1..=20).map(|i| format!("行 {i}\n\n")).collect::<String>()
+    );
+    let amb_line = amb_src.lines().count() + 1;
+    let amb_doc = format!("{amb_src}结论\n\n**结论**\n");
+    let mut app_amb = super::tests::app();
+    app_amb.cfg.fullscreen = true;
+    app_amb.pictures.set(crate::config::ImageMode::Off);
+    let eff = app_amb.open_file("docs/amb.md");
+    let (aid, areq) = match eff.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app_amb.finish_file_read(
+        aid,
+        areq.epoch,
+        areq.base_edit_gen,
+        Ok((areq.path, "a1".into(), amb_doc.into_bytes())),
+    );
+    app_amb.file_mut(aid).unwrap().target_line = Some(amb_line);
+    term.draw(|f| view::fullscreen(&mut app_amb, f)).unwrap();
+    assert_eq!(
+        app_amb.file(aid).unwrap().mode,
+        super::files::ViewMode::Source
+    );
+    let amb_expected_scroll = (amb_line - 1).min(app_amb.file(aid).unwrap().max_scroll());
+    assert_eq!(app_amb.file(aid).unwrap().scroll, amb_expected_scroll);
+    assert!(
+        buf_text(&term).contains(&format!("{amb_line}  结论")),
+        "{}",
+        buf_text(&term)
+    );
+
+    // 2. Visible-only + protocol-gated doc image fetch, eviction recovery, and out-of-order gen guard.
+    let mut img_md = String::from("# 图片\n\n![可见](fig-a.png)\n\n");
+    for i in 1..=40 {
+        img_md.push_str(&format!("间隔 {i}\n\n"));
+    }
+    img_md.push_str("![屏外](fig-off.png)\n");
+    let mut app2 = super::tests::app();
+    app2.cfg.fullscreen = true;
+    app2.pictures.set(crate::config::ImageMode::Kitty);
+    let eff = app2.open_file("docs/imgs.md");
+    let (iid, ireq) = match eff.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app2.finish_file_read(
+        iid,
+        ireq.epoch,
+        ireq.base_edit_gen,
+        Ok((ireq.path, "i1".into(), img_md.into_bytes())),
+    );
+    term.draw(|f| view::fullscreen(&mut app2, f)).unwrap();
+    let reqs_a = app2.take_doc_image_requests();
+    assert_eq!(reqs_a.len(), 1, "only visible image should be requested");
+    assert_eq!(reqs_a[0].4, "docs/fig-a.png");
+    let gen_a = reqs_a[0].2;
+
+    // Force refresh (`r`) increments image_gen so stale A returning AFTER B must NOT overwrite B.
+    let _ = app2.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+    term.draw(|f| view::fullscreen(&mut app2, f)).unwrap();
+    let reqs_b = app2.take_doc_image_requests();
+    assert_eq!(reqs_b.len(), 1);
+    let gen_b = reqs_b[0].2;
+    assert!(gen_b > gen_a);
+
+    let mk_img = |sha: &str| {
+        (
+            crate::images::ImageRef {
+                sha256: sha.into(),
+                mime: "image/png".into(),
+                width: 8,
+                height: 8,
+                name: Some("docs/fig-a.png".into()),
+            },
+            image::DynamicImage::new_rgba8(8, 8),
+        )
+    };
+    // B arrives first, then stale A arrives later.
+    app2.finish_doc_image(
+        iid,
+        ireq.epoch,
+        gen_b,
+        "docs/fig-a.png".into(),
+        Ok(mk_img("sha-b")),
+    );
+    app2.finish_doc_image(
+        iid,
+        ireq.epoch,
+        gen_a,
+        "docs/fig-a.png".into(),
+        Ok(mk_img("sha-a")),
+    );
+    assert_eq!(
+        app2.file(iid)
+            .unwrap()
+            .doc_images
+            .get("docs/fig-a.png")
+            .and_then(Option::as_ref)
+            .map(|r| r.sha256.as_str()),
+        Some("sha-b")
+    );
+    assert!(!app2.pictures.has_rich_image("sha-a"));
+    assert!(app2.pictures.has_rich_image("sha-b"));
+
+    // Evict sha-b by filling 128 newer rich images; scrolling/redrawing re-requests instead of going blank.
+    for i in 0..128 {
+        let sha = format!("fill-{i}");
+        app2.pictures.insert_rich(sha.clone(), Some(mk_img(&sha)));
+    }
+    assert!(!app2.pictures.has_rich_image("sha-b"));
+    term.draw(|f| view::fullscreen(&mut app2, f)).unwrap();
+    assert!(app2.pictures.take_missing().is_empty());
+    let refetch = app2.take_doc_image_requests();
+    assert_eq!(refetch.len(), 1);
+    assert_eq!(refetch[0].4, "docs/fig-a.png");
 }

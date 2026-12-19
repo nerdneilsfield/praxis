@@ -140,6 +140,10 @@ impl Pictures {
         self.rich_refs.get(key).cloned()
     }
 
+    pub fn has_rich_image(&self, key: &str) -> bool {
+        self.rich_images.contains_key(key)
+    }
+
     pub fn rich_source(&self, key: &str) -> Option<String> {
         self.rich_sources.get(key).cloned()
     }

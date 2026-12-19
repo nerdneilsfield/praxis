@@ -229,6 +229,7 @@ enum Msg {
     DocImageDone {
         id: u64,
         epoch: u64,
+        image_gen: u64,
         path: String,
         result: std::result::Result<(crate::images::ImageRef, image::DynamicImage), String>,
     },
@@ -1689,10 +1690,12 @@ impl Driver {
             Msg::DocImageDone {
                 id,
                 epoch,
+                image_gen,
                 path,
                 result,
             } => {
-                self.app.finish_doc_image(id, epoch, path, result);
+                self.app
+                    .finish_doc_image(id, epoch, image_gen, path, result);
                 Vec::new()
             }
             Msg::ArtifactReadDone { id, epoch, result } => {
@@ -1881,7 +1884,7 @@ impl Driver {
     /// Fetch the image files the last frame needed, through the connection the
     /// terminal uses for everything else, so a remote daemon works too.
     fn fetch_images(&mut self) {
-        for (doc_id, epoch, workspace, path) in self.app.take_doc_image_requests() {
+        for (doc_id, epoch, image_gen, workspace, path) in self.app.take_doc_image_requests() {
             let (target, client) = self.rpc_slot();
             let tx = self.tx.clone();
             tokio::spawn(async move {
@@ -1923,6 +1926,7 @@ impl Driver {
                 let _ = tx.send(Msg::DocImageDone {
                     id: doc_id,
                     epoch,
+                    image_gen,
                     path,
                     result,
                 });
