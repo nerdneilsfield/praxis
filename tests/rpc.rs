@@ -7850,7 +7850,47 @@ async fn workspace_file_read_respects_boundaries_and_revision() -> Result<()> {
             praxis::rpc::client::rpc_error_code(&err_link).as_deref(),
             Some("denied")
         );
+
+        let fifo = ws.join("no-writer.pipe");
+        let c_path = std::ffi::CString::new(fifo.to_string_lossy().as_bytes())?;
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let err_fifo = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.request::<_, WorkspaceFileReadResult>(
+                "workspace/fileRead",
+                WorkspaceFileReadParams {
+                    workspace: ws_str.clone(),
+                    path: "no-writer.pipe".into(),
+                    origin: None,
+                    if_revision: None,
+                },
+            ),
+        )
+        .await
+        .expect("reading FIFO without writer must not block")
+        .unwrap_err();
+        assert_eq!(
+            praxis::rpc::client::rpc_error_code(&err_fifo).as_deref(),
+            Some("invalid")
+        );
     }
+
+    let err_abs = client
+        .request::<_, WorkspaceFileReadResult>(
+            "workspace/fileRead",
+            WorkspaceFileReadParams {
+                workspace: ws_str.clone(),
+                path: outside.display().to_string(),
+                origin: None,
+                if_revision: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        praxis::rpc::client::rpc_error_code(&err_abs).as_deref(),
+        Some("denied")
+    );
 
     let err_big = client
         .request::<_, WorkspaceFileReadResult>(

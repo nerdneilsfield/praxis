@@ -18,7 +18,27 @@ pub struct FileReadRequest {
     pub workspace: String,
     pub path: String,
     pub fallback: Option<String>,
+    pub fallback_line: Option<usize>,
     pub if_revision: Option<String>,
+}
+
+/// Request issued by `App` to read a read-only archive artifact by id.
+#[derive(Debug, Clone)]
+pub struct ArtifactReadRequest {
+    pub id: u64,
+    pub epoch: u64,
+    pub session: String,
+    pub reference: String,
+}
+
+pub type ArtifactReadPayload = (Option<String>, Option<String>, Vec<u8>, bool);
+
+/// A peek overlay either borrows an already open file tab or holds a loaded doc
+/// that moves directly into `App::files` when promoted (never re-reading).
+#[derive(Debug, Clone)]
+pub enum PeekTarget {
+    Existing(u64),
+    Owned(Box<FileDoc>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +56,8 @@ pub struct FileDoc {
     pub workspace: String,
     /// Workspace-relative normalized path (updated to daemon canonical path on load).
     pub path: String,
+    /// When `Some`, this is a read-only archived artifact and must never be written back.
+    pub artifact_id: Option<String>,
     pub title: String,
     pub revision: Option<String>,
     pub text: String,
@@ -65,6 +87,7 @@ impl FileDoc {
             remote,
             workspace,
             path,
+            artifact_id: None,
             title,
             revision: None,
             text: String::new(),
@@ -79,8 +102,61 @@ impl FileDoc {
         }
     }
 
+    pub fn new_artifact(
+        id: u64,
+        remote: Option<String>,
+        workspace: String,
+        reference: String,
+        origin_session: Option<u64>,
+    ) -> Self {
+        let mut doc = Self::new(
+            id,
+            remote,
+            workspace,
+            reference.clone(),
+            None,
+            origin_session,
+        );
+        doc.artifact_id = Some(reference);
+        doc
+    }
+
     pub fn matches_key(&self, remote: &Option<String>, workspace: &str, path: &str) -> bool {
-        self.remote == *remote && self.workspace == workspace && self.path == path
+        self.artifact_id.is_none()
+            && self.remote == *remote
+            && self.workspace == workspace
+            && self.path == path
+    }
+
+    pub fn apply_artifact_read(
+        &mut self,
+        name: Option<String>,
+        sha256: Option<String>,
+        bytes: &[u8],
+        truncated: bool,
+    ) {
+        if let Some(name) = name.filter(|s| !s.is_empty()) {
+            self.title = basename(&name);
+            self.path = name;
+        }
+        self.revision = sha256;
+        match std::str::from_utf8(bytes) {
+            Ok(text) => {
+                self.text = if truncated {
+                    format!("{text}\n… 预览已截断（归档只读）")
+                } else {
+                    text.to_owned()
+                };
+                self.line_count = count_lines(&self.text);
+                self.state = FileState::Ready;
+                self.scroll = self.scroll.min(self.max_scroll());
+            }
+            Err(_) => {
+                self.text.clear();
+                self.line_count = 0;
+                self.state = FileState::Error("非 UTF-8 归档产物（暂不支持二进制预览）".into());
+            }
+        }
     }
 
     pub fn apply_read(&mut self, canon_path: String, revision: String, bytes: &[u8]) {
@@ -154,13 +230,20 @@ impl FileDoc {
 }
 
 /// Normalize a workspace-relative path for client-side deduplication before daemon confirms.
+/// Preserves absolute paths outside `workspace` and `..` segments so the daemon rejects escapes.
 pub fn normalize_rel(raw: &str, workspace: &str) -> String {
     let slash = raw.replace('\\', "/");
     let ws = workspace.replace('\\', "/");
     let ws = ws.trim_end_matches('/');
     let stripped = if !ws.is_empty() && slash.starts_with(ws) {
         let rest = &slash[ws.len()..];
-        rest.strip_prefix('/').unwrap_or(&slash)
+        if let Some(after) = rest.strip_prefix('/') {
+            after
+        } else {
+            return slash;
+        }
+    } else if slash.starts_with('/') {
+        return slash;
     } else {
         slash.as_str()
     };
@@ -263,7 +346,96 @@ fn slice_columns(text: &str, left: usize, max_width: usize) -> String {
     out
 }
 
+pub fn cite_text(doc: &FileDoc) -> String {
+    if let Some(id) = &doc.artifact_id {
+        format!("@artifact:{id}")
+    } else if doc.path.contains(char::is_whitespace) {
+        format!("@\"{}\"", doc.path)
+    } else {
+        format!("@{}", doc.path)
+    }
+}
+
+/// Hit-test a rendered timeline row (`layout.cells[y]`) at display column `col`.
+/// Prefers known `workspace_files` (handling spaces and Chinese names), then falls
+/// back to slash-containing relative path tokens (excluding URLs).
+pub fn path_at_column(row: &[String], col: usize, workspace_files: &[String]) -> Option<String> {
+    if col >= row.len() {
+        return None;
+    }
+    let mut text = String::new();
+    let mut col_to_byte = Vec::with_capacity(row.len());
+    for cell in row {
+        col_to_byte.push(text.len());
+        text.push_str(cell);
+    }
+    let target_byte = col_to_byte[col];
+    let target_end = col_to_byte.get(col + 1).copied().unwrap_or(text.len());
+    if text[target_byte..target_end].trim().is_empty() {
+        return None;
+    }
+
+    // 1. Exact match against known workspace files (longest match wins).
+    let mut best: Option<(usize, String)> = None;
+    for file in workspace_files {
+        if file.is_empty() {
+            continue;
+        }
+        let mut from = 0;
+        while let Some(pos) = text[from..].find(file.as_str()) {
+            let start = from + pos;
+            let mut end = start + file.len();
+            if target_byte >= start && target_byte < end {
+                // Include an immediately following `:line` suffix when present.
+                if let Some(rest) = text[end..].strip_prefix(':') {
+                    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+                    if digits > 0 {
+                        end += 1 + digits;
+                    }
+                }
+                if best.as_ref().is_none_or(|(len, _)| file.len() > *len) {
+                    best = Some((file.len(), text[start..end].to_owned()));
+                }
+            }
+            from = start + file.len().max(1);
+        }
+    }
+    if let Some((_, hit)) = best {
+        return Some(hit);
+    }
+
+    // 2. Fallback: token containing `/` around `target_byte`, excluding URLs.
+    let is_delim = |ch: char| {
+        ch.is_whitespace() || matches!(ch, '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>')
+    };
+    let start = text[..target_byte]
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| is_delim(*ch))
+        .map_or(0, |(idx, ch)| idx + ch.len_utf8());
+    let end = text[target_byte..]
+        .char_indices()
+        .find(|(_, ch)| is_delim(*ch))
+        .map_or(text.len(), |(idx, _)| target_byte + idx);
+    let token = text[start..end].trim_end_matches(['.', ',', ';', '。', '，', '；']);
+    if token.is_empty() || token.contains("://") || !token.contains('/') {
+        return None;
+    }
+    if token.starts_with('/') && !token.starts_with("./") {
+        return None;
+    }
+    Some(token.to_owned())
+}
+
 pub fn draw(doc: &mut FileDoc, area: Rect, buffer: &mut Buffer) {
+    draw_inner(doc, area, buffer, false);
+}
+
+pub fn draw_peek(doc: &mut FileDoc, area: Rect, buffer: &mut Buffer) {
+    draw_inner(doc, area, buffer, true);
+}
+
+fn draw_inner(doc: &mut FileDoc, area: Rect, buffer: &mut Buffer, peek: bool) {
     if area.height == 0 || area.width == 0 {
         return;
     }
@@ -279,16 +451,23 @@ pub fn draw(doc: &mut FileDoc, area: Rect, buffer: &mut Buffer) {
         .as_deref()
         .map(|r| &r[..r.len().min(8)])
         .unwrap_or("-");
+    let tag = if doc.artifact_id.is_some() {
+        "[只读归档] "
+    } else if peek {
+        "[快看] "
+    } else {
+        ""
+    };
     let header_text = match &doc.state {
-        FileState::Loading => format!("{} · 正在读取…", doc.path),
+        FileState::Loading => format!("{tag}{} · 正在读取…", doc.path),
         FileState::Ready => format!(
-            "{} · {} 行 · rev {} · 第 {} 行",
+            "{tag}{} · {} 行 · rev {} · 第 {} 行",
             doc.path,
             doc.line_count,
             rev,
             doc.scroll.saturating_add(1).min(doc.line_count.max(1))
         ),
-        FileState::Error(_) => format!("{} · 读取失败", doc.path),
+        FileState::Error(_) => format!("{tag}{} · 读取失败", doc.path),
     };
     super::view::header(buffer, area, &header_text);
 
@@ -332,9 +511,17 @@ pub fn draw(doc: &mut FileDoc, area: Rect, buffer: &mut Buffer) {
     }
 
     if area.height >= 2 {
-        let hint = "Esc 返回 · ↑↓/j/k/PgUp/PgDn 滚动 · ←→ 横向 · g/G 首尾 · Ctrl+X w 关闭";
+        let hint = if peek {
+            "Enter 固定为标签 · @ 引用 · ↑↓/PgUp/PgDn 滚动 · Esc 关闭"
+        } else {
+            "Esc 返回 · ↑↓/j/k/PgUp/PgDn 滚动 · ←→ 横向 · g/G 首尾 · Ctrl+X w 关闭"
+        };
         let shown = if hint.width() > usize::from(area.width) {
-            "Esc 返回 · Ctrl+X w 关闭"
+            if peek {
+                "Enter 固定 · @ 引用 · Esc 关闭"
+            } else {
+                "Esc 返回 · Ctrl+X w 关闭"
+            }
         } else {
             hint
         };

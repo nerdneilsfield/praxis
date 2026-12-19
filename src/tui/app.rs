@@ -8,7 +8,7 @@ use super::{
     cell::{Cell, Detail},
     commands::{self, PaletteAction},
     editor::EditorSnapshot,
-    files::{self, FileDoc, FileReadRequest},
+    files::{self, ArtifactReadRequest, FileDoc, FileReadRequest, PeekTarget},
     markdown,
     pictures::Pictures,
     popup::{self, ConfirmKind, Pager, PagerSource, PickerKind, PickerRow, Popup},
@@ -111,6 +111,11 @@ pub struct App {
     pub active_file: Option<u64>,
     /// Tab bar order of session and file tabs by stable id.
     entries: Vec<TabEntry>,
+    /// Quick-view overlay borrowing an open file tab or holding a doc that moves
+    /// into `files` on Enter without re-reading.
+    pub file_peek: Option<PeekTarget>,
+    /// Launched via `praxis open`: closing the last file exits without a session.
+    pub standalone: bool,
     /// Sessions the board shows that have no tab. They live while it is open.
     peeks: Vec<Tab>,
     next_id: u64,
@@ -207,6 +212,8 @@ impl App {
             files: Vec::new(),
             active_file: None,
             entries: vec![TabEntry::Session(0)],
+            file_peek: None,
+            standalone: false,
             peeks: Vec::new(),
             next_id: 1,
             waiting: Vec::new(),
@@ -274,6 +281,42 @@ impl App {
         self.files.iter_mut().find(|doc| doc.id == id)
     }
 
+    pub fn file_or_peek_mut(&mut self, id: u64) -> Option<&mut FileDoc> {
+        let is_owned =
+            matches!(self.file_peek.as_ref(), Some(PeekTarget::Owned(doc)) if doc.id == id);
+        if is_owned {
+            match self.file_peek.as_mut() {
+                Some(PeekTarget::Owned(doc)) => Some(doc),
+                _ => None,
+            }
+        } else {
+            self.file_mut(id)
+        }
+    }
+
+    pub fn peek_doc(&self) -> Option<&FileDoc> {
+        match self.file_peek.as_ref()? {
+            PeekTarget::Existing(id) => self.file(*id),
+            PeekTarget::Owned(doc) => Some(doc),
+        }
+    }
+
+    pub fn peek_doc_mut(&mut self) -> Option<&mut FileDoc> {
+        match self.file_peek.take()? {
+            PeekTarget::Existing(id) => {
+                self.file_peek = Some(PeekTarget::Existing(id));
+                self.file_mut(id)
+            }
+            PeekTarget::Owned(doc) => {
+                self.file_peek = Some(PeekTarget::Owned(doc));
+                match self.file_peek.as_mut() {
+                    Some(PeekTarget::Owned(doc)) => Some(doc),
+                    _ => None,
+                }
+            }
+        }
+    }
+
     pub(super) fn compact_inline(&self) -> bool {
         self.cfg.quick && !self.cfg.fullscreen
     }
@@ -311,6 +354,21 @@ impl App {
         self.workspace_files = files.clone();
         for tab in self.tabs.iter_mut().chain(self.peeks.iter_mut()) {
             tab.workspace_files = files.clone();
+            if let Some(Popup::Picker(picker)) = tab.popups.last_mut()
+                && picker.kind == PickerKind::Files
+            {
+                let rows = files
+                    .iter()
+                    .map(|path| PickerRow {
+                        id: path.clone(),
+                        search: path.clone(),
+                        group: None,
+                        line: ratatui::text::Line::raw(path.clone()),
+                    })
+                    .collect();
+                picker.rows = rows;
+                picker.selected = picker.selected.min(picker.rows.len().saturating_sub(1));
+            }
         }
     }
 
@@ -494,6 +552,10 @@ impl App {
     }
 
     pub fn return_from_file(&mut self) {
+        if self.standalone {
+            self.hint = Some("独立文件视图 · Ctrl+X w 或 Ctrl+Q 关闭退出".into());
+            return;
+        }
         let Some(fid) = self.active_file else {
             return;
         };
@@ -509,15 +571,23 @@ impl App {
 
     /// Open a workspace file tab, deduplicating by connection, workspace, and normalized path.
     pub fn open_file(&mut self, raw: &str) -> Effects {
-        let (primary, line, fallback) = files::split_path_line(raw);
+        self.open_file_mode(raw, false)
+    }
+
+    /// Open a workspace file in the peek overlay (reusing an existing tab doc when open).
+    pub fn open_file_peek(&mut self, raw: &str) -> Effects {
+        self.open_file_mode(raw, true)
+    }
+
+    fn open_file_mode(&mut self, raw: &str, peek: bool) -> Effects {
+        let (primary, line, exact_literal) = files::split_path_line(raw);
         let workspace = self.cfg.workspace.to_string_lossy().into_owned();
-        let exact_match = fallback
-            .as_deref()
-            .is_some_and(|full| self.workspace_files.iter().any(|f| f == full));
-        let (chosen, line, fallback) = if exact_match {
-            (fallback.unwrap_or(primary), None, None)
+        // Always probe the exact literal (e.g. `notes:2`) before interpreting `:2` as a line
+        // number, unless the caller quoted the path or there is no `:line` suffix.
+        let (chosen, initial_line, fallback, fallback_line) = if let Some(literal) = exact_literal {
+            (literal, None, Some(primary), line)
         } else {
-            (primary, line, fallback)
+            (primary, line, None, None)
         };
         let norm = files::normalize_rel(&chosen, &workspace);
         if norm.is_empty() {
@@ -525,23 +595,31 @@ impl App {
             return Vec::new();
         }
         let norm_fallback = fallback.map(|fb| files::normalize_rel(&fb, &workspace));
-        let origin_session = Some(self.tabs[self.active].id);
+        let origin_session = (!self.standalone).then(|| self.tabs[self.active].id);
         let remote = self.cfg.remote.clone();
+        // Exact open tab match wins immediately (e.g. reopening `notes:2` or `notes`).
         if let Some(existing) = self
             .files
             .iter_mut()
             .find(|doc| doc.matches_key(&remote, &workspace, &norm))
         {
             let id = existing.id;
-            existing.origin_session = origin_session;
-            if let Some(line) = line {
+            if origin_session.is_some() {
+                existing.origin_session = origin_session;
+            }
+            if let Some(line) = initial_line {
                 existing.target_line = Some(line);
                 if existing.state == files::FileState::Ready {
                     existing.jump_to_line(line);
                     existing.target_line = None;
                 }
             }
-            self.switch_file(id);
+            if peek {
+                self.file_peek = Some(PeekTarget::Existing(id));
+            } else {
+                self.file_peek = None;
+                self.switch_file(id);
+            }
             return Vec::new();
         }
         let id = self.next_id;
@@ -551,13 +629,18 @@ impl App {
             remote,
             workspace.clone(),
             norm.clone(),
-            line,
+            initial_line,
             origin_session,
         );
         let epoch = doc.epoch;
-        self.files.push(doc);
-        self.entries.push(TabEntry::File(id));
-        self.switch_file(id);
+        if peek {
+            self.file_peek = Some(PeekTarget::Owned(Box::new(doc)));
+        } else {
+            self.file_peek = None;
+            self.files.push(doc);
+            self.entries.push(TabEntry::File(id));
+            self.switch_file(id);
+        }
         vec![(
             id,
             Effect::ReadFile(FileReadRequest {
@@ -566,9 +649,159 @@ impl App {
                 workspace,
                 path: norm,
                 fallback: norm_fallback,
+                fallback_line,
                 if_revision: None,
             }),
         )]
+    }
+
+    /// Fallback when probing literal `name:line` returned `NotFound`: reuse an
+    /// already open `name` tab at `line` when present, otherwise request `name`.
+    pub fn file_read_fallback(
+        &mut self,
+        id: u64,
+        epoch: u64,
+        workspace: String,
+        fallback_path: String,
+        fallback_line: Option<usize>,
+    ) -> Effects {
+        let is_peek = matches!(self.file_peek.as_ref(), Some(PeekTarget::Owned(doc)) if doc.id == id && doc.epoch == epoch);
+        let (remote, origin_session, valid) = match self.file_or_peek_mut(id) {
+            Some(doc) if doc.epoch == epoch => (doc.remote.clone(), doc.origin_session, true),
+            _ => (None, None, false),
+        };
+        if !valid {
+            return Vec::new();
+        }
+        if let Some(dup_id) = self
+            .files
+            .iter()
+            .find(|other| other.id != id && other.matches_key(&remote, &workspace, &fallback_path))
+            .map(|other| other.id)
+        {
+            if is_peek {
+                self.file_peek = Some(PeekTarget::Existing(dup_id));
+            } else {
+                self.files.retain(|d| d.id != id);
+                self.entries.retain(|e| *e != TabEntry::File(id));
+                if self.active_file == Some(id) {
+                    self.active_file = Some(dup_id);
+                }
+            }
+            if let Some(dup) = self.file_mut(dup_id) {
+                if origin_session.is_some() {
+                    dup.origin_session = origin_session;
+                }
+                if let Some(line) = fallback_line {
+                    if dup.state == files::FileState::Ready {
+                        dup.jump_to_line(line);
+                        dup.target_line = None;
+                    } else {
+                        dup.target_line = Some(line);
+                    }
+                }
+            }
+            return Vec::new();
+        }
+        if let Some(doc) = self.file_or_peek_mut(id) {
+            doc.path = fallback_path.clone();
+            doc.title = fallback_path
+                .rsplit('/')
+                .find(|p| !p.is_empty())
+                .unwrap_or(&fallback_path)
+                .to_owned();
+            doc.target_line = fallback_line;
+        }
+        vec![(
+            id,
+            Effect::ReadFile(FileReadRequest {
+                id,
+                epoch,
+                workspace,
+                path: fallback_path,
+                fallback: None,
+                fallback_line: None,
+                if_revision: None,
+            }),
+        )]
+    }
+
+    /// Open an archived artifact by id in read-only peek mode (never aliased to workspace files).
+    pub fn open_artifact_peek(&mut self, reference: &str) -> Effects {
+        let Some(session) = self.tabs[self.active].session.clone() else {
+            self.hint = Some("没有活动会话".into());
+            return Vec::new();
+        };
+        if let Some(existing) = self
+            .files
+            .iter()
+            .find(|doc| doc.artifact_id.as_deref() == Some(reference))
+        {
+            self.file_peek = Some(PeekTarget::Existing(existing.id));
+            return Vec::new();
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let workspace = self.cfg.workspace.to_string_lossy().into_owned();
+        let origin_session = (!self.standalone).then(|| self.tabs[self.active].id);
+        let doc = FileDoc::new_artifact(
+            id,
+            self.cfg.remote.clone(),
+            workspace,
+            reference.to_owned(),
+            origin_session,
+        );
+        let epoch = doc.epoch;
+        self.file_peek = Some(PeekTarget::Owned(Box::new(doc)));
+        vec![(
+            id,
+            Effect::ReadArtifact(ArtifactReadRequest {
+                id,
+                epoch,
+                session,
+                reference: reference.to_owned(),
+            }),
+        )]
+    }
+
+    /// Promote the current peek overlay into a tab without re-reading.
+    pub fn promote_file_peek(&mut self) {
+        let Some(target) = self.file_peek.take() else {
+            return;
+        };
+        match target {
+            PeekTarget::Existing(id) => self.switch_file(id),
+            PeekTarget::Owned(doc) => {
+                let doc = *doc;
+                let id = doc.id;
+                self.files.push(doc);
+                self.entries.push(TabEntry::File(id));
+                self.switch_file(id);
+            }
+        }
+    }
+
+    /// Close the peek overlay; standalone `--preview` exits if no file tabs remain.
+    pub fn close_file_peek(&mut self) {
+        if self.file_peek.take().is_some() && self.standalone && self.files.is_empty() {
+            self.quit = true;
+        }
+    }
+
+    /// Open the `/files` fuzzy picker using `workspace_files` and trigger a refresh.
+    pub fn open_files_picker(&mut self) -> Effects {
+        let rows: Vec<PickerRow> = self
+            .workspace_files
+            .iter()
+            .map(|path| PickerRow {
+                id: path.clone(),
+                search: path.clone(),
+                group: None,
+                line: ratatui::text::Line::raw(path.clone()),
+            })
+            .collect();
+        self.tabs[self.active].show_picker(PickerKind::Files, "工作区文件", rows, 0);
+        vec![(self.tabs[self.active].id, Effect::RefreshWorkspaceFiles)]
     }
 
     pub fn finish_file_read(
@@ -577,6 +810,18 @@ impl App {
         epoch: u64,
         result: Result<(String, String, Vec<u8>), String>,
     ) {
+        if let Some(PeekTarget::Owned(doc)) = self.file_peek.as_mut()
+            && doc.id == id
+        {
+            if doc.epoch != epoch {
+                return;
+            }
+            match result {
+                Ok((canon_path, revision, bytes)) => doc.apply_read(canon_path, revision, &bytes),
+                Err(message) => doc.apply_error(message),
+            }
+            return;
+        }
         let Some(doc) = self.file_mut(id) else {
             return;
         };
@@ -623,6 +868,26 @@ impl App {
         }
     }
 
+    pub fn finish_artifact_read(
+        &mut self,
+        id: u64,
+        epoch: u64,
+        result: Result<files::ArtifactReadPayload, String>,
+    ) {
+        let Some(doc) = self.file_or_peek_mut(id) else {
+            return;
+        };
+        if doc.epoch != epoch {
+            return;
+        }
+        match result {
+            Ok((name, sha256, bytes, truncated)) => {
+                doc.apply_artifact_read(name, sha256, &bytes, truncated);
+            }
+            Err(message) => doc.apply_error(message),
+        }
+    }
+
     fn step(&mut self, forward: bool) {
         let count = self.entries.len();
         if count == 0 {
@@ -643,6 +908,18 @@ impl App {
         let origin = self.file(fid).and_then(|doc| doc.origin_session);
         self.files.retain(|doc| doc.id != fid);
         self.entries.retain(|entry| *entry != TabEntry::File(fid));
+        if self.standalone && self.files.is_empty() {
+            self.quit = true;
+            return Vec::new();
+        }
+        if let Some(next_file) = self
+            .standalone
+            .then(|| self.files.last().map(|d| d.id))
+            .flatten()
+        {
+            self.active_file = Some(next_file);
+            return Vec::new();
+        }
         if let Some(origin_id) = origin
             && let Some(pos) = self.tabs.iter().position(|tab| tab.id == origin_id)
         {
@@ -713,6 +990,45 @@ impl App {
         let id = self.tabs[self.active].id;
         if ctrl && key.code == KeyCode::Char('q') {
             return vec![(id, Effect::Quit)];
+        }
+        if self.file_peek.is_some() {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') if key.modifiers.is_empty() => {
+                    self.close_file_peek();
+                }
+                KeyCode::Enter if key.modifiers.is_empty() => {
+                    self.promote_file_peek();
+                }
+                KeyCode::Char('@') if key.modifiers.is_empty() && !self.standalone => {
+                    if let Some(doc) = self.peek_doc() {
+                        let cite = files::cite_text(doc);
+                        let editor = &mut self.tabs[self.active].editor;
+                        let current = editor.text();
+                        let next = if current.is_empty() || current.ends_with(char::is_whitespace) {
+                            format!("{current}{cite} ")
+                        } else {
+                            format!("{current} {cite} ")
+                        };
+                        editor.set(&next);
+                        self.hint = Some(format!("已插入引用 {cite}"));
+                    }
+                    self.file_peek = None;
+                }
+                _ => {
+                    if let Some(doc) = self.peek_doc_mut() {
+                        doc.key(key);
+                    }
+                }
+            }
+            return Vec::new();
+        }
+        if key.modifiers.is_empty()
+            && matches!(key.code, KeyCode::Char('o' | 'p'))
+            && let Some(Popup::Pager(pager)) = self.popups.last()
+            && let PagerSource::Diff(browser) = &pager.source
+            && let Some(path) = browser.selected_file().map(str::to_owned)
+        {
+            return self.open_file_peek(&path);
         }
         if self.pictures.preview.is_some() {
             let pics = &mut self.pictures;
@@ -850,6 +1166,18 @@ impl App {
             && self.tabs[self.active].editor.text().is_empty()
         {
             return vec![(id, Effect::Quit)];
+        }
+        if key.code == KeyCode::Enter
+            && let Some(Popup::Picker(p)) = self.popups.last()
+            && p.kind == PickerKind::Files
+            && key.modifiers.is_empty()
+            && key.kind == KeyEventKind::Press
+        {
+            if let Some(path) = p.current().map(|r| r.id.clone()) {
+                self.popups.pop();
+                return self.open_file_peek(&path);
+            }
+            return Vec::new();
         }
         if key.code == KeyCode::Enter
             && let Some(Popup::Picker(p)) = self.popups.last()
@@ -1175,19 +1503,24 @@ impl App {
     /// A click on the timeline: the record under the cell, when it is an
     /// execution and nothing was dragged, opens or closes and becomes the
     /// keyboard selection. A click on a folded group opens its last call.
-    fn click_body(&mut self, at: Position) {
+    fn click_body(&mut self, at: Position) -> Effects {
         let area = self.layout.timeline;
         if !area.contains(at) {
-            return;
+            return Vec::new();
+        }
+        let local_y = usize::from(at.y - area.y);
+        let local_x = usize::from(at.x - area.x);
+        if let Some(row) = self.layout.cells.get(local_y)
+            && let Some(hit) = files::path_at_column(row, local_x, &self.workspace_files)
+        {
+            return self.open_file_peek(&hit);
         }
         let tab = &mut self.tabs[self.active];
-        let Some(row) =
-            usize::from(at.y - area.y).checked_add(tab.timeline.scroll.min(tab.timeline.max))
-        else {
-            return;
+        let Some(row) = local_y.checked_add(tab.timeline.scroll.min(tab.timeline.max)) else {
+            return Vec::new();
         };
         let Some(index) = tab.rendered.cell_at(row, &tab.cells) else {
-            return;
+            return Vec::new();
         };
         let key = tab.cells.get(index).and_then(|cell| match cell {
             Cell::Exec(exec) => Some(Tab::exec_key(exec)),
@@ -1197,6 +1530,7 @@ impl App {
             tab.toggle_exec_key(&key);
             self.body = Some(index);
         }
+        Vec::new()
     }
 
     fn scroll(&mut self, by: impl FnOnce(&mut Pager)) -> Effects {
@@ -1209,6 +1543,22 @@ impl App {
     /// selects text, which is copied when the button is let go.
     pub fn mouse(&mut self, mouse: MouseEvent) -> Effects {
         self.leader = false;
+        if self.file_peek.is_some() {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    if let Some(doc) = self.peek_doc_mut() {
+                        doc.scroll_by(-3);
+                    }
+                }
+                MouseEventKind::ScrollDown => {
+                    if let Some(doc) = self.peek_doc_mut() {
+                        doc.scroll_by(3);
+                    }
+                }
+                _ => {}
+            }
+            return Vec::new();
+        }
         if self.pictures.preview.is_some() {
             if matches!(mouse.kind, MouseEventKind::Down(_)) {
                 self.pictures.preview = None;
@@ -1329,7 +1679,9 @@ impl App {
                     // Released where it went down and nothing was selected:
                     // a click, which opens an execution under it.
                     if self.drag == Some((at, at)) {
-                        self.click_body(at);
+                        let effects = self.click_body(at);
+                        self.drag = None;
+                        return effects;
                     }
                     self.drag = None;
                 } else {
@@ -1407,6 +1759,9 @@ impl App {
                 Effect::Close => out.extend(self.close()),
                 Effect::Board => out.extend(self.open_board()),
                 Effect::OpenFile(target) => out.extend(self.open_file(&target)),
+                Effect::PreviewFile(target) => out.extend(self.open_file_peek(&target)),
+                Effect::OpenArtifact(reference) => out.extend(self.open_artifact_peek(&reference)),
+                Effect::Files => out.extend(self.open_files_picker()),
                 effect => out.push((id, effect)),
             }
         }
@@ -2207,6 +2562,7 @@ impl App {
     pub fn visible_read(&mut self) -> Option<crate::rpc::types::MarkReadParams> {
         if self.pending_read == 0
             || self.active_file.is_some()
+            || self.file_peek.is_some()
             || self.pictures.preview.is_some()
             || self.board.is_some()
             || !self.popups.is_empty()

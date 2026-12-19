@@ -651,3 +651,139 @@ fn cli_output_styles_on_pty_and_stays_pure_when_piped_or_no_color() {
     assert!(sessions_piped.status.success());
     assert!(!String::from_utf8_lossy(&sessions_piped.stdout).contains("\x1b["));
 }
+
+#[test]
+fn f1b_files_peek_promote_close_and_standalone_open_without_model() {
+    use std::io::{Read, Write};
+
+    let server = MockServer::start();
+    reply(
+        &server,
+        "hist-keep",
+        &[],
+        "HISTORY-SENTINEL",
+        Duration::ZERO,
+    );
+
+    let mut ui = Ui::new(100, 24);
+    let doc_dir = ui.workspace.join("笔记 目录");
+    std::fs::create_dir_all(&doc_dir).unwrap();
+    let doc_path = doc_dir.join("测试 计划.md");
+    std::fs::write(&doc_path, "第一行\n第二行\n第三行\n第四行\n").unwrap();
+
+    // 1. Standalone `praxis open` works with NO model config and creates NO session.
+    let empty_cfg = ui.state().join("empty.toml");
+    std::fs::write(&empty_cfg, "").unwrap();
+    let state_dir = ui.state().join("open-state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let pty_system = portable_pty::native_pty_system();
+    let pair = pty_system
+        .openpty(portable_pty::PtySize {
+            rows: 24,
+            cols: 100,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .unwrap();
+    let mut cmd = portable_pty::CommandBuilder::new(super::BIN);
+    cmd.env_remove("OPENAI_API_KEY");
+    cmd.env("TERM", "xterm-256color");
+    cmd.cwd(&ui.workspace);
+    cmd.args([
+        "--state-dir",
+        &state_dir.to_string_lossy(),
+        "--config",
+        &empty_cfg.to_string_lossy(),
+        "open",
+        "笔记 目录/测试 计划.md:2",
+    ]);
+    let mut child = pair.slave.spawn_command(cmd).unwrap();
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader().unwrap();
+    let mut writer = pair.master.take_writer().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            if tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut parser = vt100::Parser::new(
+        std::num::NonZeroU16::new(24).unwrap(),
+        std::num::NonZeroU16::new(100).unwrap(),
+        200,
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut saw_file = false;
+    while std::time::Instant::now() < deadline {
+        for chunk in rx.try_iter() {
+            parser.process(&chunk);
+        }
+        let text = parser.screen().contents();
+        if text.contains("第二行") && text.contains("测试 计划.md") {
+            saw_file = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        saw_file,
+        "standalone open screen: {}",
+        parser.screen().contents()
+    );
+    writer.write_all(b"\x18w").unwrap();
+    writer.flush().unwrap();
+    let exit = child.wait().unwrap();
+    assert!(exit.success(), "praxis open exit: {exit:?}");
+    let sessions_after_open = std::process::Command::new(super::BIN)
+        .args([
+            "--state-dir",
+            &state_dir.to_string_lossy(),
+            "--workspace",
+            &ui.workspace.to_string_lossy(),
+            "--list-sessions",
+        ])
+        .output()
+        .unwrap();
+    let list_out = String::from_utf8_lossy(&sessions_after_open.stdout);
+    let _ = std::process::Command::new(super::BIN)
+        .args([
+            "--state-dir",
+            &state_dir.to_string_lossy(),
+            "daemon",
+            "stop",
+        ])
+        .output();
+    assert!(
+        !list_out.contains("session"),
+        "standalone open must not create sessions: {list_out}"
+    );
+
+    // 2. Inline session: `/files` -> peek -> Enter promote -> Ctrl+X w close keeps scrollback.
+    local_model(&ui, &server);
+    ui.start();
+    ui.enter("hist-keep");
+    ui.wait("HISTORY-SENTINEL");
+    ui.wait_idle();
+    ui.enter("/files");
+    ui.wait("工作区文件");
+    ui.send("计划");
+    std::thread::sleep(Duration::from_millis(80));
+    ui.send("\r");
+    ui.wait("[快看]");
+    ui.wait("第二行");
+    ui.send("\r");
+    let promoted = ui.wait_for(
+        |s| !s.contains("[快看]") && s.contains("测试 计划.md") && s.contains("第二行"),
+        "promoted file tab",
+    );
+    assert!(promoted.contains("Ctrl+X w 关闭"), "{promoted}");
+    ui.send("\x18w");
+    let back = ui.wait("HISTORY-SENTINEL");
+    assert!(back.contains("hist-keep"), "{back}");
+}

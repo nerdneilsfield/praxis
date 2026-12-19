@@ -406,6 +406,14 @@ enum Action {
         start: Start,
         question: Vec<String>,
     },
+    /// Open a workspace file directly without creating a session
+    Open {
+        /// File path with optional `:LINE`
+        path: String,
+        /// Start in quick-view peek mode (Enter promotes to a tab)
+        #[arg(long)]
+        preview: bool,
+    },
     /// Manage scheduled prompts delivered to sessions
     #[cfg(feature = "local")]
     #[command(subcommand)]
@@ -1233,6 +1241,81 @@ fn cli() -> Result<ExitCode> {
         list_workspaces_cmd(&global, &target)?;
         return Ok(ExitCode::SUCCESS);
     }
+    if let Some(Action::Open { path, preview }) = &action {
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            usage_error("`praxis open` needs a terminal");
+        }
+        let (ws, open_path) = if target.is_remote() {
+            let ws = workspace_arg(&global, &target, true)?
+                .ok_or("`praxis open --remote` requires `--workspace`")?;
+            (PathBuf::from(ws), path.clone())
+        } else {
+            let (primary, line, fallback) = praxis::tui::split_path_line(path);
+            let candidate = if fallback
+                .as_deref()
+                .is_some_and(|full| Path::new(full).is_file())
+            {
+                (fallback.unwrap_or(primary), None)
+            } else {
+                (primary, line)
+            };
+            let explicit_ws = global.workspace.as_deref().map(absolutize).transpose()?;
+            let abs =
+                absolutize(Path::new(&candidate.0)).unwrap_or_else(|_| PathBuf::from(&candidate.0));
+            let canon = abs.canonicalize().unwrap_or(abs);
+            let cwd = std::env::current_dir()
+                .ok()
+                .and_then(|d| d.canonicalize().ok());
+            let ws = explicit_ws
+                .and_then(|w| w.canonicalize().ok().or(Some(w)))
+                .or_else(|| cwd.as_ref().filter(|dir| canon.starts_with(dir)).cloned())
+                .or_else(|| canon.parent().map(Path::to_path_buf))
+                .unwrap_or_else(|| PathBuf::from("."));
+            let rel = canon
+                .strip_prefix(&ws)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or(candidate.0);
+            let with_line = match candidate.1 {
+                Some(line) => format!("{rel}:{line}"),
+                None => rel,
+            };
+            (ws, with_line)
+        };
+        let tui =
+            praxis::config::Tui::load(global.config.as_deref().filter(|_| !target.is_remote()))
+                .unwrap_or_default();
+        #[cfg(feature = "local")]
+        let state_dir = praxis::config::resolve_state_dir(global.state_dir.as_deref())
+            .unwrap_or_else(|_| ws.join(".praxis-state"));
+        #[cfg(not(feature = "local"))]
+        let state_dir = PathBuf::from(".");
+        let cfg_path = global
+            .config
+            .clone()
+            .unwrap_or_else(|| state_dir.join("config.toml"));
+        let client = runtime()?.block_on(connect_required_rpc(&target, true))?;
+        let worker_cfg = WorkerConfig {
+            workspace: ws,
+            tabs_dir: None,
+            state_dir,
+            config_path: cfg_path,
+            config_explicit: global.config.is_some(),
+            model: None,
+            base_url: None,
+            effort: None,
+            context_window: 0,
+            remote: target.remote_host().map(str::to_owned),
+            permissions: praxis::config::Permissions::default(),
+            new_permissions: None,
+            fullscreen: true,
+            quick: false,
+            theme: tui.theme,
+            images: tui.images,
+            max_width: tui.max_width,
+        };
+        praxis::tui::run_open(target, worker_cfg, client, open_path, *preview)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let Some(action) = action else {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             usage_error("the TUI needs a terminal; use `praxis exec` in a script");
@@ -1473,6 +1556,7 @@ fn cli() -> Result<ExitCode> {
     #[cfg(feature = "local")]
     let cfg_arg = config_arg(&global, &target)?;
     match action {
+        Action::Open { .. } => unreachable!("handled before session startup"),
         Action::Exec(args) => return exec_command(&global, &target, args),
         #[cfg(feature = "local")]
         Action::Session { id, op } => return session_command(&global, &target, &id, op),

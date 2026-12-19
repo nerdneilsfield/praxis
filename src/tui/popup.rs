@@ -765,6 +765,7 @@ pub enum PickerKind {
     Schedules,
     Permissions,
     Trust,
+    Files,
 }
 
 #[derive(Clone)]

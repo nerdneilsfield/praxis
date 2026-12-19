@@ -1833,6 +1833,13 @@ fn picker_lines(
 
 pub fn fullscreen(app: &mut App, frame: &mut Frame) {
     let area = frame.area();
+    if app.file_peek.is_some() {
+        let buffer = frame.buffer_mut();
+        if let Some(doc) = app.peek_doc_mut() {
+            super::files::draw_peek(doc, area, buffer);
+        }
+        return;
+    }
     if let Some(image) = app.pictures.preview.clone() {
         preview(&mut app.pictures, image, area, frame.buffer_mut());
         return;
@@ -1841,7 +1848,7 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
         board(app, area, frame.buffer_mut());
         return;
     }
-    if !app.popups.last().is_some_and(Popup::fullscreen) {
+    if app.active_file.is_some() || !app.popups.last().is_some_and(Popup::fullscreen) {
         screen(app, area, frame.buffer_mut());
         return;
     }
@@ -1894,7 +1901,7 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
                 footer(
                     buffer,
                     area,
-                    "Tab 切组 · ↑↓ 选择 · Enter 查看 · Backspace 返回 · y 复制新增行 · Esc 关闭",
+                    "Tab 切组 · ↑↓ 选择 · Enter 查看 · o/p 快看 · Backspace 返回 · y 复制新增行 · Esc 关闭",
                 );
                 return;
             }

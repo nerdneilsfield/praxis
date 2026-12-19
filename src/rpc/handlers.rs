@@ -1587,7 +1587,38 @@ pub(super) fn workspace_file_read(
         .canonicalize()
         .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?;
     let (resolved, canon_rel) = resolve_workspace_file(&root, &params.path)?;
-    let file = std::fs::File::open(&resolved).map_err(|e| {
+    // Stat before open so FIFOs/pipes without a writer cannot block the RPC worker.
+    let pre_meta = std::fs::metadata(&resolved).map_err(|e| {
+        let code = if e.kind() == std::io::ErrorKind::NotFound {
+            RpcErrorCode::NotFound
+        } else {
+            RpcErrorCode::Failed
+        };
+        rpc_error(code, format!("cannot stat {canon_rel}: {e}"))
+    })?;
+    if !pre_meta.is_file() {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            format!("{canon_rel} is not a regular file"),
+        ));
+    }
+    if pre_meta.len() > MAX_FILE_RPC_BYTES as u64 {
+        return Err(rpc_error(
+            RpcErrorCode::Limit,
+            format!(
+                "file {canon_rel} is {} bytes (limit {MAX_FILE_RPC_BYTES} bytes)",
+                pre_meta.len()
+            ),
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(&resolved).map_err(|e| {
         let code = if e.kind() == std::io::ErrorKind::NotFound {
             RpcErrorCode::NotFound
         } else {

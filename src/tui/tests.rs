@@ -7504,10 +7504,28 @@ fn open_file_tab_preserves_busy_draft_stream_and_deduplicates() {
     app.editor.set("keep my draft");
 
     // Open a Chinese/space path with :42 while the session turn is running.
+    // Exact literal is probed first; on NotFound it falls back to path + line 42.
     let effects = app.open_file("笔记 目录/测试 计划.md:42");
-    let (file_id, req) = match effects.as_slice() {
+    let (file_id, probe_req) = match effects.as_slice() {
         [(id, Effect::ReadFile(req))] => (*id, req.clone()),
         other => panic!("expected ReadFile effect, got {} effects", other.len()),
+    };
+    assert_eq!(probe_req.path, "笔记 目录/测试 计划.md:42");
+    assert_eq!(
+        probe_req.fallback.as_deref(),
+        Some("笔记 目录/测试 计划.md")
+    );
+    assert_eq!(probe_req.fallback_line, Some(42));
+    let fb_effects = app.file_read_fallback(
+        file_id,
+        probe_req.epoch,
+        probe_req.workspace.clone(),
+        probe_req.fallback.clone().unwrap(),
+        probe_req.fallback_line,
+    );
+    let (_, req) = match fb_effects.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected fallback ReadFile, got {} effects", other.len()),
     };
     assert_eq!(req.path, "笔记 目录/测试 计划.md");
     assert_eq!(app.active_file, Some(file_id));
@@ -7535,12 +7553,38 @@ fn open_file_tab_preserves_busy_draft_stream_and_deduplicates() {
     );
     assert_eq!(app.file(file_id).unwrap().scroll, 41);
 
-    // Reopening the same path focuses the existing tab instead of duplicating it.
+    // Reopening with :10 probes exact literal first, then reuses the open tab at line 10.
     let dup = app.open_file("./笔记 目录/测试 计划.md:10");
-    assert!(dup.is_empty());
+    let (dup_id, dup_req) = match dup.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!(
+            "expected literal probe ReadFile, got {} effects",
+            other.len()
+        ),
+    };
+    assert_eq!(dup_req.path, "笔记 目录/测试 计划.md:10");
+    let reuse = app.file_read_fallback(
+        dup_id,
+        dup_req.epoch,
+        dup_req.workspace,
+        dup_req.fallback.unwrap(),
+        dup_req.fallback_line,
+    );
+    assert!(reuse.is_empty());
     assert_eq!(app.entries().len(), 2);
     assert_eq!(app.active_file, Some(file_id));
     assert_eq!(app.file(file_id).unwrap().scroll, 9);
+
+    // Outside absolute paths keep their leading `/` so the daemon rejects them.
+    assert_eq!(super::files::normalize_rel("/tmp/x", "/tmp/work"), "/tmp/x");
+    assert_eq!(
+        super::files::normalize_rel("/tmp/work/a.md", "/tmp/work"),
+        "a.md"
+    );
+    assert_eq!(
+        super::files::normalize_rel("/tmp/work2/a.md", "/tmp/work"),
+        "/tmp/work2/a.md"
+    );
 
     // Render the file view with tab bar and verify header + line 10 appear.
     let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
@@ -7570,4 +7614,164 @@ fn open_file_tab_preserves_busy_draft_stream_and_deduplicates() {
     assert_eq!(app.editor.text(), "keep my draft");
     assert!(app.tail().contains("后台流式内容"));
     assert_eq!(app.tabs().len(), 1);
+}
+
+#[test]
+fn f1b_click_drag_diff_cite_and_readonly_artifact() {
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    app.set_workspace_files(vec!["笔记 目录/测试 计划.md".into(), "src/main.rs".into()]);
+    app.editor.set("已有草稿");
+    app.cells.push(Cell::Assistant {
+        text: "请查看 笔记 目录/测试 计划.md:2".into(),
+        head: true,
+        at: String::new(),
+    });
+
+    // Render fullscreen to populate layout.timeline and layout.cells.
+    let mut terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();
+    terminal
+        .draw(|frame| view::fullscreen(&mut app, frame))
+        .unwrap();
+    let row_y = (0..app.layout.cells.len())
+        .find(|&y| app.layout.cells[y].concat().contains("测试 计划.md"))
+        .expect("path row in timeline");
+    let col_x = app.layout.cells[row_y]
+        .iter()
+        .position(|s| s == "测")
+        .expect("chinese filename column") as u16;
+    let pos = Position::new(
+        app.layout.timeline.x + col_x,
+        app.layout.timeline.y + row_y as u16,
+    );
+    let mouse = |kind, p: Position| MouseEvent {
+        kind,
+        column: p.x,
+        row: p.y,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    // Drag across the path copies text instead of opening a peek.
+    app.mouse(mouse(MouseEventKind::Down(MouseButton::Left), pos));
+    app.mouse(mouse(
+        MouseEventKind::Drag(MouseButton::Left),
+        Position::new(pos.x + 6, pos.y),
+    ));
+    let drag_effects = app.mouse(mouse(
+        MouseEventKind::Up(MouseButton::Left),
+        Position::new(pos.x + 6, pos.y),
+    ));
+    assert!(
+        drag_effects
+            .iter()
+            .any(|(_, e)| matches!(e, Effect::Copy(_))),
+        "drag must copy"
+    );
+    assert!(app.file_peek.is_none());
+
+    // Plain click opens peek overlay and probes exact literal first before fallback.
+    app.mouse(mouse(MouseEventKind::Down(MouseButton::Left), pos));
+    let click_effects = app.mouse(mouse(MouseEventKind::Up(MouseButton::Left), pos));
+    let (peek_id, probe) = match click_effects.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    assert_eq!(probe.path, "笔记 目录/测试 计划.md:2");
+    let fb = app.file_read_fallback(
+        peek_id,
+        probe.epoch,
+        probe.workspace,
+        probe.fallback.unwrap(),
+        probe.fallback_line,
+    );
+    let (_, req) = match fb.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected fallback ReadFile, got {} effects", other.len()),
+    };
+    assert_eq!(req.path, "笔记 目录/测试 计划.md");
+    app.finish_file_read(
+        peek_id,
+        req.epoch,
+        Ok((
+            req.path.clone(),
+            "rev12345".into(),
+            b"l1\nl2\nl3\n".to_vec(),
+        )),
+    );
+    assert_eq!(app.peek_doc().unwrap().scroll, 1);
+
+    // Enter promotes peek to a tab without re-reading.
+    let promote = app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(promote.is_empty());
+    assert!(app.file_peek.is_none());
+    assert_eq!(app.active_file, Some(peek_id));
+    assert_eq!(app.file(peek_id).unwrap().text, "l1\nl2\nl3\n");
+
+    // Re-previewing the open file borrows Existing(id) without re-reading.
+    assert!(app.open_file_peek("笔记 目录/测试 计划.md").is_empty());
+    assert!(matches!(
+        app.file_peek,
+        Some(super::files::PeekTarget::Existing(id)) if id == peek_id
+    ));
+
+    // `@` inside peek cites the path and keeps the existing draft.
+    app.key(KeyEvent::new(KeyCode::Char('@'), KeyModifiers::NONE));
+    assert!(app.file_peek.is_none());
+    assert!(
+        app.editor
+            .text()
+            .starts_with("已有草稿 @\"笔记 目录/测试 计划.md\"")
+    );
+
+    // Read-only artifact with the same name never aliases the workspace file tab.
+    let art_eff = app.open_artifact_peek("art-1");
+    let (art_id, art_req) = match art_eff.as_slice() {
+        [(id, Effect::ReadArtifact(req))] => (*id, req.clone()),
+        other => panic!("expected ReadArtifact, got {} effects", other.len()),
+    };
+    assert_ne!(art_id, peek_id);
+    app.finish_artifact_read(
+        art_id,
+        art_req.epoch,
+        Ok((
+            Some("笔记 目录/测试 计划.md".into()),
+            Some("sha999".into()),
+            b"artifact body".to_vec(),
+            true,
+        )),
+    );
+    let art_doc = app.peek_doc().unwrap();
+    assert_eq!(art_doc.artifact_id.as_deref(), Some("art-1"));
+    assert!(art_doc.text.contains("归档只读"));
+    app.close_file_peek();
+    assert_eq!(app.file(peek_id).unwrap().text, "l1\nl2\nl3\n");
+
+    // Diff browser `o` opens peek on the selected file.
+    let mut browser = super::diff::Browser::new(None);
+    browser.result = Some(Ok(Box::new(crate::rpc::types::WorkspaceDiffResult {
+        branch: "main".into(),
+        base: "HEAD".into(),
+        target: "working".into(),
+        files: vec![crate::rpc::types::DiffFile {
+            kind: "M".into(),
+            path: "src/main.rs".into(),
+            added: 1,
+            removed: 0,
+            binary: false,
+        }],
+        remaining_bytes: 0,
+        diff: String::new(),
+        status: crate::rpc::types::WorkspaceDiffStatus::Changes,
+    })));
+    app.active_file = None;
+    app.popups
+        .push(super::popup::Popup::Pager(super::popup::Pager::new(
+            "差异",
+            super::popup::PagerSource::Diff(Box::new(browser)),
+        )));
+    let diff_eff = app.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
+    assert!(matches!(
+        diff_eff.as_slice(),
+        [(_, Effect::ReadFile(r))] if r.path == "src/main.rs"
+    ));
 }

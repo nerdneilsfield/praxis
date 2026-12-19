@@ -42,6 +42,18 @@ impl Browser {
             left: 0,
         }
     }
+    pub fn selected_file(&self) -> Option<&str> {
+        if let Some(path) = self.request.path.as_deref() {
+            return Some(path);
+        }
+        self.result
+            .as_ref()?
+            .as_ref()
+            .ok()?
+            .files
+            .get(self.file)
+            .map(|f| f.path.as_str())
+    }
     pub fn key(&mut self, key: KeyCode) -> Vec<Effect> {
         if key == KeyCode::Tab {
             self.request.scope = match self.request.scope {

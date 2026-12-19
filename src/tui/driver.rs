@@ -8,7 +8,6 @@ use super::{
     app::{App, Effects, Selection},
     commands::Query,
     editor::EditorImage,
-    files,
     popup::{self, JobRequest, JobUpdate, PickerKind, Popup, SessionInfo},
     state::{Effect, InboxAction, Reply, WorkerConfig},
     term::Term,
@@ -20,24 +19,25 @@ use crate::{
         client::{RpcClient, RpcClientError, RpcTarget, rpc_error, rpc_error_code, watch_to_event},
         format as rpc_format,
         types::{
-            AuthStatusParams, AuthStatusResult, ConfigShowParams, ControlApplyParams,
-            ControlApplyResult, DaemonStatusResult, DecisionAnswerParams, DecisionAnswerResult,
-            DoctorRunParams, ImageInput, InboxDismissParams, InboxDismissResult, InboxQueueParams,
-            InboxQueueResult, InboxRedirectParams, InboxRedirectResult, InboxSteerParams,
-            InboxSteerResult, JobsGetParams, JobsListParams, JobsListResult, JobsStopParams,
-            ModelsListParams, ScheduleAddParams, ScheduleInfo, ScheduleListParams,
-            ScheduleListResult, ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult,
-            SessionBlobParams, SessionBlobResult, SessionBtwCancelParams, SessionBtwNotification,
-            SessionBtwParams, SessionCreateParams, SessionCreateResult, SessionForkParams,
-            SessionForkResult, SessionHistoryPageParams, SessionHistoryPageResult,
-            SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionNameParams,
-            SessionNameResult, SessionNotification, SessionRevertResult, SessionRunState,
-            SessionSummary, SessionWatchesParams, SessionWatchesResult, SessionsListParams,
-            SessionsListResult, TrustStatusKind, TurnCancelParams, TurnCancelResult,
-            TurnStartParams, TurnStartResult, WatchNotification, WorkspaceCompleteParams,
-            WorkspaceCompleteResult, WorkspaceConfigParams, WorkspaceDiffParams,
-            WorkspaceDiffResult, WorkspaceFileReadParams, WorkspaceFileReadResult,
-            WorkspaceGitResult, WorkspaceTrustParams, WorkspaceTrustResult,
+            ArtifactReadResult, ArtifactsReadParams, AuthStatusParams, AuthStatusResult,
+            ConfigShowParams, ControlApplyParams, ControlApplyResult, DaemonStatusResult,
+            DecisionAnswerParams, DecisionAnswerResult, DoctorRunParams, ImageInput,
+            InboxDismissParams, InboxDismissResult, InboxQueueParams, InboxQueueResult,
+            InboxRedirectParams, InboxRedirectResult, InboxSteerParams, InboxSteerResult,
+            JobsGetParams, JobsListParams, JobsListResult, JobsStopParams, ModelsListParams,
+            ScheduleAddParams, ScheduleInfo, ScheduleListParams, ScheduleListResult,
+            ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult, SessionBlobParams,
+            SessionBlobResult, SessionBtwCancelParams, SessionBtwNotification, SessionBtwParams,
+            SessionCreateParams, SessionCreateResult, SessionForkParams, SessionForkResult,
+            SessionHistoryPageParams, SessionHistoryPageResult, SessionHistoryParams,
+            SessionHistoryResult, SessionIdParams, SessionNameParams, SessionNameResult,
+            SessionNotification, SessionRevertResult, SessionRunState, SessionSummary,
+            SessionWatchesParams, SessionWatchesResult, SessionsListParams, SessionsListResult,
+            TrustStatusKind, TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
+            WatchNotification, WorkspaceCompleteParams, WorkspaceCompleteResult,
+            WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult,
+            WorkspaceFileReadParams, WorkspaceFileReadResult, WorkspaceGitResult,
+            WorkspaceTrustParams, WorkspaceTrustResult,
         },
     },
     schedule::format_local,
@@ -215,8 +215,14 @@ enum Msg {
         id: u64,
         epoch: u64,
         fallback: Option<String>,
+        fallback_line: Option<usize>,
         workspace: String,
         result: std::result::Result<WorkspaceFileReadResult, (Option<String>, String)>,
+    },
+    ArtifactReadDone {
+        id: u64,
+        epoch: u64,
+        result: std::result::Result<super::files::ArtifactReadPayload, String>,
     },
     CompleteDone(u64, String, Vec<String>),
     /// What the user has to open or type in the browser to log in.
@@ -468,30 +474,61 @@ pub fn run(
     session: Option<String>,
     first_message: Option<String>,
 ) -> Result<(Option<String>, bool)> {
+    run_inner(target, cfg, client, session, first_message, None)
+}
+
+/// Run the standalone file workbench without attaching or creating any session.
+pub fn run_open(
+    target: RpcTarget,
+    cfg: WorkerConfig,
+    client: Arc<RpcClient>,
+    path: String,
+    preview: bool,
+) -> Result<()> {
+    let _ = run_inner(target, cfg, Some(client), None, None, Some((path, preview)))?;
+    Ok(())
+}
+
+fn run_inner(
+    target: RpcTarget,
+    cfg: WorkerConfig,
+    client: Option<Arc<RpcClient>>,
+    session: Option<String>,
+    first_message: Option<String>,
+    open_only: Option<(String, bool)>,
+) -> Result<(Option<String>, bool)> {
+    let standalone = open_only.is_some();
     #[cfg(feature = "local")]
-    if !target.is_remote() {
+    if !target.is_remote() && !standalone {
         crate::config::refresh_models_background(cfg.state_dir.clone());
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let initial_sessions: Vec<SessionSummary> = match &client {
-        Some(client) => runtime
-            .block_on(client.sessions_list(SessionsListParams {
-                workspace: Some(cfg.workspace.to_string_lossy().into_owned()),
-                all: Some(true),
-                config: None,
-                origin: None,
-            }))
-            .map(|list| list.sessions)
-            .unwrap_or_default(),
-        None => Vec::new(),
+    let initial_sessions: Vec<SessionSummary> = if standalone {
+        Vec::new()
+    } else {
+        match &client {
+            Some(client) => runtime
+                .block_on(client.sessions_list(SessionsListParams {
+                    workspace: Some(cfg.workspace.to_string_lossy().into_owned()),
+                    all: Some(true),
+                    config: None,
+                    origin: None,
+                }))
+                .map(|list| list.sessions)
+                .unwrap_or_default(),
+            None => Vec::new(),
+        }
     };
 
     let model = cfg.model.clone();
     let effort = cfg.effort.clone();
     let mut app = App::new(cfg, model, effort);
-    app.sync_sessions(&initial_sessions, true);
+    app.standalone = standalone;
+    if !standalone {
+        app.sync_sessions(&initial_sessions, true);
+    }
     let _guard = Guard;
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -537,12 +574,14 @@ pub fn run(
             let _ = inbox_msg_tx.send(Msg::Reply(tab, reply, result));
         }
     });
-    let watch_handle = runtime.spawn(watch_loop(
-        tx.clone(),
-        target.clone(),
-        app.cfg.workspace.to_string_lossy().into_owned(),
-    ));
-    let tabs_restored = client.is_some();
+    let watch_handle = (!standalone).then(|| {
+        runtime.spawn(watch_loop(
+            tx.clone(),
+            target.clone(),
+            app.cfg.workspace.to_string_lossy().into_owned(),
+        ))
+    });
+    let tabs_restored = standalone || client.is_some();
     let mut driver = Driver {
         app,
         target,
@@ -569,18 +608,31 @@ pub fn run(
         diagram_tx: None,
     };
     let _enter = runtime.enter();
-    let known: HashSet<String> = initial_sessions
-        .iter()
-        .map(|s| s.session_id.clone())
-        .collect();
-    driver.restore(session, first_message, &known);
-    driver.app.reflow = false;
-    if driver.client.is_some() {
-        driver.effects(vec![(driver.app.id, Effect::Connect)]);
+    if let Some((path, preview)) = open_only {
+        driver.app.link = super::state::Link::Ready;
+        let effects = if preview {
+            driver.app.open_file_peek(&path)
+        } else {
+            driver.app.open_file(&path)
+        };
+        driver.effects(effects);
+        driver.refresh_workspace_files();
+    } else {
+        let known: HashSet<String> = initial_sessions
+            .iter()
+            .map(|s| s.session_id.clone())
+            .collect();
+        driver.restore(session, first_message, &known);
+        driver.app.reflow = false;
+        if driver.client.is_some() {
+            driver.effects(vec![(driver.app.id, Effect::Connect)]);
+        }
     }
     drop(_enter);
     let outcome = runtime.block_on(driver.run());
-    watch_handle.abort();
+    if let Some(handle) = watch_handle {
+        handle.abort();
+    }
     inbox_handle.abort();
     for (_, (_, handle)) in driver.tab_subs.drain() {
         handle.abort();
@@ -1554,6 +1606,7 @@ impl Driver {
                 id,
                 epoch,
                 fallback,
+                fallback_line,
                 workspace,
                 result,
             } => match result {
@@ -1571,38 +1624,18 @@ impl Driver {
                     self.app.finish_file_read(id, epoch, decoded);
                     Vec::new()
                 }
-                Err((Some(code), _)) if code == "not_found" && fallback.is_some() => {
-                    let path = fallback.unwrap();
-                    if let Some(doc) = self.app.file_mut(id)
-                        && doc.epoch == epoch
-                    {
-                        doc.path = path.clone();
-                        doc.title = path
-                            .rsplit('/')
-                            .find(|p| !p.is_empty())
-                            .unwrap_or(&path)
-                            .to_owned();
-                        doc.target_line = None;
-                        vec![(
-                            id,
-                            Effect::ReadFile(files::FileReadRequest {
-                                id,
-                                epoch,
-                                workspace,
-                                path,
-                                fallback: None,
-                                if_revision: None,
-                            }),
-                        )]
-                    } else {
-                        Vec::new()
-                    }
-                }
+                Err((Some(code), _)) if code == "not_found" && fallback.is_some() => self
+                    .app
+                    .file_read_fallback(id, epoch, workspace, fallback.unwrap(), fallback_line),
                 Err((_, message)) => {
                     self.app.finish_file_read(id, epoch, Err(message));
                     Vec::new()
                 }
             },
+            Msg::ArtifactReadDone { id, epoch, result } => {
+                self.app.finish_artifact_read(id, epoch, result);
+                Vec::new()
+            }
             #[cfg(feature = "local")]
             Msg::LoginPrompt(text) => {
                 self.app.notice(text);
@@ -1736,6 +1769,7 @@ impl Driver {
         let want = self.app.cfg.fullscreen
             || self.app.board.is_some()
             || self.app.active_file.is_some()
+            || self.app.file_peek.is_some()
             || self.app.popups.last().is_some_and(Popup::fullscreen);
         if want && self.alt.is_none() {
             self.term.writer().flush()?;
@@ -2689,10 +2723,48 @@ impl Driver {
                 });
             }
             // The app handles these itself.
-            Effect::Close | Effect::Board | Effect::OpenFile(_) => {}
+            Effect::Close
+            | Effect::Board
+            | Effect::OpenFile(_)
+            | Effect::PreviewFile(_)
+            | Effect::OpenArtifact(_)
+            | Effect::Files => {}
+            Effect::RefreshWorkspaceFiles => self.refresh_workspace_files(),
+            Effect::ReadArtifact(req) => {
+                let id = req.id;
+                let epoch = req.epoch;
+                tokio::spawn(async move {
+                    let result = async {
+                        let client = rpc_connect(&target, client)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let chunk: ArtifactReadResult = client
+                            .request(
+                                "artifacts/read",
+                                ArtifactsReadParams {
+                                    session_id: Some(req.session),
+                                    reference: req.reference,
+                                    offset: 0,
+                                    limit: Some(64 * 1024),
+                                    caller: None,
+                                    origin: None,
+                                },
+                            )
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())?;
+                        let bytes = base64::engine::general_purpose::STANDARD
+                            .decode(chunk.data.as_bytes())
+                            .map_err(|e| format!("无法解码归档内容: {e}"))?;
+                        Ok((chunk.name, chunk.sha256, bytes, !chunk.eof))
+                    }
+                    .await;
+                    let _ = tx.send(Msg::ArtifactReadDone { id, epoch, result });
+                });
+            }
             Effect::ReadFile(req) => {
                 let workspace = req.workspace.clone();
                 let fallback = req.fallback.clone();
+                let fallback_line = req.fallback_line;
                 let id = req.id;
                 let epoch = req.epoch;
                 tokio::spawn(async move {
@@ -2719,6 +2791,7 @@ impl Driver {
                         id,
                         epoch,
                         fallback,
+                        fallback_line,
                         workspace,
                         result,
                     });

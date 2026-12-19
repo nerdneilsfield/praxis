@@ -131,6 +131,12 @@ pub enum Command {
     Jobs,
     /// `/open <path[:line]>`: open a workspace file in a tab.
     OpenFile(String),
+    /// `/preview <path[:line]>`: peek a workspace file without creating a tab.
+    PreviewFile(String),
+    /// `/edit <path[:line]>`: open a workspace file tab for editing.
+    EditFile(String),
+    /// `/files`: fuzzy-search workspace files and open a peek preview.
+    Files,
 }
 
 const GOAL_USAGE: &str = "用法: /goal [--check <COMMAND>] [<text>|clear]";
@@ -416,6 +422,9 @@ pub fn parse(input: &str) -> Result<Command> {
             }),
         "/jobs" => bare(Command::Jobs),
         "/open" => Ok(Command::OpenFile(text_arg("/open <路径[:行]>")?)),
+        "/preview" => Ok(Command::PreviewFile(text_arg("/preview <路径[:行]>")?)),
+        "/edit" => Ok(Command::EditFile(text_arg("/edit <路径[:行]>")?)),
+        "/files" => bare(Command::Files),
         "/fork" => Ok(Command::Fork((!arg.is_empty()).then(|| arg.to_owned()))),
         "/btw" if arg.is_empty() => Ok(Command::Btw(BtwCommand::Open)),
         "/btw" if matches!(arg, "clear" | "new") => Ok(Command::Btw(BtwCommand::Clear)),
@@ -575,6 +584,8 @@ impl Command {
                 | Command::Permissions
                 | Command::Trust(_)
                 | Command::OpenFile(_)
+                | Command::PreviewFile(_)
+                | Command::EditFile(_)
         )
     }
 
@@ -716,6 +727,21 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "/open",
         "打开工作区文件 · <路径[:行]>",
         "在独立标签页中打开工作区 UTF-8 文本文件，支持中文、空格路径与可选 `:行号`。\n按 Esc 返回来源会话，Ctrl+X w 关闭当前文件标签页。",
+    ),
+    (
+        "/files",
+        "搜索工作区文件并快看",
+        "使用模糊匹配搜索工作区文件。\nEnter 打开快看浮层，再按 Enter 固定为标签页，@ 插入引用，Esc 关闭。",
+    ),
+    (
+        "/preview",
+        "快看工作区文件 · <路径[:行]>",
+        "以浮层快看工作区文件而不占用标签页；Enter 固定为标签且不重读，@ 插入引用，Esc 关闭。",
+    ),
+    (
+        "/edit",
+        "打开文件编辑标签 · <路径[:行]>",
+        "在文件标签页中打开工作区 UTF-8 文本文件（编辑保存由后续版本接入）。",
     ),
     (
         "/todo",
@@ -1144,6 +1170,8 @@ pub fn takes_argument(name: &str) -> bool {
             | "/logout"
             | "/name"
             | "/open"
+            | "/preview"
+            | "/edit"
     )
 }
 

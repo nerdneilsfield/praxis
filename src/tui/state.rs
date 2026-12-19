@@ -315,8 +315,18 @@ pub enum Effect {
     Refresh,
     /// Open a workspace file tab (raw `/open` argument).
     OpenFile(String),
-    /// Fetch a workspace file over RPC for a file tab.
+    /// Peek a workspace file without creating a tab (raw `/preview` argument).
+    PreviewFile(String),
+    /// Open a read-only archived artifact peek by id.
+    OpenArtifact(String),
+    /// Open the `/files` fuzzy picker.
+    Files,
+    /// Fetch a workspace file over RPC for a file tab or peek.
     ReadFile(super::files::FileReadRequest),
+    /// Fetch a read-only archived artifact over RPC for a file tab or peek.
+    ReadArtifact(super::files::ArtifactReadRequest),
+    /// Refresh `workspace_files` via `workspace/complete(recursive=true)`.
+    RefreshWorkspaceFiles,
     Diff(super::diff::Request),
     Quit,
 }
@@ -3484,6 +3494,7 @@ impl Tab {
                 vec![Effect::Login(command)]
             }
             PickerKind::Trust => vec![Effect::Trust(Some(id == "on"))],
+            PickerKind::Files => vec![Effect::PreviewFile(id)],
             PickerKind::Permissions => {
                 if id == "auto" {
                     let edit = PermissionsEdit::new(&self.effective_permissions());
@@ -4127,6 +4138,7 @@ impl Tab {
                 | Command::Watches
                 | Command::Schedules
                 | Command::Jobs
+                | Command::Files
                 | Command::Todo
                 | Command::Outline
                 | Command::Timeline
@@ -4295,6 +4307,14 @@ impl Tab {
             Command::Drop(target) => self.drop_inbox(target)?,
             Command::Images(mode) => vec![Effect::Images(mode)],
             Command::Sidebar(mode) => vec![Effect::Sidebar(mode)],
+            Command::Query(Query::Artifacts(arg)) => {
+                let trimmed = arg.trim();
+                if !trimmed.is_empty() && !trimmed.contains(char::is_whitespace) {
+                    vec![Effect::OpenArtifact(trimmed.to_owned())]
+                } else {
+                    vec![Effect::Query(Query::Artifacts(arg))]
+                }
+            }
             Command::Query(query) => vec![Effect::Query(query)],
             Command::Trust(set) => vec![Effect::Trust(set)],
             Command::Name(name) => {
@@ -4448,6 +4468,12 @@ impl Tab {
                 vec![Effect::Diff(request)]
             }
             Command::OpenFile(target) => vec![Effect::OpenFile(target)],
+            Command::PreviewFile(target) => vec![Effect::PreviewFile(target)],
+            Command::EditFile(target) => {
+                self.hint = Some("已打开文件标签（编辑保存将于 F3a 接入）".into());
+                vec![Effect::OpenFile(target)]
+            }
+            Command::Files => vec![Effect::Files],
             Command::Revert => {
                 let session = self.session.clone().ok_or("没有活动会话")?;
                 self.plain_result = true;
