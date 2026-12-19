@@ -8107,3 +8107,130 @@ async fn workspace_file_write_enforces_conflict_save_as_perms_and_origin() -> Re
     assert_eq!(fs::read(ws.join("copy.sh"))?, b"copy");
     Ok(())
 }
+
+#[tokio::test]
+async fn f6a_remote_isolation_and_readonly_origin_file_access() -> Result<()> {
+    use base64::Engine as _;
+    use praxis::rpc::types::{Origin, WorkspaceFileWriteParams, WorkspaceFileWriteResult};
+
+    let root = TempDir::new()?;
+    let extra = "\n[[remote]]\nchannel = \"feishu\"\nuser = \"reader\"\nallow = [\"read\"]\n";
+    let (ws_remote, state, _cfg, _guard) =
+        setup_gateway_daemon_with(&root.path, "http://127.0.0.1:9", extra)?;
+    let ws_local = root.path.join("local-ws");
+    fs::create_dir_all(&ws_local)?;
+    fs::write(ws_local.join("note.md"), b"LOCAL-ONLY")?;
+    fs::write(ws_remote.join("note.md"), b"REMOTE-ONLY")?;
+    fs::write(root.path.join("outside.md"), b"SECRET")?;
+
+    // Trust only `ws_remote`, leaving `ws_local` untrusted for the read-only origin.
+    praxis::config::set_project_trust(&state, &ws_remote, true)?;
+
+    let sock = daemon::socket_path(&state);
+    let client =
+        RpcClient::connect_unix(&sock, "praxis-f6a", "0.1.0", Some(build_id().into())).await?;
+    let ws_remote_str = ws_remote.display().to_string();
+    let ws_local_str = ws_local.display().to_string();
+
+    // 1. Opening and saving `note.md` against `ws_remote` never touches `ws_local/note.md`.
+    let remote_read: WorkspaceFileReadResult = client
+        .request(
+            "workspace/fileRead",
+            WorkspaceFileReadParams {
+                workspace: ws_remote_str.clone(),
+                path: "note.md".into(),
+                origin: None,
+                if_revision: None,
+            },
+        )
+        .await?;
+    let remote_bytes =
+        base64::engine::general_purpose::STANDARD.decode(remote_read.bytes_base64.unwrap())?;
+    assert_eq!(remote_bytes, b"REMOTE-ONLY");
+    let remote_written: WorkspaceFileWriteResult = client
+        .request(
+            "workspace/fileWrite",
+            WorkspaceFileWriteParams {
+                workspace: ws_remote_str.clone(),
+                path: "note.md".into(),
+                expected_revision: Some(remote_read.revision),
+                bytes_base64: base64::engine::general_purpose::STANDARD.encode(b"REMOTE-UPDATED"),
+                origin: None,
+            },
+        )
+        .await?;
+    assert_eq!(fs::read(ws_remote.join("note.md"))?, b"REMOTE-UPDATED");
+    assert_eq!(fs::read(ws_local.join("note.md"))?, b"LOCAL-ONLY");
+
+    // 2. Read-only `origin` can read trusted `ws_remote/note.md`.
+    let origin = Origin {
+        channel: "feishu".into(),
+        user: "reader".into(),
+    };
+    let origin_read: WorkspaceFileReadResult = client
+        .request(
+            "workspace/fileRead",
+            WorkspaceFileReadParams {
+                workspace: ws_remote_str.clone(),
+                path: "note.md".into(),
+                origin: Some(origin.clone()),
+                if_revision: None,
+            },
+        )
+        .await?;
+    assert_eq!(origin_read.revision, remote_written.revision);
+
+    // 3. Read-only `origin` is denied on path escape, untrusted workspace, and write.
+    let err_escape = client
+        .request::<_, WorkspaceFileReadResult>(
+            "workspace/fileRead",
+            WorkspaceFileReadParams {
+                workspace: ws_remote_str.clone(),
+                path: "../outside.md".into(),
+                origin: Some(origin.clone()),
+                if_revision: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        praxis::rpc::client::rpc_error_code(&err_escape).as_deref(),
+        Some("denied")
+    );
+    let err_untrusted = client
+        .request::<_, WorkspaceFileReadResult>(
+            "workspace/fileRead",
+            WorkspaceFileReadParams {
+                workspace: ws_local_str,
+                path: "note.md".into(),
+                origin: Some(origin.clone()),
+                if_revision: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        praxis::rpc::client::rpc_error_code(&err_untrusted).as_deref(),
+        Some("denied")
+    );
+    let err_write = client
+        .request::<_, WorkspaceFileWriteResult>(
+            "workspace/fileWrite",
+            WorkspaceFileWriteParams {
+                workspace: ws_remote_str,
+                path: "note.md".into(),
+                expected_revision: Some(remote_written.revision),
+                bytes_base64: base64::engine::general_purpose::STANDARD.encode(b"HACKED"),
+                origin: Some(origin),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        praxis::rpc::client::rpc_error_code(&err_write).as_deref(),
+        Some("denied")
+    );
+    assert_eq!(fs::read(ws_remote.join("note.md"))?, b"REMOTE-UPDATED");
+    assert_eq!(fs::read(ws_local.join("note.md"))?, b"LOCAL-ONLY");
+    Ok(())
+}

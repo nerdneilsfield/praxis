@@ -1340,6 +1340,95 @@ impl App {
         eff
     }
 
+    /// Open a workspace file using structured `(path, mode, line)` from `ui_open_file`,
+    /// independent of `workspace_files` cache or text parsing (handles spaces and root files).
+    pub fn open_file_with_mode(
+        &mut self,
+        raw_path: &str,
+        mode_name: &str,
+        line: Option<usize>,
+    ) -> Effects {
+        let workspace = self.cfg.workspace.to_string_lossy().into_owned();
+        let norm = files::normalize_rel(raw_path, &workspace);
+        if norm.is_empty() {
+            self.hint = Some("文件路径不能为空".into());
+            return Vec::new();
+        }
+        let desired_mode = match mode_name {
+            "source" => files::ViewMode::Source,
+            "table" => files::ViewMode::Table,
+            _ => files::ViewMode::Preview,
+        };
+        let origin_session = (!self.standalone).then(|| self.tabs[self.active].id);
+        let remote = self.cfg.remote.clone();
+        if let Some(existing) = self
+            .files
+            .iter_mut()
+            .find(|doc| doc.matches_key(&remote, &workspace, &norm))
+        {
+            let id = existing.id;
+            if origin_session.is_some() {
+                existing.origin_session = origin_session;
+            }
+            existing.set_mode(desired_mode);
+            if let Some(l) = line {
+                existing.target_line = Some(l);
+                if existing.state == files::FileState::Ready {
+                    match existing.mode {
+                        files::ViewMode::Source => {
+                            existing.jump_to_line(l);
+                            existing.target_line = None;
+                        }
+                        files::ViewMode::Table => {
+                            if let Some(t) = existing.table.as_mut()
+                                && !t.rows.is_empty()
+                            {
+                                t.cursor.0 = l.saturating_sub(1).min(t.rows.len() - 1);
+                                t.anchor = None;
+                                t.ensure_cursor_visible();
+                                existing.target_line = None;
+                            }
+                        }
+                        files::ViewMode::Preview => {}
+                    }
+                }
+            }
+            self.file_peek = None;
+            self.switch_file(id);
+            return Vec::new();
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut doc = FileDoc::new(
+            id,
+            remote.clone(),
+            workspace.clone(),
+            norm.clone(),
+            line,
+            origin_session,
+        );
+        doc.mode = desired_mode;
+        let epoch = doc.epoch;
+        let base_edit_gen = doc.edit_gen;
+        self.file_peek = None;
+        self.files.push(doc);
+        self.entries.push(TabEntry::File(id));
+        self.switch_file(id);
+        vec![(
+            id,
+            Effect::ReadFile(FileReadRequest {
+                id,
+                epoch,
+                base_edit_gen,
+                workspace,
+                path: norm,
+                fallback: None,
+                fallback_line: None,
+                if_revision: None,
+            }),
+        )]
+    }
+
     /// Open a workspace file in the peek overlay (reusing an existing tab doc when open).
     pub fn open_file_peek(&mut self, raw: &str) -> Effects {
         self.open_file_mode(raw, true)
@@ -3388,6 +3477,21 @@ impl App {
         }
         let local_y = usize::from(at.y - area.y);
         let local_x = usize::from(at.x - area.x);
+        if let Some(row) = local_y.checked_add(
+            self.tabs[self.active]
+                .timeline
+                .scroll
+                .min(self.tabs[self.active].timeline.max),
+        ) && let Some(index) = self.tabs[self.active]
+            .rendered
+            .cell_at(row, &self.tabs[self.active].cells)
+            && let Some((path, mode, line)) = self.tabs[self.active]
+                .open_file_notices
+                .get(&index)
+                .cloned()
+        {
+            return self.open_file_with_mode(&path, &mode, line);
+        }
         if let Some(row) = self.layout.cells.get(local_y)
             && let Some(hit) = files::path_at_column(row, local_x, &self.workspace_files)
         {

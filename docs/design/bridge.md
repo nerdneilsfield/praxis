@@ -42,7 +42,7 @@ allow = ["read", "message", "decide"]
 
 | 权限级别 | 允许调用的方法范围 |
 | --- | --- |
-| `read` | 会话与工作区只读查询（含 `session/diff`、`session/recap`、`session/compactions`、`session/worktree`、`session/search`、`session/callOutput`、`session/blob`、`inbox/delivery`、`workspace/git`、`workspace/diff`、`workspace/complete`）、`jobs/list`、`jobs/get`、`jobs/read`、`artifacts/list`、`artifacts/get`、`artifacts/read`、`ui/panels`、`daemon/status`、`daemon/logs`、`auth/status`、`workspace/list`、`sessions/list`、`session/subscribe`、`events/watch`、`session/watches`、`session/resolve`、`schedule/list`、`group/list`、`group/members`、`group/wait`、`session/peerHistory`（仅限 `calls=true` 且不含 `full`/`diff`/`view` 的预览） |
+| `read` | 会话与工作区只读查询（含 `session/diff`、`session/recap`、`session/compactions`、`session/worktree`、`session/search`、`session/callOutput`、`session/blob`、`inbox/delivery`、`workspace/git`、`workspace/diff`、`workspace/complete`、`workspace/fileRead`）、`jobs/list`、`jobs/get`、`jobs/read`、`artifacts/list`、`artifacts/get`、`artifacts/read`、`ui/panels`、`daemon/status`、`daemon/logs`、`auth/status`、`workspace/list`、`sessions/list`、`session/subscribe`、`events/watch`、`session/watches`、`session/resolve`、`schedule/list`、`group/list`、`group/members`、`group/wait`、`session/peerHistory`（仅限 `calls=true` 且不含 `full`/`diff`/`view` 的预览） |
 | `message` | `turn/start`（仅消息回合）、`turn/cancel`、`session/create`、`session/fork`（传 `turn_id` 时同时需要 `read`）、`inbox/queue`、`inbox/steer`、`inbox/redirect`、`inbox/move`、`inbox/pause`、`inbox/resume`、`inbox/dismiss`、`session/btw`、`session/btwSubscribe` 与 `session/btwCancel`（三者同时需要 `read`） |
 | `control` | `control/apply`、`turn/start`（`Compact`/`Refine`/`Distill`/`Execute`）、`session/revert`、`session/name`、`session/discard`、`session/unwatch`、`session/worktreeRemove`、`jobs/stop`、`schedule/add`、`schedule/remove`、`group/get`、`group/add`、`group/send`、`group/cancel` |
 | `decide` | `decision/answer`（回答写入确认、撤销预览、自主模式开启、越权执行确认或结构化提问与表单） |
@@ -51,7 +51,7 @@ allow = ["read", "message", "decide"]
 
 带 `origin` 的请求只能使用 Daemon 启动时的配置：传入 `config`、`base_url`、`env` 或 `state_dir_cli` 一律返回 `denied`，否则只读来源就能让 Daemon 加载任意配置并执行其中的 `!cmd` 或 `[execution].shell`。需要加载配置的查询（`models/list`、`config/show`、`skills/list`、`mcp/list`、`doctor/run`）带 `origin` 时必须传入已放行的 `workspace`（省略返回 `invalid`，未放行返回 `denied`）。拒绝信息不含路径，路径不存在与未放行返回同一个 `denied`，`workspace/complete` 对不存在或越出工作区的目录都返回空列表，`artifacts/get` 与 `artifacts/read` 在远程遇到跨会话 ID 歧义时只返回 `invalid` 而不泄漏候选会话 ID。
 
-下列操作对远程 `origin` 一律拒绝返回 `denied`：`daemon/stop`、`workspace/trust`（带 `set` 变更信任状态时）、`session/markRead`、`schedule/runs`、`session/export`、`session/importPreview`、`session/import`、`jobs/start`，以及 `workspace/complete` 中传入绝对路径。`schedule/{add,list,remove}`、`jobs/{list,get,read,stop}`、`artifacts/{list,get,read}` 与 `ui/panels` 同时拒绝远程 `origin` 传入 `caller`。`daemon/status` 带 `origin` 时返回的会话、计数与用量只覆盖该来源已放行的项目。所有携带 `origin` 的写操作均会在产生的历史事件（`turn_started`、收件箱事件（含 `group/send` 投递）、`user_message`、`decision_resolved`）中持久化 `origin` 字段，确保在任意终端回看都能追溯某句输入或某次审批究竟来自何处。
+下列操作对远程 `origin` 一律拒绝返回 `denied`：`daemon/stop`、`workspace/trust`（带 `set` 变更信任状态时）、`workspace/fileWrite`、`session/markRead`、`schedule/runs`、`session/export`、`session/importPreview`、`session/import`、`jobs/start`，以及 `workspace/complete` 中传入绝对路径。`schedule/{add,list,remove}`、`jobs/{list,get,read,stop}`、`artifacts/{list,get,read}` 与 `ui/panels` 同时拒绝远程 `origin` 传入 `caller`。`daemon/status` 带 `origin` 时返回的会话、计数与用量只覆盖该来源已放行的项目。所有携带 `origin` 的写操作均会在产生的历史事件（`turn_started`、收件箱事件（含 `group/send` 投递）、`user_message`、`decision_resolved`）中持久化 `origin` 字段，确保在任意终端回看都能追溯某句输入或某次审批究竟来自何处。
 
 ## Daemon 侧支撑能力
 
@@ -93,6 +93,7 @@ Daemon 为跨终端及远程 bridge 提供四项基础设施，TUI 与其他长�
 
 - **进度与重试快照**：重连时通过 `session/subscribe`（传 `snapshot_only: true` 或上次 `seq`）先接收 `state.progress` 快照（含 `progress` 项和 `retry.retry_at` 服务端 Unix 毫秒时间戳），用快照替换本地旧进度/倒计时后再追加后续增量；仅应用匹配当前 `execution_id` 的 `progress_updated`，遇到 `model_retry`（`rollback: true`）时按 `text_bytes`/`reasoning_bytes` 截断未提交正文和思考。
 - **产物（artifacts）**：`artifacts/list` 与 `artifacts/get` 只返回元数据；需要内容时经 `artifacts/read` 分页读取 base64 `data`（含 `nextOffset`、`eof`、`capped`，单次上限 64 KiB），跨会话引用歧义时须显式传 `session_id`。
+- **工作区文件只读查看（files）**：具备 `read` 的远程 `origin` 可调用 `workspace/fileRead` 读取已放行项目内的普通文件（支持 `if_revision`，上限 `MAX_FILE_RPC_BYTES`），拒绝未放行工作区、`..`、绝对路径与越界符号链接；首版 `workspace/fileWrite` 对远程 `origin` 一律返回 `denied`，引用回传由渠道绑定原会话与工作区并经 Daemon 复核权限。
 - **面板与表单（panels/forms）**：`ui_panel` 是可重放生命周期事件，重连后可调用 `ui/panels` 获取每块面板 `id` 的最新持久化状态，按钮回调使用稳定的 `action.name`（`label` 仅作展示）；处理 `form` 类决策时提交 `QuestionAnswer.values`，收到 `invalid` 时决策仍处于待决状态可修正重提，收到 `already_resolved` 则刷新已解决态。
 - **持久作业（jobs）**：经 `jobs/list`、`jobs/get` 与 `jobs/read`（`tail_bytes` 与非零 `offset` 互斥、`exitCode` 可为 `null`）观察日志和状态；具备 `control` 权限时可调用 `jobs/stop`（置 `stopped_by` 与 `wake_status="skipped"`，并抑制所有者 `wake=true` W2 唤醒，仅通知类 `wake=false` 回调仍写 `session_notice`）。`jobs/start` 对远程 `origin` 关闭。
 - **未读计数**：远程 `sessions/list` 固定返回 `first_unread_seq: null`、`unread_count: 0`，且 `session/markRead` 禁止远程调用；渠道侧如需已读水位须自行保存，不共享 Daemon 所有者的 `read_through`。

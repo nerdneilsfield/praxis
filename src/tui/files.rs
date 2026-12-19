@@ -611,6 +611,15 @@ impl FileDoc {
                     } else {
                         self.scroll = self.scroll.min(self.max_scroll());
                     }
+                } else if self.mode == ViewMode::Table {
+                    if let Some(line) = self.target_line.take()
+                        && let Some(t) = self.table.as_mut()
+                        && !t.rows.is_empty()
+                    {
+                        t.cursor.0 = line.saturating_sub(1).min(t.rows.len() - 1);
+                        t.anchor = None;
+                        t.ensure_cursor_visible();
+                    }
                 } else if self.follow {
                     self.target_line = None;
                     self.scroll = self.max_scroll();
@@ -1450,6 +1459,19 @@ impl FileDoc {
         }
     }
 
+    pub fn set_mode(&mut self, mode: ViewMode) {
+        self.mode = mode;
+        self.preview_cache = None;
+        if mode == ViewMode::Table && self.table.is_none() && self.state == FileState::Ready {
+            if self.text == self.baseline_text && !self.baseline_bytes.is_empty() {
+                let raw = self.baseline_bytes.clone();
+                self.sync_table_from_bytes(&raw, false);
+            } else {
+                self.sync_table_from_text(false);
+            }
+        }
+    }
+
     pub fn toggle_mode(&mut self) -> Option<ViewMode> {
         if is_markdown(&self.path)
             || is_json(&self.path)
@@ -1982,75 +2004,76 @@ impl FileDoc {
             return Err("预览行号与源码行号不一一对应，请按 p 切到源码选择准确行范围");
         }
 
-        // 1. Real TextArea selection takes precedence over highlight/viewport.
-        let (line_nums, snippet) = if let Some(area) = &self.editor
-            && let Some(((r0, c0), (r1, c1))) = area.selection_range()
-        {
-            let lines = area.lines();
-            let mut nums = Vec::new();
-            let mut parts = Vec::new();
-            let end_r = r1.min(lines.len().saturating_sub(1));
-            for (r, line) in lines.iter().enumerate().take(end_r + 1).skip(r0) {
-                nums.push(r + 1);
-                let slice = if r0 == r1 {
-                    slice_chars(line, c0, Some(c1))
-                } else if r == r0 {
-                    slice_chars(line, c0, None)
-                } else if r == r1 {
-                    slice_chars(line, 0, Some(c1))
-                } else {
-                    line.as_str()
-                };
-                parts.push(slice.to_owned());
-            }
-            (nums, parts.join("\n"))
-        } else if is_log(&self.path) && !self.log_filter.is_empty() {
-            // 2. Filtered log: include ONLY matched visible lines with their true 1-based line numbers.
-            let needle = self.log_filter.to_lowercase();
-            let span = self.viewport_rows.clamp(1, 20);
-            let mut nums = Vec::new();
-            let mut parts = Vec::new();
-            for (idx, line) in self
-                .text
-                .lines()
-                .enumerate()
-                .filter(|(_, l)| l.to_lowercase().contains(&needle))
-                .skip(self.scroll)
-                .take(span)
+        // 1. Filtered log view (outside edit mode) always wins over any stale TextArea selection.
+        let (line_nums, snippet) =
+            if !self.editing && is_log(&self.path) && !self.log_filter.is_empty() {
+                let needle = self.log_filter.to_lowercase();
+                let span = self.viewport_rows.clamp(1, 20);
+                let mut nums = Vec::new();
+                let mut parts = Vec::new();
+                for (idx, line) in self
+                    .text
+                    .lines()
+                    .enumerate()
+                    .filter(|(_, l)| l.to_lowercase().contains(&needle))
+                    .skip(self.scroll)
+                    .take(span)
+                {
+                    nums.push(idx + 1);
+                    parts.push(line.to_owned());
+                }
+                if nums.is_empty() {
+                    return Err("当前日志过滤无可见行可引用");
+                }
+                (nums, parts.join("\n"))
+            } else if let Some(area) = &self.editor
+                && let Some(((r0, c0), (r1, c1))) = area.selection_range()
             {
-                nums.push(idx + 1);
-                parts.push(line.to_owned());
-            }
-            if nums.is_empty() {
-                return Err("当前日志过滤无可见行可引用");
-            }
-            (nums, parts.join("\n"))
-        } else if let Some(hl) = self.highlight_line {
-            // 3. Explicit single-line highlight never pulls in neighboring lines.
-            let line_no = hl.clamp(1, self.line_count.max(1));
-            let text = self
-                .text
-                .lines()
-                .nth(line_no - 1)
-                .unwrap_or_default()
-                .to_owned();
-            (vec![line_no], text)
-        } else {
-            // 4. Unfiltered Source viewport slice.
-            let total = self.line_count.max(1);
-            let start = self.scroll.saturating_add(1).clamp(1, total);
-            let span = self.viewport_rows.clamp(1, 20);
-            let mut nums = Vec::new();
-            let mut parts = Vec::new();
-            for (off, line) in self.text.lines().skip(start - 1).take(span).enumerate() {
-                nums.push(start + off);
-                parts.push(line.to_owned());
-            }
-            if nums.is_empty() {
-                return Err("当前无文本可引用");
-            }
-            (nums, parts.join("\n"))
-        };
+                // 2. Real TextArea selection takes precedence over highlight/viewport.
+                let lines = area.lines();
+                let mut nums = Vec::new();
+                let mut parts = Vec::new();
+                let end_r = r1.min(lines.len().saturating_sub(1));
+                for (r, line) in lines.iter().enumerate().take(end_r + 1).skip(r0) {
+                    nums.push(r + 1);
+                    let slice = if r0 == r1 {
+                        slice_chars(line, c0, Some(c1))
+                    } else if r == r0 {
+                        slice_chars(line, c0, None)
+                    } else if r == r1 {
+                        slice_chars(line, 0, Some(c1))
+                    } else {
+                        line.as_str()
+                    };
+                    parts.push(slice.to_owned());
+                }
+                (nums, parts.join("\n"))
+            } else if let Some(hl) = self.highlight_line {
+                // 3. Explicit single-line highlight never pulls in neighboring lines.
+                let line_no = hl.clamp(1, self.line_count.max(1));
+                let text = self
+                    .text
+                    .lines()
+                    .nth(line_no - 1)
+                    .unwrap_or_default()
+                    .to_owned();
+                (vec![line_no], text)
+            } else {
+                // 4. Unfiltered Source viewport slice.
+                let total = self.line_count.max(1);
+                let start = self.scroll.saturating_add(1).clamp(1, total);
+                let span = self.viewport_rows.clamp(1, 20);
+                let mut nums = Vec::new();
+                let mut parts = Vec::new();
+                for (off, line) in self.text.lines().skip(start - 1).take(span).enumerate() {
+                    nums.push(start + off);
+                    parts.push(line.to_owned());
+                }
+                if nums.is_empty() {
+                    return Err("当前无文本可引用");
+                }
+                (nums, parts.join("\n"))
+            };
 
         let range_label = format!("L{}", compress_ranges(&line_nums));
         let inline =

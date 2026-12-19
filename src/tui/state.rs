@@ -438,6 +438,8 @@ pub struct Tab {
     question_turns: HashMap<i64, String>,
     /// The records of the conversation; the first `printed` are in the scrollback.
     pub cells: Vec<Cell>,
+    /// Structured `(path, mode, line)` targets for `ui_open_file` notices keyed by `cells` index.
+    pub open_file_notices: HashMap<usize, (String, String, Option<usize>)>,
     pub rendered: super::view::Timeline,
     pub printed: usize,
     pub panel_updates: Vec<usize>,
@@ -572,6 +574,7 @@ impl Tab {
             btw: BtwState::default(),
             question_turns: HashMap::new(),
             cells: Vec::new(),
+            open_file_notices: HashMap::new(),
             rendered: Default::default(),
             printed: 0,
             panel_updates: Vec::new(),
@@ -957,11 +960,16 @@ impl Tab {
             "ui_open_file" => {
                 if let Some(path) = payload["path"].as_str().filter(|s| !s.is_empty()) {
                     let mode = payload["mode"].as_str().unwrap_or("preview");
-                    let suffix = payload["line"]
+                    let line = payload["line"]
                         .as_u64()
-                        .map(|n| format!(":{n}"))
-                        .unwrap_or_default();
+                        .and_then(|n| usize::try_from(n).ok())
+                        .filter(|&n| n >= 1);
+                    let suffix = line.map(|n| format!(":{n}")).unwrap_or_default();
                     self.notice(format!("可点击查看 {path}{suffix} [{mode}]"));
+                    self.open_file_notices.insert(
+                        self.cells.len() - 1,
+                        (path.to_owned(), mode.to_owned(), line),
+                    );
                 }
             }
             "tool_images" => {

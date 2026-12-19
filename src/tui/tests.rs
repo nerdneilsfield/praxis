@@ -10567,3 +10567,136 @@ fn f5b_ui_open_file_event_notice_and_no_focus_steal() {
     .unwrap();
     assert!(matches!(req, crate::host::Request::UiOpenFile { .. }));
 }
+
+#[test]
+fn f5_review_fixes_log_and_structured_open_file_click() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    // 1. Editing log, selecting INFO, Esc, filtering ERROR, then @ must cite ONLY ERROR (not stale TextArea selection).
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    let t0 = app.id;
+    let eff_l = app.open_file("app.log");
+    let (lid, lreq) = match eff_l.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        lid,
+        lreq.epoch,
+        lreq.base_edit_gen,
+        Ok((
+            "app.log".into(),
+            "l1".into(),
+            b"INFO hidden\nERROR shown\nINFO also_hidden\n".to_vec(),
+        )),
+    );
+    app.file_mut(lid).unwrap().enter_edit().unwrap();
+    app.file_mut(lid)
+        .unwrap()
+        .edit_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+    app.file_mut(lid)
+        .unwrap()
+        .edit_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+    app.file_mut(lid)
+        .unwrap()
+        .edit_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+    app.file_mut(lid)
+        .unwrap()
+        .edit_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+    app.file_mut(lid).unwrap().exit_edit();
+    app.file_mut(lid).unwrap().set_log_filter("ERROR".into());
+    let (log_cite, _) = app.file(lid).unwrap().handoff_citation().unwrap();
+    assert!(log_cite.contains("L2"), "{log_cite}");
+    assert!(log_cite.contains("ERROR shown"), "{log_cite}");
+    assert!(
+        !log_cite.contains("INFO") && !log_cite.contains("hidden"),
+        "stale TextArea INFO selection leaked:\n{log_cite}"
+    );
+
+    // 2 & 3. Structured `ui_open_file` click with EMPTY `workspace_files` handles:
+    //    - root-level Chinese+space Markdown with `mode="source"` and `line=2` (must NOT stay Preview!)
+    //    - CSV with `mode="table"` and `line=3` (positions cursor on row index 2!)
+    //    - background tab never steals focus.
+    app.workspace_files.clear();
+    app.switch(0);
+    let t_bg = app.new_tab(None);
+    app.switch(0);
+    app.find(t_bg).unwrap().apply(event(
+        1,
+        "tb",
+        "ui_open_file",
+        json!({"path": "报告 汇总.md", "mode": "source", "line": 2}),
+    ));
+    assert_eq!(app.id, t0);
+    assert!(app.active_file.is_none());
+
+    app.find(t0).unwrap().apply(event(
+        2,
+        "t0",
+        "ui_open_file",
+        json!({"path": "报告 汇总.md", "mode": "source", "line": 2}),
+    ));
+    let mut term = Terminal::new(TestBackend::new(80, 16)).unwrap();
+    term.draw(|f| view::fullscreen(&mut app, f)).unwrap();
+    let click_y = (0..app.layout.cells.len())
+        .find(|&y| app.layout.cells[y].concat().contains("报告"))
+        .expect("notice row rendered");
+    let pos_x = app.layout.timeline.x + 4;
+    let pos_y = app.layout.timeline.y + click_y as u16;
+    let click_eff = app.mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: pos_x,
+        row: pos_y,
+        modifiers: KeyModifiers::NONE,
+    });
+    let click_eff = if click_eff.is_empty() {
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: pos_x,
+            row: pos_y,
+            modifiers: KeyModifiers::NONE,
+        })
+    } else {
+        click_eff
+    };
+    let (mid, mreq) = match click_eff.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!(
+            "expected ReadFile from structured click, got {} effects",
+            other.len()
+        ),
+    };
+    assert_eq!(mreq.path, "报告 汇总.md");
+    app.finish_file_read(
+        mid,
+        mreq.epoch,
+        mreq.base_edit_gen,
+        Ok(("报告 汇总.md".into(), "m1".into(), b"l1\nl2\nl3\n".to_vec())),
+    );
+    assert_eq!(
+        app.file(mid).unwrap().mode,
+        super::files::ViewMode::Source,
+        "mode=source must override Markdown default Preview"
+    );
+    assert_eq!(app.file(mid).unwrap().highlight_line, Some(2));
+
+    // Table mode with `line=3` positions cursor on row index 2 (`r2`).
+    let tbl_eff = app.open_file_with_mode("data.csv", "table", Some(3));
+    let (cid, creq) = match tbl_eff.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        cid,
+        creq.epoch,
+        creq.base_edit_gen,
+        Ok((
+            "data.csv".into(),
+            "c1".into(),
+            b"h1,h2\nr1,1\nr2,2\nr3,3\n".to_vec(),
+        )),
+    );
+    assert_eq!(app.file(cid).unwrap().mode, super::files::ViewMode::Table);
+    assert_eq!(app.file(cid).unwrap().table.as_ref().unwrap().cursor.0, 2);
+}
