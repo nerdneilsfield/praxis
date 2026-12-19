@@ -1662,11 +1662,15 @@ fn output(
     }
     let mut output = Vec::new();
     if !text.is_empty() {
-        output.push(serde_json::json!({
+        let mut item = serde_json::json!({
             "type": "message",
             "role": "assistant",
             "content": [{"type": "output_text", "text": text}]
-        }));
+        });
+        if calls.is_empty() && !reasoning.is_empty() {
+            item["reasoning_content"] = std::mem::take(&mut reasoning).into();
+        }
+        output.push(item);
     }
     for (index, call) in calls.into_iter().enumerate() {
         let mut item = serde_json::json!({
