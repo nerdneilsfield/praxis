@@ -3201,7 +3201,40 @@ pub fn recover(state: &Path) -> Result<Vec<String>> {
     let state = state.canonicalize()?;
     let mut db = connect(&state)?;
     let ids: Vec<String> = {
-        let mut stmt = db.prepare("SELECT id FROM sessions ORDER BY rowid")?;
+        let mut stmt = db.prepare(
+            "SELECT s.id
+             FROM sessions s
+             WHERE EXISTS (
+                 SELECT 1
+                 FROM events e
+                 WHERE e.session_id = s.id
+                   AND e.kind IN ('execution_started', 'execution_finished')
+                   AND json_type(e.payload, '$.execution_id') = 'text'
+                   AND json_extract(e.payload, '$.execution_id') != ''
+                 GROUP BY json_extract(e.payload, '$.execution_id')
+                 HAVING MAX(CASE WHEN e.kind = 'execution_started' THEN e.seq END) IS NOT NULL
+                    AND (
+                        MAX(CASE WHEN e.kind = 'execution_finished' THEN e.seq END) IS NULL
+                        OR MAX(CASE WHEN e.kind = 'execution_started' THEN e.seq END)
+                           > MAX(CASE WHEN e.kind = 'execution_finished' THEN e.seq END)
+                    )
+             ) OR EXISTS (
+                 SELECT 1
+                 FROM events e
+                 WHERE e.session_id = s.id
+                   AND e.kind IN ('process_started', 'process_exited')
+                   AND json_type(e.payload, '$.id') = 'text'
+                   AND json_extract(e.payload, '$.id') != ''
+                 GROUP BY json_extract(e.payload, '$.id')
+                 HAVING MAX(CASE WHEN e.kind = 'process_started' THEN e.seq END) IS NOT NULL
+                    AND (
+                        MAX(CASE WHEN e.kind = 'process_exited' THEN e.seq END) IS NULL
+                        OR MAX(CASE WHEN e.kind = 'process_started' THEN e.seq END)
+                           > MAX(CASE WHEN e.kind = 'process_exited' THEN e.seq END)
+                    )
+             )
+             ORDER BY s.rowid",
+        )?;
         stmt.query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
@@ -3870,24 +3903,6 @@ impl History {
         Ok(stmt
             .query_map(params![&self.session, seq], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?)
-    }
-
-    pub(crate) fn execution_events(&self) -> Result<Vec<Event>> {
-        query_events(
-            &self.db,
-            "SELECT rowid,seq,turn_id,kind,payload,at FROM events WHERE session_id=?1 \
-             AND kind IN ('execution_started','execution_finished') ORDER BY seq",
-            params![&self.session],
-        )
-    }
-
-    pub(crate) fn process_events(&self) -> Result<Vec<Event>> {
-        query_events(
-            &self.db,
-            "SELECT rowid,seq,turn_id,kind,payload,at FROM events WHERE session_id=?1 \
-             AND kind IN ('process_started','process_exited') ORDER BY seq",
-            params![&self.session],
-        )
     }
 
     pub(crate) fn latest_context_compact(&self) -> Result<Option<Event>> {

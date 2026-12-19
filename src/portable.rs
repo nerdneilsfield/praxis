@@ -16,13 +16,18 @@ use crate::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::{OptionalExtension, params};
-use serde::{Deserialize, Serialize};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, IgnoredAny, MapAccess, Visitor},
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    fs,
-    io::Write,
+    fmt,
+    fs::{self, File, OpenOptions},
+    io::{BufReader, BufWriter, Write},
+    marker::PhantomData,
     path::{Path, PathBuf},
 };
 
@@ -30,22 +35,6 @@ pub const BUNDLE_FORMAT: &str = "praxis-session-export";
 pub const BUNDLE_VERSION: u32 = 1;
 const SENSITIVE_CONTENT_WARNING: &str =
     "导出内容可能包含业务敏感文本，请确认范围和目标工作区；不会自动发往外部。";
-
-const KNOWN_BUNDLE_FIELDS: &[&str] = &[
-    "format",
-    "version",
-    "exported_at",
-    "source_session_id",
-    "source_workspace",
-    "include_artifacts",
-    "through_turn",
-    "through_seq",
-    "events",
-    "images",
-    "artifacts",
-    "excluded",
-    "sensitive_content_warning",
-];
 
 const EXPORTABLE_EVENT_KINDS: &[&str] = &[
     "turn_started",
@@ -73,7 +62,7 @@ const EXPORTABLE_EVENT_KINDS: &[&str] = &[
     "ui_panel",
 ];
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 struct PortableBundle {
     format: String,
     version: u32,
@@ -93,6 +82,196 @@ struct PortableBundle {
     excluded: ExportExcludedCounts,
     #[serde(default)]
     sensitive_content_warning: String,
+}
+
+struct PortableBundleDoc<I, A> {
+    format: String,
+    version: u32,
+    source_session_id: String,
+    source_workspace: String,
+    events: Vec<PortableEvent>,
+    images: Vec<I>,
+    artifacts: Vec<A>,
+    excluded: ExportExcludedCounts,
+    sensitive_content_warning: String,
+    unknown_fields_ignored: Vec<String>,
+}
+
+impl<'de, I, A> Deserialize<'de> for PortableBundleDoc<I, A>
+where
+    I: Deserialize<'de>,
+    A: Deserialize<'de>,
+{
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct BundleVisitor<I, A>(PhantomData<(I, A)>);
+
+        impl<'de, I, A> Visitor<'de> for BundleVisitor<I, A>
+        where
+            I: Deserialize<'de>,
+            A: Deserialize<'de>,
+        {
+            type Value = PortableBundleDoc<I, A>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> std::result::Result<Self::Value, M::Error>
+            where
+                M: MapAccess<'de>,
+            {
+                let mut format: Option<String> = None;
+                let mut version: Option<u32> = None;
+                let mut exported_at: Option<i64> = None;
+                let mut source_session_id: Option<String> = None;
+                let mut source_workspace: Option<String> = None;
+                let mut include_artifacts: Option<bool> = None;
+                let mut through_turn: Option<Option<String>> = None;
+                let mut through_seq: Option<i64> = None;
+                let mut events: Option<Vec<PortableEvent>> = None;
+                let mut images: Option<Vec<I>> = None;
+                let mut artifacts: Option<Vec<A>> = None;
+                let mut excluded: Option<ExportExcludedCounts> = None;
+                let mut sensitive_content_warning: Option<String> = None;
+                let mut unknown_fields_ignored = Vec::new();
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "format" => {
+                            if format.is_some() {
+                                return Err(de::Error::duplicate_field("format"));
+                            }
+                            format = Some(map.next_value()?);
+                        }
+                        "version" => {
+                            if version.is_some() {
+                                return Err(de::Error::duplicate_field("version"));
+                            }
+                            version = Some(map.next_value()?);
+                        }
+                        "exported_at" => {
+                            if exported_at.is_some() {
+                                return Err(de::Error::duplicate_field("exported_at"));
+                            }
+                            exported_at = Some(map.next_value()?);
+                        }
+                        "source_session_id" => {
+                            if source_session_id.is_some() {
+                                return Err(de::Error::duplicate_field("source_session_id"));
+                            }
+                            source_session_id = Some(map.next_value()?);
+                        }
+                        "source_workspace" => {
+                            if source_workspace.is_some() {
+                                return Err(de::Error::duplicate_field("source_workspace"));
+                            }
+                            source_workspace = Some(map.next_value()?);
+                        }
+                        "include_artifacts" => {
+                            if include_artifacts.is_some() {
+                                return Err(de::Error::duplicate_field("include_artifacts"));
+                            }
+                            include_artifacts = Some(map.next_value()?);
+                        }
+                        "through_turn" => {
+                            if through_turn.is_some() {
+                                return Err(de::Error::duplicate_field("through_turn"));
+                            }
+                            through_turn = Some(map.next_value()?);
+                        }
+                        "through_seq" => {
+                            if through_seq.is_some() {
+                                return Err(de::Error::duplicate_field("through_seq"));
+                            }
+                            through_seq = Some(map.next_value()?);
+                        }
+                        "events" => {
+                            if events.is_some() {
+                                return Err(de::Error::duplicate_field("events"));
+                            }
+                            events = Some(map.next_value()?);
+                        }
+                        "images" => {
+                            if images.is_some() {
+                                return Err(de::Error::duplicate_field("images"));
+                            }
+                            images = Some(map.next_value()?);
+                        }
+                        "artifacts" => {
+                            if artifacts.is_some() {
+                                return Err(de::Error::duplicate_field("artifacts"));
+                            }
+                            artifacts = Some(map.next_value()?);
+                        }
+                        "excluded" => {
+                            if excluded.is_some() {
+                                return Err(de::Error::duplicate_field("excluded"));
+                            }
+                            excluded = Some(map.next_value()?);
+                        }
+                        "sensitive_content_warning" => {
+                            if sensitive_content_warning.is_some() {
+                                return Err(de::Error::duplicate_field(
+                                    "sensitive_content_warning",
+                                ));
+                            }
+                            sensitive_content_warning = Some(map.next_value()?);
+                        }
+                        _ => {
+                            let _: IgnoredAny = map.next_value()?;
+                            unknown_fields_ignored.push(key);
+                        }
+                    }
+                }
+
+                let _ = exported_at.ok_or_else(|| de::Error::missing_field("exported_at"))?;
+                let _ = include_artifacts
+                    .ok_or_else(|| de::Error::missing_field("include_artifacts"))?;
+                let _ = through_seq.ok_or_else(|| de::Error::missing_field("through_seq"))?;
+                let _ = through_turn;
+
+                Ok(PortableBundleDoc {
+                    format: format.ok_or_else(|| de::Error::missing_field("format"))?,
+                    version: version.ok_or_else(|| de::Error::missing_field("version"))?,
+                    source_session_id: source_session_id
+                        .ok_or_else(|| de::Error::missing_field("source_session_id"))?,
+                    source_workspace: source_workspace
+                        .ok_or_else(|| de::Error::missing_field("source_workspace"))?,
+                    events: events.ok_or_else(|| de::Error::missing_field("events"))?,
+                    images: images.unwrap_or_default(),
+                    artifacts: artifacts.unwrap_or_default(),
+                    excluded: excluded.unwrap_or_default(),
+                    sensitive_content_warning: sensitive_content_warning.unwrap_or_default(),
+                    unknown_fields_ignored,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(BundleVisitor(PhantomData))
+    }
+}
+
+#[derive(Deserialize)]
+struct PortablePreviewImage {
+    sha256: String,
+    #[serde(default)]
+    name: Option<String>,
+    included: bool,
+    #[serde(default)]
+    data_base64: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct PortablePreviewArtifact {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    included: bool,
+    #[serde(default)]
+    data_base64: Option<IgnoredAny>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -263,11 +442,7 @@ fn resolve_through_seq(
     end.ok_or_else(|| format!("unknown turn {turn}").into())
 }
 
-fn excluded_counts(
-    db: &rusqlite::Connection,
-    state: &Path,
-    session_id: &str,
-) -> Result<ExportExcludedCounts> {
+fn excluded_counts(db: &rusqlite::Connection, session_id: &str) -> Result<ExportExcludedCounts> {
     let mut opened = HashSet::new();
     let mut resolved = HashSet::new();
     let mut permissions = 0usize;
@@ -315,11 +490,24 @@ fn excluded_counts(
         [session_id],
         |r| r.get(0),
     )?;
-    let pending_inbox = history::pending_inbox(state, session_id).map_or(0, |rows| rows.len());
+    let pending_inbox: i64 = db.query_row(
+        "SELECT COUNT(*) FROM events
+         WHERE session_id=?1
+           AND kind IN ('inbox_queued','inbox_steered','inbox_redirected')
+           AND seq NOT IN (
+             SELECT CAST(json_extract(payload,'$.source_seq') AS INTEGER)
+             FROM events
+             WHERE session_id=?1
+               AND kind IN ('user_message','inbox_dismissed')
+               AND json_extract(payload,'$.source_seq') IS NOT NULL
+           )",
+        [session_id],
+        |r| r.get(0),
+    )?;
     Ok(ExportExcludedCounts {
         pending_decisions,
         active_jobs: active_jobs.max(0) as usize,
-        pending_inbox,
+        pending_inbox: pending_inbox.max(0) as usize,
         watches: watches.max(0) as usize,
         schedules: schedules.max(0) as usize,
         permissions,
@@ -333,28 +521,25 @@ fn atomic_write_json(output: &Path, bundle: &PortableBundle) -> Result<()> {
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    let bytes = serde_json::to_vec_pretty(bundle)?;
-    temp.write_all(&bytes)?;
-    temp.write_all(b"\n")?;
+    {
+        let mut writer = BufWriter::new(&mut temp);
+        serde_json::to_writer_pretty(&mut writer, bundle)?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+    }
     temp.as_file().sync_all()?;
     temp.persist(output).map_err(|e| e.error)?;
     Ok(())
 }
 
-fn read_bundle(source: &Path) -> Result<(PortableBundle, Vec<String>)> {
-    let raw = fs::read(source)?;
-    let value: Value =
-        serde_json::from_slice(&raw).map_err(|e| format!("invalid portable bundle JSON: {e}"))?;
-    let Some(obj) = value.as_object() else {
-        return Err("portable bundle must be a JSON object".into());
-    };
-    let unknown_fields_ignored: Vec<String> = obj
-        .keys()
-        .filter(|k| !KNOWN_BUNDLE_FIELDS.contains(&k.as_str()))
-        .cloned()
-        .collect();
-    let bundle: PortableBundle = serde_json::from_value(value)
-        .map_err(|e| format!("invalid portable bundle fields: {e}"))?;
+fn read_bundle_doc<I, A>(source: &Path) -> Result<PortableBundleDoc<I, A>>
+where
+    I: for<'de> Deserialize<'de>,
+    A: for<'de> Deserialize<'de>,
+{
+    let reader = BufReader::new(File::open(source)?);
+    let bundle: PortableBundleDoc<I, A> = serde_json::from_reader(reader)
+        .map_err(|e| format!("invalid portable bundle JSON: {e}"))?;
     if bundle.format != BUNDLE_FORMAT {
         return Err(format!("unsupported bundle format {}", bundle.format).into());
     }
@@ -367,7 +552,7 @@ fn read_bundle(source: &Path) -> Result<(PortableBundle, Vec<String>)> {
             return Err("invalid image reference in history".into());
         }
     }
-    Ok((bundle, unknown_fields_ignored))
+    Ok(bundle)
 }
 
 /// Export readable history and optional reachable attachments without touching the source session.
@@ -389,40 +574,45 @@ pub(crate) fn export_session(
         "SELECT seq, turn_id, kind, payload, at FROM events
          WHERE session_id=?1 AND seq<=?2 ORDER BY seq ASC",
     )?;
-    let raw_events = stmt
-        .query_map(params![&params.session_id, through_seq], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    let mut finished_calls = HashSet::new();
-    for (_, turn_id, kind, raw, _) in &raw_events {
-        if kind == "execution_finished"
-            && let Ok(v) = serde_json::from_str::<Value>(raw)
-            && let Some(call_id) = v["call_id"].as_str()
-        {
-            finished_calls.insert((turn_id.clone(), call_id.to_owned()));
+    let mut finished_calls: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut parsed_events = Vec::new();
+    let rows = stmt.query_map(params![&params.session_id, through_seq], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+        ))
+    })?;
+    for row in rows {
+        let (seq, turn_id, kind, raw, at) = row?;
+        if !EXPORTABLE_EVENT_KINDS.contains(&kind.as_str()) {
+            continue;
         }
+        let payload: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        if kind == "execution_finished"
+            && let Some(call_id) = payload["call_id"].as_str()
+        {
+            finished_calls
+                .entry(turn_id.clone())
+                .or_default()
+                .insert(call_id.to_owned());
+        }
+        parsed_events.push((seq, turn_id, kind, payload, at));
     }
 
     let mut events = Vec::new();
     let mut kept_seqs = HashSet::new();
-    for (seq, turn_id, kind, raw, at) in raw_events {
-        if !EXPORTABLE_EVENT_KINDS.contains(&kind.as_str()) {
-            continue;
-        }
-        let mut payload: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    for (seq, turn_id, kind, mut payload, at) in parsed_events {
         if kind == "execution_started" {
             let Some(call_id) = payload["call_id"].as_str() else {
                 continue;
             };
-            if !finished_calls.contains(&(turn_id.clone(), call_id.to_owned())) {
+            if !finished_calls
+                .get(&turn_id)
+                .is_some_and(|calls| calls.contains(call_id))
+            {
                 continue;
             }
         }
@@ -476,37 +666,58 @@ pub(crate) fn export_session(
     let mut artifacts = Vec::new();
     let mut included_artifacts = 0usize;
     let mut missing_artifacts = Vec::new();
-    for id in artifact_ids {
-        let Some(row) = history::get_artifact(state, &params.session_id, &id)? else {
-            continue;
-        };
-        let label = row.name.clone().unwrap_or_else(|| row.id.clone());
-        let mut data_base64 = None;
-        let mut included = false;
-        if params.include_artifacts
-            && let Ok(bytes) = fs::read(state.join(&row.path))
-        {
-            data_base64 = Some(STANDARD.encode(&bytes));
-            included = true;
-            included_artifacts += 1;
-        } else {
-            missing_artifacts.push(label);
+    if !artifact_ids.is_empty() {
+        let mut artifact_stmt = db.prepare(
+            "SELECT id, path, size, name, mime, turn_id, sha256, created_at
+             FROM artifacts WHERE session_id=?1 AND id=?2",
+        )?;
+        for id in artifact_ids {
+            let row = artifact_stmt
+                .query_row(params![&params.session_id, &id], |r| {
+                    let size: i64 = r.get(2)?;
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        size.max(0) as u64,
+                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                        r.get::<_, Option<i64>>(7)?,
+                    ))
+                })
+                .optional()?;
+            let Some((row_id, path, size, name, mime, turn_id, sha256, created_at)) = row else {
+                continue;
+            };
+            let label = name.clone().unwrap_or_else(|| row_id.clone());
+            let mut data_base64 = None;
+            let mut included = false;
+            if params.include_artifacts
+                && let Ok(bytes) = fs::read(state.join(&path))
+            {
+                data_base64 = Some(STANDARD.encode(&bytes));
+                included = true;
+                included_artifacts += 1;
+            } else {
+                missing_artifacts.push(label);
+            }
+            artifacts.push(PortableArtifact {
+                id: row_id,
+                size,
+                name,
+                mime,
+                turn_id,
+                sha256,
+                created_at,
+                extension: safe_extension(&path),
+                included,
+                data_base64,
+            });
         }
-        artifacts.push(PortableArtifact {
-            id: row.id,
-            size: row.size,
-            name: row.name,
-            mime: row.mime,
-            turn_id: row.turn_id,
-            sha256: row.sha256,
-            created_at: row.created_at,
-            extension: safe_extension(&row.path),
-            included,
-            data_base64,
-        });
     }
 
-    let excluded = excluded_counts(&db, state, &params.session_id)?;
+    let excluded = excluded_counts(&db, &params.session_id)?;
     let message_count = count_messages(&events);
     let event_count = events.len();
     let bundle = PortableBundle {
@@ -547,7 +758,8 @@ pub(crate) fn preview_import(
     source: &Path,
     target_workspace: &Path,
 ) -> Result<SessionImportPreviewResult> {
-    let (bundle, unknown_fields_ignored) = read_bundle(source)?;
+    let bundle = read_bundle_doc::<PortablePreviewImage, PortablePreviewArtifact>(source)?;
+    let unknown_fields_ignored = bundle.unknown_fields_ignored;
     let mut included_images = 0usize;
     let mut missing_images = Vec::new();
     for img in &bundle.images {
@@ -657,6 +869,49 @@ fn rewrite_event_payload(
     true
 }
 
+struct FileCleanup(Vec<PathBuf>);
+
+impl FileCleanup {
+    fn track(&mut self, path: PathBuf) {
+        self.0.push(path);
+    }
+
+    fn disarm(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for FileCleanup {
+    fn drop(&mut self) {
+        for path in self.0.drain(..) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn write_new_file(path: &Path, bytes: &[u8], cleanup: &mut FileCleanup) -> Result<bool> {
+    match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(mut file) => {
+            cleanup.track(path.to_path_buf());
+            file.write_all(bytes)?;
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+struct ArtifactMeta {
+    new_id: String,
+    rel_path: String,
+    size: i64,
+    name: Option<String>,
+    mime: Option<String>,
+    turn_id: Option<String>,
+    sha256: String,
+    created_at: Option<i64>,
+}
+
 /// Import a portable bundle into `target_workspace` as a brand-new, inactive session.
 /// Never starts turns, restarts jobs, answers questions, restores permissions, or modifies
 /// any file inside `target_workspace`.
@@ -679,45 +934,68 @@ pub(crate) fn import_session(
     let project = project_root(&canonical_ws)?;
     let project_str = project.to_str().ok_or("non UTF-8 project path")?;
 
-    let (bundle, unknown_fields_ignored) = read_bundle(source)?;
+    let PortableBundleDoc {
+        source_session_id,
+        source_workspace,
+        events,
+        images,
+        artifacts,
+        excluded,
+        unknown_fields_ignored,
+        ..
+    } = read_bundle_doc::<PortableImage, PortableArtifact>(source)?;
 
-    // Validate and stage all embedded images before touching SQLite.
+    fs::create_dir_all(state)?;
+    let mut cleanup = FileCleanup(Vec::new());
+
+    // Stream-validate and write embedded images one at a time so large payloads never pile up in RAM.
     let mut imported_images = 0usize;
     let mut missing_images = Vec::new();
-    let mut staged_images = Vec::new();
-    for img in &bundle.images {
-        if !img.included || img.data_base64.is_none() {
-            missing_images.push(img.name.clone().unwrap_or_else(|| img.sha256.clone()));
+    let mut blob_dir: Option<PathBuf> = None;
+    for img in images {
+        let Some(data_base64) = img.data_base64.filter(|_| img.included) else {
+            missing_images.push(img.name.unwrap_or(img.sha256));
             continue;
-        }
+        };
         if !is_valid_sha256(&img.sha256) {
             return Err(format!("invalid image sha256 in bundle: {}", img.sha256).into());
         }
         let ext = image_ext(&img.mime)?;
         let bytes = STANDARD
-            .decode(img.data_base64.as_deref().unwrap())
+            .decode(data_base64)
             .map_err(|_| format!("invalid base64 for image {}", img.sha256))?;
         let actual = sha256_hex(&bytes);
         if actual != img.sha256 {
             return Err(format!("image sha256 mismatch for {}", img.sha256).into());
         }
-        staged_images.push((img.sha256.clone(), ext, bytes));
+        let dir = match &blob_dir {
+            Some(dir) => dir,
+            None => {
+                let dir = state.join("blobs");
+                fs::create_dir_all(&dir)?;
+                blob_dir.insert(dir)
+            }
+        };
+        let dest = dir.join(format!("{}.{ext}", img.sha256));
+        write_new_file(&dest, &bytes, &mut cleanup)?;
+        imported_images += 1;
     }
 
-    // Validate and stage all embedded artifacts with fresh ids so imports never collide.
+    // Stream-validate and write embedded artifacts with fresh ids so imports never collide.
     let mut imported_artifacts = 0usize;
     let mut missing_artifacts = Vec::new();
     let mut missing_artifact_ids = HashSet::new();
     let mut artifact_map = HashMap::new();
-    let mut staged_artifacts = Vec::new();
-    for art in &bundle.artifacts {
-        if !art.included || art.data_base64.is_none() {
+    let mut artifact_metas = Vec::new();
+    let mut artifacts_dir: Option<PathBuf> = None;
+    for art in artifacts {
+        let Some(data_base64) = art.data_base64.filter(|_| art.included) else {
             missing_artifact_ids.insert(art.id.clone());
-            missing_artifacts.push(art.name.clone().unwrap_or_else(|| art.id.clone()));
+            missing_artifacts.push(art.name.unwrap_or(art.id));
             continue;
-        }
+        };
         let bytes = STANDARD
-            .decode(art.data_base64.as_deref().unwrap())
+            .decode(data_base64)
             .map_err(|_| format!("invalid base64 for artifact {}", art.id))?;
         let actual_sha = sha256_hex(&bytes);
         if let Some(expected) = art.sha256.as_deref()
@@ -728,69 +1006,65 @@ pub(crate) fn import_session(
         let new_id = history::new_id();
         let ext = safe_extension(&format!("x.{}", art.extension));
         let rel_path = format!("artifacts/{new_id}.{ext}");
-        artifact_map.insert(art.id.clone(), new_id.clone());
-        staged_artifacts.push((art, new_id, rel_path, actual_sha, bytes));
+        let dir = match &artifacts_dir {
+            Some(dir) => dir,
+            None => {
+                let dir = state.join("artifacts");
+                fs::create_dir_all(&dir)?;
+                artifacts_dir.insert(dir)
+            }
+        };
+        let dest = dir.join(format!("{new_id}.{ext}"));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)?;
+        cleanup.track(dest);
+        file.write_all(&bytes)?;
+        artifact_map.insert(art.id, new_id.clone());
+        artifact_metas.push(ArtifactMeta {
+            new_id,
+            rel_path,
+            size: bytes.len() as i64,
+            name: art.name,
+            mime: art.mime,
+            turn_id: art.turn_id,
+            sha256: actual_sha,
+            created_at: art.created_at,
+        });
     }
 
-    fs::create_dir_all(state)?;
     let mut db = history::connect(&state.canonicalize()?)?;
     let session_id = history::new_id();
     let snapshot_id = history::new_id();
     let config_json = serde_json::to_string(&SessionConfig::default())?;
 
-    // Write content-addressed image blobs and fresh artifact files.
-    if !staged_images.is_empty() {
-        let blob_dir = state.join("blobs");
-        fs::create_dir_all(&blob_dir)?;
-        for (sha, ext, bytes) in staged_images {
-            let dest = blob_dir.join(format!("{sha}.{ext}"));
-            if !dest.exists() {
-                fs::write(&dest, bytes)?;
-            }
-            imported_images += 1;
-        }
-    }
-    let mut written_files = Vec::new();
-    if !staged_artifacts.is_empty() {
-        fs::create_dir_all(state.join("artifacts"))?;
-        for (_, _, rel_path, _, bytes) in &staged_artifacts {
-            let dest = state.join(rel_path);
-            fs::write(&dest, bytes)?;
-            written_files.push(dest);
-        }
-    }
+    let tx = db.transaction()?;
+    tx.execute(
+        "INSERT INTO snapshots(id, session_id, body) VALUES (?1, ?2, '{}')",
+        params![snapshot_id, session_id],
+    )?;
+    tx.execute(
+        "INSERT INTO sessions(id, workspace, project, config, snapshot_id, parent_session)
+         VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+        params![session_id, ws_str, project_str, config_json, snapshot_id],
+    )?;
 
-    let tx = match db.transaction() {
-        Ok(tx) => tx,
-        Err(e) => {
-            for path in written_files {
-                let _ = fs::remove_file(path);
-            }
-            return Err(e.into());
-        }
-    };
-    let result: Result<usize> = (|| {
-        tx.execute(
-            "INSERT INTO snapshots(id, session_id, body) VALUES (?1, ?2, '{}')",
-            params![snapshot_id, session_id],
+    // As in historical forks, keep gaps so folds and compaction still point at the same history.
+    let mut kept = HashSet::new();
+    let mut last_seq = 0;
+    {
+        let mut event_stmt = tx.prepare(
+            "INSERT INTO events(session_id, seq, turn_id, kind, payload, at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
-        tx.execute(
-            "INSERT INTO sessions(id, workspace, project, config, snapshot_id, parent_session)
-             VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
-            params![session_id, ws_str, project_str, config_json, snapshot_id],
-        )?;
-
-        // As in historical forks, keep gaps so folds and compaction still point at the same history.
-        let mut kept = HashSet::new();
-        let mut last_seq = 0;
-        for event in &bundle.events {
+        for mut event in events {
             if !EXPORTABLE_EVENT_KINDS.contains(&event.kind.as_str()) {
                 continue;
             }
-            let mut payload = event.payload.clone();
             if !rewrite_event_payload(
                 &event.kind,
-                &mut payload,
+                &mut event.payload,
                 &artifact_map,
                 &missing_artifact_ids,
                 &kept,
@@ -805,71 +1079,60 @@ pub(crate) fn import_session(
             let at = if event.at.is_empty() {
                 chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
             } else {
-                event.at.clone()
+                event.at
             };
-            tx.execute(
-                "INSERT INTO events(session_id, seq, turn_id, kind, payload, at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    session_id,
-                    event.seq,
-                    event.turn_id,
-                    event.kind,
-                    payload.to_string(),
-                    at
-                ],
-            )?;
+            event_stmt.execute(params![
+                session_id,
+                event.seq,
+                event.turn_id,
+                event.kind,
+                event.payload.to_string(),
+                at
+            ])?;
             kept.insert(event.seq);
         }
+    }
+    let event_count = kept.len();
 
-        for (art, new_id, rel_path, actual_sha, bytes) in &staged_artifacts {
-            tx.execute(
-                "INSERT INTO artifacts(id, session_id, path, size, name, mime, turn_id, sha256, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    new_id,
-                    session_id,
-                    rel_path,
-                    bytes.len() as i64,
-                    art.name,
-                    art.mime,
-                    art.turn_id,
-                    actual_sha,
-                    art.created_at,
-                ],
-            )?;
+    if !artifact_metas.is_empty() {
+        let mut artifact_stmt = tx.prepare(
+            "INSERT INTO artifacts(id, session_id, path, size, name, mime, turn_id, sha256, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?;
+        for art in &artifact_metas {
+            artifact_stmt.execute(params![
+                art.new_id,
+                session_id,
+                art.rel_path,
+                art.size,
+                art.name,
+                art.mime,
+                art.turn_id,
+                art.sha256,
+                art.created_at,
+            ])?;
             imported_artifacts += 1;
         }
+    }
 
-        tx.execute(
-            "UPDATE sessions SET read_through=?2 WHERE id=?1",
-            params![session_id, last_seq],
-        )?;
-        tx.commit()?;
-        Ok(kept.len())
-    })();
-
-    let event_count = match result {
-        Ok(count) => count,
-        Err(e) => {
-            for path in written_files {
-                let _ = fs::remove_file(path);
-            }
-            return Err(e);
-        }
-    };
+    tx.execute(
+        "UPDATE sessions SET read_through=?2 WHERE id=?1",
+        params![session_id, last_seq],
+    )?;
+    tx.commit()?;
+    cleanup.disarm();
 
     Ok(SessionImportResult {
         session_id,
-        source_session_id: bundle.source_session_id,
-        source_workspace: bundle.source_workspace,
+        source_session_id,
+        source_workspace,
         target_workspace: ws_str.to_owned(),
         event_count,
         imported_images,
         missing_images,
         imported_artifacts,
         missing_artifacts,
-        excluded: bundle.excluded,
+        excluded,
         unknown_fields_ignored,
     })
 }

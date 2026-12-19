@@ -854,14 +854,17 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
         );
     }
     history::release_unanswered(&state)?;
-    crate::runtime::remove_stale_dirs(Path::new("/tmp"));
-    crate::runtime::remove_stale_dirs(&state.join("exec"));
     let listener = Arc::new(UnixListener::bind(&path)?);
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
     let bound_id = fs::symlink_metadata(&path)
         .ok()
         .map(|meta| (meta.dev(), meta.ino()));
     tracing::info!("listening on {}", path.display());
+    let stale_exec_dir = state.join("exec");
+    thread::spawn(move || {
+        crate::runtime::remove_stale_dirs(Path::new("/tmp"));
+        crate::runtime::remove_stale_dirs(&stale_exec_dir);
+    });
     let svc = Service {
         state,
         config: config.map(Path::to_path_buf),

@@ -3,15 +3,20 @@ use crate::{
     config::{Log, LogRotation},
 };
 use std::{
-    env, fs, io,
+    env,
+    fs::{self, File},
+    io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
-        OnceLock,
+        Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
-use tracing_appender::rolling::{RollingFileAppender, Rotation};
+use tracing_appender::{
+    non_blocking::WorkerGuard,
+    rolling::{RollingFileAppender, Rotation},
+};
 use tracing_subscriber::{EnvFilter, Layer, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
 #[derive(Clone, Debug)]
@@ -32,6 +37,8 @@ pub struct LogFileEntry {
 }
 
 static ACTIVE_CONFIG: OnceLock<ActiveLogConfig> = OnceLock::new();
+static FILE_GUARD: Mutex<Option<WorkerGuard>> = Mutex::new(None);
+const TAIL_CHUNK_BYTES: usize = 64 * 1024;
 static LOG_COUNTS: [AtomicU64; 5] = [
     AtomicU64::new(0),
     AtomicU64::new(0),
@@ -306,30 +313,43 @@ pub fn init(log: &Log, default_file: Option<PathBuf>, default_stderr_level: &str
         resolve_file_from(praxis_log_file.as_deref(), log.file.as_deref(), "config")?;
     let active_file = explicit_file.clone().or_else(|| default_file.clone());
 
-    let file_layer = match (file_filter, explicit_file, default_file) {
+    let (file_layer, pending_guard) = match (file_filter, explicit_file, default_file) {
         (Some(filter), Some(path), _) => {
             let appender = build_file_appender(&path, log.rotation, log.max_files)
                 .map_err(|error| format!("log file {}: {error}", path.display()))?;
-            Some(
-                fmt::layer()
-                    .with_ansi(false)
-                    .with_target(true)
-                    .compact()
-                    .with_writer(appender)
-                    .with_filter(filter),
+            let (writer, guard) = tracing_appender::non_blocking(appender);
+            (
+                Some(
+                    fmt::layer()
+                        .with_ansi(false)
+                        .with_target(true)
+                        .compact()
+                        .with_writer(writer)
+                        .with_filter(filter),
+                ),
+                Some(guard),
             )
         }
-        (Some(filter), None, Some(path)) => build_file_appender(&path, log.rotation, log.max_files)
-            .ok()
-            .map(|appender| {
-                fmt::layer()
-                    .with_ansi(false)
-                    .with_target(true)
-                    .compact()
-                    .with_writer(appender)
-                    .with_filter(filter)
-            }),
-        _ => None,
+        (Some(filter), None, Some(path)) => {
+            match build_file_appender(&path, log.rotation, log.max_files) {
+                Ok(appender) => {
+                    let (writer, guard) = tracing_appender::non_blocking(appender);
+                    (
+                        Some(
+                            fmt::layer()
+                                .with_ansi(false)
+                                .with_target(true)
+                                .compact()
+                                .with_writer(writer)
+                                .with_filter(filter),
+                        ),
+                        Some(guard),
+                    )
+                }
+                Err(_) => (None, None),
+            }
+        }
+        _ => (None, None),
     };
 
     let stderr_layer = stderr_filter.map(|filter| {
@@ -363,12 +383,16 @@ pub fn init(log: &Log, default_file: Option<PathBuf>, default_stderr_level: &str
     if file_layer.is_none() && stderr_layer.is_none() && stdout_layer.is_none() {
         return Ok(());
     }
-    let _ = tracing_subscriber::registry()
+    if tracing_subscriber::registry()
         .with(counter_layer)
         .with(file_layer)
         .with(stderr_layer)
         .with(stdout_layer)
-        .try_init();
+        .try_init()
+        .is_ok()
+    {
+        *FILE_GUARD.lock().unwrap_or_else(|e| e.into_inner()) = pending_guard;
+    }
     Ok(())
 }
 
@@ -493,6 +517,116 @@ pub fn read_tail_lines(
     read_tail_lines_with_state(files, max_lines, min_level).map(|(lines, _, _)| lines)
 }
 
+fn strip_cr(line: &[u8], terminated_by_nl: bool) -> &[u8] {
+    if terminated_by_nl {
+        line.strip_suffix(b"\r").unwrap_or(line)
+    } else {
+        line
+    }
+}
+
+fn read_file_tail_reverse(
+    path: &Path,
+    max_lines: usize,
+    min_level: Option<u8>,
+    need_keep: bool,
+) -> Result<Option<(u64, bool, Vec<String>)>> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("{}: {err}", path.display()).into()),
+    };
+    let need_keep = need_keep && min_level.is_some();
+    let file_len = file
+        .metadata()
+        .map_err(|err| format!("{}: {err}", path.display()))?
+        .len();
+    if file_len == 0 || (max_lines == 0 && !need_keep) {
+        return Ok(Some((file_len, false, Vec::new())));
+    }
+
+    let mut pos = file_len;
+    let mut first_chunk = true;
+    let mut cur_has_nl = true;
+    let mut chunk = Vec::with_capacity(TAIL_CHUNK_BYTES);
+    let mut carry = Vec::new();
+    let mut rev_lines = Vec::new();
+    let mut pending_cont = Vec::new();
+    let mut latest_keep: Option<bool> = None;
+
+    let mut process_line = |raw: &[u8], terminated_by_nl: bool| -> bool {
+        let text = String::from_utf8_lossy(strip_cr(raw, terminated_by_nl));
+        match min_level {
+            Some(lvl) => {
+                if let Some(level) = line_level(&text) {
+                    if latest_keep.is_none() {
+                        latest_keep = Some(level <= lvl);
+                    }
+                    if max_lines > 0 {
+                        if level <= lvl {
+                            rev_lines.append(&mut pending_cont);
+                            rev_lines.push(text.into_owned());
+                        } else {
+                            pending_cont.clear();
+                        }
+                    }
+                } else if max_lines > 0 {
+                    pending_cont.push(text.into_owned());
+                }
+            }
+            None => {
+                if max_lines > 0 {
+                    rev_lines.push(text.into_owned());
+                }
+            }
+        }
+        let lines_done = max_lines == 0 || rev_lines.len() >= max_lines;
+        let keep_done = !need_keep || latest_keep.is_some();
+        lines_done && keep_done
+    };
+
+    'scan: while pos > 0 {
+        let start = pos.saturating_sub(TAIL_CHUNK_BYTES as u64);
+        let len = (pos - start) as usize;
+        chunk.resize(len, 0);
+        file.seek(SeekFrom::Start(start))
+            .map_err(|err| format!("{}: {err}", path.display()))?;
+        file.read_exact(&mut chunk)
+            .map_err(|err| format!("{}: {err}", path.display()))?;
+        if !carry.is_empty() {
+            chunk.extend_from_slice(&carry);
+            carry.clear();
+        }
+        if first_chunk {
+            first_chunk = false;
+            if chunk.last() == Some(&b'\n') {
+                chunk.pop();
+                cur_has_nl = true;
+            } else {
+                cur_has_nl = false;
+            }
+        }
+        let mut end = chunk.len();
+        while let Some(nl) = chunk[..end].iter().rposition(|&b| b == b'\n') {
+            let done = process_line(&chunk[nl + 1..end], cur_has_nl);
+            cur_has_nl = true;
+            if done {
+                break 'scan;
+            }
+            end = nl;
+        }
+        if start == 0 {
+            let _ = process_line(&chunk[..end], cur_has_nl);
+            break;
+        }
+        carry.extend_from_slice(&chunk[..end]);
+        pos = start;
+    }
+
+    rev_lines.reverse();
+    Ok(Some((file_len, latest_keep.unwrap_or(false), rev_lines)))
+}
+
 pub fn read_tail_lines_with_state(
     files: &[PathBuf],
     max_lines: usize,
@@ -502,39 +636,34 @@ pub fn read_tail_lines_with_state(
         return Ok((Vec::new(), 0, false));
     };
     if max_lines == 0 {
-        let bytes = match fs::read(latest) {
-            Ok(bytes) => bytes,
+        if let Some(lvl) = min_level {
+            let Some((offset, latest_keep, _)) =
+                read_file_tail_reverse(latest, 0, Some(lvl), true)?
+            else {
+                return Ok((Vec::new(), 0, false));
+            };
+            return Ok((Vec::new(), offset, latest_keep));
+        }
+        let meta = match fs::metadata(latest) {
+            Ok(meta) => meta,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), 0, false)),
             Err(err) => return Err(format!("{}: {err}", latest.display()).into()),
         };
-        let offset = bytes.len() as u64;
-        let mut latest_keep = false;
-        if let Some(lvl) = min_level {
-            let text = String::from_utf8_lossy(&bytes);
-            let raw_lines: Vec<String> = text.lines().map(str::to_owned).collect();
-            let _ = filter_lines_by_level_stateful(&raw_lines, lvl, &mut latest_keep);
-        }
-        return Ok((Vec::new(), offset, latest_keep));
+        return Ok((Vec::new(), meta.len(), false));
     }
     let mut chunks = Vec::new();
     let mut total = 0usize;
     let mut latest_offset = 0u64;
     let mut latest_keep = false;
     for (idx, path) in files.iter().rev().enumerate() {
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(format!("{}: {err}", path.display()).into()),
-        };
-        let text = String::from_utf8_lossy(&bytes);
-        let raw_lines: Vec<String> = text.lines().map(str::to_owned).collect();
-        let mut keep = false;
-        let filtered = match min_level {
-            Some(lvl) => filter_lines_by_level_stateful(&raw_lines, lvl, &mut keep),
-            None => raw_lines,
+        let remaining = max_lines.saturating_sub(total);
+        let Some((len, keep, filtered)) =
+            read_file_tail_reverse(path, remaining, min_level, idx == 0)?
+        else {
+            continue;
         };
         if idx == 0 {
-            latest_offset = bytes.len() as u64;
+            latest_offset = len;
             latest_keep = keep;
         }
         total += filtered.len();
