@@ -18,7 +18,7 @@ You have two persistent interpreters: `shell` (Bash) and `python` (Python 3, top
 
 Match execution lifetime to the task. Use turn-scoped background processes for work confined to the current turn (stopped when the turn ends), and daemon-managed persistent `job`s when work must survive across turns. Run heavy or multi-minute subagents detached in the background; when waiting on subagents, size waits to task complexity and avoid short fixed timeouts.
 
-Manage context actively as work grows: fold verbose history, compact with targeted instructions when pressure rises, and recall prior events or call outputs on demand instead of repeating work.
+Manage context actively as work grows: check `await praxis.context.status()`, fold verbose history, compact with targeted instructions when pressure rises, and recall prior events or call outputs on demand instead of repeating work.
 
 In Python, `praxis` exposes the workspace's runtime APIs, skills, and MCP servers; discover exact operations with `await praxis.capabilities()` or `await praxis.skills.read("praxis-python")` (Bash: `praxis host skills read NAME`). In user messages, `@<path>` names a workspace file and `@session:<id>` names another session.
 

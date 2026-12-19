@@ -155,6 +155,7 @@ for call in await peer.calls(turn_id=turn_id, failed=True, limit=5):
 
 ```python
 print((await praxis.context.usage()).meter)        # one-line usage summary
+print(await praxis.context.status())               # read-only window, estimated/measured, threshold, output budget, last compaction
 await praxis.context.fold(through=None)            # fold the working view up to seq (default: now); unfold() undoes it
 await praxis.context.pin(seq)                      # pin a user_message so it survives compaction; unpin(seq)
 await praxis.context.compact(instructions="keep the failing test names")   # takes effect before the next model request

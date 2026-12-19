@@ -898,6 +898,7 @@ impl Kernels {
                                         history.processes().stop(history, &[json!(id)])?
                                     }
                                     Request::SessionContext => program.context.clone(),
+                                    Request::SessionContextStatus => program.context_status.clone(),
                                     Request::SessionFold { through } => {
                                         let through = through
                                             .unwrap_or(history.last_seq())

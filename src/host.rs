@@ -69,6 +69,7 @@ pub(crate) fn capabilities(
             daemon.or(control)
         ),
         entry("models", "await praxis.models()", None),
+        entry("context.status", "await praxis.context.status()", None),
         entry("skills.list", "await praxis.skills.list()", None),
         entry("mcp.tools", "await praxis.mcp.servers()", bridge.or(mcp)),
         entry("process.network", "/permissions", bridge.or(network)),
@@ -343,6 +344,8 @@ pub(crate) enum Request {
     JobsStop { id: String },
     #[serde(rename = "session.context")]
     SessionContext,
+    #[serde(rename = "session.context.status")]
+    SessionContextStatus,
     #[serde(rename = "session.fold")]
     SessionFold {
         #[serde(default)]
@@ -751,6 +754,8 @@ pub enum Agent {
 #[derive(Subcommand)]
 pub enum Session {
     Context,
+    /// Read detailed context window, budget, measured/estimated tokens, and last compaction.
+    ContextStatus,
     Fold {
         #[arg(long)]
         through: Option<i64>,
@@ -1075,6 +1080,7 @@ fn to_request(action: Action) -> Result<Request> {
             turn_id: turn,
         },
         Action::Session(Session::Context) => Request::SessionContext,
+        Action::Session(Session::ContextStatus) => Request::SessionContextStatus,
         Action::Session(Session::Fold { through }) => Request::SessionFold { through },
         Action::Session(Session::Unfold) => Request::SessionUnfold,
         Action::Session(Session::Compact { instructions }) => {

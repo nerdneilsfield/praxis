@@ -116,6 +116,8 @@ pub(crate) struct Execute {
     #[serde(skip)]
     pub context: Value,
     #[serde(skip)]
+    pub context_status: Value,
+    #[serde(skip)]
     pub operations: Vec<Value>,
 }
 
@@ -1850,6 +1852,48 @@ impl Session {
         Ok((None, estimated, true))
     }
 
+    pub(crate) fn context_status_json(&self, estimated_input: usize) -> Result<Value> {
+        let window = self.fixed.model.context_window;
+        let max_output = self.fixed.model.reserve_output_tokens;
+        let (measured_input, budget_input, budget_estimated) =
+            self.input_for_budget(estimated_input)?;
+        let auto_compact_at =
+            context_budget::auto_compact_threshold(window, self.fixed.context.auto_compact);
+        let current_output_budget = context_budget::dynamic_output_budget(
+            window,
+            max_output,
+            budget_input,
+            budget_estimated,
+        );
+        let remaining_before_compact = context_budget::remaining_before_compact(
+            auto_compact_at,
+            measured_input.unwrap_or(estimated_input),
+        );
+        let last_compaction = self.history.latest_context_compact()?.map(|event| {
+            json!({
+                "seq": event.seq,
+                "reason": event.payload.get("reason").cloned().unwrap_or(Value::Null),
+                "auto": event.payload.get("auto").cloned().unwrap_or(json!(false)),
+                "emergency": event.payload.get("emergency").cloned().unwrap_or(json!(false)),
+                "from_seq": event.payload.get("from_seq").cloned().unwrap_or(Value::Null),
+                "to_seq": event.payload.get("to_seq").cloned().unwrap_or(Value::Null),
+                "estimated_before": event.payload.get("estimated_before").cloned().unwrap_or(Value::Null),
+                "estimated_after": event.payload.get("estimated_after").cloned().unwrap_or(Value::Null),
+            })
+        });
+        Ok(json!({
+            "window": window,
+            "estimated_input": estimated_input,
+            "measured_input": measured_input,
+            "auto_compact_at": auto_compact_at,
+            "remaining_before_compact": remaining_before_compact,
+            "max_output": max_output,
+            "current_output_budget": current_output_budget,
+            "last_compaction": last_compaction,
+            "folded_through_seq": self.folded_through()?,
+        }))
+    }
+
     fn context_budget(&self) -> usize {
         self.fixed.model.context_window
     }
@@ -2325,6 +2369,7 @@ impl Session {
                 self.cancellation.check()?;
                 match call {
                     PlannedCall::Execute { call_id, program } => {
+                        program.context_status = self.context_status_json(last_estimate)?;
                         let event = json!({"call_id": call_id});
                         let output = self.run_program(
                             event,
@@ -2702,6 +2747,7 @@ impl Session {
                     escalate: false,
                     justification: String::new(),
                     context: json!({}),
+                    context_status: json!({}),
                     operations: Vec::new(),
                 };
                 let mut kernels = runtime::Kernels::default();
@@ -2811,6 +2857,7 @@ impl Session {
                 escalate: false,
                 justification: String::new(),
                 context: Value::Null,
+                context_status: self.context_status_json(estimate)?,
                 operations: Vec::new(),
             };
             self.run_program(event, &mut program, &meter, None, &mut Refuse)?;
