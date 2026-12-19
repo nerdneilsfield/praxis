@@ -38,6 +38,28 @@ pub enum PendingFileAction {
     Quit(u64),
 }
 
+/// Active single-line prompt inside a file tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilePrompt {
+    SaveAs {
+        doc_id: u64,
+        buf: String,
+    },
+    Search {
+        doc_id: u64,
+        buf: String,
+    },
+    ReplaceFind {
+        doc_id: u64,
+        find: String,
+    },
+    ReplaceWith {
+        doc_id: u64,
+        find: String,
+        with: String,
+    },
+}
+
 fn apply_file_read_result(
     doc: &mut FileDoc,
     base_edit_gen: u64,
@@ -169,8 +191,8 @@ pub struct App {
     file_modes: HashMap<(Option<String>, String, String), files::ViewMode>,
     /// Confirmation prompt when closing a dirty file tab or quitting with unsaved files.
     pub pending_file_action: Option<PendingFileAction>,
-    /// Active Save-As relative path prompt `(doc_id, typed_path)`.
-    pub save_as_input: Option<(u64, String)>,
+    /// Active single-line file prompt (Save-As, Search, or Replace).
+    pub file_prompt: Option<FilePrompt>,
     /// Sessions the board shows that have no tab. They live while it is open.
     peeks: Vec<Tab>,
     next_id: u64,
@@ -272,7 +294,7 @@ impl App {
             split_doc: None,
             file_modes: HashMap::new(),
             pending_file_action: None,
-            save_as_input: None,
+            file_prompt: None,
             peeks: Vec::new(),
             next_id: 1,
             waiting: Vec::new(),
@@ -866,6 +888,64 @@ impl App {
         self.tabs[self.active].show_picker(PickerKind::FileLinks, "文档链接", rows, 0);
     }
 
+    fn open_file_checkboxes(&mut self) {
+        let Some(doc) = self.focused_file() else {
+            return;
+        };
+        if doc.artifact_id.is_some() {
+            self.hint = Some("归档产物为只读，不能勾选任务".into());
+            return;
+        }
+        if doc.checkboxes.is_empty() {
+            self.hint = Some("当前文档没有任务复选框".into());
+            return;
+        }
+        let selected = doc
+            .checkboxes
+            .iter()
+            .position(|cb| cb.source_line > doc.scroll)
+            .unwrap_or(0);
+        let rows: Vec<PickerRow> = doc
+            .checkboxes
+            .iter()
+            .enumerate()
+            .map(|(i, cb)| {
+                let mark = if cb.checked { "[x]" } else { "[ ]" };
+                PickerRow {
+                    id: format!("{i}"),
+                    search: cb.text.clone(),
+                    group: None,
+                    line: ratatui::text::Line::raw(format!(
+                        "{mark} {}  L{}",
+                        cb.text, cb.source_line
+                    )),
+                }
+            })
+            .collect();
+        self.tabs[self.active].show_picker(
+            PickerKind::FileCheckboxes,
+            "切换任务复选框",
+            rows,
+            selected,
+        );
+    }
+
+    fn handle_file_checkbox_pick(&mut self, id: &str) {
+        let Ok(index) = id.parse::<usize>() else {
+            return;
+        };
+        if self.file_peek.is_some() {
+            self.promote_file_peek();
+        }
+        if let Some(doc) = self.focused_file_mut() {
+            if doc.toggle_checkbox_at(index) {
+                self.hint = Some("已切换复选框（u/Ctrl+Z 可撤销 · Ctrl+S 保存）".into());
+            } else {
+                self.hint = Some("无法切换该任务".into());
+            }
+        }
+    }
+
     fn focused_file(&self) -> Option<&FileDoc> {
         if let Some(doc) = self.peek_doc() {
             return Some(doc);
@@ -1431,8 +1511,8 @@ impl App {
         if doc.epoch != epoch {
             return Vec::new();
         }
-        let is_conflict = doc.finish_save_err(code.as_deref());
-        let conflict_req = is_conflict.then(|| {
+        let (is_conflict, save_as_target) = doc.finish_save_err(code.as_deref());
+        let conflict_req = (is_conflict && save_as_target.is_none()).then(|| {
             doc.refreshing = true;
             FileReadRequest {
                 id,
@@ -1451,7 +1531,14 @@ impl App {
         ) {
             self.pending_file_action = None;
         }
-        if let Some(req) = conflict_req {
+        if is_conflict && let Some(target) = save_as_target {
+            self.file_prompt = Some(FilePrompt::SaveAs {
+                doc_id: id,
+                buf: target,
+            });
+            self.hint = Some("另存目标已存在，请换一个路径".into());
+            Vec::new()
+        } else if let Some(req) = conflict_req {
             self.hint = Some(format!(
                 "保存冲突：{message} · 正在拉取磁盘版本（c 对比 / R 重载 / O 覆盖 / A 另存）"
             ));
@@ -1697,38 +1784,119 @@ impl App {
             }
             return Vec::new();
         }
-        if let Some((fid, mut buf)) = self.save_as_input.take() {
+        if let Some(prompt) = self.file_prompt.take() {
             match key.code {
                 KeyCode::Esc => {
-                    self.hint = Some("已取消另存".into());
+                    self.hint = Some("已取消".into());
                 }
-                KeyCode::Enter if key.modifiers.is_empty() => {
-                    let trimmed = buf.trim();
-                    if trimmed.is_empty() {
-                        self.save_as_input = Some((fid, buf));
-                        self.hint = Some("另存路径不能为空".into());
-                        return Vec::new();
+                KeyCode::Enter if key.modifiers.is_empty() => match prompt {
+                    FilePrompt::SaveAs { doc_id, buf } => {
+                        let trimmed = buf.trim();
+                        if trimmed.is_empty() {
+                            self.file_prompt = Some(FilePrompt::SaveAs { doc_id, buf });
+                            self.hint = Some("另存路径不能为空".into());
+                            return Vec::new();
+                        }
+                        let norm =
+                            files::normalize_rel(trimmed, &self.cfg.workspace.to_string_lossy());
+                        return self.save_file(doc_id, None, Some(norm));
                     }
-                    let norm = files::normalize_rel(trimmed, &self.cfg.workspace.to_string_lossy());
-                    return self.save_file(fid, None, Some(norm));
-                }
+                    FilePrompt::Search { doc_id, buf } => {
+                        let count = self
+                            .file_or_peek_mut(doc_id)
+                            .map_or(0, |doc| doc.run_search(&buf));
+                        self.hint = Some(if buf.is_empty() {
+                            "已清除搜索".into()
+                        } else if count == 0 {
+                            format!("未找到：{buf}")
+                        } else {
+                            format!("找到 {count} 处 · n/N 跳转")
+                        });
+                    }
+                    FilePrompt::ReplaceFind { doc_id, find } => {
+                        if find.is_empty() {
+                            self.hint = Some("查找文本不能为空".into());
+                        } else {
+                            self.file_prompt = Some(FilePrompt::ReplaceWith {
+                                doc_id,
+                                find,
+                                with: String::new(),
+                            });
+                        }
+                    }
+                    FilePrompt::ReplaceWith { doc_id, find, with } => {
+                        let count = self
+                            .file_mut(doc_id)
+                            .map_or(0, |doc| doc.replace_all(&find, &with));
+                        self.hint = Some(if count == 0 {
+                            format!("未找到：{find}")
+                        } else {
+                            format!("已替换 {count} 处（Ctrl+Z/u 可一次撤销）")
+                        });
+                    }
+                },
                 KeyCode::Backspace => {
-                    buf.pop();
-                    self.save_as_input = Some((fid, buf));
+                    let next = match prompt {
+                        FilePrompt::SaveAs { doc_id, mut buf } => {
+                            buf.pop();
+                            FilePrompt::SaveAs { doc_id, buf }
+                        }
+                        FilePrompt::Search { doc_id, mut buf } => {
+                            buf.pop();
+                            FilePrompt::Search { doc_id, buf }
+                        }
+                        FilePrompt::ReplaceFind { doc_id, mut find } => {
+                            find.pop();
+                            FilePrompt::ReplaceFind { doc_id, find }
+                        }
+                        FilePrompt::ReplaceWith {
+                            doc_id,
+                            find,
+                            mut with,
+                        } => {
+                            with.pop();
+                            FilePrompt::ReplaceWith { doc_id, find, with }
+                        }
+                    };
+                    self.file_prompt = Some(next);
                 }
                 KeyCode::Char(ch) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) => {
-                    buf.push(ch);
-                    self.save_as_input = Some((fid, buf));
+                    let next = match prompt {
+                        FilePrompt::SaveAs { doc_id, mut buf } => {
+                            buf.push(ch);
+                            FilePrompt::SaveAs { doc_id, buf }
+                        }
+                        FilePrompt::Search { doc_id, mut buf } => {
+                            buf.push(ch);
+                            FilePrompt::Search { doc_id, buf }
+                        }
+                        FilePrompt::ReplaceFind { doc_id, mut find } => {
+                            find.push(ch);
+                            FilePrompt::ReplaceFind { doc_id, find }
+                        }
+                        FilePrompt::ReplaceWith {
+                            doc_id,
+                            find,
+                            mut with,
+                        } => {
+                            with.push(ch);
+                            FilePrompt::ReplaceWith { doc_id, find, with }
+                        }
+                    };
+                    self.file_prompt = Some(next);
                 }
                 _ => {
-                    self.save_as_input = Some((fid, buf));
+                    self.file_prompt = Some(prompt);
                 }
             }
             return Vec::new();
         }
         if key.code == KeyCode::Enter
             && let Some(Popup::Picker(p)) = self.popups.last()
-            && matches!(p.kind, PickerKind::FileOutline | PickerKind::FileLinks)
+            && matches!(
+                p.kind,
+                PickerKind::FileOutline | PickerKind::FileLinks | PickerKind::FileCheckboxes
+            )
             && key.modifiers.is_empty()
             && key.kind == KeyEventKind::Press
         {
@@ -1736,10 +1904,11 @@ impl App {
             let picked = p.current().map(|r| r.id.clone());
             self.popups.pop();
             if let Some(id) = picked {
-                if kind == PickerKind::FileOutline {
-                    self.handle_file_outline_pick(&id);
-                } else {
-                    return self.handle_file_link_pick(&id);
+                match kind {
+                    PickerKind::FileOutline => self.handle_file_outline_pick(&id),
+                    PickerKind::FileLinks => return self.handle_file_link_pick(&id),
+                    PickerKind::FileCheckboxes => self.handle_file_checkbox_pick(&id),
+                    _ => {}
                 }
             }
             return Vec::new();
@@ -1763,6 +1932,27 @@ impl App {
                 }
                 KeyCode::Char('l') if key.modifiers.is_empty() => {
                     self.open_file_links();
+                }
+                KeyCode::Char('x') if key.modifiers.is_empty() => {
+                    self.open_file_checkboxes();
+                }
+                KeyCode::Char('/') if key.modifiers.is_empty() => {
+                    if let Some(doc) = self.peek_doc() {
+                        self.file_prompt = Some(FilePrompt::Search {
+                            doc_id: doc.id,
+                            buf: doc.search_query.clone(),
+                        });
+                    }
+                }
+                KeyCode::Char('n') if key.modifiers.is_empty() => {
+                    if let Some(doc) = self.peek_doc_mut() {
+                        doc.step_search(true);
+                    }
+                }
+                KeyCode::Char('N') => {
+                    if let Some(doc) = self.peek_doc_mut() {
+                        doc.step_search(false);
+                    }
                 }
                 KeyCode::Backspace | KeyCode::Char('b') if key.modifiers.is_empty() => {
                     if let Some(doc) = self.peek_doc_mut() {
@@ -2145,7 +2335,10 @@ impl App {
                         self.hint = Some("请先按 c 查看冲突对比后再覆盖".into());
                     }
                     KeyCode::Char('A') => {
-                        self.save_as_input = Some((fid, String::new()));
+                        self.file_prompt = Some(FilePrompt::SaveAs {
+                            doc_id: fid,
+                            buf: String::new(),
+                        });
                         self.hint = None;
                     }
                     _ => {
@@ -2160,14 +2353,24 @@ impl App {
                 if ctrl && key.code == KeyCode::Char('s') {
                     return self.save_file(fid, None, None);
                 }
+                if key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Char('r') {
+                    let find = self
+                        .file(fid)
+                        .map(|d| d.search_query.clone())
+                        .unwrap_or_default();
+                    self.file_prompt = Some(FilePrompt::ReplaceFind { doc_id: fid, find });
+                    return Vec::new();
+                }
                 if key.code == KeyCode::Esc && key.modifiers.is_empty() {
                     if let Some(doc) = self.file_mut(fid) {
                         doc.exit_edit();
                     }
                     return Vec::new();
                 }
-                if let Some(doc) = self.file_mut(fid) {
-                    doc.edit_key(key);
+                if let Some(doc) = self.file_mut(fid)
+                    && doc.edit_key(key)
+                {
+                    self.hint = None;
                 }
                 return Vec::new();
             }
@@ -2190,10 +2393,69 @@ impl App {
                     }
                     KeyCode::Char('A') => {
                         if self.file(fid).is_some_and(|d| d.artifact_id.is_none()) {
-                            self.save_as_input = Some((fid, String::new()));
+                            self.file_prompt = Some(FilePrompt::SaveAs {
+                                doc_id: fid,
+                                buf: String::new(),
+                            });
                             self.hint = None;
                         } else {
                             self.hint = Some("归档产物为只读，不能另存".into());
+                        }
+                        return Vec::new();
+                    }
+                    KeyCode::Char('/') if key.modifiers.is_empty() => {
+                        let buf = self
+                            .file(fid)
+                            .map(|d| d.search_query.clone())
+                            .unwrap_or_default();
+                        self.file_prompt = Some(FilePrompt::Search { doc_id: fid, buf });
+                        return Vec::new();
+                    }
+                    KeyCode::Char('n') if key.modifiers.is_empty() => {
+                        if let Some(doc) = self.file_mut(fid)
+                            && doc.step_search(true)
+                        {
+                            self.hint = Some(format!(
+                                "匹配 {}/{}",
+                                doc.search_current + 1,
+                                doc.search_matches.len()
+                            ));
+                        }
+                        return Vec::new();
+                    }
+                    KeyCode::Char('N') => {
+                        if let Some(doc) = self.file_mut(fid)
+                            && doc.step_search(false)
+                        {
+                            self.hint = Some(format!(
+                                "匹配 {}/{}",
+                                doc.search_current + 1,
+                                doc.search_matches.len()
+                            ));
+                        }
+                        return Vec::new();
+                    }
+                    KeyCode::Char('S') => {
+                        if self.file(fid).is_some_and(|d| d.artifact_id.is_none()) {
+                            let find = self
+                                .file(fid)
+                                .map(|d| d.search_query.clone())
+                                .unwrap_or_default();
+                            self.file_prompt = Some(FilePrompt::ReplaceFind { doc_id: fid, find });
+                        } else {
+                            self.hint = Some("归档产物为只读，不能替换".into());
+                        }
+                        return Vec::new();
+                    }
+                    KeyCode::Char('x') if key.modifiers.is_empty() => {
+                        self.open_file_checkboxes();
+                        return Vec::new();
+                    }
+                    KeyCode::Char('u') if key.modifiers.is_empty() => {
+                        if let Some(doc) = self.file_mut(fid)
+                            && doc.undo_edit()
+                        {
+                            self.hint = Some("已撤销".into());
                         }
                         return Vec::new();
                     }

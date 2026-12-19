@@ -922,8 +922,18 @@ impl Driver {
             Event::Paste(text) => {
                 self.app.leader = false;
                 if self.app.board.is_none() {
-                    if let Some((_fid, buf)) = &mut self.app.save_as_input {
-                        buf.push_str(&text.replace(['\r', '\n'], ""));
+                    if let Some(prompt) = &mut self.app.file_prompt {
+                        let clean = text.replace(['\r', '\n'], "");
+                        match prompt {
+                            super::app::FilePrompt::SaveAs { buf, .. }
+                            | super::app::FilePrompt::Search { buf, .. } => buf.push_str(&clean),
+                            super::app::FilePrompt::ReplaceFind { find, .. } => {
+                                find.push_str(&clean)
+                            }
+                            super::app::FilePrompt::ReplaceWith { with, .. } => {
+                                with.push_str(&clean)
+                            }
+                        }
                     } else if let Some(fid) = self.app.active_file
                         && self.app.popups.is_empty()
                         && let Some(doc) = self.app.file_mut(fid)

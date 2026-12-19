@@ -47,7 +47,7 @@ pub struct InFlightSave {
     pub snapshot_text: String,
     pub snapshot_bytes: Vec<u8>,
     pub refresh_after: bool,
-    pub save_as: bool,
+    pub save_as_target: Option<String>,
 }
 
 /// Decode UTF-8 text preserving BOM, CRLF, and trailing newline flags for lossless round-trip.
@@ -224,6 +224,13 @@ pub struct FileDoc {
     pub jump_stack: Vec<usize>,
     pub outline: Vec<markdown::Heading>,
     pub links: Vec<markdown::DocLink>,
+    pub checkboxes: Vec<markdown::Checkbox>,
+    /// Case-insensitive in-file search state (`(1-based line, start_byte, end_byte)`).
+    pub search_query: String,
+    pub search_matches: Vec<(usize, usize, usize)>,
+    pub search_current: usize,
+    /// Highlighted 1-based source line number (from `:line`, search, or checkbox jump).
+    pub highlight_line: Option<usize>,
     /// Relative image paths resolved for Markdown preview (`None` = failed/unsupported).
     pub doc_images: HashMap<String, Option<ImageRef>>,
     /// Relative image paths currently being fetched (single-flight per doc).
@@ -256,6 +263,9 @@ pub struct FileDoc {
     /// True when the document is in editable `TextArea` mode.
     pub editing: bool,
     editor: Option<TextArea<'static>>,
+    /// Single cross-operation undo/redo stack storing `(text, cursor_row_col)`.
+    undo_stack: Vec<(String, (usize, usize))>,
+    redo_stack: Vec<(String, (usize, usize))>,
     /// Single in-flight save snapshot.
     pub saving: Option<InFlightSave>,
     /// External disk version `(revision, bytes)` detected while dirty or on `Conflict`.
@@ -312,6 +322,11 @@ impl FileDoc {
             jump_stack: Vec::new(),
             outline: Vec::new(),
             links: Vec::new(),
+            checkboxes: Vec::new(),
+            search_query: String::new(),
+            search_matches: Vec::new(),
+            search_current: 0,
+            highlight_line: target_line,
             doc_images: HashMap::new(),
             image_loading: HashSet::new(),
             image_gen: 0,
@@ -332,6 +347,8 @@ impl FileDoc {
             edit_gen: 0,
             editing: false,
             editor: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             saving: None,
             conflict: None,
             conflict_viewed_rev: None,
@@ -427,6 +444,8 @@ impl FileDoc {
                 self.conflict = None;
                 self.conflict_viewed_rev = None;
                 self.conflict_diff_open = false;
+                self.undo_stack.clear();
+                self.redo_stack.clear();
                 if self.editing {
                     let mut area = TextArea::from(self.text.split('\n'));
                     area.set_line_number_style(theme::muted());
@@ -493,6 +512,8 @@ impl FileDoc {
             self.conflict = None;
             self.conflict_viewed_rev = None;
             self.conflict_diff_open = false;
+            self.undo_stack.clear();
+            self.redo_stack.clear();
             if self.editing {
                 let mut area = TextArea::from(self.text.split('\n'));
                 area.set_line_number_style(theme::muted());
@@ -505,6 +526,31 @@ impl FileDoc {
         }
     }
 
+    pub fn ensure_editor(&mut self) {
+        if self.editor.is_none() {
+            let mut area = TextArea::from(self.text.split('\n'));
+            area.set_line_number_style(theme::muted());
+            area.set_cursor_style(Style::default().add_modifier(Modifier::REVERSED));
+            self.editor = Some(area);
+        }
+    }
+
+    fn sync_from_editor(&mut self) {
+        if let Some(area) = &self.editor {
+            self.text = area.lines().join("\n");
+            self.line_count = count_lines(&self.text);
+            self.edit_gen += 1;
+            self.content_rev += 1;
+            self.preview_cache = None;
+            if is_markdown(&self.path) {
+                self.refresh_markdown_index();
+            }
+            if !self.search_query.is_empty() {
+                self.refresh_search_matches();
+            }
+        }
+    }
+
     pub fn enter_edit(&mut self) -> Result<(), &'static str> {
         if self.artifact_id.is_some() {
             return Err("归档产物为只读，不能编辑");
@@ -512,12 +558,7 @@ impl FileDoc {
         if self.state != FileState::Ready {
             return Err("文件未就绪，暂不可编辑");
         }
-        if self.editor.is_none() {
-            let mut area = TextArea::from(self.text.split('\n'));
-            area.set_line_number_style(theme::muted());
-            area.set_cursor_style(Style::default().add_modifier(Modifier::REVERSED));
-            self.editor = Some(area);
-        }
+        self.ensure_editor();
         self.editing = true;
         self.conflict_diff_open = false;
         Ok(())
@@ -529,38 +570,228 @@ impl FileDoc {
         self.refresh_markdown_index();
     }
 
+    fn editor_cursor(&self) -> (usize, usize) {
+        self.editor
+            .as_ref()
+            .map(|a| (a.cursor().0, a.cursor().1))
+            .unwrap_or((0, 0))
+    }
+
+    fn push_undo(&mut self, before: String, cursor: (usize, usize)) {
+        if self.undo_stack.len() >= 128 {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push((before, cursor));
+        self.redo_stack.clear();
+    }
+
+    fn set_text_and_sync(&mut self, next: String, cursor: (usize, usize)) {
+        self.text = next;
+        if self.editor.is_some() || self.editing {
+            let mut area = TextArea::from(self.text.split('\n'));
+            area.set_line_number_style(theme::muted());
+            area.set_cursor_style(Style::default().add_modifier(Modifier::REVERSED));
+            let max_row = self.text.split('\n').count().saturating_sub(1);
+            let row = cursor.0.min(max_row);
+            let line_chars = self
+                .text
+                .split('\n')
+                .nth(row)
+                .map_or(0, |l| l.chars().count());
+            let col = cursor.1.min(line_chars);
+            area.move_cursor(ratatui_textarea::CursorMove::Jump(row as u16, col as u16));
+            self.editor = Some(area);
+        }
+        self.line_count = count_lines(&self.text);
+        self.edit_gen += 1;
+        self.content_rev += 1;
+        self.preview_cache = None;
+        if is_markdown(&self.path) {
+            self.refresh_markdown_index();
+        }
+        if !self.search_query.is_empty() {
+            self.refresh_search_matches();
+        }
+    }
+
+    fn apply_atomic_text(&mut self, next: String) {
+        if next == self.text {
+            return;
+        }
+        let cursor = self.editor_cursor();
+        let before = std::mem::take(&mut self.text);
+        self.push_undo(before, cursor);
+        self.set_text_and_sync(next, cursor);
+    }
+
+    /// Undo the latest edit on the single undo stack (works in both view and edit mode).
+    pub fn undo_edit(&mut self) -> bool {
+        let Some((prev, prev_cursor)) = self.undo_stack.pop() else {
+            return false;
+        };
+        let cur_cursor = self.editor_cursor();
+        let current = std::mem::take(&mut self.text);
+        self.redo_stack.push((current, cur_cursor));
+        self.set_text_and_sync(prev, prev_cursor);
+        true
+    }
+
+    /// Redo the latest undone edit on the single undo stack.
+    pub fn redo_edit(&mut self) -> bool {
+        let Some((next, next_cursor)) = self.redo_stack.pop() else {
+            return false;
+        };
+        let cur_cursor = self.editor_cursor();
+        let current = std::mem::take(&mut self.text);
+        self.undo_stack.push((current, cur_cursor));
+        self.set_text_and_sync(next, next_cursor);
+        true
+    }
+
     /// Feed a key event into the `TextArea`, preserving a single undo/redo stack.
     pub fn edit_key(&mut self, key: KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Char('z' | '_' | '7') if ctrl => return self.undo_edit(),
+            KeyCode::Char('y') if ctrl => return self.redo_edit(),
+            _ => {}
+        }
+        let before_cursor = self.editor_cursor();
+        let before = self.text.clone();
         let Some(area) = self.editor.as_mut() else {
             return false;
         };
-        let changed = match key.code {
-            KeyCode::Char('z' | '_' | '7') if ctrl => area.undo(),
-            KeyCode::Char('y') if ctrl => area.redo(),
-            _ => area.input(key),
-        };
+        let changed = area.input(key);
         if changed {
-            self.text = area.lines().join("\n");
-            self.line_count = count_lines(&self.text);
-            self.edit_gen += 1;
-            self.content_rev += 1;
-            self.preview_cache = None;
+            self.sync_from_editor();
+            if self.text != before {
+                self.push_undo(before, before_cursor);
+            }
         }
         changed
     }
 
     pub fn paste_edit(&mut self, text: &str) {
+        let before_cursor = self.editor_cursor();
+        let before = self.text.clone();
         let Some(area) = self.editor.as_mut() else {
             return;
         };
         let clean = text.replace("\r\n", "\n").replace('\r', "\n");
         area.insert_str(clean);
-        self.text = area.lines().join("\n");
-        self.line_count = count_lines(&self.text);
-        self.edit_gen += 1;
-        self.content_rev += 1;
-        self.preview_cache = None;
+        self.sync_from_editor();
+        if self.text != before {
+            self.push_undo(before, before_cursor);
+        }
+    }
+
+    /// Toggle a single Markdown task checkbox (`- [ ]` <-> `- [x]`) on the single undo stack.
+    pub fn toggle_checkbox_at(&mut self, index: usize) -> bool {
+        if self.artifact_id.is_some() || self.state != FileState::Ready {
+            return false;
+        }
+        let Some(cb) = self.checkboxes.get(index).cloned() else {
+            return false;
+        };
+        let mut lines: Vec<String> = self.text.split('\n').map(str::to_owned).collect();
+        let Some(line) = lines.get_mut(cb.source_line.saturating_sub(1)) else {
+            return false;
+        };
+        let Some((byte_idx, _)) = line.char_indices().nth(cb.col_char) else {
+            return false;
+        };
+        let next_mark = if cb.checked { " " } else { "x" };
+        line.replace_range(byte_idx..byte_idx + 1, next_mark);
+        self.apply_atomic_text(lines.join("\n"));
+        self.highlight_line = Some(cb.source_line);
+        true
+    }
+
+    /// Replace all literal occurrences of `find` with `with` in a single undo step.
+    pub fn replace_all(&mut self, find: &str, with: &str) -> usize {
+        if find.is_empty() || self.artifact_id.is_some() || self.state != FileState::Ready {
+            return 0;
+        }
+        let count = self.text.matches(find).count();
+        if count == 0 {
+            return 0;
+        }
+        let replaced = self.text.replace(find, with);
+        self.apply_atomic_text(replaced);
+        count
+    }
+
+    /// Case-insensitive literal search across `self.text`, jumping to the first match at/after scroll.
+    pub fn run_search(&mut self, query: &str) -> usize {
+        self.search_query = query.to_owned();
+        self.refresh_search_matches();
+        if self.search_matches.is_empty() {
+            return 0;
+        }
+        let from_line = self.scroll.saturating_add(1);
+        self.search_current = self
+            .search_matches
+            .iter()
+            .position(|(line, _, _)| *line >= from_line)
+            .unwrap_or(0);
+        self.jump_to_search_match();
+        self.search_matches.len()
+    }
+
+    pub fn step_search(&mut self, forward: bool) -> bool {
+        if self.search_matches.is_empty() {
+            return false;
+        }
+        let len = self.search_matches.len();
+        self.search_current = if forward {
+            (self.search_current + 1) % len
+        } else {
+            (self.search_current + len - 1) % len
+        };
+        self.jump_to_search_match();
+        true
+    }
+
+    fn refresh_search_matches(&mut self) {
+        self.search_matches.clear();
+        if self.search_query.is_empty() {
+            self.search_current = 0;
+            return;
+        }
+        let needle = self.search_query.to_lowercase();
+        for (idx, line) in self.text.lines().enumerate() {
+            let lower = line.to_lowercase();
+            let mut from = 0usize;
+            while let Some(pos) = lower[from..].find(&needle) {
+                let start = from + pos;
+                let end = start + needle.len();
+                // Map only when byte offsets stay valid inside the original line.
+                if start <= line.len()
+                    && end <= line.len()
+                    && line.is_char_boundary(start)
+                    && line.is_char_boundary(end)
+                {
+                    self.search_matches.push((idx + 1, start, end));
+                }
+                from = start + needle.len().max(1);
+            }
+        }
+        if self.search_current >= self.search_matches.len() {
+            self.search_current = 0;
+        }
+    }
+
+    fn jump_to_search_match(&mut self) {
+        let Some(&(line, _, _)) = self.search_matches.get(self.search_current) else {
+            return;
+        };
+        self.highlight_line = Some(line);
+        self.follow = false;
+        if self.mode == ViewMode::Preview {
+            self.target_line = Some(line);
+        } else {
+            self.jump_to_line(line);
+        }
     }
 
     pub fn begin_save(
@@ -581,9 +812,9 @@ impl FileDoc {
         if bytes.len() > crate::rpc::types::MAX_FILE_RPC_BYTES {
             return Err("文件超出 RPC 大小限制，无法保存");
         }
-        let save_as = save_as_path.is_some();
+        let save_as_target = save_as_path.clone();
         let target_path = save_as_path.unwrap_or_else(|| self.path.clone());
-        let expected_revision = if save_as {
+        let expected_revision = if save_as_target.is_some() {
             None
         } else {
             override_revision.or_else(|| self.revision.clone())
@@ -592,7 +823,7 @@ impl FileDoc {
             snapshot_text: self.text.clone(),
             snapshot_bytes: bytes.clone(),
             refresh_after: false,
-            save_as,
+            save_as_target,
         });
         Ok(FileWriteRequest {
             id: self.id,
@@ -613,13 +844,11 @@ impl FileDoc {
         self.revision = Some(new_rev);
         self.baseline_text = save.snapshot_text;
         self.baseline_bytes = save.snapshot_bytes;
-        if save.save_as {
-            // Invalidate in-flight reads/images tied to the old path before switching.
+        if save.save_as_target.is_some() {
+            // Invalidate in-flight reads and image/preview caches tied to the old directory/path.
             self.epoch += 1;
             self.refreshing = false;
-            self.image_loading.clear();
-            self.image_requests.clear();
-            self.image_gen += 1;
+            self.invalidate_images();
             self.path = canon_path;
             self.title = basename(&self.path);
             self.refresh_markdown_index();
@@ -630,15 +859,16 @@ impl FileDoc {
         (save.refresh_after, !self.is_dirty())
     }
 
-    /// Record a failed save without clearing dirty state. Returns `true` on `conflict`.
-    pub fn finish_save_err(&mut self, code: Option<&str>) -> bool {
-        let _ = self.saving.take();
+    /// Record a failed save without clearing dirty state.
+    /// Returns `(is_conflict, save_as_target)` so Save-As conflicts never enter original-file conflict flow.
+    pub fn finish_save_err(&mut self, code: Option<&str>) -> (bool, Option<String>) {
+        let save_as_target = self.saving.take().and_then(|s| s.save_as_target);
         let is_conflict = code == Some("conflict");
-        if is_conflict {
+        if is_conflict && save_as_target.is_none() {
             self.conflict_viewed_rev = None;
             self.conflict_diff_open = false;
         }
-        is_conflict
+        (is_conflict, save_as_target)
     }
 
     /// Resolve a pending `#anchor` immediately when in Source mode.
@@ -667,9 +897,11 @@ impl FileDoc {
         if is_markdown(&self.path) {
             self.outline = markdown::headings(&self.text);
             self.links = markdown::links(&self.text);
+            self.checkboxes = markdown::checkboxes(&self.text);
         } else {
             self.outline.clear();
             self.links.clear();
+            self.checkboxes.clear();
         }
     }
 
@@ -787,6 +1019,7 @@ impl FileDoc {
 
     pub fn jump_to_line(&mut self, line: usize) {
         let target = line.saturating_sub(1);
+        self.highlight_line = Some(line.max(1));
         self.scroll = target.min(self.max_scroll());
     }
 
@@ -1351,6 +1584,64 @@ fn build_preview_cache(
     }
 }
 
+fn highlight_spans(
+    line: &str,
+    matches: &[(usize, usize)],
+    left: usize,
+    room: usize,
+) -> Vec<Span<'static>> {
+    if matches.is_empty() {
+        return vec![Span::raw(slice_columns(line, left, room))];
+    }
+    let mut spans = Vec::new();
+    let mut cursor = 0usize;
+    let mut col = 0usize;
+    let mut used = 0usize;
+    let mut push_segment = |seg: &str, style: Style| {
+        for ch in seg.chars() {
+            let w = ch.width().unwrap_or(0);
+            if col + w <= left {
+                col += w;
+                continue;
+            }
+            if col < left {
+                if used < room {
+                    spans.push(Span::styled(" ", style));
+                    used += 1;
+                }
+                col += w;
+                continue;
+            }
+            if used + w > room {
+                return false;
+            }
+            spans.push(Span::styled(ch.to_string(), style));
+            used += w;
+            col += w;
+        }
+        true
+    };
+    for &(start, end) in matches {
+        if start > cursor
+            && start <= line.len()
+            && !push_segment(&line[cursor..start], Style::default())
+        {
+            return spans;
+        }
+        if start <= end && end <= line.len() {
+            let hl = Style::default().add_modifier(Modifier::REVERSED);
+            if !push_segment(&line[start..end], hl) {
+                return spans;
+            }
+            cursor = end;
+        }
+    }
+    if cursor < line.len() {
+        let _ = push_segment(&line[cursor..], Style::default());
+    }
+    spans
+}
+
 fn draw_source_body(doc: &mut FileDoc, body: Rect, buffer: &mut Buffer) {
     doc.resolve_pending_anchor_source();
     if let Some(line) = doc.target_line.take() {
@@ -1374,15 +1665,29 @@ fn draw_source_body(doc: &mut FileDoc, body: Rect, buffer: &mut Buffer) {
     {
         let num = doc.scroll + offset + 1;
         let clean = line.trim_end_matches('\r');
-        let num_span = Span::styled(format!("{num:>gutter_digits$}  "), theme::muted());
-        let visible = slice_columns(clean, doc.left, text_room);
-        rendered.push(Line::from(vec![num_span, Span::raw(visible)]));
+        let line_matches: Vec<(usize, usize)> = doc
+            .search_matches
+            .iter()
+            .filter_map(|&(l, s, e)| (l == num).then_some((s, e)))
+            .collect();
+        let is_hl = doc.highlight_line == Some(num) || !line_matches.is_empty();
+        let num_style = if is_hl {
+            theme::accent().add_modifier(Modifier::BOLD)
+        } else {
+            theme::muted()
+        };
+        let mut row_spans = vec![Span::styled(format!("{num:>gutter_digits$}  "), num_style)];
+        row_spans.extend(highlight_spans(clean, &line_matches, doc.left, text_room));
+        rendered.push(Line::from(row_spans));
     }
     if rendered.is_empty() {
         rendered.push(Line::styled("（空文件）", theme::muted()));
     }
     Paragraph::new(rendered).render(body, buffer);
 }
+
+/// Minimum body width for side-by-side Markdown source + live preview (collapses at 80 cols).
+pub const LIVE_SPLIT_MIN_WIDTH: u16 = 120;
 
 fn draw_inner(
     doc: &mut FileDoc,
@@ -1479,7 +1784,67 @@ fn draw_inner(
             Paragraph::new(visible).render(body, buffer);
         }
         FileState::Ready if body.height > 0 && doc.editing => {
-            if let Some(area) = &doc.editor {
+            if is_markdown(&doc.path) && body.width >= LIVE_SPLIT_MIN_WIDTH {
+                let left_w = (body.width - 1) / 2;
+                let right_w = body.width - 1 - left_w;
+                let left_area = Rect::new(body.x, body.y, left_w, body.height);
+                let divider_x = left_area.right();
+                let right_area = Rect::new(divider_x + 1, body.y, right_w, body.height);
+                if let Some(area) = &doc.editor {
+                    area.render(left_area, buffer);
+                }
+                for y in body.y..body.bottom() {
+                    Line::styled("│", theme::divider())
+                        .render(Rect::new(divider_x, y, 1, 1), buffer);
+                }
+                let pics_rev = pics.as_deref().map_or(0, |p| p.revision);
+                let key = (
+                    right_area.width.max(1),
+                    right_area.height.max(1),
+                    pics_rev,
+                    doc.content_rev,
+                    theme::is_light(),
+                );
+                if doc
+                    .preview_cache
+                    .as_ref()
+                    .is_none_or(|cache| cache.key != key)
+                {
+                    let cache = build_preview_cache(
+                        doc,
+                        right_area.width.max(1),
+                        right_area.height.max(1),
+                        pics.as_deref(),
+                        key,
+                    );
+                    doc.rendered_len = cache.lines.len();
+                    doc.preview_cache = Some(cache);
+                }
+                let cursor_line = doc.editor.as_ref().map_or(0, |a| a.cursor().0) + 1;
+                if let Some(cache) = &doc.preview_cache {
+                    let target_row =
+                        map_source_line_to_preview(&doc.text, cursor_line, &doc.outline, cache)
+                            .unwrap_or_else(|| {
+                                let total_src = doc.line_count.max(1);
+                                (cursor_line.saturating_sub(1) * cache.lines.len()) / total_src
+                            });
+                    let max_top = cache
+                        .lines
+                        .len()
+                        .saturating_sub(usize::from(right_area.height));
+                    let top = target_row
+                        .saturating_sub(usize::from(right_area.height) / 3)
+                        .min(max_top);
+                    let visible: Vec<Line<'static>> = cache
+                        .lines
+                        .iter()
+                        .skip(top)
+                        .take(usize::from(right_area.height))
+                        .cloned()
+                        .collect();
+                    Paragraph::new(visible).render(right_area, buffer);
+                }
+            } else if let Some(area) = &doc.editor {
                 area.render(body, buffer);
             }
         }
@@ -1631,12 +1996,16 @@ fn draw_inner(
         let hint = if doc.conflict_diff_open {
             "R 重载磁盘 · O 覆盖已查看版本 · A 另存 · Esc 返回"
         } else if doc.editing {
-            "编辑态 · Ctrl+S 保存 · Ctrl+Z/Ctrl+_ 撤销 · Ctrl+Y 重做 · Esc 退出编辑"
+            if is_markdown(&doc.path) && body.width >= LIVE_SPLIT_MIN_WIDTH {
+                "编辑+实时预览 · Ctrl+S 保存 · Alt+R 替换 · Ctrl+Z 撤销 · Ctrl+Y 重做 · Esc 退出编辑"
+            } else {
+                "编辑态 · Ctrl+S 保存 · Alt+R 替换 · Ctrl+Z/Ctrl+_ 撤销 · Ctrl+Y 重做 · Esc 退出编辑"
+            }
         } else if peek {
             if md {
-                "Enter 固定 · e 编辑 · p 预览↔源码 · o 目录 · l 链接 · f 跟随 · r 刷新 · @ 引用 · Esc 关闭"
+                "Enter 固定 · e 编辑 · p 预览↔源码 · / 搜索 · o 目录 · l 链接 · x 任务 · @ 引用 · Esc 关闭"
             } else {
-                "Enter 固定为标签 · e 编辑 · f 跟随 · r 刷新 · @ 引用 · Esc 关闭"
+                "Enter 固定为标签 · e 编辑 · / 搜索 · f 跟随 · r 刷新 · @ 引用 · Esc 关闭"
             }
         } else if doc.conflict.is_some() {
             if doc.conflict_viewed_rev.is_some() {
@@ -1645,15 +2014,15 @@ fn draw_inner(
                 "外部冲突 · c 对比 · R 重载 · A 另存 · e 编辑 · Ctrl+X w 关闭"
             }
         } else if md {
-            "Esc 返回 · e 编辑 · Ctrl+S 保存 · p/Tab 预览↔源码 · v 并排 · o 目录 · f 跟随 · r 刷新"
+            "Esc 返回 · e 编辑 · Ctrl+S 保存 · / 搜索 · p 模式 · x 任务 · Ctrl+X w 关闭"
         } else {
-            "Esc 返回 · e 编辑 · Ctrl+S 保存 · A 另存 · v 并排 · f 跟随 · r 刷新 · Ctrl+X w 关闭"
+            "Esc 返回 · e 编辑 · Ctrl+S 保存 · / 搜索 · S 替换 · A 另存 · Ctrl+X w 关闭"
         };
         let shown = if hint.width() > usize::from(area.width) {
             if peek {
                 "Enter 固定 · @ 引用 · Esc 关闭"
             } else if md {
-                "Esc 返回 · p 切模式 · o 目录 · Ctrl+X w 关闭"
+                "Esc 返回 · p 模式 · Ctrl+X w 关闭"
             } else {
                 "Esc 返回 · Ctrl+X w 关闭"
             }

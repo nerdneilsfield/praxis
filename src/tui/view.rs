@@ -1846,7 +1846,7 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
     let area = frame.area();
     let file_popup_open = matches!(
         app.popups.last(),
-        Some(Popup::Picker(p)) if matches!(p.kind, PickerKind::FileOutline | PickerKind::FileLinks)
+        Some(Popup::Picker(p)) if matches!(p.kind, PickerKind::FileOutline | PickerKind::FileLinks | PickerKind::FileCheckboxes)
     ) || matches!(
         app.popups.last(),
         Some(Popup::Pager(p)) if matches!(p.source, PagerSource::Diagrams { .. })
@@ -3751,12 +3751,26 @@ pub(super) fn header(buffer: &mut Buffer, area: Rect, text: &str) {
 }
 
 fn file_footer_override(app: &App, fid: u64) -> Option<String> {
-    if let Some((target_id, buf)) = &app.save_as_input
-        && *target_id == fid
-    {
-        return Some(format!(
-            "另存为（工作区相对路径）：{buf}▏ · Enter 确认 · Esc 取消"
-        ));
+    if let Some(prompt) = &app.file_prompt {
+        match prompt {
+            super::app::FilePrompt::SaveAs { doc_id, buf } if *doc_id == fid => {
+                return Some(format!(
+                    "另存为（工作区相对路径）：{buf}▏ · Enter 确认 · Esc 取消"
+                ));
+            }
+            super::app::FilePrompt::Search { doc_id, buf } if *doc_id == fid => {
+                return Some(format!("搜索：{buf}▏ · Enter 定位 · Esc 取消"));
+            }
+            super::app::FilePrompt::ReplaceFind { doc_id, find } if *doc_id == fid => {
+                return Some(format!("替换查找：{find}▏ · Enter 下一步 · Esc 取消"));
+            }
+            super::app::FilePrompt::ReplaceWith { doc_id, find, with } if *doc_id == fid => {
+                return Some(format!(
+                    "将「{find}」全部替换为：{with}▏ · Enter 执行 · Esc 取消"
+                ));
+            }
+            _ => {}
+        }
     }
     if let Some(action) = app.pending_file_action {
         let (target_id, verb) = match action {
@@ -3779,8 +3793,9 @@ fn file_footer_override(app: &App, fid: u64) -> Option<String> {
 pub(super) fn footer(buffer: &mut Buffer, area: Rect, text: &str) {
     let m = margin(area.width);
     let width = area.width.saturating_sub(2 * m).max(1);
-    cut(Line::styled(text.to_owned(), theme::muted()), width)
-        .render(Rect::new(area.x + m, area.bottom() - 1, width, 1), buffer);
+    let row = Rect::new(area.x + m, area.bottom() - 1, width, 1);
+    Line::raw(" ".repeat(usize::from(width))).render(row, buffer);
+    cut(Line::styled(text.to_owned(), theme::muted()), width).render(row, buffer);
 }
 
 /// Everything of the conversation, in full.

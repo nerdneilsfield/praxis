@@ -608,6 +608,15 @@ pub struct DocImage {
     pub source_line: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checkbox {
+    pub source_line: usize,
+    /// Character column of the marker character (` ` / `x` / `X`) inside `[ ]`.
+    pub col_char: usize,
+    pub checked: bool,
+    pub text: String,
+}
+
 /// Convert heading text into a lowercase anchor slug (preserving Unicode letters/digits).
 pub fn slugify(text: &str) -> String {
     let mut out = String::new();
@@ -683,6 +692,59 @@ pub fn headings(text: &str) -> Vec<Heading> {
             }
             _ => {}
         }
+    }
+    out
+}
+
+/// Extract Markdown task-list checkboxes (`- [ ]` / `- [x]`) skipping fenced code blocks.
+pub fn checkboxes(text: &str) -> Vec<Checkbox> {
+    let starts = line_starts(text);
+    let mut out = Vec::new();
+    let mut current: Option<(usize, usize, bool, String)> = None;
+    for (event, range) in Parser::new_ext(text, Options::all()).into_offset_iter() {
+        match event {
+            Event::TaskListMarker(checked) => {
+                if let Some((source_line, col_char, prev_checked, buf)) = current.take() {
+                    out.push(Checkbox {
+                        source_line,
+                        col_char,
+                        checked: prev_checked,
+                        text: buf.trim().to_owned(),
+                    });
+                }
+                if text.as_bytes().get(range.start) == Some(&b'[') {
+                    let source_line = line_of(&starts, range.start);
+                    let line_start = starts[source_line - 1];
+                    let mark_byte = (range.start + 1).min(text.len());
+                    let col_char = text[line_start..mark_byte].chars().count();
+                    current = Some((source_line, col_char, checked, String::new()));
+                }
+            }
+            Event::Text(s) | Event::Code(s) => {
+                if let Some((_, _, _, buf)) = &mut current {
+                    buf.push_str(&s);
+                }
+            }
+            Event::SoftBreak | Event::HardBreak | Event::End(TagEnd::Item) => {
+                if let Some((source_line, col_char, checked, buf)) = current.take() {
+                    out.push(Checkbox {
+                        source_line,
+                        col_char,
+                        checked,
+                        text: buf.trim().to_owned(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some((source_line, col_char, checked, buf)) = current.take() {
+        out.push(Checkbox {
+            source_line,
+            col_char,
+            checked,
+            text: buf.trim().to_owned(),
+        });
     }
     out
 }

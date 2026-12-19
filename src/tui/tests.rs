@@ -8702,3 +8702,210 @@ fn f3a_data_loss_fixes_quit_conflict_symlink_saveas_and_mixed_eol() {
     let eff_d2 = app.key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
     assert!(matches!(eff_d2.as_slice(), [(_, Effect::Quit)]));
 }
+
+#[test]
+fn f3b_search_replace_live_split_and_checkbox_toggle() {
+    let buf_text = |term: &Terminal<TestBackend>| -> String {
+        let buf = term.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                let mut row = String::new();
+                let mut x = 0;
+                while x < buf.area.width {
+                    let sym = buf[(x, y)].symbol();
+                    row.push_str(sym);
+                    x += unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+                }
+                row
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let mut md = String::from(
+        "# 计划\n\n- [ ] 任务一 foo\n- [ ] 任务二\n\n```md\n- [ ] 代码块伪任务\n```\n\n",
+    );
+    for i in 1..=30 {
+        md.push_str(&format!("段落 {i}\n\n"));
+    }
+    md.push_str("## 尾部 foo\n\n末尾说明。\n");
+
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    app.pictures.set(crate::config::ImageMode::Off);
+    let eff = app.open_file("PLAN.md");
+    let (fid, req) = match eff.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        fid,
+        req.epoch,
+        req.base_edit_gen,
+        Ok(("PLAN.md".into(), "p1".into(), md.as_bytes().to_vec())),
+    );
+
+    // Search `/` + `n` cycles matches and highlights matching line number in Source mode.
+    app.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    for ch in "foo".chars() {
+        app.key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.file(fid).unwrap().search_matches.len(), 2);
+    assert_eq!(app.file(fid).unwrap().highlight_line, Some(3));
+    let mut term80 = Terminal::new(TestBackend::new(80, 14)).unwrap();
+    term80.draw(|f| view::fullscreen(&mut app, f)).unwrap();
+    let buf = term80.backend().buffer();
+    let hit_cell = (0..buf.area.height)
+        .find_map(|y| {
+            let row: String = (0..6).map(|x| buf[(x, y)].symbol()).collect();
+            row.trim_start().starts_with("3  ").then(|| {
+                (0..6)
+                    .find(|&x| buf[(x, y)].symbol() == "3")
+                    .map(|x| &buf[(x, y)])
+            })?
+        })
+        .expect("highlighted line 3 gutter");
+    assert!(
+        hit_cell.modifier.contains(ratatui::style::Modifier::BOLD),
+        "matched line number should be highlighted: {:?}",
+        hit_cell
+    );
+    app.key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+    assert!(app.file(fid).unwrap().highlight_line.unwrap() > 10);
+
+    // Replace all `S` (pre-filled with active search query "foo" -> "bar") and undo in a single step (`u`).
+    app.key(KeyEvent::new(KeyCode::Char('S'), KeyModifiers::SHIFT));
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    for ch in "bar".chars() {
+        app.key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.file(fid).unwrap().text.matches("bar").count(), 2);
+    assert_eq!(app.file(fid).unwrap().text.matches("foo").count(), 0);
+    app.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+    assert_eq!(app.file(fid).unwrap().text.matches("foo").count(), 2);
+    assert_eq!(app.file(fid).unwrap().text.matches("bar").count(), 0);
+
+    // Checkbox picker skips fenced code block fake checkbox and toggles ONLY target task.
+    app.file_mut(fid).unwrap().scroll = 0;
+    app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert_eq!(app.file(fid).unwrap().checkboxes.len(), 2);
+    app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.file(fid).unwrap().text.contains("- [ ] 任务一 foo"));
+    assert!(app.file(fid).unwrap().text.contains("- [x] 任务二"));
+    assert!(app.file(fid).unwrap().text.contains("- [ ] 代码块伪任务"));
+    assert!(app.file(fid).unwrap().is_dirty());
+
+    // External write while checkbox edit is unsaved must NOT overwrite local buffer.
+    app.finish_file_read(
+        fid,
+        req.epoch,
+        0,
+        Ok(("PLAN.md".into(), "p-ext".into(), b"# external\n".to_vec())),
+    );
+    assert!(app.file(fid).unwrap().text.contains("- [x] 任务二"));
+    assert!(app.file(fid).unwrap().conflict.is_some());
+
+    // Undo restores the checkbox back to `[ ]`.
+    app.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+    assert!(app.file(fid).unwrap().text.contains("- [ ] 任务二"));
+
+    // 140-col edit mode renders source + live preview side-by-side reflecting unsaved edits;
+    // 80-col edit mode collapses to a single pane without the vertical split divider.
+    app.key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Char('#'), KeyModifiers::NONE));
+    let mut term140 = Terminal::new(TestBackend::new(140, 16)).unwrap();
+    term140.draw(|f| view::fullscreen(&mut app, f)).unwrap();
+    let wide = buf_text(&term140);
+    assert!(
+        wide.contains('│'),
+        "140 cols should show live split divider"
+    );
+    assert!(wide.contains("编辑+实时预览"), "{wide}");
+
+    term80.draw(|f| view::fullscreen(&mut app, f)).unwrap();
+    let narrow = buf_text(&term80);
+    assert!(
+        !narrow.contains('│'),
+        "80 cols must collapse to single pane"
+    );
+
+    // Save-As conflict on existing target keeps SaveAs prompt open and never reads/conflicts original A.
+    let eff_sa = app.open_file("a/p.md");
+    let (sid, sreq) = match eff_sa.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.pictures.set(crate::config::ImageMode::Kitty);
+    app.finish_file_read(
+        sid,
+        sreq.epoch,
+        sreq.base_edit_gen,
+        Ok((
+            "a/p.md".into(),
+            "pa1".into(),
+            "# img\n\n![图](x.png)\n".as_bytes().to_vec(),
+        )),
+    );
+    term80.draw(|f| view::fullscreen(&mut app, f)).unwrap();
+    let img_a = app.take_doc_image_requests();
+    assert_eq!(img_a.len(), 1);
+    assert_eq!(img_a[0].4, "a/x.png");
+    app.finish_doc_image(
+        sid,
+        sreq.epoch,
+        img_a[0].2,
+        "a/x.png".into(),
+        Ok((
+            crate::images::ImageRef {
+                sha256: "sha-ax".into(),
+                mime: "image/png".into(),
+                width: 8,
+                height: 8,
+                name: Some("a/x.png".into()),
+            },
+            image::DynamicImage::new_rgba8(8, 8),
+        )),
+    );
+
+    app.key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT));
+    for ch in "exists.md".chars() {
+        app.key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    let sa_eff = app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(sa_eff.as_slice(), [(_, Effect::WriteFile(_))]));
+    let sa_err = app.finish_file_save_err(
+        sid,
+        sreq.epoch,
+        Some("conflict".into()),
+        "target exists".into(),
+    );
+    assert!(
+        sa_err.is_empty(),
+        "Save-As conflict must not re-read original file"
+    );
+    assert!(app.file(sid).unwrap().conflict.is_none());
+    assert_eq!(
+        app.file_prompt,
+        Some(super::app::FilePrompt::SaveAs {
+            doc_id: sid,
+            buf: "exists.md".into(),
+        })
+    );
+
+    // Changing path to b/p.md and succeeding invalidates preview_cache and resolves b/x.png.
+    app.file_prompt = Some(super::app::FilePrompt::SaveAs {
+        doc_id: sid,
+        buf: "b/p.md".into(),
+    });
+    let sb_eff = app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(sb_eff.as_slice(), [(_, Effect::WriteFile(_))]));
+    app.finish_file_save_ok(sid, sreq.epoch, "b/p.md".into(), "pb1".into());
+    term80.draw(|f| view::fullscreen(&mut app, f)).unwrap();
+    let img_b = app.take_doc_image_requests();
+    assert_eq!(img_b.len(), 1, "Save-As to b/p.md must re-resolve b/x.png");
+    assert_eq!(img_b[0].4, "b/x.png");
+}

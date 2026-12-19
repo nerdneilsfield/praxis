@@ -768,6 +768,7 @@ pub enum PickerKind {
     Files,
     FileOutline,
     FileLinks,
+    FileCheckboxes,
 }
 
 #[derive(Clone)]
