@@ -2049,7 +2049,7 @@ fn list_workspaces_cmd(global: &Global, target: &RpcTarget) -> Result<()> {
     })?;
     let s = cli_style::Style::stdout();
     if s.enabled() {
-        let rows: Vec<Vec<(String, fn(cli_style::Style, &str) -> String)>> = workspaces
+        let rows: Vec<Vec<cli_style::TableCell>> = workspaces
             .into_iter()
             .map(|(path, count)| {
                 vec![
@@ -2254,7 +2254,7 @@ fn sessions(global: &Global, target: &RpcTarget, all: bool, json: bool) -> Resul
     }
     let s = cli_style::Style::stdout();
     if s.enabled() && !rows.is_empty() {
-        let table_rows: Vec<Vec<(String, fn(cli_style::Style, &str) -> String)>> = rows
+        let table_rows: Vec<Vec<cli_style::TableCell>> = rows
             .iter()
             .map(|row| {
                 let indent = if row["parent"].is_null() { "" } else { "  " };
@@ -2605,11 +2605,11 @@ fn session_command(
             Artifacts { reference, output, json } => {
                 let s = cli_style::Style::stdout();
                 if !json && reference.is_none() && output.is_none() && s.enabled() {
-                    let list = praxis::exec::artifacts::list(&client, &id).await?;
+                    let list = praxis::exec::artifacts::list(&client, id).await?;
                     out(cli_style::artifact_table(&list.artifacts, s))?;
                 } else {
                     out(praxis::exec::artifacts::browse(
-                        &client, &id, reference.as_deref(), output.as_deref(), json,
+                        &client, id, reference.as_deref(), output.as_deref(), json,
                     ).await?)?;
                 }
             }
@@ -2623,7 +2623,7 @@ fn session_command(
                 } else if result.jobs.is_empty() {
                     out(s.dim("no persistent jobs"))?;
                 } else if s.enabled() {
-                    let rows: Vec<Vec<(String, fn(cli_style::Style, &str) -> String)>> = result
+                    let rows: Vec<Vec<cli_style::TableCell>> = result
                         .jobs
                         .into_iter()
                         .map(|job| {
@@ -3247,7 +3247,7 @@ fn schedule_command(global: &Global, target: &RpcTarget, op: ScheduleAction) -> 
             } else if res.schedules.is_empty() {
                 out(cli_style::Style::stdout().dim("no schedules"))?;
             } else if cli_style::Style::stdout().enabled() {
-                let rows: Vec<Vec<(String, fn(cli_style::Style, &str) -> String)>> = res
+                let rows: Vec<Vec<cli_style::TableCell>> = res
                     .schedules
                     .into_iter()
                     .map(|row| {

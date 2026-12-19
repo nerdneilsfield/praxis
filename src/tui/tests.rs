@@ -4356,7 +4356,10 @@ fn inline_expand_shows_the_latest_call_in_a_pager_and_keeps_the_draft() {
             .join("\n")
     };
     let shown = text(&mut app);
-    assert!(dense(&[shown.clone()]).contains("执行记录"), "{shown}");
+    assert!(
+        dense(std::slice::from_ref(&shown)).contains("执行记录"),
+        "{shown}"
+    );
     assert!(shown.contains("cargo test"), "{shown}");
     assert!(shown.contains("expected 1, got 3"), "{shown}");
     assert!(app.editor.text().is_empty(), "the command was consumed");

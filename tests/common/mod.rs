@@ -84,7 +84,14 @@ pub struct Scratch(tempfile::TempDir);
 
 impl Scratch {
     pub fn new(prefix: &str) -> Self {
-        Self(tempfile::Builder::new().prefix(prefix).tempdir().unwrap())
+        // Use canonical `/tmp` so Unix socket paths stay under macOS `SUN_LEN`
+        // and match canonicalized daemon state paths (`/private/tmp`).
+        Self(
+            tempfile::Builder::new()
+                .prefix(prefix)
+                .tempdir_in(std::fs::canonicalize("/tmp").unwrap())
+                .unwrap(),
+        )
     }
 
     pub fn path(&self) -> &std::path::Path {
