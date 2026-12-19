@@ -6,6 +6,7 @@ pub mod auth;
 mod cancel;
 #[cfg(feature = "local")]
 mod checkpoint;
+pub mod cli_style;
 pub mod config;
 #[cfg(feature = "local")]
 mod context;

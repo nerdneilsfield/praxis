@@ -52,7 +52,7 @@ praxis host <宿主操作>                       只供回合内的程序使用
 
 `--session`、`--last`（二者互斥）、`--model`、`--effort` 和 `--base-url` 出现在根命令、`chat`、`grill` 和 `exec` 上，用来决定要打开或续接的会话以及新会话的模型配置。`--permissions <PRESET>` 是全局选项，取 `read-only`、`default`、`auto` 或 `full-access`，为这条命令新建的会话设置权限（创建后立即写入 `sandbox_changed`）。
 
-`praxis chat` 始终以紧凑 inline 快聊模式运行（强制 `fullscreen = false`、不恢复主 TUI 标签且 `tabs_dir = None`），保留首问、追问、图片附件、`--session`/`--last`、原生滚动复制及完整工具与权限体系。退出时保留终端回滚区中的最终答案；若存在有效 `session_id`，在标准错误单独打印一行严格 POSIX 单引号转义、可直接执行的恢复命令（`praxis chat --session ... --workspace ...`，远端模式附 `--remote`，显式配置时附 `--config`，本机显式传 `--state-dir` 时附 `--state-dir`，显式传 `--model` 时附 `--model`；绝不输出 `--base-url`、API key、token 或其他密钥）。若退出时仍有后台回合运行，在恢复命令前另起一行打印 `turn continues in background`。
+`praxis chat` 始终以紧凑 inline 快聊模式运行（强制 `fullscreen = false`、不恢复主 TUI 标签且 `tabs_dir = None`），保留首问、追问、图片附件、`--session`/`--last`、原生滚动复制及完整工具与权限体系，退出时保留终端回滚区中的最终答案。所有交互 TUI（全屏、inline 与 `praxis chat`，无论空闲还是忙碌）遵循统一的退出继续会话约定：正常退出并恢复终端后，只要存在有效 `session_id`，就在标准错误打印醒目的“继续会话”与独立一行严格 POSIX 单引号转义、可直接粘贴执行的续聊命令（按入口使用 `praxis`、`praxis chat` 或远端精简版 `praxis-remote`，保留 `--workspace`、`--remote` 以及显式传入的 `--config`、`--state-dir`、`--model`；绝不输出 `--base-url`、API key、token 或其他密钥）。没有有效会话时不打印无效命令；若退出时仍有后台回合运行，`turn continues in background` 仅打印一次（位于续聊命令前）。
 
 `--list-sessions` 与 `--list-workspaces` 不能与任何子命令、`--session`、`--last`、`PROMPT` 或彼此同时使用；`--list-sessions` 未传 `--workspace` 时列出全部工作区。`sessions` 列出当前 `project` 的顶层会话（按 Git 仓库主检出归并 worktree，非 Git 目录为其自身），`--all` 列出全部项目并将子会话缩进两空格列在其父会话下方。因为历史库不存储墙钟时间戳，所以不显示最近活动时间，只按最近事件的先后排序。每一项包括会话 ID（小写连字符 UUID）、工作区、`last_seq`、运行状态、活动回合、名称（若已设置）与待交付消息数；运行状态来自 Daemon，Daemon 没有运行时显示为空闲。
 
@@ -144,6 +144,12 @@ praxis host <宿主操作>                       只供回合内的程序使用
 ### 确认约定
 
 `refine`、`distill` 和 `revert` 在修改工作区或记忆文件前需要确认。标准输入是终端时，在标准错误展示差异并询问（同时可通过已授权 TUI 或远程 Bridge 的 `decision/answer` 应答）；标准输入不是终端时一律拒绝，并在标准错误列出被拒绝的路径后以退出码 `1` 失败。`--yes` 接受这些文件写入与撤销确认，但从不批准模型程序的 sandbox 越权（`escalate` 仅在终端询问，无终端时拒绝）。普通消息回合不需要逐次确认，模型执行程序的权限边界由项目信任、`[sandbox]` 和文件撤销机制守住，见 [Core](core.md)。
+
+## 终端样式与纯文本控制
+
+人类可读的 CLI 输出（`--help`、`daemon status`、`sessions`/`--list-sessions`、`--list-workspaces`、`session show`/`usage`/`context`/`goal`/`jobs`/`artifacts`、`schedule list`、`doctor`、`auth status`、`models`/`skills`/`mcp`/`config show`、`trust`/`init`、运行进度、确认、告警与错误）在 TTY 下使用克制的 ANSI 层次：标题与表头加粗，命令与关键 ID 高亮，成功、等待与错误分色，次要信息弱化；列宽按可见宽度先排版后上色，不对用户正文、日志原文或代码盲目上色。
+
+`stdout` 与 `stderr` 各自独立检测 `is_terminal()`，并尊重非空 `NO_COLOR` 与 `TERM=dumb`。管道或重定向、`--json`/JSONL、`--raw`、日志原文、`daemon proxy`、ACP 以及共享 `src/rpc/format.rs`、TUI 与 RPC 文本保持纯文本、无 ANSI 转义序列。交互 TTY 下，`sessions`、`--list-workspaces`、`session jobs`、`session artifacts` 与 `schedule list` 使用对齐表格；非 TTY 或无色模式下保留原制表符或紧凑脚本格式。
 
 ## 宿主命令
 

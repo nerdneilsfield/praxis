@@ -360,6 +360,10 @@ fn chat_compact_layout_preserves_shell_history_streams_and_resumes() {
     // Extract from raw PTY output so soft-wrapping at 60 columns does not split the command,
     // and skip any terminal-restore escape prefix written before eprintln!.
     let raw_text = String::from_utf8_lossy(&final_raw);
+    assert!(
+        raw_text.contains("\x1b[1;36m继续会话\x1b[0m"),
+        "expected highlighted resume header: {raw_text}"
+    );
     let resume_lines: Vec<&str> = raw_text
         .split(['\r', '\n'])
         .filter_map(|line| line.find("praxis chat --session ").map(|at| &line[at..]))
@@ -430,4 +434,220 @@ fn chat_short_screen_works_without_panic() {
     assert!(!screen.contains("F1 / ? 帮助"), "{screen}");
     narrow.send("\x04");
     narrow.wait_exit();
+}
+
+fn run_in_pty(ui: &Ui, cols: u16, rows: u16, args: &[&str], extra_env: &[(&str, &str)]) -> Vec<u8> {
+    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+    use std::io::Read;
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .unwrap();
+    let mut cmd = CommandBuilder::new(super::BIN);
+    cmd.env_clear();
+    for (k, v) in ui.environment() {
+        cmd.env(k, v);
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd.cwd(ui.root());
+    cmd.args(args);
+    let mut child = pair.slave.spawn_command(cmd).unwrap();
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader().unwrap();
+    let reader_task = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = reader.read_to_end(&mut buf);
+        buf
+    });
+    assert!(
+        child.wait().unwrap().success(),
+        "pty command failed: {args:?}"
+    );
+    drop(pair.master);
+    reader_task.join().unwrap()
+}
+
+#[test]
+fn normal_tui_exit_prints_highlighted_resume_idle_and_busy_and_empty_omits_it() {
+    let server = MockServer::start();
+    reply(&server, "idle-hi", &[], "IDLE-OK", Duration::ZERO);
+    reply(&server, "busy-hi", &[], "BUSY-OK", Duration::from_secs(5));
+
+    // Empty session exit must not print any resume header or command.
+    let mut empty = Ui::new(90, 24);
+    local_model(&empty, &server);
+    empty.launch_daemon();
+    empty.open_args(&[]);
+    empty.wait_idle();
+    empty.send("\x11");
+    let term = empty.terminal.as_mut().unwrap();
+    assert!(term.child.wait().unwrap().success());
+    while let Ok(buf) = term.output.recv_timeout(Duration::from_secs(2)) {
+        term.feed(&buf);
+    }
+    let empty_raw = String::from_utf8_lossy(&term.raw).into_owned();
+    empty.terminal.take();
+    assert!(!empty_raw.contains("继续会话"), "{empty_raw}");
+    assert!(!empty_raw.contains("--session "), "{empty_raw}");
+
+    // Normal fullscreen idle exit prints highlighted header + runnable standalone command.
+    let mut idle = Ui::new(90, 24);
+    local_model(&idle, &server);
+    idle.launch_daemon();
+    idle.open_args(&["idle-hi"]);
+    idle.wait("IDLE-OK");
+    idle.wait_idle();
+    let session = idle.session();
+    idle.send("\x11");
+    let term = idle.terminal.as_mut().unwrap();
+    assert!(term.child.wait().unwrap().success());
+    while let Ok(buf) = term.output.recv_timeout(Duration::from_secs(2)) {
+        term.feed(&buf);
+    }
+    let idle_raw = String::from_utf8_lossy(&term.raw).into_owned();
+    idle.terminal.take();
+    assert!(idle_raw.contains("\x1b[1;36m继续会话\x1b[0m"), "{idle_raw}");
+    assert!(
+        !idle_raw.contains("turn continues in background"),
+        "{idle_raw}"
+    );
+    let idle_lines: Vec<&str> = idle_raw
+        .split(['\r', '\n'])
+        .filter_map(|line| line.find("praxis --session ").map(|at| &line[at..]))
+        .collect();
+    assert_eq!(idle_lines.len(), 1, "{idle_raw}");
+    assert!(!idle_lines[0].contains("praxis chat "), "{idle_lines:?}");
+    let bin_quoted = format!("'{}'", super::BIN.replace('\'', "'\\''"));
+    let exec_cmd = format!(
+        "{bin_quoted}{}",
+        idle_lines[0].strip_prefix("praxis").unwrap()
+    );
+    let mut resume_pty = portable_pty::CommandBuilder::new("sh");
+    resume_pty.env_clear();
+    for (k, v) in idle.environment() {
+        resume_pty.env(k, v);
+    }
+    resume_pty.cwd(idle.root());
+    resume_pty.args(["-c", &exec_cmd]);
+    idle.spawn_pty(resume_pty);
+    idle.wait("IDLE-OK");
+    idle.wait_idle();
+    assert_eq!(idle.session(), session);
+    idle.send("\x11");
+    idle.wait_exit();
+
+    // Busy exit prints "turn continues in background" exactly once + highlighted resume command.
+    let mut busy = Ui::new(90, 24);
+    local_model(&busy, &server);
+    busy.launch_daemon();
+    busy.open_args(&["busy-hi"]);
+    busy.wait("等待模型");
+    busy.send("\x11");
+    let term = busy.terminal.as_mut().unwrap();
+    assert!(term.child.wait().unwrap().success());
+    while let Ok(buf) = term.output.recv_timeout(Duration::from_secs(2)) {
+        term.feed(&buf);
+    }
+    let busy_raw = String::from_utf8_lossy(&term.raw).into_owned();
+    busy.terminal.take();
+    assert_eq!(
+        busy_raw.matches("turn continues in background").count(),
+        1,
+        "{busy_raw}"
+    );
+    assert!(
+        busy_raw.contains("\x1b[33mturn continues in background\x1b[0m"),
+        "{busy_raw}"
+    );
+    assert!(busy_raw.contains("\x1b[1;36m继续会话\x1b[0m"), "{busy_raw}");
+    assert!(busy_raw.contains("praxis --session '"), "{busy_raw}");
+}
+
+fn run_piped(ui: &Ui, args: &[&str]) -> std::process::Output {
+    let mut cmd = std::process::Command::new(super::BIN);
+    cmd.env_clear();
+    for (k, v) in ui.environment() {
+        cmd.env(k, v);
+    }
+    cmd.current_dir(ui.root()).args(args).output().unwrap()
+}
+
+#[test]
+fn cli_output_styles_on_pty_and_stays_pure_when_piped_or_no_color() {
+    let mut ui = Ui::new(100, 24);
+    ui.launch_daemon();
+
+    let help_tty =
+        String::from_utf8_lossy(&run_in_pty(&ui, 100, 24, &["--help"], &[])).into_owned();
+    assert!(
+        help_tty.contains("\x1b["),
+        "help on TTY should be styled: {help_tty}"
+    );
+    let help_no_color =
+        String::from_utf8_lossy(&run_in_pty(&ui, 100, 24, &["--help"], &[("NO_COLOR", "1")]))
+            .into_owned();
+    assert!(
+        !help_no_color.contains("\x1b["),
+        "NO_COLOR help leaked ANSI: {help_no_color}"
+    );
+    let help_dumb =
+        String::from_utf8_lossy(&run_in_pty(&ui, 100, 24, &["--help"], &[("TERM", "dumb")]))
+            .into_owned();
+    assert!(
+        !help_dumb.contains("\x1b["),
+        "TERM=dumb help leaked ANSI: {help_dumb}"
+    );
+
+    let state = ui.state.to_string_lossy().into_owned();
+    let status_args = ["--state-dir", state.as_str(), "daemon", "status"];
+    let status_tty =
+        String::from_utf8_lossy(&run_in_pty(&ui, 100, 24, &status_args, &[])).into_owned();
+    assert!(
+        status_tty.contains("\x1b[1;32mdaemon running\x1b[0m"),
+        "{status_tty}"
+    );
+    assert!(status_tty.contains("\x1b[1mWindow\x1b[0m"), "{status_tty}");
+    let status_no_color = String::from_utf8_lossy(&run_in_pty(
+        &ui,
+        100,
+        24,
+        &status_args,
+        &[("NO_COLOR", "1")],
+    ))
+    .into_owned();
+    assert!(!status_no_color.contains("\x1b["), "{status_no_color}");
+    let status_dumb =
+        String::from_utf8_lossy(&run_in_pty(&ui, 100, 24, &status_args, &[("TERM", "dumb")]))
+            .into_owned();
+    assert!(!status_dumb.contains("\x1b["), "{status_dumb}");
+    let status_piped = run_piped(&ui, &status_args);
+    assert!(status_piped.status.success());
+    let status_plain = String::from_utf8_lossy(&status_piped.stdout);
+    assert!(!status_plain.contains("\x1b["), "{status_plain}");
+    assert!(status_plain.contains("daemon running"), "{status_plain}");
+    let status_json = run_piped(
+        &ui,
+        &["--state-dir", state.as_str(), "daemon", "status", "--json"],
+    );
+    assert!(status_json.status.success());
+    assert!(!String::from_utf8_lossy(&status_json.stdout).contains("\x1b["));
+
+    let ws_tty = String::from_utf8_lossy(&run_in_pty(
+        &ui,
+        100,
+        24,
+        &["--state-dir", state.as_str(), "--list-workspaces"],
+        &[],
+    ))
+    .into_owned();
+    assert!(!ws_tty.contains("fatal"), "{ws_tty}");
+    let sessions_piped = run_piped(&ui, &["--state-dir", state.as_str(), "--list-sessions"]);
+    assert!(sessions_piped.status.success());
+    assert!(!String::from_utf8_lossy(&sessions_piped.stdout).contains("\x1b["));
 }

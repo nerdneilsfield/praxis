@@ -7312,4 +7312,36 @@ fn quick_resume_command_quotes_special_chars_and_omits_secrets() {
     assert!(!remote.contains("--state-dir"));
     assert!(!remote.contains("--base-url"));
     assert!(!remote.contains("--model"));
+
+    let normal = super::driver::resume_command(
+        "praxis",
+        false,
+        "sess-789",
+        Path::new("/tmp/ws dir"),
+        None,
+        None,
+        Some(Path::new("/tmp/st")),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        normal,
+        "praxis --session 'sess-789' --workspace '/tmp/ws dir' --state-dir '/tmp/st'"
+    );
+
+    let slim = super::driver::resume_command(
+        "praxis-remote",
+        false,
+        "sess-789",
+        Path::new("/srv/ws"),
+        Some("dev@box"),
+        Some(Path::new("cfg.toml")),
+        Some(Path::new("/ignored")),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        slim,
+        "praxis-remote --session 'sess-789' --remote 'dev@box' --workspace '/srv/ws' --config 'cfg.toml'"
+    );
 }

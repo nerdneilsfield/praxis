@@ -41,6 +41,13 @@ pub(crate) fn published(payload: &Value) -> String {
     lines.join("\n")
 }
 
+pub async fn list(client: &RpcClient, session: &str) -> Result<ArtifactsListResult> {
+    client
+        .request("artifacts/list", json!({"session_id": session}))
+        .await
+        .map_err(|e| rpc_error(e).into())
+}
+
 pub async fn browse(
     client: &RpcClient,
     session: &str,
@@ -49,10 +56,7 @@ pub async fn browse(
     as_json: bool,
 ) -> Result<String> {
     let Some(reference) = reference else {
-        let list: ArtifactsListResult = client
-            .request("artifacts/list", json!({"session_id": session}))
-            .await
-            .map_err(rpc_error)?;
+        let list = list(client, session).await?;
         return Ok(if as_json {
             serde_json::to_string(&list)?
         } else if list.artifacts.is_empty() {

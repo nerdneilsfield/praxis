@@ -26,6 +26,8 @@ inline 模式工作在终端主屏幕下，按顺序将已闭合的记录写入�
 
 inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区里已经写出的旧折行不会自动重排，TUI 会以内存中的记录列表为唯一数据源清空并按新宽度重写，正在进行的流式文本则待该段结束后补齐重排；仅改变终端高度时不重排回滚区。`praxis chat`（`WorkerConfig.quick = true` 且 inline）是例外：为保留进入会话前的用户终端历史与已输出的答案，`Ctrl+O` 切换详情档位、窗口 resize、切换标签页与退出看板均不调用 `Term::clear_all`（不发 `CSI 2J` / `CSI 3J`），也不重置 `tab.printed`，仅清重画 Praxis 自身占用的底部区域；因此 `Ctrl+O` 仅影响后续新输出和底部实时区，宽度变化不重排已写入回滚区的旧行（需要按当前宽度查看完整展开记录时使用 `Ctrl+T`）。完整记录（`Ctrl+T`）、工作区差异（`/diff`）、会话选择器（`Ctrl+P`）、命令面板（`Ctrl+X k`）、多会话看板（`Ctrl+G`）与快捷键帮助（`F1` / `?`）在 inline 模式下临时切入备用屏幕并启用鼠标滚轮捕获，离开时关闭鼠标捕获并返回 inline 模式，立刻恢复终端原生文本选择。
 
+所有交互 TUI（全屏、inline 与 `praxis chat`，无论空闲还是忙碌）在正常退出并恢复终端后，只要存在有效 `session_id`，都在 `stderr` 打印醒目的“继续会话”与独立一行 POSIX 单引号转义、可直接粘贴执行的续聊命令（`praxis`、`praxis chat` 或远端精简版 `praxis-remote`，保留 `--workspace`、`--remote` 与显式 `--config`、`--state-dir`、`--model`，绝不含 `--base-url` 或密钥；无会话不打印无效命令；忙碌时 `turn continues in background` 仅打印一次）。此外，共享 `src/rpc/format.rs` 以及 TUI 与 RPC 文本保持纯文本，不混入 CLI 的 ANSI 样式控制序列。
+
 ## 底部区域
 
 主输入框在自适应高度（`Auto`）下不画边框，首两列显示 `› ` 提示符并铺设表面色；留白由 `[tui].density`（`auto` / `compact` / `normal`）控制，`auto` 在不超过 24 行的终端采用 `compact`（最小 1 行，上下不留空行），更高终端采用 `normal`（文字上下各留 1 空行，最小 3 行），自适应上限 10 行。`praxis chat` 的紧凑 inline 模式强制采用 `compact`，单标签时隐藏标签栏（`tabs.len() > 1` 时重新显示并保留全部切换操作），空闲底部固定为 1 行状态 + 1 行输入。半屏与全屏展开状态以及弹窗、表单、看板里的编辑框保留圆角边框。

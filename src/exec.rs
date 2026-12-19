@@ -69,7 +69,11 @@ impl Confirmer {
             return ask(detail, question);
         }
         show(detail);
-        eprintln!("refused {what}: standard input is not a terminal; pass --yes to accept");
+        let s = crate::cli_style::Style::stderr();
+        eprintln!(
+            "{} {what}: standard input is not a terminal; pass --yes to accept",
+            s.error("refused")
+        );
         self.refused.push(what.to_owned());
         Ok(false)
     }
@@ -92,7 +96,11 @@ impl Confirmer {
 
     fn outside(&mut self, justification: &str, code: &str) -> Result<bool> {
         if !io::stdin().is_terminal() {
-            eprintln!("refused escalation: standard input is not a terminal");
+            let s = crate::cli_style::Style::stderr();
+            eprintln!(
+                "{} escalation: standard input is not a terminal",
+                s.error("refused")
+            );
             return Ok(false);
         }
         ask(
@@ -121,7 +129,8 @@ fn show(detail: &str) {
 /// Ask on the terminal and read a yes or a no.
 fn ask(detail: &str, question: &str) -> Result<bool> {
     show(detail);
-    eprint!("{question} [y/N] ");
+    let s = crate::cli_style::Style::stderr();
+    eprint!("{} {} ", s.warn(question), s.dim("[y/N]"));
     io::stderr().flush()?;
     let mut answer = String::new();
     Ok(io::stdin().read_line(&mut answer)? != 0 && accept_answer(&answer))
@@ -413,8 +422,9 @@ impl Printer {
         self.session_id = session_id.to_owned();
         self.turn_id = Some(turn_id.to_owned());
         if self.progress {
-            eprintln!("session {}", self.session_id);
-            eprintln!("turn {turn_id}");
+            let s = crate::cli_style::Style::stderr();
+            eprintln!("{} {}", s.dim("session"), s.accent(&self.session_id));
+            eprintln!("{} {}", s.dim("turn"), s.accent(turn_id));
         }
         self.emit(
             "session.started",
@@ -528,15 +538,27 @@ impl Printer {
         self.activity.update(kind, payload);
         if kind == "model_retry" {
             self.clear_display();
-            self.note(&visible(payload["error"].as_str().unwrap_or_default()));
-            self.note(&visible(payload["failover"].as_str().unwrap_or_default()));
+            let s = crate::cli_style::Style::stderr();
+            let err_text = visible(payload["error"].as_str().unwrap_or_default());
+            if !err_text.is_empty() {
+                self.note(&s.warn(&err_text));
+            }
+            let failover = visible(payload["failover"].as_str().unwrap_or_default());
+            if !failover.is_empty() {
+                self.note(&s.warn(&failover));
+            }
         }
         self.refresh();
         match kind {
             "session_notice" | "result_published" => {
                 self.clear_display();
                 let text = if kind == "result_published" {
-                    artifacts::published(payload)
+                    let s = crate::cli_style::Style::stderr();
+                    let raw = artifacts::published(payload);
+                    match raw.split_once('\n') {
+                        Some((head, rest)) => format!("{}\n{rest}", s.ok(&s.bold(head))),
+                        None => s.ok(&s.bold(&raw)),
+                    }
                 } else {
                     notice_text(payload)
                 };
@@ -598,7 +620,12 @@ impl Printer {
                     .cloned()
                     .unwrap_or(("bash", String::new()));
                 if self.progress {
-                    eprintln!("{language} $ {}", code.lines().next().unwrap_or_default());
+                    let s = crate::cli_style::Style::stderr();
+                    eprintln!(
+                        "{} {}",
+                        s.accent_bold(&format!("{language} $")),
+                        code.lines().next().unwrap_or_default()
+                    );
                 }
                 self.emit(
                     "item.started",
