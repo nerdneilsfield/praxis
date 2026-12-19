@@ -2708,10 +2708,16 @@ fn sidebar_panel(app: &App, area: Rect, buffer: &mut Buffer) -> Vec<(Rect, Strin
             bar.push_str(&"░".repeat(usize::from(area.width) - full - usize::from(remainder > 0)));
             lines.push(Line::styled(bar, theme::fg(color)));
         }
-        lines.push(Line::styled(
-            format!("{} / {}", compact(app.context_tokens), compact(window)),
-            theme::muted(),
-        ));
+        let label = match app.context_threshold {
+            Some(at) => format!(
+                "{} / {} · 阈值 {}",
+                compact(app.context_tokens),
+                compact(window),
+                compact(at)
+            ),
+            None => format!("{} / {}", compact(app.context_tokens), compact(window)),
+        };
+        lines.push(Line::styled(label, theme::muted()));
     }
 
     let mut usage_spans = vec![Span::styled(
@@ -3162,19 +3168,34 @@ pub(super) fn status_overview_lines(
         section(&mut lines, "上下文与用量");
         if let Some(ctx) = &data.context {
             let est = compact(ctx["estimated_tokens"].as_u64().unwrap_or_default());
-            let budget = compact(ctx["input_budget"].as_u64().unwrap_or_default());
             let window = compact(ctx["context_window"].as_u64().unwrap_or_default());
-            let reserve = compact(ctx["reserve_output_tokens"].as_u64().unwrap_or_default());
+            let max_out = compact(
+                ctx["max_output_tokens"]
+                    .as_u64()
+                    .or_else(|| ctx["reserve_output_tokens"].as_u64())
+                    .unwrap_or_default(),
+            );
             let compacted = ctx["compacted_through_seq"]
                 .as_i64()
                 .map_or_else(|| "none".to_owned(), |s| s.to_string());
             let folded = ctx["folded_through_seq"].as_i64().unwrap_or_default();
-            lines.push(kv(
-                "上下文",
-                format!(
-                    "~{est} / {budget} input tokens (window {window} minus reserve {reserve}) · compacted {compacted} · folded {folded}"
-                ),
-            ));
+            let mut summary = format!("~{est} / {window} window tokens");
+            if let Some(measured) = ctx["measured_input_tokens"].as_u64() {
+                summary.push_str(&format!(" (measured {})", compact(measured)));
+            }
+            if let Some(at) = ctx["auto_compact_at"].as_u64() {
+                summary.push_str(&format!(" · compact at {}", compact(at)));
+            }
+            if let Some(cur_out) = ctx["current_output_budget"].as_u64() {
+                summary.push_str(&format!(" · output {}/{max_out}", compact(cur_out)));
+            } else {
+                summary.push_str(&format!(" · reserve {max_out}"));
+            }
+            summary.push_str(&format!(" · compacted {compacted} · folded {folded}"));
+            if let Some(reason) = ctx["last_compaction_reason"].as_str() {
+                summary.push_str(&format!(" · last {reason}"));
+            }
+            lines.push(kv("上下文", summary));
             for doc in ctx["documents"].as_array().into_iter().flatten() {
                 lines.push(Line::styled(
                     format!(

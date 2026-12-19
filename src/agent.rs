@@ -429,20 +429,59 @@ pub struct Usage {
     pub context: ContextStats,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CompactReason {
+    Threshold,
+    ModelRequest,
+    ContextOverflow,
+    Manual,
+}
+
+impl CompactReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Threshold => "threshold",
+            Self::ModelRequest => "model_request",
+            Self::ContextOverflow => "context_overflow",
+            Self::Manual => "manual",
+        }
+    }
+}
+
 fn serialize_context<S: serde::Serializer>(
     stats: &ContextStats,
     serializer: S,
 ) -> std::result::Result<S::Ok, S::Error> {
-    serde::Serialize::serialize(
-        &json!({
-            "estimated_tokens": stats.estimated_tokens,
-            "input_budget": stats.input_budget,
-            "context_window": stats.context_window,
-            "reserve_output_tokens": stats.reserve_output_tokens,
-            "compacted_through_seq": stats.compacted_through_seq,
-        }),
-        serializer,
-    )
+    let mut obj = serde_json::Map::new();
+    obj.insert("estimated_tokens".into(), json!(stats.estimated_tokens));
+    if let Some(measured) = stats.measured_input_tokens {
+        obj.insert("measured_input_tokens".into(), json!(measured));
+    }
+    obj.insert("input_budget".into(), json!(stats.input_budget));
+    obj.insert("context_window".into(), json!(stats.context_window));
+    if let Some(at) = stats.auto_compact_at {
+        obj.insert("auto_compact_at".into(), json!(at));
+    }
+    obj.insert(
+        "reserve_output_tokens".into(),
+        json!(stats.reserve_output_tokens),
+    );
+    obj.insert(
+        "max_output_tokens".into(),
+        json!(stats.reserve_output_tokens),
+    );
+    obj.insert(
+        "current_output_budget".into(),
+        json!(stats.current_output_budget),
+    );
+    if let Some(reason) = &stats.last_compaction_reason {
+        obj.insert("last_compaction_reason".into(), json!(reason));
+    }
+    obj.insert(
+        "compacted_through_seq".into(),
+        json!(stats.compacted_through_seq),
+    );
+    serde::Serialize::serialize(&Value::Object(obj), serializer)
 }
 
 struct MeasuredInput {
@@ -1308,8 +1347,9 @@ impl Session {
         request: Option<&str>,
         auto_compact: &mut bool,
         auto: bool,
+        reason: CompactReason,
     ) -> Result<()> {
-        match self.compact_in_turn(Some(model), input, request, auto) {
+        match self.compact_in_turn(Some(model), input, request, auto, reason) {
             Ok(false) => {
                 *auto_compact = false;
                 Ok(())
@@ -1321,7 +1361,13 @@ impl Session {
                     .is_some() =>
             {
                 if self.fold_unfolded_outputs(input)? {
-                    match self.compact_in_turn(Some(model), input, request, auto) {
+                    match self.compact_in_turn(
+                        Some(model),
+                        input,
+                        request,
+                        auto,
+                        CompactReason::ContextOverflow,
+                    ) {
                         Ok(false) => {
                             *auto_compact = false;
                             Ok(())
@@ -1473,17 +1519,40 @@ impl Session {
             .into_iter()
             .map(|(seq, text)| json!({"seq": seq, "text": text}))
             .collect();
-        Ok(json!({
-            "session_id": self.id(),
-            "estimated_tokens": stats.estimated_tokens,
-            "input_budget": stats.input_budget,
-            "context_window": stats.context_window,
-            "reserve_output_tokens": stats.reserve_output_tokens,
-            "compacted_through_seq": stats.compacted_through_seq,
-            "folded_through_seq": self.folded_through()?,
-            "documents": context::documents_json(&snapshot),
-            "pinned": pinned,
-        }))
+        let mut obj = serde_json::Map::new();
+        obj.insert("session_id".into(), json!(self.id()));
+        obj.insert("estimated_tokens".into(), json!(stats.estimated_tokens));
+        if let Some(measured) = stats.measured_input_tokens {
+            obj.insert("measured_input_tokens".into(), json!(measured));
+        }
+        obj.insert("input_budget".into(), json!(stats.input_budget));
+        obj.insert("context_window".into(), json!(stats.context_window));
+        if let Some(at) = stats.auto_compact_at {
+            obj.insert("auto_compact_at".into(), json!(at));
+        }
+        obj.insert(
+            "reserve_output_tokens".into(),
+            json!(stats.reserve_output_tokens),
+        );
+        obj.insert(
+            "max_output_tokens".into(),
+            json!(stats.reserve_output_tokens),
+        );
+        obj.insert(
+            "current_output_budget".into(),
+            json!(stats.current_output_budget),
+        );
+        if let Some(reason) = &stats.last_compaction_reason {
+            obj.insert("last_compaction_reason".into(), json!(reason));
+        }
+        obj.insert(
+            "compacted_through_seq".into(),
+            json!(stats.compacted_through_seq),
+        );
+        obj.insert("folded_through_seq".into(), json!(self.folded_through()?));
+        obj.insert("documents".into(), context::documents_json(&snapshot));
+        obj.insert("pinned".into(), json!(pinned));
+        Ok(Value::Object(obj))
     }
 
     pub fn context_report(&self) -> Result<String> {
@@ -1541,19 +1610,34 @@ impl Session {
         let history = self.restore()?;
         let items = self.view(&history)?;
         let budget = self.context_budget();
+        let estimated_tokens =
+            context_budget::estimate(&snapshot.instructions(), &snapshot.tools(), &items);
+        let (measured_input_tokens, budget_input, budget_estimated) =
+            self.input_for_budget(estimated_tokens)?;
+        let auto_compact_at = context_budget::auto_compact_threshold(
+            self.fixed.model.context_window,
+            self.fixed.context.auto_compact,
+        );
+        let current_output_budget = context_budget::dynamic_output_budget(
+            self.fixed.model.context_window,
+            self.fixed.model.reserve_output_tokens,
+            budget_input,
+            budget_estimated,
+        );
+        let latest = self.history.latest_context_compact()?;
         Ok(ContextStats {
             context_window: self.fixed.model.context_window,
             reserve_output_tokens: self.fixed.model.reserve_output_tokens,
             input_budget: budget,
-            estimated_tokens: context_budget::estimate(
-                &snapshot.instructions(),
-                &snapshot.tools(),
-                &items,
-            ),
-            compacted_through_seq: self
-                .history
-                .latest_context_compact()?
-                .and_then(|event| event.payload["to_seq"].as_i64()),
+            estimated_tokens,
+            measured_input_tokens,
+            auto_compact_at,
+            current_output_budget,
+            last_compaction_reason: latest
+                .as_ref()
+                .and_then(|event| event.payload["reason"].as_str())
+                .map(str::to_owned),
+            compacted_through_seq: latest.and_then(|event| event.payload["to_seq"].as_i64()),
         })
     }
 
@@ -1565,13 +1649,22 @@ impl Session {
             self.cancellation.check()?;
             return self.context_stats();
         };
-        self.summarize(Some(model), &history, &units, &tail, None, None)?;
+        self.summarize(
+            Some(model),
+            &history,
+            &units,
+            &tail,
+            None,
+            None,
+            CompactReason::Manual,
+        )?;
         self.context_stats()
     }
 
     /// Ask the model for a handoff summary of `history` and build the
     /// checkpoint that stands for `before` and keeps `tail` as it is. `None`
     /// when the checkpoint would not make the context smaller.
+    #[allow(clippy::too_many_arguments)]
     fn summarize(
         &mut self,
         model: Option<&mut dyn Provider>,
@@ -1580,20 +1673,14 @@ impl Session {
         tail: &checkpoint::PromptUnit,
         request: Option<&str>,
         in_turn: Option<(bool, &[PromptItem])>,
+        reason: CompactReason,
     ) -> Result<Option<context_budget::CompactedSummary>> {
         let started = Instant::now();
         let (auto, settled) = in_turn.unwrap_or((false, history));
-        let reason = if model.is_none() {
-            "应急"
-        } else if in_turn.is_some() && !auto {
-            "模型请求"
-        } else if auto {
-            "自动"
-        } else {
-            "手动"
-        };
         let mut payload = json!({
-            "reason":reason, "auto":auto, "emergency":model.is_none()
+            "reason": reason.as_str(),
+            "auto": auto,
+            "emergency": model.is_none(),
         });
         self.history
             .event_in(&tail.turn, "compact_started", &payload)?;
@@ -1750,6 +1837,7 @@ impl Session {
         input: &mut Vec<PromptItem>,
         request: Option<&str>,
         auto: bool,
+        reason: CompactReason,
     ) -> Result<bool> {
         let turn = self.history.turn_id().to_owned();
         let Some(split) = input.iter().position(|item| item.turn == turn) else {
@@ -1770,6 +1858,7 @@ impl Session {
             &tail,
             request,
             Some((auto, &input[..split])),
+            reason,
         )?
         else {
             return Ok(false);
@@ -2192,12 +2281,18 @@ impl Session {
                 false
             };
             if request.is_some() || full {
+                let reason = if request.is_some() {
+                    CompactReason::ModelRequest
+                } else {
+                    CompactReason::Threshold
+                };
                 self.compact_or_fold_on_overflow(
                     model,
                     input,
                     request.as_deref().filter(|text| !text.is_empty()),
                     &mut auto_compact,
                     request.is_none(),
+                    reason,
                 )?;
             }
             let view = self.request_view(input)?;
@@ -2247,7 +2342,13 @@ impl Session {
                     overflow_stage += 1;
                     let mut recovered = false;
                     if overflow_stage == 1 {
-                        match self.compact_in_turn(Some(model), input, None, true) {
+                        match self.compact_in_turn(
+                            Some(model),
+                            input,
+                            None,
+                            true,
+                            CompactReason::ContextOverflow,
+                        ) {
                             Ok(true) => recovered = true,
                             Ok(false) => {}
                             Err(compact_err)
@@ -2261,7 +2362,13 @@ impl Session {
                         overflow_stage = 2;
                         if self.fold_unfolded_outputs(input)? {
                             recovered = true;
-                            match self.compact_in_turn(Some(model), input, None, true) {
+                            match self.compact_in_turn(
+                                Some(model),
+                                input,
+                                None,
+                                true,
+                                CompactReason::ContextOverflow,
+                            ) {
                                 Ok(_) => {}
                                 Err(compact_err)
                                     if compact_err
@@ -2273,7 +2380,13 @@ impl Session {
                     }
                     if !recovered {
                         overflow_stage = 3;
-                        recovered = self.compact_in_turn(None, input, None, true)?;
+                        recovered = self.compact_in_turn(
+                            None,
+                            input,
+                            None,
+                            true,
+                            CompactReason::ContextOverflow,
+                        )?;
                         auto_compact = false;
                     }
                     if recovered {

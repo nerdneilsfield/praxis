@@ -1296,7 +1296,43 @@ fn usage_persists_across_turns_guards_context_tokens_and_computes_cache_rate() {
     ));
     assert_eq!(app.context_tokens, 15400);
     assert!(
-        matches!(app.cells.last(), Some(Cell::Compaction(text)) if text.contains("已自动压缩 · 预计 120K → 15.4K"))
+        matches!(app.cells.last(), Some(Cell::Compaction(text)) if text.contains("上下文已自动压缩 · 120K → 15.4K"))
+    );
+    app.apply(event(
+        7,
+        "t2",
+        "context_compact",
+        json!({"reason":"threshold","auto":true,"estimated_before":360000,"estimated_after":40000}),
+    ));
+    assert!(
+        matches!(app.cells.last(), Some(Cell::Compaction(text)) if text.contains("自动压缩 · 达到阈值 · 360K → 40K"))
+    );
+    app.apply(event(
+        8,
+        "t2",
+        "context_compact",
+        json!({"reason":"model_request","auto":false,"estimated_before":80000,"estimated_after":20000}),
+    ));
+    assert!(
+        matches!(app.cells.last(), Some(Cell::Compaction(text)) if text.contains("模型请求压缩 · 80K → 20K"))
+    );
+    app.apply(event(
+        9,
+        "t2",
+        "context_compact",
+        json!({"reason":"context_overflow","auto":true,"estimated_before":390000,"estimated_after":50000}),
+    ));
+    assert!(
+        matches!(app.cells.last(), Some(Cell::Compaction(text)) if text.contains("自动压缩 · 上下文溢出 · 390K → 50K"))
+    );
+    app.apply(event(
+        10,
+        "t2",
+        "context_compact",
+        json!({"reason":"manual","auto":false,"estimated_before":60000,"estimated_after":15000}),
+    ));
+    assert!(
+        matches!(app.cells.last(), Some(Cell::Compaction(text)) if text.contains("手动压缩 · 60K → 15K"))
     );
 }
 
@@ -3699,7 +3735,7 @@ fn compact_bar_stays_within_two_lines_and_status_overview_renders_sections() {
         "2.34B",
         "1.05M",
         "current session",
-        "~12K / 90K",
+        "~12K / 100K window tokens",
         "check bar",
         "cargo test",
         "jobs.start · 可用 · help(praxis.jobs.start)",

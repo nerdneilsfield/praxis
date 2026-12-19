@@ -623,7 +623,9 @@ fn model_requested_compaction_runs_before_the_next_request_of_the_turn() -> Resu
     assert!(last.contains("SUMMARY-OF-FIRST"));
     assert!(!last.contains("first filler"));
     assert!(last.contains("second"));
-    assert_eq!(compact_events(root, &id)?.len(), 1);
+    let events = compact_events(root, &id)?;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["reason"], "model_request");
     Ok(())
 }
 
@@ -710,8 +712,8 @@ fn recap_preserves_the_automatic_checkpoint_after_a_failed_retry() -> Result<()>
     assert_eq!(session.context_stats()?.compacted_through_seq, kept);
     let events = compact_events(dir.path(), session.id())?;
     assert_eq!(events.len(), 2);
-    assert_eq!(events[0]["reason"], "手动");
-    assert_eq!(events[1]["reason"], "自动");
+    assert_eq!(events[0]["reason"], "manual");
+    assert_eq!(events[1]["reason"], "threshold");
     assert_eq!(events[1]["summary"], "automatic");
     Ok(())
 }

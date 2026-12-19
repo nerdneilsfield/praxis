@@ -134,21 +134,43 @@ pub struct ContextStats {
     pub reserve_output_tokens: usize,
     pub input_budget: usize,
     pub estimated_tokens: usize,
+    pub measured_input_tokens: Option<usize>,
+    pub auto_compact_at: Option<usize>,
+    pub current_output_budget: usize,
+    pub last_compaction_reason: Option<String>,
     pub compacted_through_seq: Option<i64>,
 }
 
 impl ContextStats {
     pub(crate) fn report(&self, no_benefit: bool) -> String {
         let mut report = format!(
-            "context ~{} / {} input tokens (window {} minus output reserve {}); source compacted through seq {}",
+            "context ~{} / {} window tokens",
             crate::rpc::format::compact(self.estimated_tokens as u64),
-            crate::rpc::format::compact(self.input_budget as u64),
             crate::rpc::format::compact(self.context_window as u64),
+        );
+        if let Some(measured) = self.measured_input_tokens {
+            report.push_str(&format!(
+                " (measured {})",
+                crate::rpc::format::compact(measured as u64)
+            ));
+        }
+        if let Some(at) = self.auto_compact_at {
+            report.push_str(&format!(
+                " · compact at {}",
+                crate::rpc::format::compact(at as u64)
+            ));
+        }
+        report.push_str(&format!(
+            " · output {}/{}; source compacted through seq {}",
+            crate::rpc::format::compact(self.current_output_budget as u64),
             crate::rpc::format::compact(self.reserve_output_tokens as u64),
             self.compacted_through_seq
                 .map(|seq| seq.to_string())
                 .unwrap_or_else(|| "none".to_owned()),
-        );
+        ));
+        if let Some(reason) = &self.last_compaction_reason {
+            report.push_str(&format!(" · last {reason}"));
+        }
         if no_benefit {
             report.push_str("\nno compaction benefit; the context was not rewritten");
         }

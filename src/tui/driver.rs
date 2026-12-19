@@ -1146,6 +1146,7 @@ impl Driver {
                     tab.model = shown["model"].as_str().map(str::to_owned);
                     tab.effort = shown["effort"].as_str().map(str::to_owned);
                     tab.context_window = shown["context_window"].as_u64().map(|n| n as usize);
+                    tab.context_threshold = shown["context"]["auto_compact_at"].as_u64();
                     tab.capabilities = shown["capabilities"].take();
                     if let Ok(permissions) = serde_json::from_value(shown["permissions"].take()) {
                         tab.permissions_default = permissions;

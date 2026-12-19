@@ -1317,6 +1317,8 @@ fn context_overflow_auto_compacts_and_retries() {
     );
     let compacts = events_of(&g.root, "context_compact");
     assert_eq!(compacts.len(), 1);
+    assert_eq!(compacts[0]["reason"], "context_overflow");
+    assert_eq!(compacts.len(), 1);
     assert_eq!(compacts[0]["auto"], true);
     let bodies = g.bodies.lock().unwrap();
     assert_eq!(bodies.len(), 5);
