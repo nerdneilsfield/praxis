@@ -310,14 +310,90 @@ pub(crate) fn documents_json(snapshot: &Snapshot) -> Value {
 pub(crate) fn estimate_tokens(text: &str) -> usize {
     let mut wide = 0usize;
     let mut rest = 0usize;
+    count_text_chars(text, &mut wide, &mut rest);
+    wide + rest.div_ceil(4)
+}
+
+pub(crate) fn estimate_value_tokens(value: &Value) -> usize {
+    let mut wide = 0usize;
+    let mut rest = 0usize;
+    count_value_chars(value, &mut wide, &mut rest);
+    wide + rest.div_ceil(4)
+}
+
+fn count_text_chars(text: &str, wide: &mut usize, rest: &mut usize) {
     for ch in text.chars() {
         if ('\u{3000}'..='\u{9fff}').contains(&ch) || ('\u{ac00}'..='\u{d7af}').contains(&ch) {
-            wide += 1;
+            *wide += 1;
         } else {
-            rest += 1;
+            *rest += 1;
         }
     }
-    wide + rest.div_ceil(4)
+}
+
+fn count_json_str_chars(text: &str, wide: &mut usize, rest: &mut usize) {
+    if text.is_ascii() {
+        let mut extra = 0usize;
+        for &b in text.as_bytes() {
+            match b {
+                b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => extra += 1,
+                0x00..=0x1f => extra += 5,
+                _ => {}
+            }
+        }
+        *rest += text.len() + extra;
+        return;
+    }
+    for ch in text.chars() {
+        if ('\u{3000}'..='\u{9fff}').contains(&ch) || ('\u{ac00}'..='\u{d7af}').contains(&ch) {
+            *wide += 1;
+        } else {
+            *rest += match ch {
+                '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0c' => 2,
+                '\0'..='\x1f' => 6,
+                _ => 1,
+            };
+        }
+    }
+}
+
+fn count_value_chars(value: &Value, wide: &mut usize, rest: &mut usize) {
+    struct Len(usize);
+    impl std::fmt::Write for Len {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0 += s.len();
+            Ok(())
+        }
+    }
+
+    match value {
+        Value::Null => *rest += 4,
+        Value::Bool(true) => *rest += 4,
+        Value::Bool(false) => *rest += 5,
+        Value::Number(n) => {
+            let mut len = Len(0);
+            let _ = std::fmt::Write::write_fmt(&mut len, format_args!("{n}"));
+            *rest += len.0;
+        }
+        Value::String(s) => {
+            *rest += 2;
+            count_json_str_chars(s, wide, rest);
+        }
+        Value::Array(items) => {
+            *rest += 2 + items.len().saturating_sub(1);
+            for item in items {
+                count_value_chars(item, wide, rest);
+            }
+        }
+        Value::Object(map) => {
+            *rest += 2 + map.len().saturating_sub(1);
+            for (k, v) in map {
+                *rest += 3;
+                count_json_str_chars(k, wide, rest);
+                count_value_chars(v, wide, rest);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -189,11 +189,11 @@ pub(crate) struct CompactedSummary {
 
 fn item_tokens(item: &PromptItem) -> usize {
     let images = item.value["images"].as_array().map_or(0, Vec::len);
-    context::estimate_tokens(&item.value.to_string()).max(8) + images * IMAGE_TOKENS
+    context::estimate_value_tokens(&item.value).max(8) + images * IMAGE_TOKENS
 }
 
 fn fixed_tokens(instructions: &str, tools: &Value) -> usize {
-    context::estimate_tokens(instructions) + context::estimate_tokens(&tools.to_string()) + 16
+    context::estimate_tokens(instructions) + context::estimate_value_tokens(tools) + 16
 }
 
 pub(crate) fn estimate(instructions: &str, tools: &Value, items: &[PromptItem]) -> usize {

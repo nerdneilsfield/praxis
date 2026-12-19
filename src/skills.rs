@@ -2,9 +2,12 @@ use crate::{Result, config::Config};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    borrow::Cow,
+    collections::{BTreeMap, HashSet},
     env, fs,
+    io::{self, BufRead},
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
 use walkdir::WalkDir;
 
@@ -14,6 +17,7 @@ pub(crate) struct ExpandedSkill {
     pub text: String,
 }
 
+#[derive(Clone)]
 struct Skill {
     name: String,
     description: String,
@@ -40,24 +44,38 @@ const BUILTIN: [&str; 7] = [
     ),
 ];
 
-fn builtin() -> impl Iterator<Item = Skill> {
-    BUILTIN.into_iter().map(|text| {
-        let meta = metadata(text).expect("built-in skill front matter");
-        let name = meta.name.expect("built-in skill name");
-        Skill {
-            path: PathBuf::from(format!("builtin:{name}")),
-            name,
-            description: meta.description,
-            scope: "builtin",
-            model_invocation: true,
-            text: Some(text),
-        }
-    })
+struct BuiltinCache {
+    skills: Vec<Skill>,
+    names: HashSet<String>,
+}
+
+static BUILTIN_CACHE: LazyLock<BuiltinCache> = LazyLock::new(|| {
+    let skills: Vec<Skill> = BUILTIN
+        .into_iter()
+        .map(|text| {
+            let meta = metadata(text).expect("built-in skill front matter");
+            let name = meta.name.expect("built-in skill name");
+            Skill {
+                path: PathBuf::from(format!("builtin:{name}")),
+                name,
+                description: meta.description,
+                scope: "builtin",
+                model_invocation: true,
+                text: Some(text),
+            }
+        })
+        .collect();
+    let names = skills.iter().map(|skill| skill.name.clone()).collect();
+    BuiltinCache { skills, names }
+});
+
+fn builtin() -> &'static [Skill] {
+    &BUILTIN_CACHE.skills
 }
 
 /// Whether `name` is a built-in skill, or a skill that took its place.
 pub(crate) fn is_builtin(name: &str) -> bool {
-    builtin().any(|skill| skill.name == name)
+    BUILTIN_CACHE.names.contains(name)
 }
 
 #[derive(Clone)]
@@ -134,6 +152,9 @@ impl Skills {
     /// (`allow_manual == true`) expand `disable-model-invocation` skills; unknown
     /// tokens like `$PATH` are ignored.
     pub(crate) fn expand_mentions(&self, text: &str, allow_manual: bool) -> Vec<ExpandedSkill> {
+        if !text.contains('$') {
+            return Vec::new();
+        }
         let mut by_name: BTreeMap<String, Skill> = self
             .find()
             .into_iter()
@@ -199,7 +220,8 @@ impl Skills {
             discover(root, "project", false, &mut found);
         }
         let mut skills: Vec<Skill> = builtin()
-            .map(|skill| found.remove(&skill.name).unwrap_or(skill))
+            .iter()
+            .map(|skill| found.remove(&skill.name).unwrap_or_else(|| skill.clone()))
             .collect();
         skills.extend(found.into_values());
         skills
@@ -240,10 +262,10 @@ fn discover(
         if !meta.is_file() && !(follow_links && meta.file_type().is_symlink()) {
             continue;
         }
-        let Ok(text) = fs::read_to_string(&skill_file) else {
+        let Ok(meta) = read_metadata(&skill_file) else {
             continue;
         };
-        let Some(meta) = metadata(&text) else {
+        let Some(meta) = meta else {
             walk.skip_current_dir();
             continue;
         };
@@ -306,30 +328,69 @@ fn is_skill_token_char(ch: char) -> bool {
         )
 }
 
+fn read_metadata(path: &Path) -> io::Result<Option<Metadata>> {
+    let file = fs::File::open(path)?;
+    let mut reader = io::BufReader::new(file);
+    let mut line = String::new();
+    if reader.read_line(&mut line)? == 0 {
+        return Ok(Some(Metadata::default()));
+    }
+    let first = line.trim_start_matches('\u{feff}');
+    if first.starts_with("---\r") && first != "---\r\n" {
+        return Ok(metadata(first));
+    }
+    let Some(rest) = first.strip_suffix('\n') else {
+        return Ok(Some(Metadata::default()));
+    };
+    if rest.strip_suffix('\r').unwrap_or(rest) != "---" {
+        return Ok(Some(Metadata::default()));
+    }
+    let mut buf = String::from(first);
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
+        buf.push_str(&line);
+        let stripped = line.strip_suffix('\n').unwrap_or(&line);
+        let stripped = stripped.strip_suffix('\r').unwrap_or(stripped);
+        if stripped.starts_with("---") {
+            return Ok(metadata(&buf));
+        }
+    }
+}
+
 fn metadata(text: &str) -> Option<Metadata> {
-    let normalized = text
-        .trim_start_matches('\u{feff}')
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
-    let Some(rest) = normalized.strip_prefix("---\n") else {
+    let text = text.trim_start_matches('\u{feff}');
+    let rest = text
+        .strip_prefix("---\r\n")
+        .or_else(|| text.strip_prefix("---\n"))
+        .or_else(|| text.strip_prefix("---\r"));
+    let Some(rest) = rest else {
         return Some(Metadata::default());
     };
-    let yaml = if let Some(after) = rest.strip_prefix("---")
-        && (after.is_empty() || after.starts_with('\n'))
-    {
-        ""
-    } else {
-        let end = rest.find("\n---")?;
-        let tail = &rest[end + 4..];
-        if !tail.is_empty() && !tail.starts_with('\n') {
-            return None;
+    let mut start = 0;
+    let yaml = loop {
+        let rel = rest[start..].find("---")?;
+        let pos = start + rel;
+        if pos == 0 || matches!(rest.as_bytes()[pos - 1], b'\n' | b'\r') {
+            let tail = &rest[pos + 3..];
+            if !tail.is_empty() && !tail.starts_with('\n') && !tail.starts_with('\r') {
+                return None;
+            }
+            break &rest[..pos];
         }
-        &rest[..end]
+        start = pos + 3;
     };
     if yaml.trim().is_empty() {
         return None;
     }
-    serde_saphyr::from_str(yaml).ok()
+    let yaml = if yaml.contains('\r') {
+        Cow::Owned(yaml.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        Cow::Borrowed(yaml)
+    };
+    serde_saphyr::from_str(&yaml).ok()
 }
 
 #[derive(Default, Deserialize)]

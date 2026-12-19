@@ -2274,29 +2274,41 @@ impl Session {
                 self.fixed.model.context_window,
                 self.fixed.context.auto_compact,
             );
-            let full = if auto_compact && let Some(at) = threshold {
-                let view = self.request_view(input)?;
-                context_budget::estimate(&instructions, &tools, &view) >= at
-            } else {
-                false
-            };
-            if request.is_some() || full {
-                let reason = if request.is_some() {
-                    CompactReason::ModelRequest
-                } else {
-                    CompactReason::Threshold
-                };
+            let (view, last_estimate) = if request.is_some() {
                 self.compact_or_fold_on_overflow(
                     model,
                     input,
                     request.as_deref().filter(|text| !text.is_empty()),
                     &mut auto_compact,
-                    request.is_none(),
-                    reason,
+                    false,
+                    CompactReason::ModelRequest,
                 )?;
-            }
-            let view = self.request_view(input)?;
-            let last_estimate = context_budget::estimate(&instructions, &tools, &view);
+                let view = self.request_view(input)?;
+                let last_estimate = context_budget::estimate(&instructions, &tools, &view);
+                (view, last_estimate)
+            } else {
+                let view = self.request_view(input)?;
+                let last_estimate = context_budget::estimate(&instructions, &tools, &view);
+                if auto_compact
+                    && let Some(at) = threshold
+                    && last_estimate >= at
+                {
+                    drop(view);
+                    self.compact_or_fold_on_overflow(
+                        model,
+                        input,
+                        None,
+                        &mut auto_compact,
+                        true,
+                        CompactReason::Threshold,
+                    )?;
+                    let view = self.request_view(input)?;
+                    let last_estimate = context_budget::estimate(&instructions, &tools, &view);
+                    (view, last_estimate)
+                } else {
+                    (view, last_estimate)
+                }
+            };
             let send_epoch = self.context_epoch()?;
             let (_measured_input, budget_input, budget_estimated) =
                 self.input_for_budget(last_estimate)?;

@@ -1005,14 +1005,25 @@ async fn exchange(
     }
     // genai reads a cache count of 0 as absent. The raw frames tell a reported 0
     // from a missing field.
-    let reported = Arc::new(Mutex::new(ReportedCache::default()));
-    let frames = Arc::clone(&reported);
-    let hosted = Arc::new(Mutex::new(HostedSearchState::default()));
-    let hosted_frames = Arc::clone(&hosted);
+    let frame_state = Arc::new(Mutex::new(FrameState::default()));
+    let frames = Arc::clone(&frame_state);
+    let scan_hosted = hosted_tool.is_some();
     options = options.with_raw_frame_fn(move |_, frame| {
+        let raw = frame.data;
+        let maybe_usage = raw.contains("usage");
+        let maybe_hosted =
+            scan_hosted && (raw.contains("web_search_call") || raw.contains("url_citation"));
+        if !maybe_usage && !maybe_hosted {
+            return;
+        }
         if let Some(frame) = frame.json() {
-            frames.lock().unwrap().scan(&frame);
-            hosted_frames.lock().unwrap().scan(&frame);
+            let mut state = frames.lock().unwrap();
+            if maybe_usage {
+                state.reported.scan(&frame);
+            }
+            if maybe_hosted {
+                state.hosted.scan(&frame);
+            }
         }
     });
     let started = Instant::now();
@@ -1069,12 +1080,16 @@ async fn exchange(
                 first_token_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
             }
             ChatStreamEvent::End(end) => {
-                let reported = *reported.lock().unwrap();
+                let (reported, hosted) = {
+                    let mut state = frame_state.lock().unwrap();
+                    (state.reported, std::mem::take(&mut state.hosted))
+                };
                 let mut res = output(end, first_token_ms, reported)?;
-                let (searches, citations) =
-                    std::mem::take(&mut *hosted.lock().unwrap()).finish(hosted_tool);
-                res.web_searches = searches;
-                res.citations = citations;
+                if scan_hosted {
+                    let (searches, citations) = hosted.finish(hosted_tool);
+                    res.web_searches = searches;
+                    res.citations = citations;
+                }
                 return Ok(res);
             }
             ChatStreamEvent::ToolCallChunk(_) => {
@@ -1393,6 +1408,12 @@ fn tool_from(tool: &Value) -> Option<Tool> {
 fn reasoning_effort(effort: &str) -> Result<ReasoningEffort> {
     ReasoningEffort::from_keyword(effort)
         .ok_or_else(|| format!("unknown reasoning effort {effort:?}").into())
+}
+
+#[derive(Default)]
+struct FrameState {
+    reported: ReportedCache,
+    hosted: HostedSearchState,
 }
 
 /// Cache counts the provider put on the wire, 0 included.

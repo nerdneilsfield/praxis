@@ -352,6 +352,8 @@ pub struct FileDoc {
     pub trailing_newline: bool,
     /// Exact decoded text corresponding to `baseline_bytes`, keeping mixed EOL files clean.
     pub baseline_text: String,
+    /// Cached `self.text != self.baseline_text`, updated whenever either field changes.
+    dirty: bool,
     /// Exact disk bytes corresponding to `revision`, used for lossless no-op saves.
     pub baseline_bytes: Vec<u8>,
     /// Monotonic edit generation, incremented on every buffer change.
@@ -452,6 +454,7 @@ impl FileDoc {
             crlf: false,
             trailing_newline: false,
             baseline_text: String::new(),
+            dirty: false,
             baseline_bytes: Vec::new(),
             edit_gen: 0,
             editing: false,
@@ -547,6 +550,7 @@ impl FileDoc {
                 } else {
                     text.to_owned()
                 };
+                self.sync_dirty();
                 self.line_count = count_lines(&self.text);
                 self.content_rev += 1;
                 self.preview_cache = None;
@@ -565,6 +569,7 @@ impl FileDoc {
             }
             None => {
                 self.text.clear();
+                self.sync_dirty();
                 self.line_count = 0;
                 self.search_matches.clear();
                 self.state = FileState::Error("非 UTF-8 归档产物（暂不支持二进制预览）".into());
@@ -589,6 +594,7 @@ impl FileDoc {
                 self.baseline_text = text.clone();
                 self.baseline_bytes = bytes.to_vec();
                 self.text = text;
+                self.dirty = false;
                 self.line_count = count_lines(&self.text);
                 self.content_rev += 1;
                 self.preview_cache = None;
@@ -644,6 +650,7 @@ impl FileDoc {
             }
             Err(_) => {
                 self.text.clear();
+                self.sync_dirty();
                 self.line_count = 0;
                 self.search_matches.clear();
                 self.preview_cache = None;
@@ -669,10 +676,14 @@ impl FileDoc {
         encode_text_bytes(&self.text, self.has_bom, self.crlf, self.trailing_newline)
     }
 
+    fn sync_dirty(&mut self) {
+        self.dirty = self.text != self.baseline_text;
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.state == FileState::Ready
             && self.artifact_id.is_none()
-            && (self.text != self.baseline_text || self.table_editing())
+            && (self.dirty || self.table_editing())
     }
 
     /// Discard unsaved local edits and restore the buffer to the saved baseline.
@@ -684,6 +695,7 @@ impl FileDoc {
             self.trailing_newline = trailing_newline;
             self.baseline_text = text.clone();
             self.text = text;
+            self.dirty = false;
             self.line_count = count_lines(&self.text);
             self.edit_gen += 1;
             self.content_rev += 1;
@@ -722,19 +734,18 @@ impl FileDoc {
         }
     }
 
-    fn sync_from_editor(&mut self) {
-        if let Some(area) = &self.editor {
-            self.text = area.lines().join("\n");
-            self.line_count = count_lines(&self.text);
-            self.edit_gen += 1;
-            self.content_rev += 1;
-            self.preview_cache = None;
-            if is_markdown(&self.path) {
-                self.refresh_markdown_index();
-            }
-            if !self.search_query.is_empty() {
-                self.refresh_search_matches();
-            }
+    fn apply_editor_text(&mut self, next: String) {
+        self.text = next;
+        self.sync_dirty();
+        self.line_count = count_lines(&self.text);
+        self.edit_gen += 1;
+        self.content_rev += 1;
+        self.preview_cache = None;
+        if is_markdown(&self.path) {
+            self.refresh_markdown_index();
+        }
+        if !self.search_query.is_empty() {
+            self.refresh_search_matches();
         }
     }
 
@@ -742,6 +753,7 @@ impl FileDoc {
         use sha2::{Digest, Sha256};
         self.baseline_bytes = bytes.to_vec();
         self.text.clear();
+        self.sync_dirty();
         self.line_count = 0;
         self.editing = false;
         self.editor = None;
@@ -865,6 +877,7 @@ impl FileDoc {
 
     fn set_text_and_sync(&mut self, next: String, cursor: (usize, usize)) {
         self.text = next;
+        self.sync_dirty();
         if self.editor.is_some() || self.editing {
             let mut area = TextArea::from(self.text.split('\n'));
             area.set_line_number_style(theme::muted());
@@ -968,6 +981,7 @@ impl FileDoc {
             self.push_undo_delta(delta);
         }
         self.text = next;
+        self.sync_dirty();
         self.editor = None;
         self.line_count = count_lines(&self.text);
         self.edit_gen += 1;
@@ -1181,35 +1195,39 @@ impl FileDoc {
             KeyCode::Char('y') if ctrl => return self.redo_edit(),
             _ => {}
         }
-        let before_cursor = self.editor_cursor();
-        let before = self.text.clone();
         let Some(area) = self.editor.as_mut() else {
             return false;
         };
-        let changed = area.input(key);
-        if changed {
-            self.sync_from_editor();
-            let after_cursor = self.editor_cursor();
-            if let Some(delta) = compute_delta(&before, &self.text, before_cursor, after_cursor) {
-                self.push_undo_delta(delta);
-            }
+        let before = area.cursor();
+        let before_cursor = (before.0, before.1);
+        if !area.input(key) {
+            return false;
         }
-        changed
+        let next = area.lines().join("\n");
+        let after = area.cursor();
+        let after_cursor = (after.0, after.1);
+        if let Some(delta) = compute_delta(&self.text, &next, before_cursor, after_cursor) {
+            self.push_undo_delta(delta);
+        }
+        self.apply_editor_text(next);
+        true
     }
 
     pub fn paste_edit(&mut self, text: &str) {
-        let before_cursor = self.editor_cursor();
-        let before = self.text.clone();
         let Some(area) = self.editor.as_mut() else {
             return;
         };
+        let before = area.cursor();
+        let before_cursor = (before.0, before.1);
         let clean = text.replace("\r\n", "\n").replace('\r', "\n");
         area.insert_str(clean);
-        self.sync_from_editor();
-        let after_cursor = self.editor_cursor();
-        if let Some(delta) = compute_delta(&before, &self.text, before_cursor, after_cursor) {
+        let next = area.lines().join("\n");
+        let after = area.cursor();
+        let after_cursor = (after.0, after.1);
+        if let Some(delta) = compute_delta(&self.text, &next, before_cursor, after_cursor) {
             self.push_undo_delta(delta);
         }
+        self.apply_editor_text(next);
     }
 
     /// Toggle a single Markdown task checkbox (`- [ ]` <-> `- [x]`) on the single undo stack.
@@ -1408,6 +1426,7 @@ impl FileDoc {
         self.revision = Some(new_rev);
         self.baseline_text = save.snapshot_text;
         self.baseline_bytes = save.snapshot_bytes;
+        self.sync_dirty();
         if save.save_as_target.is_some() {
             // Invalidate in-flight reads and image/preview caches tied to the old directory/path.
             self.epoch += 1;
@@ -3240,5 +3259,40 @@ fn draw_inner(
             hint
         };
         super::view::footer(buffer, area, shown);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edit_key_cursor_move_and_revert_keep_dirty_and_undo_in_sync() {
+        let mut doc = FileDoc::new(1, None, "/ws".into(), "note.txt".into(), None, None);
+        doc.apply_read("note.txt".into(), "rev1".into(), b"abc");
+        assert!(!doc.is_dirty());
+        doc.enter_edit().unwrap();
+
+        assert!(!doc.edit_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE)));
+        assert!(!doc.is_dirty());
+        assert_eq!(doc.undo_bytes(), 0);
+        assert_eq!(doc.edit_gen, 0);
+
+        assert!(doc.edit_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::NONE)));
+        assert_eq!(doc.text, "aXbc");
+        assert!(doc.is_dirty());
+        assert!(doc.undo_bytes() > 0);
+
+        assert!(doc.edit_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)));
+        assert_eq!(doc.text, "abc");
+        assert!(!doc.is_dirty());
+
+        assert!(doc.edit_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL)));
+        assert_eq!(doc.text, "aXbc");
+        assert!(doc.is_dirty());
+
+        assert!(doc.edit_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL)));
+        assert_eq!(doc.text, "abc");
+        assert!(!doc.is_dirty());
     }
 }

@@ -119,3 +119,8 @@ insta = "1"
 [[bench]]
 name = "session_resume"
 harness = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
