@@ -762,6 +762,8 @@ impl FileDoc {
                         t.frozen_cols,
                         t.col_widths.clone(),
                         t.search_query.clone(),
+                        t.filter_query.clone(),
+                        t.sort_spec,
                     )
                 })
             })
@@ -778,6 +780,8 @@ impl FileDoc {
                     frozen_cols,
                     col_widths,
                     search_query,
+                    filter_query,
+                    sort_spec,
                 )) = prev
                 {
                     // When re-parsing normalized `self.text` (undo/redo/Source->Table), keep original CRLF flag.
@@ -790,6 +794,9 @@ impl FileDoc {
                     parsed.frozen_cols = frozen_cols;
                     parsed.col_widths = col_widths;
                     parsed.search_query = search_query;
+                    parsed.filter_query = filter_query;
+                    parsed.sort_spec = sort_spec;
+                    parsed.recompute_view();
                     parsed.ensure_cursor_visible();
                 }
                 self.table = Some(parsed);
@@ -855,6 +862,39 @@ impl FileDoc {
         Ok(())
     }
 
+    pub fn table_set_filter(&mut self, query: String) -> Option<usize> {
+        let table = self.table.as_mut()?;
+        table.set_filter(query);
+        Some(table.visible_len())
+    }
+
+    pub fn table_cycle_sort(&mut self) -> Option<Option<(usize, bool)>> {
+        let table = self.table.as_mut()?;
+        Some(table.cycle_sort())
+    }
+
+    pub fn table_stats_summary(&self) -> Option<String> {
+        self.table.as_ref().map(TableData::stats_summary)
+    }
+
+    pub fn export_table_subset(&self, target_path: String) -> Result<FileWriteRequest, String> {
+        let Some(table) = self.table.as_ref() else {
+            return Err("当前不是表格视图".into());
+        };
+        let bytes = table.export_subset_bytes(table::delimiter_for(&target_path))?;
+        if bytes.len() > crate::rpc::types::MAX_FILE_RPC_BYTES {
+            return Err("导出内容超出 RPC 大小限制".into());
+        }
+        Ok(FileWriteRequest {
+            id: self.id,
+            epoch: self.epoch,
+            workspace: self.workspace.clone(),
+            path: target_path,
+            expected_revision: None,
+            bytes,
+        })
+    }
+
     pub fn table_action(&mut self, action: table::TableAction) -> Result<(), String> {
         let view_only = matches!(
             action,
@@ -863,6 +903,13 @@ impl FileDoc {
                 | table::TableAction::WidenCol
                 | table::TableAction::NarrowCol
                 | table::TableAction::AutoWidthCol
+                | table::TableAction::Filter
+                | table::TableAction::ClearFilter
+                | table::TableAction::SortAsc
+                | table::TableAction::SortDesc
+                | table::TableAction::ClearSort
+                | table::TableAction::ColumnStats
+                | table::TableAction::ExportSubset
         );
         if self.artifact_id.is_some() && !view_only {
             return Err("归档产物为只读，不能编辑".into());
@@ -2380,9 +2427,9 @@ fn draw_inner(
             if doc.table_editing() {
                 "编辑单元格 · Enter 提交 · Shift+Enter 换行 · Ctrl+S 保存 · Esc 取消"
             } else if doc.artifact_id.is_some() {
-                "只读表格 · Esc 返回 · m 视图 · c 复制TSV · F 冻结 · [ ] 列宽 · / 搜索 · p 源码"
+                "只读表格 · m 菜单 · f 筛选 · o 排序 · t 统计 · E 导出 · c 复制 · p 源码"
             } else {
-                "Esc 返回 · m 表格菜单 · Enter 改格 · c 复制TSV · F 冻结 · [ ] 列宽 · / 搜索 · p 源码"
+                "Esc 返回 · m 菜单 · Enter 改格 · f 筛选 · o 排序 · t 统计 · E 导出 · p 源码"
             }
         } else if doc.editing {
             if is_markdown(&doc.path) && body.width >= LIVE_SPLIT_MIN_WIDTH {

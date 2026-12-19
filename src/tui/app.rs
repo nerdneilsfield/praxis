@@ -58,6 +58,14 @@ pub enum FilePrompt {
         find: String,
         with: String,
     },
+    TableFilter {
+        doc_id: u64,
+        buf: String,
+    },
+    TableExport {
+        doc_id: u64,
+        buf: String,
+    },
 }
 
 fn apply_file_read_result(
@@ -935,9 +943,53 @@ impl App {
         let Some(action) = super::table::TableAction::from_id(id) else {
             return;
         };
+        let Some(fid) = self.active_file else {
+            return;
+        };
+        match action {
+            super::table::TableAction::Filter => {
+                let buf = self
+                    .file(fid)
+                    .and_then(|d| d.table.as_ref())
+                    .map(|t| t.filter_query.clone())
+                    .unwrap_or_default();
+                self.file_prompt = Some(FilePrompt::TableFilter { doc_id: fid, buf });
+                return;
+            }
+            super::table::TableAction::ColumnStats => {
+                self.hint = self.file(fid).and_then(files::FileDoc::table_stats_summary);
+                return;
+            }
+            super::table::TableAction::ExportSubset => {
+                self.file_prompt = Some(FilePrompt::TableExport {
+                    doc_id: fid,
+                    buf: String::new(),
+                });
+                self.hint = None;
+                return;
+            }
+            _ => {}
+        }
         if let Some(doc) = self.focused_file_mut() {
             match doc.table_action(action) {
-                Ok(()) => self.hint = Some("已执行表格操作（u/Ctrl+Z 可撤销）".into()),
+                Ok(()) => {
+                    self.hint = Some(match action {
+                        super::table::TableAction::ClearFilter => "已清除筛选".into(),
+                        super::table::TableAction::ClearSort => {
+                            "已清除排序（恢复原文件顺序）".into()
+                        }
+                        super::table::TableAction::SortAsc => {
+                            "已按当前列升序排列（视图临时排序）".into()
+                        }
+                        super::table::TableAction::SortDesc => {
+                            "已按当前列降序排列（视图临时排序）".into()
+                        }
+                        super::table::TableAction::ApplySort => {
+                            "已显式应用排序写回缓冲（隐藏行未改动，u/Ctrl+Z 可撤销）".into()
+                        }
+                        _ => "已执行表格操作（u/Ctrl+Z 可撤销）".into(),
+                    });
+                }
                 Err(err) => self.hint = Some(err),
             }
         }
@@ -1911,6 +1963,38 @@ impl App {
                             format!("已替换 {count} 处（Ctrl+Z/u 可一次撤销）")
                         });
                     }
+                    FilePrompt::TableFilter { doc_id, buf } => {
+                        let trimmed = buf.trim().to_owned();
+                        if let Some(shown) = self
+                            .file_mut(doc_id)
+                            .and_then(|d| d.table_set_filter(trimmed.clone()))
+                        {
+                            self.hint = Some(if trimmed.is_empty() {
+                                "已清除筛选".into()
+                            } else {
+                                format!("筛选已应用 · 可见 {shown} 行（不改文件）")
+                            });
+                        }
+                    }
+                    FilePrompt::TableExport { doc_id, buf } => {
+                        let trimmed = buf.trim();
+                        if trimmed.is_empty() {
+                            self.file_prompt = Some(FilePrompt::TableExport { doc_id, buf });
+                            self.hint = Some("导出路径不能为空".into());
+                            return Vec::new();
+                        }
+                        let norm =
+                            files::normalize_rel(trimmed, &self.cfg.workspace.to_string_lossy());
+                        if let Some(doc) = self.file(doc_id) {
+                            match doc.export_table_subset(norm) {
+                                Ok(req) => {
+                                    self.hint = Some("正在导出…".into());
+                                    return vec![(doc_id, Effect::ExportFile(req))];
+                                }
+                                Err(err) => self.hint = Some(err),
+                            }
+                        }
+                    }
                 },
                 KeyCode::Backspace => {
                     let next = match prompt {
@@ -1933,6 +2017,14 @@ impl App {
                         } => {
                             with.pop();
                             FilePrompt::ReplaceWith { doc_id, find, with }
+                        }
+                        FilePrompt::TableFilter { doc_id, mut buf } => {
+                            buf.pop();
+                            FilePrompt::TableFilter { doc_id, buf }
+                        }
+                        FilePrompt::TableExport { doc_id, mut buf } => {
+                            buf.pop();
+                            FilePrompt::TableExport { doc_id, buf }
                         }
                     };
                     self.file_prompt = Some(next);
@@ -1958,6 +2050,14 @@ impl App {
                         } => {
                             with.push(ch);
                             FilePrompt::ReplaceWith { doc_id, find, with }
+                        }
+                        FilePrompt::TableFilter { doc_id, mut buf } => {
+                            buf.push(ch);
+                            FilePrompt::TableFilter { doc_id, buf }
+                        }
+                        FilePrompt::TableExport { doc_id, mut buf } => {
+                            buf.push(ch);
+                            FilePrompt::TableExport { doc_id, buf }
                         }
                     };
                     self.file_prompt = Some(next);
@@ -2501,6 +2601,51 @@ impl App {
                 }
                 if key.modifiers.is_empty() && key.code == KeyCode::Char('m') {
                     self.open_table_actions();
+                    return Vec::new();
+                }
+                if key.modifiers.is_empty() && key.code == KeyCode::Char('f') {
+                    let buf = self
+                        .file(fid)
+                        .and_then(|d| d.table.as_ref())
+                        .map(|t| t.filter_query.clone())
+                        .unwrap_or_default();
+                    self.file_prompt = Some(FilePrompt::TableFilter { doc_id: fid, buf });
+                    return Vec::new();
+                }
+                if key.modifiers.is_empty() && key.code == KeyCode::Char('o') {
+                    if let Some(doc) = self.file_mut(fid)
+                        && let Some(spec) = doc.table_cycle_sort()
+                    {
+                        self.hint = Some(match spec {
+                            Some((col, true)) => {
+                                format!(
+                                    "已按 {} 列升序排列（临时视图，不改文件）",
+                                    super::table::col_label(col)
+                                )
+                            }
+                            Some((col, false)) => {
+                                format!(
+                                    "已按 {} 列降序排列（临时视图，不改文件）",
+                                    super::table::col_label(col)
+                                )
+                            }
+                            None => "已恢复原文件行顺序".into(),
+                        });
+                    }
+                    return Vec::new();
+                }
+                if key.modifiers.is_empty() && key.code == KeyCode::Char('t') {
+                    self.hint = self.file(fid).and_then(files::FileDoc::table_stats_summary);
+                    return Vec::new();
+                }
+                if key.code == KeyCode::Char('E')
+                    && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
+                {
+                    self.file_prompt = Some(FilePrompt::TableExport {
+                        doc_id: fid,
+                        buf: String::new(),
+                    });
+                    self.hint = None;
                     return Vec::new();
                 }
                 if key.modifiers.is_empty() && key.code == KeyCode::Char('/') {
@@ -3105,11 +3250,10 @@ impl App {
                                 return Vec::new();
                             }
                             if let Some(t) = doc.table.as_mut() {
-                                t.cursor.0 = t
-                                    .cursor
-                                    .0
-                                    .saturating_sub(3)
-                                    .max(t.data_start().min(t.rows.len().saturating_sub(1)));
+                                let cur_vis = t.vis_pos_of_raw(t.cursor.0).unwrap_or(0);
+                                if let Some(raw) = t.raw_row_at_vis(cur_vis.saturating_sub(3)) {
+                                    t.cursor.0 = raw;
+                                }
                                 t.ensure_cursor_visible();
                             }
                         } else {
@@ -3129,11 +3273,13 @@ impl App {
                                 return Vec::new();
                             }
                             if let Some(t) = doc.table.as_mut() {
-                                t.cursor.0 = t
-                                    .cursor
-                                    .0
-                                    .saturating_add(3)
-                                    .min(t.rows.len().saturating_sub(1));
+                                let cur_vis = t.vis_pos_of_raw(t.cursor.0).unwrap_or(0);
+                                let max_vis = t.visible_len().saturating_sub(1);
+                                if let Some(raw) =
+                                    t.raw_row_at_vis(cur_vis.saturating_add(3).min(max_vis))
+                                {
+                                    t.cursor.0 = raw;
+                                }
                                 t.ensure_cursor_visible();
                             }
                         } else {

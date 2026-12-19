@@ -226,6 +226,7 @@ enum Msg {
         epoch: u64,
         result: std::result::Result<WorkspaceFileWriteResult, (Option<String>, String)>,
     },
+    FileExportDone(std::result::Result<WorkspaceFileWriteResult, String>),
     DocImageDone {
         id: u64,
         epoch: u64,
@@ -926,7 +927,11 @@ impl Driver {
                         let clean = text.replace(['\r', '\n'], "");
                         match prompt {
                             super::app::FilePrompt::SaveAs { buf, .. }
-                            | super::app::FilePrompt::Search { buf, .. } => buf.push_str(&clean),
+                            | super::app::FilePrompt::Search { buf, .. }
+                            | super::app::FilePrompt::TableFilter { buf, .. }
+                            | super::app::FilePrompt::TableExport { buf, .. } => {
+                                buf.push_str(&clean)
+                            }
                             super::app::FilePrompt::ReplaceFind { find, .. } => {
                                 find.push_str(&clean)
                             }
@@ -1714,6 +1719,18 @@ impl Driver {
                 }
                 Err((code, message)) => self.app.finish_file_save_err(id, epoch, code, message),
             },
+            Msg::FileExportDone(result) => {
+                match result {
+                    Ok(written) => {
+                        self.refresh_workspace_files();
+                        self.app.hint = Some(format!("已导出到 {}（原文件未改动）", written.path));
+                    }
+                    Err(message) => {
+                        self.app.hint = Some(format!("导出失败：{message}"));
+                    }
+                }
+                Vec::new()
+            }
             Msg::DocImageDone {
                 id,
                 epoch,
@@ -2967,6 +2984,32 @@ impl Driver {
                     }
                     .await;
                     let _ = tx.send(Msg::FileWriteDone { id, epoch, result });
+                });
+            }
+            Effect::ExportFile(req) => {
+                let bytes_base64 = base64::engine::general_purpose::STANDARD.encode(&req.bytes);
+                tokio::spawn(async move {
+                    let result = async {
+                        let client = rpc_connect(&target, client)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let written: WorkspaceFileWriteResult = client
+                            .request(
+                                "workspace/fileWrite",
+                                WorkspaceFileWriteParams {
+                                    workspace: req.workspace,
+                                    path: req.path,
+                                    expected_revision: None,
+                                    bytes_base64,
+                                    origin: None,
+                                },
+                            )
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())?;
+                        Ok(written)
+                    }
+                    .await;
+                    let _ = tx.send(Msg::FileExportDone(result));
                 });
             }
             Effect::Diff(request) => {

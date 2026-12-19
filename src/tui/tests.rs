@@ -9569,3 +9569,212 @@ fn f4b_review_fixes_mouse_commit_cell_paste_and_blank_tsv_row() {
     assert_eq!(rows[3], vec!["乙"]);
     assert_eq!(rows[4], vec!["r4"]);
 }
+
+#[test]
+fn f4c_filter_sort_frozen_paste_apply_stats_and_export() {
+    use super::table::{TableAction, TableData};
+
+    let mut term = Terminal::new(TestBackend::new(90, 14)).unwrap();
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    let raw = concat!(
+        "id,group,score\n",
+        "r1,keep,10\n",
+        "r2,drop,99\n",
+        "r3,keep,30\n",
+        "r4,keep,20\n",
+    );
+    let eff = app.open_file("metrics.csv");
+    let (fid, req) = match eff.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        fid,
+        req.epoch,
+        req.base_edit_gen,
+        Ok(("metrics.csv".into(), "m1".into(), raw.as_bytes().to_vec())),
+    );
+
+    // Filter `group=keep` -> hides r2(99); sort score desc -> [r3(30), r4(20), r1(10)].
+    assert_eq!(
+        app.file_mut(fid)
+            .unwrap()
+            .table_set_filter("group=keep".into()),
+        Some(3)
+    );
+    {
+        let t = app.file_mut(fid).unwrap().table.as_mut().unwrap();
+        t.cursor.1 = 2; // score column
+    }
+    app.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE)); // asc
+    app.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE)); // desc
+    assert_eq!(
+        app.file(fid).unwrap().table.as_ref().unwrap().view_rows,
+        vec![3, 4, 1]
+    );
+    term.draw(|f| view::fullscreen(&mut app, f)).unwrap();
+    let rendered = {
+        let buf = term.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                let mut row = String::new();
+                let mut x = 0;
+                while x < buf.area.width {
+                    let sym = buf[(x, y)].symbol();
+                    row.push_str(sym);
+                    x += unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+                }
+                row
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(rendered.contains("筛选:group=keep"), "{rendered}");
+    assert!(rendered.contains("排序:C↓"), "{rendered}");
+    assert!(
+        !rendered.contains("r2"),
+        "hidden row must not render:\n{rendered}"
+    );
+
+    // MoveRowUp while sorted must be refused explicitly.
+    assert!(
+        app.file_mut(fid)
+            .unwrap()
+            .table_action(TableAction::MoveRowUp)
+            .is_err()
+    );
+
+    // Paste `"5\n50"` onto top two visible rows (`r3`, `r4`), changing sort keys mid-paste.
+    app.key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+    {
+        let t = app.file_mut(fid).unwrap().table.as_mut().unwrap();
+        t.cursor.1 = 2;
+    }
+    app.file_mut(fid).unwrap().table_paste_tsv("5\n50").unwrap();
+    {
+        let t = app.file(fid).unwrap().table.as_ref().unwrap();
+        assert_eq!(t.rows[1], vec!["r1", "keep", "10"]);
+        assert_eq!(t.rows[2], vec!["r2", "drop", "99"], "hidden row unchanged");
+        assert_eq!(t.rows[3], vec!["r3", "keep", "5"]);
+        assert_eq!(t.rows[4], vec!["r4", "keep", "50"]);
+        assert_eq!(t.view_rows, vec![4, 1, 3], "view re-sorted after paste");
+    }
+
+    // Undo and redo restore exact values and re-evaluate view mapping.
+    assert!(app.file_mut(fid).unwrap().undo_edit());
+    assert_eq!(
+        app.file(fid).unwrap().table.as_ref().unwrap().rows[3][2],
+        "30"
+    );
+    assert_eq!(
+        app.file(fid).unwrap().table.as_ref().unwrap().rows[4][2],
+        "20"
+    );
+    assert_eq!(
+        app.file(fid).unwrap().table.as_ref().unwrap().view_rows,
+        vec![3, 4, 1]
+    );
+    assert!(app.file_mut(fid).unwrap().redo_edit());
+    let saved_bytes = app.file(fid).unwrap().current_bytes();
+    let reloaded = TableData::parse_bytes(&saved_bytes, b',').unwrap();
+    assert_eq!(reloaded.rows[1], vec!["r1", "keep", "10"]);
+    assert_eq!(reloaded.rows[2], vec!["r2", "drop", "99"]);
+    assert_eq!(reloaded.rows[3], vec!["r3", "keep", "5"]);
+    assert_eq!(reloaded.rows[4], vec!["r4", "keep", "50"]);
+
+    // Copy visible selection (top 2 rows = r4, r1) in visible order — hidden r2 excluded.
+    app.key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+    let copy_eff = app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+    match copy_eff.as_slice() {
+        [(_, Effect::Copy(tsv))] => assert_eq!(tsv, "r4\nr1"),
+        other => panic!("expected Copy, got {} effects", other.len()),
+    }
+
+    // Filtered replace_all must NOT touch hidden row `r2`.
+    let replaced = app.file_mut(fid).unwrap().replace_all("99", "0");
+    assert_eq!(replaced, 0);
+    assert_eq!(
+        app.file(fid).unwrap().table.as_ref().unwrap().rows[2][2],
+        "99"
+    );
+
+    // Export subset via `E` leaves original document path, revision, and dirty state untouched.
+    let orig_path = app.file(fid).unwrap().path.clone();
+    let orig_dirty = app.file(fid).unwrap().is_dirty();
+    app.key(KeyEvent::new(KeyCode::Char('E'), KeyModifiers::SHIFT));
+    for ch in "subset.csv".chars() {
+        app.key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    let exp_eff = app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let exported = match exp_eff.as_slice() {
+        [(_, Effect::ExportFile(wreq))] => {
+            assert_eq!(wreq.path, "subset.csv");
+            assert_eq!(wreq.expected_revision, None);
+            wreq.bytes.clone()
+        }
+        other => panic!("expected ExportFile, got {} effects", other.len()),
+    };
+    assert_eq!(app.file(fid).unwrap().path, orig_path);
+    assert_eq!(app.file(fid).unwrap().is_dirty(), orig_dirty);
+    let exp_str = String::from_utf8(exported).unwrap();
+    assert_eq!(exp_str, "id\nr4\nr1\n");
+
+    // Explicit ApplySort reorders ONLY visible slots [1, 3, 4], keeping hidden r2 pinned at slot 2!
+    app.file_mut(fid)
+        .unwrap()
+        .table_action(TableAction::ApplySort)
+        .unwrap();
+    {
+        let t = app.file(fid).unwrap().table.as_ref().unwrap();
+        assert_eq!(t.rows[1], vec!["r4", "keep", "50"]);
+        assert_eq!(
+            t.rows[2],
+            vec!["r2", "drop", "99"],
+            "hidden row slot pinned"
+        );
+        assert_eq!(t.rows[3], vec!["r1", "keep", "10"]);
+        assert_eq!(t.rows[4], vec!["r3", "keep", "5"]);
+        assert!(t.sort_spec.is_none());
+    }
+
+    // Clear filter and delete only visible selected record after re-filtering.
+    app.file_mut(fid).unwrap().table_set_filter("id=r3".into());
+    app.file_mut(fid)
+        .unwrap()
+        .table_action(TableAction::DeleteRow)
+        .unwrap();
+    app.file_mut(fid).unwrap().table_set_filter(String::new());
+    let ids: Vec<&str> = app
+        .file(fid)
+        .unwrap()
+        .table
+        .as_ref()
+        .unwrap()
+        .rows
+        .iter()
+        .skip(1)
+        .map(|r| r[0].as_str())
+        .collect();
+    assert_eq!(ids, vec!["r4", "r2", "r1"]);
+
+    // Stats: `1, 空, 3` -> valid 2, empty 1, sum 4, mean 2, min 1, max 3 (never coerces empty to 0).
+    let stats_tbl = TableData::parse_bytes(b"v\n1\n\n3\n", b',').unwrap();
+    let summary = stats_tbl.stats_summary();
+    assert!(summary.contains("有效 2"), "{summary}");
+    assert!(summary.contains("空 1"), "{summary}");
+    assert!(summary.contains("合计 4"), "{summary}");
+    assert!(summary.contains("均值 2"), "{summary}");
+    assert!(summary.contains("最小 1"), "{summary}");
+    assert!(summary.contains("最大 3"), "{summary}");
+
+    // Duplicates and non-numeric values accounted separately without corrupting numeric mean.
+    let dup_tbl = TableData::parse_bytes(b"v\n2\n2\nabc\n\n", b',').unwrap();
+    let dup_summary = dup_tbl.stats_summary();
+    assert!(dup_summary.contains("有效 2"), "{dup_summary}");
+    assert!(dup_summary.contains("空 1"), "{dup_summary}");
+    assert!(dup_summary.contains("非数值 1"), "{dup_summary}");
+    assert!(dup_summary.contains("重复 1"), "{dup_summary}");
+    assert!(dup_summary.contains("均值 2"), "{dup_summary}");
+}

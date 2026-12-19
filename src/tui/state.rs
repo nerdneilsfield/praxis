@@ -327,6 +327,7 @@ pub enum Effect {
     ReadFile(super::files::FileReadRequest),
     /// Write a workspace file over RPC (`expected_revision: None` creates a new file).
     WriteFile(super::files::FileWriteRequest),
+    ExportFile(super::files::FileWriteRequest),
     /// Fetch a read-only archived artifact over RPC for a file tab or peek.
     ReadArtifact(super::files::ArtifactReadRequest),
     /// Refresh `workspace_files` via `workspace/complete(recursive=true)`.

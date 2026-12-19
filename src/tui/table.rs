@@ -13,6 +13,8 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Paragraph, Widget},
 };
+use std::cmp::Ordering;
+use std::collections::HashSet;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub fn is_tabular(path: &str) -> bool {
@@ -59,12 +61,20 @@ pub enum TableAction {
     AutoWidthCol,
     ToggleFreeze,
     ToggleHeader,
+    Filter,
+    ClearFilter,
+    SortAsc,
+    SortDesc,
+    ClearSort,
+    ApplySort,
+    ColumnStats,
+    ExportSubset,
 }
 
 impl TableAction {
     pub const ALL: &'static [(Self, &'static str, &'static str)] = &[
         (Self::InsertRowBelow, "insert_row", "在当前行下方插入空行"),
-        (Self::DeleteRow, "delete_row", "删除当前行"),
+        (Self::DeleteRow, "delete_row", "删除当前行/选区"),
         (Self::MoveRowUp, "move_row_up", "上移当前行"),
         (Self::MoveRowDown, "move_row_down", "下移当前行"),
         (Self::DuplicateRow, "dup_row", "复制当前行"),
@@ -78,6 +88,18 @@ impl TableAction {
         (Self::AutoWidthCol, "auto_width", "自动列宽 (0)"),
         (Self::ToggleFreeze, "toggle_freeze", "冻结/解冻至当前列 (F)"),
         (Self::ToggleHeader, "toggle_header", "切换首行表头 (H)"),
+        (Self::Filter, "filter", "筛选行 (f)"),
+        (Self::ClearFilter, "clear_filter", "清除筛选"),
+        (Self::SortAsc, "sort_asc", "按当前列升序排序 (o)"),
+        (Self::SortDesc, "sort_desc", "按当前列降序排序 (o)"),
+        (Self::ClearSort, "clear_sort", "清除排序恢复原顺序"),
+        (Self::ApplySort, "apply_sort", "显式应用排序写回缓冲"),
+        (Self::ColumnStats, "stats", "当前列/选区统计 (t)"),
+        (
+            Self::ExportSubset,
+            "export_subset",
+            "导出筛选/选区到新文件 (E)",
+        ),
     ];
 
     pub fn from_id(id: &str) -> Option<Self> {
@@ -113,6 +135,12 @@ pub struct TableData {
     pub cell_edit: Option<String>,
     /// Last search query highlighted inside grid cells.
     pub search_query: String,
+    /// Active view filter (`""` = unfiltered; `col=val` / `col:val` or plain substring).
+    pub filter_query: String,
+    /// Active temporary view sort `(col_idx, ascending)`.
+    pub sort_spec: Option<(usize, bool)>,
+    /// Ordered raw row indices when `has_view_transform()` is true (empty = identity).
+    pub view_rows: Vec<usize>,
     /// Last rendered number of visible data rows (for PageUp/PageDown).
     pub viewport_rows: usize,
     /// Last rendered number of scrollable columns (for horizontal scroll).
@@ -131,26 +159,56 @@ impl TableData {
         if let Err(err) = std::str::from_utf8(body) {
             return Err(format!("表格编码无效（非 UTF-8）: {err}"));
         }
-        check_unclosed_quote_bytes(body, delimiter)?;
+        let has_blank = check_unclosed_quote_bytes(body, delimiter)?;
         let record_crlf = detect_record_crlf(body, delimiter);
-        let mut reader = csv::ReaderBuilder::new()
-            .delimiter(delimiter)
-            .has_headers(false)
-            .flexible(true)
-            .quoting(true)
-            .from_reader(body);
         let mut rows = Vec::new();
         let mut max_cols = 0usize;
-        for result in reader.records() {
-            let record = result.map_err(|err| {
-                let loc = err
-                    .position()
-                    .map(|p| format!("第 {} 行（字节 {}）", p.line(), p.byte()))
-                    .unwrap_or_else(|| "未知位置".to_owned());
-                format!("表格解析失败 · {loc}: {err}")
-            })?;
-            max_cols = max_cols.max(record.len());
-            rows.push(record.iter().map(str::to_owned).collect());
+        if has_blank {
+            for rec_bytes in split_delimited_records(body, delimiter) {
+                let row = if rec_bytes.is_empty() {
+                    vec![String::new()]
+                } else {
+                    let mut reader = csv::ReaderBuilder::new()
+                        .delimiter(delimiter)
+                        .has_headers(false)
+                        .flexible(true)
+                        .quoting(true)
+                        .from_reader(rec_bytes);
+                    match reader.records().next() {
+                        Some(rec) => {
+                            let rec = rec.map_err(|err| {
+                                let loc = err
+                                    .position()
+                                    .map(|p| format!("第 {} 行（字节 {}）", p.line(), p.byte()))
+                                    .unwrap_or_else(|| "未知位置".to_owned());
+                                format!("表格解析失败 · {loc}: {err}")
+                            })?;
+                            rec.iter().map(str::to_owned).collect()
+                        }
+                        None => vec![String::new()],
+                    }
+                };
+                max_cols = max_cols.max(row.len());
+                rows.push(row);
+            }
+        } else {
+            let mut reader = csv::ReaderBuilder::new()
+                .delimiter(delimiter)
+                .has_headers(false)
+                .flexible(true)
+                .quoting(true)
+                .from_reader(body);
+            for result in reader.records() {
+                let record = result.map_err(|err| {
+                    let loc = err
+                        .position()
+                        .map(|p| format!("第 {} 行（字节 {}）", p.line(), p.byte()))
+                        .unwrap_or_else(|| "未知位置".to_owned());
+                    format!("表格解析失败 · {loc}: {err}")
+                })?;
+                max_cols = max_cols.max(record.len());
+                rows.push(record.iter().map(str::to_owned).collect());
+            }
         }
         let has_header = true;
         let first_data = if has_header && rows.len() > 1 { 1 } else { 0 };
@@ -168,6 +226,9 @@ impl TableData {
             col_widths: Vec::new(),
             cell_edit: None,
             search_query: String::new(),
+            filter_query: String::new(),
+            sort_spec: None,
+            view_rows: Vec::new(),
             viewport_rows: 16,
             viewport_cols: 4,
             last_rect: Rect::default(),
@@ -244,6 +305,317 @@ impl TableData {
         self.rows.len().saturating_sub(self.data_start())
     }
 
+    pub fn has_view_transform(&self) -> bool {
+        !self.filter_query.trim().is_empty() || self.sort_spec.is_some()
+    }
+
+    pub fn visible_len(&self) -> usize {
+        if self.has_view_transform() {
+            self.view_rows.len()
+        } else {
+            self.data_len()
+        }
+    }
+
+    pub fn raw_row_at_vis(&self, vis: usize) -> Option<usize> {
+        if self.has_view_transform() {
+            self.view_rows.get(vis).copied()
+        } else {
+            let raw = self.data_start() + vis;
+            (raw < self.rows.len()).then_some(raw)
+        }
+    }
+
+    pub fn vis_pos_of_raw(&self, raw: usize) -> Option<usize> {
+        if self.has_view_transform() {
+            self.view_rows.iter().position(|&r| r == raw)
+        } else {
+            let start = self.data_start();
+            (raw >= start && raw < self.rows.len()).then_some(raw - start)
+        }
+    }
+
+    pub fn visible_raw_rows(&self) -> Vec<usize> {
+        if self.has_view_transform() {
+            self.view_rows.clone()
+        } else {
+            (self.data_start()..self.rows.len()).collect()
+        }
+    }
+
+    fn resolve_filter_col(&self, spec: &str) -> Option<usize> {
+        let needle = spec.trim().to_lowercase();
+        if needle.is_empty() {
+            return None;
+        }
+        for c in 0..self.max_cols {
+            if col_label(c).to_lowercase() == needle {
+                return Some(c);
+            }
+            if self.has_header
+                && !self.rows.is_empty()
+                && self.value_at(0, c).trim().to_lowercase() == needle
+            {
+                return Some(c);
+            }
+        }
+        None
+    }
+
+    /// Recompute the visible-slot -> raw-row identity mapping without mutating `self.rows`.
+    pub fn recompute_view(&mut self) {
+        if !self.has_view_transform() {
+            self.view_rows.clear();
+            return;
+        }
+        let query = self.filter_query.trim();
+        let col_filter = query.split_once(['=', ':']).and_then(|(k, v)| {
+            self.resolve_filter_col(k)
+                .map(|c| (c, v.trim().to_lowercase()))
+        });
+        let plain_needle =
+            (!query.is_empty() && col_filter.is_none()).then(|| query.to_lowercase());
+        let start = self.data_start();
+        let mut out = Vec::new();
+        for r in start..self.rows.len() {
+            let matched = if let Some((col, ref val)) = col_filter {
+                val.is_empty() || self.value_at(r, col).to_lowercase().contains(val)
+            } else if let Some(ref needle) = plain_needle {
+                self.rows[r]
+                    .iter()
+                    .any(|cell| cell.to_lowercase().contains(needle))
+            } else {
+                true
+            };
+            if matched {
+                out.push(r);
+            }
+        }
+        if let Some((sort_col, asc)) = self.sort_spec {
+            let rows = &self.rows;
+            out.sort_by(|&ra, &rb| {
+                let a = rows
+                    .get(ra)
+                    .and_then(|row| row.get(sort_col))
+                    .map_or("", String::as_str)
+                    .trim();
+                let b = rows
+                    .get(rb)
+                    .and_then(|row| row.get(sort_col))
+                    .map_or("", String::as_str)
+                    .trim();
+                match (a.is_empty(), b.is_empty()) {
+                    (true, true) => Ordering::Equal,
+                    (true, false) => Ordering::Greater,
+                    (false, true) => Ordering::Less,
+                    (false, false) => {
+                        let ord = cmp_field_values(a, b);
+                        if asc { ord } else { ord.reverse() }
+                    }
+                }
+            });
+        }
+        self.view_rows = out;
+    }
+
+    pub fn set_filter(&mut self, query: String) {
+        self.filter_query = query;
+        self.anchor = None;
+        self.scroll_row = 0;
+        self.recompute_view();
+        if let Some(first) = self.raw_row_at_vis(0)
+            && self.vis_pos_of_raw(self.cursor.0).is_none()
+        {
+            self.cursor.0 = first;
+        }
+        self.ensure_cursor_visible();
+    }
+
+    pub fn set_sort(&mut self, spec: Option<(usize, bool)>) {
+        self.sort_spec = spec;
+        self.anchor = None;
+        self.scroll_row = 0;
+        self.recompute_view();
+        self.ensure_cursor_visible();
+    }
+
+    pub fn cycle_sort(&mut self) -> Option<(usize, bool)> {
+        let c = self.cursor.1;
+        let next = match self.sort_spec {
+            Some((col, true)) if col == c => Some((c, false)),
+            Some((col, false)) if col == c => None,
+            _ => Some((c, true)),
+        };
+        self.set_sort(next);
+        next
+    }
+
+    /// Explicitly materialize the active sort order by permuting ONLY the visible slots.
+    /// Hidden (filtered-out) rows remain untouched at their original file indices.
+    pub fn apply_sort(&mut self) -> Result<Option<String>, String> {
+        if self.sort_spec.is_none() {
+            return Ok(None);
+        }
+        let visible = self.visible_raw_rows();
+        if visible.len() <= 1 {
+            self.sort_spec = None;
+            self.recompute_view();
+            return Ok(None);
+        }
+        let mut slots = visible.clone();
+        slots.sort_unstable();
+        let moved: Vec<Vec<String>> = visible.iter().map(|&r| self.rows[r].clone()).collect();
+        let prev_cursor = self.cursor.0;
+        for (slot, row) in slots.iter().zip(moved) {
+            self.rows[*slot] = row;
+        }
+        if let Some(pos) = visible.iter().position(|&r| r == prev_cursor) {
+            self.cursor.0 = slots[pos];
+        }
+        self.anchor = None;
+        self.sort_spec = None;
+        self.recompute_view();
+        self.ensure_cursor_visible();
+        self.serialize().map(Some)
+    }
+
+    pub fn selection_col_range(&self) -> (usize, usize) {
+        let c0 = self.anchor.map_or(self.cursor.1, |a| a.1);
+        let c1 = self.cursor.1;
+        (c0.min(c1), c0.max(c1))
+    }
+
+    /// Selected visible slot range `(v0, v1)` inclusive, if at least one selected row is visible.
+    pub fn selection_vis_range(&self) -> Option<(usize, usize)> {
+        let vc = self.vis_pos_of_raw(self.cursor.0)?;
+        let va = self
+            .anchor
+            .and_then(|(r, _)| self.vis_pos_of_raw(r))
+            .unwrap_or(vc);
+        Some((va.min(vc), va.max(vc)))
+    }
+
+    /// Selected raw row IDs in current visible order (never includes hidden rows).
+    pub fn selected_raw_rows(&self) -> Vec<usize> {
+        if let Some((v0, v1)) = self.selection_vis_range() {
+            return (v0..=v1).filter_map(|v| self.raw_row_at_vis(v)).collect();
+        }
+        Vec::new()
+    }
+
+    /// Compute on-demand statistics over visible records (selection rectangle if set,
+    /// otherwise the focused column). Empty and non-numeric cells are never coerced to 0.
+    pub fn stats_summary(&self) -> String {
+        let (c0, c1) = if self.anchor.is_some() {
+            self.selection_col_range()
+        } else {
+            (self.cursor.1, self.cursor.1)
+        };
+        let target_rows = if self.anchor.is_some() {
+            self.selected_raw_rows()
+        } else {
+            self.visible_raw_rows()
+        };
+        let label = if self.anchor.is_some() {
+            format!("选区 {}", self.coord_label())
+        } else if self.has_header && !self.rows.is_empty() && !self.value_at(0, c0).is_empty() {
+            format!("{} ({})", col_label(c0), self.value_at(0, c0))
+        } else {
+            format!("{} 列", col_label(c0))
+        };
+        let mut total = 0usize;
+        let mut empty = 0usize;
+        let mut non_numeric = 0usize;
+        let mut numeric = 0usize;
+        let mut duplicates = 0usize;
+        let mut seen = HashSet::new();
+        let mut sum = 0.0f64;
+        let mut min_v = f64::INFINITY;
+        let mut max_v = f64::NEG_INFINITY;
+        for r in target_rows {
+            for c in c0..=c1 {
+                total += 1;
+                let raw = self.value_at(r, c);
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    empty += 1;
+                    continue;
+                }
+                if !seen.insert(raw) {
+                    duplicates += 1;
+                }
+                if let Ok(v) = trimmed.parse::<f64>()
+                    && v.is_finite()
+                {
+                    numeric += 1;
+                    sum += v;
+                    if v < min_v {
+                        min_v = v;
+                    }
+                    if v > max_v {
+                        max_v = v;
+                    }
+                } else {
+                    non_numeric += 1;
+                }
+            }
+        }
+        if numeric > 0 {
+            let mean = sum / numeric as f64;
+            format!(
+                "{label} · 总 {total} · 有效 {numeric} · 空 {empty} · 非数值 {non_numeric} · 重复 {duplicates} · 合计 {} · 均值 {} · 最小 {} · 最大 {}",
+                format_stat(sum),
+                format_stat(mean),
+                format_stat(min_v),
+                format_stat(max_v),
+            )
+        } else {
+            format!(
+                "{label} · 总 {total} · 有效 0 · 空 {empty} · 非数值 {non_numeric} · 重复 {duplicates}"
+            )
+        }
+    }
+
+    /// Export visible selection (when `anchor` is set) or full filtered/sorted view as CSV/TSV bytes.
+    pub fn export_subset_bytes(&self, delimiter: u8) -> Result<Vec<u8>, String> {
+        let mut writer = csv::WriterBuilder::new()
+            .delimiter(delimiter)
+            .has_headers(false)
+            .flexible(true)
+            .terminator(csv::Terminator::Any(b'\n'))
+            .from_writer(Vec::new());
+        if self.anchor.is_some() {
+            let (c0, c1) = self.selection_col_range();
+            let raw_rows = self.selected_raw_rows();
+            if self.has_header && !self.rows.is_empty() {
+                let hdr: Vec<&str> = (c0..=c1).map(|c| self.value_at(0, c)).collect();
+                writer
+                    .write_record(hdr)
+                    .map_err(|e| format!("导出表头失败: {e}"))?;
+            }
+            for r in raw_rows {
+                let fields: Vec<&str> = (c0..=c1).map(|c| self.value_at(r, c)).collect();
+                writer
+                    .write_record(fields)
+                    .map_err(|e| format!("导出选区失败: {e}"))?;
+            }
+        } else {
+            if self.has_header && !self.rows.is_empty() {
+                writer
+                    .write_record(&self.rows[0])
+                    .map_err(|e| format!("导出表头失败: {e}"))?;
+            }
+            for r in self.visible_raw_rows() {
+                writer
+                    .write_record(&self.rows[r])
+                    .map_err(|e| format!("导出筛选行失败: {e}"))?;
+            }
+        }
+        writer
+            .into_inner()
+            .map_err(|e| format!("导出输出失败: {e}"))
+    }
+
     pub fn value_at(&self, raw_row: usize, col: usize) -> &str {
         self.rows
             .get(raw_row)
@@ -268,9 +640,12 @@ impl TableData {
 
     pub fn toggle_header(&mut self) {
         self.has_header = !self.has_header;
+        self.recompute_view();
         let min_row = self.data_start();
         if self.cursor.0 < min_row && !self.rows.is_empty() {
-            self.cursor.0 = min_row.min(self.rows.len() - 1);
+            self.cursor.0 = self
+                .raw_row_at_vis(0)
+                .unwrap_or_else(|| min_row.min(self.rows.len() - 1));
         }
         self.anchor = None;
         self.scroll_row = 0;
@@ -334,16 +709,17 @@ impl TableData {
         }
     }
 
-    /// Serialize the currently selected rectangle as RFC-compliant TSV via the `csv` crate.
+    /// Serialize the currently selected rectangle in visible row order as RFC-compliant TSV.
     pub fn copy_selection_tsv(&self) -> Result<String, String> {
-        let ((r0, c0), (r1, c1)) = self.selection_rect();
+        let (c0, c1) = self.selection_col_range();
+        let rows = self.selected_raw_rows();
         let mut writer = csv::WriterBuilder::new()
             .delimiter(b'\t')
             .has_headers(false)
             .flexible(true)
             .terminator(csv::Terminator::Any(b'\n'))
             .from_writer(Vec::new());
-        for r in r0..=r1.min(self.rows.len().saturating_sub(1)) {
+        for r in rows {
             let fields: Vec<&str> = (c0..=c1).map(|c| self.value_at(r, c)).collect();
             writer
                 .write_record(fields)
@@ -368,7 +744,7 @@ impl TableData {
         check_unclosed_quote_bytes(raw.as_bytes(), b'\t')?;
         let mut parsed: Vec<Vec<String>> = Vec::new();
         let mut paste_cols = 0usize;
-        for rec_bytes in split_tsv_records(raw.as_bytes()) {
+        for rec_bytes in split_delimited_records(raw.as_bytes(), b'\t') {
             let row = if rec_bytes.is_empty() {
                 vec![String::new()]
             } else {
@@ -392,21 +768,29 @@ impl TableData {
         if parsed.is_empty() {
             return Err("粘贴内容为空".into());
         }
-        let (start_r, start_c) = self.selection_rect().0;
-        let target_rows = start_r + parsed.len();
+        let Some((vis_start, _)) = self.selection_vis_range() else {
+            return Err("当前无可见行可粘贴".into());
+        };
+        let (start_c, _) = self.selection_col_range();
+        let vis_len = self.visible_len();
+        let target_rows_end = vis_start + parsed.len();
         let target_cols = start_c + paste_cols;
-        if target_rows > self.rows.len() || target_cols > self.max_cols {
+        if target_rows_end > vis_len || target_cols > self.max_cols {
             return Err(format!(
-                "粘贴范围超出表格（目标 {}×{}，可用 {}×{}），未做部分提交",
+                "粘贴范围超出可见表格（目标 {}×{}，可用 {}×{}），未做部分提交",
                 parsed.len(),
                 paste_cols,
-                self.rows.len().saturating_sub(start_r),
+                vis_len.saturating_sub(vis_start),
                 self.max_cols.saturating_sub(start_c),
             ));
         }
-        // Apply atomically only after full bounds validation passes.
+        // Freeze target original record IDs BEFORE mutating any cell so sort-key edits
+        // never shift subsequent rows and hidden rows are never touched.
+        let target_raw_rows: Vec<usize> = (vis_start..target_rows_end)
+            .filter_map(|v| self.raw_row_at_vis(v))
+            .collect();
         for (dr, row_vals) in parsed.into_iter().enumerate() {
-            let r = start_r + dr;
+            let r = target_raw_rows[dr];
             for (dc, val) in row_vals.into_iter().enumerate() {
                 let c = start_c + dc;
                 if c >= self.rows[r].len() {
@@ -418,6 +802,8 @@ impl TableData {
                 self.rows[r][c] = val;
             }
         }
+        self.recompute_view();
+        self.ensure_cursor_visible();
         self.serialize()
     }
 
@@ -445,12 +831,35 @@ impl TableData {
                 self.adjust_col_width(c, 0);
                 return Ok(None);
             }
+            TableAction::ClearFilter => {
+                self.set_filter(String::new());
+                return Ok(None);
+            }
+            TableAction::SortAsc => {
+                self.set_sort(Some((c, true)));
+                return Ok(None);
+            }
+            TableAction::SortDesc => {
+                self.set_sort(Some((c, false)));
+                return Ok(None);
+            }
+            TableAction::ClearSort => {
+                self.set_sort(None);
+                return Ok(None);
+            }
+            TableAction::ApplySort => {
+                return self.apply_sort();
+            }
+            TableAction::Filter | TableAction::ColumnStats | TableAction::ExportSubset => {
+                return Ok(None);
+            }
             TableAction::InsertRowBelow => {
                 let at = if self.rows.is_empty() { 0 } else { r + 1 };
                 let width = self.max_cols.max(1);
                 self.rows.insert(at, vec![String::new(); width]);
                 self.max_cols = self.max_cols.max(width);
                 self.cursor.0 = at;
+                self.recompute_view();
             }
             TableAction::DuplicateRow => {
                 let Some(src) = self.rows.get(r).cloned() else {
@@ -458,30 +867,61 @@ impl TableData {
                 };
                 self.rows.insert(r + 1, src);
                 self.cursor.0 = r + 1;
+                self.recompute_view();
             }
             TableAction::DeleteRow => {
-                if self.rows.is_empty() || r < min_row {
+                let mut targets = self.selected_raw_rows();
+                if targets.is_empty() && !self.rows.is_empty() {
+                    targets.push(r);
+                }
+                if targets.is_empty() || targets.iter().any(|&ri| ri < min_row) {
                     return Err("不能删除表头行（先按 H 切为数据）".into());
                 }
-                self.rows.remove(r);
+                targets.sort_unstable();
+                targets.dedup();
+                for ri in targets.into_iter().rev() {
+                    if ri < self.rows.len() {
+                        self.rows.remove(ri);
+                    }
+                }
                 self.recompute_max_cols();
-                if !self.rows.is_empty() {
+                self.recompute_view();
+                if let Some(first) = self.raw_row_at_vis(0) {
+                    self.cursor.0 = self.raw_row_at_vis(self.scroll_row).unwrap_or(first);
+                } else if !self.rows.is_empty() {
                     self.cursor.0 = r.min(self.rows.len() - 1);
                 }
             }
             TableAction::MoveRowUp => {
-                if r <= min_row || r >= self.rows.len() {
+                if self.sort_spec.is_some() {
+                    return Err("排序中不能直接移动行，请先应用或清除排序".into());
+                }
+                let Some(vis) = self.vis_pos_of_raw(r) else {
+                    return Ok(None);
+                };
+                if vis == 0 {
                     return Ok(None);
                 }
-                self.rows.swap(r, r - 1);
-                self.cursor.0 = r - 1;
+                let Some(prev_r) = self.raw_row_at_vis(vis - 1) else {
+                    return Ok(None);
+                };
+                self.rows.swap(r, prev_r);
+                self.cursor.0 = prev_r;
+                self.recompute_view();
             }
             TableAction::MoveRowDown => {
-                if r + 1 >= self.rows.len() || r < min_row {
-                    return Ok(None);
+                if self.sort_spec.is_some() {
+                    return Err("排序中不能直接移动行，请先应用或清除排序".into());
                 }
-                self.rows.swap(r, r + 1);
-                self.cursor.0 = r + 1;
+                let Some(vis) = self.vis_pos_of_raw(r) else {
+                    return Ok(None);
+                };
+                let Some(next_r) = self.raw_row_at_vis(vis + 1) else {
+                    return Ok(None);
+                };
+                self.rows.swap(r, next_r);
+                self.cursor.0 = next_r;
+                self.recompute_view();
             }
             TableAction::InsertColRight => {
                 let at = if self.max_cols == 0 { 0 } else { c + 1 };
@@ -492,6 +932,11 @@ impl TableData {
                     row.insert(at, String::new());
                 }
                 self.max_cols += 1;
+                if let Some((sc, asc)) = self.sort_spec
+                    && sc >= at
+                {
+                    self.sort_spec = Some((sc + 1, asc));
+                }
                 if !self.col_widths.is_empty() {
                     self.col_widths.insert(at.min(self.col_widths.len()), 0);
                 }
@@ -510,6 +955,11 @@ impl TableData {
                     row.insert(at, val);
                 }
                 self.max_cols += 1;
+                if let Some((sc, asc)) = self.sort_spec
+                    && sc >= at
+                {
+                    self.sort_spec = Some((sc + 1, asc));
+                }
                 if !self.col_widths.is_empty() {
                     let w = self.col_widths.get(c).copied().unwrap_or(0);
                     self.col_widths.insert(at.min(self.col_widths.len()), w);
@@ -528,8 +978,14 @@ impl TableData {
                 if c < self.col_widths.len() {
                     self.col_widths.remove(c);
                 }
+                self.sort_spec = match self.sort_spec {
+                    Some((sc, _)) if sc == c => None,
+                    Some((sc, asc)) if sc > c => Some((sc - 1, asc)),
+                    other => other,
+                };
                 self.frozen_cols = self.frozen_cols.min(self.max_cols.saturating_sub(1));
                 self.recompute_max_cols();
+                self.recompute_view();
                 self.cursor.1 = c.min(self.max_cols.saturating_sub(1));
             }
             TableAction::MoveColLeft => {
@@ -545,6 +1001,11 @@ impl TableData {
                 if c < self.col_widths.len() {
                     self.col_widths.swap(c, c - 1);
                 }
+                self.sort_spec = match self.sort_spec {
+                    Some((sc, asc)) if sc == c => Some((c - 1, asc)),
+                    Some((sc, asc)) if sc == c - 1 => Some((c, asc)),
+                    other => other,
+                };
                 self.cursor.1 = c - 1;
             }
             TableAction::MoveColRight => {
@@ -560,6 +1021,11 @@ impl TableData {
                 if c + 1 < self.col_widths.len() {
                     self.col_widths.swap(c, c + 1);
                 }
+                self.sort_spec = match self.sort_spec {
+                    Some((sc, asc)) if sc == c => Some((c + 1, asc)),
+                    Some((sc, asc)) if sc == c + 1 => Some((c, asc)),
+                    other => other,
+                };
                 self.cursor.1 = c + 1;
             }
         }
@@ -568,7 +1034,8 @@ impl TableData {
         self.serialize().map(Some)
     }
 
-    /// Replace all cell occurrences of `find` with `with` using proper CSV field values.
+    /// Replace all cell occurrences of `find` with `with` using frozen target record IDs.
+    /// When a filter is active, only visible rows are modified so hidden rows stay untouched.
     pub fn replace_all_cells(
         &mut self,
         find: &str,
@@ -577,23 +1044,32 @@ impl TableData {
         if find.is_empty() {
             return Ok(None);
         }
+        let target_rows: Vec<usize> = if !self.filter_query.trim().is_empty() {
+            self.visible_raw_rows()
+        } else {
+            (0..self.rows.len()).collect()
+        };
         let mut count = 0usize;
-        for row in &mut self.rows {
-            for cell in row {
-                let hits = cell.matches(find).count();
-                if hits > 0 {
-                    *cell = cell.replace(find, with);
-                    count += hits;
+        for r in target_rows {
+            if let Some(row) = self.rows.get_mut(r) {
+                for cell in row {
+                    let hits = cell.matches(find).count();
+                    if hits > 0 {
+                        *cell = cell.replace(find, with);
+                        count += hits;
+                    }
                 }
             }
         }
         if count == 0 {
             return Ok(None);
         }
+        self.recompute_view();
+        self.ensure_cursor_visible();
         Ok(Some((count, self.serialize()?)))
     }
 
-    /// Jump cursor to the next/previous cell containing `query` (case-insensitive).
+    /// Jump cursor to the next/previous visible cell containing `query` (case-insensitive).
     pub fn step_search(&mut self, query: &str, forward: bool) -> bool {
         if query.is_empty() || self.rows.is_empty() {
             return false;
@@ -601,31 +1077,32 @@ impl TableData {
         self.search_query = query.to_owned();
         let needle = query.to_lowercase();
         let mut hits = Vec::new();
-        for (r, row) in self.rows.iter().enumerate() {
-            if r < self.data_start() {
-                continue;
-            }
-            for (c, val) in row.iter().enumerate() {
+        for (vis, r) in self.visible_raw_rows().into_iter().enumerate() {
+            for (c, val) in self.rows[r].iter().enumerate() {
                 if val.to_lowercase().contains(&needle) {
-                    hits.push((r, c));
+                    hits.push((vis, c, r));
                 }
             }
         }
         if hits.is_empty() {
             return false;
         }
+        let cur_pos = (
+            self.vis_pos_of_raw(self.cursor.0).unwrap_or(0),
+            self.cursor.1,
+        );
         let next = if forward {
             hits.iter()
                 .copied()
-                .find(|&pos| pos > self.cursor)
+                .find(|&(v, c, _)| (v, c) > cur_pos)
                 .unwrap_or(hits[0])
         } else {
             hits.iter()
                 .copied()
-                .rfind(|&pos| pos < self.cursor)
+                .rfind(|&(v, c, _)| (v, c) < cur_pos)
                 .unwrap_or(*hits.last().unwrap())
         };
-        self.cursor = next;
+        self.cursor = (next.2, next.1);
         self.anchor = None;
         self.ensure_cursor_visible();
         true
@@ -669,32 +1146,41 @@ impl TableData {
             self.max_cols = self.max_cols.max(c + 1);
         }
         self.rows[r][c] = next;
+        self.recompute_view();
         self.serialize().map(Some)
     }
 
     pub fn ensure_cursor_visible(&mut self) {
-        let start = self.data_start();
         if self.rows.is_empty() {
             self.cursor = (0, 0);
             self.scroll_row = 0;
             self.scroll_col = 0;
             return;
         }
-        let max_row = self.rows.len() - 1;
-        let min_row = start.min(max_row);
-        self.cursor.0 = self.cursor.0.clamp(min_row, max_row);
         let max_col = self.max_cols.saturating_sub(1);
         self.cursor.1 = self.cursor.1.min(max_col);
 
-        let vis_row = self.cursor.0.saturating_sub(start);
+        let vis_len = self.visible_len();
         let vr = self.viewport_rows.max(1);
-        if vis_row < self.scroll_row {
-            self.scroll_row = vis_row;
-        } else if vis_row >= self.scroll_row + vr {
-            self.scroll_row = vis_row + 1 - vr;
+        if vis_len == 0 {
+            self.scroll_row = 0;
+            self.cursor.0 = self.data_start().min(self.rows.len() - 1);
+        } else {
+            let vis_row = match self.vis_pos_of_raw(self.cursor.0) {
+                Some(v) => v,
+                None => {
+                    self.cursor.0 = self.raw_row_at_vis(0).unwrap_or(0);
+                    0
+                }
+            };
+            if vis_row < self.scroll_row {
+                self.scroll_row = vis_row;
+            } else if vis_row >= self.scroll_row + vr {
+                self.scroll_row = vis_row + 1 - vr;
+            }
+            let max_scroll_row = vis_len.saturating_sub(vr);
+            self.scroll_row = self.scroll_row.min(max_scroll_row);
         }
-        let max_scroll_row = self.data_len().saturating_sub(vr);
-        self.scroll_row = self.scroll_row.min(max_scroll_row);
 
         let frozen = self.frozen_cols.min(self.max_cols);
         if self.scroll_col < frozen {
@@ -725,15 +1211,13 @@ impl TableData {
             // Column header click selects whole column.
             return Some((None, hit_col));
         }
-        let data_idx = self.data_start() + self.scroll_row + usize::from(row - (r.y + 2));
-        if data_idx >= self.rows.len() {
-            return None;
-        }
+        let vis_idx = self.scroll_row + usize::from(row - (r.y + 2));
+        let raw_idx = self.raw_row_at_vis(vis_idx)?;
         if col < r.x + self.last_gutter_w {
             // Row gutter click selects whole row.
-            return Some((Some(data_idx), None));
+            return Some((Some(raw_idx), None));
         }
-        Some((Some(data_idx), hit_col))
+        Some((Some(raw_idx), hit_col))
     }
 
     pub fn mouse_down(&mut self, col: u16, row: u16) {
@@ -749,10 +1233,14 @@ impl TableData {
                 self.anchor = None;
             }
             (None, Some(ci)) => {
-                let start = self.data_start();
-                let end = self.rows.len().saturating_sub(1);
-                self.anchor = Some((start, ci));
-                self.cursor = (end, ci);
+                let vis_len = self.visible_len();
+                if let (Some(first), Some(last)) = (
+                    self.raw_row_at_vis(0),
+                    self.raw_row_at_vis(vis_len.saturating_sub(1)),
+                ) {
+                    self.anchor = Some((first, ci));
+                    self.cursor = (last, ci);
+                }
             }
             (Some(ri), None) => {
                 self.anchor = Some((ri, 0));
@@ -811,8 +1299,9 @@ impl TableData {
             }
         }
         let page = self.viewport_rows.saturating_sub(1).max(1);
-        let start = self.data_start();
-        let max_row = self.rows.len().saturating_sub(1);
+        let vis_len = self.visible_len();
+        let cur_vis = self.vis_pos_of_raw(self.cursor.0).unwrap_or(0);
+        let max_vis = vis_len.saturating_sub(1);
         let max_col = self.max_cols.saturating_sub(1);
         let extend = |this: &mut Self| {
             if shift {
@@ -826,11 +1315,15 @@ impl TableData {
         match key.code {
             KeyCode::Up | KeyCode::Char('k') if !ctrl => {
                 extend(self);
-                self.cursor.0 = self.cursor.0.saturating_sub(1).max(start.min(max_row));
+                if let Some(raw) = self.raw_row_at_vis(cur_vis.saturating_sub(1)) {
+                    self.cursor.0 = raw;
+                }
             }
             KeyCode::Down | KeyCode::Char('j') if !ctrl => {
                 extend(self);
-                self.cursor.0 = (self.cursor.0 + 1).min(max_row);
+                if let Some(raw) = self.raw_row_at_vis((cur_vis + 1).min(max_vis)) {
+                    self.cursor.0 = raw;
+                }
             }
             KeyCode::Left | KeyCode::Char('h') if !ctrl => {
                 extend(self);
@@ -850,20 +1343,28 @@ impl TableData {
             }
             KeyCode::PageUp => {
                 extend(self);
-                self.cursor.0 = self.cursor.0.saturating_sub(page).max(start.min(max_row));
+                if let Some(raw) = self.raw_row_at_vis(cur_vis.saturating_sub(page)) {
+                    self.cursor.0 = raw;
+                }
             }
             KeyCode::PageDown => {
                 extend(self);
-                self.cursor.0 = self.cursor.0.saturating_add(page).min(max_row);
+                if let Some(raw) = self.raw_row_at_vis(cur_vis.saturating_add(page).min(max_vis)) {
+                    self.cursor.0 = raw;
+                }
             }
             KeyCode::Home | KeyCode::Char('g') if !ctrl => {
                 self.anchor = None;
-                self.cursor.0 = start.min(max_row);
+                if let Some(raw) = self.raw_row_at_vis(0) {
+                    self.cursor.0 = raw;
+                }
                 self.cursor.1 = 0;
             }
             KeyCode::End | KeyCode::Char('G') if !ctrl => {
                 self.anchor = None;
-                self.cursor.0 = max_row;
+                if let Some(raw) = self.raw_row_at_vis(max_vis) {
+                    self.cursor.0 = raw;
+                }
             }
             KeyCode::Char('H') => {
                 self.toggle_header();
@@ -891,7 +1392,29 @@ impl TableData {
     }
 }
 
-fn split_tsv_records(bytes: &[u8]) -> Vec<&[u8]> {
+fn cmp_field_values(a: &str, b: &str) -> Ordering {
+    if let (Ok(ia), Ok(ib)) = (a.parse::<i128>(), b.parse::<i128>()) {
+        return ia.cmp(&ib);
+    }
+    if let (Ok(fa), Ok(fb)) = (a.parse::<f64>(), b.parse::<f64>())
+        && fa.is_finite()
+        && fb.is_finite()
+    {
+        return fa.total_cmp(&fb);
+    }
+    a.cmp(b)
+}
+
+fn format_stat(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e15 {
+        format!("{v:.0}")
+    } else {
+        let s = format!("{v:.6}");
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    }
+}
+
+fn split_delimited_records(bytes: &[u8], delimiter: u8) -> Vec<&[u8]> {
     let mut records = Vec::new();
     let mut in_quote = false;
     let mut at_field_start = true;
@@ -910,7 +1433,7 @@ fn split_tsv_records(bytes: &[u8]) -> Vec<&[u8]> {
         } else if b == b'"' && at_field_start {
             in_quote = true;
             at_field_start = false;
-        } else if b == b'\t' {
+        } else if b == delimiter {
             at_field_start = true;
         } else if b == b'\n' {
             let end = if i > start && bytes[i - 1] == b'\r' {
@@ -970,9 +1493,11 @@ fn detect_record_crlf(bytes: &[u8], delimiter: u8) -> bool {
     false
 }
 
-fn check_unclosed_quote_bytes(bytes: &[u8], delimiter: u8) -> Result<(), String> {
+fn check_unclosed_quote_bytes(bytes: &[u8], delimiter: u8) -> Result<bool, String> {
     let mut in_quote = false;
     let mut at_field_start = true;
+    let mut line_start = true;
+    let mut has_blank_line = false;
     let mut line = 1usize;
     let mut quote_line = 1usize;
     let mut i = 0;
@@ -992,20 +1517,29 @@ fn check_unclosed_quote_bytes(bytes: &[u8], delimiter: u8) -> Result<(), String>
             in_quote = true;
             quote_line = line;
             at_field_start = false;
+            line_start = false;
         } else if b == delimiter {
             at_field_start = true;
+            line_start = false;
         } else if b == b'\n' {
+            if line_start {
+                has_blank_line = true;
+            }
             line += 1;
             at_field_start = true;
+            line_start = true;
+        } else if b == b'\r' && line_start && bytes.get(i + 1) == Some(&b'\n') {
+            has_blank_line = true;
         } else {
             at_field_start = false;
+            line_start = false;
         }
         i += 1;
     }
     if in_quote {
         return Err(format!("表格解析失败 · 第 {quote_line} 行: 未闭合引号"));
     }
-    Ok(())
+    Ok(has_blank_line)
 }
 
 fn single_line_preview(raw: &str) -> String {
@@ -1074,6 +1608,21 @@ pub fn draw(table: &mut TableData, body: Rect, buffer: &mut Buffer) {
     } else {
         String::new()
     };
+    let filter_tag = if !table.filter_query.trim().is_empty() {
+        format!(
+            " · 筛选:{} ({}/{})",
+            table.filter_query.trim(),
+            table.visible_len(),
+            table.data_len()
+        )
+    } else {
+        String::new()
+    };
+    let sort_tag = match table.sort_spec {
+        Some((col, true)) => format!(" · 排序:{}↑", col_label(col)),
+        Some((col, false)) => format!(" · 排序:{}↓", col_label(col)),
+        None => String::new(),
+    };
     let coord = table.coord_label();
     let bar_text = if let Some(buf) = &table.cell_edit {
         format!(
@@ -1083,7 +1632,7 @@ pub fn draw(table: &mut TableData, body: Rect, buffer: &mut Buffer) {
     } else {
         let raw = table.value_at(table.cursor.0, table.cursor.1);
         format!(
-            "{coord} [{delim_name}{freeze_tag}] │ {}",
+            "{coord} [{delim_name}{freeze_tag}{filter_tag}{sort_tag}] │ {}",
             single_line_preview(raw)
         )
     };
@@ -1112,20 +1661,27 @@ pub fn draw(table: &mut TableData, body: Rect, buffer: &mut Buffer) {
     let total_cols = table.max_cols.max(1);
     let frozen = table.frozen_cols.min(total_cols);
 
-    // Clamp cursor and vertical scroll before laying out variable-width columns.
-    let start = table.data_start();
-    let max_row = table.rows.len() - 1;
-    let min_row = start.min(max_row);
-    table.cursor.0 = table.cursor.0.clamp(min_row, max_row);
+    // Clamp cursor and vertical scroll in visible slot space before laying out columns.
+    let vis_len = table.visible_len();
     table.cursor.1 = table.cursor.1.min(total_cols - 1);
-    let vis_row = table.cursor.0.saturating_sub(start);
     let vr = table.viewport_rows;
-    if vis_row < table.scroll_row {
-        table.scroll_row = vis_row;
-    } else if vis_row >= table.scroll_row + vr {
-        table.scroll_row = vis_row + 1 - vr;
+    if vis_len == 0 {
+        table.scroll_row = 0;
+    } else {
+        let vis_row = match table.vis_pos_of_raw(table.cursor.0) {
+            Some(v) => v,
+            None => {
+                table.cursor.0 = table.raw_row_at_vis(0).unwrap_or(0);
+                0
+            }
+        };
+        if vis_row < table.scroll_row {
+            table.scroll_row = vis_row;
+        } else if vis_row >= table.scroll_row + vr {
+            table.scroll_row = vis_row + 1 - vr;
+        }
+        table.scroll_row = table.scroll_row.min(vis_len.saturating_sub(vr));
     }
-    table.scroll_row = table.scroll_row.min(table.data_len().saturating_sub(vr));
 
     // Lay out frozen leading columns first, reserving space for `┃` when scrollable columns remain.
     let mut frozen_cols_list = Vec::new();
@@ -1216,15 +1772,20 @@ pub fn draw(table: &mut TableData, body: Rect, buffer: &mut Buffer) {
     )];
     let push_head_col = |spans: &mut Vec<Span<'static>>, c: usize, w: usize| {
         let letter = col_label(c);
+        let sort_arrow = match table.sort_spec {
+            Some((sc, true)) if sc == c => "↑",
+            Some((sc, false)) if sc == c => "↓",
+            _ => "",
+        };
         let label = if table.has_header && !table.rows.is_empty() {
             let h = table.value_at(0, c);
             if h.is_empty() {
-                letter
+                format!("{letter}{sort_arrow}")
             } else {
-                format!("{letter}:{h}")
+                format!("{letter}:{h}{sort_arrow}")
             }
         } else {
-            letter
+            format!("{letter}{sort_arrow}")
         };
         let style = if c == table.cursor.1 {
             theme::accent().add_modifier(Modifier::BOLD)
@@ -1250,16 +1811,26 @@ pub fn draw(table: &mut TableData, body: Rect, buffer: &mut Buffer) {
     }
     Line::from(head_spans).render(Rect::new(body.x, body.y + 1, body.width, 1), buffer);
 
-    // Data rows (viewport-only slice — never scans the full 100k table).
-    let row_begin = start + table.scroll_row;
-    let row_end = (row_begin + data_rows_area).min(table.rows.len());
-    let ((sel_r0, sel_c0), (sel_r1, sel_c1)) = table.selection_rect();
-    let has_sel = table.anchor.is_some();
+    // Data rows (viewport-only slice over visible slots — never scans 100k unfiltered tables).
+    if vis_len == 0 {
+        Paragraph::new(Line::styled("（无匹配筛选结果）", theme::muted())).render(
+            Rect::new(body.x, body.y + 2, body.width, data_rows_area as u16),
+            buffer,
+        );
+        return;
+    }
+    let vis_begin = table.scroll_row;
+    let vis_end = (vis_begin + data_rows_area).min(vis_len);
+    let sel_vis = table.anchor.and_then(|_| table.selection_vis_range());
+    let (sel_c0, sel_c1) = table.selection_col_range();
     let needle = table.search_query.to_lowercase();
-    for (idx, raw_row) in (row_begin..row_end).enumerate() {
+    for (idx, vis_idx) in (vis_begin..vis_end).enumerate() {
+        let Some(raw_row) = table.raw_row_at_vis(vis_idx) else {
+            continue;
+        };
         let y = body.y + 2 + idx as u16;
         let is_cur_row = raw_row == table.cursor.0;
-        let in_sel_row = has_sel && raw_row >= sel_r0 && raw_row <= sel_r1;
+        let in_sel_row = sel_vis.is_some_and(|(v0, v1)| vis_idx >= v0 && vis_idx <= v1);
         let num_style = if is_cur_row || in_sel_row {
             theme::accent().add_modifier(Modifier::BOLD)
         } else {
