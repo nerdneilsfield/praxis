@@ -24,6 +24,8 @@ pub(super) struct RichRequest {
     pub dpi: u32,
 }
 
+type DrawnSlot = (Rect, (u16, u16), StatefulProtocol);
+
 pub struct Pictures {
     picker: Picker,
     detected: ProtocolType,
@@ -38,9 +40,10 @@ pub struct Pictures {
     pub zoom: u16,
     pub offset: (u16, u16),
     files: HashMap<String, DynamicImage>,
-    drawn: HashMap<String, (Rect, (u16, u16), StatefulProtocol)>,
-    /// The hashes drawn in the frame being painted.
-    used: HashSet<String>,
+    drawn: HashMap<(u64, String), DrawnSlot>,
+    /// The `(pane, sha)` slots drawn in the frame being painted.
+    used: HashSet<(u64, String)>,
+    used_files: HashSet<String>,
     asked: HashSet<String>,
     missing: Vec<String>,
     rich_refs: HashMap<String, ImageRef>,
@@ -71,6 +74,7 @@ impl Pictures {
             files: HashMap::new(),
             drawn: HashMap::new(),
             used: HashSet::new(),
+            used_files: HashSet::new(),
             asked: HashSet::new(),
             missing: Vec::new(),
             rich_refs: HashMap::new(),
@@ -166,7 +170,7 @@ impl Pictures {
                     {
                         self.rich_refs.remove(&oldest);
                         self.rich_images.remove(&oldest);
-                        self.drawn.remove(&oldest);
+                        self.drawn.retain(|(_, sha), _| sha != &oldest);
                         self.rich_sources.remove(&oldest);
                     }
                     self.rich_order.push_back(key.clone());
@@ -304,13 +308,18 @@ impl Pictures {
         }
     }
 
-    pub fn frame_done(&mut self) {
-        self.drawn.retain(|sha, _| self.used.contains(sha));
-        self.files.retain(|sha, _| self.used.contains(sha));
-        self.used.clear();
+    pub fn begin_frame(&mut self) {
+        self.regions.clear();
     }
 
-    // Visible region in cells of the complete fitted image.
+    pub fn frame_done(&mut self) {
+        self.drawn.retain(|key, _| self.used.contains(key));
+        self.files.retain(|sha, _| self.used_files.contains(sha));
+        self.used.clear();
+        self.used_files.clear();
+    }
+
+    // Visible region in cells of the complete fitted image (pane 0 = chat timeline).
     pub fn draw(
         &mut self,
         image: &ImageRef,
@@ -319,8 +328,22 @@ impl Pictures {
         offset: (u16, u16),
         buffer: &mut Buffer,
     ) {
+        self.draw_pane(0, image, area, full, offset, buffer);
+    }
+
+    pub fn draw_pane(
+        &mut self,
+        pane: u64,
+        image: &ImageRef,
+        area: Rect,
+        full: (u16, u16),
+        offset: (u16, u16),
+        buffer: &mut Buffer,
+    ) {
         let sha = &image.sha256;
-        self.used.insert(sha.clone());
+        let key = (pane, sha.clone());
+        self.used.insert(key.clone());
+        self.used_files.insert(sha.clone());
         let Some(file) = self.files.get(sha).or_else(|| self.rich_images.get(sha)) else {
             if self.asked.insert(sha.clone()) {
                 self.missing.push(sha.clone());
@@ -330,7 +353,7 @@ impl Pictures {
         let clip = Rect::new(offset.0, offset.1, area.width, area.height);
         if self
             .drawn
-            .get(sha)
+            .get(&key)
             .is_none_or(|(last, size, _)| *last != clip || *size != full)
         {
             let px =
@@ -344,9 +367,9 @@ impl Pictures {
                 .saturating_sub(y)
                 .max(1);
             let protocol = self.picker.new_resize_protocol(file.crop_imm(x, y, w, h));
-            self.drawn.insert(sha.clone(), (clip, full, protocol));
+            self.drawn.insert(key.clone(), (clip, full, protocol));
         }
-        let (_, _, protocol) = self.drawn.get_mut(sha).unwrap();
+        let (_, _, protocol) = self.drawn.get_mut(&key).unwrap();
         StatefulImage::default()
             .resize(Resize::Scale(None))
             .render(area, buffer, protocol);

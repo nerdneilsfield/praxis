@@ -7775,3 +7775,174 @@ fn f1b_click_drag_diff_cite_and_readonly_artifact() {
         [(_, Effect::ReadFile(r))] if r.path == "src/main.rs"
     ));
 }
+
+#[test]
+fn f2a_markdown_preview_outline_links_mode_memory_and_fallback() {
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    app.pictures.set(crate::config::ImageMode::Off);
+    let md = concat!(
+        "# 概述\n\n中文段落说明。\n\n",
+        "| 指标 | 值 |\n| --- | --- |\n| loss | 0.42 |\n\n",
+        "$$E = mc^2$$\n\n",
+        "```mermaid\nflowchart LR\n  A[开始] --> B[结束]\n```\n\n",
+        "```vega-lite\n{\"mark\":\"bar\",\"data\":{\"values\":[{\"x\":\"a\",\"y\":1},{\"x\":\"b\",\"y\":3}]},\"encoding\":{\"x\":{\"field\":\"x\"},\"y\":{\"field\":\"y\"}}}\n```\n\n",
+        "参见 [说明](../other.md#sec) 与 [回概述](#概述)。\n\n",
+        "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n",
+        "## 附录\n\n末尾内容。\n"
+    );
+
+    let eff = app.open_file("docs/计划.md");
+    let (fid, req) = match eff.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        fid,
+        req.epoch,
+        Ok((req.path, "rev2a".into(), md.as_bytes().to_vec())),
+    );
+    assert_eq!(app.file(fid).unwrap().mode, super::files::ViewMode::Preview);
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| view::fullscreen(&mut app, frame))
+        .unwrap();
+    let buf = terminal.backend().buffer();
+    let rendered: String = (0..buf.area.height)
+        .map(|y| {
+            let mut row = String::new();
+            let mut x = 0;
+            while x < buf.area.width {
+                let sym = buf[(x, y)].symbol();
+                row.push_str(sym);
+                x += unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+            }
+            row
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("概述"), "{rendered}");
+    assert!(rendered.contains("loss"), "{rendered}");
+    assert!(rendered.contains("E=mc²"), "{rendered}");
+    assert!(rendered.contains("Vega-Lite"), "{rendered}");
+    assert!(
+        rendered.contains("开始") || rendered.contains("mermaid"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("[预览]"), "{rendered}");
+
+    // Jump to `附录` via outline picker, render, then press `b` to return.
+    app.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    terminal
+        .draw(|frame| view::fullscreen(&mut app, frame))
+        .unwrap();
+    let jumped = app.file(fid).unwrap().scroll;
+    assert!(jumped > 0, "expected scroll jump to 附录, got {jumped}");
+    app.key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+    assert_eq!(app.file(fid).unwrap().scroll, 0);
+
+    // Relative link resolution keeps `..` escapes for daemon rejection.
+    assert_eq!(
+        super::files::resolve_relative_link("docs/计划.md", "../other.md#sec"),
+        Some((Some("other.md".into()), Some("sec".into())))
+    );
+    assert_eq!(
+        super::files::resolve_relative_link("docs/计划.md", "../../etc/passwd"),
+        Some((Some("../etc/passwd".into()), None))
+    );
+    assert_eq!(
+        super::files::resolve_relative_link("docs/计划.md", "https://example.com"),
+        None
+    );
+
+    // Toggle Preview -> Source, close tab, reopen and confirm mode memory persists.
+    app.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+    assert_eq!(app.file(fid).unwrap().mode, super::files::ViewMode::Source);
+    app.close();
+    let reopen = app.open_file("docs/计划.md");
+    let (fid2, _) = match reopen.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    assert_eq!(app.file(fid2).unwrap().mode, super::files::ViewMode::Source);
+}
+
+#[test]
+fn f2a_symlink_peek_dedups_and_truncated_utf8_artifact_renders_prefix() {
+    let mut app = app();
+    let eff = app.open_file("real.md");
+    let (real_id, real_req) = match eff.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        real_id,
+        real_req.epoch,
+        Ok((
+            "real.md".into(),
+            "r1".into(),
+            b"line1\nline2\nline3\n".to_vec(),
+        )),
+    );
+
+    // `/preview alias.md` canonicalizes to `real.md` -> converts to Existing(real_id), no duplicate tab.
+    let peek_eff = app.open_file_peek("alias.md:2");
+    let (peek_id, probe) = match peek_eff.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    let fb = app.file_read_fallback(
+        peek_id,
+        probe.epoch,
+        probe.workspace,
+        probe.fallback.unwrap(),
+        probe.fallback_line,
+    );
+    let (_, alias_req) = match fb.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected fallback ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        peek_id,
+        alias_req.epoch,
+        Ok((
+            "real.md".into(),
+            "r1".into(),
+            b"line1\nline2\nline3\n".to_vec(),
+        )),
+    );
+    assert!(matches!(
+        app.file_peek,
+        Some(super::files::PeekTarget::Existing(id)) if id == real_id
+    ));
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.files.len(), 1);
+    assert_eq!(app.active_file, Some(real_id));
+    assert_eq!(app.file(real_id).unwrap().scroll, 1);
+
+    // Truncated 65536-byte read across 22000 Chinese chars keeps the valid prefix.
+    let full = "中".repeat(22_000);
+    let cut = full.as_bytes()[..65_536].to_vec();
+    let art_eff = app.open_artifact_peek("art-utf8");
+    let (art_id, art_req) = match art_eff.as_slice() {
+        [(id, Effect::ReadArtifact(req))] => (*id, req.clone()),
+        other => panic!("expected ReadArtifact, got {} effects", other.len()),
+    };
+    app.finish_artifact_read(
+        art_id,
+        art_req.epoch,
+        Ok((Some("real.md".into()), None, cut, true)),
+    );
+    let doc = app.peek_doc().unwrap();
+    assert!(
+        matches!(doc.state, super::files::FileState::Ready),
+        "{:?}",
+        doc.state
+    );
+    assert!(doc.text.starts_with("中中中"));
+    assert!(doc.text.contains("归档只读"));
+    assert_eq!(app.files.len(), 1);
+}

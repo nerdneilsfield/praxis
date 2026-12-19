@@ -116,6 +116,8 @@ pub struct App {
     pub file_peek: Option<PeekTarget>,
     /// Launched via `praxis open`: closing the last file exits without a session.
     pub standalone: bool,
+    /// Last view mode (Source/Preview) remembered per `(remote, workspace, path)`.
+    file_modes: HashMap<(Option<String>, String, String), files::ViewMode>,
     /// Sessions the board shows that have no tab. They live while it is open.
     peeks: Vec<Tab>,
     next_id: u64,
@@ -214,6 +216,7 @@ impl App {
             entries: vec![TabEntry::Session(0)],
             file_peek: None,
             standalone: false,
+            file_modes: HashMap::new(),
             peeks: Vec::new(),
             next_id: 1,
             waiting: Vec::new(),
@@ -569,6 +572,142 @@ impl App {
         self.shown();
     }
 
+    fn toggle_active_file_mode(&mut self) {
+        let key_and_mode = if let Some(doc) = self.peek_doc_mut() {
+            doc.toggle_mode().map(|m| {
+                (
+                    (doc.remote.clone(), doc.workspace.clone(), doc.path.clone()),
+                    m,
+                )
+            })
+        } else if let Some(fid) = self.active_file
+            && let Some(doc) = self.file_mut(fid)
+        {
+            doc.toggle_mode().map(|m| {
+                (
+                    (doc.remote.clone(), doc.workspace.clone(), doc.path.clone()),
+                    m,
+                )
+            })
+        } else {
+            None
+        };
+        if let Some((key, mode)) = key_and_mode {
+            self.file_modes.insert(key, mode);
+        }
+    }
+
+    fn open_file_outline(&mut self) {
+        let Some(doc) = self.focused_file() else {
+            return;
+        };
+        if doc.outline.is_empty() {
+            self.hint = Some("当前文档没有标题".into());
+            return;
+        }
+        let rows: Vec<PickerRow> = doc
+            .outline
+            .iter()
+            .enumerate()
+            .map(|(i, h)| {
+                let indent = "  ".repeat(usize::from(h.level.saturating_sub(1)));
+                let label = format!("{indent}{}  L{}", h.text, h.source_line);
+                PickerRow {
+                    id: format!("{i}"),
+                    search: format!("{} {}", h.text, h.anchor),
+                    group: None,
+                    line: ratatui::text::Line::raw(label),
+                }
+            })
+            .collect();
+        self.tabs[self.active].show_picker(PickerKind::FileOutline, "文档目录", rows, 0);
+    }
+
+    fn open_file_links(&mut self) {
+        let Some(doc) = self.focused_file() else {
+            return;
+        };
+        if doc.links.is_empty() {
+            self.hint = Some("当前文档没有链接".into());
+            return;
+        }
+        let rows: Vec<PickerRow> = doc
+            .links
+            .iter()
+            .enumerate()
+            .map(|(i, l)| PickerRow {
+                id: format!("{i}"),
+                search: format!("{} {}", l.label, l.dest),
+                group: None,
+                line: ratatui::text::Line::raw(format!("{} -> {}", l.label, l.dest)),
+            })
+            .collect();
+        self.tabs[self.active].show_picker(PickerKind::FileLinks, "文档链接", rows, 0);
+    }
+
+    fn focused_file(&self) -> Option<&FileDoc> {
+        if let Some(doc) = self.peek_doc() {
+            return Some(doc);
+        }
+        self.active_file.and_then(|id| self.file(id))
+    }
+
+    fn focused_file_mut(&mut self) -> Option<&mut FileDoc> {
+        if self.file_peek.is_some() {
+            return self.peek_doc_mut();
+        }
+        let id = self.active_file?;
+        self.file_mut(id)
+    }
+
+    fn handle_file_outline_pick(&mut self, id: &str) {
+        let Ok(index) = id.parse::<usize>() else {
+            return;
+        };
+        if let Some(doc) = self.focused_file_mut()
+            && let Some(h) = doc.outline.get(index).cloned()
+        {
+            doc.jump_to_heading(h.source_line, Some(h.anchor));
+        }
+    }
+
+    fn handle_file_link_pick(&mut self, id: &str) -> Effects {
+        let Ok(index) = id.parse::<usize>() else {
+            return Vec::new();
+        };
+        let (base_path, dest) = match self.focused_file() {
+            Some(doc) => match doc.links.get(index) {
+                Some(l) => (doc.path.clone(), l.dest.clone()),
+                None => return Vec::new(),
+            },
+            None => return Vec::new(),
+        };
+        let Some((rel_path, anchor)) = files::resolve_relative_link(&base_path, &dest) else {
+            self.hint = Some(format!("外部链接：{dest}"));
+            return Vec::new();
+        };
+        match (rel_path, anchor) {
+            (None, Some(anchor)) => {
+                if let Some(doc) = self.focused_file_mut()
+                    && !doc.jump_to_anchor(&anchor)
+                {
+                    self.hint = Some(format!("未找到锚点 #{anchor}"));
+                }
+                Vec::new()
+            }
+            (Some(target), anchor) => {
+                let eff = self.open_file(&target);
+                if let Some(anchor) = anchor
+                    && let Some(doc) = self.focused_file_mut()
+                {
+                    doc.pending_anchor = Some(anchor);
+                }
+                eff
+            }
+            (None, None) => Vec::new(),
+        }
+    }
+
     /// Open a workspace file tab, deduplicating by connection, workspace, and normalized path.
     pub fn open_file(&mut self, raw: &str) -> Effects {
         self.open_file_mode(raw, false)
@@ -624,14 +763,20 @@ impl App {
         }
         let id = self.next_id;
         self.next_id += 1;
-        let doc = FileDoc::new(
+        let mut doc = FileDoc::new(
             id,
-            remote,
+            remote.clone(),
             workspace.clone(),
             norm.clone(),
             initial_line,
             origin_session,
         );
+        if let Some(&saved) = self
+            .file_modes
+            .get(&(remote, workspace.clone(), norm.clone()))
+        {
+            doc.mode = saved;
+        }
         let epoch = doc.epoch;
         if peek {
             self.file_peek = Some(PeekTarget::Owned(Box::new(doc)));
@@ -773,6 +918,29 @@ impl App {
             PeekTarget::Existing(id) => self.switch_file(id),
             PeekTarget::Owned(doc) => {
                 let doc = *doc;
+                if doc.artifact_id.is_none()
+                    && let Some(dup_id) = self
+                        .files
+                        .iter()
+                        .find(|other| other.matches_key(&doc.remote, &doc.workspace, &doc.path))
+                        .map(|other| other.id)
+                {
+                    if let Some(dup) = self.file_mut(dup_id) {
+                        if doc.origin_session.is_some() {
+                            dup.origin_session = doc.origin_session;
+                        }
+                        if let Some(line) = doc.target_line {
+                            if dup.state == files::FileState::Ready {
+                                dup.jump_to_line(line);
+                                dup.target_line = None;
+                            } else {
+                                dup.target_line = Some(line);
+                            }
+                        }
+                    }
+                    self.switch_file(dup_id);
+                    return;
+                }
                 let id = doc.id;
                 self.files.push(doc);
                 self.entries.push(TabEntry::File(id));
@@ -810,15 +978,54 @@ impl App {
         epoch: u64,
         result: Result<(String, String, Vec<u8>), String>,
     ) {
-        if let Some(PeekTarget::Owned(doc)) = self.file_peek.as_mut()
-            && doc.id == id
-        {
-            if doc.epoch != epoch {
-                return;
+        let peek_match = match self.file_peek.as_ref() {
+            Some(PeekTarget::Owned(doc)) if doc.id == id => {
+                if doc.epoch != epoch {
+                    return;
+                }
+                Some((
+                    doc.remote.clone(),
+                    doc.workspace.clone(),
+                    doc.target_line,
+                    doc.origin_session,
+                ))
             }
+            _ => None,
+        };
+        if let Some((remote, workspace, target_line, origin_session)) = peek_match {
             match result {
-                Ok((canon_path, revision, bytes)) => doc.apply_read(canon_path, revision, &bytes),
-                Err(message) => doc.apply_error(message),
+                Ok((canon_path, revision, bytes)) => {
+                    if let Some(dup_id) = self
+                        .files
+                        .iter()
+                        .find(|other| other.matches_key(&remote, &workspace, &canon_path))
+                        .map(|other| other.id)
+                    {
+                        if let Some(dup) = self.file_mut(dup_id) {
+                            if origin_session.is_some() {
+                                dup.origin_session = origin_session;
+                            }
+                            if let Some(line) = target_line {
+                                if dup.state == files::FileState::Ready {
+                                    dup.jump_to_line(line);
+                                    dup.target_line = None;
+                                } else {
+                                    dup.target_line = Some(line);
+                                }
+                            }
+                        }
+                        self.file_peek = Some(PeekTarget::Existing(dup_id));
+                        return;
+                    }
+                    if let Some(PeekTarget::Owned(doc)) = self.file_peek.as_mut() {
+                        doc.apply_read(canon_path, revision, &bytes);
+                    }
+                }
+                Err(message) => {
+                    if let Some(PeekTarget::Owned(doc)) = self.file_peek.as_mut() {
+                        doc.apply_error(message);
+                    }
+                }
             }
             return;
         }
@@ -991,13 +1198,48 @@ impl App {
         if ctrl && key.code == KeyCode::Char('q') {
             return vec![(id, Effect::Quit)];
         }
-        if self.file_peek.is_some() {
+        if key.code == KeyCode::Enter
+            && let Some(Popup::Picker(p)) = self.popups.last()
+            && matches!(p.kind, PickerKind::FileOutline | PickerKind::FileLinks)
+            && key.modifiers.is_empty()
+            && key.kind == KeyEventKind::Press
+        {
+            let kind = p.kind.clone();
+            let picked = p.current().map(|r| r.id.clone());
+            self.popups.pop();
+            if let Some(id) = picked {
+                if kind == PickerKind::FileOutline {
+                    self.handle_file_outline_pick(&id);
+                } else {
+                    return self.handle_file_link_pick(&id);
+                }
+            }
+            return Vec::new();
+        }
+        if self.file_peek.is_some()
+            && self.popups.is_empty()
+            && self.tabs[self.active].popups.is_empty()
+        {
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') if key.modifiers.is_empty() => {
                     self.close_file_peek();
                 }
                 KeyCode::Enter if key.modifiers.is_empty() => {
                     self.promote_file_peek();
+                }
+                KeyCode::Char('p') | KeyCode::Tab if key.modifiers.is_empty() => {
+                    self.toggle_active_file_mode();
+                }
+                KeyCode::Char('o') if key.modifiers.is_empty() => {
+                    self.open_file_outline();
+                }
+                KeyCode::Char('l') if key.modifiers.is_empty() => {
+                    self.open_file_links();
+                }
+                KeyCode::Backspace | KeyCode::Char('b') if key.modifiers.is_empty() => {
+                    if let Some(doc) = self.peek_doc_mut() {
+                        doc.pop_jump();
+                    }
                 }
                 KeyCode::Char('@') if key.modifiers.is_empty() && !self.standalone => {
                     if let Some(doc) = self.peek_doc() {
@@ -1338,6 +1580,29 @@ impl App {
                 self.return_from_file();
                 return Vec::new();
             }
+            if key.modifiers.is_empty() {
+                match key.code {
+                    KeyCode::Char('p') | KeyCode::Tab => {
+                        self.toggle_active_file_mode();
+                        return Vec::new();
+                    }
+                    KeyCode::Char('o') => {
+                        self.open_file_outline();
+                        return Vec::new();
+                    }
+                    KeyCode::Char('l') => {
+                        self.open_file_links();
+                        return Vec::new();
+                    }
+                    KeyCode::Backspace | KeyCode::Char('b') => {
+                        if let Some(doc) = self.file_mut(fid) {
+                            doc.pop_jump();
+                        }
+                        return Vec::new();
+                    }
+                    _ => {}
+                }
+            }
             if let Some(doc) = self.file_mut(fid) {
                 doc.key(key);
             }
@@ -1375,6 +1640,28 @@ impl App {
             KeyCode::Char(digit @ '1'..='9') => self.switch_entry(digit as usize - '1' as usize),
             KeyCode::Char('h') | KeyCode::Left => self.step(false),
             KeyCode::Char('l') | KeyCode::Right => self.step(true),
+            KeyCode::Char('m') if self.active_file.is_some() => {
+                self.hint = None;
+                let items = self
+                    .focused_file()
+                    .map(|doc| markdown::diagrams(&doc.text))
+                    .unwrap_or_default();
+                if items.is_empty() {
+                    self.hint = Some("当前文档没有图表".into());
+                } else {
+                    let index = items.len() - 1;
+                    let mut pager = Pager::new(
+                        "图表",
+                        PagerSource::Diagrams {
+                            items,
+                            index,
+                            source: false,
+                        },
+                    );
+                    pager.scroll = 0;
+                    self.popups.push(Popup::Pager(pager));
+                }
+            }
             _ if self.active_file.is_some() => {}
             KeyCode::Char('e') => {
                 return vec![(id, Effect::Edit(self.tabs[self.active].editor.expanded()))];
@@ -1382,18 +1669,21 @@ impl App {
             KeyCode::Char('z') => self.tabs[self.active].editor.cycle_height(),
             KeyCode::Char('m') => {
                 self.hint = None;
-                let items: Vec<_> = self
-                    .cells
-                    .iter()
-                    .filter_map(|cell| match cell {
-                        super::cell::Cell::Assistant { text, .. } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .chain([self.tail()])
-                    .flat_map(markdown::diagrams)
-                    .collect();
+                let items: Vec<_> = if let Some(doc) = self.focused_file() {
+                    markdown::diagrams(&doc.text)
+                } else {
+                    self.cells
+                        .iter()
+                        .filter_map(|cell| match cell {
+                            super::cell::Cell::Assistant { text, .. } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .chain([self.tail()])
+                        .flat_map(markdown::diagrams)
+                        .collect()
+                };
                 if items.is_empty() {
-                    self.hint = Some("当前会话没有图表".into());
+                    self.hint = Some("当前没有图表".into());
                 } else {
                     let index = items.len() - 1;
                     let mut pager = Pager::new(

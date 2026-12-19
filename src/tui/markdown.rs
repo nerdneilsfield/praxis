@@ -586,6 +586,132 @@ pub fn may_have_diagram(text: &str) -> bool {
     text.contains("mermaid") || text.contains("vega")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Heading {
+    pub level: u8,
+    pub anchor: String,
+    pub text: String,
+    pub source_line: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocLink {
+    pub label: String,
+    pub dest: String,
+    pub source_line: usize,
+}
+
+/// Convert heading text into a lowercase anchor slug (preserving Unicode letters/digits).
+pub fn slugify(text: &str) -> String {
+    let mut out = String::new();
+    let mut dash = false;
+    for ch in text.trim().chars().flat_map(char::to_lowercase) {
+        if ch.is_alphanumeric() {
+            out.push(ch);
+            dash = false;
+        } else if (ch.is_whitespace() || ch == '-' || ch == '_') && !out.is_empty() && !dash {
+            out.push('-');
+            dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+fn line_at_byte(text: &str, offset: usize) -> usize {
+    let end = offset.min(text.len());
+    text.as_bytes()[..end]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
+        + 1
+}
+
+/// Extract Markdown headings with 1-based source line numbers and deduplicated anchors.
+pub fn headings(text: &str) -> Vec<Heading> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashMap::<String, usize>::new();
+    let mut current: Option<(u8, usize, String)> = None;
+    for (event, range) in Parser::new_ext(text, Options::all()).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Heading { level, .. }) => {
+                current = Some((level as u8, line_at_byte(text, range.start), String::new()));
+            }
+            Event::Text(s) | Event::Code(s) => {
+                if let Some((_, _, buf)) = &mut current {
+                    buf.push_str(&s);
+                }
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                if let Some((_, _, buf)) = &mut current {
+                    buf.push(' ');
+                }
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                if let Some((level, source_line, raw)) = current.take() {
+                    let text = raw.trim().to_owned();
+                    let base = slugify(&text);
+                    let count = seen.entry(base.clone()).or_insert(0);
+                    let anchor = if *count == 0 {
+                        base
+                    } else {
+                        format!("{base}-{count}")
+                    };
+                    *count += 1;
+                    out.push(Heading {
+                        level,
+                        anchor,
+                        text,
+                        source_line,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Extract Markdown links (`[label](dest)`) with 1-based source line numbers.
+pub fn links(text: &str) -> Vec<DocLink> {
+    let mut out = Vec::new();
+    let mut current: Option<(String, usize, String)> = None;
+    for (event, range) in Parser::new_ext(text, Options::all()).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                current = Some((
+                    dest_url.into_string(),
+                    line_at_byte(text, range.start),
+                    String::new(),
+                ));
+            }
+            Event::Text(s) | Event::Code(s) => {
+                if let Some((_, _, buf)) = &mut current {
+                    buf.push_str(&s);
+                }
+            }
+            Event::End(TagEnd::Link) => {
+                if let Some((dest, source_line, label)) = current.take() {
+                    let label = if label.trim().is_empty() {
+                        dest.clone()
+                    } else {
+                        label.trim().to_owned()
+                    };
+                    out.push(DocLink {
+                        label,
+                        dest,
+                        source_line,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 pub fn diagrams(text: &str) -> Vec<Diagram> {
     if may_have_diagram(text) {
         typeset(text).1

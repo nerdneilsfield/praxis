@@ -1833,11 +1833,28 @@ fn picker_lines(
 
 pub fn fullscreen(app: &mut App, frame: &mut Frame) {
     let area = frame.area();
-    if app.file_peek.is_some() {
+    let file_popup_open = matches!(
+        app.popups.last(),
+        Some(Popup::Picker(p)) if matches!(p.kind, PickerKind::FileOutline | PickerKind::FileLinks)
+    ) || matches!(
+        app.popups.last(),
+        Some(Popup::Pager(p)) if matches!(p.source, PagerSource::Diagrams { .. })
+    );
+    if app.file_peek.is_some() && !file_popup_open {
         let buffer = frame.buffer_mut();
-        if let Some(doc) = app.peek_doc_mut() {
-            super::files::draw_peek(doc, area, buffer);
+        app.pictures.begin_frame();
+        match &mut app.file_peek {
+            Some(super::files::PeekTarget::Existing(id)) => {
+                if let Some(doc) = app.files.iter_mut().find(|d| d.id == *id) {
+                    super::files::draw_peek(doc, Some(&mut app.pictures), area, buffer);
+                }
+            }
+            Some(super::files::PeekTarget::Owned(doc)) => {
+                super::files::draw_peek(doc, Some(&mut app.pictures), area, buffer);
+            }
+            None => {}
         }
+        app.pictures.frame_done();
         return;
     }
     if let Some(image) = app.pictures.preview.clone() {
@@ -1848,7 +1865,11 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
         board(app, area, frame.buffer_mut());
         return;
     }
-    if app.active_file.is_some() || !app.popups.last().is_some_and(Popup::fullscreen) {
+    if app.active_file.is_some() && !file_popup_open {
+        screen(app, area, frame.buffer_mut());
+        return;
+    }
+    if !app.popups.last().is_some_and(Popup::fullscreen) {
         screen(app, area, frame.buffer_mut());
         return;
     }
@@ -3501,15 +3522,17 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
         .collect();
     if let Some(fid) = app.active_file {
         app.layout.todo_heads.clear();
-        if let Some(doc) = app.file_mut(fid) {
-            let body = Rect::new(
-                area.x,
-                area.y + 1,
-                area.width,
-                area.height.saturating_sub(1),
-            );
-            super::files::draw(doc, body, buffer);
+        let body = Rect::new(
+            area.x,
+            area.y + 1,
+            area.width,
+            area.height.saturating_sub(1),
+        );
+        app.pictures.begin_frame();
+        if let Some(doc) = app.files.iter_mut().find(|d| d.id == fid) {
+            super::files::draw(doc, Some(&mut app.pictures), body, buffer);
         }
+        app.pictures.frame_done();
         return;
     }
     let height = area.height.saturating_sub(1 + below);
@@ -3777,7 +3800,7 @@ fn draw_images(
 ) {
     let top = app.timeline.scroll.min(app.timeline.max);
     let pics = &mut app.pictures;
-    pics.regions.clear();
+    pics.begin_frame();
     for &(start, _, ref image, is_rich) in slots {
         let cols = body.width.saturating_sub(5);
         let size = if is_rich {

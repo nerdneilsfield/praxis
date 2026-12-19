@@ -1,6 +1,11 @@
 //! Open workspace files shown alongside conversation tabs.
 
-use super::theme;
+use super::{
+    markdown,
+    pictures::{Pictures, RichRequest},
+    theme,
+};
+use crate::images::ImageRef;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     buffer::Buffer,
@@ -48,8 +53,87 @@ pub enum FileState {
     Error(String),
 }
 
+/// How a file tab renders its contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    Source,
+    Preview,
+}
+
+pub fn is_markdown(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".markdown") || lower.ends_with(".mdx")
+}
+
+pub fn default_mode(path: &str) -> ViewMode {
+    if is_markdown(path) {
+        ViewMode::Preview
+    } else {
+        ViewMode::Source
+    }
+}
+
+/// Resolve a link target relative to a workspace-relative markdown file path.
+/// Returns `None` for external URLs (`scheme://` or `mailto:`).
+/// Otherwise returns `(relative_path, anchor)` while preserving `..` escapes for daemon rejection.
+pub fn resolve_relative_link(
+    base_path: &str,
+    dest: &str,
+) -> Option<(Option<String>, Option<String>)> {
+    let trimmed = dest.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("://")
+        || trimmed.starts_with("mailto:")
+        || trimmed.starts_with("data:")
+    {
+        return None;
+    }
+    let (raw_path, anchor) = match trimmed.split_once('#') {
+        Some((p, a)) => (p, (!a.is_empty()).then(|| a.to_owned())),
+        None => (trimmed, None),
+    };
+    if raw_path.is_empty() {
+        return Some((None, anchor));
+    }
+    if raw_path.starts_with('/') {
+        return Some((Some(raw_path.to_owned()), anchor));
+    }
+    let base_norm = base_path.replace('\\', "/");
+    let mut parts: Vec<&str> = base_norm
+        .rsplit_once('/')
+        .map_or("", |(dir, _)| dir)
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    let raw_norm = raw_path.replace('\\', "/");
+    for seg in raw_norm.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if let Some(last) = parts.last()
+                    && *last != ".."
+                {
+                    parts.pop();
+                } else {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    Some((Some(parts.join("/")), anchor))
+}
+
+#[derive(Clone)]
+struct PreviewCache {
+    key: (u16, u16, usize, u64, bool),
+    lines: Vec<Line<'static>>,
+    slots: Vec<(usize, ImageRef)>,
+    rich_wanted: Vec<(usize, usize, RichRequest)>,
+}
+
 /// An open workspace text file tab.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FileDoc {
     pub id: u64,
     pub remote: Option<String>,
@@ -63,13 +147,34 @@ pub struct FileDoc {
     pub text: String,
     pub line_count: usize,
     pub state: FileState,
+    pub mode: ViewMode,
     pub scroll: usize,
     pub left: usize,
     pub target_line: Option<usize>,
+    pub pending_anchor: Option<String>,
+    pub jump_stack: Vec<usize>,
+    pub outline: Vec<markdown::Heading>,
+    pub links: Vec<markdown::DocLink>,
     pub origin_session: Option<u64>,
     pub epoch: u64,
+    content_rev: u64,
+    rendered_len: usize,
+    preview_cache: Option<PreviewCache>,
     /// Last rendered body height for page scrolling.
     pub viewport_rows: usize,
+}
+
+impl std::fmt::Debug for FileDoc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileDoc")
+            .field("id", &self.id)
+            .field("path", &self.path)
+            .field("artifact_id", &self.artifact_id)
+            .field("mode", &self.mode)
+            .field("state", &self.state)
+            .field("scroll", &self.scroll)
+            .finish()
+    }
 }
 
 impl FileDoc {
@@ -82,6 +187,7 @@ impl FileDoc {
         origin_session: Option<u64>,
     ) -> Self {
         let title = basename(&path);
+        let mode = default_mode(&path);
         Self {
             id,
             remote,
@@ -93,11 +199,19 @@ impl FileDoc {
             text: String::new(),
             line_count: 0,
             state: FileState::Loading,
+            mode,
             scroll: 0,
             left: 0,
             target_line,
+            pending_anchor: None,
+            jump_stack: Vec::new(),
+            outline: Vec::new(),
+            links: Vec::new(),
             origin_session,
             epoch: 1,
+            content_rev: 0,
+            rendered_len: 0,
+            preview_cache: None,
             viewport_rows: 20,
         }
     }
@@ -140,18 +254,29 @@ impl FileDoc {
             self.path = name;
         }
         self.revision = sha256;
-        match std::str::from_utf8(bytes) {
-            Ok(text) => {
+        let decoded = match std::str::from_utf8(bytes) {
+            Ok(text) => Some(text),
+            // A capped read can split a trailing multi-byte UTF-8 character.
+            Err(err) if truncated && err.error_len().is_none() => {
+                std::str::from_utf8(&bytes[..err.valid_up_to()]).ok()
+            }
+            Err(_) => None,
+        };
+        match decoded {
+            Some(text) => {
                 self.text = if truncated {
                     format!("{text}\n… 预览已截断（归档只读）")
                 } else {
                     text.to_owned()
                 };
                 self.line_count = count_lines(&self.text);
+                self.content_rev += 1;
+                self.preview_cache = None;
+                self.refresh_markdown_index();
                 self.state = FileState::Ready;
                 self.scroll = self.scroll.min(self.max_scroll());
             }
-            Err(_) => {
+            None => {
                 self.text.clear();
                 self.line_count = 0;
                 self.state = FileState::Error("非 UTF-8 归档产物（暂不支持二进制预览）".into());
@@ -167,6 +292,9 @@ impl FileDoc {
             Ok(text) => {
                 self.text = text.to_owned();
                 self.line_count = count_lines(&self.text);
+                self.content_rev += 1;
+                self.preview_cache = None;
+                self.refresh_markdown_index();
                 self.state = FileState::Ready;
                 if let Some(line) = self.target_line.take() {
                     self.jump_to_line(line);
@@ -182,6 +310,68 @@ impl FileDoc {
         }
     }
 
+    fn refresh_markdown_index(&mut self) {
+        if is_markdown(&self.path) {
+            self.outline = markdown::headings(&self.text);
+            self.links = markdown::links(&self.text);
+        } else {
+            self.outline.clear();
+            self.links.clear();
+        }
+    }
+
+    pub fn toggle_mode(&mut self) -> Option<ViewMode> {
+        if !is_markdown(&self.path) {
+            return None;
+        }
+        self.mode = match self.mode {
+            ViewMode::Preview => ViewMode::Source,
+            ViewMode::Source => ViewMode::Preview,
+        };
+        self.preview_cache = None;
+        self.scroll = self.scroll.min(self.max_scroll());
+        Some(self.mode)
+    }
+
+    pub fn jump_to_heading(&mut self, source_line: usize, anchor: Option<String>) {
+        self.jump_stack.push(self.scroll);
+        if self.mode == ViewMode::Preview {
+            if let Some(anchor) = anchor {
+                self.pending_anchor = Some(anchor);
+            } else if let Some(h) = self.outline.iter().find(|h| h.source_line == source_line) {
+                self.pending_anchor = Some(h.anchor.clone());
+            } else {
+                self.jump_to_line(source_line);
+            }
+        } else {
+            self.jump_to_line(source_line);
+        }
+    }
+
+    pub fn jump_to_anchor(&mut self, anchor: &str) -> bool {
+        let slug = markdown::slugify(anchor);
+        let found = self
+            .outline
+            .iter()
+            .find(|h| h.anchor == anchor || h.anchor == slug)
+            .map(|h| (h.source_line, h.anchor.clone()));
+        if let Some((line, canon)) = found {
+            self.jump_to_heading(line, Some(canon));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn pop_jump(&mut self) -> bool {
+        if let Some(prev) = self.jump_stack.pop() {
+            self.scroll = prev.min(self.max_scroll());
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn apply_error(&mut self, message: String) {
         self.state = FileState::Error(message);
     }
@@ -192,7 +382,12 @@ impl FileDoc {
     }
 
     pub fn max_scroll(&self) -> usize {
-        self.line_count.saturating_sub(1)
+        let total = if self.mode == ViewMode::Preview && self.rendered_len > 0 {
+            self.rendered_len
+        } else {
+            self.line_count
+        };
+        total.saturating_sub(1)
     }
 
     pub fn scroll_by(&mut self, delta: isize) {
@@ -427,15 +622,32 @@ pub fn path_at_column(row: &[String], col: usize, workspace_files: &[String]) ->
     Some(token.to_owned())
 }
 
-pub fn draw(doc: &mut FileDoc, area: Rect, buffer: &mut Buffer) {
-    draw_inner(doc, area, buffer, false);
+pub fn draw(doc: &mut FileDoc, pics: Option<&mut Pictures>, area: Rect, buffer: &mut Buffer) {
+    draw_inner(doc, pics, area, buffer, false);
 }
 
-pub fn draw_peek(doc: &mut FileDoc, area: Rect, buffer: &mut Buffer) {
-    draw_inner(doc, area, buffer, true);
+pub fn draw_peek(doc: &mut FileDoc, pics: Option<&mut Pictures>, area: Rect, buffer: &mut Buffer) {
+    draw_inner(doc, pics, area, buffer, true);
 }
 
-fn draw_inner(doc: &mut FileDoc, area: Rect, buffer: &mut Buffer, peek: bool) {
+fn find_heading_row(lines: &[Line<'static>], text: &str) -> Option<usize> {
+    let needle = text.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    lines.iter().position(|line| {
+        let joined: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        joined.trim().contains(needle)
+    })
+}
+
+fn draw_inner(
+    doc: &mut FileDoc,
+    pics: Option<&mut Pictures>,
+    area: Rect,
+    buffer: &mut Buffer,
+    peek: bool,
+) {
     if area.height == 0 || area.width == 0 {
         return;
     }
@@ -458,14 +670,25 @@ fn draw_inner(doc: &mut FileDoc, area: Rect, buffer: &mut Buffer, peek: bool) {
     } else {
         ""
     };
+    let mode_tag = if is_markdown(&doc.path) {
+        if doc.mode == ViewMode::Preview {
+            "预览"
+        } else {
+            "源码"
+        }
+    } else {
+        "源码"
+    };
     let header_text = match &doc.state {
         FileState::Loading => format!("{tag}{} · 正在读取…", doc.path),
         FileState::Ready => format!(
-            "{tag}{} · {} 行 · rev {} · 第 {} 行",
+            "{tag}{} [{mode_tag}] · {} 行 · rev {} · 第 {} 行",
             doc.path,
             doc.line_count,
             rev,
-            doc.scroll.saturating_add(1).min(doc.line_count.max(1))
+            doc.scroll
+                .saturating_add(1)
+                .min(doc.max_scroll().saturating_add(1))
         ),
         FileState::Error(_) => format!("{tag}{} · 读取失败", doc.path),
     };
@@ -481,6 +704,87 @@ fn draw_inner(doc: &mut FileDoc, area: Rect, buffer: &mut Buffer, peek: bool) {
             if body.height > 0 {
                 Paragraph::new(Line::styled(err.clone(), theme::fg(theme::palette().error)))
                     .render(body, buffer);
+            }
+        }
+        FileState::Ready if body.height > 0 && doc.mode == ViewMode::Preview => {
+            let pics_rev = pics.as_deref().map_or(0, |p| p.revision);
+            let width = body.width.max(1);
+            let height = body.height.max(1);
+            let key = (width, height, pics_rev, doc.content_rev, theme::is_light());
+            if doc
+                .preview_cache
+                .as_ref()
+                .is_none_or(|cache| cache.key != key)
+            {
+                let (lines, rich_slots, rich_wanted) =
+                    markdown::render_rich(&doc.text, width, Some(height), pics.as_deref());
+                let slots = rich_slots
+                    .into_iter()
+                    .map(|slot| (slot.line, slot.image))
+                    .collect();
+                doc.rendered_len = lines.len();
+                doc.preview_cache = Some(PreviewCache {
+                    key,
+                    lines,
+                    slots,
+                    rich_wanted,
+                });
+            }
+            if let Some(anchor) = doc.pending_anchor.take()
+                && let Some(cache) = &doc.preview_cache
+                && let Some(heading) = doc.outline.iter().find(|h| h.anchor == anchor)
+                && let Some(row) = find_heading_row(&cache.lines, &heading.text)
+            {
+                doc.scroll = row.min(doc.max_scroll());
+            }
+            doc.scroll = doc.scroll.min(doc.max_scroll());
+            let top = doc.scroll;
+            let bottom = top + usize::from(body.height);
+            if let Some(cache) = &doc.preview_cache {
+                let mut visible: Vec<Line<'static>> = cache
+                    .lines
+                    .iter()
+                    .skip(top)
+                    .take(usize::from(body.height))
+                    .cloned()
+                    .collect();
+                if visible.is_empty() {
+                    visible.push(Line::styled("（空文件）", theme::muted()));
+                }
+                Paragraph::new(visible).render(body, buffer);
+                if let Some(pics) = pics {
+                    let saved_vp = pics.viewport_rows;
+                    pics.viewport_rows = body.height;
+                    for (start, span, req) in &cache.rich_wanted {
+                        if *start < bottom && *start + *span > top {
+                            pics.queue_rich(req.clone());
+                        }
+                    }
+                    let cols = body.width.saturating_sub(3);
+                    for (start, image) in &cache.slots {
+                        let size = pics.inline_rich(image, cols);
+                        let first = (*start).max(top);
+                        let last = (*start + usize::from(size.1)).min(bottom);
+                        if first >= last {
+                            continue;
+                        }
+                        let rect = Rect::new(
+                            body.x + 2,
+                            body.y + (first - top) as u16,
+                            size.0,
+                            (last - first) as u16,
+                        );
+                        pics.draw_pane(
+                            doc.id,
+                            image,
+                            rect,
+                            size,
+                            (0, (first - *start) as u16),
+                            buffer,
+                        );
+                    }
+                    pics.viewport_rows = saved_vp;
+                }
             }
         }
         FileState::Ready => {
@@ -511,14 +815,23 @@ fn draw_inner(doc: &mut FileDoc, area: Rect, buffer: &mut Buffer, peek: bool) {
     }
 
     if area.height >= 2 {
+        let md = is_markdown(&doc.path);
         let hint = if peek {
-            "Enter 固定为标签 · @ 引用 · ↑↓/PgUp/PgDn 滚动 · Esc 关闭"
+            if md {
+                "Enter 固定 · p 预览↔源码 · o 目录 · l 链接 · @ 引用 · Esc 关闭"
+            } else {
+                "Enter 固定为标签 · @ 引用 · ↑↓/PgUp/PgDn 滚动 · Esc 关闭"
+            }
+        } else if md {
+            "Esc 返回 · p/Tab 预览↔源码 · o 目录 · l 链接 · b 返回锚点 · Ctrl+X w 关闭"
         } else {
             "Esc 返回 · ↑↓/j/k/PgUp/PgDn 滚动 · ←→ 横向 · g/G 首尾 · Ctrl+X w 关闭"
         };
         let shown = if hint.width() > usize::from(area.width) {
             if peek {
                 "Enter 固定 · @ 引用 · Esc 关闭"
+            } else if md {
+                "Esc 返回 · p 切模式 · o 目录 · Ctrl+X w 关闭"
             } else {
                 "Esc 返回 · Ctrl+X w 关闭"
             }

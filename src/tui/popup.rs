@@ -766,6 +766,8 @@ pub enum PickerKind {
     Permissions,
     Trust,
     Files,
+    FileOutline,
+    FileLinks,
 }
 
 #[derive(Clone)]
