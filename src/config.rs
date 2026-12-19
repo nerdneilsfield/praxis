@@ -10,7 +10,13 @@ use std::{
     time::Duration,
 };
 #[cfg(feature = "local")]
-use std::{collections::BTreeSet, path::Component, process::Command, sync::LazyLock};
+use std::{
+    collections::BTreeSet,
+    path::Component,
+    process::Command,
+    sync::{Arc, LazyLock, Mutex},
+    time::SystemTime,
+};
 #[cfg(feature = "local")]
 use {
     sha2::{Digest, Sha256},
@@ -1815,6 +1821,65 @@ enum MergeMode {
 }
 
 #[cfg(feature = "local")]
+const CATALOG_CACHE_CAP: usize = 16;
+
+#[cfg(feature = "local")]
+#[derive(Clone, Eq, PartialEq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+#[cfg(feature = "local")]
+impl FileStamp {
+    fn of(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            ino: {
+                use std::os::unix::fs::MetadataExt;
+                meta.ino()
+            },
+        })
+    }
+}
+
+#[cfg(feature = "local")]
+#[derive(Clone, Eq, PartialEq)]
+struct CatalogCacheKey {
+    models_path: PathBuf,
+    state_dir: PathBuf,
+    models_stamp: Option<FileStamp>,
+    cache_stamp: Option<FileStamp>,
+    metadata_stamp: Option<FileStamp>,
+}
+
+#[cfg(feature = "local")]
+impl CatalogCacheKey {
+    fn capture(models_path: &Path, state_dir: &Path) -> Self {
+        Self {
+            models_path: models_path.to_path_buf(),
+            state_dir: state_dir.to_path_buf(),
+            models_stamp: FileStamp::of(models_path),
+            cache_stamp: FileStamp::of(&catalog::path(state_dir)),
+            metadata_stamp: FileStamp::of(&state_dir.join("model-metadata.json")),
+        }
+    }
+}
+
+#[cfg(feature = "local")]
+struct StagedModel {
+    spec: ModelSpec,
+    context_given: bool,
+    reserve_given: bool,
+    user_has_base_url: bool,
+}
+
+#[cfg(feature = "local")]
 impl ModelCatalog {
     /// Add every variable a provider or model of the catalog reads a key or
     /// header from, so child processes see none of them.
@@ -1849,22 +1914,38 @@ impl ModelCatalog {
     }
 
     pub(crate) fn load(path: &Path, state_dir: &Path) -> Result<(Self, bool)> {
+        static LOADED: Mutex<Vec<(CatalogCacheKey, Arc<ModelCatalog>, bool)>> =
+            Mutex::new(Vec::new());
+        let key = CatalogCacheKey::capture(path, state_dir);
+        let hit = {
+            let mut entries = LOADED.lock().unwrap();
+            entries
+                .iter()
+                .position(|(cached, _, _)| cached == &key)
+                .map(|pos| {
+                    let entry = entries.remove(pos);
+                    let out = (Arc::clone(&entry.1), entry.2);
+                    entries.push(entry);
+                    out
+                })
+        };
+        if let Some((catalog, user_models)) = hit {
+            return Ok(((*catalog).clone(), user_models));
+        }
+
         let mut catalog = builtin_catalog().clone();
-        catalog.remote_catalog_path = Some(catalog::path(state_dir));
+        let cache_path = catalog::path(state_dir);
+        catalog.remote_catalog_path = Some(cache_path.clone());
         if let Some(models) = catalog::cached_models(state_dir) {
-            let cache_path = catalog::path(state_dir);
             for (provider_id, provider) in models.providers {
-                let mut next = catalog.clone();
-                let single = ModelsFile {
-                    providers: BTreeMap::from([(provider_id, provider)]),
-                    ..Default::default()
-                };
-                if next
-                    .merge_file(&cache_path, single, MergeMode::Remote)
-                    .is_ok()
-                {
-                    catalog = next;
-                }
+                let mut seen = BTreeSet::new();
+                let _ = catalog.merge_provider(
+                    &cache_path,
+                    provider_id,
+                    provider,
+                    MergeMode::Remote,
+                    &mut seen,
+                );
             }
         }
         let user_models = match fs::read_to_string(path) {
@@ -1875,6 +1956,18 @@ impl ModelCatalog {
         catalog.fill_missing(&metadata::Index::load(state_dir));
         catalog.normalize_oauth_base_urls();
         catalog.config_path = Some(path.with_file_name("config.toml"));
+        let shared = Arc::new(catalog.clone());
+        {
+            let mut entries = LOADED.lock().unwrap();
+            if let Some(pos) = entries.iter().position(|(cached, _, _)| {
+                cached.models_path == key.models_path && cached.state_dir == key.state_dir
+            }) {
+                entries.remove(pos);
+            } else if entries.len() >= CATALOG_CACHE_CAP {
+                entries.remove(0);
+            }
+            entries.push((key, shared, user_models));
+        }
         Ok((catalog, user_models))
     }
 
@@ -1943,241 +2036,245 @@ impl ModelCatalog {
         let mut seen = BTreeSet::new();
         let mut model_count = 0;
         for (provider_id, provider) in file.providers {
-            if provider_id.trim().is_empty() {
-                return Err(format!("{}: provider id must not be empty", path.display()).into());
+            model_count += self.merge_provider(path, provider_id, provider, mode, &mut seen)?;
+        }
+        Ok(model_count)
+    }
+
+    fn merge_provider(
+        &mut self,
+        path: &Path,
+        provider_id: String,
+        provider: ProviderEntry,
+        mode: MergeMode,
+        seen: &mut BTreeSet<String>,
+    ) -> Result<usize> {
+        if provider_id.trim().is_empty() {
+            return Err(format!("{}: provider id must not be empty", path.display()).into());
+        }
+        let provider_name = provider.name;
+        let provider_base_url = provider.base_url;
+        let provider_has_base_url = provider_base_url.is_some();
+        let provider_default_model = provider.default_model;
+        let provider_api = provider.api;
+        let provider_api_key = provider.api_key;
+        let provider_api_key_env = provider.api_key_env;
+        let provider_headers = provider.headers;
+        let existing_provider = self.providers.get(&provider_id);
+        let api_key_env_default = provider_api_key_env.clone().unwrap_or_default();
+        let provider_auth_changed = provider_api_key.is_some() || provider_api_key_env.is_some();
+        let headers = if provider_headers.is_empty() {
+            existing_provider.map(|p| &p.headers)
+        } else {
+            Some(&provider_headers)
+        };
+        let mut staged = Vec::with_capacity(provider.models.len());
+        for entry in provider.models {
+            let id = entry.id.trim();
+            if id.is_empty() {
+                return Err(format!(
+                    "{}: providers.{provider_id} model id must not be empty",
+                    path.display()
+                )
+                .into());
             }
-            let provider_name = provider.name;
-            let provider_base_url = provider.base_url;
-            let provider_has_base_url = provider_base_url.is_some();
-            let provider_default_model = provider.default_model;
-            let provider_api = provider.api;
-            let provider_api_key = provider.api_key;
-            let provider_api_key_env = provider.api_key_env;
-            let provider_headers = provider.headers;
-            let existing_provider = self
-                .providers
-                .get(&provider_id)
-                .cloned()
-                .unwrap_or_default();
-            let api_key_env = provider_api_key_env.clone().unwrap_or_default();
-            for entry in provider.models {
-                let id = entry.id.trim();
-                if id.is_empty() {
-                    return Err(format!(
-                        "{}: providers.{provider_id} model id must not be empty",
+            let key = format!("{provider_id}/{id}");
+            if !seen.insert(key.clone())
+                || (mode == MergeMode::Builtin && self.models.contains_key(&key))
+            {
+                return Err(format!("{}: duplicate model {key:?}", path.display()).into());
+            }
+            let entry_has_base_url = entry.base_url.is_some();
+            let existing = self.models.get(&key);
+            let file_api = (mode != MergeMode::Remote).then_some(entry.api).flatten();
+            let mut api = file_api
+                .or(provider_api)
+                .or_else(|| existing.map(|model| model.api))
+                .ok_or_else(|| {
+                    format!(
+                        "{}: providers.{provider_id}.models.{id}.api is required",
                         path.display()
                     )
-                    .into());
-                }
-                let key = format!("{provider_id}/{id}");
-                if !seen.insert(key.clone())
-                    || (mode == MergeMode::Builtin && self.models.contains_key(&key))
-                {
-                    return Err(format!("{}: duplicate model {key:?}", path.display()).into());
-                }
-                let entry_has_base_url = entry.base_url.is_some();
-                if mode == MergeMode::User {
-                    if entry_has_base_url || provider_has_base_url {
-                        self.user_base_urls.insert(key.clone());
-                    } else {
-                        self.user_base_urls.remove(&key);
-                    }
-                }
-                let existing = self.models.get(&key).cloned();
-                let file_api = (mode != MergeMode::Remote).then_some(entry.api).flatten();
-                let mut api = file_api
-                    .or(provider_api)
-                    .or_else(|| existing.as_ref().map(|model| model.api))
-                    .ok_or_else(|| {
-                        format!(
-                            "{}: providers.{provider_id}.models.{id}.api is required",
-                            path.display()
-                        )
-                    })?;
-                if provider_id == "openai-codex" {
-                    api = ModelApi::OpenaiCodexResponses;
-                } else if api == ModelApi::OpenaiCodexResponses {
-                    return Err(format!(
-                        "{}: providers.{provider_id}.models.{id}.api is only valid for openai-codex",
+                })?;
+            if provider_id == "openai-codex" {
+                api = ModelApi::OpenaiCodexResponses;
+            } else if api == ModelApi::OpenaiCodexResponses {
+                return Err(format!(
+                    "{}: providers.{provider_id}.models.{id}.api is only valid for openai-codex",
+                    path.display()
+                )
+                .into());
+            }
+            let file_base_url = (mode != MergeMode::Remote)
+                .then_some(entry.base_url.clone())
+                .flatten();
+            let base_url = file_base_url
+                .or_else(|| provider_base_url.clone())
+                .or_else(|| existing.and_then(|model| model.base_url.clone()))
+                .ok_or_else(|| {
+                    format!(
+                        "{}: providers.{provider_id}.models.{id}.baseUrl is required",
                         path.display()
                     )
-                    .into());
-                }
-                let file_base_url = (mode != MergeMode::Remote)
-                    .then_some(entry.base_url.clone())
-                    .flatten();
-                let base_url = file_base_url
-                    .or_else(|| provider_base_url.clone())
-                    .or_else(|| existing.as_ref().and_then(|model| model.base_url.clone()))
-                    .ok_or_else(|| {
-                        format!(
-                            "{}: providers.{provider_id}.models.{id}.baseUrl is required",
-                            path.display()
-                        )
-                    })?;
-                let context_window = entry.context_window.unwrap_or_else(|| {
-                    existing
-                        .as_ref()
-                        .map_or(DEFAULT_CONTEXT_WINDOW, |model| model.context_window)
-                });
-                let fallback_reserve = existing
-                    .as_ref()
-                    .map_or(DEFAULT_RESERVE_OUTPUT_TOKENS, |model| {
-                        model.reserve_output_tokens
-                    });
-                let requested_reserve = match (mode, entry.max_tokens) {
-                    (MergeMode::User, Some(max)) => max,
-                    (_, Some(max)) => catalog_reserve(max, context_window),
-                    (_, None) => fallback_reserve,
-                };
-                let reserve_output_tokens =
-                    if mode == MergeMode::Remote && requested_reserve >= context_window {
-                        fallback_reserve.min(context_window / 2)
-                    } else {
-                        requested_reserve
-                    };
-                if context_window == 0 || reserve_output_tokens >= context_window {
-                    if mode == MergeMode::Remote {
-                        continue;
-                    }
-                    return Err(format!(
-                        "{}: providers.{provider_id}.models.{id}.contextWindow must be positive \
-                         and greater than maxTokens",
-                        path.display()
-                    )
-                    .into());
-                }
-                let requested_pricing = ModelPrices {
-                    input: entry
-                        .cost
-                        .input
-                        .or_else(|| existing.as_ref().and_then(|model| model.pricing.input)),
-                    cache_write: entry.cost.cache_write.or_else(|| {
-                        existing
-                            .as_ref()
-                            .and_then(|model| model.pricing.cache_write)
-                    }),
-                    cached_input: entry.cost.cache_read.or_else(|| {
-                        existing
-                            .as_ref()
-                            .and_then(|model| model.pricing.cached_input)
-                    }),
-                    output: entry
-                        .cost
-                        .output
-                        .or_else(|| existing.as_ref().and_then(|model| model.pricing.output)),
-                };
-                let pricing = match prices(requested_pricing) {
-                    Ok(pricing) => pricing,
-                    Err(_) if mode == MergeMode::Remote => {
-                        existing.as_ref().map_or_default(|model| model.pricing)
-                    }
-                    Err(error) => {
-                        return Err(format!(
-                            "{}: providers.{provider_id}.models.{id}.cost: {error}",
-                            path.display()
-                        )
-                        .into());
-                    }
-                };
-                let provider_auth_changed =
-                    provider_api_key.is_some() || provider_api_key_env.is_some();
-                let api_key_env = if provider_auth_changed {
-                    api_key_env.clone()
+                })?;
+            let context_window = entry.context_window.unwrap_or_else(|| {
+                existing.map_or(DEFAULT_CONTEXT_WINDOW, |model| model.context_window)
+            });
+            let fallback_reserve = existing.map_or(DEFAULT_RESERVE_OUTPUT_TOKENS, |model| {
+                model.reserve_output_tokens
+            });
+            let requested_reserve = match (mode, entry.max_tokens) {
+                (MergeMode::User, Some(max)) => max,
+                (_, Some(max)) => catalog_reserve(max, context_window),
+                (_, None) => fallback_reserve,
+            };
+            let reserve_output_tokens =
+                if mode == MergeMode::Remote && requested_reserve >= context_window {
+                    fallback_reserve.min(context_window / 2)
                 } else {
-                    existing
-                        .as_ref()
-                        .map_or_else(|| api_key_env.clone(), |model| model.api_key_env.clone())
+                    requested_reserve
                 };
-                let headers = if provider_headers.is_empty() {
-                    &existing_provider.headers
-                } else {
-                    &provider_headers
-                };
-                let mut env_references = BTreeSet::new();
-                if !api_key_env.is_empty() {
-                    env_references.insert(api_key_env.clone());
+            if context_window == 0 || reserve_output_tokens >= context_window {
+                if mode == MergeMode::Remote {
+                    continue;
                 }
-                if let Some(api_key) = provider_api_key
-                    .as_ref()
-                    .or(existing_provider.api_key.as_ref())
-                {
-                    collect_env_references(api_key, &mut env_references);
+                return Err(format!(
+                    "{}: providers.{provider_id}.models.{id}.contextWindow must be positive \
+                     and greater than maxTokens",
+                    path.display()
+                )
+                .into());
+            }
+            let requested_pricing = ModelPrices {
+                input: entry
+                    .cost
+                    .input
+                    .or_else(|| existing.and_then(|model| model.pricing.input)),
+                cache_write: entry
+                    .cost
+                    .cache_write
+                    .or_else(|| existing.and_then(|model| model.pricing.cache_write)),
+                cached_input: entry
+                    .cost
+                    .cache_read
+                    .or_else(|| existing.and_then(|model| model.pricing.cached_input)),
+                output: entry
+                    .cost
+                    .output
+                    .or_else(|| existing.and_then(|model| model.pricing.output)),
+            };
+            let pricing = match prices(requested_pricing) {
+                Ok(pricing) => pricing,
+                Err(_) if mode == MergeMode::Remote => {
+                    existing.map_or_default(|model| model.pricing)
                 }
+                Err(error) => {
+                    return Err(format!(
+                        "{}: providers.{provider_id}.models.{id}.cost: {error}",
+                        path.display()
+                    )
+                    .into());
+                }
+            };
+            let api_key_env = if provider_auth_changed {
+                api_key_env_default.clone()
+            } else {
+                existing.map_or_else(
+                    || api_key_env_default.clone(),
+                    |model| model.api_key_env.clone(),
+                )
+            };
+            let mut env_references = BTreeSet::new();
+            if !api_key_env.is_empty() {
+                env_references.insert(api_key_env.clone());
+            }
+            if let Some(api_key) = provider_api_key
+                .as_ref()
+                .or_else(|| existing_provider.and_then(|p| p.api_key.as_ref()))
+            {
+                collect_env_references(api_key, &mut env_references);
+            }
+            if let Some(headers) = headers {
                 for value in headers.values() {
                     collect_env_references(value, &mut env_references);
                 }
-                let env_references = env_references.into_iter().collect::<Vec<_>>();
-                if mode == MergeMode::Remote {
-                    self.remote_models.insert(key.clone());
-                } else if mode == MergeMode::User {
-                    self.remote_models.remove(&key);
-                }
-                for (set, given) in [
-                    (&mut self.unset_context, entry.context_window.is_some()),
-                    (&mut self.unset_reserve, entry.max_tokens.is_some()),
-                ] {
-                    if given {
-                        set.remove(&key);
-                    } else if existing.is_none() {
-                        set.insert(key.clone());
-                    }
-                }
-                self.models.insert(
-                    key.clone(),
-                    ModelSpec {
-                        key,
-                        id: id.to_owned(),
-                        provider: Some(provider_id.clone()),
-                        display_name: entry.name.or_else(|| {
-                            existing
-                                .as_ref()
-                                .and_then(|model| model.display_name.clone())
-                        }),
-                        api,
-                        base_url: Some(base_url),
-                        api_key_env,
-                        api_key_env_explicit: false,
-                        env_references,
-                        context_window,
-                        reserve_output_tokens,
-                        pricing,
-                    },
-                );
-                model_count += 1;
             }
-            if mode == MergeMode::User
-                && let Some(url) = &provider_base_url
-            {
-                // A provider the user points elsewhere takes the models it did not list
-                // along, so a built-in model never sends the user's key to the built-in host.
-                for spec in self.models.values_mut().filter(|spec| {
-                    spec.provider.as_deref() == Some(provider_id.as_str())
-                        && !seen.contains(&spec.key)
-                }) {
-                    spec.base_url = Some(url.clone());
-                    self.user_base_urls.insert(spec.key.clone());
-                }
-            }
-            let existing = self
-                .providers
-                .remove(&provider_id)
-                .unwrap_or(existing_provider);
-            self.providers.insert(
-                provider_id,
-                CatalogProvider {
-                    name: provider_name.or(existing.name),
-                    base_url: provider_base_url.or(existing.base_url),
-                    default_model: provider_default_model.or(existing.default_model),
-                    api_key: provider_api_key.or(existing.api_key),
-                    headers: if provider_headers.is_empty() {
-                        existing.headers
-                    } else {
-                        provider_headers
-                    },
+            let env_references = env_references.into_iter().collect::<Vec<_>>();
+            staged.push(StagedModel {
+                spec: ModelSpec {
+                    key,
+                    id: id.to_owned(),
+                    provider: Some(provider_id.clone()),
+                    display_name: entry
+                        .name
+                        .or_else(|| existing.and_then(|model| model.display_name.clone())),
+                    api,
+                    base_url: Some(base_url),
+                    api_key_env,
+                    api_key_env_explicit: false,
+                    env_references,
+                    context_window,
+                    reserve_output_tokens,
+                    pricing,
                 },
-            );
+                context_given: entry.context_window.is_some(),
+                reserve_given: entry.max_tokens.is_some(),
+                user_has_base_url: entry_has_base_url || provider_has_base_url,
+            });
         }
+        let model_count = staged.len();
+        for item in staged {
+            let key = &item.spec.key;
+            if mode == MergeMode::Remote {
+                self.remote_models.insert(key.clone());
+            } else if mode == MergeMode::User {
+                self.remote_models.remove(key);
+                if item.user_has_base_url {
+                    self.user_base_urls.insert(key.clone());
+                } else {
+                    self.user_base_urls.remove(key);
+                }
+            }
+            let existed = self.models.contains_key(key);
+            for (set, given) in [
+                (&mut self.unset_context, item.context_given),
+                (&mut self.unset_reserve, item.reserve_given),
+            ] {
+                if given {
+                    set.remove(key);
+                } else if !existed {
+                    set.insert(key.clone());
+                }
+            }
+            self.models.insert(item.spec.key.clone(), item.spec);
+        }
+        if mode == MergeMode::User
+            && let Some(url) = &provider_base_url
+        {
+            // A provider the user points elsewhere takes the models it did not list
+            // along, so a built-in model never sends the user's key to the built-in host.
+            for spec in self.models.values_mut().filter(|spec| {
+                spec.provider.as_deref() == Some(provider_id.as_str()) && !seen.contains(&spec.key)
+            }) {
+                spec.base_url = Some(url.clone());
+                self.user_base_urls.insert(spec.key.clone());
+            }
+        }
+        let existing = self.providers.remove(&provider_id).unwrap_or_default();
+        self.providers.insert(
+            provider_id,
+            CatalogProvider {
+                name: provider_name.or(existing.name),
+                base_url: provider_base_url.or(existing.base_url),
+                default_model: provider_default_model.or(existing.default_model),
+                api_key: provider_api_key.or(existing.api_key),
+                headers: if provider_headers.is_empty() {
+                    existing.headers
+                } else {
+                    provider_headers
+                },
+            },
+        );
         Ok(model_count)
     }
 
@@ -2513,16 +2610,19 @@ fn builtin_catalog() -> &'static ModelCatalog {
 /// Provider ids in the order `builtin-models.json` lists them. The catalog
 /// keeps them sorted by id, but the default model follows the file order.
 #[cfg(feature = "local")]
-fn builtin_provider_order() -> Vec<String> {
-    #[derive(Deserialize)]
-    struct File {
-        providers: indexmap::IndexMap<String, serde::de::IgnoredAny>,
-    }
-    serde_json::from_str::<File>(BUILTIN_MODELS)
-        .expect("builtin-models.json was validated when the catalog loaded")
-        .providers
-        .into_keys()
-        .collect()
+fn builtin_provider_order() -> &'static [String] {
+    static ORDER: LazyLock<Vec<String>> = LazyLock::new(|| {
+        #[derive(Deserialize)]
+        struct File {
+            providers: indexmap::IndexMap<String, serde::de::IgnoredAny>,
+        }
+        serde_json::from_str::<File>(BUILTIN_MODELS)
+            .expect("builtin-models.json was validated when the catalog loaded")
+            .providers
+            .into_keys()
+            .collect()
+    });
+    &ORDER
 }
 
 #[cfg(feature = "local")]

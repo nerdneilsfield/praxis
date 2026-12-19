@@ -12,6 +12,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     env, fs, io,
     path::{Path, PathBuf},
+    sync::LazyLock,
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -174,33 +175,48 @@ pub(super) fn add_accounts(file: &mut ModelsFile) {
     }
 }
 
+fn builtin_templates() -> &'static HashMap<&'static str, (ModelApi, &'static str)> {
+    static TEMPLATES: LazyLock<HashMap<&'static str, (ModelApi, &'static str)>> =
+        LazyLock::new(|| {
+            let mut templates = HashMap::new();
+            for model in builtin_catalog().models.values() {
+                if let Some(provider) = model.provider.as_deref() {
+                    templates
+                        .entry(provider)
+                        .or_insert((model.api, model.api_key_env.as_str()));
+                }
+            }
+            templates
+        });
+    &TEMPLATES
+}
+
 pub(super) fn cached_models(state_dir: &Path) -> Option<ModelsFile> {
     let cache = read_cache(state_dir);
+    let templates = builtin_templates();
+    let providers = &builtin_catalog().providers;
     let mut file = ModelsFile::default();
     for (provider_id, cached) in cache.providers {
-        let Some(provider) = builtin_catalog().providers.get(&provider_id) else {
+        if cached.models.is_empty() {
+            continue;
+        }
+        let Some(provider) = providers.get(&provider_id) else {
             continue;
         };
-        let template = builtin_catalog()
-            .models
-            .values()
-            .find(|model| model.provider.as_deref() == Some(provider_id.as_str()));
-        let models = cached.models;
-        if !models.is_empty() {
-            file.providers.insert(
-                provider_id,
-                ProviderEntry {
-                    name: provider.name.clone(),
-                    base_url: provider.base_url.clone(),
-                    default_model: provider.default_model.clone(),
-                    api: template.map(|model| model.api),
-                    api_key: None,
-                    api_key_env: template.map(|model| model.api_key_env.clone()),
-                    headers: provider.headers.clone(),
-                    models,
-                },
-            );
-        }
+        let template = templates.get(provider_id.as_str()).copied();
+        file.providers.insert(
+            provider_id,
+            ProviderEntry {
+                name: provider.name.clone(),
+                base_url: provider.base_url.clone(),
+                default_model: provider.default_model.clone(),
+                api: template.map(|(api, _)| api),
+                api_key: None,
+                api_key_env: template.map(|(_, env)| env.to_owned()),
+                headers: provider.headers.clone(),
+                models: cached.models,
+            },
+        );
     }
     add_accounts(&mut file);
     Some(file)
@@ -244,42 +260,51 @@ async fn refresh_provider(
     Some(next)
 }
 
-async fn refresh_from(
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn stale_providers(cache: &Cache, force: bool, now: u64) -> Vec<&'static String> {
+    builtin_catalog()
+        .providers
+        .keys()
+        .filter(|id| !ACCOUNTS.iter().any(|a| a.0 == id.as_str()))
+        .filter(|id| {
+            force
+                || now.saturating_sub(cache.providers.get(*id).map_or(0, |p| p.checked_at))
+                    >= REFRESH_INTERVAL_MS
+        })
+        .collect()
+}
+
+async fn refresh_with_cache(
     state_dir: &Path,
-    force: bool,
+    mut cache: Cache,
+    checked_at: u64,
+    stale: Vec<&'static String>,
     pi_base_url: &str,
     cline_base_url: &str,
 ) -> Result<bool> {
     let client = reqwest::Client::builder()
         .timeout(ATTEMPT_TIMEOUT)
         .build()?;
-    let mut cache = read_cache(state_dir);
-    let checked_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-    let requests = builtin_catalog()
-        .providers
-        .keys()
-        .filter(|id| !ACCOUNTS.iter().any(|a| a.0 == id.as_str()))
-        .map(|provider_id| {
-            let cached = cache
-                .providers
-                .get(provider_id)
-                .cloned()
-                .unwrap_or_default();
-            let client = client.clone();
-            async move {
-                if !force && checked_at.saturating_sub(cached.checked_at) < REFRESH_INTERVAL_MS {
-                    return None;
-                }
-                let mut provider =
-                    refresh_provider(&client, pi_base_url, cline_base_url, provider_id, cached)
-                        .await?;
-                provider.checked_at = checked_at;
-                Some((provider_id.clone(), provider))
-            }
-        });
+    let requests = stale.into_iter().map(|provider_id| {
+        let cached = cache
+            .providers
+            .get(provider_id)
+            .cloned()
+            .unwrap_or_default();
+        let client = client.clone();
+        async move {
+            let mut provider =
+                refresh_provider(&client, pi_base_url, cline_base_url, provider_id, cached).await?;
+            provider.checked_at = checked_at;
+            Some((provider_id.clone(), provider))
+        }
+    });
     let mut updated = false;
     for (provider_id, provider) in futures_util::future::join_all(requests)
         .await
@@ -295,11 +320,48 @@ async fn refresh_from(
     Ok(updated)
 }
 
+#[cfg(test)]
+async fn refresh_from(
+    state_dir: &Path,
+    force: bool,
+    pi_base_url: &str,
+    cline_base_url: &str,
+) -> Result<bool> {
+    let cache = read_cache(state_dir);
+    let checked_at = now_ms();
+    let stale = stale_providers(&cache, force, checked_at);
+    if stale.is_empty() {
+        return Ok(false);
+    }
+    refresh_with_cache(
+        state_dir,
+        cache,
+        checked_at,
+        stale,
+        pi_base_url,
+        cline_base_url,
+    )
+    .await
+}
+
 pub(crate) fn refresh(state_dir: &Path, force: bool) -> Result<bool> {
+    let cache = read_cache(state_dir);
+    let checked_at = now_ms();
+    let stale = stale_providers(&cache, force, checked_at);
+    if stale.is_empty() {
+        return Ok(false);
+    }
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(refresh_from(state_dir, force, BASE_URL, CLINE_BASE_URL))
+        .block_on(refresh_with_cache(
+            state_dir,
+            cache,
+            checked_at,
+            stale,
+            BASE_URL,
+            CLINE_BASE_URL,
+        ))
 }
 
 pub(crate) fn refresh_background(state_dir: PathBuf) {
