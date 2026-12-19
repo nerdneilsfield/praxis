@@ -89,6 +89,7 @@ For work that must outlive the current turn, use `praxis.jobs.start(command, *, 
 - `await praxis.ui.form(title, fields, *, header=None)` reuses `user.ask` for `fields` (`name`, `label`, `type` in `"text" | "number" | "select"`, optional `required`/`options`/`default`). Returns a `dict` keyed by `name`; invalid field values return an error without consuming the decision.
 - `await praxis.ui.table(columns, rows, *, title=None)` emits a display-only `ui_table` event without waiting for user input.
 - `await praxis.ui.panel(title, *, body="", actions=(), key=None)` creates a persistent `Panel` (`ui_panel` event, `revision = 1`); `await panel.update(title=None, body=None, actions=None)` preserves omitted fields and increments `revision`. Action entries carry stable `name`, display `label`, and optional `kind` (`"view" | "answer" | "action"`).
+- `await praxis.ui.open_file(path, mode="preview", line=None)` emits a display-only `ui_open_file` notice (`mode` in `"preview" | "source" | "table"`) in the owning session timeline. It does not steal focus or grant extra file permissions.
 
 ```python
 import asyncio

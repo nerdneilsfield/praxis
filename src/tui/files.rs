@@ -1860,10 +1860,48 @@ fn slice_columns(text: &str, left: usize, max_width: usize) -> String {
 
 pub const MAX_INLINE_HANDOFF_BYTES: usize = 2048;
 
+/// Compress contiguous ascending 1-based numbers into ranges (e.g. `[2,3,4,7,9,8]` -> `"2-4,7,9,8"`).
+fn compress_ranges(nums: &[usize]) -> String {
+    let mut parts = Vec::new();
+    let mut i = 0;
+    while i < nums.len() {
+        let start = nums[i];
+        let mut end = start;
+        while i + 1 < nums.len() && nums[i + 1] == end + 1 {
+            end = nums[i + 1];
+            i += 1;
+        }
+        if start == end {
+            parts.push(start.to_string());
+        } else {
+            parts.push(format!("{start}-{end}"));
+        }
+        i += 1;
+    }
+    parts.join(",")
+}
+
+fn slice_chars(line: &str, start_char: usize, end_char: Option<usize>) -> &str {
+    let start_b = line
+        .char_indices()
+        .nth(start_char)
+        .map_or(line.len(), |(b, _)| b);
+    let end_b = match end_char {
+        Some(ec) => line.char_indices().nth(ec).map_or(line.len(), |(b, _)| b),
+        None => line.len(),
+    };
+    if start_b <= end_b {
+        &line[start_b..end_b]
+    } else {
+        ""
+    }
+}
+
 impl FileDoc {
     /// Build a structured F5 citation for the active selection/viewport.
     /// Small selections attach content inline; oversized selections only reference
-    /// saved disk coordinates, and dirty oversized selections refuse to cite stale disk.
+    /// saved disk coordinates within the 2 KiB budget, and dirty oversized selections
+    /// refuse to silently cite stale disk contents.
     pub fn handoff_citation(&self) -> Result<(String, bool), &'static str> {
         let rev_label = if self.is_dirty() {
             format!(
@@ -1894,11 +1932,8 @@ impl FileDoc {
                 return Err("当前无可见记录可引用");
             }
             let (c0, c1) = table.selection_col_range();
-            let row_ids: String = raw_rows
-                .iter()
-                .map(|r| (r + 1).to_string())
-                .collect::<Vec<_>>()
-                .join(",");
+            let one_based: Vec<usize> = raw_rows.iter().map(|r| r + 1).collect();
+            let row_ids = compress_ranges(&one_based);
             let cols_desc: String = (c0..=c1)
                 .map(|c| {
                     let letter = table::col_label(c);
@@ -1913,23 +1948,22 @@ impl FileDoc {
                 .collect::<Vec<_>>()
                 .join(", ");
             let snippet = table.copy_selection_tsv().unwrap_or_default();
-            if snippet.len() <= MAX_INLINE_HANDOFF_BYTES {
-                return Ok((
-                    format!(
-                        "[引用 {path_label} · {rev_label} · 原始记录 [{row_ids}] · 列 {cols_desc}]\n```tsv\n{snippet}\n```"
-                    ),
-                    false,
-                ));
+            let inline = format!(
+                "[引用 {path_label} · {rev_label} · 原始记录 [{row_ids}] · 列 {cols_desc}]\n```tsv\n{snippet}\n```"
+            );
+            if inline.len() <= MAX_INLINE_HANDOFF_BYTES {
+                return Ok((inline, false));
             }
             if self.is_dirty() {
                 return Err("选区超出内联预算且存在未保存修改，请先 Ctrl+S 保存或缩小选区");
             }
-            return Ok((
-                format!(
-                    "[引用 {path_label} · {rev_label} · 原始记录 [{row_ids}] · 列 {cols_desc}（已超出内联预算，请从磁盘按上述记录与列读取）]"
-                ),
-                true,
-            ));
+            let loc_ref = format!(
+                "[引用 {path_label} · {rev_label} · 原始记录 [{row_ids}] · 列 {cols_desc}（已超出内联预算，请从磁盘按上述记录与列读取）]"
+            );
+            if loc_ref.len() > MAX_INLINE_HANDOFF_BYTES {
+                return Err("位置引用超出 2 KiB 预算（非连续记录过多），请缩小选区或导出筛选结果");
+            }
+            return Ok((loc_ref, true));
         }
         if is_image(&self.path) {
             let meta = self
@@ -1939,38 +1973,101 @@ impl FileDoc {
                 .unwrap_or_else(|| "图片".into());
             return Ok((format!("[引用 {path_label} · {rev_label} · {meta}]"), false));
         }
-        let total = self.line_count.max(1);
-        let start = if self.editing {
-            self.editor_cursor().0 + 1
-        } else {
-            self.highlight_line
-                .unwrap_or_else(|| self.scroll.saturating_add(1))
+        if self.mode == ViewMode::Preview
+            && (is_markdown(&self.path)
+                || is_json(&self.path)
+                || is_mermaid(&self.path)
+                || is_svg(&self.path))
+        {
+            return Err("预览行号与源码行号不一一对应，请按 p 切到源码选择准确行范围");
         }
-        .clamp(1, total);
-        let span = self.viewport_rows.clamp(1, 20);
-        let end = (start + span - 1).min(total);
-        let snippet = self
-            .text
-            .lines()
-            .skip(start - 1)
-            .take(end - start + 1)
-            .collect::<Vec<_>>()
-            .join("\n");
-        if snippet.len() <= MAX_INLINE_HANDOFF_BYTES {
-            return Ok((
-                format!("[引用 {path_label} · {rev_label} · L{start}-L{end}]\n```\n{snippet}\n```"),
-                false,
-            ));
+
+        // 1. Real TextArea selection takes precedence over highlight/viewport.
+        let (line_nums, snippet) = if let Some(area) = &self.editor
+            && let Some(((r0, c0), (r1, c1))) = area.selection_range()
+        {
+            let lines = area.lines();
+            let mut nums = Vec::new();
+            let mut parts = Vec::new();
+            let end_r = r1.min(lines.len().saturating_sub(1));
+            for (r, line) in lines.iter().enumerate().take(end_r + 1).skip(r0) {
+                nums.push(r + 1);
+                let slice = if r0 == r1 {
+                    slice_chars(line, c0, Some(c1))
+                } else if r == r0 {
+                    slice_chars(line, c0, None)
+                } else if r == r1 {
+                    slice_chars(line, 0, Some(c1))
+                } else {
+                    line.as_str()
+                };
+                parts.push(slice.to_owned());
+            }
+            (nums, parts.join("\n"))
+        } else if is_log(&self.path) && !self.log_filter.is_empty() {
+            // 2. Filtered log: include ONLY matched visible lines with their true 1-based line numbers.
+            let needle = self.log_filter.to_lowercase();
+            let span = self.viewport_rows.clamp(1, 20);
+            let mut nums = Vec::new();
+            let mut parts = Vec::new();
+            for (idx, line) in self
+                .text
+                .lines()
+                .enumerate()
+                .filter(|(_, l)| l.to_lowercase().contains(&needle))
+                .skip(self.scroll)
+                .take(span)
+            {
+                nums.push(idx + 1);
+                parts.push(line.to_owned());
+            }
+            if nums.is_empty() {
+                return Err("当前日志过滤无可见行可引用");
+            }
+            (nums, parts.join("\n"))
+        } else if let Some(hl) = self.highlight_line {
+            // 3. Explicit single-line highlight never pulls in neighboring lines.
+            let line_no = hl.clamp(1, self.line_count.max(1));
+            let text = self
+                .text
+                .lines()
+                .nth(line_no - 1)
+                .unwrap_or_default()
+                .to_owned();
+            (vec![line_no], text)
+        } else {
+            // 4. Unfiltered Source viewport slice.
+            let total = self.line_count.max(1);
+            let start = self.scroll.saturating_add(1).clamp(1, total);
+            let span = self.viewport_rows.clamp(1, 20);
+            let mut nums = Vec::new();
+            let mut parts = Vec::new();
+            for (off, line) in self.text.lines().skip(start - 1).take(span).enumerate() {
+                nums.push(start + off);
+                parts.push(line.to_owned());
+            }
+            if nums.is_empty() {
+                return Err("当前无文本可引用");
+            }
+            (nums, parts.join("\n"))
+        };
+
+        let range_label = format!("L{}", compress_ranges(&line_nums));
+        let inline =
+            format!("[引用 {path_label} · {rev_label} · {range_label}]\n```\n{snippet}\n```");
+        if inline.len() <= MAX_INLINE_HANDOFF_BYTES {
+            return Ok((inline, false));
         }
         if self.is_dirty() {
             return Err("选区超出内联预算且存在未保存修改，请先 Ctrl+S 保存或缩小选区");
         }
-        Ok((
-            format!(
-                "[引用 {path_label} · {rev_label} · L{start}-L{end}（已超出内联预算，请从磁盘按行号读取）]"
-            ),
-            true,
-        ))
+        let loc_ref = format!(
+            "[引用 {path_label} · {rev_label} · {range_label}（已超出内联预算，请从磁盘按行号读取）]"
+        );
+        if loc_ref.len() > MAX_INLINE_HANDOFF_BYTES {
+            return Err("位置引用超出 2 KiB 预算（非连续行过多），请缩小选区后再引用");
+        }
+        Ok((loc_ref, true))
     }
 }
 

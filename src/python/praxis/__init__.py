@@ -1642,6 +1642,15 @@ class ui:
         )
         return _take(Panel, row)
 
+    @staticmethod
+    async def open_file(path, mode="preview", line=None):
+        """在所属会话时间线插入可点击的文件提示（preview/source/table），不抢焦点、不授额外权限。"""
+        if mode not in ("preview", "source", "table"):
+            raise ValueError("mode must be preview, source or table")
+        if line is not None and (not isinstance(line, int) or isinstance(line, bool) or line < 1):
+            raise ValueError("line must be a positive integer")
+        return await _call("ui.open_file", path=os.fspath(path), mode=mode, line=line)
+
 
 async def sleep(seconds):
     """休息至多 seconds 秒（上限 12 小时），期间不消耗模型 token。

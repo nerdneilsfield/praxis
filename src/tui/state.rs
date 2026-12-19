@@ -954,6 +954,16 @@ impl Tab {
         match event.kind.as_str() {
             "result_published" => self.notice(crate::exec::artifacts::published(payload)),
             "session_notice" => self.notice(crate::exec::notice_text(payload)),
+            "ui_open_file" => {
+                if let Some(path) = payload["path"].as_str().filter(|s| !s.is_empty()) {
+                    let mode = payload["mode"].as_str().unwrap_or("preview");
+                    let suffix = payload["line"]
+                        .as_u64()
+                        .map(|n| format!(":{n}"))
+                        .unwrap_or_default();
+                    self.notice(format!("可点击查看 {path}{suffix} [{mode}]"));
+                }
+            }
             "tool_images" => {
                 if let Ok(images) = serde_json::from_value(payload["images"].clone()) {
                     self.push(Cell::Pictures(images));

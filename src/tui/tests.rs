@@ -10238,10 +10238,11 @@ fn f5a_handoff_citation_btw_draft_and_unsaved_oversized_guard() {
         nreq.base_edit_gen,
         Ok(("notes.md".into(), "nb1".into(), big_line.into_bytes())),
     );
+    app.file_mut(nid).unwrap().toggle_mode(); // switch Markdown from Preview to Source for exact line citation
     let (big_cite, big_ref_only) = app.file(nid).unwrap().handoff_citation().unwrap();
     assert!(big_ref_only);
     assert!(
-        big_cite.contains("notes.md") && big_cite.contains("L1-L1"),
+        big_cite.contains("notes.md") && big_cite.contains("L1"),
         "{big_cite}"
     );
     assert!(!big_cite.contains("xxx"), "oversized text must not inline");
@@ -10366,4 +10367,203 @@ fn f4e_review_fixes_svg_key_image_zoom_and_json_paths() {
             .join("\n")
     };
     assert!(screen.contains("已截断（仅显示前 512 条路径"), "{screen}");
+}
+
+#[test]
+fn f5a_review_fixes_log_filter_preview_guard_selection_snapshot_and_budget() {
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    let t0 = app.id;
+    app.find(t0).unwrap().session = Some("s1".into());
+
+    // 1. P1: Filtered log cites ONLY matched visible lines with true 1-based line numbers.
+    let eff_l = app.open_file("run.log");
+    let (lid, lreq) = match eff_l.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        lid,
+        lreq.epoch,
+        lreq.base_edit_gen,
+        Ok((
+            "run.log".into(),
+            "l1".into(),
+            b"INFO one\nERROR two\nINFO three\nERROR four\n".to_vec(),
+        )),
+    );
+    app.file_mut(lid).unwrap().set_log_filter("ERROR".into());
+    let (log_cite, _) = app.file(lid).unwrap().handoff_citation().unwrap();
+    assert!(log_cite.contains("L2,4"), "{log_cite}");
+    assert!(log_cite.contains("ERROR two"), "{log_cite}");
+    assert!(log_cite.contains("ERROR four"), "{log_cite}");
+    assert!(
+        !log_cite.contains("INFO"),
+        "hidden INFO leaked:\n{log_cite}"
+    );
+
+    // 1b. P1: Markdown Preview refuses to guess source lines.
+    let eff_m = app.open_file("doc.md");
+    let (mid, mreq) = match eff_m.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        mid,
+        mreq.epoch,
+        mreq.base_edit_gen,
+        Ok(("doc.md".into(), "m1".into(), b"# Title\n\nbody\n".to_vec())),
+    );
+    assert_eq!(app.file(mid).unwrap().mode, super::files::ViewMode::Preview);
+    assert!(app.file(mid).unwrap().handoff_citation().is_err());
+
+    // 2. P2: Real TextArea selection kept after Esc cites ONLY the selected text (not 20 lines).
+    let eff_s = app.open_file("src.txt");
+    let (sid, sreq) = match eff_s.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        sid,
+        sreq.epoch,
+        sreq.base_edit_gen,
+        Ok((
+            "src.txt".into(),
+            "s1".into(),
+            b"l1\nhello world\nl3\n".to_vec(),
+        )),
+    );
+    app.file_mut(sid).unwrap().enter_edit().unwrap();
+    app.file_mut(sid)
+        .unwrap()
+        .edit_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.file_mut(sid)
+        .unwrap()
+        .edit_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+    app.file_mut(sid)
+        .unwrap()
+        .edit_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+    app.file_mut(sid)
+        .unwrap()
+        .edit_key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+    app.file_mut(sid).unwrap().exit_edit();
+    let (sel_cite, _) = app.file(sid).unwrap().handoff_citation().unwrap();
+    assert!(sel_cite.contains("L2"), "{sel_cite}");
+    assert!(sel_cite.contains("hel"), "{sel_cite}");
+    assert!(
+        !sel_cite.contains("l1") && !sel_cite.contains("l3"),
+        "{sel_cite}"
+    );
+
+    // 3. P2: External refresh while FileHandoff popup is open invalidates snapshot and refuses stale handoff.
+    let eff_c = app.open_file("snap.csv");
+    let (cid, creq) = match eff_c.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        cid,
+        creq.epoch,
+        creq.base_edit_gen,
+        Ok(("snap.csv".into(), "c1".into(), b"id,v\nold,1\n".to_vec())),
+    );
+    app.key(KeyEvent::new(KeyCode::Char('@'), KeyModifiers::NONE));
+    app.finish_file_read(
+        cid,
+        creq.epoch,
+        creq.base_edit_gen,
+        Ok(("snap.csv".into(), "c2".into(), b"id,v\nnew,2\n".to_vec())),
+    );
+    let _ = app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.find(t0).unwrap().editor.text().is_empty());
+    assert!(
+        app.hint
+            .as_deref()
+            .is_some_and(|h| h.contains("文档内容已更新"))
+    );
+
+    // 4. P2: 100k contiguous CSV rows compress inside 2 KiB; oversized non-continuous list refuses cleanly.
+    let mut big_csv = String::from("id,v\n");
+    for i in 0..100_000 {
+        big_csv.push_str(&format!("r{i},{}\n", i % 2));
+    }
+    let eff_b = app.open_file("big_handoff.csv");
+    let (bid, breq) = match eff_b.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        bid,
+        breq.epoch,
+        breq.base_edit_gen,
+        Ok(("big_handoff.csv".into(), "b1".into(), big_csv.into_bytes())),
+    );
+    {
+        let t = app.file_mut(bid).unwrap().table.as_mut().unwrap();
+        t.anchor = Some((1, 0));
+        t.cursor = (100_000, 0);
+    }
+    let (big_cite, ref_only) = app.file(bid).unwrap().handoff_citation().unwrap();
+    assert!(ref_only);
+    assert!(big_cite.len() <= super::files::MAX_INLINE_HANDOFF_BYTES);
+    assert!(big_cite.contains("[2-100001]"), "{big_cite}");
+
+    // Non-continuous every-other row across 2,000 rows exceeds 2 KiB location budget -> explicit Err.
+    app.file_mut(bid).unwrap().table_set_filter("v=1".into());
+    {
+        let t = app.file_mut(bid).unwrap().table.as_mut().unwrap();
+        t.anchor = Some((t.view_rows[0], 0));
+        t.cursor = (*t.view_rows.last().unwrap(), 0);
+    }
+    assert!(app.file(bid).unwrap().handoff_citation().is_err());
+}
+
+#[test]
+fn f5b_ui_open_file_event_notice_and_no_focus_steal() {
+    let mut app = app();
+    let t0 = app.id;
+    let t1 = app.new_tab(None);
+    app.switch(0);
+    assert_eq!(app.id, t0);
+    assert!(app.active_file.is_none());
+
+    // Background tab receives `ui_open_file`: adds clickable notice without stealing foreground focus.
+    app.find(t1).unwrap().apply(event(
+        1,
+        "t1",
+        "ui_open_file",
+        json!({"path": "docs/plan.md", "mode": "preview", "line": 12}),
+    ));
+    assert_eq!(app.id, t0);
+    assert!(app.active_file.is_none());
+    let notice = app
+        .find(t1)
+        .unwrap()
+        .cells
+        .iter()
+        .find_map(|c| match c {
+            Cell::Notice(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(notice, "可点击查看 docs/plan.md:12 [preview]");
+
+    // Clicking the path resolves `docs/plan.md:12` cleanly.
+    let cells: Vec<String> = notice.chars().map(|ch| ch.to_string()).collect();
+    let hit = super::files::path_at_column(
+        &cells,
+        notice.chars().position(|c| c == 'd').unwrap(),
+        &["docs/plan.md".into()],
+    );
+    assert_eq!(hit.as_deref(), Some("docs/plan.md:12"));
+
+    // Host Request deserializes `ui.open_file` cleanly.
+    let req: crate::host::Request = serde_json::from_value(json!({
+        "op": "ui.open_file",
+        "path": "data.csv",
+        "mode": "table",
+        "line": 3
+    }))
+    .unwrap();
+    assert!(matches!(req, crate::host::Request::UiOpenFile { .. }));
 }

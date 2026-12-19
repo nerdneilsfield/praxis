@@ -205,6 +205,8 @@ pub struct App {
     pub pending_file_action: Option<PendingFileAction>,
     /// Active single-line file prompt (Save-As, Search, or Replace).
     pub file_prompt: Option<FilePrompt>,
+    /// Snapshotted `(doc_id, content_rev, citation, ref_only)` while `PickerKind::FileHandoff` is open.
+    pending_handoff: Option<(u64, u64, String, bool)>,
     /// Sessions the board shows that have no tab. They live while it is open.
     peeks: Vec<Tab>,
     next_id: u64,
@@ -307,6 +309,7 @@ impl App {
             file_modes: HashMap::new(),
             pending_file_action: None,
             file_prompt: None,
+            pending_handoff: None,
             peeks: Vec::new(),
             next_id: 1,
             waiting: Vec::new(),
@@ -616,6 +619,7 @@ impl App {
     }
 
     fn close_file_popups(&mut self) {
+        self.pending_handoff = None;
         self.tabs[self.active].popups.retain(|p| {
             !matches!(
                 p,
@@ -1031,10 +1035,14 @@ impl App {
         let Some(doc) = self.file(fid) else {
             return;
         };
-        if let Err(msg) = doc.handoff_citation() {
-            self.hint = Some(msg.into());
-            return;
-        }
+        let (cite, ref_only) = match doc.handoff_citation() {
+            Ok(pair) => pair,
+            Err(msg) => {
+                self.hint = Some(msg.into());
+                return;
+            }
+        };
+        self.pending_handoff = Some((fid, doc.content_rev, cite, ref_only));
         let rows = vec![
             PickerRow {
                 id: "input".into(),
@@ -1071,19 +1079,20 @@ impl App {
     }
 
     fn handle_file_handoff_pick(&mut self, target: &str) {
+        let Some((snap_id, snap_rev, cite, ref_only)) = self.pending_handoff.take() else {
+            self.hint = Some("交接快照已失效，请重新按 @ 选择选区".into());
+            return;
+        };
         let Some(fid) = self.active_file else {
             return;
         };
         let Some(doc) = self.file(fid) else {
             return;
         };
-        let (cite, ref_only) = match doc.handoff_citation() {
-            Ok(pair) => pair,
-            Err(msg) => {
-                self.hint = Some(msg.into());
-                return;
-            }
-        };
+        if doc.id != snap_id || doc.content_rev != snap_rev {
+            self.hint = Some("文档内容已更新，请重新确认选区后再按 @ 交接".into());
+            return;
+        }
         let append_text = |existing: &str, addition: &str| -> String {
             if existing.is_empty() {
                 addition.to_owned()

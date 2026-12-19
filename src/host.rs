@@ -504,6 +504,14 @@ pub(crate) enum Request {
         #[serde(default)]
         actions: Option<Vec<crate::rpc::types::UiAction>>,
     },
+    #[serde(rename = "ui.open_file")]
+    UiOpenFile {
+        path: String,
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default)]
+        line: Option<usize>,
+    },
     #[serde(rename = "image.show")]
     ImageShow {
         image: crate::rpc::types::ImageInput,

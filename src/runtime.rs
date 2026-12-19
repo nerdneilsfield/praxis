@@ -1088,6 +1088,43 @@ impl Kernels {
                                         body.as_deref(),
                                         actions,
                                     )?,
+                                    Request::UiOpenFile { path, mode, line } => {
+                                        let trimmed = path.trim();
+                                        if trimmed.is_empty()
+                                            || trimmed.contains(['\0', '\n', '\r'])
+                                        {
+                                            return Err(host::failure(
+                                                "invalid",
+                                                "ui.open_file path must be non-empty single-line",
+                                            ));
+                                        }
+                                        let mode = mode
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or("preview");
+                                        if !matches!(mode, "preview" | "source" | "table") {
+                                            return Err(host::failure(
+                                                "invalid",
+                                                "ui.open_file mode must be preview, source or table",
+                                            ));
+                                        }
+                                        if matches!(line, Some(0)) {
+                                            return Err(host::failure(
+                                                "invalid",
+                                                "ui.open_file line must be >= 1",
+                                            ));
+                                        }
+                                        let payload = json!({
+                                            "path": trimmed,
+                                            "mode": mode,
+                                            "line": line,
+                                            "execution_id": history.current_execution(),
+                                            "created_at": crate::schedule::now_millis(),
+                                        });
+                                        history.event("ui_open_file", &payload)?;
+                                        payload
+                                    }
                                     Request::ImageShow { image } => {
                                         let stored=crate::images::store(&history.state,&image)?;
                                         history.event("tool_images",&json!({"images":[stored]}))?;
