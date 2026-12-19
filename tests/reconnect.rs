@@ -1647,13 +1647,29 @@ fn agent_delegate_has_independent_context_and_follows_parent_cancel() -> Result<
     assert_meter_status(&request);
     gateway.respond(final_answer("parent result"))?;
     wait_for_event(&state, &session, &first_turn, "turn_finished")?;
-    let notify_req = gateway.request(Duration::from_secs(10))?;
-    assert!(
-        notify_req["input"].to_string().contains("child result"),
-        "{notify_req}"
+    wait_until_idle(&state, &session)?;
+    // Successful `agent wait` consumes the automatic reminder, so no duplicate turn starts.
+    assert!(matches!(
+        gateway.requests.try_recv(),
+        Err(TryRecvError::Empty)
+    ));
+    let parent_events = session_events(&state, &session)?;
+    assert_eq!(
+        parent_events
+            .iter()
+            .filter(|ev| ev["kind"] == "turn_started")
+            .count(),
+        1,
+        "{parent_events:?}"
     );
-    gateway.respond(final_answer("notify seen"))?;
-    wait_for_event(&state, &session, "t2", "turn_finished")?;
+    assert_eq!(
+        parent_events
+            .iter()
+            .filter(|ev| ev["kind"] == "turn_finished")
+            .count(),
+        1,
+        "{parent_events:?}"
+    );
 
     let second = run_client_prompt_session(
         &home,

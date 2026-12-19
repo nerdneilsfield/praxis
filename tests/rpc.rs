@@ -6320,12 +6320,11 @@ async fn w2_scoped_watches_dedup_notify_cancel_and_restart() -> Result<()> {
     let release_path = workspace.join("release_job");
     gateway.respond(call(
         "start_jobs",
-        format!(
-            "j_skip = await praxis.jobs.start('echo unrelated', name='skip', wake=False)\n\
-             await j_skip.wait(timeout=10)\n\
-             j_watch = await praxis.jobs.start('while [ ! -f release_job ]; do sleep 0.05; done; echo watched-ok', name='watched', wake=False)\n\
-             print('JOB_IDS', j_skip.id, j_watch.id)\n"
-        ),
+        "j_skip = await praxis.jobs.start('echo unrelated', name='skip', wake=False)\n\
+         await j_skip.wait(timeout=10)\n\
+         j_watch = await praxis.jobs.start('while [ ! -f release_job ]; do sleep 0.05; done; echo watched-ok', name='watched', wake=False)\n\
+         print('JOB_IDS', j_skip.id, j_watch.id)\n"
+            .to_owned(),
     ))?;
     let req = gateway.next_request().await?;
     let out: Value = serde_json::from_str(&call_output(&req)?)?;

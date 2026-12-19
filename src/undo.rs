@@ -1040,45 +1040,6 @@ fn read_limited(mut reader: impl Read, limit: usize) -> io::Result<(Vec<u8>, boo
     Ok((data, truncated))
 }
 
-#[cfg(test)]
-mod tests {
-    use std::{fs, path::Path, process::Command};
-
-    #[test]
-    fn check_ignore_handles_output_larger_than_a_pipe() {
-        let root = tempfile::tempdir().unwrap();
-        assert!(
-            Command::new("git")
-                .arg("init")
-                .arg("-q")
-                .current_dir(root.path())
-                .status()
-                .unwrap()
-                .success()
-        );
-        fs::write(root.path().join(".gitignore"), "*.txt\n").unwrap();
-        let paths: Vec<String> = (0..4000)
-            .map(|i| format!("a_directory_name_long_enough_to_fill_pipes/file_{i:05}.txt"))
-            .collect();
-        let ignored = super::ignored_paths(root.path(), paths.iter().map(String::as_str)).unwrap();
-        assert_eq!(ignored.len(), paths.len());
-        assert!(ignored.contains(Path::new(&paths[0])));
-    }
-
-    #[test]
-    fn an_unreadable_file_is_left_out_of_the_snapshot() {
-        use std::os::unix::fs::PermissionsExt;
-        let root = tempfile::tempdir().unwrap();
-        fs::write(root.path().join("kept"), "a").unwrap();
-        let locked = root.path().join("locked");
-        fs::write(&locked, "b").unwrap();
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-        let scan = super::scan(root.path(), &root.path().join("state")).unwrap();
-        assert!(scan.included.contains_key("kept"));
-        assert!(scan.excluded.contains(Path::new("locked")));
-    }
-}
-
 pub(crate) fn peer_diff(state: &Path, id: &str, range: &TurnRange) -> Result<serde_json::Value> {
     let root = crate::history::workspace(state, id)?.ok_or("unknown session")?;
     diff(&History::open(Path::new(&root), state, id, false)?, range)
@@ -1186,4 +1147,43 @@ pub(crate) fn diff(history: &History, range: &TurnRange) -> Result<serde_json::V
         "source": "unknown", "conflicts": blocked, "can_revert": can_revert,
         "files": files, "summaries": summaries
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, path::Path, process::Command};
+
+    #[test]
+    fn check_ignore_handles_output_larger_than_a_pipe() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(
+            Command::new("git")
+                .arg("init")
+                .arg("-q")
+                .current_dir(root.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(root.path().join(".gitignore"), "*.txt\n").unwrap();
+        let paths: Vec<String> = (0..4000)
+            .map(|i| format!("a_directory_name_long_enough_to_fill_pipes/file_{i:05}.txt"))
+            .collect();
+        let ignored = super::ignored_paths(root.path(), paths.iter().map(String::as_str)).unwrap();
+        assert_eq!(ignored.len(), paths.len());
+        assert!(ignored.contains(Path::new(&paths[0])));
+    }
+
+    #[test]
+    fn an_unreadable_file_is_left_out_of_the_snapshot() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("kept"), "a").unwrap();
+        let locked = root.path().join("locked");
+        fs::write(&locked, "b").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let scan = super::scan(root.path(), &root.path().join("state")).unwrap();
+        assert!(scan.included.contains_key("kept"));
+        assert!(scan.excluded.contains(Path::new("locked")));
+    }
 }
