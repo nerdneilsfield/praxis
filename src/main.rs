@@ -887,6 +887,14 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
         .build()?)
 }
 
+/// A lightweight background runtime for RPC clients handed into the TUI loop.
+fn tui_client_runtime() -> Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?)
+}
+
 fn absolutize(path: &Path) -> Result<PathBuf> {
     if path.is_absolute() {
         Ok(path.to_path_buf())
@@ -1296,7 +1304,8 @@ fn cli() -> Result<ExitCode> {
             .config
             .clone()
             .unwrap_or_else(|| state_dir.join("config.toml"));
-        let client = runtime()?.block_on(connect_required_rpc(&target, true))?;
+        let _open_rt = tui_client_runtime()?;
+        let client = _open_rt.block_on(connect_required_rpc(&target, true))?;
         let worker_cfg = WorkerConfig {
             workspace: ws,
             tabs_dir: None,
@@ -1381,7 +1390,7 @@ fn cli() -> Result<ExitCode> {
         // A remote `--config` names a file over there; this one is local.
         let tui =
             praxis::config::Tui::load(global.config.as_deref().filter(|_| !target.is_remote()))?;
-        let rt = runtime()?;
+        let rt = tui_client_runtime()?;
         #[cfg(feature = "local")]
         let state_dir_cli = (!target.is_remote()).then_some(global.state_dir.is_some());
         #[cfg(not(feature = "local"))]
