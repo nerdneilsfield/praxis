@@ -374,6 +374,10 @@ impl Provider for Chat {
         let turn_id = request["turn_id"].as_str().map(str::to_owned);
         // A request with `"stream": false` (compaction) is not the assistant's answer: nothing streams.
         let quiet = request["stream"] == false;
+        let requested_max_output = request["max_output_tokens"]
+            .as_u64()
+            .map(usize::try_from)
+            .transpose()?;
         let (request, tool_choice) = request_from(request)?;
         let Self {
             client,
@@ -483,7 +487,11 @@ impl Provider for Chat {
                     continue;
                 }
                 let route = &routes[cand.route_idx];
-                let mut options = request_options(route.api, route.max_tokens, effort.as_deref())?;
+                let max_tokens = match requested_max_output {
+                    Some(cap) => cap.min(route.max_tokens),
+                    None => route.max_tokens,
+                };
+                let mut options = request_options(route.api, max_tokens, effort.as_deref())?;
                 if let Some(choice) = tool_choice.clone() {
                     options = options.with_tool_choice(choice);
                 }
@@ -2429,5 +2437,13 @@ mod tests {
             remaining_stream_idle(start, start + STREAM_IDLE_TIMEOUT + Duration::from_secs(5)),
             None
         );
+    }
+
+    #[test]
+    fn codex_responses_keeps_max_tokens_unset_even_with_dynamic_budget() {
+        let opts = request_options(ModelApi::OpenaiCodexResponses, 32_768, None).unwrap();
+        assert!(opts.max_tokens.is_none());
+        let openai = request_options(ModelApi::OpenaiCompletions, 85_000, None).unwrap();
+        assert_eq!(openai.max_tokens, Some(85_000));
     }
 }

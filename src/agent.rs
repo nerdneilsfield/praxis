@@ -443,6 +443,13 @@ fn serialize_context<S: serde::Serializer>(
     )
 }
 
+struct MeasuredInput {
+    model_key: String,
+    epoch: i64,
+    estimated_at_send: usize,
+    input_tokens: usize,
+}
+
 /// One conversation in one workspace, opened by a single writer at a time.
 pub struct Session {
     pub(crate) kernels: std::sync::Arc<std::sync::Mutex<runtime::Kernels>>,
@@ -474,6 +481,8 @@ pub struct Session {
     sandbox_noted: i64,
     /// The seq of the newest compaction request of the model already acted on.
     compact_noted: i64,
+    /// Last reliable provider-reported input token count for the active model and epoch.
+    measured: Option<MeasuredInput>,
 }
 
 enum PlannedCall {
@@ -610,6 +619,7 @@ impl Session {
             mode_noted,
             sandbox_noted,
             compact_noted: 0,
+            measured: None,
         })
     }
 
@@ -1643,7 +1653,15 @@ impl Session {
         let turn = &tail.turn;
         let summary = if let Some(model) = model {
             // The summarizer reads the settled part only.
-            let mut input = context_budget::compaction_input(&self.view(settled)?, request);
+            let settled_view = self.view(settled)?;
+            let summary_estimate = context_budget::estimate(&instructions, &tools, &settled_view);
+            let summary_max_output = context_budget::summary_output_budget(
+                self.fixed.model.context_window,
+                self.fixed.model.reserve_output_tokens,
+                summary_estimate,
+                true,
+            );
+            let mut input = context_budget::compaction_input(&settled_view, request);
             // A reply that is not a usable summary goes back to the model with
             // what was wrong, as in a turn.
             let mut attempts = 0usize;
@@ -1653,6 +1671,7 @@ impl Session {
                     "instructions": instructions,
                     "tools": tools,
                     "tool_choice": "none",
+                    "max_output_tokens": summary_max_output,
                     "turn_id": turn,
                     "store": false,
                     "stream": false
@@ -1805,6 +1824,30 @@ impl Session {
             ));
         }
         Ok(view)
+    }
+
+    fn context_epoch(&self) -> Result<i64> {
+        Ok(self.history.db.query_row(
+            "SELECT COALESCE((SELECT seq FROM events WHERE session_id=?1 AND kind IN ('context_fold','context_compact') ORDER BY seq DESC LIMIT 1), 0)",
+            [self.id()],
+            |row| row.get(0),
+        )?)
+    }
+
+    fn input_for_budget(&self, estimated: usize) -> Result<(Option<usize>, usize, bool)> {
+        let epoch = self.context_epoch()?;
+        if let Some(m) = &self.measured
+            && m.model_key == self.fixed.model.key
+            && m.epoch == epoch
+        {
+            let delta = estimated.saturating_sub(m.estimated_at_send);
+            return Ok((
+                Some(m.input_tokens),
+                m.input_tokens.saturating_add(delta),
+                delta > 0,
+            ));
+        }
+        Ok((None, estimated, true))
     }
 
     fn context_budget(&self) -> usize {
@@ -2115,6 +2158,15 @@ impl Session {
             }
             let view = self.request_view(input)?;
             let last_estimate = context_budget::estimate(&instructions, &tools, &view);
+            let send_epoch = self.context_epoch()?;
+            let (_measured_input, budget_input, budget_estimated) =
+                self.input_for_budget(last_estimate)?;
+            let max_output_tokens = context_budget::dynamic_output_budget(
+                self.fixed.model.context_window,
+                self.fixed.model.reserve_output_tokens,
+                budget_input,
+                budget_estimated,
+            );
             let meter = self.meter(last_estimate)?;
             let request_input = self.request_values(&view);
             self.history.mark_seen();
@@ -2124,6 +2176,7 @@ impl Session {
                 "instructions": instructions,
                 "tools": tools,
                 "tool_choice": "auto",
+                "max_output_tokens": max_output_tokens,
                 "turn_id": self.history.turn_id(),
                 "store": false,
                 "stream": true
@@ -2178,6 +2231,19 @@ impl Session {
                 Err(error) => return Err(error),
             };
             self.record_response_usage(&response, "turn", None)?;
+            let same_model = response.model.as_deref().is_none_or(|m| {
+                m == self.fixed.model.key || Some(m) == self.fixed.model.name.as_deref()
+            });
+            if same_model && let Some(usage) = response.usage {
+                self.measured = Some(MeasuredInput {
+                    model_key: self.fixed.model.key.clone(),
+                    epoch: send_epoch,
+                    estimated_at_send: last_estimate,
+                    input_tokens: usize::try_from(usage.input_tokens).unwrap_or(usize::MAX),
+                });
+            } else if !same_model {
+                self.measured = None;
+            }
             self.cancellation.check()?;
             let items = response.output;
             let output_limit = response.output_limit;

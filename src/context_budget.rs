@@ -5,7 +5,10 @@ use crate::{
 };
 use serde_json::{Value, json};
 
+pub const OUTPUT_MIN: usize = 4_096;
+pub const SUMMARY_MAX_OUTPUT_TOKENS: usize = 32_768;
 pub const DEFAULT_MIN_HEADROOM: usize = 16_384;
+const ESTIMATION_HEADROOM_DIVISOR: usize = 20;
 
 /// Automatic compaction threshold computed from the total context window.
 /// Returns `None` when `auto_compact <= 0.0`.
@@ -18,6 +21,43 @@ pub fn auto_compact_threshold(context_window: usize, auto_compact: f64) -> Optio
     let min_headroom = DEFAULT_MIN_HEADROOM.min(context_window / 4);
     let headroom = proportional.max(min_headroom);
     Some(context_window.saturating_sub(headroom))
+}
+
+/// Dynamic max-output budget for one request.
+/// Uses a safety margin when `input_tokens` is estimated rather than measured.
+pub fn dynamic_output_budget(
+    context_window: usize,
+    configured_max_output: usize,
+    input_tokens: usize,
+    estimated: bool,
+) -> usize {
+    if configured_max_output == 0 {
+        return 0;
+    }
+    let provider_headroom = if estimated {
+        input_tokens / ESTIMATION_HEADROOM_DIVISOR
+    } else {
+        0
+    };
+    let available = context_window
+        .saturating_sub(input_tokens)
+        .saturating_sub(provider_headroom);
+    configured_max_output.min(OUTPUT_MIN.max(available))
+}
+
+/// Independent output cap for compaction summary requests (<= 32K or configured max).
+pub fn summary_output_budget(
+    context_window: usize,
+    configured_max_output: usize,
+    input_tokens: usize,
+    estimated: bool,
+) -> usize {
+    let cap = if configured_max_output == 0 {
+        SUMMARY_MAX_OUTPUT_TOKENS
+    } else {
+        configured_max_output.min(SUMMARY_MAX_OUTPUT_TOKENS)
+    };
+    dynamic_output_budget(context_window, cap, input_tokens, estimated)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -173,5 +213,37 @@ mod tests {
         assert_eq!(auto_compact_threshold(2_500, 0.10), Some(1_875));
         assert_eq!(auto_compact_threshold(400_000, 0.0), None);
         assert_eq!(auto_compact_threshold(0, 0.10), Some(0));
+    }
+
+    #[test]
+    fn dynamic_and_summary_output_budgets_shrink_near_window() {
+        assert_eq!(
+            dynamic_output_budget(400_000, 128_000, 100_000, false),
+            128_000
+        );
+        assert_eq!(
+            dynamic_output_budget(400_000, 128_000, 100_000, true),
+            128_000
+        );
+        assert_eq!(
+            dynamic_output_budget(400_000, 128_000, 300_000, false),
+            100_000
+        );
+        assert_eq!(
+            dynamic_output_budget(400_000, 128_000, 300_000, true),
+            85_000
+        );
+        assert_eq!(
+            dynamic_output_budget(400_000, 128_000, 399_000, false),
+            OUTPUT_MIN
+        );
+        assert_eq!(
+            summary_output_budget(400_000, 128_000, 100_000, false),
+            SUMMARY_MAX_OUTPUT_TOKENS
+        );
+        assert_eq!(
+            summary_output_budget(400_000, 16_000, 100_000, false),
+            16_000
+        );
     }
 }
