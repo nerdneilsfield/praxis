@@ -631,16 +631,19 @@ fn diagram_lines(source: &str, width: usize) -> Result<Vec<Line<'static>>, Strin
         .lines()
         .map(|line| Line::raw(line.get(indent..).unwrap_or_default().trim_end().to_owned()))
         .collect();
-    if width < 60 {
+    if width < 50 {
         if let Some(summary) = mermaid_semantic_summary(source) {
             lines.insert(0, Line::styled(summary, theme::muted()));
         }
-        let mut clipped = Vec::with_capacity(lines.len() + 1);
+        let hidden = lines.len().saturating_sub(12);
+        let mut clipped = Vec::with_capacity(lines.len().min(12) + 1);
         let max = width.max(12);
-        for line in lines {
+        let mut truncated_width = false;
+        for line in lines.into_iter().take(12) {
             if line.width() <= max {
                 clipped.push(line);
             } else {
+                truncated_width = true;
                 let mut text = String::new();
                 let mut used = 0;
                 for ch in line.to_string().chars() {
@@ -655,26 +658,35 @@ fn diagram_lines(source: &str, width: usize) -> Result<Vec<Line<'static>>, Strin
                 clipped.push(Line::raw(text));
             }
         }
-        if clipped.len() > 12 {
-            let hidden = clipped.len() - 12;
-            clipped.truncate(12);
+        if hidden > 0 {
             clipped.push(Line::styled(
-                format!("… 其余 {hidden} 行，展开查看完整图").to_string(),
+                format!("… 其余 {hidden} 行，展开查看完整图"),
                 theme::muted(),
             ));
+        } else if truncated_width {
+            clipped.push(Line::styled("… 窄屏截断，Ctrl+X m 展开", theme::muted()));
         }
         lines = clipped;
     }
     Ok(lines)
 }
 
-fn sequence_diagram_lines(source: &str, width: usize) -> Option<Vec<Line<'static>>> {
+fn sequence_diagram_lines<'a>(source: &'a str, width: usize) -> Option<Vec<Line<'static>>> {
     if !source.trim_start().starts_with("sequenceDiagram") {
         return None;
     }
-    let mut participants = Vec::<(String, String)>::new();
-    let mut messages = Vec::<(String, String, String, String)>::new();
-    let mut structure = Vec::<String>::new();
+    enum SeqEntry<'a> {
+        Message {
+            from: &'a str,
+            arrow: &'static str,
+            to: &'a str,
+            body: &'a str,
+        },
+        Structure(&'a str),
+    }
+    let mut participants = Vec::<(&str, &str)>::new();
+    let mut entries = Vec::<SeqEntry<'_>>::new();
+    let mut has_message = false;
     for raw in source.lines().skip(1) {
         let line = raw.trim();
         if line.is_empty() {
@@ -689,8 +701,8 @@ fn sequence_diagram_lines(source: &str, width: usize) -> Option<Vec<Line<'static
                 .map_or((rest.trim(), rest.trim()), |(id, label)| {
                     (id.trim(), label.trim())
                 });
-            if !participants.iter().any(|(known, _)| known == id) {
-                participants.push((id.to_owned(), label.to_owned()));
+            if !participants.iter().any(|(known, _)| *known == id) {
+                participants.push((id, label));
             }
             continue;
         }
@@ -707,16 +719,17 @@ fn sequence_diagram_lines(source: &str, width: usize) -> Option<Vec<Line<'static
                 .map_or((rest.trim(), ""), |(to, body)| (to.trim(), body.trim()));
             if !from.is_empty() && !to.is_empty() {
                 for id in [from, to] {
-                    if !participants.iter().any(|(known, _)| known == id) {
-                        participants.push((id.to_owned(), id.to_owned()));
+                    if !participants.iter().any(|(known, _)| *known == id) {
+                        participants.push((id, id));
                     }
                 }
-                messages.push((
-                    from.to_owned(),
-                    arrow.to_owned(),
-                    to.to_owned(),
-                    body.to_owned(),
-                ));
+                entries.push(SeqEntry::Message {
+                    from,
+                    arrow,
+                    to,
+                    body,
+                });
+                has_message = true;
                 continue;
             }
         }
@@ -725,17 +738,17 @@ fn sequence_diagram_lines(source: &str, width: usize) -> Option<Vec<Line<'static
             Some("loop" | "alt" | "else" | "opt" | "par" | "and" | "critical" | "break" | "end")
         ) || line.starts_with("Note ")
         {
-            structure.push(line.to_owned());
+            entries.push(SeqEntry::Structure(line));
         }
     }
-    if participants.is_empty() || messages.is_empty() {
+    if participants.is_empty() || !has_message {
         return None;
     }
-    let label = |id: &str| -> String {
+    let label = |id: &'a str| -> &'a str {
         participants
             .iter()
-            .find(|(known, _)| known == id)
-            .map_or_else(|| id.to_owned(), |(_, label)| label.clone())
+            .find(|(known, _)| *known == id)
+            .map_or(id, |(_, label)| *label)
     };
     let max_participant = participants
         .iter()
@@ -755,48 +768,52 @@ fn sequence_diagram_lines(source: &str, width: usize) -> Option<Vec<Line<'static
         theme::muted(),
     )];
     let narrow = width < 72;
-    let mut structure_index = 0;
-    for (from, arrow, to, body) in messages {
-        while let Some(item) = structure.get(structure_index) {
-            if item.starts_with("Note ") {
-                lines.push(Line::styled(
-                    fit_sequence(item, width.max(16)),
-                    theme::muted(),
-                ));
-            } else {
-                lines.push(Line::styled(
-                    format!("┄ {}", fit_sequence(item, width.saturating_sub(2).max(8))),
-                    theme::muted(),
-                ));
+    for entry in entries {
+        match entry {
+            SeqEntry::Structure(item) => {
+                if item.starts_with("Note ") {
+                    lines.push(Line::styled(
+                        fit_sequence(item, width.max(16)),
+                        theme::muted(),
+                    ));
+                } else {
+                    lines.push(Line::styled(
+                        format!("┄ {}", fit_sequence(item, width.saturating_sub(2).max(8))),
+                        theme::muted(),
+                    ));
+                }
             }
-            structure_index += 1;
-            if structure_index >= structure.len() {
-                break;
+            SeqEntry::Message {
+                from,
+                arrow,
+                to,
+                body,
+            } => {
+                let from = fit_sequence(label(from), max_participant);
+                let to = fit_sequence(label(to), max_participant);
+                let arrow = match arrow {
+                    "-->>" | "->>" => "──▶",
+                    "--x" | "-x" => "──✕",
+                    "-)" => "──➜",
+                    _ => "──▶",
+                };
+                if narrow {
+                    lines.push(Line::raw(format!("{from} {arrow} {to}")));
+                    if !body.is_empty() {
+                        lines.push(Line::raw(format!(
+                            "  {}",
+                            fit_sequence(body, width.saturating_sub(2).max(8))
+                        )));
+                    }
+                } else {
+                    let middle = format!("{from} {arrow} {to}");
+                    let body_width = width.saturating_sub(middle.width() + 3);
+                    lines.push(Line::raw(format!(
+                        "{middle}  {}",
+                        fit_sequence(body, body_width.max(8))
+                    )));
+                }
             }
-        }
-        let from = fit_sequence(&label(&from), max_participant);
-        let to = fit_sequence(&label(&to), max_participant);
-        let arrow = match arrow.as_str() {
-            "-->>" | "->>" => "──▶",
-            "--x" | "-x" => "──✕",
-            "-)" => "──➜",
-            _ => "──▶",
-        };
-        if narrow {
-            lines.push(Line::raw(format!("{from} {arrow} {to}")));
-            if !body.is_empty() {
-                lines.push(Line::raw(format!(
-                    "  {}",
-                    fit_sequence(&body, width.saturating_sub(2).max(8))
-                )));
-            }
-        } else {
-            let middle = format!("{from} {arrow} {to}");
-            let body_width = width.saturating_sub(middle.width() + 3);
-            lines.push(Line::raw(format!(
-                "{middle}  {}",
-                fit_sequence(&body, body_width.max(8))
-            )));
         }
     }
     Some(lines)
@@ -822,49 +839,9 @@ fn fit_sequence(text: &str, width: usize) -> String {
 
 fn mermaid_semantic_summary(source: &str) -> Option<String> {
     let kind = super::diagram::detect_mermaid(source)?;
-    let kind = format!("{kind:?}");
-    if kind == "Sequence" {
-        let participants = source
-            .lines()
-            .filter_map(|line| {
-                let line = line.trim();
-                let rest = line
-                    .strip_prefix("participant ")
-                    .or_else(|| line.strip_prefix("actor "))?;
-                Some(
-                    rest.split_once(" as ")
-                        .map_or(rest, |(_, label)| label)
-                        .trim(),
-                )
-            })
-            .take(4)
-            .collect::<Vec<_>>();
-        let messages = source
-            .lines()
-            .filter_map(|line| {
-                let line = line.trim();
-                let arrow = line.find("->")?;
-                let message = line[arrow..].split_once(':')?.1.trim();
-                (!message.is_empty()).then_some(message)
-            })
-            .take(2)
-            .collect::<Vec<_>>();
-        if participants.is_empty() && messages.is_empty() {
-            return None;
-        }
-        return Some(format!(
-            "参与者 {}{}",
-            participants.join(" / "),
-            if messages.is_empty() {
-                String::new()
-            } else {
-                format!(" · 消息 {}", messages.join(" / "))
-            }
-        ));
-    }
-    if matches!(kind.as_str(), "Flowchart" | "Graph") {
-        let mut nodes = Vec::new();
-        for line in source.lines() {
+    if matches!(kind, mermaid_text::detect::DiagramKind::Flowchart) {
+        let mut nodes = Vec::with_capacity(5);
+        'lines: for line in source.lines() {
             let mut rest = line;
             while let Some(open) = rest.find(['[', '(', '{']) {
                 let close = match rest.as_bytes()[open] {
@@ -879,15 +856,15 @@ fn mermaid_semantic_summary(source: &str) -> Option<String> {
                 let label = rest[open + 1..open + 1 + end].trim();
                 if !label.is_empty() && !nodes.contains(&label) {
                     nodes.push(label);
+                    if nodes.len() == 5 {
+                        break 'lines;
+                    }
                 }
                 rest = &rest[open + 1 + end + 1..];
             }
         }
         if !nodes.is_empty() {
-            return Some(format!(
-                "节点 {}",
-                nodes.into_iter().take(5).collect::<Vec<_>>().join(" / ")
-            ));
+            return Some(format!("节点 {}", nodes.join(" / ")));
         }
     }
     None
@@ -1615,6 +1592,32 @@ mod tests {
         .collect::<Vec<_>>()
         .join("\n");
         assert!(wide.contains("用户") && wide.contains("Praxis") && wide.contains("消息"));
+    }
+
+    #[test]
+    fn sequence_diagram_keeps_structure_lines_in_source_order() {
+        let lines = super::diagram_lines(
+            "sequenceDiagram\n  participant A\n  participant B\n  A->>B: 第一步\n  loop 重试\n    A->>B: 第二步\n  end\n  A->>B: 第三步",
+            100,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>();
+        let pos = |needle: &str| {
+            lines
+                .iter()
+                .position(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle:?} in {lines:?}"))
+        };
+        let first = pos("第一步");
+        let loop_start = pos("loop 重试");
+        let second = pos("第二步");
+        let loop_end = pos("end");
+        let third = pos("第三步");
+        assert!(first < loop_start, "{lines:?}");
+        assert!(loop_start < second && second < loop_end, "{lines:?}");
+        assert!(loop_end < third, "{lines:?}");
     }
 
     #[test]
