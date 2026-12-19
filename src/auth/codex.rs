@@ -1,8 +1,7 @@
-use super::{Result, StoredCredential, account_id};
+use super::{OAuthHttpClient, Result, StoredCredential, account_id};
 use oauth2::{
     AuthUrl, AuthorizationCode, ClientId, CsrfToken, PkceCodeChallenge, PkceCodeVerifier,
     RedirectUrl, Scope, TokenResponse, TokenUrl, basic::BasicClient,
-    reqwest::Client as OAuthHttpClient,
 };
 use std::{
     net::{Ipv4Addr, TcpListener},
@@ -322,7 +321,7 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let http = OAuthHttpClient::builder().build().unwrap();
+            let http = super::super::oauth_http(super::super::OPENAI_CODEX).unwrap();
             let stored = exchange_code(
                 &http,
                 &format!("{}/token", server.base_url()),

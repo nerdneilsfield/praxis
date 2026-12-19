@@ -9,11 +9,10 @@ use crate::Result;
 use jsonwebtoken::dangerous::insecure_decode_claims;
 #[cfg(feature = "local")]
 use oauth2::{
-    ClientId, DeviceAuthorizationUrl, RefreshToken, Scope, StandardDeviceAuthorizationResponse,
-    TokenResponse, TokenUrl,
+    AsyncHttpClient, ClientId, DeviceAuthorizationUrl, HttpClientError, HttpRequest, HttpResponse,
+    RefreshToken, Scope, StandardDeviceAuthorizationResponse, TokenResponse, TokenUrl,
     basic::{BasicClient, BasicTokenResponse},
     http::{HeaderMap, HeaderValue, header},
-    reqwest::Client as OAuthHttpClient,
 };
 #[cfg(feature = "local")]
 use serde::{Deserialize, Serialize};
@@ -22,8 +21,10 @@ use serde_json::{Map, Value};
 #[cfg(feature = "local")]
 use std::{
     fs,
+    future::Future,
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
+    pin::Pin,
     sync::LazyLock,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -992,13 +993,48 @@ fn account_http() -> Result<reqwest::Client> {
 }
 
 #[cfg(feature = "local")]
+struct OAuthHttpClient {
+    client: reqwest::Client,
+    headers: HeaderMap,
+}
+
+#[cfg(feature = "local")]
+impl<'c> AsyncHttpClient<'c> for OAuthHttpClient {
+    type Error = HttpClientError<reqwest::Error>;
+    type Future =
+        Pin<Box<dyn Future<Output = std::result::Result<HttpResponse, Self::Error>> + Send + 'c>>;
+
+    fn call(&'c self, mut request: HttpRequest) -> Self::Future {
+        Box::pin(async move {
+            for (name, value) in &self.headers {
+                if !request.headers().contains_key(name) {
+                    request.headers_mut().insert(name.clone(), value.clone());
+                }
+            }
+            let response = self
+                .client
+                .execute(request.try_into().map_err(Box::new)?)
+                .await
+                .map_err(Box::new)?;
+            let mut builder = oauth2::http::Response::builder()
+                .status(response.status())
+                .version(response.version());
+            for (name, value) in response.headers() {
+                builder = builder.header(name, value);
+            }
+            builder
+                .body(response.bytes().await.map_err(Box::new)?.to_vec())
+                .map_err(HttpClientError::Http)
+        })
+    }
+}
+
+#[cfg(feature = "local")]
 fn oauth_http(provider: &str) -> Result<OAuthHttpClient> {
-    OAuthHttpClient::builder()
-        .redirect(oauth2::reqwest::redirect::Policy::none())
-        .timeout(AUTH_HTTP_TIMEOUT)
-        .default_headers(oauth_headers(provider))
-        .build()
-        .map_err(|error| format!("could not build OAuth HTTP client: {error}").into())
+    Ok(OAuthHttpClient {
+        client: account_http()?,
+        headers: oauth_headers(provider),
+    })
 }
 
 #[cfg(feature = "local")]
@@ -1058,6 +1094,7 @@ async fn exchange_copilot_token(
     label: &str,
 ) -> Result<StoredCredential> {
     let mut request = http
+        .client
         .get(token_url)
         .bearer_auth(github_token)
         .header(header::ACCEPT, "application/json");
