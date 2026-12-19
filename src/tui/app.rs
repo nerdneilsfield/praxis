@@ -595,11 +595,27 @@ impl App {
         self.leave();
         self.close_board();
         self.peeks.clear();
+        self.close_file_popups();
         let left_file = self.active_file.take().is_some();
         if index < self.tabs.len() && (index != self.active || left_file) {
             self.active = index;
             self.shown();
         }
+    }
+
+    fn close_file_popups(&mut self) {
+        self.tabs[self.active].popups.retain(|p| {
+            !matches!(
+                p,
+                Popup::Picker(picker)
+                    if matches!(
+                        picker.kind,
+                        PickerKind::FileOutline
+                            | PickerKind::FileLinks
+                            | PickerKind::FileCheckboxes
+                    )
+            )
+        });
     }
 
     pub fn switch_entry(&mut self, index: usize) {
@@ -786,6 +802,7 @@ impl App {
         self.close_board();
         self.peeks.clear();
         if self.active_file != Some(id) {
+            self.close_file_popups();
             self.active_file = Some(id);
             if let Some(doc) = self.file_mut(id) {
                 doc.last_check = None;
@@ -816,27 +833,39 @@ impl App {
     }
 
     fn toggle_active_file_mode(&mut self) {
+        let mut parse_err = None;
         let key_and_mode = if let Some(doc) = self.peek_doc_mut() {
-            doc.toggle_mode().map(|m| {
+            let res = doc.toggle_mode().map(|m| {
                 (
                     (doc.remote.clone(), doc.workspace.clone(), doc.path.clone()),
                     m,
                 )
-            })
+            });
+            if res.is_none() {
+                parse_err = doc.table_error.clone();
+            }
+            res
         } else if let Some(fid) = self.active_file
             && let Some(doc) = self.file_mut(fid)
         {
-            doc.toggle_mode().map(|m| {
+            let res = doc.toggle_mode().map(|m| {
                 (
                     (doc.remote.clone(), doc.workspace.clone(), doc.path.clone()),
                     m,
                 )
-            })
+            });
+            if res.is_none() {
+                parse_err = doc.table_error.clone();
+            }
+            res
         } else {
             None
         };
         if let Some((key, mode)) = key_and_mode {
             self.file_modes.insert(key, mode);
+            self.hint = None;
+        } else if let Some(err) = parse_err {
+            self.hint = Some(err);
         }
     }
 
@@ -912,7 +941,9 @@ impl App {
             .map(|(i, cb)| {
                 let mark = if cb.checked { "[x]" } else { "[ ]" };
                 PickerRow {
-                    id: format!("{i}"),
+                    // Bind each entry to `(doc_id, content_rev, index)` so external refreshes
+                    // cannot shift indices and toggle the wrong task.
+                    id: format!("{}:{}:{i}", doc.id, doc.content_rev),
                     search: cb.text.clone(),
                     group: None,
                     line: ratatui::text::Line::raw(format!(
@@ -931,9 +962,22 @@ impl App {
     }
 
     fn handle_file_checkbox_pick(&mut self, id: &str) {
-        let Ok(index) = id.parse::<usize>() else {
+        let mut parts = id.split(':');
+        let (Some(doc_id), Some(expected_rev), Some(index)) = (
+            parts.next().and_then(|s| s.parse::<u64>().ok()),
+            parts.next().and_then(|s| s.parse::<u64>().ok()),
+            parts.next().and_then(|s| s.parse::<usize>().ok()),
+        ) else {
             return;
         };
+        let matches = self
+            .focused_file()
+            .is_some_and(|doc| doc.id == doc_id && doc.content_rev == expected_rev);
+        if !matches {
+            self.open_file_checkboxes();
+            self.hint = Some("文档已更新，请重新确认要勾选的任务".into());
+            return;
+        }
         if self.file_peek.is_some() {
             self.promote_file_peek();
         }
@@ -2371,6 +2415,111 @@ impl App {
                     && doc.edit_key(key)
                 {
                     self.hint = None;
+                }
+                return Vec::new();
+            }
+            if self
+                .file(fid)
+                .is_some_and(|d| d.mode == files::ViewMode::Table)
+            {
+                let cell_editing = self.file(fid).is_some_and(files::FileDoc::table_editing);
+                if cell_editing {
+                    if let Some(doc) = self.file_mut(fid) {
+                        match doc.table_key(key) {
+                            Ok(true) => {
+                                self.hint =
+                                    Some("已更新单元格（保存时按 CSV 规则规范化引号）".into());
+                            }
+                            Ok(false) => {}
+                            Err(err) => self.hint = Some(err),
+                        }
+                    }
+                    return Vec::new();
+                }
+                if ctrl && key.code == KeyCode::Char('s') {
+                    return self.save_file(fid, None, None);
+                }
+                if ctrl && matches!(key.code, KeyCode::Char('z' | '_' | '7')) {
+                    if let Some(doc) = self.file_mut(fid)
+                        && doc.undo_edit()
+                    {
+                        self.hint = Some("已撤销".into());
+                    }
+                    return Vec::new();
+                }
+                if ctrl && key.code == KeyCode::Char('y') {
+                    if let Some(doc) = self.file_mut(fid)
+                        && doc.redo_edit()
+                    {
+                        self.hint = Some("已重做".into());
+                    }
+                    return Vec::new();
+                }
+                if key.modifiers.is_empty() && matches!(key.code, KeyCode::Char('p') | KeyCode::Tab)
+                {
+                    self.toggle_active_file_mode();
+                    return Vec::new();
+                }
+                if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+                    self.return_from_file();
+                    return Vec::new();
+                }
+                if key.modifiers.is_empty() && key.code == KeyCode::Char('u') {
+                    if let Some(doc) = self.file_mut(fid)
+                        && doc.undo_edit()
+                    {
+                        self.hint = Some("已撤销".into());
+                    }
+                    return Vec::new();
+                }
+                if key.modifiers.is_empty() && key.code == KeyCode::Char('r') {
+                    return self.request_file_refresh(fid, true);
+                }
+                if key.code == KeyCode::Char('A')
+                    && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
+                {
+                    self.file_prompt = Some(FilePrompt::SaveAs {
+                        doc_id: fid,
+                        buf: String::new(),
+                    });
+                    self.hint = None;
+                    return Vec::new();
+                }
+                if has_conflict {
+                    match key.code {
+                        KeyCode::Char('c') if key.modifiers.is_empty() => {
+                            if let Some(doc) = self.file_mut(fid) {
+                                doc.open_conflict_diff();
+                            }
+                            return Vec::new();
+                        }
+                        KeyCode::Char('R') => {
+                            if let Some(doc) = self.file_mut(fid)
+                                && doc.reload_conflict()
+                            {
+                                self.hint = Some("已重载磁盘版本".into());
+                            }
+                            return Vec::new();
+                        }
+                        KeyCode::Char('O') => {
+                            let rev = self.file(fid).and_then(|d| d.conflict_viewed_rev.clone());
+                            if rev.is_some() {
+                                return self.save_file(fid, rev, None);
+                            }
+                            self.hint = Some("请先按 c 查看冲突对比后再覆盖".into());
+                            return Vec::new();
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(doc) = self.file_mut(fid) {
+                    match doc.table_key(key) {
+                        Ok(true) => {
+                            self.hint = Some("已更新单元格（保存时按 CSV 规则规范化引号）".into());
+                        }
+                        Ok(false) => {}
+                        Err(err) => self.hint = Some(err),
+                    }
                 }
                 return Vec::new();
             }

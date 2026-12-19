@@ -3,6 +3,7 @@
 use super::{
     markdown,
     pictures::{Pictures, RichRequest},
+    table::{self, TableData},
     theme,
 };
 use crate::images::ImageRef;
@@ -17,6 +18,63 @@ use ratatui::{
 use ratatui_textarea::TextArea;
 use std::collections::{HashMap, HashSet};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+const MAX_UNDO_ENTRIES: usize = 128;
+const MAX_UNDO_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+struct TextDelta {
+    start: usize,
+    removed: String,
+    inserted: String,
+    before_cursor: (usize, usize),
+    after_cursor: (usize, usize),
+}
+
+impl TextDelta {
+    fn byte_len(&self) -> usize {
+        self.removed.len() + self.inserted.len()
+    }
+}
+
+fn compute_delta(
+    before: &str,
+    after: &str,
+    before_cursor: (usize, usize),
+    after_cursor: (usize, usize),
+) -> Option<TextDelta> {
+    if before == after {
+        return None;
+    }
+    let bb = before.as_bytes();
+    let ab = after.as_bytes();
+    let min_len = bb.len().min(ab.len());
+    let mut prefix = 0;
+    while prefix < min_len && bb[prefix] == ab[prefix] {
+        prefix += 1;
+    }
+    while prefix > 0 && !(before.is_char_boundary(prefix) && after.is_char_boundary(prefix)) {
+        prefix -= 1;
+    }
+    let rem = min_len - prefix;
+    let mut suffix = 0;
+    while suffix < rem && bb[bb.len() - 1 - suffix] == ab[ab.len() - 1 - suffix] {
+        suffix += 1;
+    }
+    while suffix > 0
+        && !(before.is_char_boundary(bb.len() - suffix)
+            && after.is_char_boundary(ab.len() - suffix))
+    {
+        suffix -= 1;
+    }
+    Some(TextDelta {
+        start: prefix,
+        removed: before[prefix..bb.len() - suffix].to_owned(),
+        inserted: after[prefix..ab.len() - suffix].to_owned(),
+        before_cursor,
+        after_cursor,
+    })
+}
 
 /// Request issued by `App` for the driver to fetch a workspace file over RPC.
 #[derive(Debug, Clone)]
@@ -121,6 +179,7 @@ pub enum FileState {
 pub enum ViewMode {
     Source,
     Preview,
+    Table,
 }
 
 pub fn is_markdown(path: &str) -> bool {
@@ -131,6 +190,8 @@ pub fn is_markdown(path: &str) -> bool {
 pub fn default_mode(path: &str) -> ViewMode {
     if is_markdown(path) {
         ViewMode::Preview
+    } else if table::is_tabular(path) {
+        ViewMode::Table
     } else {
         ViewMode::Source
     }
@@ -231,6 +292,10 @@ pub struct FileDoc {
     pub search_current: usize,
     /// Highlighted 1-based source line number (from `:line`, search, or checkbox jump).
     pub highlight_line: Option<usize>,
+    /// Parsed CSV/TSV grid state when viewing tabular files.
+    pub table: Option<TableData>,
+    /// Last table parse error when falling back to Source mode.
+    pub table_error: Option<String>,
     /// Relative image paths resolved for Markdown preview (`None` = failed/unsupported).
     pub doc_images: HashMap<String, Option<ImageRef>>,
     /// Relative image paths currently being fetched (single-flight per doc).
@@ -263,9 +328,10 @@ pub struct FileDoc {
     /// True when the document is in editable `TextArea` mode.
     pub editing: bool,
     editor: Option<TextArea<'static>>,
-    /// Single cross-operation undo/redo stack storing `(text, cursor_row_col)`.
-    undo_stack: Vec<(String, (usize, usize))>,
-    redo_stack: Vec<(String, (usize, usize))>,
+    /// Single cross-operation delta undo/redo stack (bounded by count and total byte budget).
+    undo_stack: Vec<TextDelta>,
+    redo_stack: Vec<TextDelta>,
+    undo_bytes: usize,
     /// Single in-flight save snapshot.
     pub saving: Option<InFlightSave>,
     /// External disk version `(revision, bytes)` detected while dirty or on `Conflict`.
@@ -327,6 +393,8 @@ impl FileDoc {
             search_matches: Vec::new(),
             search_current: 0,
             highlight_line: target_line,
+            table: None,
+            table_error: None,
             doc_images: HashMap::new(),
             image_loading: HashSet::new(),
             image_gen: 0,
@@ -349,6 +417,7 @@ impl FileDoc {
             editor: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            undo_bytes: 0,
             saving: None,
             conflict: None,
             conflict_viewed_rev: None,
@@ -414,12 +483,22 @@ impl FileDoc {
                 self.content_rev += 1;
                 self.preview_cache = None;
                 self.refresh_markdown_index();
+                if !self.search_query.is_empty() {
+                    self.refresh_search_matches();
+                }
+                if self.mode == ViewMode::Table {
+                    self.sync_table_from_text(false);
+                } else {
+                    self.table = None;
+                    self.table_error = None;
+                }
                 self.state = FileState::Ready;
                 self.scroll = self.scroll.min(self.max_scroll());
             }
             None => {
                 self.text.clear();
                 self.line_count = 0;
+                self.search_matches.clear();
                 self.state = FileState::Error("非 UTF-8 归档产物（暂不支持二进制预览）".into());
             }
         }
@@ -446,6 +525,7 @@ impl FileDoc {
                 self.conflict_diff_open = false;
                 self.undo_stack.clear();
                 self.redo_stack.clear();
+                self.undo_bytes = 0;
                 if self.editing {
                     let mut area = TextArea::from(self.text.split('\n'));
                     area.set_line_number_style(theme::muted());
@@ -455,6 +535,15 @@ impl FileDoc {
                     self.editor = None;
                 }
                 self.refresh_markdown_index();
+                if !self.search_query.is_empty() {
+                    self.refresh_search_matches();
+                }
+                if self.mode == ViewMode::Table {
+                    self.sync_table_from_text(false);
+                } else {
+                    self.table = None;
+                    self.table_error = None;
+                }
                 self.state = FileState::Ready;
                 if self.mode == ViewMode::Source {
                     self.resolve_pending_anchor_source();
@@ -475,6 +564,7 @@ impl FileDoc {
             Err(_) => {
                 self.text.clear();
                 self.line_count = 0;
+                self.search_matches.clear();
                 self.preview_cache = None;
                 self.editor = None;
                 self.editing = false;
@@ -514,6 +604,7 @@ impl FileDoc {
             self.conflict_diff_open = false;
             self.undo_stack.clear();
             self.redo_stack.clear();
+            self.undo_bytes = 0;
             if self.editing {
                 let mut area = TextArea::from(self.text.split('\n'));
                 area.set_line_number_style(theme::muted());
@@ -523,6 +614,12 @@ impl FileDoc {
                 self.editor = None;
             }
             self.refresh_markdown_index();
+            if !self.search_query.is_empty() {
+                self.refresh_search_matches();
+            }
+            if self.mode == ViewMode::Table {
+                self.sync_table_from_text(true);
+            }
         }
     }
 
@@ -577,12 +674,29 @@ impl FileDoc {
             .unwrap_or((0, 0))
     }
 
-    fn push_undo(&mut self, before: String, cursor: (usize, usize)) {
-        if self.undo_stack.len() >= 128 {
-            self.undo_stack.remove(0);
+    #[cfg(test)]
+    pub fn undo_bytes(&self) -> usize {
+        self.undo_bytes
+    }
+
+    fn push_undo_delta(&mut self, delta: TextDelta) {
+        for dropped in self.redo_stack.drain(..) {
+            self.undo_bytes = self.undo_bytes.saturating_sub(dropped.byte_len());
         }
-        self.undo_stack.push((before, cursor));
-        self.redo_stack.clear();
+        let cost = delta.byte_len();
+        if cost > MAX_UNDO_BYTES {
+            self.undo_stack.clear();
+            self.undo_bytes = 0;
+            return;
+        }
+        while self.undo_stack.len() >= MAX_UNDO_ENTRIES
+            || (self.undo_bytes + cost > MAX_UNDO_BYTES && !self.undo_stack.is_empty())
+        {
+            let oldest = self.undo_stack.remove(0);
+            self.undo_bytes = self.undo_bytes.saturating_sub(oldest.byte_len());
+        }
+        self.undo_bytes += cost;
+        self.undo_stack.push(delta);
     }
 
     fn set_text_and_sync(&mut self, next: String, cursor: (usize, usize)) {
@@ -612,43 +726,98 @@ impl FileDoc {
         if !self.search_query.is_empty() {
             self.refresh_search_matches();
         }
+        if self.mode == ViewMode::Table {
+            self.sync_table_from_text(true);
+        }
+    }
+
+    fn sync_table_from_text(&mut self, preserve_view: bool) {
+        let prev = preserve_view
+            .then(|| {
+                self.table
+                    .as_ref()
+                    .map(|t| (t.has_header, t.cursor, t.scroll_row, t.scroll_col))
+            })
+            .flatten();
+        match TableData::parse(&self.text, table::delimiter_for(&self.path)) {
+            Ok(mut parsed) => {
+                if let Some((has_header, cursor, scroll_row, scroll_col)) = prev {
+                    parsed.has_header = has_header;
+                    parsed.cursor = cursor;
+                    parsed.scroll_row = scroll_row;
+                    parsed.scroll_col = scroll_col;
+                    parsed.ensure_cursor_visible();
+                }
+                self.table = Some(parsed);
+                self.table_error = None;
+            }
+            Err(err) => {
+                self.table = None;
+                self.table_error = Some(err);
+                self.mode = ViewMode::Source;
+            }
+        }
+    }
+
+    pub fn table_editing(&self) -> bool {
+        self.mode == ViewMode::Table && self.table.as_ref().is_some_and(|t| t.cell_edit.is_some())
+    }
+
+    /// Forward a key to the CSV/TSV grid; commits changes into the shared undo stack.
+    pub fn table_key(&mut self, key: KeyEvent) -> Result<bool, String> {
+        let Some(table) = self.table.as_mut() else {
+            return Ok(false);
+        };
+        let committed = table.key(key)?;
+        if let Some(serialized) = committed {
+            self.apply_atomic_text(serialized);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn apply_atomic_text(&mut self, next: String) {
-        if next == self.text {
-            return;
-        }
         let cursor = self.editor_cursor();
-        let before = std::mem::take(&mut self.text);
-        self.push_undo(before, cursor);
+        let Some(delta) = compute_delta(&self.text, &next, cursor, cursor) else {
+            return;
+        };
+        self.push_undo_delta(delta);
         self.set_text_and_sync(next, cursor);
     }
 
-    /// Undo the latest edit on the single undo stack (works in both view and edit mode).
+    /// Undo the latest edit on the single delta undo stack (works in both view and edit mode).
     pub fn undo_edit(&mut self) -> bool {
-        let Some((prev, prev_cursor)) = self.undo_stack.pop() else {
+        let Some(delta) = self.undo_stack.pop() else {
             return false;
         };
-        let cur_cursor = self.editor_cursor();
-        let current = std::mem::take(&mut self.text);
-        self.redo_stack.push((current, cur_cursor));
-        self.set_text_and_sync(prev, prev_cursor);
+        let mut prev = self.text.clone();
+        prev.replace_range(
+            delta.start..delta.start + delta.inserted.len(),
+            &delta.removed,
+        );
+        let cursor = delta.before_cursor;
+        self.redo_stack.push(delta);
+        self.set_text_and_sync(prev, cursor);
         true
     }
 
-    /// Redo the latest undone edit on the single undo stack.
+    /// Redo the latest undone edit on the single delta undo stack.
     pub fn redo_edit(&mut self) -> bool {
-        let Some((next, next_cursor)) = self.redo_stack.pop() else {
+        let Some(delta) = self.redo_stack.pop() else {
             return false;
         };
-        let cur_cursor = self.editor_cursor();
-        let current = std::mem::take(&mut self.text);
-        self.undo_stack.push((current, cur_cursor));
-        self.set_text_and_sync(next, next_cursor);
+        let mut next = self.text.clone();
+        next.replace_range(
+            delta.start..delta.start + delta.removed.len(),
+            &delta.inserted,
+        );
+        let cursor = delta.after_cursor;
+        self.undo_stack.push(delta);
+        self.set_text_and_sync(next, cursor);
         true
     }
 
-    /// Feed a key event into the `TextArea`, preserving a single undo/redo stack.
+    /// Feed a key event into the `TextArea`, preserving a single delta undo/redo stack.
     pub fn edit_key(&mut self, key: KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
@@ -664,8 +833,9 @@ impl FileDoc {
         let changed = area.input(key);
         if changed {
             self.sync_from_editor();
-            if self.text != before {
-                self.push_undo(before, before_cursor);
+            let after_cursor = self.editor_cursor();
+            if let Some(delta) = compute_delta(&before, &self.text, before_cursor, after_cursor) {
+                self.push_undo_delta(delta);
             }
         }
         changed
@@ -680,8 +850,9 @@ impl FileDoc {
         let clean = text.replace("\r\n", "\n").replace('\r', "\n");
         area.insert_str(clean);
         self.sync_from_editor();
-        if self.text != before {
-            self.push_undo(before, before_cursor);
+        let after_cursor = self.editor_cursor();
+        if let Some(delta) = compute_delta(&before, &self.text, before_cursor, after_cursor) {
+            self.push_undo_delta(delta);
         }
     }
 
@@ -906,16 +1077,48 @@ impl FileDoc {
     }
 
     pub fn toggle_mode(&mut self) -> Option<ViewMode> {
-        if !is_markdown(&self.path) {
-            return None;
+        if is_markdown(&self.path) {
+            self.mode = match self.mode {
+                ViewMode::Preview => ViewMode::Source,
+                _ => ViewMode::Preview,
+            };
+            self.preview_cache = None;
+            self.scroll = self.scroll.min(self.max_scroll());
+            return Some(self.mode);
         }
-        self.mode = match self.mode {
-            ViewMode::Preview => ViewMode::Source,
-            ViewMode::Source => ViewMode::Preview,
-        };
-        self.preview_cache = None;
-        self.scroll = self.scroll.min(self.max_scroll());
-        Some(self.mode)
+        if table::is_tabular(&self.path) {
+            if self.mode == ViewMode::Table {
+                if let Some(table) = self.table.as_mut() {
+                    match table.commit_edit() {
+                        Ok(Some(serialized)) => {
+                            self.apply_atomic_text(serialized);
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            self.table_error = Some(err);
+                            return None;
+                        }
+                    }
+                }
+                self.mode = ViewMode::Source;
+                self.table_error = None;
+                self.scroll = self.scroll.min(self.max_scroll());
+                return Some(self.mode);
+            }
+            match TableData::parse(&self.text, table::delimiter_for(&self.path)) {
+                Ok(parsed) => {
+                    self.table = Some(parsed);
+                    self.table_error = None;
+                    self.mode = ViewMode::Table;
+                    return Some(self.mode);
+                }
+                Err(err) => {
+                    self.table_error = Some(err);
+                    return None;
+                }
+            }
+        }
+        None
     }
 
     pub fn jump_to_heading(&mut self, source_line: usize, anchor: Option<String>) {
@@ -1731,6 +1934,8 @@ fn draw_inner(
     };
     let mode_tag = if doc.editing {
         "编辑"
+    } else if doc.mode == ViewMode::Table {
+        "表格"
     } else if is_markdown(&doc.path) {
         if doc.mode == ViewMode::Preview {
             "预览"
@@ -1846,6 +2051,11 @@ fn draw_inner(
                 }
             } else if let Some(area) = &doc.editor {
                 area.render(body, buffer);
+            }
+        }
+        FileState::Ready if body.height > 0 && doc.mode == ViewMode::Table => {
+            if let Some(table) = doc.table.as_mut() {
+                table::draw(table, body, buffer);
             }
         }
         FileState::Ready if body.height > 0 && doc.mode == ViewMode::Preview => {
@@ -1995,6 +2205,12 @@ fn draw_inner(
         let md = is_markdown(&doc.path);
         let hint = if doc.conflict_diff_open {
             "R 重载磁盘 · O 覆盖已查看版本 · A 另存 · Esc 返回"
+        } else if doc.mode == ViewMode::Table {
+            if doc.table_editing() {
+                "编辑单元格 · Enter 提交 · Shift+Enter 换行 · Esc 取消"
+            } else {
+                "Esc 返回 · Enter/e 编辑 · H 表头 · p 源码 · Ctrl+S 保存 · u 撤销 · Ctrl+X w 关闭"
+            }
         } else if doc.editing {
             if is_markdown(&doc.path) && body.width >= LIVE_SPLIT_MIN_WIDTH {
                 "编辑+实时预览 · Ctrl+S 保存 · Alt+R 替换 · Ctrl+Z 撤销 · Ctrl+Y 重做 · Esc 退出编辑"

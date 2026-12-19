@@ -33,6 +33,7 @@ mod pictures;
 mod popup;
 mod search;
 mod state;
+mod table;
 mod term;
 mod theme;
 mod vector_diagram;

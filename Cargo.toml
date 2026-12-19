@@ -100,6 +100,7 @@ ratatui-image = { version = "12", default-features = false, features = ["crosste
 sysinfo = { version = "0.40", default-features = false, features = ["system"], optional = true }
 unicodeit = "0.2.2"
 comfy-table = { version = "8.0.1", default-features = false }
+csv = "1"
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.3"

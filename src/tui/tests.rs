@@ -8909,3 +8909,256 @@ fn f3b_search_replace_live_split_and_checkbox_toggle() {
     assert_eq!(img_b.len(), 1, "Save-As to b/p.md must re-resolve b/x.png");
     assert_eq!(img_b[0].4, "b/x.png");
 }
+
+#[test]
+fn f4a_csv_grid_verbatim_round_trip_short_rows_undo_and_100k_viewport() {
+    let buf_text = |term: &Terminal<TestBackend>| -> String {
+        let buf = term.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                let mut row = String::new();
+                let mut x = 0;
+                while x < buf.area.width {
+                    let sym = buf[(x, y)].symbol();
+                    row.push_str(sym);
+                    x += unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+                }
+                row
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let raw = concat!(
+        "id,note,big\n",
+        "00123,\"a,b\",999999999999999999999999999999\n",
+        "q1,\"跨行\n中文\",\"\"\"hi\"\"\"\n",
+        "short_only\n"
+    );
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    let eff = app.open_file("data.csv");
+    let (fid, req) = match eff.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        fid,
+        req.epoch,
+        req.base_edit_gen,
+        Ok(("data.csv".into(), "c1".into(), raw.as_bytes().to_vec())),
+    );
+    assert_eq!(app.file(fid).unwrap().mode, super::files::ViewMode::Table);
+    assert!(!app.file(fid).unwrap().is_dirty());
+    assert_eq!(app.file(fid).unwrap().current_bytes(), raw.as_bytes());
+
+    // Render grid: formula bar shows B2? cursor starts at A2 ("00123").
+    let mut term = Terminal::new(TestBackend::new(80, 14)).unwrap();
+    term.draw(|f| view::fullscreen(&mut app, f)).unwrap();
+    let grid = buf_text(&term);
+    assert!(grid.contains("A2 [CSV]"), "{grid}");
+    assert!(grid.contains("00123"), "{grid}");
+    assert!(grid.contains("A:id"), "{grid}");
+    assert!(grid.contains("跨行↵中文"), "{grid}");
+
+    // Toggling Table <-> Source and Header toggle `H` never dirty bytes.
+    app.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+    assert_eq!(app.file(fid).unwrap().mode, super::files::ViewMode::Source);
+    app.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+    assert_eq!(app.file(fid).unwrap().mode, super::files::ViewMode::Table);
+    app.key(KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT));
+    assert!(!app.file(fid).unwrap().table.as_ref().unwrap().has_header);
+    app.key(KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT));
+    assert!(app.file(fid).unwrap().table.as_ref().unwrap().has_header);
+    assert!(!app.file(fid).unwrap().is_dirty());
+    assert_eq!(app.file(fid).unwrap().current_bytes(), raw.as_bytes());
+
+    // Edit A2: "00123" -> "00124", verify field-by-field round-trip and short row stays len 1.
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.file(fid).unwrap().is_dirty());
+    let saved = String::from_utf8(app.file(fid).unwrap().current_bytes()).unwrap();
+    let mut rdr = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .from_reader(saved.as_bytes());
+    let parsed: Vec<Vec<String>> = rdr
+        .records()
+        .map(|r| r.unwrap().iter().map(str::to_owned).collect())
+        .collect();
+    assert_eq!(parsed[0], vec!["id", "note", "big"]);
+    assert_eq!(
+        parsed[1],
+        vec!["00124", "a,b", "999999999999999999999999999999"]
+    );
+    assert_eq!(parsed[2], vec!["q1", "跨行\n中文", "\"hi\""]);
+    assert_eq!(
+        parsed[3],
+        vec!["short_only"],
+        "short row must not be padded"
+    );
+
+    // Edit past end of short row pads only that edited row.
+    app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        app.file(fid).unwrap().table.as_ref().unwrap().rows[3],
+        vec!["short_only", "", "z"]
+    );
+
+    // Undo across Source toggle restores short row len 1, then restores "00123".
+    app.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+    assert_eq!(
+        app.file(fid).unwrap().table.as_ref().unwrap().rows[3],
+        vec!["short_only"]
+    );
+    app.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+    assert!(!app.file(fid).unwrap().is_dirty());
+    assert_eq!(app.file(fid).unwrap().current_bytes(), raw.as_bytes());
+
+    // Unclosed quote in CSV keeps Source mode with parse error (and preserves text intact).
+    let eff_bad = app.open_file("bad.csv");
+    let (bid, breq) = match eff_bad.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        bid,
+        breq.epoch,
+        breq.base_edit_gen,
+        Ok(("bad.csv".into(), "b1".into(), b"a,b\n\"unclosed".to_vec())),
+    );
+    assert_eq!(app.file(bid).unwrap().mode, super::files::ViewMode::Source);
+    assert!(
+        app.file(bid)
+            .unwrap()
+            .table_error
+            .as_deref()
+            .is_some_and(|e| e.contains("表格解析失败")),
+        "{:?}",
+        app.file(bid).unwrap().table_error
+    );
+
+    // 100k-row CSV scrolls and draws only the visible viewport swiftly.
+    let mut big_csv = String::with_capacity(2_000_000);
+    big_csv.push_str("epoch,loss\n");
+    for i in 1..=100_000 {
+        big_csv.push_str(&format!("{i},0.{:05}\n", i % 100_000));
+    }
+    let t0 = std::time::Instant::now();
+    let eff_big = app.open_file("big.csv");
+    let (gid, greq) = match eff_big.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        gid,
+        greq.epoch,
+        greq.base_edit_gen,
+        Ok(("big.csv".into(), "g1".into(), big_csv.into_bytes())),
+    );
+    app.key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT));
+    term.draw(|f| view::fullscreen(&mut app, f)).unwrap();
+    let tail = buf_text(&term);
+    assert!(tail.contains("100000"), "{tail}");
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        t0.elapsed()
+    );
+}
+
+#[test]
+fn f3_p1_stale_search_utf8_checkbox_rev_and_delta_undo_budget() {
+    let mut term = Terminal::new(TestBackend::new(80, 12)).unwrap();
+
+    // 1. Source `a.txt` has "ab", search "b" -> (1, 1, 2), external refresh writes "中文" -> must NOT panic.
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    let eff = app.open_file("a.txt");
+    let (aid, areq) = match eff.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        aid,
+        areq.epoch,
+        areq.base_edit_gen,
+        Ok(("a.txt".into(), "r1".into(), b"ab".to_vec())),
+    );
+    app.key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.file(aid).unwrap().search_matches, vec![(1, 1, 2)]);
+    app.finish_file_read(
+        aid,
+        areq.epoch,
+        0,
+        Ok(("a.txt".into(), "r2".into(), "中文".as_bytes().to_vec())),
+    );
+    assert!(app.file(aid).unwrap().search_matches.is_empty());
+    term.draw(|f| view::fullscreen(&mut app, f)).unwrap();
+
+    // 2. Checkbox picker binds `(doc_id, content_rev)`: external insert at top refuses stale toggle and refreshes picker.
+    let eff_md = app.open_file("todo.md");
+    let (mid, mreq) = match eff_md.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        mid,
+        mreq.epoch,
+        mreq.base_edit_gen,
+        Ok(("todo.md".into(), "m1".into(), b"- [ ] old\n".to_vec())),
+    );
+    app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+    app.finish_file_read(
+        mid,
+        mreq.epoch,
+        0,
+        Ok((
+            "todo.md".into(),
+            "m2".into(),
+            b"- [ ] inserted\n- [ ] old\n".to_vec(),
+        )),
+    );
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(app.file(mid).unwrap().text.contains("- [ ] inserted"));
+    assert!(app.file(mid).unwrap().text.contains("- [ ] old"));
+    assert!(!app.file(mid).unwrap().is_dirty());
+
+    // 3. 128 single-char edits on a 6 MiB file store compact deltas, not 128 full 6 MiB copies (~768 MiB).
+    let eff_big = app.open_file("six.txt");
+    let (bid, breq) = match eff_big.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    let six_mb = vec![b'x'; 6 * 1024 * 1024];
+    app.finish_file_read(
+        bid,
+        breq.epoch,
+        breq.base_edit_gen,
+        Ok(("six.txt".into(), "s1".into(), six_mb)),
+    );
+    app.key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+    for _ in 0..128 {
+        app.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+    }
+    assert_eq!(app.file(bid).unwrap().text.len(), 6 * 1024 * 1024 + 128);
+    let undo_bytes = app.file(bid).unwrap().undo_bytes();
+    assert!(
+        undo_bytes <= 1024,
+        "expected compact delta undo history, got {undo_bytes} bytes"
+    );
+    app.key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
+    assert_eq!(app.file(bid).unwrap().text.len(), 6 * 1024 * 1024 + 127);
+}
