@@ -758,6 +758,17 @@ impl Driver {
             if self.app.counting_down() {
                 wake = wake.min(SECOND);
             }
+            if let Some(delay) = self.app.next_file_poll_delay() {
+                if delay.is_zero() {
+                    let refresh = self.app.refresh_visible_files(false);
+                    self.effects(refresh);
+                    if let Some(next) = self.app.next_file_poll_delay() {
+                        wake = wake.min(next);
+                    }
+                } else {
+                    wake = wake.min(delay);
+                }
+            }
             if let Some(at) = self.resize {
                 wake = wake.min(at.saturating_duration_since(now));
             }
@@ -1183,10 +1194,14 @@ impl Driver {
                     Vec::new()
                 } else {
                     let finished = event.kind == "turn_finished";
-                    let effects = self.app.watch(&session, title, event);
+                    let ws_changed = event.kind == "workspace_changed";
+                    let mut effects = self.app.watch(&session, title, event);
                     self.refresh_sessions();
                     if finished {
                         self.refresh_workspace_files();
+                    }
+                    if ws_changed || finished {
+                        effects.extend(self.app.refresh_visible_files(true));
                     }
                     if self.app.board.is_some() {
                         self.effect(self.app.id, Effect::Refresh);
@@ -1611,10 +1626,14 @@ impl Driver {
                 result,
             } => match result {
                 Ok(read) => {
+                    if read.unchanged {
+                        self.app.finish_file_unchanged(id, epoch);
+                        return;
+                    }
                     let decoded = read
                         .bytes_base64
                         .as_deref()
-                        .ok_or_else(|| "daemon 返回了空的 unchanged 响应".to_owned())
+                        .ok_or_else(|| "daemon 返回了空的 fileRead 响应".to_owned())
                         .and_then(|b64| {
                             base64::engine::general_purpose::STANDARD
                                 .decode(b64)

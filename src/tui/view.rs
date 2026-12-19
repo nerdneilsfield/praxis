@@ -34,6 +34,8 @@ use unicode_width::UnicodeWidthStr;
 
 const MAX_LIVE: u16 = 12;
 const SIDEBAR_MIN: u16 = 132;
+/// Minimum terminal width for side-by-side chat + file (2 margin + 60 + 1 divider + 60 + 2 margin).
+pub(super) const SPLIT_MIN_WIDTH: u16 = 125;
 fn sidebar_width(app: &App, width: u16) -> u16 {
     match app.sidebar_mode.as_str() {
         "off" => 0,
@@ -3520,7 +3522,15 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
         .enumerate()
         .map(|(index, &(x, width))| (Rect::new(area.x + plan.bx + x, area.y, width, 1), index))
         .collect();
-    if let Some(fid) = app.active_file {
+    let m = margin(area.width);
+    app.layout.screen_width = area.width;
+    let split_id = app.split_doc.filter(|id| {
+        !app.standalone && area.width >= SPLIT_MIN_WIDTH && app.files.iter().any(|d| d.id == *id)
+    });
+    if let Some(fid) = app.active_file
+        && split_id != Some(fid)
+    {
+        app.layout.file_pane = Rect::default();
         app.layout.todo_heads.clear();
         let body = Rect::new(
             area.x,
@@ -3536,10 +3546,20 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
         return;
     }
     let height = area.height.saturating_sub(1 + below);
-    let m = margin(area.width);
-    let sidebar_width = sidebar_width(app, area.width);
+    let sidebar_width = if split_id.is_some() {
+        0
+    } else {
+        sidebar_width(app, area.width)
+    };
     let show_sidebar = sidebar_width > 0;
-    let (body, sidebar) = if show_sidebar {
+    let (body, sidebar, file_pane) = if let Some(sid) = split_id {
+        let inner = area.width.saturating_sub(2 * m);
+        let chat_w = (inner - 1) / 2;
+        let file_w = inner - 1 - chat_w;
+        let chat = Rect::new(area.x + m, area.y + 1, chat_w, height);
+        let pane = Rect::new(chat.right() + 1, area.y + 1, file_w, height);
+        (chat, None, Some((sid, pane)))
+    } else if show_sidebar {
         let sidebar = Rect::new(
             area.x + area.width - m - sidebar_width,
             area.y + 1,
@@ -3557,13 +3577,16 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
         (
             Rect::new(area.x + m, area.y + 1, conv_width, height),
             Some(sidebar),
+            None,
         )
     } else {
         (
             Rect::new(area.x + plan.x, area.y + 1, plan.inner, height),
             None,
+            None,
         )
     };
+    app.layout.file_pane = file_pane.map_or(Rect::default(), |(_, rect)| rect);
     app.pictures.viewport_rows = body.height;
     let mut rendered = std::mem::take(&mut app.rendered);
     let key = (
@@ -3639,7 +3662,18 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
             }
         }
     }
-    draw_images(app, &rendered.slots, body, buffer);
+    app.pictures.begin_frame();
+    draw_images(app, &rendered.slots, body, buffer, false);
+    if let Some((sid, pane)) = file_pane {
+        let divider = body.right();
+        for y in pane.y..pane.bottom() {
+            Line::styled("│", theme::divider()).render(Rect::new(divider, y, 1, 1), buffer);
+        }
+        if let Some(doc) = app.files.iter_mut().find(|d| d.id == sid) {
+            super::files::draw(doc, Some(&mut app.pictures), pane, buffer);
+        }
+    }
+    app.pictures.frame_done();
     // The record the keyboard selects: its bar becomes a `›` on every row
     // it has on screen, so the selection shows without colour too.
     if let Some(index) = app.body
@@ -3797,10 +3831,13 @@ fn draw_images(
     slots: &[(usize, u16, ImageRef, bool)],
     body: Rect,
     buffer: &mut Buffer,
+    own_frame: bool,
 ) {
     let top = app.timeline.scroll.min(app.timeline.max);
     let pics = &mut app.pictures;
-    pics.begin_frame();
+    if own_frame {
+        pics.begin_frame();
+    }
     for &(start, _, ref image, is_rich) in slots {
         let cols = body.width.saturating_sub(5);
         let size = if is_rich {
@@ -3822,7 +3859,9 @@ fn draw_images(
         pics.regions.push((area, image.clone()));
         pics.draw(image, area, size, (0, (first - start) as u16), buffer);
     }
-    pics.frame_done();
+    if own_frame {
+        pics.frame_done();
+    }
 }
 
 fn preview(pics: &mut pictures::Pictures, image: ImageRef, area: Rect, buffer: &mut Buffer) {

@@ -7946,3 +7946,80 @@ fn f2a_symlink_peek_dedups_and_truncated_utf8_artifact_renders_prefix() {
     assert!(doc.text.contains("归档只读"));
     assert_eq!(app.files.len(), 1);
 }
+
+#[test]
+fn f2b_split_width_gate_follow_anchor_and_stop_polling_on_close() {
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    app.pictures.set(crate::config::ImageMode::Off);
+    let eff = app.open_file("run.log");
+    let (fid, req) = match eff.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    let initial: String = (1..=30).map(|i| format!("log line {i}\n")).collect();
+    app.finish_file_read(
+        fid,
+        req.epoch,
+        Ok(("run.log".into(), "r1".into(), initial.into_bytes())),
+    );
+
+    // 100 columns cannot split (needs >= 125 for 60 + 1 + 60 + margins).
+    let mut narrow = Terminal::new(TestBackend::new(100, 16)).unwrap();
+    narrow
+        .draw(|frame| view::fullscreen(&mut app, frame))
+        .unwrap();
+    app.key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+    assert_eq!(app.split_doc, None);
+    assert_eq!(app.layout.file_pane.width, 0);
+
+    // 130 columns enables side-by-side chat + file, both >= 60 cols.
+    let mut wide = Terminal::new(TestBackend::new(130, 16)).unwrap();
+    wide.draw(|frame| view::fullscreen(&mut app, frame))
+        .unwrap();
+    app.key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+    assert_eq!(app.split_doc, Some(fid));
+    wide.draw(|frame| view::fullscreen(&mut app, frame))
+        .unwrap();
+    assert!(app.layout.timeline.width >= 60, "{:?}", app.layout.timeline);
+    assert!(
+        app.layout.file_pane.width >= 60,
+        "{:?}",
+        app.layout.file_pane
+    );
+
+    // Away from bottom: external appends keep scroll position; single-flight blocks duplicates.
+    app.key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+    assert_eq!(app.file(fid).unwrap().scroll, 2);
+    assert!(!app.file(fid).unwrap().follow);
+    let r1 = app.request_file_refresh(fid, true);
+    assert_eq!(r1.len(), 1);
+    assert!(app.request_file_refresh(fid, true).is_empty());
+    let grown: String = (1..=60).map(|i| format!("log line {i}\n")).collect();
+    app.finish_file_read(
+        fid,
+        req.epoch,
+        Ok(("run.log".into(), "r2".into(), grown.as_bytes().to_vec())),
+    );
+    assert_eq!(app.file(fid).unwrap().scroll, 2);
+
+    // Enable follow (`f`): jumps to bottom and stays at bottom on external appends.
+    app.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+    assert!(app.file(fid).unwrap().follow);
+    assert_eq!(app.file(fid).unwrap().scroll, 59);
+    let grown2: String = (1..=80).map(|i| format!("log line {i}\n")).collect();
+    app.finish_file_read(
+        fid,
+        req.epoch,
+        Ok(("run.log".into(), "r3".into(), grown2.into_bytes())),
+    );
+    assert_eq!(app.file(fid).unwrap().scroll, 79);
+
+    // Closing the file tab stops polling and clears split_doc.
+    app.close();
+    assert_eq!(app.split_doc, None);
+    assert!(app.visible_file_ids().is_empty());
+    assert!(app.next_file_poll_delay().is_none());
+}

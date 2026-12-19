@@ -157,9 +157,15 @@ pub struct FileDoc {
     pub links: Vec<markdown::DocLink>,
     pub origin_session: Option<u64>,
     pub epoch: u64,
-    content_rev: u64,
+    pub content_rev: u64,
     rendered_len: usize,
     preview_cache: Option<PreviewCache>,
+    /// When true, external refreshes jump to the bottom instead of keeping anchor.
+    pub follow: bool,
+    /// True while a background refresh `workspace/fileRead` is in flight for this doc.
+    pub refreshing: bool,
+    /// Timestamp of the last refresh check (used for ~1s foreground polling).
+    pub last_check: Option<std::time::Instant>,
     /// Last rendered body height for page scrolling.
     pub viewport_rows: usize,
 }
@@ -212,6 +218,9 @@ impl FileDoc {
             content_rev: 0,
             rendered_len: 0,
             preview_cache: None,
+            follow: false,
+            refreshing: false,
+            last_check: None,
             viewport_rows: 20,
         }
     }
@@ -296,8 +305,11 @@ impl FileDoc {
                 self.preview_cache = None;
                 self.refresh_markdown_index();
                 self.state = FileState::Ready;
+                self.refreshing = false;
                 if let Some(line) = self.target_line.take() {
                     self.jump_to_line(line);
+                } else if self.follow {
+                    self.scroll = self.max_scroll();
                 } else {
                     self.scroll = self.scroll.min(self.max_scroll());
                 }
@@ -372,7 +384,39 @@ impl FileDoc {
         }
     }
 
+    /// Apply an external refresh while keeping the user's anchor unless `follow` is enabled.
+    pub fn apply_refresh(&mut self, canon_path: String, revision: String, bytes: &[u8]) {
+        let was_preview = self.mode == ViewMode::Preview;
+        let anchor_heading = if was_preview && !self.follow && !self.outline.is_empty() {
+            self.outline
+                .iter()
+                .rev()
+                .find(|h| h.source_line <= self.scroll.saturating_add(1))
+                .map(|h| h.anchor.clone())
+        } else {
+            None
+        };
+        let saved_scroll = self.scroll;
+        self.apply_read(canon_path, revision, bytes);
+        if self.follow {
+            self.scroll = self.max_scroll();
+        } else if let Some(anchor) = anchor_heading {
+            if self.outline.iter().any(|h| h.anchor == anchor) {
+                self.pending_anchor = Some(anchor);
+            } else {
+                self.scroll = saved_scroll.min(self.max_scroll());
+            }
+        } else {
+            self.scroll = saved_scroll.min(self.max_scroll());
+        }
+    }
+
+    pub fn apply_refresh_unchanged(&mut self) {
+        self.refreshing = false;
+    }
+
     pub fn apply_error(&mut self, message: String) {
+        self.refreshing = false;
         self.state = FileState::Error(message);
     }
 
@@ -406,19 +450,53 @@ impl FileDoc {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let page = self.viewport_rows.saturating_sub(1).max(1);
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') if !ctrl => self.scroll_by(-1),
-            KeyCode::Down | KeyCode::Char('j') if !ctrl => self.scroll_by(1),
-            KeyCode::PageUp => self.scroll_by(-(page as isize)),
-            KeyCode::PageDown => self.scroll_by(page as isize),
-            KeyCode::Char('u') if ctrl => self.scroll_by(-((page / 2).max(1) as isize)),
-            KeyCode::Char('d') if ctrl => self.scroll_by((page / 2).max(1) as isize),
+            KeyCode::Up | KeyCode::Char('k') if !ctrl => {
+                self.follow = false;
+                self.scroll_by(-1);
+            }
+            KeyCode::Down | KeyCode::Char('j') if !ctrl => {
+                self.scroll_by(1);
+                if self.scroll < self.max_scroll() {
+                    self.follow = false;
+                }
+            }
+            KeyCode::PageUp => {
+                self.follow = false;
+                self.scroll_by(-(page as isize));
+            }
+            KeyCode::PageDown => {
+                self.scroll_by(page as isize);
+                if self.scroll < self.max_scroll() {
+                    self.follow = false;
+                }
+            }
+            KeyCode::Char('u') if ctrl => {
+                self.follow = false;
+                self.scroll_by(-((page / 2).max(1) as isize));
+            }
+            KeyCode::Char('d') if ctrl => {
+                self.scroll_by((page / 2).max(1) as isize);
+                if self.scroll < self.max_scroll() {
+                    self.follow = false;
+                }
+            }
             KeyCode::Left | KeyCode::Char('h') if !ctrl => self.left = self.left.saturating_sub(4),
             KeyCode::Right | KeyCode::Char('l') if !ctrl => self.left = self.left.saturating_add(4),
             KeyCode::Char('g') | KeyCode::Home => {
+                self.follow = false;
                 self.scroll = 0;
                 self.left = 0;
             }
-            KeyCode::Char('G') | KeyCode::End => self.scroll = self.max_scroll(),
+            KeyCode::Char('G') | KeyCode::End => {
+                self.scroll = self.max_scroll();
+                self.follow = true;
+            }
+            KeyCode::Char('f') if !ctrl => {
+                self.follow = !self.follow;
+                if self.follow {
+                    self.scroll = self.max_scroll();
+                }
+            }
             _ => {}
         }
     }
@@ -679,10 +757,11 @@ fn draw_inner(
     } else {
         "源码"
     };
+    let follow_tag = if doc.follow { " [跟随]" } else { "" };
     let header_text = match &doc.state {
         FileState::Loading => format!("{tag}{} · 正在读取…", doc.path),
         FileState::Ready => format!(
-            "{tag}{} [{mode_tag}] · {} 行 · rev {} · 第 {} 行",
+            "{tag}{} [{mode_tag}]{follow_tag} · {} 行 · rev {} · 第 {} 行",
             doc.path,
             doc.line_count,
             rev,
@@ -737,7 +816,11 @@ fn draw_inner(
             {
                 doc.scroll = row.min(doc.max_scroll());
             }
-            doc.scroll = doc.scroll.min(doc.max_scroll());
+            if doc.follow {
+                doc.scroll = doc.max_scroll();
+            } else {
+                doc.scroll = doc.scroll.min(doc.max_scroll());
+            }
             let top = doc.scroll;
             let bottom = top + usize::from(body.height);
             if let Some(cache) = &doc.preview_cache {
@@ -818,14 +901,14 @@ fn draw_inner(
         let md = is_markdown(&doc.path);
         let hint = if peek {
             if md {
-                "Enter 固定 · p 预览↔源码 · o 目录 · l 链接 · @ 引用 · Esc 关闭"
+                "Enter 固定 · p 预览↔源码 · o 目录 · l 链接 · f 跟随 · r 刷新 · @ 引用 · Esc 关闭"
             } else {
-                "Enter 固定为标签 · @ 引用 · ↑↓/PgUp/PgDn 滚动 · Esc 关闭"
+                "Enter 固定为标签 · f 跟随 · r 刷新 · @ 引用 · Esc 关闭"
             }
         } else if md {
-            "Esc 返回 · p/Tab 预览↔源码 · o 目录 · l 链接 · b 返回锚点 · Ctrl+X w 关闭"
+            "Esc 返回 · p/Tab 预览↔源码 · v 并排 · o 目录 · l 链接 · f 跟随 · r 刷新 · b 返回锚点"
         } else {
-            "Esc 返回 · ↑↓/j/k/PgUp/PgDn 滚动 · ←→ 横向 · g/G 首尾 · Ctrl+X w 关闭"
+            "Esc 返回 · v 并排 · f 跟随 · r 刷新 · g/G 首尾 · Ctrl+X w 关闭"
         };
         let shown = if hint.width() > usize::from(area.width) {
             if peek {

@@ -55,6 +55,10 @@ pub struct Layout {
     /// The row of each option of the question on screen.
     pub options: Vec<(u16, usize)>,
     pub timeline: Rect,
+    /// Right-hand split file pane rect when side-by-side mode is active.
+    pub file_pane: Rect,
+    /// Last rendered fullscreen width, used to gate 125-column split mode.
+    pub screen_width: u16,
     /// The symbols of the timeline's cells, row by row. The cell behind a
     /// wide character is empty.
     pub cells: Vec<Vec<String>>,
@@ -116,6 +120,8 @@ pub struct App {
     pub file_peek: Option<PeekTarget>,
     /// Launched via `praxis open`: closing the last file exits without a session.
     pub standalone: bool,
+    /// File tab id pinned in the right-hand split pane alongside chat (requires width >= 125).
+    pub split_doc: Option<u64>,
     /// Last view mode (Source/Preview) remembered per `(remote, workspace, path)`.
     file_modes: HashMap<(Option<String>, String, String), files::ViewMode>,
     /// Sessions the board shows that have no tab. They live while it is open.
@@ -216,6 +222,7 @@ impl App {
             entries: vec![TabEntry::Session(0)],
             file_peek: None,
             standalone: false,
+            split_doc: None,
             file_modes: HashMap::new(),
             peeks: Vec::new(),
             next_id: 1,
@@ -538,6 +545,118 @@ impl App {
         }
     }
 
+    pub fn visible_file_ids(&self) -> Vec<u64> {
+        let mut ids = Vec::new();
+        if let Some(id) = self.active_file {
+            ids.push(id);
+        }
+        if let Some(id) = self.split_doc
+            && !ids.contains(&id)
+            && !self.standalone
+            && self.layout.screen_width >= super::view::SPLIT_MIN_WIDTH
+        {
+            ids.push(id);
+        }
+        if let Some(doc) = self.peek_doc()
+            && !ids.contains(&doc.id)
+        {
+            ids.push(doc.id);
+        }
+        ids
+    }
+
+    pub fn request_file_refresh(&mut self, id: u64, force: bool) -> Effects {
+        let Some(doc) = self.file_or_peek_mut(id) else {
+            return Vec::new();
+        };
+        if doc.artifact_id.is_some() || doc.refreshing {
+            return Vec::new();
+        }
+        if !matches!(
+            doc.state,
+            files::FileState::Ready | files::FileState::Error(_)
+        ) {
+            return Vec::new();
+        }
+        if !force
+            && doc
+                .last_check
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+        {
+            return Vec::new();
+        }
+        doc.refreshing = true;
+        doc.last_check = Some(Instant::now());
+        let if_revision = if doc.state == files::FileState::Ready {
+            doc.revision.clone()
+        } else {
+            None
+        };
+        vec![(
+            id,
+            Effect::ReadFile(FileReadRequest {
+                id,
+                epoch: doc.epoch,
+                workspace: doc.workspace.clone(),
+                path: doc.path.clone(),
+                fallback: None,
+                fallback_line: None,
+                if_revision,
+            }),
+        )]
+    }
+
+    pub fn refresh_visible_files(&mut self, force: bool) -> Effects {
+        let mut out = Vec::new();
+        for id in self.visible_file_ids() {
+            out.extend(self.request_file_refresh(id, force));
+        }
+        out
+    }
+
+    pub fn next_file_poll_delay(&self) -> Option<Duration> {
+        let ids = self.visible_file_ids();
+        let mut best: Option<Duration> = None;
+        for id in ids {
+            let doc = self
+                .peek_doc()
+                .filter(|d| d.id == id)
+                .or_else(|| self.file(id));
+            let Some(doc) = doc else {
+                continue;
+            };
+            if doc.artifact_id.is_some() || doc.refreshing || doc.state != files::FileState::Ready {
+                continue;
+            }
+            let wait = doc.last_check.map_or(Duration::ZERO, |t| {
+                Duration::from_secs(1).saturating_sub(t.elapsed())
+            });
+            best = Some(best.map_or(wait, |b| b.min(wait)));
+        }
+        best
+    }
+
+    pub fn finish_file_unchanged(&mut self, id: u64, epoch: u64) {
+        if let Some(doc) = self.file_or_peek_mut(id)
+            && doc.epoch == epoch
+        {
+            doc.apply_refresh_unchanged();
+        }
+    }
+
+    pub fn finish_file_refresh_error(&mut self, id: u64, epoch: u64, message: String) {
+        if let Some(doc) = self.file_or_peek_mut(id)
+            && doc.epoch == epoch
+        {
+            if doc.state == files::FileState::Ready {
+                doc.refreshing = false;
+                self.hint = Some(format!("刷新失败：{message}"));
+            } else {
+                doc.apply_error(message);
+            }
+        }
+    }
+
     pub fn switch_file(&mut self, id: u64) {
         if !self.files.iter().any(|doc| doc.id == id) {
             return;
@@ -547,6 +666,9 @@ impl App {
         self.peeks.clear();
         if self.active_file != Some(id) {
             self.active_file = Some(id);
+            if let Some(doc) = self.file_mut(id) {
+                doc.last_check = None;
+            }
             self.body = None;
             if !self.compact_inline() {
                 self.reflow = true;
@@ -1018,13 +1140,15 @@ impl App {
                         return;
                     }
                     if let Some(PeekTarget::Owned(doc)) = self.file_peek.as_mut() {
-                        doc.apply_read(canon_path, revision, &bytes);
+                        if doc.state == files::FileState::Ready {
+                            doc.apply_refresh(canon_path, revision, &bytes);
+                        } else {
+                            doc.apply_read(canon_path, revision, &bytes);
+                        }
                     }
                 }
                 Err(message) => {
-                    if let Some(PeekTarget::Owned(doc)) = self.file_peek.as_mut() {
-                        doc.apply_error(message);
-                    }
+                    self.finish_file_refresh_error(id, epoch, message);
                 }
             }
             return;
@@ -1068,10 +1192,14 @@ impl App {
                     return;
                 }
                 if let Some(doc) = self.file_mut(id) {
-                    doc.apply_read(canon_path, revision, &bytes);
+                    if doc.state == files::FileState::Ready {
+                        doc.apply_refresh(canon_path, revision, &bytes);
+                    } else {
+                        doc.apply_read(canon_path, revision, &bytes);
+                    }
                 }
             }
-            Err(message) => doc.apply_error(message),
+            Err(message) => self.finish_file_refresh_error(id, epoch, message),
         }
     }
 
@@ -1115,6 +1243,9 @@ impl App {
         let origin = self.file(fid).and_then(|doc| doc.origin_session);
         self.files.retain(|doc| doc.id != fid);
         self.entries.retain(|entry| *entry != TabEntry::File(fid));
+        if self.split_doc == Some(fid) {
+            self.split_doc = None;
+        }
         if self.standalone && self.files.is_empty() {
             self.quit = true;
             return Vec::new();
@@ -1239,6 +1370,11 @@ impl App {
                 KeyCode::Backspace | KeyCode::Char('b') if key.modifiers.is_empty() => {
                     if let Some(doc) = self.peek_doc_mut() {
                         doc.pop_jump();
+                    }
+                }
+                KeyCode::Char('r') if key.modifiers.is_empty() => {
+                    if let Some(id) = self.peek_doc().map(|d| d.id) {
+                        return self.request_file_refresh(id, true);
                     }
                 }
                 KeyCode::Char('@') if key.modifiers.is_empty() && !self.standalone => {
@@ -1594,9 +1730,30 @@ impl App {
                         self.open_file_links();
                         return Vec::new();
                     }
-                    KeyCode::Backspace | KeyCode::Char('b') => {
+                    KeyCode::Char('b') | KeyCode::Backspace => {
                         if let Some(doc) = self.file_mut(fid) {
                             doc.pop_jump();
+                        }
+                        return Vec::new();
+                    }
+                    KeyCode::Char('r') => {
+                        return self.request_file_refresh(fid, true);
+                    }
+                    KeyCode::Char('v') => {
+                        if self.standalone {
+                            self.hint = Some("独立文件视图不支持并排".into());
+                        } else if self.layout.screen_width < super::view::SPLIT_MIN_WIDTH {
+                            self.split_doc = None;
+                            self.hint = Some(format!(
+                                "终端不足 {} 列，无法双栏并排（每侧需 60 列）",
+                                super::view::SPLIT_MIN_WIDTH
+                            ));
+                        } else if self.split_doc == Some(fid) {
+                            self.split_doc = None;
+                            self.hint = Some("已关闭并排".into());
+                        } else {
+                            self.split_doc = Some(fid);
+                            self.hint = Some("已开启并排（点击左侧聊天继续输入）".into());
                         }
                         return Vec::new();
                     }
@@ -1895,10 +2052,42 @@ impl App {
                 return Vec::new();
             }
         }
+        if self.layout.file_pane.width > 0
+            && self
+                .layout
+                .file_pane
+                .contains(Position::new(mouse.column, mouse.row))
+            && let Some(sid) = self.split_doc
+        {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    if let Some(doc) = self.file_mut(sid) {
+                        doc.follow = false;
+                        doc.scroll_by(-3);
+                    }
+                    return Vec::new();
+                }
+                MouseEventKind::ScrollDown => {
+                    if let Some(doc) = self.file_mut(sid) {
+                        doc.scroll_by(3);
+                        if doc.scroll < doc.max_scroll() {
+                            doc.follow = false;
+                        }
+                    }
+                    return Vec::new();
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    self.active_file = Some(sid);
+                    return Vec::new();
+                }
+                _ => {}
+            }
+        }
         if let Some(fid) = self.active_file {
             match mouse.kind {
                 MouseEventKind::ScrollUp => {
                     if let Some(doc) = self.file_mut(fid) {
+                        doc.follow = false;
                         doc.scroll_by(-3);
                     }
                     return Vec::new();
@@ -1906,6 +2095,9 @@ impl App {
                 MouseEventKind::ScrollDown => {
                     if let Some(doc) = self.file_mut(fid) {
                         doc.scroll_by(3);
+                        if doc.scroll < doc.max_scroll() {
+                            doc.follow = false;
+                        }
                     }
                     return Vec::new();
                 }
@@ -1914,6 +2106,9 @@ impl App {
                         self.layout.tabs.iter().find(|(rect, _)| rect.contains(at))
                     {
                         self.switch_entry(index);
+                    } else if self.layout.file_pane.width > 0 && self.layout.timeline.contains(at) {
+                        self.active_file = None;
+                        self.tabs[self.active].unseen = None;
                     }
                     return Vec::new();
                 }
