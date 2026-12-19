@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fmt,
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::runtime::Runtime;
@@ -154,8 +154,21 @@ impl Route {
     }
 }
 
+static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("praxis-chat")
+        .enable_all()
+        .build()
+        .expect("failed to build shared chat runtime")
+});
+static POOLED_CLIENT: LazyLock<Client> =
+    LazyLock::new(|| build_client(true, false).expect("failed to build shared pooled HTTP client"));
+static POOLED_HTTP1_CLIENT: LazyLock<Client> = LazyLock::new(|| {
+    build_client(true, true).expect("failed to build shared HTTP/1.1 pooled HTTP client")
+});
+
 pub struct Chat {
-    client: Client,
     primary: Route,
     fallbacks: Vec<Route>,
     effort: Option<String>,
@@ -163,14 +176,12 @@ pub struct Chat {
     cancellation: Cancellation,
     delta: Option<DeltaSink>,
     retry: Option<RetrySink>,
-    runtime: Runtime,
 }
 
 impl Chat {
     pub fn new(config: RuntimeModel, effort: Option<String>) -> Result<Self> {
         let primary = Route::from_runtime(config)?;
         Ok(Self {
-            client: build_client(true, false)?,
             primary,
             fallbacks: Vec::new(),
             effort,
@@ -178,9 +189,6 @@ impl Chat {
             cancellation: Cancellation::new(),
             delta: None,
             retry: None,
-            runtime: tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?,
         })
     }
 
@@ -413,7 +421,6 @@ impl Provider for Chat {
             .map(str::to_owned);
         let (request, tool_choice) = request_from(request)?;
         let Self {
-            client,
             primary,
             fallbacks,
             effort,
@@ -421,7 +428,6 @@ impl Provider for Chat {
             cancellation,
             delta,
             retry,
-            runtime,
         } = self;
         let mut routes = Vec::with_capacity(1 + fallbacks.len());
         routes.push(primary.clone());
@@ -571,13 +577,17 @@ impl Provider for Chat {
                 let mut force_refresh = false;
                 loop {
                     cancellation.check()?;
-                    let unpooled = attempt > 0 || force_refresh || *force_http1;
-                    let retry_client = if unpooled {
+                    let retry_client = if attempt > 0 || force_refresh {
                         build_client(false, *force_http1).ok()
                     } else {
                         None
                     };
-                    let active_client = retry_client.as_ref().unwrap_or(client);
+                    let pooled_client = if *force_http1 {
+                        &*POOLED_HTTP1_CLIENT
+                    } else {
+                        &*POOLED_CLIENT
+                    };
+                    let active_client = retry_client.as_ref().unwrap_or(pooled_client);
                     let refresh_now = std::mem::take(&mut force_refresh);
                     tracing::debug!(
                         model = %route.key,
@@ -928,7 +938,7 @@ impl Provider for Chat {
             }
             Err(park_or_error(earliest_park, last_error))
         });
-        runtime.block_on(async {
+        RUNTIME.block_on(async {
             loop {
                 match tokio::time::timeout(CANCEL_POLL, &mut exchange_fut).await {
                     Ok(result) => return result,
@@ -1671,13 +1681,13 @@ fn output(
         });
         if index == 0 {
             if !reasoning.is_empty() {
-                item["reasoning_content"] = reasoning.clone().into();
+                item["reasoning_content"] = std::mem::take(&mut reasoning).into();
             }
             if !signatures.is_empty() {
-                item["thought_signatures"] = signatures.clone().into();
+                item["thought_signatures"] = std::mem::take(&mut signatures).into();
             }
             if !custom.is_empty() {
-                item["custom_content"] = custom.clone().into();
+                item["custom_content"] = std::mem::take(&mut custom).into();
             }
         }
         output.push(item);
