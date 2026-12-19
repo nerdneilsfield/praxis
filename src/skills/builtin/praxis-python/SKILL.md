@@ -140,6 +140,7 @@ For multi-step work group the items into a few named phases with short names suc
 ```python
 page = await praxis.web.fetch("https://example.com/docs", raw=False)   # GET by the host, so the sandbox network rule does not apply
 print(page.text[:2000], page.truncated)                                # Markdown; the whole body via page.outputId
+hits = await praxis.web.search("rust ratatui", limit=5)                # unified MCP/Magpie/Praxis search with citations & recoverable error
 
 page = await praxis.output.lines(output_id, offset=0, contains="error", limit=50)   # Page(lines, nextOffset, eof)
 events = await praxis.history.read(after=0, limit=20)  # [Event(seq, kind, text)]

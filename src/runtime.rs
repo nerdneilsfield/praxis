@@ -842,6 +842,27 @@ impl Kernels {
                         req => {
                             let result = (|| -> Result<Value> {
                                 Ok(match req {
+                                    Request::WebSearch {
+                                        query,
+                                        limit,
+                                        backend,
+                                    } => {
+                                        let event = run_web_search(
+                                            history,
+                                            config,
+                                            mcp,
+                                            WebSearchArgs {
+                                                query: &query,
+                                                limit: limit.unwrap_or(5).clamp(1, 20),
+                                                backend_override: backend.as_deref(),
+                                            },
+                                            &cancellation,
+                                            deadline,
+                                        );
+                                        let mut out = serde_json::to_value(&event)?;
+                                        out["ok"] = json!(event.error.is_none());
+                                        out
+                                    }
                                     Request::HistorySearch(mut params) => {
                                         let session = &mut params.scope.session_id;
                                         if hosted {
@@ -1306,6 +1327,338 @@ fn fetch(url: &str, raw: bool, limit: usize, cancellation: &Cancellation) -> Res
             } => Err("turn cancelled".into()),
         }
     })
+}
+
+fn find_mcp_search_tool(
+    mcp: &Mcp,
+    preferred: Option<&str>,
+    cancellation: &Cancellation,
+    deadline: Option<Instant>,
+) -> Option<(String, String)> {
+    let cfg = mcp.config();
+    let mut order: Vec<String> = Vec::new();
+    if let Some(pref) = preferred.filter(|s| !s.trim().is_empty())
+        && cfg.servers.contains_key(pref)
+        && cfg.servers[pref].enabled.unwrap_or(true)
+    {
+        order.push(pref.to_owned());
+    }
+    if cfg.servers.contains_key("magpie")
+        && cfg.servers["magpie"].enabled.unwrap_or(true)
+        && !order.iter().any(|s| s == "magpie")
+    {
+        order.push("magpie".into());
+    }
+    for (name, server) in &cfg.servers {
+        if server.enabled.unwrap_or(true) && !order.iter().any(|s| s == name) {
+            order.push(name.clone());
+        }
+    }
+    for server in order {
+        let Ok(tools) = mcp.tools(&server, cancellation, deadline) else {
+            continue;
+        };
+        if let Some(tool) = tools.as_array().into_iter().flatten().find_map(|t| {
+            let name = t["name"].as_str()?;
+            crate::web_search::is_mcp_search_tool(name).then(|| name.to_owned())
+        }) {
+            return Some((server, tool));
+        }
+    }
+    None
+}
+
+fn praxis_backend_search(
+    web: &crate::config::Web,
+    backend: &str,
+    query: &str,
+    limit: usize,
+    cancellation: &Cancellation,
+) -> Result<(
+    Vec<crate::web_search::WebSearchResult>,
+    Vec<crate::web_search::WebCitation>,
+)> {
+    let backend_lc = backend.trim().to_ascii_lowercase();
+    let default_endpoint = match backend_lc.as_str() {
+        "serper" => Some("https://google.serper.dev/search"),
+        "tavily" => Some("https://api.tavily.com/search"),
+        "brave" => Some("https://api.search.brave.com/res/v1/web/search"),
+        _ => None,
+    };
+    let endpoint = web
+        .endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(default_endpoint)
+        .ok_or_else(|| format!("web.search backend `{backend}` has no endpoint configured"))?;
+    let mut target = url::Url::parse(endpoint).map_err(|e| format!("web.search endpoint: {e}"))?;
+    if !matches!(target.scheme(), "http" | "https") {
+        return Err("web.search endpoint must use http or https".into());
+    }
+    if backend_lc == "brave" {
+        let count = limit.to_string();
+        target
+            .query_pairs_mut()
+            .append_pair("q", query)
+            .append_pair("count", &count);
+    }
+    let key = match web
+        .api_key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(var) => Some(
+            std::env::var(var)
+                .map_err(|_| format!("web.search credential env `{var}` is not set"))?,
+        ),
+        None => None,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let label = format!("praxis:{backend_lc}");
+    let body = runtime.block_on(async {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()?;
+        let req = async {
+            let mut builder = match backend_lc.as_str() {
+                "brave" => client.get(target),
+                "serper" => client.post(target).json(&json!({"q": query, "num": limit})),
+                "tavily" => client.post(target).json(&json!({
+                    "query": query,
+                    "max_results": limit,
+                    "api_key": key.as_deref().unwrap_or_default(),
+                })),
+                _ => client
+                    .post(target)
+                    .json(&json!({"query": query, "limit": limit})),
+            };
+            if let Some(token) = key.as_deref() {
+                match backend_lc.as_str() {
+                    "serper" => builder = builder.header("X-API-KEY", token),
+                    "brave" => builder = builder.header("X-Subscription-Token", token),
+                    "tavily" => {}
+                    _ => builder = builder.bearer_auth(token),
+                }
+            }
+            let resp = builder.send().await?;
+            let status = resp.status();
+            let text = resp.text().await?;
+            if !status.is_success() {
+                return Err(
+                    format!("web.search backend `{backend}` returned HTTP {status}").into(),
+                );
+            }
+            serde_json::from_str::<Value>(&text).map_err(|e| {
+                format!("web.search backend `{backend}` returned invalid JSON: {e}").into()
+            })
+        };
+        tokio::select! {
+            res = req => res,
+            _ = async {
+                while !cancellation.is_cancelled() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            } => Err::<Value, Box<dyn std::error::Error>>("turn cancelled".into()),
+        }
+    })?;
+    Ok(crate::web_search::parse_search_results(
+        &body, &label, query, limit,
+    ))
+}
+
+struct WebSearchArgs<'a> {
+    query: &'a str,
+    limit: usize,
+    backend_override: Option<&'a str>,
+}
+
+fn run_web_search(
+    history: &mut History,
+    config: &SessionConfig,
+    mcp: &Mcp,
+    args: WebSearchArgs<'_>,
+    cancellation: &Cancellation,
+    deadline: Option<Instant>,
+) -> crate::web_search::WebSearchEvent {
+    let WebSearchArgs {
+        query,
+        limit,
+        backend_override,
+    } = args;
+    let call_id = format!("ws-{}", uuid::Uuid::new_v4().simple());
+    let turn_id = Some(history.turn_id().to_owned());
+    let session_id = Some(history.session.clone());
+    let trimmed = query.trim();
+    if config.web.mode == crate::config::WebMode::Off {
+        let event = crate::web_search::WebSearchEvent {
+            session_id,
+            turn_id,
+            call_id,
+            backend: "off".into(),
+            query: trimmed.to_owned(),
+            provider_executed: false,
+            results: Vec::new(),
+            citations: Vec::new(),
+            error: Some("web search is disabled (web.mode = \"off\")".into()),
+        };
+        let _ = history.event("web_search_failed", &json!(event));
+        return event;
+    }
+    let mode = match backend_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("mcp") | Some("magpie") => crate::config::WebMode::Mcp,
+        Some("praxis") => crate::config::WebMode::Praxis,
+        Some("hosted") => crate::config::WebMode::Hosted,
+        Some("off") => crate::config::WebMode::Off,
+        Some("auto") | None => config.web.mode,
+        Some(other) => {
+            let event = crate::web_search::WebSearchEvent {
+                session_id,
+                turn_id,
+                call_id,
+                backend: other.to_owned(),
+                query: trimmed.to_owned(),
+                provider_executed: false,
+                results: Vec::new(),
+                citations: Vec::new(),
+                error: Some(format!("unknown web.search backend `{other}`")),
+            };
+            let _ = history.event("web_search_failed", &json!(event));
+            return event;
+        }
+    };
+    if trimmed.is_empty() {
+        let event = crate::web_search::WebSearchEvent {
+            session_id,
+            turn_id,
+            call_id,
+            backend: "none".into(),
+            query: String::new(),
+            provider_executed: false,
+            results: Vec::new(),
+            citations: Vec::new(),
+            error: Some("web.search query must not be empty".into()),
+        };
+        let _ = history.event("web_search_failed", &json!(event));
+        return event;
+    }
+    let _ = history.event(
+        "web_search_started",
+        &json!({
+            "session_id": session_id,
+            "turn_id": turn_id,
+            "call_id": call_id,
+            "query": trimmed,
+            "provider_executed": false,
+        }),
+    );
+    let mcp_tool = if matches!(
+        mode,
+        crate::config::WebMode::Auto | crate::config::WebMode::Mcp
+    ) {
+        find_mcp_search_tool(
+            mcp,
+            config.web.mcp_server.as_deref(),
+            cancellation,
+            deadline,
+        )
+    } else {
+        None
+    };
+    let mcp_pair = mcp_tool.as_ref().map(|(s, t)| (s.as_str(), t.as_str()));
+    let selected = crate::web_search::select_backend(
+        mode,
+        &crate::web_search::SearchCapability::Unknown,
+        mcp_pair,
+        config.web.backend.as_deref(),
+    );
+    let mut event = crate::web_search::WebSearchEvent {
+        session_id,
+        turn_id,
+        call_id,
+        backend: "none".into(),
+        query: trimmed.to_owned(),
+        provider_executed: false,
+        results: Vec::new(),
+        citations: Vec::new(),
+        error: None,
+    };
+    match selected {
+        crate::web_search::SearchCapability::Mcp { server, tool } => {
+            event.backend = format!("mcp:{server}:{tool}");
+            let _ = history.event("web_search_call", &json!(event));
+            match mcp.call(
+                &server,
+                &tool,
+                &json!({"query": trimmed}),
+                cancellation,
+                deadline,
+            ) {
+                Ok(val) if val["isError"] == true => {
+                    let msg = val["content"]
+                        .as_array()
+                        .and_then(|arr| arr.first())
+                        .and_then(|item| item["text"].as_str())
+                        .unwrap_or("MCP web search returned isError=true");
+                    event.error = Some(msg.to_owned());
+                }
+                Ok(val) => {
+                    let (results, citations) = crate::web_search::parse_search_results(
+                        &val,
+                        &event.backend,
+                        trimmed,
+                        limit,
+                    );
+                    event.results = results;
+                    event.citations = citations;
+                }
+                Err(err) => event.error = Some(err.to_string()),
+            }
+        }
+        crate::web_search::SearchCapability::PraxisBackend { backend } => {
+            event.backend = format!("praxis:{backend}");
+            let _ = history.event("web_search_call", &json!(event));
+            match praxis_backend_search(&config.web, &backend, trimmed, limit, cancellation) {
+                Ok((results, citations)) => {
+                    event.results = results;
+                    event.citations = citations;
+                }
+                Err(err) => event.error = Some(err.to_string()),
+            }
+        }
+        crate::web_search::SearchCapability::Unknown => {
+            event.backend = "hosted".into();
+            event.error = Some(
+                "hosted web search executes inside compatible Provider responses, not via local runtime"
+                    .into(),
+            );
+        }
+        crate::web_search::SearchCapability::Unsupported { reason } => {
+            event.error = Some(reason);
+        }
+        crate::web_search::SearchCapability::Hosted { tool_name } => {
+            event.backend = format!("hosted:{tool_name}");
+            event.error = Some(
+                "hosted web search executes inside compatible Provider responses, not via local runtime"
+                    .into(),
+            );
+        }
+    }
+    if event.error.is_some() {
+        let _ = history.event("web_search_failed", &json!(event));
+    } else {
+        let _ = history.event("web_search_result", &json!(event));
+        let _ = history.event("web_search_finished", &json!(event));
+    }
+    event
 }
 
 /// Whether a `Content-Type` says the body is text a program can read.

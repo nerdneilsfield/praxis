@@ -69,6 +69,7 @@ pub(crate) fn capabilities(
             daemon.or(control)
         ),
         entry("models", "await praxis.models()", None),
+        entry("web.search", "await praxis.web.search(query)", None),
         entry("skills.list", "await praxis.skills.list()", None),
         entry("mcp.tools", "await praxis.mcp.servers()", bridge.or(mcp)),
         entry("process.network", "/permissions", bridge.or(network)),
@@ -559,6 +560,15 @@ pub(crate) enum Request {
         #[serde(default)]
         raw: bool,
     },
+    /// Unified web search via MCP/Magpie or configured Praxis fallback backend.
+    #[serde(rename = "web.search")]
+    WebSearch {
+        query: String,
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        backend: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -797,6 +807,14 @@ pub enum Web {
         /// Return the response body as it is instead of converting HTML
         #[arg(long)]
         raw: bool,
+    },
+    /// Search the web via MCP/Magpie or configured Praxis fallback backend
+    Search {
+        query: String,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        backend: Option<String>,
     },
 }
 
@@ -1121,6 +1139,15 @@ fn to_request(action: Action) -> Result<Request> {
         },
         Action::Jobs(Jobs::Stop { id }) => Request::JobsStop { id },
         Action::Web(Web::Fetch { url, raw }) => Request::WebFetch { url, raw },
+        Action::Web(Web::Search {
+            query,
+            limit,
+            backend,
+        }) => Request::WebSearch {
+            query,
+            limit,
+            backend,
+        },
         Action::Sleep { seconds } => Request::Sleep {
             duration: (seconds * 1000.0) as u64,
         },

@@ -2,6 +2,7 @@
 
 use crate::config::{ModelApi, WebMode};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     sync::{LazyLock, Mutex},
@@ -116,6 +117,100 @@ pub fn route_supports_hosted_probe(
 /// Hosted tool name declared for a Responses-compatible route.
 pub fn hosted_tool_name(_provider: Option<&str>, _base_url: Option<&str>) -> &'static str {
     "web_search"
+}
+
+pub fn is_mcp_search_tool(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "web_search"
+        || lower == "search_web"
+        || lower.ends_with("__web_search")
+        || lower.ends_with("__search_web")
+}
+
+/// Normalize search results from MCP (`CallToolResult`), Serper, Tavily, Brave, or generic JSON.
+pub fn parse_search_results(
+    raw: &Value,
+    backend: &str,
+    query: &str,
+    limit: usize,
+) -> (Vec<WebSearchResult>, Vec<WebCitation>) {
+    let cap = limit.max(1);
+    let root = extract_search_root(raw);
+    let candidates = root
+        .get("organic")
+        .and_then(Value::as_array)
+        .or_else(|| root.get("results").and_then(Value::as_array))
+        .or_else(|| root.pointer("/web/results").and_then(Value::as_array))
+        .or_else(|| root.as_array());
+    let mut results = Vec::new();
+    let mut citations = Vec::new();
+    for item in candidates.into_iter().flatten() {
+        if results.len() >= cap {
+            break;
+        }
+        let Some(url) = item["url"]
+            .as_str()
+            .or_else(|| item["link"].as_str())
+            .map(str::trim)
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        else {
+            continue;
+        };
+        let title = item["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(url)
+            .to_owned();
+        let snippet = item["snippet"]
+            .as_str()
+            .or_else(|| item["content"].as_str())
+            .or_else(|| item["description"].as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let published_at = item["published_at"]
+            .as_str()
+            .or_else(|| item["published_date"].as_str())
+            .or_else(|| item["date"].as_str())
+            .or_else(|| item["age"].as_str())
+            .map(str::to_owned);
+        let citation = WebCitation {
+            url: url.to_owned(),
+            title: Some(title.clone()),
+            start_index: None,
+            end_index: None,
+        };
+        if !citations.iter().any(|c: &WebCitation| c.url == url) {
+            citations.push(citation.clone());
+        }
+        results.push(WebSearchResult {
+            backend: backend.to_owned(),
+            query: query.to_owned(),
+            title,
+            url: url.to_owned(),
+            snippet,
+            published_at,
+            citations: vec![citation],
+        });
+    }
+    (results, citations)
+}
+
+fn extract_search_root(raw: &Value) -> Value {
+    if let Some(structured) = raw.get("structuredContent").filter(|v| !v.is_null()) {
+        return structured.clone();
+    }
+    if let Some(parts) = raw.get("content").and_then(Value::as_array) {
+        for part in parts {
+            if let Some(text) = part["text"].as_str()
+                && let Ok(parsed) = serde_json::from_str::<Value>(text)
+            {
+                return parsed;
+            }
+        }
+    }
+    raw.clone()
 }
 
 /// Select exactly one search backend for the current request/call.
@@ -394,5 +489,34 @@ mod tests {
         let encoded = serde_json::to_value(&event).unwrap();
         let decoded: WebSearchEvent = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded, event);
+    }
+
+    #[test]
+    fn parse_search_results_normalizes_mcp_serper_tavily_and_brave() {
+        let mcp = serde_json::json!({
+            "content": [{"type": "text", "text": r#"{"results":[{"title":"Doc","url":"https://example.org/doc","snippet":"Hello","published_date":"2026-01-01"},{"title":"Bad","url":"file:///etc/passwd"}]}"#}]
+        });
+        let (rows, cites) = parse_search_results(&mcp, "mcp:magpie:web_search", "q", 5);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "Doc");
+        assert_eq!(rows[0].url, "https://example.org/doc");
+        assert_eq!(rows[0].published_at.as_deref(), Some("2026-01-01"));
+        assert_eq!(cites.len(), 1);
+
+        let serper =
+            serde_json::json!({"organic": [{"title":"S","link":"https://s.test","snippet":"s"}]});
+        assert_eq!(
+            parse_search_results(&serper, "praxis:serper", "q", 5).0[0].url,
+            "https://s.test"
+        );
+
+        let brave = serde_json::json!({"web":{"results":[{"title":"B","url":"https://b.test","description":"d"}]}});
+        assert_eq!(
+            parse_search_results(&brave, "praxis:brave", "q", 5).0[0].snippet,
+            "d"
+        );
+        assert!(is_mcp_search_tool("minimax-plugin__web_search"));
+        assert!(is_mcp_search_tool("search_web"));
+        assert!(!is_mcp_search_tool("file_read"));
     }
 }
