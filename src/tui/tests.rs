@@ -9162,3 +9162,262 @@ fn f3_p1_stale_search_utf8_checkbox_rev_and_delta_undo_budget() {
     app.key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
     assert_eq!(app.file(bid).unwrap().text.len(), 6 * 1024 * 1024 + 127);
 }
+
+#[test]
+fn f4b_multiselect_tsv_paste_structure_freeze_widths_and_f4a_fixes() {
+    use super::table::TableAction;
+    let buf_text = |term: &Terminal<TestBackend>| {
+        let buf = term.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                let mut row = String::new();
+                let mut x = 0;
+                while x < buf.area.width {
+                    let sym = buf[(x, y)].symbol();
+                    row.push_str(sym);
+                    x += unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+                }
+                row
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let mut term = Terminal::new(TestBackend::new(34, 14)).unwrap();
+
+    // 1. F4a P1 #2: CRLF record separator + quoted in-field LF preserved byte-for-byte on edit & reload.
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    let raw_crlf = "id,note\r\n1,\"甲\n乙\"\r\n";
+    let eff = app.open_file("crlf.csv");
+    let (fid, req) = match eff.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        fid,
+        req.epoch,
+        req.base_edit_gen,
+        Ok(("crlf.csv".into(), "r1".into(), raw_crlf.as_bytes().to_vec())),
+    );
+    // Edit cell A2: "1" -> "2" WITHOUT pressing second Enter yet (tests F4a P1 #1!).
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+    assert!(app.file(fid).unwrap().table_editing());
+    assert!(
+        app.file(fid).unwrap().is_dirty(),
+        "active cell_edit must mark document dirty even before Enter"
+    );
+
+    // External refresh while cell_edit is active must NOT drop cell_edit!
+    app.finish_file_read(
+        fid,
+        req.epoch,
+        req.base_edit_gen,
+        Ok((
+            "crlf.csv".into(),
+            "r2".into(),
+            "id,note\r\n9,\"外部\"\r\n".as_bytes().to_vec(),
+        )),
+    );
+    assert!(app.file(fid).unwrap().table_editing());
+    assert_eq!(
+        app.file(fid)
+            .unwrap()
+            .table
+            .as_ref()
+            .unwrap()
+            .cell_edit
+            .as_deref(),
+        Some("2")
+    );
+    assert!(app.file(fid).unwrap().conflict.is_some());
+
+    // Ctrl+Q while cell_edit is active prompts instead of quitting silently.
+    let quit_eff = app.key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+    assert!(quit_eff.is_empty());
+    assert!(matches!(
+        app.pending_file_action,
+        Some(super::app::PendingFileAction::Quit(id)) if id == fid
+    ));
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.pending_file_action.is_none());
+
+    // Ctrl+S while cell_edit is active commits cell_edit first and emits WriteFile with exact bytes.
+    let save_eff = app.key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    let written = match save_eff.as_slice() {
+        [(_, Effect::WriteFile(wreq))] => wreq.bytes.clone(),
+        other => panic!("expected WriteFile, got {} effects", other.len()),
+    };
+    assert!(!app.file(fid).unwrap().table_editing());
+    let expected = "id,note\r\n2,\"甲\n乙\"\r\n";
+    assert_eq!(
+        String::from_utf8(written.clone()).unwrap(),
+        expected,
+        "record CRLF and quoted in-field LF must both survive save"
+    );
+    // Reload field-by-field into a fresh TableData and verify.
+    let reloaded = super::table::TableData::parse_bytes(&written, b',').unwrap();
+    assert!(reloaded.record_crlf);
+    assert_eq!(reloaded.rows, vec![vec!["id", "note"], vec!["2", "甲\n乙"]]);
+
+    // 2. F4a P2 #4: H toggle header off + p twice preserves `has_header == false` and cursor.
+    let eff_hdr = app.open_file("hdr.csv");
+    let (hid, hreq) = match eff_hdr.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        hid,
+        hreq.epoch,
+        hreq.base_edit_gen,
+        Ok(("hdr.csv".into(), "h1".into(), b"a,b\n1,2\n3,4\n".to_vec())),
+    );
+    app.key(KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT));
+    app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    assert!(!app.file(hid).unwrap().table.as_ref().unwrap().has_header);
+    let cursor_before = app.file(hid).unwrap().table.as_ref().unwrap().cursor;
+    app.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+    assert_eq!(app.file(hid).unwrap().mode, super::files::ViewMode::Table);
+    assert!(!app.file(hid).unwrap().table.as_ref().unwrap().has_header);
+    assert_eq!(
+        app.file(hid).unwrap().table.as_ref().unwrap().cursor,
+        cursor_before
+    );
+
+    // 3. F4a P2 #3: Read-only archived CSV rejects Enter/e/S/paste/structure mutations.
+    let mut ro = super::files::FileDoc::new_artifact(99, None, "/ws".into(), "a1".into(), None);
+    ro.apply_artifact_read(Some("out.csv".into()), None, b"k,v\n1,2\n", false);
+    assert_eq!(ro.mode, super::files::ViewMode::Table);
+    assert!(
+        ro.table_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .is_err()
+    );
+    assert!(!ro.table_editing());
+    assert!(ro.table_paste_tsv("9\t9").is_err());
+    assert!(ro.table_action(TableAction::DeleteRow).is_err());
+    assert_eq!(ro.replace_all("1", "9"), 0);
+    // View-only actions still succeed on archived CSV.
+    assert!(ro.table_action(TableAction::ToggleFreeze).is_ok());
+    assert!(ro.table_action(TableAction::WidenCol).is_ok());
+
+    // 4. F4b: Multi-cell selection, TSV copy, atomic multiline TSV paste + 1-step undo/redo,
+    //    out-of-range paste rejected atomically, freeze col A + horizontal scroll, col widths,
+    //    and row/col structure actions.
+    let eff_g = app.open_file("grid.csv");
+    let (gid, greq) = match eff_g.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    let grid_raw = "id,c1,c2,c3,c4\nR1,a,b,c,d\nR2,e,f,g,h\nR3,i,j,k,l\n";
+    app.finish_file_read(
+        gid,
+        greq.epoch,
+        greq.base_edit_gen,
+        Ok(("grid.csv".into(), "g1".into(), grid_raw.as_bytes().to_vec())),
+    );
+    // Shift+Right, Shift+Down selects A2:B3 and copies TSV.
+    app.key(KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT));
+    app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+    let copy_eff = app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+    match copy_eff.as_slice() {
+        [(_, Effect::Copy(tsv))] => assert_eq!(tsv, "R1\ta\nR2\te"),
+        other => panic!("expected Copy, got {} effects", other.len()),
+    }
+    // Paste multiline quoted TSV starting at A2 (1 atomic undo step).
+    let before_paste = app.file(gid).unwrap().text.clone();
+    app.file_mut(gid)
+        .unwrap()
+        .table_paste_tsv("X1\t\"m1\nm2\"\nX2\tY2")
+        .unwrap();
+    assert_eq!(
+        app.file(gid).unwrap().table.as_ref().unwrap().rows[1][1],
+        "m1\nm2"
+    );
+    assert!(app.file_mut(gid).unwrap().undo_edit());
+    assert_eq!(app.file(gid).unwrap().text, before_paste);
+    assert!(app.file_mut(gid).unwrap().redo_edit());
+    assert_eq!(
+        app.file(gid).unwrap().table.as_ref().unwrap().rows[2][1],
+        "Y2"
+    );
+    // Out-of-range paste is rejected atomically with no partial mutation.
+    let before_bad = app.file(gid).unwrap().text.clone();
+    assert!(
+        app.file_mut(gid)
+            .unwrap()
+            .table_paste_tsv("1\t2\t3\t4\t5\t6\t7")
+            .is_err()
+    );
+    assert_eq!(app.file(gid).unwrap().text, before_bad);
+
+    // Freeze col A (`F`), widen col B (`]`), scroll right to col E -> col A stays pinned left of `┃`.
+    app.key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+    app.key(KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT));
+    assert_eq!(
+        app.file(gid).unwrap().table.as_ref().unwrap().frozen_cols,
+        1
+    );
+    app.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    let auto_w = app
+        .file(gid)
+        .unwrap()
+        .table
+        .as_ref()
+        .unwrap()
+        .effective_col_width(1);
+    app.key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE));
+    assert_eq!(
+        app.file(gid)
+            .unwrap()
+            .table
+            .as_ref()
+            .unwrap()
+            .effective_col_width(1),
+        (auto_w + 4).clamp(6, 48)
+    );
+    app.key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE));
+    assert_eq!(
+        app.file(gid).unwrap().table.as_ref().unwrap().col_widths[1],
+        0
+    );
+    for _ in 0..4 {
+        app.key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    }
+    term.draw(|f| view::fullscreen(&mut app, f)).unwrap();
+    let frozen_screen = buf_text(&term);
+    assert!(frozen_screen.contains("A:id"), "{frozen_screen}");
+    assert!(frozen_screen.contains("┃"), "{frozen_screen}");
+    assert!(frozen_screen.contains("E:c4"), "{frozen_screen}");
+    assert!(
+        !frozen_screen.contains("B:c1"),
+        "B:c1 should scroll off while A:id stays frozen:\n{frozen_screen}"
+    );
+
+    // Structure actions: insert row, duplicate row, move row up, delete row, insert/dup/move/delete col.
+    let tdoc = app.file_mut(gid).unwrap();
+    let n0 = tdoc.table.as_ref().unwrap().rows.len();
+    tdoc.table_action(TableAction::InsertRowBelow).unwrap();
+    assert_eq!(tdoc.table.as_ref().unwrap().rows.len(), n0 + 1);
+    tdoc.table_action(TableAction::DuplicateRow).unwrap();
+    assert_eq!(tdoc.table.as_ref().unwrap().rows.len(), n0 + 2);
+    tdoc.table_action(TableAction::MoveRowUp).unwrap();
+    tdoc.table_action(TableAction::DeleteRow).unwrap();
+    assert_eq!(tdoc.table.as_ref().unwrap().rows.len(), n0 + 1);
+    let c0 = tdoc.table.as_ref().unwrap().max_cols;
+    tdoc.table_action(TableAction::InsertColRight).unwrap();
+    assert_eq!(tdoc.table.as_ref().unwrap().max_cols, c0 + 1);
+    tdoc.table_action(TableAction::DuplicateCol).unwrap();
+    assert_eq!(tdoc.table.as_ref().unwrap().max_cols, c0 + 2);
+    tdoc.table_action(TableAction::MoveColLeft).unwrap();
+    tdoc.table_action(TableAction::DeleteCol).unwrap();
+    assert_eq!(tdoc.table.as_ref().unwrap().max_cols, c0 + 1);
+
+    // Verify saved bytes parse cleanly as valid CSV.
+    let out_bytes = tdoc.current_bytes();
+    let reparsed = super::table::TableData::parse_bytes(&out_bytes, b',').unwrap();
+    assert_eq!(reparsed.rows.len(), n0 + 1);
+    assert_eq!(reparsed.max_cols, c0 + 1);
+}

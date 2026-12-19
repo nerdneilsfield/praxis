@@ -613,6 +613,7 @@ impl App {
                         PickerKind::FileOutline
                             | PickerKind::FileLinks
                             | PickerKind::FileCheckboxes
+                            | PickerKind::TableActions
                     )
             )
         });
@@ -915,6 +916,31 @@ impl App {
             })
             .collect();
         self.tabs[self.active].show_picker(PickerKind::FileLinks, "文档链接", rows, 0);
+    }
+
+    fn open_table_actions(&mut self) {
+        let rows: Vec<PickerRow> = super::table::TableAction::ALL
+            .iter()
+            .map(|&(_, id, label)| PickerRow {
+                id: id.to_owned(),
+                search: format!("{id} {label}"),
+                group: None,
+                line: ratatui::text::Line::raw(label),
+            })
+            .collect();
+        self.tabs[self.active].show_picker(PickerKind::TableActions, "表格命令", rows, 0);
+    }
+
+    fn handle_table_action_pick(&mut self, id: &str) {
+        let Some(action) = super::table::TableAction::from_id(id) else {
+            return;
+        };
+        if let Some(doc) = self.focused_file_mut() {
+            match doc.table_action(action) {
+                Ok(()) => self.hint = Some("已执行表格操作（u/Ctrl+Z 可撤销）".into()),
+                Err(err) => self.hint = Some(err),
+            }
+        }
     }
 
     fn open_file_checkboxes(&mut self) {
@@ -1602,6 +1628,13 @@ impl App {
         let Some(doc) = self.file_or_peek_mut(id) else {
             return Vec::new();
         };
+        if doc.table_editing()
+            && let Err(err) = doc.commit_table_edit()
+        {
+            self.pending_file_action = None;
+            self.hint = Some(err);
+            return Vec::new();
+        }
         match doc.begin_save(override_revision, save_as_path) {
             Ok(req) => {
                 self.hint = Some("正在保存…".into());
@@ -1939,7 +1972,10 @@ impl App {
             && let Some(Popup::Picker(p)) = self.popups.last()
             && matches!(
                 p.kind,
-                PickerKind::FileOutline | PickerKind::FileLinks | PickerKind::FileCheckboxes
+                PickerKind::FileOutline
+                    | PickerKind::FileLinks
+                    | PickerKind::FileCheckboxes
+                    | PickerKind::TableActions
             )
             && key.modifiers.is_empty()
             && key.kind == KeyEventKind::Press
@@ -1952,6 +1988,7 @@ impl App {
                     PickerKind::FileOutline => self.handle_file_outline_pick(&id),
                     PickerKind::FileLinks => return self.handle_file_link_pick(&id),
                     PickerKind::FileCheckboxes => self.handle_file_checkbox_pick(&id),
+                    PickerKind::TableActions => self.handle_table_action_pick(&id),
                     _ => {}
                 }
             }
@@ -2424,6 +2461,9 @@ impl App {
             {
                 let cell_editing = self.file(fid).is_some_and(files::FileDoc::table_editing);
                 if cell_editing {
+                    if ctrl && key.code == KeyCode::Char('s') {
+                        return self.save_file(fid, None, None);
+                    }
                     if let Some(doc) = self.file_mut(fid) {
                         match doc.table_key(key) {
                             Ok(true) => {
@@ -2455,9 +2495,60 @@ impl App {
                     }
                     return Vec::new();
                 }
-                if key.modifiers.is_empty() && matches!(key.code, KeyCode::Char('p') | KeyCode::Tab)
-                {
+                if key.modifiers.is_empty() && key.code == KeyCode::Char('p') {
                     self.toggle_active_file_mode();
+                    return Vec::new();
+                }
+                if key.modifiers.is_empty() && key.code == KeyCode::Char('m') {
+                    self.open_table_actions();
+                    return Vec::new();
+                }
+                if key.modifiers.is_empty() && key.code == KeyCode::Char('/') {
+                    let buf = self
+                        .file(fid)
+                        .map(|d| d.search_query.clone())
+                        .unwrap_or_default();
+                    self.file_prompt = Some(FilePrompt::Search { doc_id: fid, buf });
+                    return Vec::new();
+                }
+                if key.modifiers.is_empty() && key.code == KeyCode::Char('n') {
+                    if let Some(doc) = self.file_mut(fid) {
+                        let _ = doc.step_search(true);
+                    }
+                    return Vec::new();
+                }
+                if key.code == KeyCode::Char('N')
+                    && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
+                {
+                    if let Some(doc) = self.file_mut(fid) {
+                        let _ = doc.step_search(false);
+                    }
+                    return Vec::new();
+                }
+                if key.code == KeyCode::Char('S')
+                    && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
+                {
+                    if self.file(fid).is_some_and(|d| d.artifact_id.is_some()) {
+                        self.hint = Some("归档产物为只读，不能编辑".into());
+                        return Vec::new();
+                    }
+                    let find = self
+                        .file(fid)
+                        .map(|d| d.search_query.clone())
+                        .unwrap_or_default();
+                    self.file_prompt = Some(FilePrompt::ReplaceFind { doc_id: fid, find });
+                    return Vec::new();
+                }
+                if key.modifiers.is_empty() && key.code == KeyCode::Char('c') && !has_conflict {
+                    if let Some(doc) = self.file(fid) {
+                        match doc.table_copy_tsv() {
+                            Ok(tsv) => {
+                                self.hint = Some("已复制选区为 TSV".into());
+                                return vec![(fid, Effect::Copy(tsv))];
+                            }
+                            Err(err) => self.hint = Some(err),
+                        }
+                    }
                     return Vec::new();
                 }
                 if key.code == KeyCode::Esc && key.modifiers.is_empty() {
@@ -2478,6 +2569,10 @@ impl App {
                 if key.code == KeyCode::Char('A')
                     && (key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT)
                 {
+                    if self.file(fid).is_some_and(|d| d.artifact_id.is_some()) {
+                        self.hint = Some("归档产物为只读，不能写回".into());
+                        return Vec::new();
+                    }
                     self.file_prompt = Some(FilePrompt::SaveAs {
                         doc_id: fid,
                         buf: String::new(),
@@ -2996,20 +3091,53 @@ impl App {
             }
         }
         if let Some(fid) = self.active_file {
+            let is_table = self.file(fid).is_some_and(|d| {
+                d.mode == files::ViewMode::Table && !d.editing && !d.conflict_diff_open
+            });
             match mouse.kind {
                 MouseEventKind::ScrollUp => {
                     if let Some(doc) = self.file_mut(fid) {
-                        doc.follow = false;
-                        doc.scroll_by(-3);
+                        if is_table {
+                            if let Some(t) = doc.table.as_mut() {
+                                t.cursor.0 = t
+                                    .cursor
+                                    .0
+                                    .saturating_sub(3)
+                                    .max(t.data_start().min(t.rows.len().saturating_sub(1)));
+                                t.ensure_cursor_visible();
+                            }
+                        } else {
+                            doc.follow = false;
+                            doc.scroll_by(-3);
+                        }
                     }
                     return Vec::new();
                 }
                 MouseEventKind::ScrollDown => {
                     if let Some(doc) = self.file_mut(fid) {
-                        doc.scroll_by(3);
-                        if doc.scroll < doc.max_scroll() {
-                            doc.follow = false;
+                        if is_table {
+                            if let Some(t) = doc.table.as_mut() {
+                                t.cursor.0 = t
+                                    .cursor
+                                    .0
+                                    .saturating_add(3)
+                                    .min(t.rows.len().saturating_sub(1));
+                                t.ensure_cursor_visible();
+                            }
+                        } else {
+                            doc.scroll_by(3);
+                            if doc.scroll < doc.max_scroll() {
+                                doc.follow = false;
+                            }
                         }
+                    }
+                    return Vec::new();
+                }
+                MouseEventKind::Drag(MouseButton::Left) if is_table => {
+                    if let Some(doc) = self.file_mut(fid)
+                        && let Some(t) = doc.table.as_mut()
+                    {
+                        t.mouse_drag(at.x, at.y);
                     }
                     return Vec::new();
                 }
@@ -3021,6 +3149,11 @@ impl App {
                     } else if self.layout.file_pane.width > 0 && self.layout.timeline.contains(at) {
                         self.active_file = None;
                         self.tabs[self.active].unseen = None;
+                    } else if is_table
+                        && let Some(doc) = self.file_mut(fid)
+                        && let Some(t) = doc.table.as_mut()
+                    {
+                        t.mouse_down(at.x, at.y);
                     }
                     return Vec::new();
                 }

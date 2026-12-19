@@ -462,6 +462,9 @@ impl FileDoc {
         if let Some(name) = name.filter(|s| !s.is_empty()) {
             self.title = basename(&name);
             self.path = name;
+            if self.state == FileState::Loading {
+                self.mode = default_mode(&self.path);
+            }
         }
         self.revision = sha256;
         let decoded = match std::str::from_utf8(bytes) {
@@ -539,7 +542,7 @@ impl FileDoc {
                     self.refresh_search_matches();
                 }
                 if self.mode == ViewMode::Table {
-                    self.sync_table_from_text(false);
+                    self.sync_table_from_bytes(bytes, false);
                 } else {
                     self.table = None;
                     self.table_error = None;
@@ -577,13 +580,21 @@ impl FileDoc {
         if self.text == self.baseline_text {
             return self.baseline_bytes.clone();
         }
+        if table::is_tabular(&self.path)
+            && let Some(table) = &self.table
+            && (self.mode == ViewMode::Table
+                || (!self.editing && table.serialize().ok().as_deref() == Some(self.text.as_str())))
+            && let Ok(bytes) = table.serialize_bytes(self.has_bom, self.trailing_newline)
+        {
+            return bytes;
+        }
         encode_text_bytes(&self.text, self.has_bom, self.crlf, self.trailing_newline)
     }
 
     pub fn is_dirty(&self) -> bool {
         self.state == FileState::Ready
             && self.artifact_id.is_none()
-            && self.text != self.baseline_text
+            && (self.text != self.baseline_text || self.table_editing())
     }
 
     /// Discard unsaved local edits and restore the buffer to the saved baseline.
@@ -618,7 +629,8 @@ impl FileDoc {
                 self.refresh_search_matches();
             }
             if self.mode == ViewMode::Table {
-                self.sync_table_from_text(true);
+                let raw = self.baseline_bytes.clone();
+                self.sync_table_from_bytes(&raw, true);
             }
         }
     }
@@ -732,20 +744,52 @@ impl FileDoc {
     }
 
     fn sync_table_from_text(&mut self, preserve_view: bool) {
+        let raw = self.text.clone();
+        self.sync_table_from_bytes(raw.as_bytes(), preserve_view);
+    }
+
+    fn sync_table_from_bytes(&mut self, bytes: &[u8], preserve_view: bool) {
         let prev = preserve_view
             .then(|| {
-                self.table
-                    .as_ref()
-                    .map(|t| (t.has_header, t.cursor, t.scroll_row, t.scroll_col))
+                self.table.as_ref().map(|t| {
+                    (
+                        t.record_crlf,
+                        t.has_header,
+                        t.cursor,
+                        t.anchor,
+                        t.scroll_row,
+                        t.scroll_col,
+                        t.frozen_cols,
+                        t.col_widths.clone(),
+                        t.search_query.clone(),
+                    )
+                })
             })
             .flatten();
-        match TableData::parse(&self.text, table::delimiter_for(&self.path)) {
+        match TableData::parse_bytes(bytes, table::delimiter_for(&self.path)) {
             Ok(mut parsed) => {
-                if let Some((has_header, cursor, scroll_row, scroll_col)) = prev {
+                if let Some((
+                    record_crlf,
+                    has_header,
+                    cursor,
+                    anchor,
+                    scroll_row,
+                    scroll_col,
+                    frozen_cols,
+                    col_widths,
+                    search_query,
+                )) = prev
+                {
+                    // When re-parsing normalized `self.text` (undo/redo/Source->Table), keep original CRLF flag.
+                    parsed.record_crlf = record_crlf;
                     parsed.has_header = has_header;
                     parsed.cursor = cursor;
+                    parsed.anchor = anchor;
                     parsed.scroll_row = scroll_row;
                     parsed.scroll_col = scroll_col;
+                    parsed.frozen_cols = frozen_cols;
+                    parsed.col_widths = col_widths;
+                    parsed.search_query = search_query;
                     parsed.ensure_cursor_visible();
                 }
                 self.table = Some(parsed);
@@ -759,18 +803,99 @@ impl FileDoc {
         }
     }
 
+    fn apply_table_serialized(&mut self, next: String) {
+        let cursor = self.editor_cursor();
+        if let Some(delta) = compute_delta(&self.text, &next, cursor, cursor) {
+            self.push_undo_delta(delta);
+        }
+        self.text = next;
+        self.editor = None;
+        self.line_count = count_lines(&self.text);
+        self.edit_gen += 1;
+        self.content_rev += 1;
+        self.preview_cache = None;
+        if !self.search_query.is_empty() {
+            self.refresh_search_matches();
+        }
+    }
+
+    pub fn table_copy_tsv(&self) -> Result<String, String> {
+        let Some(table) = self.table.as_ref() else {
+            return Err("当前不是表格视图".into());
+        };
+        table.copy_selection_tsv()
+    }
+
+    pub fn table_paste_tsv(&mut self, raw: &str) -> Result<(), String> {
+        if self.artifact_id.is_some() {
+            return Err("归档产物为只读，不能编辑".into());
+        }
+        let Some(table) = self.table.as_mut() else {
+            return Err("当前不是表格视图".into());
+        };
+        let serialized = table.paste_tsv(raw)?;
+        self.apply_table_serialized(serialized);
+        Ok(())
+    }
+
+    pub fn table_action(&mut self, action: table::TableAction) -> Result<(), String> {
+        let view_only = matches!(
+            action,
+            table::TableAction::ToggleHeader
+                | table::TableAction::ToggleFreeze
+                | table::TableAction::WidenCol
+                | table::TableAction::NarrowCol
+                | table::TableAction::AutoWidthCol
+        );
+        if self.artifact_id.is_some() && !view_only {
+            return Err("归档产物为只读，不能编辑".into());
+        }
+        let Some(table) = self.table.as_mut() else {
+            return Err("当前不是表格视图".into());
+        };
+        if let Some(serialized) = table.apply_action(action)? {
+            self.apply_table_serialized(serialized);
+        }
+        Ok(())
+    }
+
     pub fn table_editing(&self) -> bool {
         self.mode == ViewMode::Table && self.table.as_ref().is_some_and(|t| t.cell_edit.is_some())
     }
 
+    /// Commit any active table cell edit into `self.text` and the shared undo stack.
+    pub fn commit_table_edit(&mut self) -> Result<bool, String> {
+        let Some(table) = self.table.as_mut() else {
+            return Ok(false);
+        };
+        if let Some(serialized) = table.commit_edit()? {
+            if self.artifact_id.is_some() {
+                return Err("归档产物为只读，不能编辑".into());
+            }
+            self.apply_table_serialized(serialized);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Forward a key to the CSV/TSV grid; commits changes into the shared undo stack.
     pub fn table_key(&mut self, key: KeyEvent) -> Result<bool, String> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if self.artifact_id.is_some()
+            && matches!(key.code, KeyCode::Enter | KeyCode::Char('e' | 'i'))
+            && !ctrl
+            && !alt
+            && !self.table_editing()
+        {
+            return Err("归档产物为只读，不能编辑".into());
+        }
         let Some(table) = self.table.as_mut() else {
             return Ok(false);
         };
         let committed = table.key(key)?;
         if let Some(serialized) = committed {
-            self.apply_atomic_text(serialized);
+            self.apply_table_serialized(serialized);
             return Ok(true);
         }
         Ok(false)
@@ -883,6 +1008,17 @@ impl FileDoc {
         if find.is_empty() || self.artifact_id.is_some() || self.state != FileState::Ready {
             return 0;
         }
+        if self.mode == ViewMode::Table
+            && let Some(table) = self.table.as_mut()
+        {
+            return match table.replace_all_cells(find, with) {
+                Ok(Some((count, serialized))) => {
+                    self.apply_table_serialized(serialized);
+                    count
+                }
+                _ => 0,
+            };
+        }
         let count = self.text.matches(find).count();
         if count == 0 {
             return 0;
@@ -895,6 +1031,24 @@ impl FileDoc {
     /// Case-insensitive literal search across `self.text`, jumping to the first match at/after scroll.
     pub fn run_search(&mut self, query: &str) -> usize {
         self.search_query = query.to_owned();
+        if self.mode == ViewMode::Table
+            && let Some(table) = self.table.as_mut()
+        {
+            table.search_query = query.to_owned();
+            if query.is_empty() {
+                return 0;
+            }
+            let needle = query.to_lowercase();
+            let count = table
+                .rows
+                .iter()
+                .skip(table.data_start())
+                .flat_map(|r| r.iter())
+                .filter(|v| v.to_lowercase().contains(&needle))
+                .count();
+            let _ = table.step_search(query, true);
+            return count;
+        }
         self.refresh_search_matches();
         if self.search_matches.is_empty() {
             return 0;
@@ -910,6 +1064,11 @@ impl FileDoc {
     }
 
     pub fn step_search(&mut self, forward: bool) -> bool {
+        if self.mode == ViewMode::Table
+            && let Some(table) = self.table.as_mut()
+        {
+            return table.step_search(&self.search_query, forward);
+        }
         if self.search_matches.is_empty() {
             return false;
         }
@@ -1088,16 +1247,11 @@ impl FileDoc {
         }
         if table::is_tabular(&self.path) {
             if self.mode == ViewMode::Table {
-                if let Some(table) = self.table.as_mut() {
-                    match table.commit_edit() {
-                        Ok(Some(serialized)) => {
-                            self.apply_atomic_text(serialized);
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            self.table_error = Some(err);
-                            return None;
-                        }
+                match self.commit_table_edit() {
+                    Ok(_) => {}
+                    Err(err) => {
+                        self.table_error = Some(err);
+                        return None;
                     }
                 }
                 self.mode = ViewMode::Source;
@@ -1105,18 +1259,18 @@ impl FileDoc {
                 self.scroll = self.scroll.min(self.max_scroll());
                 return Some(self.mode);
             }
-            match TableData::parse(&self.text, table::delimiter_for(&self.path)) {
-                Ok(parsed) => {
-                    self.table = Some(parsed);
-                    self.table_error = None;
-                    self.mode = ViewMode::Table;
-                    return Some(self.mode);
-                }
-                Err(err) => {
-                    self.table_error = Some(err);
-                    return None;
-                }
+            let preserve = self.table.is_some();
+            if self.text == self.baseline_text && !self.baseline_bytes.is_empty() {
+                let raw = self.baseline_bytes.clone();
+                self.sync_table_from_bytes(&raw, preserve);
+            } else {
+                self.sync_table_from_text(preserve);
             }
+            if self.table_error.is_none() {
+                self.mode = ViewMode::Table;
+                return Some(self.mode);
+            }
+            return None;
         }
         None
     }
@@ -2207,9 +2361,11 @@ fn draw_inner(
             "R 重载磁盘 · O 覆盖已查看版本 · A 另存 · Esc 返回"
         } else if doc.mode == ViewMode::Table {
             if doc.table_editing() {
-                "编辑单元格 · Enter 提交 · Shift+Enter 换行 · Esc 取消"
+                "编辑单元格 · Enter 提交 · Shift+Enter 换行 · Ctrl+S 保存 · Esc 取消"
+            } else if doc.artifact_id.is_some() {
+                "只读表格 · Esc 返回 · m 视图 · c 复制TSV · F 冻结 · [ ] 列宽 · / 搜索 · p 源码"
             } else {
-                "Esc 返回 · Enter/e 编辑 · H 表头 · p 源码 · Ctrl+S 保存 · u 撤销 · Ctrl+X w 关闭"
+                "Esc 返回 · m 表格菜单 · Enter 改格 · c 复制TSV · F 冻结 · [ ] 列宽 · / 搜索 · p 源码"
             }
         } else if doc.editing {
             if is_markdown(&doc.path) && body.width >= LIVE_SPLIT_MIN_WIDTH {

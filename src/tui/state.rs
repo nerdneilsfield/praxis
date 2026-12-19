@@ -3499,9 +3499,10 @@ impl Tab {
             }
             PickerKind::Trust => vec![Effect::Trust(Some(id == "on"))],
             PickerKind::Files => vec![Effect::PreviewFile(id)],
-            PickerKind::FileOutline | PickerKind::FileLinks | PickerKind::FileCheckboxes => {
-                Vec::new()
-            }
+            PickerKind::FileOutline
+            | PickerKind::FileLinks
+            | PickerKind::FileCheckboxes
+            | PickerKind::TableActions => Vec::new(),
             PickerKind::Permissions => {
                 if id == "auto" {
                     let edit = PermissionsEdit::new(&self.effective_permissions());

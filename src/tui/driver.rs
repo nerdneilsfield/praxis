@@ -937,9 +937,18 @@ impl Driver {
                     } else if let Some(fid) = self.app.active_file
                         && self.app.popups.is_empty()
                         && let Some(doc) = self.app.file_mut(fid)
-                        && doc.editing
                     {
-                        doc.paste_edit(&text);
+                        if doc.editing {
+                            doc.paste_edit(&text);
+                        } else if doc.mode == super::files::ViewMode::Table {
+                            match doc.table_paste_tsv(&text) {
+                                Ok(()) => {
+                                    self.app.hint =
+                                        Some("已粘贴 TSV 区域（u/Ctrl+Z 可一步撤销）".into());
+                                }
+                                Err(err) => self.app.hint = Some(err),
+                            }
+                        }
                     } else if self.app.active_file.is_none() {
                         // After `/image ` or `/open ` the paste is the argument, not an attachment.
                         let draft = self.app.editor.text();
