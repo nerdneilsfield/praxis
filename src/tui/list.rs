@@ -1,12 +1,16 @@
 //! What every selection list shares: fuzzy ranking of the rows for a query
 //! and paging of what is left.
 
-use std::ops::Range;
+use std::{cell::RefCell, ops::Range};
 
 use nucleo_matcher::{
     Config, Matcher,
     pattern::{CaseMatching, Normalization, Pattern},
 };
+
+thread_local! {
+    static MATCHER: RefCell<(Matcher, Vec<char>)> = RefCell::new((Matcher::new(Config::DEFAULT), Vec::new()));
+}
 
 /// The indexes of the items that match every word of `query`, best first.
 /// An empty query keeps all items in their order.
@@ -15,18 +19,18 @@ pub fn rank<T>(items: &[T], query: &str, text: impl Fn(&T) -> &str) -> Vec<usize
         return (0..items.len()).collect();
     }
     let pattern = Pattern::parse(query, CaseMatching::Smart, Normalization::Smart);
-    let mut matcher = Matcher::new(Config::DEFAULT);
-    let mut buffer = Vec::new();
-    let mut scored: Vec<(usize, u32)> = items
-        .iter()
-        .enumerate()
-        .filter_map(|(index, item)| {
-            let haystack = nucleo_matcher::Utf32Str::new(text(item), &mut buffer);
-            pattern
-                .score(haystack, &mut matcher)
-                .map(|score| (index, score))
-        })
-        .collect();
+    let mut scored: Vec<(usize, u32)> = MATCHER.with(|state| {
+        let mut state = state.borrow_mut();
+        let (matcher, buffer) = &mut *state;
+        items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| {
+                let haystack = nucleo_matcher::Utf32Str::new(text(item), buffer);
+                pattern.score(haystack, matcher).map(|score| (index, score))
+            })
+            .collect()
+    });
     scored.sort_by_key(|&(_, score)| std::cmp::Reverse(score));
     scored.into_iter().map(|(index, _)| index).collect()
 }

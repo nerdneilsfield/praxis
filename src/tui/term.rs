@@ -25,6 +25,7 @@ pub struct Term<W: Write> {
     size: Size,
     area: Rect,
     prev: Buffer,
+    curr: Buffer,
 }
 
 impl<W: Write> Term<W> {
@@ -36,6 +37,7 @@ impl<W: Write> Term<W> {
             size,
             area,
             prev: Buffer::empty(area),
+            curr: Buffer::empty(area),
         }
     }
 
@@ -54,7 +56,8 @@ impl<W: Write> Term<W> {
             MoveTo(0, self.area.y),
             Clear(ClearType::FromCursorDown)
         )?;
-        self.prev = Buffer::empty(self.area);
+        self.prev.resize(self.area);
+        self.prev.reset();
         Ok(())
     }
 
@@ -83,17 +86,19 @@ impl<W: Write> Term<W> {
         )?;
         self.size = size;
         self.area = Rect::new(0, 0, size.width, 0);
-        self.prev = Buffer::empty(self.area);
+        self.prev.resize(self.area);
+        self.prev.reset();
         Ok(())
     }
 
     /// Paint the bottom area, `height` rows tall, and flush.
     pub fn draw(&mut self, height: u16, render: impl FnOnce(&mut Buffer)) -> io::Result<()> {
         self.fit(height.clamp(1, self.size.height.saturating_sub(1).max(1)))?;
-        let mut buffer = Buffer::empty(self.area);
-        render(&mut buffer);
-        CrosstermBackend::new(&mut self.out).draw(self.prev.diff(&buffer).into_iter())?;
-        self.prev = buffer;
+        self.curr.resize(self.area);
+        self.curr.reset();
+        render(&mut self.curr);
+        CrosstermBackend::new(&mut self.out).draw(self.prev.diff(&self.curr).into_iter())?;
+        std::mem::swap(&mut self.prev, &mut self.curr);
         self.out.flush()
     }
 
@@ -136,7 +141,8 @@ impl<W: Write> Term<W> {
                     Clear(ClearType::FromCursorDown)
                 )?;
                 self.area.y += shift;
-                self.prev = Buffer::empty(self.area);
+                self.prev.resize(self.area);
+                self.prev.reset();
             }
             let scroll = count - shift;
             if scroll > 0 {

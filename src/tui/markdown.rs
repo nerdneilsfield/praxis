@@ -16,7 +16,7 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     ops::Range,
-    sync::{LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex},
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -78,8 +78,11 @@ pub fn is_code(line: &Line<'_>) -> bool {
 /// `\[…\]` or in a `math` or `katex` block. Inline math stays on one text row;
 /// top-level display math and diagrams become private markers rendered either
 /// as images (when a graphics protocol is active) or as themed text fallbacks.
-fn typeset(text: &str) -> (String, Vec<Diagram>, Vec<String>) {
-    let text = &*dollars(text);
+fn typeset(text: &str) -> (Cow<'_, str>, Vec<Diagram>, Vec<String>) {
+    if !may_have_rich(text) {
+        return (Cow::Borrowed(text), Vec::new(), Vec::new());
+    }
+    let text = dollars(text);
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     let mut diagram: Option<(String, String)> = None;
     let mut fence: Option<String> = None;
@@ -88,7 +91,7 @@ fn typeset(text: &str) -> (String, Vec<Diagram>, Vec<String>) {
     // Replacements are fenced blocks without the `>` prefix or the list
     // indent, so they are only made at the top level.
     let mut depth = 0usize;
-    for (event, range) in Parser::new_ext(text, Options::all()).into_offset_iter() {
+    for (event, range) in Parser::new_ext(&text, Options::all()).into_offset_iter() {
         match event {
             Event::Start(Tag::BlockQuote(..) | Tag::List(_)) => depth += 1,
             Event::End(TagEnd::BlockQuote(..) | TagEnd::List(_)) => depth -= 1,
@@ -148,17 +151,27 @@ fn typeset(text: &str) -> (String, Vec<Diagram>, Vec<String>) {
             _ => {}
         }
     }
-    let mut text = text.to_owned();
+    if edits.is_empty() {
+        return (text, charts, math_blocks);
+    }
+    let mut text = text.into_owned();
     for (range, replacement) in edits.into_iter().rev() {
         text.replace_range(range, &replacement);
     }
-    (text, charts, math_blocks)
+    (Cow::Owned(text), charts, math_blocks)
 }
 
 /// Every frame lays out the whole history again, so rendered math and
-/// diagrams are remembered by what they were made from. The map is dropped
-/// when it grows large.
-static RENDERED: LazyLock<Mutex<HashMap<Key, Option<Rendered>>>> = LazyLock::new(Default::default);
+/// diagrams are remembered by what they were made from with a bounded LRU.
+const RENDERED_CAP: usize = 512;
+
+#[derive(Default)]
+struct RenderedCache {
+    entries: HashMap<Key, (u64, Option<Rendered>)>,
+    tick: u64,
+}
+
+static RENDERED: LazyLock<Mutex<RenderedCache>> = LazyLock::new(Default::default);
 
 /// Math or diagram, its source, and the room it was fitted to.
 type Key = (Kind, String, usize);
@@ -172,20 +185,36 @@ enum Kind {
 
 #[derive(Clone)]
 enum Rendered {
-    Text(String),
-    Lines(Result<Vec<Line<'static>>, String>),
+    Text(Arc<str>),
+    Lines(Result<Arc<[Line<'static>]>, String>),
 }
 
 fn remembered(key: Key, render: impl FnOnce() -> Option<Rendered>) -> Option<Rendered> {
-    let mut map = RENDERED.lock().unwrap();
-    if let Some(done) = map.get(&key) {
-        return done.clone();
+    {
+        let mut guard = RENDERED.lock().unwrap();
+        let cache = &mut *guard;
+        if let Some(entry) = cache.entries.get_mut(&key) {
+            cache.tick = cache.tick.wrapping_add(1);
+            entry.0 = cache.tick;
+            return entry.1.clone();
+        }
     }
     let done = render();
-    if map.len() >= 512 {
-        map.clear();
+    let mut guard = RENDERED.lock().unwrap();
+    let cache = &mut *guard;
+    if cache.entries.len() >= RENDERED_CAP
+        && !cache.entries.contains_key(&key)
+        && let Some(oldest) = cache
+            .entries
+            .iter()
+            .min_by_key(|(_, (used, _))| *used)
+            .map(|(k, _)| k.clone())
+    {
+        cache.entries.remove(&oldest);
     }
-    map.insert(key, done.clone());
+    cache.tick = cache.tick.wrapping_add(1);
+    let tick = cache.tick;
+    cache.entries.insert(key, (tick, done.clone()));
     done
 }
 
@@ -252,10 +281,10 @@ fn math(source: &str, inline: bool) -> String {
             let words: Vec<&str> = source.split_whitespace().collect();
             unicodeit::replace(&letters(&flat(&words.join(" ")))).replace("\\ ", " ")
         };
-        Some(Rendered::Text(laid.unwrap_or_else(row)))
+        Some(Rendered::Text(Arc::from(laid.unwrap_or_else(row))))
     });
     match rendered {
-        Some(Rendered::Text(math)) => math,
+        Some(Rendered::Text(math)) => math.as_ref().to_owned(),
         _ => source.to_owned(),
     }
 }
@@ -888,6 +917,14 @@ pub fn may_have_diagram(text: &str) -> bool {
     text.contains("mermaid") || text.contains("vega")
 }
 
+pub fn may_have_rich(text: &str) -> bool {
+    text.contains('$')
+        || text.contains("\\(")
+        || text.contains("\\[")
+        || text.contains("```")
+        || text.contains("~~~")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Heading {
     pub level: u8,
@@ -1194,7 +1231,7 @@ impl Diagram {
             .collect()
     }
 
-    pub fn lines(&self, room: usize) -> Result<Vec<Line<'static>>, String> {
+    pub fn lines(&self, room: usize) -> Result<Arc<[Line<'static>]>, String> {
         let mermaid = self.kind == "mermaid";
         let key = if mermaid { Kind::Mermaid } else { Kind::Chart };
         let Some(Rendered::Lines(lines)) = remembered((key, self.source.clone(), room), || {
@@ -1203,9 +1240,9 @@ impl Diagram {
                 &self.source,
                 room.max(usize::from(chart::MIN_WIDTH)),
             ) {
-                Ok(lines)
+                Ok(Arc::from(lines))
             } else if mermaid {
-                diagram_lines(&self.source, room)
+                diagram_lines(&self.source, room).map(Arc::from)
             } else {
                 Err("不支持的 Vega-Lite 图表或语法错误".into())
             };
@@ -1223,7 +1260,7 @@ impl Diagram {
                 if height.is_none_or(|h| lines.len() <= usize::from(h / 2))
                     && lines.iter().all(|line| line.width() <= room) =>
             {
-                return lines;
+                return lines.to_vec();
             }
             // Other popups and board previews cannot open a nested diagram pager.
             _ if height.is_none() => return self.source_lines(),

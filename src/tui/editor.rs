@@ -12,6 +12,7 @@ use ratatui::{
     widgets::{Block, BorderType, Widget},
 };
 use ratatui_textarea::{CursorMove, TextArea, WrapMode};
+use unicode_width::UnicodeWidthChar;
 
 const AUTO_MAX_HEIGHT: u16 = 10;
 /// An empty bordered box shows three rows of text, but takes at most a
@@ -640,7 +641,7 @@ fn wrapped_rows(line: &str, width: usize) -> u16 {
     let mut rows = 1u16;
     let mut used = 0usize;
     for character in line.chars() {
-        let character_width = Span::raw(character.to_string()).width();
+        let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
         if used > 0 && used.saturating_add(character_width) > width {
             rows = rows.saturating_add(1);
             used = 0;

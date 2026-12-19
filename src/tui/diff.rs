@@ -20,6 +20,8 @@ pub struct Request {
 pub struct Browser {
     pub request: Request,
     pub result: Option<Result<Box<WorkspaceDiffResult>, String>>,
+    diff_len: usize,
+    line_starts: Vec<usize>,
     file: usize,
     row: usize,
     left: usize,
@@ -37,10 +39,30 @@ impl Browser {
                 path: None,
             },
             result: None,
+            diff_len: 0,
+            line_starts: Vec::new(),
             file: 0,
             row: 0,
             left: 0,
         }
+    }
+    pub fn set_result(&mut self, result: Result<Box<WorkspaceDiffResult>, String>) {
+        if let Ok(data) = &result {
+            self.diff_len = data.diff.len();
+            self.line_starts = build_line_starts(&data.diff);
+        } else {
+            self.diff_len = 0;
+            self.line_starts.clear();
+        }
+        self.result = Some(result);
+    }
+    fn clear_result(&mut self) {
+        self.result = None;
+        self.diff_len = 0;
+        self.line_starts.clear();
+    }
+    fn has_line_starts(&self, diff: &str) -> bool {
+        !self.line_starts.is_empty() && self.diff_len == diff.len()
     }
     pub fn selected_file(&self) -> Option<&str> {
         if let Some(path) = self.request.path.as_deref() {
@@ -67,14 +89,14 @@ impl Browser {
             self.file = 0;
             self.row = 0;
             self.left = 0;
-            self.result = None;
+            self.clear_result();
             return vec![Effect::Diff(self.request.clone())];
         }
         if key == KeyCode::Backspace && self.request.path.take().is_some() {
             self.row = 0;
             self.left = 0;
             if !matches!(self.result, Some(Ok(_))) {
-                self.result = None;
+                self.clear_result();
                 return vec![Effect::Diff(self.request.clone())];
             }
             return vec![];
@@ -83,11 +105,17 @@ impl Browser {
             return vec![];
         };
         let patch = self.request.path.is_some();
-        let (pos, len) = if patch {
-            (&mut self.row, data.diff.lines().count())
+        let cached_lines = patch && self.has_line_starts(&data.diff);
+        let len = if patch {
+            if cached_lines {
+                self.line_starts.len()
+            } else {
+                data.diff.lines().count()
+            }
         } else {
-            (&mut self.file, data.files.len())
+            data.files.len()
         };
+        let pos = if patch { &mut self.row } else { &mut self.file };
         let last = len.saturating_sub(1);
         match key {
             KeyCode::Down | KeyCode::Char('j') => *pos = (*pos + 1).min(last),
@@ -102,23 +130,31 @@ impl Browser {
                 if let Some(f) = data.files.get(self.file) {
                     self.left = 0;
                     self.request.path = Some(f.path.clone());
-                    self.result = None;
+                    self.clear_result();
                     return vec![Effect::Diff(self.request.clone())];
                 }
             }
             KeyCode::Char('y') if patch => {
-                if let Some(line) = data
-                    .diff
-                    .lines()
-                    .nth(self.row)
-                    .and_then(|s| s.strip_prefix('+'))
-                    && data
-                        .diff
-                        .lines()
-                        .take(self.row)
-                        .any(|s| s.starts_with("@@"))
-                {
-                    return vec![Effect::Copy(line.into())];
+                let target = if cached_lines {
+                    line_at(&data.diff, &self.line_starts, self.row)
+                } else {
+                    data.diff.lines().nth(self.row)
+                };
+                if let Some(line) = target.and_then(|s| s.strip_prefix('+')) {
+                    let in_hunk = if cached_lines {
+                        (0..self.row).any(|i| {
+                            line_at(&data.diff, &self.line_starts, i)
+                                .is_some_and(|s| s.starts_with("@@"))
+                        })
+                    } else {
+                        data.diff
+                            .lines()
+                            .take(self.row)
+                            .any(|s| s.starts_with("@@"))
+                    };
+                    if in_hunk {
+                        return vec![Effect::Copy(line.into())];
+                    }
                 }
             }
             _ => {}
@@ -173,7 +209,8 @@ impl Browser {
                 Status::Clean => "此范围没有变更",
                 Status::Changes if patch && data.diff.is_empty() => "文件已变化，请重新选择",
                 Status::Changes => {
-                    let mut lines = data.diff.lines().skip(top);
+                    let cached_lines = patch && self.has_line_starts(&data.diff);
+                    let mut lines = (!cached_lines && patch).then(|| data.diff.lines().skip(top));
                     for i in 0..area.height as usize {
                         let n = top + i;
                         let style = if n == selected {
@@ -200,7 +237,13 @@ impl Browser {
                             );
                             continue;
                         }
-                        let Some(line) = lines.next() else { break };
+                        let Some(line) = (if cached_lines {
+                            line_at(&data.diff, &self.line_starts, n)
+                        } else {
+                            lines.as_mut().and_then(Iterator::next)
+                        }) else {
+                            break;
+                        };
                         let style = theme::diff_color(line).patch(style);
                         if width >= 120 && (line.starts_with(['+', '-', ' '])) {
                             let mid = width / 2;
@@ -223,6 +266,30 @@ impl Browser {
             put(buf, 0, 0, width, msg, Style::default())
         }
     }
+}
+
+fn build_line_starts(text: &str) -> Vec<usize> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut starts = vec![0];
+    for (idx, b) in text.bytes().enumerate() {
+        if b == b'\n' && idx + 1 < text.len() {
+            starts.push(idx + 1);
+        }
+    }
+    starts
+}
+
+fn line_at<'a>(text: &'a str, starts: &[usize], index: usize) -> Option<&'a str> {
+    let start = *starts.get(index)?;
+    let end = starts.get(index + 1).copied().unwrap_or(text.len());
+    let slice = &text[start..end];
+    Some(
+        slice
+            .strip_suffix('\n')
+            .map_or(slice, |s| s.strip_suffix('\r').unwrap_or(s)),
+    )
 }
 
 #[cfg(all(test, feature = "local"))]
@@ -281,14 +348,14 @@ mod tests {
         let list = query(Scope::Head, None);
         assert_eq!(list.files.len(), 2);
         assert!(list.diff.is_empty());
-        browser.result = Some(Ok(Box::new(list)));
+        browser.set_result(Ok(Box::new(list)));
         browser.key(KeyCode::Down);
         assert!(
             matches!(&browser.key(KeyCode::Enter)[..],[Effect::Diff(req)] if req.path.as_deref()==Some("中文"))
         );
         let data = query(Scope::Head, Some("中文"));
         assert_eq!(data.files[1].added, 1);
-        browser.result = Some(Ok(Box::new(data)));
+        browser.set_result(Ok(Box::new(data)));
         browser.key(KeyCode::End);
         for width in [180, 80] {
             let area = Rect::new(0, 0, width, 20);

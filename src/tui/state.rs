@@ -28,10 +28,50 @@ use crate::{
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
 use serde_json::Value;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
+
+/// Immutable workspace file list shared across `App` and all open tabs/peeks.
+#[derive(Clone, Default)]
+pub struct SharedFiles(Arc<[String]>);
+
+impl SharedFiles {
+    pub fn clear(&mut self) {
+        self.0 = Arc::from([]);
+    }
+}
+
+impl From<Vec<String>> for SharedFiles {
+    fn from(files: Vec<String>) -> Self {
+        Self(files.into())
+    }
+}
+
+impl std::ops::Deref for SharedFiles {
+    type Target = [String];
+    fn deref(&self) -> &[String] {
+        &self.0
+    }
+}
+
+impl<'a> IntoIterator for &'a SharedFiles {
+    type Item = &'a String;
+    type IntoIter = std::slice::Iter<'a, String>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+pub struct FileSummary {
+    pub path: String,
+    pub status: String,
+    pub added: u64,
+    pub removed: u64,
+    pub binary: bool,
+}
 
 #[derive(Clone)]
 pub struct WorkerConfig {
@@ -449,6 +489,11 @@ pub struct Tab {
     question_turns: HashMap<i64, String>,
     /// The records of the conversation; the first `printed` are in the scrollback.
     pub cells: Vec<Cell>,
+    /// Incremented on in-place cell updates or truncations so cached views refresh.
+    pub cells_rev: u64,
+    /// Aggregated file changes from `workspace_changed` events for O(1) sidebar reads.
+    pub changed_files: Vec<FileSummary>,
+    changed_files_index: HashMap<String, usize>,
     /// Structured `(path, mode, line)` targets for `ui_open_file` notices keyed by `cells` index.
     pub open_file_notices: HashMap<usize, (String, String, Option<usize>)>,
     /// Map from web search `call_id` to its `Cell::WebSearch` index in `cells`.
@@ -518,7 +563,7 @@ pub struct Tab {
     menu_off: bool,
     pub model_preview: Option<Vec<PickerRow>>,
     pub skills: Vec<(String, String)>,
-    pub workspace_files: Vec<String>,
+    pub workspace_files: SharedFiles,
     pub mention_sessions: Vec<(String, String, String)>,
     quit_armed: Option<Instant>,
     seen: HashSet<i64>,
@@ -530,7 +575,8 @@ pub struct Tab {
     log: Vec<(i64, Note)>,
     calls: HashMap<String, (&'static str, String)>,
     last_answer: Option<String>,
-    turn_answers: HashMap<String, String>,
+    turn_answers: HashMap<String, [u8; 32]>,
+    turn_answer_order: VecDeque<String>,
     deferred_streams: HashMap<String, Stream>,
     /// The time of the latest event, as RFC 3339. A streamed answer
     /// takes it too: it follows that event closely.
@@ -588,6 +634,9 @@ impl Tab {
             btw: BtwState::default(),
             question_turns: HashMap::new(),
             cells: Vec::new(),
+            cells_rev: 0,
+            changed_files: Vec::new(),
+            changed_files_index: HashMap::new(),
             open_file_notices: HashMap::new(),
             web_searches: HashMap::new(),
             rendered: Default::default(),
@@ -632,7 +681,7 @@ impl Tab {
             menu_off: false,
             model_preview: None,
             skills: Vec::new(),
-            workspace_files: Vec::new(),
+            workspace_files: SharedFiles::default(),
             mention_sessions: Vec::new(),
             quit_armed: None,
             seen: HashSet::new(),
@@ -643,6 +692,7 @@ impl Tab {
             last_cursor: 0,
             log: Vec::new(),
             turn_answers: HashMap::new(),
+            turn_answer_order: VecDeque::new(),
             deferred_streams: HashMap::new(),
             clock: String::new(),
             plain_result: false,
@@ -798,24 +848,74 @@ impl Tab {
             })
     }
 
+    fn answer_digest(text: &str) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(text.as_bytes()).into()
+    }
+
+    fn record_turn_answer_digest(&mut self, turn: String, digest: [u8; 32]) {
+        const MAX_TURN_ANSWERS: usize = 32;
+        if self.turn_answers.insert(turn.clone(), digest).is_none() {
+            self.turn_answer_order.push_back(turn);
+            while self.turn_answer_order.len() > MAX_TURN_ANSWERS {
+                if let Some(old) = self.turn_answer_order.pop_front() {
+                    self.turn_answers.remove(&old);
+                }
+            }
+        }
+    }
+
+    fn record_changed_files(&mut self, files: &[cell::Change]) {
+        for file in files {
+            if let Some(&at) = self.changed_files_index.get(&file.path) {
+                let entry = &mut self.changed_files[at];
+                entry.status.clone_from(&file.status);
+                entry.added += file.added;
+                entry.removed += file.removed;
+                entry.binary |= file.binary;
+            } else {
+                let at = self.changed_files.len();
+                self.changed_files_index.insert(file.path.clone(), at);
+                self.changed_files.push(FileSummary {
+                    path: file.path.clone(),
+                    status: file.status.clone(),
+                    added: file.added,
+                    removed: file.removed,
+                    binary: file.binary,
+                });
+            }
+        }
+    }
+
     pub fn delta(&mut self, delta: &str) {
         self.activity.model_resumed();
         self.flush_reasoning();
+        let prev_line_blank = self.stream.text[self.stream.committed..]
+            .bytes()
+            .rev()
+            .find(|&b| !matches!(b, b' ' | b'\t' | b'\r'))
+            == Some(b'\n');
         self.stream.text.push_str(delta);
-        let rest = &self.stream.text[self.stream.committed..];
-        let closed = markdown::closed_prefix(rest);
-        if closed > 0 {
-            let chunk = rest[..closed].to_owned();
-            self.stream.committed += closed;
-            self.stream.cells_start.get_or_insert(self.cells.len());
-            self.answer(chunk);
+        if delta.contains('\n')
+            || (prev_line_blank && !delta.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r')))
+        {
+            let rest = &self.stream.text[self.stream.committed..];
+            let closed = markdown::closed_prefix(rest);
+            if closed > 0 {
+                let chunk = rest[..closed].to_owned();
+                self.stream.committed += closed;
+                self.stream.cells_start.get_or_insert(self.cells.len());
+                self.answer(chunk);
+            }
         }
     }
 
     fn discard_one_stream(&mut self, stream: Stream) {
         if let Some(start) = stream.cells_start {
-            self.cells.truncate(start.max(self.printed));
-            self.rendered = Default::default();
+            let keep = start.max(self.printed);
+            self.cells.truncate(keep);
+            self.rendered.truncate_cells(keep);
+            self.cells_rev = self.cells_rev.wrapping_add(1);
         }
     }
 
@@ -833,10 +933,11 @@ impl Tab {
             self.answer(rest.to_owned());
         }
         if !stream.text.trim().is_empty() {
-            self.last_answer = Some(stream.text.clone());
             if let Some(turn) = turn {
-                self.turn_answers.insert(turn.to_owned(), stream.text);
+                let digest = Self::answer_digest(&stream.text);
+                self.record_turn_answer_digest(turn.to_owned(), digest);
             }
+            self.last_answer = Some(stream.text);
             true
         } else {
             false
@@ -1073,11 +1174,10 @@ impl Tab {
                     }
                 } else {
                     let combined = texts.join("\n\n");
-                    if self.turn_answers.get(&event.turn).map(String::as_str)
-                        != Some(combined.as_str())
-                    {
+                    let digest = Self::answer_digest(&combined);
+                    if self.turn_answers.get(&event.turn) != Some(&digest) {
                         self.assistant_message(&event.turn, &combined, &stored_reasoning);
-                        self.turn_answers.insert(event.turn.clone(), combined);
+                        self.record_turn_answer_digest(event.turn.clone(), digest);
                     } else {
                         self.deferred_streams.remove(&event.turn);
                         if same_stream {
@@ -1131,6 +1231,7 @@ impl Tab {
             "workspace_changed" => {
                 let files = cell::Change::parse(payload);
                 if !files.is_empty() {
+                    self.record_changed_files(&files);
                     self.push(Cell::Changes(files));
                 }
             }
@@ -1198,10 +1299,10 @@ impl Tab {
                         }
                     }
                 } else if !text.is_empty() {
-                    if self.turn_answers.get(&event.turn).map(String::as_str) != Some(text) {
+                    let digest = Self::answer_digest(text);
+                    if self.turn_answers.get(&event.turn) != Some(&digest) {
                         self.assistant_message(&event.turn, text, "");
-                        self.turn_answers
-                            .insert(event.turn.clone(), text.to_owned());
+                        self.record_turn_answer_digest(event.turn.clone(), digest);
                     } else if same_stream {
                         self.discard_stream();
                     }
@@ -1482,7 +1583,8 @@ impl Tab {
                 if let Some((index, previous)) = existing {
                     if revision > previous {
                         self.cells[index] = panel;
-                        self.rendered = Default::default();
+                        self.rendered.invalidate_cell(index);
+                        self.cells_rev = self.cells_rev.wrapping_add(1);
                         // Inline scrollback is immutable. Print just the latest revision next frame.
                         if index < self.printed && !self.panel_updates.contains(&index) {
                             self.panel_updates.push(index);
@@ -3612,7 +3714,8 @@ impl Tab {
                 prev.citations = event.citations;
             }
             prev.error = event.error;
-            self.rendered = Default::default();
+            self.rendered.invalidate_cell(idx);
+            self.cells_rev = self.cells_rev.wrapping_add(1);
             if idx < self.printed && !self.panel_updates.contains(&idx) {
                 self.panel_updates.push(idx);
             }
@@ -3801,6 +3904,7 @@ impl Tab {
             page: std::cell::Cell::new(10),
             preview: Default::default(),
             instance: Default::default(),
+            cache: Default::default(),
         }));
     }
 

@@ -12,7 +12,7 @@ use ratatui::{
     widgets::{Paragraph, Widget},
 };
 use serde_json::Value;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Lines of a failed execution's result the folded record shows.
 const TAIL: usize = 3;
@@ -206,13 +206,16 @@ fn web_search_lines(
         ));
         if detail != Detail::Summary && !item.snippet.trim().is_empty() {
             let mut snippet = clean(item.snippet.trim());
-            if detail != Detail::Full && snippet.width() > max_width.saturating_sub(3) {
+            let limit = max_width.saturating_sub(3);
+            if detail != Detail::Full && snippet.width() > limit {
                 let mut shortened = String::new();
+                let mut used = 0;
                 for ch in snippet.chars() {
-                    if shortened.width() + ch.to_string().width() + 1 > max_width.saturating_sub(3)
-                    {
+                    let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+                    if used + cw + 1 > limit {
                         break;
                     }
+                    used += cw;
                     shortened.push(ch);
                 }
                 shortened.push('…');
@@ -902,15 +905,11 @@ fn card(lines: Vec<Line<'static>>, color: Color) -> Vec<Line<'static>> {
         .collect()
 }
 
-/// The style of the bar of a card line, and the line without it.
-fn split_bar(line: &Line<'static>) -> (Option<Style>, Line<'static>) {
+/// The style of the bar of a card line, and the spans without it.
+fn split_bar<'a>(line: &'a Line<'static>) -> (Option<Style>, &'a [Span<'static>]) {
     match line.spans.first() {
-        Some(first) if first.content == BAR => {
-            let mut rest = line.clone();
-            rest.spans.remove(0);
-            (Some(first.style), rest)
-        }
-        _ => (None, line.clone()),
+        Some(first) if first.content == BAR => (Some(first.style), &line.spans[1..]),
+        _ => (None, &line.spans[..]),
     }
 }
 
@@ -1038,11 +1037,15 @@ fn truncate(text: &str, room: usize) -> String {
     if room == 0 {
         return String::new();
     }
+    if text.width() <= room {
+        return text.to_owned();
+    }
     let mut used = 0;
     let mut out = String::new();
+    let limit = room.saturating_sub(1);
     for character in text.chars() {
-        let width = Span::raw(character.to_string()).width();
-        if used + width > room.saturating_sub(1) && Span::raw(text).width() > room {
+        let width = UnicodeWidthChar::width(character).unwrap_or(0);
+        if used + width > limit {
             out.push('…');
             return out;
         }
@@ -1060,26 +1063,28 @@ fn duration(millis: u64) -> String {
     }
 }
 
-/// The rows of `line` wrapped at `width` columns. Words stay whole, a word
+#[derive(Clone, Copy, PartialEq)]
+enum WrapKind {
+    Space,
+    Wide,
+    Word,
+}
+
+fn wrap_kind(symbol: &str) -> WrapKind {
+    match UnicodeWidthStr::width(symbol) {
+        _ if symbol.chars().all(char::is_whitespace) => WrapKind::Space,
+        2.. => WrapKind::Wide,
+        _ => WrapKind::Word,
+    }
+}
+
+/// The rows of `spans` wrapped at `width` columns. Words stay whole, a word
 /// wider than a row is split, and a wide character never starts in the last
 /// column. ratatui's own wrapping can place one there (a long run of Chinese
 /// after a one-column word), and the terminal then wraps it onto the next row.
-fn wrap(line: &Line<'static>, width: u16) -> Vec<Line<'static>> {
-    #[derive(PartialEq)]
-    enum Kind {
-        Space,
-        Wide,
-        Word,
-    }
-    let columns = |symbol: &str| UnicodeWidthStr::width(symbol);
-    let kind = |symbol: &str| match columns(symbol) {
-        _ if symbol.chars().all(char::is_whitespace) => Kind::Space,
-        2.. => Kind::Wide,
-        _ => Kind::Word,
-    };
+fn wrap_spans(spans: &[Span<'static>], line_style: Style, width: u16) -> Vec<Line<'static>> {
     let room = usize::from(width.max(1));
-    let cells: Vec<(&str, Style)> = line
-        .spans
+    let cells: Vec<(&str, Style)> = spans
         .iter()
         .flat_map(|span| span.styled_graphemes(Style::default()))
         .map(|grapheme| (grapheme.symbol, grapheme.style))
@@ -1088,18 +1093,21 @@ fn wrap(line: &Line<'static>, width: u16) -> Vec<Line<'static>> {
     let mut used = 0;
     let mut start = 0;
     while start < cells.len() {
-        let first = kind(cells[start].0);
+        let first = wrap_kind(cells[start].0);
         let mut end = start + 1;
-        while first != Kind::Wide && end < cells.len() && kind(cells[end].0) == first {
+        while first != WrapKind::Wide && end < cells.len() && wrap_kind(cells[end].0) == first {
             end += 1;
         }
         let token = &cells[start..end];
-        let wide: usize = token.iter().map(|(symbol, _)| columns(symbol)).sum();
+        let wide: usize = token
+            .iter()
+            .map(|(symbol, _)| UnicodeWidthStr::width(*symbol))
+            .sum();
         start = end;
         if used + wide <= room {
             rows.last_mut().unwrap().extend_from_slice(token);
             used += wide;
-        } else if first == Kind::Space {
+        } else if first == WrapKind::Space {
             if used > 0 && start < cells.len() {
                 rows.push(Vec::new());
                 used = 0;
@@ -1110,7 +1118,7 @@ fn wrap(line: &Line<'static>, width: u16) -> Vec<Line<'static>> {
                 used = 0;
             }
             for &(symbol, style) in token {
-                let width = columns(symbol);
+                let width = UnicodeWidthStr::width(symbol);
                 if used > 0 && used + width > room {
                     rows.push(Vec::new());
                     used = 0;
@@ -1135,68 +1143,165 @@ fn wrap(line: &Line<'static>, width: u16) -> Vec<Line<'static>> {
             if !text.is_empty() {
                 spans.push(Span::styled(text, style));
             }
-            Line::from(spans).style(line.style)
+            Line::from(spans).style(line_style)
         })
         .collect()
 }
 
-/// How many rows a line takes when it is wrapped at `width`.
-pub fn height(line: &Line<'static>, width: u16) -> u16 {
+/// How many rows a line takes when wrapped at `width`, without allocating.
+pub fn wrapped_height(line: &Line<'static>, width: u16) -> u16 {
     let (bar, body) = split_bar(line);
     let width = if bar.is_some() {
         width.saturating_sub(BAR_WIDTH)
     } else {
         width
     };
-    u16::try_from(wrap(&body, width).len()).unwrap_or(u16::MAX)
+    let room = usize::from(width.max(1));
+    let mut iter = body
+        .iter()
+        .flat_map(|span| span.styled_graphemes(Style::default()))
+        .peekable();
+    let mut rows = 1usize;
+    let mut used = 0usize;
+    while let Some(first_grapheme) = iter.next() {
+        let first = wrap_kind(first_grapheme.symbol);
+        let mut token_width = UnicodeWidthStr::width(first_grapheme.symbol);
+        let mut fresh_rows = 0usize;
+        let mut fresh_used = token_width;
+        if first != WrapKind::Wide {
+            while let Some(next) = iter.peek() {
+                if wrap_kind(next.symbol) != first {
+                    break;
+                }
+                let sym = iter.next().unwrap().symbol;
+                let w = UnicodeWidthStr::width(sym);
+                token_width += w;
+                if fresh_used > 0 && fresh_used + w > room {
+                    fresh_rows += 1;
+                    fresh_used = 0;
+                }
+                fresh_used += w;
+            }
+        }
+        if used + token_width <= room {
+            used += token_width;
+        } else if first == WrapKind::Space {
+            if used > 0 && iter.peek().is_some() {
+                rows += 1;
+                used = 0;
+            }
+        } else {
+            if used > 0 {
+                rows += 1;
+            }
+            rows += fresh_rows;
+            used = fresh_used;
+        }
+    }
+    u16::try_from(rows).unwrap_or(u16::MAX)
 }
 
-/// Draw one line into `area`. A card line has its bar on every row. With
-/// `left`, a code line is not wrapped and is moved `left` columns instead.
-pub fn draw_line(line: &Line<'static>, area: Rect, buffer: &mut Buffer, left: Option<u16>) {
+/// How many rows a line takes when it is wrapped at `width`.
+pub fn height(line: &Line<'static>, width: u16) -> u16 {
+    wrapped_height(line, width)
+}
+
+/// Draw one line into `area`, skipping the first `skip` wrapped rows. A card
+/// line has its bar on every drawn row. With `left`, a code line is not
+/// wrapped and is moved `left` columns instead. Returns how many rows were drawn.
+pub fn draw_line(
+    line: &Line<'static>,
+    area: Rect,
+    skip: usize,
+    buffer: &mut Buffer,
+    left: Option<u16>,
+) -> u16 {
+    if area.width == 0 || area.height == 0 {
+        return 0;
+    }
     let (bar, body) = split_bar(line);
-    let mut area = area;
-    if let Some(style) = bar {
-        for y in area.top()..area.bottom() {
-            buffer[(area.x, y)].set_symbol("┃").set_style(style);
-        }
-        let cut = (BAR_WIDTH).min(area.width);
-        area.x += cut;
-        area.width -= cut;
+    let mut body_area = area;
+    if bar.is_some() {
+        let cut = BAR_WIDTH.min(body_area.width);
+        body_area.x += cut;
+        body_area.width -= cut;
     }
     match left {
         Some(left) if markdown::is_code(line) => {
-            Paragraph::new(body).scroll((0, left)).render(area, buffer);
+            if skip > 0 {
+                return 0;
+            }
+            if let Some(style) = bar {
+                buffer[(area.x, area.y)].set_symbol("┃").set_style(style);
+            }
+            Paragraph::new(Line::from(body.to_vec()).style(line.style))
+                .scroll((0, left))
+                .render(
+                    Rect::new(body_area.x, body_area.y, body_area.width, 1),
+                    buffer,
+                );
+            1
         }
         _ => {
-            for (row, y) in wrap(&body, area.width)
+            let mut drawn = 0u16;
+            for (row, y) in wrap_spans(body, line.style, body_area.width)
                 .into_iter()
-                .zip(area.top()..area.bottom())
+                .skip(skip)
+                .zip(body_area.top()..body_area.bottom())
             {
-                row.render(Rect::new(area.x, y, area.width, 1), buffer);
+                if let Some(style) = bar {
+                    buffer[(area.x, y)].set_symbol("┃").set_style(style);
+                }
+                row.render(Rect::new(body_area.x, y, body_area.width, 1), buffer);
+                drawn += 1;
             }
+            drawn
         }
     }
 }
 
 /// Draw lines into a buffer as wide as the terminal and as tall as they are
-/// when wrapped.
+/// when wrapped, wrapping each line only once.
 pub fn rows(lines: &[Line<'static>], width: u16) -> Buffer {
-    let heights: Vec<u16> = lines.iter().map(|line| height(line, width)).collect();
-    let total = heights.iter().map(|h| usize::from(*h)).sum::<usize>();
+    let mut wrapped: Vec<(Option<Style>, Vec<Line<'static>>)> = Vec::with_capacity(lines.len());
+    let mut total = 0usize;
+    for line in lines {
+        let (bar, body) = split_bar(line);
+        let body_width = if bar.is_some() {
+            width.saturating_sub(BAR_WIDTH)
+        } else {
+            width
+        };
+        let rows = wrap_spans(body, line.style, body_width);
+        total += rows.len();
+        wrapped.push((bar, rows));
+    }
     let mut buffer = Buffer::empty(Rect::new(
         0,
         0,
         width,
         u16::try_from(total).unwrap_or(u16::MAX),
     ));
+    let body_x = BAR_WIDTH.min(width);
     let mut y = 0u16;
-    for (line, rows) in lines.iter().zip(heights) {
-        if y.saturating_add(rows) > buffer.area.height {
-            break;
+    for (bar, line_rows) in wrapped {
+        let (x, w) = if bar.is_some() {
+            (body_x, width - body_x)
+        } else {
+            (0, width)
+        };
+        for row in line_rows {
+            if y >= buffer.area.height {
+                return buffer;
+            }
+            if let Some(style) = bar
+                && width > 0
+            {
+                buffer[(0, y)].set_symbol("┃").set_style(style);
+            }
+            row.render(Rect::new(x, y, w, 1), &mut buffer);
+            y += 1;
         }
-        draw_line(line, Rect::new(0, y, width, rows), &mut buffer, None);
-        y += rows;
     }
     buffer
 }

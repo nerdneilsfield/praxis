@@ -72,7 +72,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -110,6 +110,7 @@ enum DeltaKind {
 enum Msg {
     /// An image file of the full-screen timeline; empty when it could not be had.
     Image(String, Option<image::DynamicImage>),
+    ImageAttached(u64, std::result::Result<Option<ImageInput>, String>),
     DiagramDone(vector_diagram::DiagramResult),
     WatchReady(Arc<RpcClient>, Vec<SessionSummary>),
     SubState {
@@ -285,6 +286,7 @@ struct Driver {
     /// The draft to edit in an external editor, once the event loop is idle.
     editing: Option<String>,
     diagram_tx: Option<std::sync::mpsc::Sender<vector_diagram::DiagramJob>>,
+    tabs_save_seq: Arc<AtomicU64>,
 }
 
 pub enum RemoteChoice {
@@ -341,6 +343,7 @@ pub fn pick_remote_target(
         page: std::cell::Cell::new(10),
         preview: Default::default(),
         instance: Default::default(),
+        cache: Default::default(),
     };
     struct PickerGuard;
     impl Drop for PickerGuard {
@@ -621,6 +624,7 @@ fn run_inner(
         deferred_reflow: false,
         editing: None,
         diagram_tx: None,
+        tabs_save_seq: Arc::new(AtomicU64::new(0)),
     };
     let _enter = runtime.enter();
     if let Some((path, preview)) = open_only {
@@ -787,6 +791,7 @@ impl Driver {
             if let Some(at) = self.resize {
                 wake = wake.min(at.saturating_duration_since(now));
             }
+            let mut first_msg: Option<Msg> = None;
             tokio::select! {
                 event = events.next() => match event {
                     #[cfg(unix)]
@@ -800,11 +805,38 @@ impl Driver {
                     Some(Err(error)) => return Err(error.into()),
                     None => break,
                 },
-                Some(msg) = self.rx.recv() => self.message(msg),
+                Some(msg) = self.rx.recv() => first_msg = Some(msg),
                 () = tokio::time::sleep(wake) => {}
             }
-            while let Ok(msg) = self.rx.try_recv() {
-                self.message(msg);
+            let mut pending: Option<Msg> = None;
+            let mut incoming = first_msg;
+            while let Some(m) = incoming.take().or_else(|| self.rx.try_recv().ok()) {
+                match (&mut pending, m) {
+                    (
+                        Some(Msg::SubDelta(id1, s1, t1, d1, k1)),
+                        Msg::SubDelta(id2, s2, t2, d2, k2),
+                    ) if *id1 == id2
+                        && *s1 == s2
+                        && *t1 == t2
+                        && *k1 == k2
+                        && *k1 != DeltaKind::ToolCall =>
+                    {
+                        d1.push_str(&d2);
+                    }
+                    (Some(Msg::BtwDelta(id1, r1, t1)), Msg::BtwDelta(id2, r2, t2))
+                        if *id1 == id2 && *r1 == r2 =>
+                    {
+                        t1.push_str(&t2);
+                    }
+                    (slot, m) => {
+                        if let Some(prev) = slot.replace(m) {
+                            self.message(prev);
+                        }
+                    }
+                }
+            }
+            if let Some(prev) = pending {
+                self.message(prev);
             }
             if let Some(text) = self.editing.take() {
                 // The editor reads the terminal, so the event stream stops.
@@ -971,7 +1003,7 @@ impl Driver {
                         let path = images::pasted_path(&text)
                             .filter(|_| self.app.popups.is_empty() && !wants_path);
                         match path {
-                            Some(path) => self.attach(images::read(&path)),
+                            Some(path) => self.attach_path(self.app.id, &path),
                             None => self.app.paste(&text),
                         }
                     }
@@ -1015,9 +1047,23 @@ impl Driver {
     }
 
     fn message(&mut self, msg: Msg) {
-        // A failed image fetch clears the pending request but does not repaint,
-        // or every repaint would ask for the same missing blob again.
-        if !matches!(&msg, Msg::Image(_, None)) {
+        // Skip repaints for failed image fetches, unchanged file polls,
+        // empty clipboard pastes, and deltas handled individually below.
+        let set_dirty = !matches!(
+            &msg,
+            Msg::Image(_, None)
+                | Msg::ImageAttached(_, Ok(None))
+                | Msg::SubDelta(..)
+                | Msg::BtwDelta(..)
+                | Msg::FileReadDone {
+                    result: Ok(WorkspaceFileReadResult {
+                        unchanged: true,
+                        ..
+                    }),
+                    ..
+                }
+        );
+        if set_dirty {
             self.dirty = true;
         }
         let effects = match msg {
@@ -1156,10 +1202,15 @@ impl Driver {
             }
             Msg::SubDelta(id, session, turn_id, delta, kind) => {
                 let is_active = self.app.active_file.is_none() && self.app.id == id;
+                let is_visible = (self.app.active_file.is_none()
+                    || self.app.split_doc == self.app.active_file)
+                    && self.app.id == id;
+                let board_open = self.app.board.is_some();
                 if let Some(tab) = self.app.find(id)
                     && tab.session.as_deref() == Some(&session)
                     && tab.accepts_delta(turn_id.as_deref())
                 {
+                    let prev_mark = App::mark(tab);
                     match kind {
                         DeltaKind::Text => tab.delta(&delta),
                         DeltaKind::Reasoning => tab.reasoning(&delta),
@@ -1167,6 +1218,9 @@ impl Driver {
                     }
                     if is_active {
                         tab.unseen = None;
+                    }
+                    if (is_visible && !board_open) || board_open || App::mark(tab) != prev_mark {
+                        self.dirty = true;
                     }
                 }
                 Vec::new()
@@ -1223,6 +1277,18 @@ impl Driver {
             }
             Msg::Image(sha256, file) => {
                 self.app.pictures.insert(sha256, file);
+                Vec::new()
+            }
+            Msg::ImageAttached(tab_id, result) => {
+                match result {
+                    Ok(Some(image)) => {
+                        if let Some(tab) = self.app.find(tab_id) {
+                            tab.editor.attach(image);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => self.app.hint = Some(format!("无法附加图片: {error}")),
+                }
                 Vec::new()
             }
             Msg::DiagramDone(result) => {
@@ -1568,8 +1634,14 @@ impl Driver {
                 Vec::new()
             }
             Msg::BtwDelta(tab, req_id, text) => {
+                let is_active = self.app.id == tab;
+                let btw_open = is_active && matches!(self.app.popups.last(), Some(Popup::Btw(_)));
                 if let Some(tab) = self.app.find(tab) {
+                    let was_empty = tab.btw.streaming.is_empty();
                     tab.btw_delta(req_id, &text);
+                    if btw_open || (is_active && was_empty && !tab.btw.streaming.is_empty()) {
+                        self.dirty = true;
+                    }
                 }
                 Vec::new()
             }
@@ -1671,7 +1743,7 @@ impl Driver {
                     && let popup::PagerSource::Diff(browser) = &mut pager.source
                     && browser.request == request
                 {
-                    browser.result = Some(result);
+                    browser.set_result(result);
                 }
                 Vec::new()
             }
@@ -1951,19 +2023,25 @@ impl Driver {
                     let b64 = read
                         .bytes_base64
                         .ok_or_else(|| "empty image response".to_owned())?;
-                    let bytes = base64::engine::general_purpose::STANDARD
-                        .decode(b64.as_bytes())
-                        .map_err(|e| format!("invalid image base64: {e}"))?;
-                    let img = image::load_from_memory(&bytes)
-                        .map_err(|e| format!("unsupported image: {e}"))?;
-                    let sha256 = format!("{:x}", Sha256::digest(&bytes));
-                    let img_ref = crate::images::ImageRef {
-                        sha256,
-                        mime: "image/png".into(),
-                        width: img.width(),
-                        height: img.height(),
-                        name: Some(path.clone()),
-                    };
+                    let path_for_ref = path.clone();
+                    let (img_ref, img) = tokio::task::spawn_blocking(move || {
+                        let bytes = base64::engine::general_purpose::STANDARD
+                            .decode(b64.as_bytes())
+                            .map_err(|e| format!("invalid image base64: {e}"))?;
+                        let img = image::load_from_memory(&bytes)
+                            .map_err(|e| format!("unsupported image: {e}"))?;
+                        let sha256 = format!("{:x}", Sha256::digest(&bytes));
+                        let img_ref = crate::images::ImageRef {
+                            sha256,
+                            mime: "image/png".into(),
+                            width: img.width(),
+                            height: img.height(),
+                            name: Some(path_for_ref),
+                        };
+                        Ok::<_, String>((img_ref, img))
+                    })
+                    .await
+                    .map_err(|e| format!("image decode task failed: {e}"))??;
                     Ok((img_ref, img))
                 }
                 .await;
@@ -2069,10 +2147,14 @@ impl Driver {
         }
     }
 
-    /// Put an image in the input of the shown tab, or say why not.
-    fn attach(&mut self, image: Result<ImageInput>) {
-        match image {
-            Ok(image) => self.app.editor.attach(image),
+    /// Read an image file synchronously so follow-up keystrokes preserve cursor order.
+    fn attach_path(&mut self, tab: u64, path: &std::path::Path) {
+        match images::read(path) {
+            Ok(image) => {
+                if let Some(tab) = self.app.find(tab) {
+                    tab.editor.attach(image);
+                }
+            }
             Err(error) => self.app.hint = Some(format!("无法附加图片: {error}")),
         }
     }
@@ -2616,22 +2698,30 @@ impl Driver {
                 let _ = (kind, values);
             }
             Effect::Edit(text) => self.editing = Some(text),
-            Effect::PasteImage => match images::from_clipboard() {
-                Ok(image) => {
-                    if let Some(image) = image {
-                        self.attach(Ok(image));
-                    }
-                }
-                Err(error) => self.attach(Err(error)),
-            },
+            Effect::PasteImage => {
+                tokio::task::spawn_blocking(move || {
+                    let res = images::from_clipboard().map_err(|e| e.to_string());
+                    let _ = tx.send(Msg::ImageAttached(tab, res));
+                });
+            }
             Effect::AttachImage(path) => {
-                let path = shellexpand::tilde(&path);
-                self.attach(images::read(&cfg.workspace.join(path.as_ref())));
+                let path = shellexpand::tilde(&path).into_owned();
+                self.attach_path(tab, &cfg.workspace.join(path));
             }
             Effect::Copy(text) => {
-                let _ = self.term.writer().flush();
-                if let Err(error) = super::copy_text(&text) {
-                    self.app.hint = Some(error.to_string());
+                let local_clipboard = (cfg!(windows) || cfg!(target_os = "macos"))
+                    && std::env::var_os("SSH_CONNECTION").is_none();
+                if local_clipboard {
+                    tokio::task::spawn_blocking(move || {
+                        if let Err(error) = super::copy_text(&text) {
+                            let _ = tx.send(Msg::Hint(error.to_string()));
+                        }
+                    });
+                } else {
+                    let _ = self.term.writer().flush();
+                    if let Err(error) = super::copy_text(&text) {
+                        self.app.hint = Some(error.to_string());
+                    }
                 }
             }
             Effect::DiagramRender(job) => {
@@ -3231,13 +3321,38 @@ impl Driver {
         };
         let (sessions, active) = self.app.open_sessions();
         let saved = SavedTabs { sessions, active };
-        let written = path
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&path, serde_json::to_vec(&saved)?.as_slice()));
-        if let Err(error) = written {
-            self.app.hint = Some(format!("标签页未保存 · {error}"));
+        let bytes = match serde_json::to_vec(&saved) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.app.hint = Some(format!("标签页未保存 · {error}"));
+                return;
+            }
+        };
+        let seq = self.tabs_save_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        if self.app.quit {
+            let written = path
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(&path, &bytes));
+            if let Err(error) = written {
+                self.app.hint = Some(format!("标签页未保存 · {error}"));
+            }
+            return;
         }
+        let latest = Arc::clone(&self.tabs_save_seq);
+        let tx = self.tx.clone();
+        tokio::task::spawn_blocking(move || {
+            if seq != latest.load(Ordering::Acquire) {
+                return;
+            }
+            let written = path
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(&path, &bytes));
+            if let Err(error) = written {
+                let _ = tx.send(Msg::Hint(format!("标签页未保存 · {error}")));
+            }
+        });
     }
 
     /// Ask for what a login needs in a form, or run it in the background. The

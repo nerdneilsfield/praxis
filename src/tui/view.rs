@@ -29,8 +29,8 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, BorderType, Clear, Paragraph, Widget},
 };
-use std::time::Duration;
-use unicode_width::UnicodeWidthStr;
+use std::{collections::HashMap, sync::Arc, time::Duration};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const MAX_LIVE: u16 = 12;
 const SIDEBAR_MIN: u16 = 132;
@@ -164,10 +164,15 @@ pub fn plan(app: &App, size: Size) -> Plan {
     }
     let mut room = available.saturating_sub(input_height);
 
+    let menu = app.popups.is_empty().then(|| app.menu_items());
     let (popup, options, ask_box) = match app.popups.last() {
         Some(Popup::Ask(ask)) => ask_lines(ask, bw, room, size.height),
-        Some(Popup::Inbox(_)) => (inline_popup(app, bw, room), vec![Some(bx as usize)], 0),
-        _ => (inline_popup(app, bw, room), Vec::new(), 0),
+        Some(Popup::Inbox(_)) => (
+            inline_popup(app, bw, room, menu.as_ref()),
+            vec![Some(bx as usize)],
+            0,
+        ),
+        _ => (inline_popup(app, bw, room, menu.as_ref()), Vec::new(), 0),
     };
     room = room.saturating_sub(popup.len() as u16 + ask_box);
 
@@ -219,7 +224,7 @@ pub fn plan(app: &App, size: Size) -> Plan {
         dynamic,
         bar: status_bar(app, bw, app.cfg.fullscreen && sidebar_width(app, full) > 0),
         input_height,
-        hint: hint_line(app, bw),
+        hint: hint_line(app, bw, menu.as_ref()),
         hints,
     }
 }
@@ -396,6 +401,10 @@ fn blit(rows: &Buffer, skip: u16, area: Rect, buffer: &mut Buffer) {
     }
 }
 
+fn spans_width(spans: &[Span<'_>]) -> usize {
+    spans.iter().map(Span::width).sum()
+}
+
 /// One row of tab names, each with its mark, and where each tab is on it. A
 /// narrow screen shortens the names.
 fn tab_bar(app: &App, width: u16) -> (Line<'static>, Vec<(u16, u16)>) {
@@ -459,7 +468,7 @@ fn tab_bar(app: &App, width: u16) -> (Line<'static>, Vec<(u16, u16)>) {
         if index > 0 {
             spans.push(Span::raw("  "));
         }
-        let x = Line::from(spans.clone()).width();
+        let x = spans_width(&spans);
         let name = if Span::raw(name.as_str()).width() > room {
             format!("{}…", take_columns(name, room - 1))
         } else {
@@ -479,20 +488,20 @@ fn tab_bar(app: &App, width: u16) -> (Line<'static>, Vec<(u16, u16)>) {
             };
             spans.push(Span::styled(format!(" {mark}"), theme::fg(color)));
         }
-        let end = Line::from(spans.clone()).width();
+        let end = spans_width(&spans);
         spots.push((
             u16::try_from(x).unwrap_or(u16::MAX),
             u16::try_from(end - x).unwrap_or(u16::MAX),
         ));
     }
-    let used = Line::from(spans.clone()).width();
+    let used = spans_width(&spans);
     if app.cfg.fullscreen
         && app.active_file.is_none()
         && !app.todo.is_empty()
         && let Some(room) = usize::from(width).checked_sub(used + 2)
     {
         let strip = todo_strip(&app.todo, room);
-        let strip_width = Line::from(strip.clone()).width();
+        let strip_width = spans_width(&strip);
         if strip_width <= room {
             spans.push(Span::raw(
                 " ".repeat(usize::from(width) - used - strip_width),
@@ -519,7 +528,7 @@ fn phase_label<'a>(phase: &todo::Phase<'a>) -> &'a str {
 fn todo_strip(items: &[TodoItem], width: usize) -> Vec<Span<'static>> {
     let done = items.iter().filter(|item| item.status == "done").count();
     let count = Span::styled(format!("{done}/{}", items.len()), theme::muted());
-    let fits = |spans: &[Span<'static>]| Line::from(spans.to_vec()).width() <= width;
+    let fits = |spans: &[Span<'static>]| spans_width(spans) <= width;
     let pips = |items: &[&TodoItem]| -> Vec<Span<'static>> {
         items
             .iter()
@@ -640,7 +649,7 @@ fn status_bar(app: &App, width: u16, sidebar: bool) -> Line<'static> {
         // The right end: the Ctrl+O level. The sidebar carries the model
         // name, usage and cost, so the bar does not repeat them.
         let level = Span::styled(app.detail.name(), theme::muted());
-        let left = Line::from(head.clone()).width();
+        let left = spans_width(&head);
         if left + level.width() + 4 <= usize::from(width) {
             head.push(Span::raw(
                 " ".repeat(usize::from(width) - left - level.width()),
@@ -731,8 +740,7 @@ fn status_bar(app: &App, width: u16, sidebar: bool) -> Line<'static> {
         None => directory,
     };
 
-    let room = usize::from(width)
-        .saturating_sub(Line::from(head.clone()).width() + perm_badge.width() + 6);
+    let room = usize::from(width).saturating_sub(spans_width(&head) + perm_badge.width() + 6);
     let model = elide_middle(&model, room);
     let mut parts = vec![
         part(Some(model), Style::default(), 0),
@@ -750,7 +758,7 @@ fn status_bar(app: &App, width: u16, sidebar: bool) -> Line<'static> {
         part(host, theme::accent(), 0),
         part(Some(ws), theme::muted(), 3),
     ];
-    fit(&mut parts, Line::from(head.clone()).width(), width);
+    fit(&mut parts, spans_width(&head), width);
     for (spans, _) in parts {
         if let Some(spans) = spans {
             head.push(Span::styled(" · ", theme::muted()));
@@ -922,7 +930,7 @@ fn fit(parts: &mut [Part], used: usize, width: u16) {
         used + parts
             .iter()
             .filter_map(|(spans, _)| spans.as_ref())
-            .map(|spans| Line::from(spans.clone()).width() + 3)
+            .map(|spans| spans_width(spans) + 3)
             .sum::<usize>()
             <= usize::from(width)
     };
@@ -939,8 +947,12 @@ fn fit(parts: &mut [Part], used: usize, width: u16) {
 }
 
 /// The keys that matter now. It starts with the help button.
-fn hint_line(app: &App, width: u16) -> Line<'static> {
-    let (items, _) = app.menu_items();
+fn hint_line(
+    app: &App,
+    width: u16,
+    menu: Option<&(Vec<(String, String)>, usize)>,
+) -> Line<'static> {
+    let items = menu.map_or(&[][..], |(items, _)| items.as_slice());
     let keys = match app.popups.last() {
         Some(Popup::Confirm(_)) => "y 接受 · n/Esc 拒绝 · PgUp/PgDn 滚动",
         Some(Popup::Ask(ask)) if ask.item().is_form() => {
@@ -988,12 +1000,14 @@ fn hint_line(app: &App, width: u16) -> Line<'static> {
         units.push(Span::styled(" · 滚轮 滚动 · 拖动 复制", theme::muted()));
     }
     // Keep whole "key · action" units; the first ones matter most.
-    let mut line = Line::from(units.clone());
-    while line.width() > usize::from(width) && line.spans.len() > 1 {
-        units.pop();
-        line = Line::from(units.clone());
+    let mut line_width = spans_width(&units);
+    let max_width = usize::from(width);
+    while line_width > max_width && units.len() > 1 {
+        if let Some(removed) = units.pop() {
+            line_width -= removed.width();
+        }
     }
-    cut(line, width)
+    cut(Line::from(units), width)
 }
 
 fn truncate_job_label(text: &str, max_chars: usize) -> String {
@@ -1074,7 +1088,12 @@ fn countdown(left: Duration) -> String {
 
 /// The rows of the popup that is drawn inside the bottom area, or the command
 /// menu.
-fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
+fn inline_popup(
+    app: &App,
+    width: u16,
+    room: u16,
+    menu: Option<&(Vec<(String, String)>, usize)>,
+) -> Vec<Line<'static>> {
     let room = usize::from(room.min(MAX_POPUP));
     match app.popups.last() {
         Some(Popup::Confirm(confirm)) => {
@@ -1447,7 +1466,10 @@ fn inline_popup(app: &App, width: u16, room: u16) -> Vec<Line<'static>> {
         }
         Some(_) => Vec::new(),
         None => {
-            let (items, selected) = app.menu_items();
+            let Some((items, selected)) = menu else {
+                return Vec::new();
+            };
+            let selected = *selected;
             if items.is_empty() {
                 return Vec::new();
             }
@@ -1707,14 +1729,18 @@ fn ask_lines(
 
 /// `text` broken into rows of at most `width` columns.
 fn wrap(text: &str, width: u16) -> Vec<String> {
+    let max_width = usize::from(width);
     let mut rows = Vec::new();
     for line in text.lines() {
         let mut row = String::new();
+        let mut used = 0usize;
         for character in visible(line).chars() {
-            let wide = Span::raw(format!("{row}{character}")).width() > usize::from(width);
-            if wide && !row.is_empty() {
+            let char_width = UnicodeWidthChar::width(character).unwrap_or(0);
+            if used + char_width > max_width && !row.is_empty() {
                 rows.push(std::mem::take(&mut row));
+                used = 0;
             }
+            used += char_width;
             row.push(character);
         }
         rows.push(row);
@@ -1916,6 +1942,40 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
     );
     let (x, width) = column(app, area.width);
     let page = Rect::new(area.x + x, body.y, width, body.height);
+    let frame_idx = app.frame;
+    if matches!(
+        app.popups.last(),
+        Some(Popup::Pager(p)) if matches!(p.source, PagerSource::Transcript)
+    ) {
+        let tab: &mut Tab = app;
+        let tail_lines = transcript_tail(tab, width, frame_idx);
+        let tail_heights = line_heights(&tail_lines, width);
+        let jump_idx = tab.jump_cell.take();
+        let tab_id = tab.id;
+        let cells_rev = tab.cells_rev;
+        let (cells, popups) = (&tab.cells, &mut tab.popups);
+        let Some(Popup::Pager(pager)) = popups.last_mut() else {
+            return;
+        };
+        let mut cache = std::mem::take(&mut pager.transcript_cache);
+        cache.prepare(tab_id, cells, cells_rev, width);
+        let jump = jump_idx.and_then(|idx| cache.cell_starts.get(idx).copied());
+        let total = draw_pager_parts(
+            pager,
+            &[(&cache.lines, &cache.heights), (&tail_lines, &tail_heights)],
+            page,
+            jump,
+            buffer,
+        );
+        pager.transcript_cache = cache;
+        header(buffer, area, &format!("{} · {total} 行", pager.title));
+        footer(
+            buffer,
+            area,
+            "q/Esc 关闭 · ↑↓/PgUp/PgDn 滚动 · ←→ 横向 · g/G 首尾",
+        );
+        return;
+    }
     let jump = app.jump_cell.take().map(|idx| {
         app.cells
             .iter()
@@ -1928,7 +1988,7 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
             PagerSource::Message(text) => {
                 Some(wrap(text, width).into_iter().map(Line::from).collect())
             }
-            PagerSource::Transcript => Some(transcript(app, width)),
+            PagerSource::Transcript => None,
             PagerSource::Lines(lines) => Some(lines.clone()),
             PagerSource::Diff(browser) => {
                 header(buffer, area, &browser.title(&app.cfg.workspace));
@@ -1982,12 +2042,15 @@ fn draw_diagram(
         return;
     };
     let diagram = &items[*index];
-    let (mode, lines) = if *source {
-        ("源码".to_owned(), diagram.source_lines())
+    let (mode, lines): (String, Arc<[Line<'static>]>) = if *source {
+        ("源码".to_owned(), Arc::from(diagram.source_lines()))
     } else {
         match diagram.lines(usize::from(body.width).max(96)) {
             Ok(rows) => ("文本".into(), rows),
-            Err(error) => (format!("源码 · 解析失败：{error}"), diagram.source_lines()),
+            Err(error) => (
+                format!("源码 · 解析失败：{error}"),
+                Arc::from(diagram.source_lines()),
+            ),
         }
     };
     let widest = lines.iter().map(Line::width).max().unwrap_or_default();
@@ -1996,8 +2059,8 @@ fn draw_diagram(
         .min((widest.min(u16::MAX as usize) as u16).saturating_sub(body.width));
     pager.max = lines.len().saturating_sub(usize::from(body.height));
     pager.scroll = pager.scroll.min(pager.max);
-    for (line, row) in lines.into_iter().skip(pager.scroll).zip(body.rows()) {
-        Paragraph::new(line)
+    for (line, row) in lines.iter().skip(pager.scroll).zip(body.rows()) {
+        Paragraph::new(line.clone())
             .scroll((0, pager.left))
             .render(row, buffer);
     }
@@ -2018,6 +2081,73 @@ fn draw_diagram(
             "Tab 文本/源码 · i/Enter 高清预览 · c 复制 · s 源码 · p PNG · v SVG · [] 切图 · Esc 返回",
         ),
     );
+}
+
+#[derive(Default)]
+pub(super) struct BtwCache {
+    width: u16,
+    is_light: bool,
+    turns_len: usize,
+    lines: Vec<Line<'static>>,
+    heights: Vec<u16>,
+    total: usize,
+}
+
+impl BtwCache {
+    fn push_question(lines: &mut Vec<Line<'static>>, q: &str) {
+        let mut q_lines = q.lines();
+        let first = q_lines.next().unwrap_or_default();
+        lines.push(Line::from(vec![
+            Span::styled("❯ ", theme::accent().add_modifier(Modifier::BOLD)),
+            Span::styled(visible(first), theme::bold()),
+        ]));
+        for rest in q_lines {
+            lines.push(Line::styled(format!("  {}", visible(rest)), theme::bold()));
+        }
+    }
+
+    fn prepare(&mut self, turns: &[crate::rpc::types::BtwTurn], width: u16) {
+        if turns.is_empty() {
+            self.turns_len = 0;
+            self.lines.clear();
+            self.heights.clear();
+            self.total = 0;
+            return;
+        }
+        let is_light = theme::is_light();
+        if self.width != width || self.is_light != is_light || self.turns_len > turns.len() {
+            self.width = width;
+            self.is_light = is_light;
+            self.turns_len = 0;
+            self.lines.clear();
+            self.heights.clear();
+            self.total = 0;
+        }
+        if self.turns_len == 0 {
+            self.lines.push(Line::styled(
+                "继承当前上下文（含运行中回合，仅供参考）· 不调用工具 · 不写入主历史",
+                theme::muted(),
+            ));
+            self.lines.push(Line::raw(""));
+            let h = line_heights(&self.lines, width);
+            self.total += h.iter().map(|&n| usize::from(n)).sum::<usize>();
+            self.heights.extend(h);
+        }
+        for (idx, turn) in turns.iter().enumerate().skip(self.turns_len) {
+            let first = self.lines.len();
+            if idx > 0 {
+                self.lines.push(Line::raw(""));
+            }
+            Self::push_question(&mut self.lines, &turn.question);
+            self.lines.push(Line::raw(""));
+            self.lines
+                .extend(cell::answer(&turn.answer, width, None, true, ""));
+            let h = line_heights(&self.lines[first..], width);
+            self.total += h.iter().map(|&n| usize::from(n)).sum::<usize>();
+            self.heights.extend(h);
+        }
+        self.turns_len = turns.len();
+    }
 }
 
 fn draw_btw(app: &mut App, area: Rect, buffer: &mut Buffer) {
@@ -2105,65 +2235,55 @@ fn draw_btw(app: &mut App, area: Rect, buffer: &mut Buffer) {
         .height
         .saturating_sub(editor_height + u16::from(has_sep));
 
-    let chat_rows = if chat_height > 0 {
-        let mut chat_lines: Vec<Line<'static>> = vec![Line::styled(
-            "继承当前上下文（含运行中回合，仅供参考）· 不调用工具 · 不写入主历史",
-            theme::muted(),
-        )];
-        let push_question = |lines: &mut Vec<Line<'static>>, q: &str| {
-            let mut q_lines = q.lines();
-            let first = q_lines.next().unwrap_or_default();
-            lines.push(Line::from(vec![
-                Span::styled("❯ ", theme::accent().add_modifier(Modifier::BOLD)),
-                Span::styled(visible(first), theme::bold()),
-            ]));
-            for rest in q_lines {
-                lines.push(Line::styled(format!("  {}", visible(rest)), theme::bold()));
-            }
-        };
-        if tab.btw.turns.is_empty()
-            && tab.btw.pending.is_none()
-            && tab.btw.error.is_none()
-            && tab.btw.failed.is_none()
+    let tab_mut: &mut Tab = app;
+    let (btw, popups) = (&tab_mut.btw, &mut tab_mut.popups);
+    let Some(Popup::Btw(view)) = popups.last_mut() else {
+        return;
+    };
+    if chat_height > 0 {
+        let mut tail_lines: Vec<Line<'static>> = Vec::new();
+        if btw.turns.is_empty() {
+            tail_lines.push(Line::styled(
+                "继承当前上下文（含运行中回合，仅供参考）· 不调用工具 · 不写入主历史",
+                theme::muted(),
+            ));
+        }
+        if btw.turns.is_empty()
+            && btw.pending.is_none()
+            && btw.error.is_none()
+            && btw.failed.is_none()
         {
-            chat_lines.push(Line::styled(
+            tail_lines.push(Line::styled(
                 "Esc 或 Ctrl+X b 收起后保留草稿与阅读位置；主回合仍在后台运行。Ctrl+R 或 /retry 可重试。",
                 theme::muted(),
             ));
         } else {
-            chat_lines.push(Line::raw(""));
-            for (idx, turn) in tab.btw.turns.iter().enumerate() {
-                if idx > 0 {
-                    chat_lines.push(Line::raw(""));
-                }
-                push_question(&mut chat_lines, &turn.question);
-                chat_lines.push(Line::raw(""));
-                chat_lines.extend(cell::answer(&turn.answer, inner.width, None, true, ""));
+            if btw.turns.is_empty() {
+                tail_lines.push(Line::raw(""));
             }
-            if let Some(pending) = &tab.btw.pending {
-                if !tab.btw.turns.is_empty() {
-                    chat_lines.push(Line::raw(""));
+            if let Some(pending) = &btw.pending {
+                if !btw.turns.is_empty() {
+                    tail_lines.push(Line::raw(""));
                 }
-                push_question(&mut chat_lines, pending);
-                if tab.btw.streaming.is_empty() {
-                    chat_lines.push(Line::styled(format!("  {spinner} 思考中…"), theme::muted()));
+                BtwCache::push_question(&mut tail_lines, pending);
+                if btw.streaming.is_empty() {
+                    tail_lines.push(Line::styled(format!("  {spinner} 思考中…"), theme::muted()));
                 } else {
-                    chat_lines.push(Line::raw(""));
-                    let mut streamed =
-                        cell::answer(&tab.btw.streaming, inner.width, None, true, "");
+                    tail_lines.push(Line::raw(""));
+                    let mut streamed = cell::answer(&btw.streaming, inner.width, None, true, "");
                     if let Some(last) = streamed.last_mut() {
                         last.spans
                             .push(Span::styled(format!(" {spinner}"), theme::accent()));
                     } else {
                         streamed.push(Line::styled(format!("  {spinner}"), theme::accent()));
                     }
-                    chat_lines.extend(streamed);
+                    tail_lines.extend(streamed);
                 }
-            } else if let Some(error) = &tab.btw.error {
-                if !tab.btw.turns.is_empty() {
-                    chat_lines.push(Line::raw(""));
+            } else if let Some(error) = &btw.error {
+                if !btw.turns.is_empty() {
+                    tail_lines.push(Line::raw(""));
                 }
-                let line = if let Some(failed) = &tab.btw.failed {
+                let line = if let Some(failed) = &btw.failed {
                     let first = visible(failed.lines().next().unwrap_or_default().trim());
                     let summary = truncate_job_label(
                         &first,
@@ -2176,32 +2296,24 @@ fn draw_btw(app: &mut App, area: Rect, buffer: &mut Buffer) {
                 } else {
                     format!("  错误：{}", visible(error))
                 };
-                chat_lines.push(Line::styled(line, theme::fg(theme::palette().error)));
-            } else if let Some(failed) = &tab.btw.failed {
-                if !tab.btw.turns.is_empty() {
-                    chat_lines.push(Line::raw(""));
+                tail_lines.push(Line::styled(line, theme::fg(theme::palette().error)));
+            } else if let Some(failed) = &btw.failed {
+                if !btw.turns.is_empty() {
+                    tail_lines.push(Line::raw(""));
                 }
                 let first = visible(failed.lines().next().unwrap_or_default().trim());
                 let summary =
                     truncate_job_label(&first, usize::from(inner.width).saturating_sub(20).max(12));
-                chat_lines.push(Line::styled(
+                tail_lines.push(Line::styled(
                     format!("  已取消：{summary} · Ctrl+R 重试"),
                     theme::fg(theme::palette().warn),
                 ));
             }
         }
-        Some(cell::rows(&chat_lines, inner.width))
-    } else {
-        None
-    };
-
-    let tab_mut: &mut Tab = app;
-    let Some(Popup::Btw(view)) = tab_mut.popups.last_mut() else {
-        return;
-    };
-    if let Some(rows) = chat_rows {
-        let chat_area = Rect::new(inner.x, inner.y, inner.width, chat_height);
-        let total = usize::from(rows.area.height);
+        view.render_cache.prepare(&btw.turns, inner.width);
+        let tail_heights = line_heights(&tail_lines, inner.width);
+        let tail_total: usize = tail_heights.iter().map(|&h| usize::from(h)).sum();
+        let total = view.render_cache.total + tail_total;
         let page = usize::from(chat_height);
         view.total.set(total);
         view.page.set(page);
@@ -2212,7 +2324,17 @@ fn draw_btw(app: &mut App, area: Rect, buffer: &mut Buffer) {
         } else {
             view.scroll.min(max_scroll)
         };
-        blit(&rows, top as u16, chat_area, buffer);
+        let chat_area = Rect::new(inner.x, inner.y, inner.width, chat_height);
+        draw_line_parts(
+            &[
+                (&view.render_cache.lines, &view.render_cache.heights),
+                (&tail_lines, &tail_heights),
+            ],
+            top,
+            chat_area,
+            None,
+            buffer,
+        );
     } else {
         view.total.set(0);
         view.page.set(0);
@@ -2388,42 +2510,6 @@ fn todo_color(status: &str) -> ratatui::style::Style {
         "in_progress" => theme::fg(theme::palette().warn),
         _ => theme::muted(),
     }
-}
-
-struct FileSummary {
-    path: String,
-    status: String,
-    added: u64,
-    removed: u64,
-    binary: bool,
-}
-
-fn session_changed_files(tab: &Tab) -> Vec<FileSummary> {
-    let mut out: Vec<FileSummary> = Vec::new();
-    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for cell in &tab.cells {
-        if let Cell::Changes(files) = cell {
-            for file in files {
-                if let Some(&at) = index.get(&file.path) {
-                    out[at].status = file.status.clone();
-                    out[at].added += file.added;
-                    out[at].removed += file.removed;
-                    out[at].binary |= file.binary;
-                } else {
-                    let at = out.len();
-                    index.insert(file.path.clone(), at);
-                    out.push(FileSummary {
-                        path: file.path.clone(),
-                        status: file.status.clone(),
-                        added: file.added,
-                        removed: file.removed,
-                        binary: file.binary,
-                    });
-                }
-            }
-        }
-    }
-    out
 }
 
 fn append_todo_items(
@@ -2752,7 +2838,7 @@ fn sidebar_panel(app: &App, area: Rect, buffer: &mut Buffer) -> Vec<(Rect, Strin
     lines.push(cut(Line::from(usage_spans), area.width));
 
     // Workspace & Changed Files
-    let files = session_changed_files(app);
+    let files = &app.changed_files;
     let (added, removed) = app.changes.unwrap_or_default();
     if app.branch.is_some() || app.git_commit.is_some() || added + removed > 0 || !files.is_empty()
     {
@@ -2855,7 +2941,6 @@ fn sidebar_panel(app: &App, area: Rect, buffer: &mut Buffer) -> Vec<(Rect, Strin
     };
     lines.push(cut(Line::styled(resources, theme::muted()), area.width));
     // Child sessions share the board summary and are controlled from Ctrl+G.
-    let mut jobs = app.job_rows();
     let agents: Vec<_> = app
         .agents
         .iter()
@@ -2881,54 +2966,91 @@ fn sidebar_panel(app: &App, area: Rect, buffer: &mut Buffer) -> Vec<(Rect, Strin
                 area.width,
             ));
         }
-        jobs.retain(|j| j.kind != "子会话");
     }
-    if !jobs.is_empty() {
-        jobs.sort_by_key(|row| row.status != JobStatus::Running);
-        let active = jobs
-            .iter()
-            .filter(|row| row.status == JobStatus::Running)
-            .count();
+    let job_head = |lines: &mut Vec<Line<'static>>, total: usize, active: usize| {
         lines.push(Line::raw(""));
-        let mut job_head = vec![
+        let mut head = vec![
             Span::styled("后台任务", theme::bold()),
-            Span::styled(format!(" · {}", jobs.len()), theme::muted()),
+            Span::styled(format!(" · {total}"), theme::muted()),
         ];
         if active > 0 {
-            job_head.push(Span::styled(
+            head.push(Span::styled(
                 format!(" · {active} 运行中"),
                 theme::fg(theme::palette().warn),
             ));
         }
-        lines.push(cut(Line::from(job_head), area.width));
-        for job in jobs.iter().take(SIDEBAR_JOBS) {
-            let (icon, color) = match job.status {
-                JobStatus::Running => ("● ", theme::palette().warn),
-                JobStatus::Done | JobStatus::Exited(Some(0)) => ("✓ ", theme::palette().ok),
-                JobStatus::Cancelled => ("○ ", theme::palette().warn),
-                _ => ("✗ ", theme::palette().error),
-            };
-            let mut spans = vec![
-                Span::styled(icon, theme::fg(color)),
-                Span::styled(format!("[{}] ", job.kind), theme::muted()),
-                Span::raw(truncate_job_label(
-                    &visible(&job.label.replace(['\n', '\r'], " ")),
-                    18,
-                )),
-            ];
-            if let Some(elapsed) = job.elapsed {
-                spans.push(Span::styled(
-                    format!(" · {}", countdown(elapsed)),
+        lines.push(cut(Line::from(head), area.width));
+    };
+    let job_line = |status: JobStatus, kind: &str, label: &str, elapsed: Option<Duration>| {
+        let (icon, color) = match status {
+            JobStatus::Running => ("● ", theme::palette().warn),
+            JobStatus::Done | JobStatus::Exited(Some(0)) => ("✓ ", theme::palette().ok),
+            JobStatus::Cancelled => ("○ ", theme::palette().warn),
+            _ => ("✗ ", theme::palette().error),
+        };
+        let mut spans = vec![
+            Span::styled(icon, theme::fg(color)),
+            Span::styled(format!("[{kind}] "), theme::muted()),
+            Span::raw(truncate_job_label(
+                &visible(&label.replace(['\n', '\r'], " ")),
+                18,
+            )),
+        ];
+        if let Some(elapsed) = elapsed {
+            spans.push(Span::styled(
+                format!(" · {}", countdown(elapsed)),
+                theme::muted(),
+            ));
+        }
+        cut(Line::from(spans), area.width)
+    };
+    if !agents.is_empty() || !app.has_child_sessions() {
+        if !app.jobs.is_empty() {
+            let mut order: Vec<usize> = (0..app.jobs.len()).collect();
+            order.sort_by_key(|&i| app.jobs[i].exited);
+            let active = app.jobs.iter().filter(|j| !j.exited).count();
+            let now = crate::schedule::now_millis();
+            job_head(&mut lines, app.jobs.len(), active);
+            for &i in order.iter().take(SIDEBAR_JOBS) {
+                let job = &app.jobs[i];
+                let status = if !job.exited {
+                    JobStatus::Running
+                } else {
+                    JobStatus::Exited((!job.unknown).then_some(job.exit_code).flatten())
+                };
+                let elapsed = Some(Duration::from_millis(
+                    job.ended_at
+                        .unwrap_or(now)
+                        .saturating_sub(job.started_at)
+                        .max(0) as u64,
+                ));
+                lines.push(job_line(status, "进程", &job.command, elapsed));
+            }
+            if app.jobs.len() > SIDEBAR_JOBS {
+                lines.push(Line::styled(
+                    format!("… 另有 {} 个", app.jobs.len() - SIDEBAR_JOBS),
                     theme::muted(),
                 ));
             }
-            lines.push(cut(Line::from(spans), area.width));
         }
-        if jobs.len() > SIDEBAR_JOBS {
-            lines.push(Line::styled(
-                format!("… 另有 {} 个", jobs.len() - SIDEBAR_JOBS),
-                theme::muted(),
-            ));
+    } else {
+        let mut jobs = app.job_rows();
+        if !jobs.is_empty() {
+            jobs.sort_by_key(|row| row.status != JobStatus::Running);
+            let active = jobs
+                .iter()
+                .filter(|row| row.status == JobStatus::Running)
+                .count();
+            job_head(&mut lines, jobs.len(), active);
+            for job in jobs.iter().take(SIDEBAR_JOBS) {
+                lines.push(job_line(job.status, job.kind, &job.label, job.elapsed));
+            }
+            if jobs.len() > SIDEBAR_JOBS {
+                lines.push(Line::styled(
+                    format!("… 另有 {} 个", jobs.len() - SIDEBAR_JOBS),
+                    theme::muted(),
+                ));
+            }
         }
     }
 
@@ -3270,10 +3392,10 @@ pub(super) fn status_overview_lines(
     }
 
     // 3. Changed Files
-    let files = session_changed_files(tab);
+    let files = &tab.changed_files;
     if !files.is_empty() {
         section(&mut lines, &format!("文件变更 · {} 个文件", files.len()));
-        for file in &files {
+        for file in files {
             let mut spans = vec![Span::raw("  ")];
             if file.binary {
                 spans.push(Span::styled("binary  ", theme::muted()));
@@ -3625,26 +3747,26 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
     app.layout.file_pane = file_pane.map_or(Rect::default(), |(_, rect)| rect);
     app.pictures.viewport_rows = body.height;
     let mut rendered = std::mem::take(&mut app.rendered);
-    let key = (
+    let scroll = app.timeline.scroll;
+    let anchor = rendered
+        .needs_anchor(
+            body.width,
+            body.height,
+            app.detail,
+            app.pictures.revision,
+            app.exec_open_rev,
+            theme::is_light(),
+        )
+        .then(|| rendered.anchor(scroll))
+        .flatten();
+    rendered.prepare(
+        app,
         body.width,
         body.height,
         app.detail,
-        app.pictures.revision,
-        app.exec_open_rev,
-        theme::is_light(),
+        app.frame,
+        Some(&app.pictures),
     );
-    let scroll = app.timeline.scroll;
-    let anchor = if rendered.key != key {
-        let anchor = rendered.anchor(scroll);
-        rendered = Timeline {
-            key,
-            ..Default::default()
-        };
-        anchor
-    } else {
-        None
-    };
-    rendered.prepare(app, app.frame, Some(&app.pictures));
     let target = app.jump_cell.take().or_else(|| {
         if !std::mem::take(&mut app.jump_reply) {
             return None;
@@ -3688,7 +3810,13 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
         }
     }
     app.layout.timeline = body;
-    app.layout.cells = symbols(buffer, body);
+    copy_body_rect(buffer, body, &mut app.layout.body_buf);
+    #[cfg(test)]
+    {
+        app.layout.cells = (0..usize::from(body.height))
+            .map(|y| row_symbols(&app.layout.body_buf, y))
+            .collect();
+    }
     if let Some((from, to)) = app.selection() {
         for y in from.y..=to.y {
             let start = if y == from.y { from.x } else { body.left() };
@@ -3739,32 +3867,47 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
     bottom(app, &plan, area, body.bottom(), buffer);
 }
 
-/// The symbols of `area`, row by row, for copying. The cell behind a wide
-/// character and the bar of a card are left empty.
-fn symbols(buffer: &Buffer, area: Rect) -> Vec<Vec<String>> {
-    (area.top()..area.bottom())
-        .map(|y| {
-            let mut row = Vec::new();
-            let mut x = area.left();
-            while x < area.right() {
-                let symbol = buffer[(x, y)].symbol().to_owned();
-                let wide = Span::raw(symbol.as_str()).width() > 1;
-                row.push(symbol);
-                if wide && x + 1 < area.right() {
-                    row.push(String::new());
-                    x += 1;
-                }
-                x += 1;
-            }
-            if row.first().is_some_and(|first| first == "┃") {
-                row[0].clear();
-                if let Some(space) = row.get_mut(1) {
-                    space.clear();
-                }
-            }
-            row
-        })
-        .collect()
+fn copy_body_rect(src: &Buffer, area: Rect, dst: &mut Buffer) {
+    let target = Rect::new(0, 0, area.width, area.height);
+    if dst.area != target {
+        dst.resize(target);
+    }
+    let width = usize::from(area.width);
+    if width == 0 {
+        return;
+    }
+    for dy in 0..area.height {
+        let src_start = src.index_of(area.x, area.y + dy);
+        let dst_start = usize::from(dy) * width;
+        for dx in 0..width {
+            dst.content[dst_start + dx].clone_from(&src.content[src_start + dx]);
+        }
+    }
+}
+
+/// The symbols of one row of a saved body buffer, for hit-testing and copying.
+/// The cell behind a wide character and the bar of a card are left empty.
+pub(super) fn row_symbols(buffer: &Buffer, local_y: usize) -> Vec<String> {
+    let y = buffer.area.top() + local_y as u16;
+    let mut row = Vec::with_capacity(usize::from(buffer.area.width));
+    let mut x = buffer.area.left();
+    while x < buffer.area.right() {
+        let symbol = buffer[(x, y)].symbol().to_owned();
+        let wide = UnicodeWidthStr::width(symbol.as_str()) > 1;
+        row.push(symbol);
+        if wide && x + 1 < buffer.area.right() {
+            row.push(String::new());
+            x += 1;
+        }
+        x += 1;
+    }
+    if row.first().is_some_and(|first| first == "┃") {
+        row[0].clear();
+        if let Some(space) = row.get_mut(1) {
+            space.clear();
+        }
+    }
+    row
 }
 
 pub(super) fn header(buffer: &mut Buffer, area: Rect, text: &str) {
@@ -3837,23 +3980,128 @@ pub(super) fn footer(buffer: &mut Buffer, area: Rect, text: &str) {
     cut(Line::styled(text.to_owned(), theme::muted()), width).render(row, buffer);
 }
 
-/// Everything of the conversation, in full.
-fn transcript(app: &App, width: u16) -> Vec<Line<'static>> {
-    let mut lines: Vec<Line<'static>> = app
-        .cells
-        .iter()
-        .flat_map(|cell: &Cell| cell.lines(width, None, Detail::Full, false))
-        .collect();
-    if !app.thinking().is_empty() {
-        lines.extend(cell::reasoning(app.thinking(), Detail::Full));
+#[derive(Default)]
+pub(super) struct TranscriptCache {
+    tab_id: u64,
+    width: u16,
+    is_light: bool,
+    cells_rev: u64,
+    cells_len: usize,
+    lines: Vec<Line<'static>>,
+    heights: Vec<u16>,
+    cell_starts: Vec<usize>,
+}
+
+impl TranscriptCache {
+    fn prepare(&mut self, tab_id: u64, cells: &[Cell], cells_rev: u64, width: u16) {
+        let is_light = theme::is_light();
+        if (self.tab_id, self.width, self.is_light, self.cells_rev)
+            != (tab_id, width, is_light, cells_rev)
+            || self.cells_len > cells.len()
+        {
+            self.tab_id = tab_id;
+            self.width = width;
+            self.is_light = is_light;
+            self.cells_rev = cells_rev;
+            self.cells_len = 0;
+            self.lines.clear();
+            self.heights.clear();
+            self.cell_starts.clear();
+        }
+        for cell in &cells[self.cells_len..] {
+            self.cell_starts.push(self.lines.len());
+            let first = self.lines.len();
+            self.lines
+                .extend(cell.lines(width, None, Detail::Full, false));
+            self.heights
+                .extend(line_heights(&self.lines[first..], width));
+        }
+        self.cells_len = cells.len();
     }
-    if app.streaming() {
-        lines.extend(tail(app, width, None));
+}
+
+fn transcript_tail(tab: &Tab, width: u16, frame: usize) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    if !tab.thinking().is_empty() {
+        lines.extend(cell::reasoning(tab.thinking(), Detail::Full));
     }
-    if let Some(running) = &app.running {
-        lines.extend(running.lines(width, Detail::Full, app.frame));
+    if tab.streaming() {
+        lines.extend(tail(tab, width, None));
+    }
+    if let Some(running) = &tab.running {
+        lines.extend(running.lines(width, Detail::Full, frame));
     }
     lines
+}
+
+fn draw_line_parts(
+    parts: &[(&[Line<'static>], &[u16])],
+    top: usize,
+    body: Rect,
+    left: Option<u16>,
+    buffer: &mut Buffer,
+) {
+    let mut row = 0usize;
+    let mut y = 0u16;
+    for &(lines, heights) in parts {
+        for (line, &rows) in lines.iter().zip(heights) {
+            let rows_usize = usize::from(rows);
+            if row + rows_usize <= top {
+                row += rows_usize;
+                continue;
+            }
+            if y >= body.height {
+                return;
+            }
+            let skip = top.saturating_sub(row);
+            let avail = body.height - y;
+            let drawn = cell::draw_line(
+                line,
+                Rect::new(body.x, body.y + y, body.width, avail),
+                skip,
+                buffer,
+                left,
+            );
+            y += drawn;
+            row += rows_usize;
+        }
+    }
+}
+
+fn draw_pager_parts(
+    pager: &mut Pager,
+    parts: &[(&[Line<'static>], &[u16])],
+    body: Rect,
+    jump: Option<usize>,
+    buffer: &mut Buffer,
+) -> usize {
+    let total: usize = parts
+        .iter()
+        .flat_map(|(_, h)| h.iter())
+        .map(|&h| usize::from(h))
+        .sum();
+    let max = total.saturating_sub(usize::from(body.height));
+    if let Some(line) = jump {
+        let mut target = line;
+        let mut scroll = 0usize;
+        for &(_, heights) in parts {
+            let take = target.min(heights.len());
+            scroll += heights[..take]
+                .iter()
+                .map(|&h| usize::from(h))
+                .sum::<usize>();
+            target -= take;
+            if target == 0 {
+                break;
+            }
+        }
+        pager.scroll = scroll;
+    }
+    let top = pager.scroll.min(max);
+    pager.max = max;
+    pager.scroll = if top == max { usize::MAX } else { top };
+    draw_line_parts(parts, top, body, Some(pager.left), buffer);
+    total
 }
 
 /// Draw the lines that start at `pager.scroll`. Prose wraps; code lines do
@@ -3875,37 +4123,7 @@ fn draw_pager(
         computed = line_heights(lines, body.width);
         &computed
     };
-    let total: usize = heights.iter().map(|h| usize::from(*h)).sum();
-    let max = total.saturating_sub(usize::from(body.height));
-    if let Some(line) = jump {
-        pager.scroll = heights[..line].iter().map(|h| usize::from(*h)).sum();
-    }
-    let top = pager.scroll.min(max);
-    pager.max = max;
-    pager.scroll = if top == max { usize::MAX } else { top };
-    let mut row = 0usize;
-    let mut y = 0u16;
-    for (line, rows) in lines.iter().zip(heights) {
-        let rows = *rows;
-        if row + usize::from(rows) <= top {
-            row += usize::from(rows);
-            continue;
-        }
-        let tmp_area = Rect::new(0, 0, body.width, rows);
-        let mut tmp = Buffer::empty(tmp_area);
-        cell::draw_line(line, tmp_area, &mut tmp, Some(pager.left));
-        for source in top.saturating_sub(row)..usize::from(rows) {
-            if y >= body.height {
-                return total;
-            }
-            for x in 0..body.width {
-                buffer[(body.x + x, body.y + y)] = tmp[(x, source as u16)].clone();
-            }
-            y += 1;
-        }
-        row += usize::from(rows);
-    }
-    total
+    draw_pager_parts(pager, &[(lines, heights)], body, jump, buffer)
 }
 
 fn line_heights(lines: &[Line<'static>], width: u16) -> Vec<u16> {
@@ -3915,7 +4133,7 @@ fn line_heights(lines: &[Line<'static>], width: u16) -> Vec<u16> {
             if markdown::is_code(line) {
                 1
             } else {
-                cell::height(line, width)
+                cell::wrapped_height(line, width)
             }
         })
         .collect()
@@ -4042,6 +4260,12 @@ fn board(app: &App, area: Rect, buffer: &mut Buffer) {
     );
 
     // The sessions.
+    let mut child_counts: HashMap<&str, usize> = HashMap::new();
+    for row in &board.rows {
+        if let Some(parent) = row.session.as_ref().and_then(|s| s.parent.as_deref()) {
+            *child_counts.entry(parent).or_insert(0) += 1;
+        }
+    }
     let start = board
         .selected
         .saturating_sub(usize::from(left.height).saturating_sub(1));
@@ -4052,7 +4276,12 @@ fn board(app: &App, area: Rect, buffer: &mut Buffer) {
         .skip(start)
         .take(usize::from(left.height))
         .map(|(index, row)| {
-            let line = cut(board_row(app, board, row), left.width);
+            let children = row
+                .session
+                .as_ref()
+                .and_then(|s| child_counts.get(s.id.as_str()).copied())
+                .unwrap_or(0);
+            let line = cut(board_row(app, board, row, children), left.width);
             if index == board.selected {
                 line.style(theme::selected())
             } else {
@@ -4182,6 +4411,7 @@ fn board_row(
     app: &App,
     board: &super::board::Board,
     row: &super::board::BoardRow,
+    children: usize,
 ) -> Line<'static> {
     let Some(session) = &row.session else {
         return Line::styled(row.heading.clone().unwrap_or_default(), theme::bold());
@@ -4247,16 +4477,6 @@ fn board_row(
             theme::fg(theme::palette().violet),
         ));
     }
-    let children = board
-        .rows
-        .iter()
-        .filter(|other| {
-            other
-                .session
-                .as_ref()
-                .is_some_and(|other| other.parent.as_deref() == Some(session.id.as_str()))
-        })
-        .count();
     if children > 0 {
         spans.push(Span::styled(format!("  ▸{children}"), theme::muted()));
     }
@@ -4369,12 +4589,29 @@ fn progress(
     let rest = Rect::new(pane.x, top, pane.width, pane.bottom().saturating_sub(top));
     let mut lines = match app.showing(session) {
         Some(tab) => {
-            let mut timeline = Timeline {
-                key: (rest.width, rest.height, app.detail, 0, 0, theme::is_light()),
-                ..Default::default()
-            };
-            timeline.prepare(tab, app.frame, None);
-            timeline.lines
+            let wanted = usize::from(rest.height);
+            let mut take = 16usize.min(tab.cells.len());
+            let mut rendered;
+            loop {
+                let start = tab.cells.len() - take;
+                rendered =
+                    preview_tail_lines(&tab.cells[start..], tab, rest.width, app.detail, app.frame);
+                if start == 0 || take >= 64 {
+                    break;
+                }
+                let mut total = 0usize;
+                for l in rendered.iter().rev() {
+                    total += usize::from(cell::wrapped_height(l, rest.width));
+                    if total >= wanted {
+                        break;
+                    }
+                }
+                if total >= wanted {
+                    break;
+                }
+                take = (take + 16).min(64).min(tab.cells.len());
+            }
+            rendered
         }
         None => vec![Line::styled("读取中…", theme::muted())],
     };
@@ -4383,7 +4620,7 @@ fn progress(
     let first = lines
         .iter()
         .rposition(|l| {
-            total += usize::from(cell::height(l, rest.width));
+            total += usize::from(cell::wrapped_height(l, rest.width));
             total >= usize::from(rest.height)
         })
         .unwrap_or(0);
@@ -4394,6 +4631,62 @@ fn progress(
         rest,
         buffer,
     );
+}
+
+fn preview_tail_lines(
+    cells: &[Cell],
+    tab: &Tab,
+    width: u16,
+    detail: Detail,
+    frame: usize,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let mut at = 0usize;
+    let mut drew_running_group = false;
+    while at < cells.len() {
+        let group = if detail == Detail::Summary {
+            cell::activity_len(&cells[at..])
+        } else {
+            0
+        };
+        if group > 0 {
+            let running = (at + group == cells.len() && tab.busy)
+                .then_some(tab.running.as_ref())
+                .flatten();
+            if running.is_some() {
+                drew_running_group = true;
+            }
+            lines.extend(cell::activity(&cells[at..at + group], running, width));
+            for cell in &cells[at..at + group] {
+                if let Cell::Exec(exec) = cell
+                    && tab.exec_is_open(exec)
+                {
+                    lines.extend(cell.lines(width, None, Detail::Light, true));
+                }
+            }
+            at += group;
+            continue;
+        }
+        let cell = &cells[at];
+        let open = matches!(cell, Cell::Exec(exec) if tab.exec_is_open(exec));
+        lines.extend(cell.lines(width, None, detail_of(detail, open), open));
+        at += 1;
+    }
+    if detail == Detail::Summary && !drew_running_group && tab.running.is_some() {
+        lines.extend(cell::activity(&[], tab.running.as_ref(), width));
+    }
+    if !tab.thinking().is_empty() {
+        lines.extend(cell::reasoning(tab.thinking(), detail));
+    }
+    if tab.streaming() {
+        lines.extend(tail(tab, width, None));
+    }
+    if detail != Detail::Summary
+        && let Some(running) = &tab.running
+    {
+        lines.extend(running.lines(width, detail, frame));
+    }
+    lines
 }
 
 /// The lines that say what happened since the user last looked.
@@ -4424,11 +4717,116 @@ fn catch_up_lines(catch_up: &CatchUp) -> Vec<Line<'static>> {
     lines
 }
 
-/// Settled cells are append-only. Rollback clears the cache. The open
-/// activity group and streaming tail are rebuilt each frame.
+struct CachedCell {
+    lines: Vec<Line<'static>>,
+    heights: Vec<u16>,
+    /// `(row_offset, row_count, image, is_rich)` relative to the cell's start row.
+    slots: Vec<(usize, u16, ImageRef, bool)>,
+    /// `(row_offset, row_span, req)` relative to the cell's start row.
+    rich_wanted: Vec<(usize, usize, pictures::RichRequest)>,
+    span_len: usize,
+    total_rows: usize,
+    detail: Detail,
+    open: bool,
+    height_half: Option<u16>,
+    pic_rev: usize,
+    depends_on_height: bool,
+    depends_on_pics: bool,
+}
+
+fn render_cached_cell(
+    cell: &Cell,
+    width: u16,
+    height: Option<u16>,
+    render_detail: Detail,
+    open: bool,
+    pics: Option<&pictures::Pictures>,
+    pic_rev: usize,
+) -> CachedCell {
+    let depends_on_height = height.is_some()
+        && match cell {
+            Cell::Assistant { text, .. } => markdown::may_have_diagram(text),
+            Cell::Panel { body, .. } => markdown::may_have_diagram(body),
+            _ => false,
+        };
+    let depends_on_pics = pics.is_some()
+        && match cell {
+            Cell::Assistant { text, .. } => markdown::may_have_rich(text),
+            Cell::User { images, .. } | Cell::Pictures(images) => !images.is_empty(),
+            _ => false,
+        };
+    let (mut lines, rich_slots, rich_wanted_raw) = match cell {
+        Cell::Exec(_) => (
+            cell.lines(width, height, render_detail, open),
+            Vec::new(),
+            Vec::new(),
+        ),
+        Cell::Assistant { text, head, at } if pics.is_some() => {
+            cell::answer_rich(text, width, height, *head, at, pics)
+        }
+        _ => (
+            cell.lines(width, height, render_detail, false),
+            Vec::new(),
+            Vec::new(),
+        ),
+    };
+    let mut heights = line_heights(&lines, width);
+    let mut slots = Vec::new();
+    let mut rich_wanted = Vec::new();
+    if let Some(pics) = pics {
+        for slot in rich_slots {
+            let offset: usize = heights[..slot.line].iter().map(|&h| usize::from(h)).sum();
+            let (_, n) = pics.inline_rich(&slot.image, width.saturating_sub(5));
+            slots.push((offset, n, slot.image, true));
+        }
+        for (line, count, req) in rich_wanted_raw {
+            let offset: usize = heights[..line].iter().map(|&h| usize::from(h)).sum();
+            let end = (line + count).min(heights.len());
+            let span: usize = heights[line..end].iter().map(|&h| usize::from(h)).sum();
+            rich_wanted.push((offset, span.max(1), req));
+        }
+    }
+    let span_len: usize = heights.iter().map(|&h| usize::from(h)).sum();
+    let mut total_rows = span_len;
+    if let (Some(pics), Cell::User { images, .. } | Cell::Pictures(images)) = (pics, cell) {
+        for image in images {
+            let (_, n) = pics.inline(image, width.saturating_sub(5));
+            slots.push((total_rows, n, image.clone(), false));
+            lines.extend((0..n).map(|_| Line::raw("")));
+            heights.extend(std::iter::repeat_n(1, n.into()));
+            total_rows += usize::from(n);
+        }
+    }
+    CachedCell {
+        lines,
+        heights,
+        slots,
+        rich_wanted,
+        span_len,
+        total_rows,
+        detail: render_detail,
+        open,
+        height_half: height.map(|h| h / 2),
+        pic_rev,
+        depends_on_height,
+        depends_on_pics,
+    }
+}
+
+/// Settled cells are cached individually and assembled incrementally. Expanding
+/// one exec, updating one panel/search card, loading an image, or changing
+/// height only re-renders the affected cells.
 #[derive(Default)]
 pub struct Timeline {
-    key: (u16, u16, Detail, usize, u64, bool),
+    key: (u16, Detail, bool),
+    has_pics: bool,
+    cache: Vec<Option<CachedCell>>,
+    cache_dirty: bool,
+    has_diagram_cells: bool,
+    has_pic_cells: bool,
+    stable_exec_rev: u64,
+    stable_pic_rev: usize,
+    stable_height_half: Option<u16>,
     lines: Vec<Line<'static>>,
     heights: Vec<u16>,
     pub starts: Vec<usize>,
@@ -4443,6 +4841,44 @@ pub struct Timeline {
     stable_cells: usize,
 }
 impl Timeline {
+    pub fn invalidate_cell(&mut self, index: usize) {
+        if let Some(slot) = self.cache.get_mut(index) {
+            *slot = None;
+        }
+        self.cache_dirty = true;
+    }
+
+    pub fn truncate_cells(&mut self, len: usize) {
+        if len < self.cache.len() {
+            self.cache.truncate(len);
+        }
+        self.cache_dirty = true;
+    }
+
+    fn needs_anchor(
+        &self,
+        width: u16,
+        height: u16,
+        detail: Detail,
+        pic_rev: usize,
+        exec_open_rev: u64,
+        is_light: bool,
+    ) -> bool {
+        if self.key != (width, detail, is_light) {
+            return true;
+        }
+        if self.stable_exec_rev != exec_open_rev {
+            return true;
+        }
+        if self.stable_pic_rev != pic_rev && self.has_pic_cells {
+            return true;
+        }
+        if self.stable_height_half != Some(height / 2) && self.has_diagram_cells {
+            return true;
+        }
+        false
+    }
+
     pub fn rich_sha_in(&self, from_row: usize, to_row: usize) -> Option<&str> {
         let mut found = None;
         for &(start, height, ref image, is_rich) in &self.slots {
@@ -4485,88 +4921,157 @@ impl Timeline {
             })
     }
 
-    fn prepare(&mut self, tab: &Tab, frame: usize, pics: Option<&pictures::Pictures>) {
-        let (width, height, detail, _, _, _) = self.key;
-        let height = pics.map(|_| height);
-        self.lines.truncate(self.stable);
-        self.heights.truncate(self.stable);
-        self.starts.truncate(self.stable_cells);
-        self.spans.truncate(self.stable_cells);
-        let cells = &tab.cells[self.starts.len()..];
-        let mut at = 0usize;
-        while at < cells.len() {
+    fn prepare(
+        &mut self,
+        tab: &Tab,
+        width: u16,
+        body_height: u16,
+        detail: Detail,
+        frame: usize,
+        pics: Option<&pictures::Pictures>,
+    ) {
+        let is_light = theme::is_light();
+        let new_key = (width, detail, is_light);
+        let has_pics = pics.is_some();
+        let height = pics.map(|_| body_height);
+        let height_half = height.map(|h| h / 2);
+        let pic_rev = pics.map_or(0, |p| p.revision);
+
+        let key_changed = self.key != new_key || self.has_pics != has_pics;
+        if key_changed {
+            self.key = new_key;
+            self.has_pics = has_pics;
+            self.cache.clear();
+            self.has_diagram_cells = false;
+            self.has_pic_cells = false;
+            self.cache_dirty = true;
+        }
+        if tab.cells.len() < self.cache.len() {
+            self.cache.truncate(tab.cells.len());
+            self.cache_dirty = true;
+        }
+        let pics_affect = self.stable_pic_rev != pic_rev && self.has_pic_cells;
+        let height_affect = self.stable_height_half != height_half && self.has_diagram_cells;
+        let exec_changed = self.stable_exec_rev != tab.exec_open_rev;
+        let group_may_merge = detail == Detail::Summary
+            && self.stable_cells > 0
+            && self.stable_cells < tab.cells.len()
+            && cell::activity_len(&tab.cells[self.stable_cells - 1..]) > 0;
+        let need_rebuild = key_changed
+            || self.cache_dirty
+            || exec_changed
+            || pics_affect
+            || height_affect
+            || group_may_merge
+            || tab.cells.len() < self.stable_cells;
+
+        if self.cache.len() < tab.cells.len() {
+            self.cache.resize_with(tab.cells.len(), || None);
+        }
+
+        if need_rebuild {
+            self.lines.clear();
+            self.heights.clear();
+            self.starts.clear();
+            self.spans.clear();
+            self.slots.clear();
+            self.rich_wanted.clear();
+            self.rows = 0;
+            self.stable = 0;
+            self.stable_cells = 0;
+            self.has_diagram_cells = false;
+            self.has_pic_cells = false;
+        } else {
+            self.lines.truncate(self.stable);
+            self.heights.truncate(self.stable);
+            self.starts.truncate(self.stable_cells);
+            self.spans.truncate(self.stable_cells);
+        }
+
+        let mut at = self.stable_cells;
+        while at < tab.cells.len() {
             let group = if detail == Detail::Summary {
-                cell::activity_len(&cells[at..])
+                cell::activity_len(&tab.cells[at..])
             } else {
                 0
             };
             // The last group may still grow while the turn runs; it is
             // drawn after the stable part, with the running call in its
             // heading, and is not recorded until the turn has ended.
-            if group > 0 && at + group == cells.len() && tab.busy {
+            if group > 0 && at + group == tab.cells.len() && tab.busy {
                 break;
             }
             if group > 0 {
-                self.group(&cells[at..at + group], None, tab, width, height);
+                let ctx = GroupCtx {
+                    tab,
+                    width,
+                    height,
+                    pics,
+                    pic_rev,
+                };
+                self.group(at, group, None, &ctx);
                 at += group;
                 continue;
             }
-            let cell = &cells[at];
-            let first = self.lines.len();
-            let start = self.rows;
+            let cell = &tab.cells[at];
             let open = matches!(cell, Cell::Exec(exec) if tab.exec_is_open(exec));
-            let (lines, rich_slots, rich_wanted) = match cell {
-                Cell::Exec(_) => (
-                    cell.lines(width, height, detail_of(detail, open), open),
-                    Vec::new(),
-                    Vec::new(),
-                ),
-                Cell::Assistant { text, head, at } if pics.is_some() => {
-                    cell::answer_rich(text, width, height, *head, at, pics)
-                }
-                _ => (
-                    cell.lines(width, height, detail, false),
-                    Vec::new(),
-                    Vec::new(),
-                ),
+            let render_detail = if matches!(cell, Cell::Exec(_)) {
+                detail_of(detail, open)
+            } else {
+                detail
             };
-            self.lines.extend(lines);
-            let heights = line_heights(&self.lines[first..], width);
-            if let Some(pics) = pics {
-                for slot in rich_slots {
-                    let offset: usize = heights[..slot.line].iter().map(|&h| usize::from(h)).sum();
-                    let (_, n) = pics.inline_rich(&slot.image, width.saturating_sub(5));
-                    self.slots.push((start + offset, n, slot.image, true));
-                }
-                for (line, count, req) in rich_wanted {
-                    let offset: usize = heights[..line].iter().map(|&h| usize::from(h)).sum();
-                    let end = (line + count).min(heights.len());
-                    let span: usize = heights[line..end].iter().map(|&h| usize::from(h)).sum();
-                    self.rich_wanted.push((start + offset, span.max(1), req));
-                }
+            let valid = self.cache[at].as_ref().is_some_and(|c| {
+                c.detail == render_detail
+                    && c.open == open
+                    && (!c.depends_on_height || c.height_half == height_half)
+                    && (!c.depends_on_pics || c.pic_rev == pic_rev)
+            });
+            if !valid {
+                self.cache[at] = Some(render_cached_cell(
+                    cell,
+                    width,
+                    height,
+                    render_detail,
+                    open,
+                    pics,
+                    pic_rev,
+                ));
             }
-            self.rows += heights.iter().map(|&h| usize::from(h)).sum::<usize>();
-            self.heights.extend(heights);
+            let cached = self.cache[at].as_ref().unwrap();
+            self.has_diagram_cells |= cached.depends_on_height;
+            self.has_pic_cells |= cached.depends_on_pics;
+            let start = self.rows;
+            self.lines.extend(cached.lines.iter().cloned());
+            self.heights.extend_from_slice(&cached.heights);
+            for &(offset, n, ref image, is_rich) in &cached.slots {
+                self.slots.push((start + offset, n, image.clone(), is_rich));
+            }
+            for &(offset, span, ref req) in &cached.rich_wanted {
+                self.rich_wanted.push((start + offset, span, req.clone()));
+            }
             self.starts.push(start);
-            self.spans.push((start, self.rows - start));
-            if let (Some(pics), Cell::User { images, .. } | Cell::Pictures(images)) = (pics, cell) {
-                for image in images {
-                    let (_, n) = pics.inline(image, width.saturating_sub(5));
-                    self.slots.push((self.rows, n, image.clone(), false));
-                    self.lines.extend((0..n).map(|_| Line::raw("")));
-                    self.heights.extend(std::iter::repeat_n(1, n.into()));
-                    self.rows += usize::from(n);
-                }
-            }
+            self.spans.push((start, cached.span_len));
+            self.rows += cached.total_rows;
             at += 1;
         }
         self.stable = self.lines.len();
-        self.stable_cells = self.starts.len();
+        self.stable_cells = at;
+        self.cache_dirty = false;
+        self.stable_exec_rev = tab.exec_open_rev;
+        self.stable_pic_rev = pic_rev;
+        self.stable_height_half = height_half;
         // The live group needs hit targets every frame, but must not advance
         // the stable row count until the group is closed.
-        if detail == Detail::Summary && (at < cells.len() || tab.running.is_some()) {
+        if detail == Detail::Summary && (at < tab.cells.len() || tab.running.is_some()) {
             let stable_rows = self.rows;
-            self.group(&cells[at..], tab.running.as_ref(), tab, width, height);
+            let ctx = GroupCtx {
+                tab,
+                width,
+                height,
+                pics,
+                pic_rev,
+            };
+            self.group(at, tab.cells.len() - at, tab.running.as_ref(), &ctx);
             self.rows = stable_rows;
         }
         let live = self.lines.len();
@@ -4591,40 +5096,59 @@ impl Timeline {
     /// those rows finds.
     fn group(
         &mut self,
-        cells: &[Cell],
+        from: usize,
+        count: usize,
         running: Option<&super::cell::Running>,
-        tab: &Tab,
-        width: u16,
-        height: Option<u16>,
+        ctx: &GroupCtx<'_>,
     ) {
+        let cells = &ctx.tab.cells[from..from + count];
         let start = self.rows;
         let first = self.lines.len();
-        let head = cell::activity(cells, running, width);
+        let head = cell::activity(cells, running, ctx.width);
         self.lines.extend(head);
-        let head_heights = line_heights(&self.lines[first..], width);
+        let head_heights = line_heights(&self.lines[first..], ctx.width);
         let head_rows: usize = head_heights.iter().map(|&h| usize::from(h)).sum();
         self.heights.extend(head_heights);
-        self.starts.extend(std::iter::repeat_n(start, cells.len()));
+        self.starts.extend(std::iter::repeat_n(start, count));
         let base = self.spans.len();
-        self.spans
-            .extend(std::iter::repeat_n((start, 0), cells.len()));
+        self.spans.extend(std::iter::repeat_n((start, 0), count));
         let mut row = start + head_rows;
         for (index, cell) in cells.iter().enumerate() {
             let Cell::Exec(exec) = cell else { continue };
-            if !tab.exec_is_open(exec) {
+            if !ctx.tab.exec_is_open(exec) {
                 continue;
             }
-            let first = self.lines.len();
-            let lines = cell.lines(width, height, Detail::Light, true);
-            self.lines.extend(lines);
-            let heights = line_heights(&self.lines[first..], width);
-            let len = heights.iter().map(|&h| usize::from(h)).sum::<usize>();
-            self.heights.extend(heights);
-            self.spans[base + index] = (row, len);
-            row += len;
+            let cache_idx = from + index;
+            let valid = self.cache[cache_idx]
+                .as_ref()
+                .is_some_and(|c| c.detail == Detail::Light && c.open);
+            if !valid {
+                self.cache[cache_idx] = Some(render_cached_cell(
+                    cell,
+                    ctx.width,
+                    ctx.height,
+                    Detail::Light,
+                    true,
+                    ctx.pics,
+                    ctx.pic_rev,
+                ));
+            }
+            let cached = self.cache[cache_idx].as_ref().unwrap();
+            self.lines.extend(cached.lines.iter().cloned());
+            self.heights.extend_from_slice(&cached.heights);
+            self.spans[base + index] = (row, cached.span_len);
+            row += cached.total_rows;
         }
         self.rows = row;
     }
+}
+
+struct GroupCtx<'a> {
+    tab: &'a Tab,
+    width: u16,
+    height: Option<u16>,
+    pics: Option<&'a pictures::Pictures>,
+    pic_rev: usize,
 }
 
 /// The level an execution is drawn at: a call opened on its own shows the

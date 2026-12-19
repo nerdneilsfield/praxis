@@ -12,7 +12,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    collections::{HashMap, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -814,6 +816,26 @@ impl SessionPreview {
     }
 }
 
+#[derive(Default)]
+pub(super) struct PickerCache {
+    filter: String,
+    rows_len: usize,
+    rows_hash: u64,
+    visible: Vec<usize>,
+    /// `(index in visible, row count)` for each group heading.
+    headings: Vec<(usize, usize)>,
+}
+
+fn hash_rows(rows: &[PickerRow]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for row in rows {
+        row.id.hash(&mut hasher);
+        row.search.hash(&mut hasher);
+        row.group.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 pub struct Picker {
     pub preview: Box<SessionPreview>,
     pub instance: std::sync::Arc<()>,
@@ -824,6 +846,7 @@ pub struct Picker {
     pub selected: usize,
     /// Rows per page, as the last drawing had room for.
     pub page: Cell<usize>,
+    pub(super) cache: RefCell<PickerCache>,
 }
 
 pub enum PagerSource {
@@ -847,6 +870,7 @@ pub struct Pager {
     pub left: u16,
     /// The last first row there was when it was drawn.
     pub max: usize,
+    pub(super) transcript_cache: super::view::TranscriptCache,
 }
 
 /// What a submitted form does with its values.
@@ -1266,6 +1290,7 @@ pub struct BtwView {
     pub leader: bool,
     pub page: Cell<usize>,
     pub total: Cell<usize>,
+    pub(super) render_cache: super::view::BtwCache,
 }
 
 impl BtwView {
@@ -1277,6 +1302,7 @@ impl BtwView {
             leader: false,
             page: Cell::new(10),
             total: Cell::new(0),
+            render_cache: Default::default(),
         }
     }
 
@@ -1346,23 +1372,24 @@ impl Popup {
 }
 
 impl Picker {
-    /// The rows the search matches, best first; the rows of a group stay
-    /// together, and the groups keep the order they have in `rows`.
-    pub fn visible(&self) -> Vec<&PickerRow> {
-        let mut groups: Vec<&str> = Vec::new();
-        for group in self.rows.iter().filter_map(|row| row.group.as_deref()) {
-            if !groups.contains(&group) {
-                groups.push(group);
+    fn ensure_cache(&self) {
+        let rows_len = self.rows.len();
+        let rows_hash = hash_rows(&self.rows);
+        {
+            let cache = self.cache.borrow();
+            if cache.rows_len == rows_len
+                && cache.rows_hash == rows_hash
+                && cache.filter == self.filter
+            {
+                return;
             }
         }
-        let mut rows: Vec<&PickerRow> =
-            list::rank(&self.rows, &self.filter, |row| row.search.as_str())
-                .into_iter()
-                .map(|index| &self.rows[index])
-                .collect();
+        let mut indices = list::rank(&self.rows, &self.filter, |row| row.search.as_str());
+        let mut headings = Vec::new();
         if self.kind == PickerKind::Palette {
             let query = self.filter.trim().trim_start_matches('/');
-            rows.sort_by_key(|row| {
+            indices.sort_by_key(|&idx| {
+                let row = &self.rows[idx];
                 (
                     !row.id.trim_start_matches('/').eq_ignore_ascii_case(query),
                     !row.search
@@ -1370,33 +1397,67 @@ impl Picker {
                         .any(|word| word.eq_ignore_ascii_case(query)),
                 )
             });
-            return rows;
+        } else {
+            let mut group_order: HashMap<&str, usize> = HashMap::new();
+            for group in self.rows.iter().filter_map(|row| row.group.as_deref()) {
+                let next = group_order.len();
+                group_order.entry(group).or_insert(next);
+            }
+            indices.sort_by_key(|&idx| {
+                self.rows[idx]
+                    .group
+                    .as_deref()
+                    .and_then(|group| group_order.get(group).copied())
+            });
+            let mut counts: HashMap<&str, usize> = HashMap::new();
+            for &idx in &indices {
+                if let Some(group) = self.rows[idx].group.as_deref() {
+                    *counts.entry(group).or_insert(0) += 1;
+                }
+            }
+            let mut last: Option<&str> = None;
+            for (pos, &idx) in indices.iter().enumerate() {
+                if let Some(group) = self.rows[idx].group.as_deref()
+                    && last != Some(group)
+                {
+                    headings.push((pos, counts.get(group).copied().unwrap_or(0)));
+                    last = Some(group);
+                }
+            }
         }
-        rows.sort_by_key(|row| {
-            row.group
-                .as_deref()
-                .and_then(|group| groups.iter().position(|g| *g == group))
-        });
-        rows
+        let mut cache = self.cache.borrow_mut();
+        cache.filter.clone_from(&self.filter);
+        cache.rows_len = rows_len;
+        cache.rows_hash = rows_hash;
+        cache.visible = indices;
+        cache.headings = headings;
+    }
+
+    /// The rows the search matches, best first; the rows of a group stay
+    /// together, and the groups keep the order they have in `rows`.
+    pub fn visible(&self) -> Vec<&PickerRow> {
+        self.ensure_cache();
+        let cache = self.cache.borrow();
+        cache.visible.iter().map(|&idx| &self.rows[idx]).collect()
     }
 
     /// The lines to draw, and the line of the selected row.
     pub fn entries(&self) -> (Vec<Entry<'_>>, usize) {
-        let rows = self.visible();
-        let selected = self.selected.min(rows.len().saturating_sub(1));
-        let mut entries = Vec::new();
+        self.ensure_cache();
+        let cache = self.cache.borrow();
+        let selected = self.selected.min(cache.visible.len().saturating_sub(1));
+        let mut entries = Vec::with_capacity(cache.visible.len() + cache.headings.len());
         let mut at = 0;
-        let mut last: Option<&str> = None;
-        for (index, row) in rows.iter().enumerate() {
-            if let Some(group) = row.group.as_deref()
-                && last != Some(group)
+        let mut heading_idx = 0;
+        for (index, &row_idx) in cache.visible.iter().enumerate() {
+            let row = &self.rows[row_idx];
+            if let Some(&(pos, count)) = cache.headings.get(heading_idx)
+                && pos == index
             {
-                let count = rows
-                    .iter()
-                    .filter(|r| r.group.as_deref() == Some(group))
-                    .count();
-                entries.push(Entry::Heading(group, count));
-                last = Some(group);
+                if let Some(group) = row.group.as_deref() {
+                    entries.push(Entry::Heading(group, count));
+                }
+                heading_idx += 1;
             }
             if index == selected {
                 at = entries.len();
@@ -1407,11 +1468,14 @@ impl Picker {
     }
 
     pub fn current(&self) -> Option<&PickerRow> {
-        self.visible().get(self.selected).copied()
+        self.ensure_cache();
+        let idx = self.cache.borrow().visible.get(self.selected).copied()?;
+        self.rows.get(idx)
     }
 
     pub fn step(&mut self, down: bool) {
-        let count = self.visible().len();
+        self.ensure_cache();
+        let count = self.cache.borrow().visible.len();
         self.selected = if down {
             (self.selected + 1).min(count.saturating_sub(1))
         } else {
@@ -1473,6 +1537,7 @@ impl Pager {
             scroll: usize::MAX,
             left: 0,
             max: usize::MAX,
+            transcript_cache: Default::default(),
         }
     }
 

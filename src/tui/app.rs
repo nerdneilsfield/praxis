@@ -136,9 +136,12 @@ pub struct Layout {
     pub file_pane: Rect,
     /// Last rendered fullscreen width, used to gate 125-column split mode.
     pub screen_width: u16,
-    /// The symbols of the timeline's cells, row by row. The cell behind a
-    /// wide character is empty.
+    /// The symbols of the timeline's cells, row by row (populated under cfg(test)
+    /// for tests that inspect it directly).
+    #[cfg(test)]
     pub cells: Vec<Vec<String>>,
+    /// Raw cell snapshot of the timeline body, used lazily on click/drag.
+    pub body_buf: ratatui::buffer::Buffer,
 }
 
 /// A session with a turn running, as far as the watch and `status` say.
@@ -255,7 +258,7 @@ pub struct App {
     /// Discovered skills `(name, description)` for `$` completion.
     pub skills: Vec<(String, String)>,
     /// Workspace relative file paths for `@` completion.
-    workspace_files: Vec<String>,
+    workspace_files: super::state::SharedFiles,
     /// Known sessions `(id, label, workspace_label)` for `@session:` completion.
     mention_sessions: Vec<(String, String, String)>,
     /// Ctrl+O: how much of executions and reasoning is shown.
@@ -336,7 +339,7 @@ impl App {
             drag: None,
             names: HashMap::new(),
             skills: Vec::new(),
-            workspace_files: Vec::new(),
+            workspace_files: super::state::SharedFiles::default(),
             mention_sessions: Vec::new(),
             detail: Detail::default(),
             pictures,
@@ -447,13 +450,14 @@ impl App {
     }
 
     pub fn set_workspace_files(&mut self, files: Vec<String>) {
-        self.workspace_files = files.clone();
+        let shared = super::state::SharedFiles::from(files);
+        self.workspace_files = shared.clone();
         for tab in self.tabs.iter_mut().chain(self.peeks.iter_mut()) {
-            tab.workspace_files = files.clone();
+            tab.workspace_files = shared.clone();
             if let Some(Popup::Picker(picker)) = tab.popups.last_mut()
                 && picker.kind == PickerKind::Files
             {
-                let rows = files
+                let rows = shared
                     .iter()
                     .map(|path| PickerRow {
                         id: path.clone(),
@@ -3570,10 +3574,11 @@ impl App {
         {
             return self.open_file_with_mode(&path, &mode, line);
         }
-        if let Some(row) = self.layout.cells.get(local_y)
-            && let Some(hit) = files::path_at_column(row, local_x, &self.workspace_files)
-        {
-            return self.open_file_peek(&hit);
+        if local_y < usize::from(self.layout.body_buf.area.height) {
+            let row = super::view::row_symbols(&self.layout.body_buf, local_y);
+            if let Some(hit) = files::path_at_column(&row, local_x, &self.workspace_files) {
+                return self.open_file_peek(&hit);
+            }
         }
         let tab = &mut self.tabs[self.active];
         let Some(row) = local_y.checked_add(tab.timeline.scroll.min(tab.timeline.max)) else {
@@ -3885,9 +3890,11 @@ impl App {
         let area = self.layout.timeline;
         let mut lines = Vec::new();
         for y in from.y..=to.y {
-            let Some(row) = self.layout.cells.get(usize::from(y - area.y)) else {
+            let local_y = usize::from(y - area.y);
+            if local_y >= usize::from(self.layout.body_buf.area.height) {
                 break;
-            };
+            }
+            let row = super::view::row_symbols(&self.layout.body_buf, local_y);
             let start = if y == from.y { from.x - area.x } else { 0 };
             let end = if y == to.y {
                 to.x - area.x + 1
@@ -4454,6 +4461,10 @@ impl App {
                 .count()
         });
         processes + children
+    }
+
+    pub fn has_child_sessions(&self) -> bool {
+        !self.children.is_empty()
     }
 
     /// Background processes and child sessions of the active tab, for `/jobs`.
