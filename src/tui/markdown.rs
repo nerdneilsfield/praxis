@@ -606,6 +606,9 @@ fn diagram_lines(source: &str, width: usize) -> Result<Vec<Line<'static>>, Strin
         .map(|line| Line::raw(line.get(indent..).unwrap_or_default().trim_end().to_owned()))
         .collect();
     if width < 60 {
+        if let Some(summary) = mermaid_semantic_summary(source) {
+            lines.insert(0, Line::styled(summary, theme::muted()));
+        }
         let mut clipped = Vec::with_capacity(lines.len() + 1);
         let max = width.max(12);
         for line in lines {
@@ -637,6 +640,79 @@ fn diagram_lines(source: &str, width: usize) -> Result<Vec<Line<'static>>, Strin
         lines = clipped;
     }
     Ok(lines)
+}
+
+fn mermaid_semantic_summary(source: &str) -> Option<String> {
+    let kind = super::diagram::detect_mermaid(source)?;
+    let kind = format!("{kind:?}");
+    if kind == "Sequence" {
+        let participants = source
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                let rest = line
+                    .strip_prefix("participant ")
+                    .or_else(|| line.strip_prefix("actor "))?;
+                Some(
+                    rest.split_once(" as ")
+                        .map_or(rest, |(_, label)| label)
+                        .trim(),
+                )
+            })
+            .take(4)
+            .collect::<Vec<_>>();
+        let messages = source
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                let arrow = line.find("->")?;
+                let message = line[arrow..].split_once(':')?.1.trim();
+                (!message.is_empty()).then_some(message)
+            })
+            .take(2)
+            .collect::<Vec<_>>();
+        if participants.is_empty() && messages.is_empty() {
+            return None;
+        }
+        return Some(format!(
+            "参与者 {}{}",
+            participants.join(" / "),
+            if messages.is_empty() {
+                String::new()
+            } else {
+                format!(" · 消息 {}", messages.join(" / "))
+            }
+        ));
+    }
+    if matches!(kind.as_str(), "Flowchart" | "Graph") {
+        let mut nodes = Vec::new();
+        for line in source.lines() {
+            let mut rest = line;
+            while let Some(open) = rest.find(['[', '(', '{']) {
+                let close = match rest.as_bytes()[open] {
+                    b'[' => ']',
+                    b'(' => ')',
+                    b'{' => '}',
+                    _ => unreachable!(),
+                };
+                let Some(end) = rest[open + 1..].find(close) else {
+                    break;
+                };
+                let label = rest[open + 1..open + 1 + end].trim();
+                if !label.is_empty() && !nodes.contains(&label) {
+                    nodes.push(label);
+                }
+                rest = &rest[open + 1 + end + 1..];
+            }
+        }
+        if !nodes.is_empty() {
+            return Some(format!(
+                "节点 {}",
+                nodes.into_iter().take(5).collect::<Vec<_>>().join(" / ")
+            ));
+        }
+    }
+    None
 }
 
 /// Marks the code block that stands for the chart or display math with that number.
@@ -1336,6 +1412,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(flow_text.contains("输入") && flow_text.contains("检查"));
+        assert!(flow_text.contains("节点"));
 
         let sequence = super::diagram_lines(
             "sequenceDiagram\n  participant U as 用户\n  participant P as Praxis\n  U->>P: 发送\n  P-->>U: 回复",
@@ -1348,6 +1425,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(sequence_text.contains("用户") && sequence_text.contains("发送"));
+        assert!(sequence_text.contains("参与者"));
     }
 
     #[test]
