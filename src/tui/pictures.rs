@@ -148,6 +148,14 @@ impl Pictures {
         self.rich_sources.get(key).cloned()
     }
 
+    pub fn is_rich_failed(&self, key: &str) -> bool {
+        self.rich_failed.contains(key)
+    }
+
+    pub fn is_rich_asked(&self, key: &str) -> bool {
+        self.rich_asked.contains(key)
+    }
+
     pub fn queue_rich(&mut self, req: RichRequest) {
         if self.rich_refs.contains_key(&req.key) || self.rich_failed.contains(&req.key) {
             return;

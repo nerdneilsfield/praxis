@@ -281,7 +281,7 @@ pub fn resolve_relative_link(
 
 #[derive(Clone)]
 struct PreviewCache {
-    key: (u16, u16, usize, u64, bool),
+    key: (u16, u16, usize, u64, bool, bool),
     lines: Vec<Line<'static>>,
     slots: Vec<(usize, ImageRef)>,
     rich_wanted: Vec<(usize, usize, RichRequest)>,
@@ -2360,12 +2360,7 @@ fn map_source_line_to_preview(
 }
 
 pub(super) fn svg_cache_key(source: &str, light: bool) -> String {
-    use sha2::{Digest, Sha256};
-    format!(
-        "svg:{}:{:x}",
-        usize::from(light),
-        Sha256::digest(source.as_bytes())
-    )
+    super::vector_diagram::render_key("svg", source, !light)
 }
 
 pub(super) fn standalone_image_size(
@@ -2500,7 +2495,7 @@ fn build_preview_cache(
     width: u16,
     height: u16,
     pics: Option<&Pictures>,
-    key: (u16, u16, usize, u64, bool),
+    key: (u16, u16, usize, u64, bool, bool),
 ) -> PreviewCache {
     if is_json(&doc.path) {
         let (_, lines, heading_rows) = build_json_tree(&doc.text);
@@ -2529,8 +2524,9 @@ fn build_preview_cache(
     if is_svg(&doc.path) {
         let slot_cols = width.saturating_sub(3);
         let svg_key = svg_cache_key(&doc.text, theme::is_light());
+        let rich_ok = pics.is_some_and(Pictures::supports_rich_images);
         if let Some(pics) = pics
-            && pics.supports_rich_images()
+            && rich_ok
             && let Some(img_ref) = pics.rich_image(&svg_key)
             && pics.has_rich_image(&img_ref.sha256)
         {
@@ -2555,13 +2551,23 @@ fn build_preview_cache(
                 heading_rows: Vec::new(),
             };
         }
-        let mut lines = vec![Line::styled(
+        let header = if rich_ok && pics.is_some_and(|p| p.is_rich_failed(&svg_key)) {
+            format!(
+                "[SVG 预览 · {} B · 渲染失败，显示源码，按 p 切源码]",
+                doc.text.len()
+            )
+        } else if rich_ok {
+            format!(
+                "[SVG 预览 · {} B · 正在渲染 SVG 预览…，按 p 切源码]",
+                doc.text.len()
+            )
+        } else {
             format!(
                 "[SVG 预览 · {} B · 图形不可用或未就绪时显示源码，按 p 切源码]",
                 doc.text.len()
-            ),
-            theme::muted(),
-        )];
+            )
+        };
+        let mut lines = vec![Line::styled(header, theme::muted())];
         for line in doc.text.lines().take(20) {
             lines.push(Line::raw(line.to_owned()));
         }
@@ -2974,6 +2980,7 @@ fn draw_inner(
                     pics_rev,
                     doc.content_rev,
                     theme::is_light(),
+                    false,
                 );
                 if doc
                     .preview_cache
@@ -3024,6 +3031,7 @@ fn draw_inner(
             }
         }
         FileState::Ready if body.height > 0 && doc.mode == ViewMode::Preview => {
+            let mut svg_failed = false;
             if let Some(ref mut pics) = pics {
                 if let Some((sha, img)) = doc.pending_image.take()
                     && let Some(img_ref) = doc.image_ref.clone()
@@ -3031,31 +3039,33 @@ fn draw_inner(
                     pics.insert_rich(sha, Some((img_ref, img)));
                 }
                 if is_svg(&doc.path) && pics.supports_rich_images() {
-                    let svg_key = svg_cache_key(&doc.text, theme::is_light());
-                    if pics.rich_image(&svg_key).is_none()
-                        && let Ok((png, w, h)) = super::vector_diagram::rasterize_svg(
-                            &doc.text,
-                            !theme::is_light(),
-                            super::vector_diagram::DEFAULT_PNG_SCALE,
-                            1280,
-                        )
-                        && let Ok(img) = image::load_from_memory(&png)
-                    {
-                        let img_ref = ImageRef {
-                            sha256: svg_key.clone(),
-                            mime: "image/png".into(),
-                            width: w,
-                            height: h,
-                            name: Some(doc.title.clone()),
-                        };
-                        pics.insert_rich(svg_key, Some((img_ref, img)));
+                    let dark = !theme::is_light();
+                    let svg_key = svg_cache_key(&doc.text, !dark);
+                    if pics.is_rich_failed(&svg_key) {
+                        svg_failed = true;
+                    } else if pics.rich_image(&svg_key).is_none() && !pics.is_rich_asked(&svg_key) {
+                        pics.queue_rich(RichRequest {
+                            key: svg_key,
+                            kind: "svg".into(),
+                            source: doc.text.clone(),
+                            dark,
+                            fg: (0, 0, 0),
+                            dpi: 0,
+                        });
                     }
                 }
             }
             let pics_rev = pics.as_deref().map_or(0, |p| p.revision);
             let width = body.width.max(1);
             let height = body.height.max(1);
-            let key = (width, height, pics_rev, doc.content_rev, theme::is_light());
+            let key = (
+                width,
+                height,
+                pics_rev,
+                doc.content_rev,
+                theme::is_light(),
+                svg_failed,
+            );
             if doc
                 .preview_cache
                 .as_ref()

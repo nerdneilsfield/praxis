@@ -37,7 +37,7 @@ const MAX_SOURCE_BYTES: usize = 512 * 1024;
 pub(super) enum DiagramAction {
     /// Decode rendered PNG into a `DynamicImage` for terminal preview.
     Preview,
-    /// Render inline conversation media (`mermaid`, `vega-lite`, or `latex`) without touching hints.
+    /// Render inline conversation media (`mermaid`, `vega-lite`, `latex`, or `svg`) without touching hints.
     Inline,
     /// Write high-res PNG (`praxis-<hash12>.png`) without overwriting.
     SavePng,
@@ -489,15 +489,21 @@ fn run_job(job: DiagramJob) -> DiagramResult {
             })
         }
         DiagramAction::Inline => {
-            render_png(&job.kind, &job.source, job.dark).and_then(|(png, w, h)| {
+            let rendered = if job.kind == "svg" {
+                rasterize_svg(&job.source, job.dark, DEFAULT_PNG_SCALE, MIN_PNG_WIDTH_PX)
+            } else {
+                render_png(&job.kind, &job.source, job.dark)
+            };
+            rendered.and_then(|(png, w, h)| {
                 let image =
                     image::load_from_memory(&png).map_err(|e| format!("解码 PNG 失败：{e}"))?;
+                let prefix = if job.kind == "svg" { "svg" } else { "diagram" };
                 let img_ref = ImageRef {
                     sha256: key.clone(),
                     mime: "image/png".into(),
                     width: w,
                     height: h,
-                    name: Some(format!("diagram-{}.png", source_hash12(&job.source))),
+                    name: Some(format!("{prefix}-{}.png", source_hash12(&job.source))),
                 };
                 Ok(DiagramOutput::Preview(img_ref, image))
             })
