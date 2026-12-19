@@ -3508,6 +3508,7 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
         app.detail,
         app.pictures.revision,
         app.exec_open_rev,
+        theme::is_light(),
     );
     let scroll = app.timeline.scroll;
     let anchor = if rendered.key != key {
@@ -3557,6 +3558,12 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
         buffer,
     );
     let top = app.timeline.scroll.min(app.timeline.max);
+    let bottom_row = top + usize::from(body.height);
+    for &(start, span, ref req) in &rendered.rich_wanted {
+        if start < bottom_row && start + span > top {
+            app.pictures.queue_rich(req.clone());
+        }
+    }
     app.layout.timeline = body;
     app.layout.cells = symbols(buffer, body);
     if let Some((from, to)) = app.selection() {
@@ -3721,12 +3728,22 @@ fn line_heights(lines: &[Line<'static>], width: u16) -> Vec<u16> {
         .collect()
 }
 
-fn draw_images(app: &mut App, slots: &[(usize, ImageRef)], body: Rect, buffer: &mut Buffer) {
+fn draw_images(
+    app: &mut App,
+    slots: &[(usize, u16, ImageRef, bool)],
+    body: Rect,
+    buffer: &mut Buffer,
+) {
     let top = app.timeline.scroll.min(app.timeline.max);
     let pics = &mut app.pictures;
     pics.regions.clear();
-    for &(start, ref image) in slots {
-        let size = pics.inline(image, body.width.saturating_sub(5));
+    for &(start, _, ref image, is_rich) in slots {
+        let cols = body.width.saturating_sub(5);
+        let size = if is_rich {
+            pics.inline_rich(image, cols)
+        } else {
+            pics.inline(image, cols)
+        };
         let first = start.max(top);
         let last = (start + usize::from(size.1)).min(top + usize::from(body.height));
         if first >= last {
@@ -4155,7 +4172,7 @@ fn progress(
     let mut lines = match app.showing(session) {
         Some(tab) => {
             let mut timeline = Timeline {
-                key: (rest.width, rest.height, app.detail, 0, 0),
+                key: (rest.width, rest.height, app.detail, 0, 0, theme::is_light()),
                 ..Default::default()
             };
             timeline.prepare(tab, app.frame, None);
@@ -4213,7 +4230,7 @@ fn catch_up_lines(catch_up: &CatchUp) -> Vec<Line<'static>> {
 /// activity group and streaming tail are rebuilt each frame.
 #[derive(Default)]
 pub struct Timeline {
-    key: (u16, u16, Detail, usize, u64),
+    key: (u16, u16, Detail, usize, u64, bool),
     lines: Vec<Line<'static>>,
     heights: Vec<u16>,
     pub starts: Vec<usize>,
@@ -4221,12 +4238,30 @@ pub struct Timeline {
     /// folded group start at the group's line with no rows of their own; a
     /// call drawn open has its rows here, so a row finds the right cell.
     pub spans: Vec<(usize, usize)>,
-    slots: Vec<(usize, ImageRef)>,
+    slots: Vec<(usize, u16, ImageRef, bool)>,
+    rich_wanted: Vec<(usize, usize, pictures::RichRequest)>,
     rows: usize,
     stable: usize,
     stable_cells: usize,
 }
 impl Timeline {
+    pub fn rich_sha_in(&self, from_row: usize, to_row: usize) -> Option<&str> {
+        let mut found = None;
+        for &(start, height, ref image, is_rich) in &self.slots {
+            if !is_rich {
+                continue;
+            }
+            let end = start + usize::from(height);
+            if start <= to_row && from_row < end {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(image.sha256.as_str());
+            }
+        }
+        found
+    }
+
     pub fn anchor(&self, scroll: usize) -> Option<(usize, usize)> {
         if scroll == usize::MAX {
             return None;
@@ -4253,7 +4288,7 @@ impl Timeline {
     }
 
     fn prepare(&mut self, tab: &Tab, frame: usize, pics: Option<&pictures::Pictures>) {
-        let (width, height, detail, _, _) = self.key;
+        let (width, height, detail, _, _, _) = self.key;
         let height = pics.map(|_| height);
         self.lines.truncate(self.stable);
         self.heights.truncate(self.stable);
@@ -4282,12 +4317,36 @@ impl Timeline {
             let first = self.lines.len();
             let start = self.rows;
             let open = matches!(cell, Cell::Exec(exec) if tab.exec_is_open(exec));
-            let lines = match cell {
-                Cell::Exec(_) => cell.lines(width, height, detail_of(detail, open), open),
-                _ => cell.lines(width, height, detail, false),
+            let (lines, rich_slots, rich_wanted) = match cell {
+                Cell::Exec(_) => (
+                    cell.lines(width, height, detail_of(detail, open), open),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                Cell::Assistant { text, head, at } if pics.is_some() => {
+                    cell::answer_rich(text, width, height, *head, at, pics)
+                }
+                _ => (
+                    cell.lines(width, height, detail, false),
+                    Vec::new(),
+                    Vec::new(),
+                ),
             };
             self.lines.extend(lines);
             let heights = line_heights(&self.lines[first..], width);
+            if let Some(pics) = pics {
+                for slot in rich_slots {
+                    let offset: usize = heights[..slot.line].iter().map(|&h| usize::from(h)).sum();
+                    let (_, n) = pics.inline_rich(&slot.image, width.saturating_sub(5));
+                    self.slots.push((start + offset, n, slot.image, true));
+                }
+                for (line, count, req) in rich_wanted {
+                    let offset: usize = heights[..line].iter().map(|&h| usize::from(h)).sum();
+                    let end = (line + count).min(heights.len());
+                    let span: usize = heights[line..end].iter().map(|&h| usize::from(h)).sum();
+                    self.rich_wanted.push((start + offset, span.max(1), req));
+                }
+            }
             self.rows += heights.iter().map(|&h| usize::from(h)).sum::<usize>();
             self.heights.extend(heights);
             self.starts.push(start);
@@ -4295,7 +4354,7 @@ impl Timeline {
             if let (Some(pics), Cell::User { images, .. } | Cell::Pictures(images)) = (pics, cell) {
                 for image in images {
                     let (_, n) = pics.inline(image, width.saturating_sub(5));
-                    self.slots.push((self.rows, image.clone()));
+                    self.slots.push((self.rows, n, image.clone(), false));
                     self.lines.extend((0..n).map(|_| Line::raw("")));
                     self.heights.extend(std::iter::repeat_n(1, n.into()));
                     self.rows += usize::from(n);

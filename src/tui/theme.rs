@@ -112,6 +112,13 @@ pub fn body_fg() -> Color {
     }
 }
 
+pub fn body_fg_rgb() -> (u8, u8, u8) {
+    match body_fg() {
+        Color::Rgb(r, g, b) => (r, g, b),
+        _ => (0xE3, 0xE8, 0xEF),
+    }
+}
+
 /// Secondary text: time, exit duration, path prefix, inactive tab. A real
 /// color, so it stays readable on light terminals where DIM would print
 /// gray on a dark cell.

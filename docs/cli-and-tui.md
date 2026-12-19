@@ -157,7 +157,7 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 
 全屏模式捕获鼠标后，多数终端仍可按住 `Shift` 拖动做终端原生选择（个别终端用其他修饰键，以终端文档为准）；只需复制最后一条答复时用 `/copy`。两种模式下，`Ctrl+T` 完整记录、`/diff`、`Ctrl+P` 会话选择器与 `Ctrl+G` 看板都以全屏视图打开；inline 模式在打开期间临时切入备用屏幕并捕获鼠标滚轮，关闭后归还。
 
-答复中的数学公式与 mermaid 图表在 TUI 里转成 Unicode 文本。公式认 `$...$`、`$$...$$`、KaTeX 的 `\(...\)` 与 `\[...\]`，以及围栏标注为 `math` 或 `katex` 的代码块（代码里的同样写法不动）：行内公式就地换成一行，分数写成 `a/b`；顶层的块公式渲染成代码块样式的多行公式，列表或引用里的块公式换成一行。排版用 mdwright-latex，它不支持的 `\mathbb`、`\mathcal`、`\mathbf` 等先换成 Unicode 字母，`\text`、`\mathrm`、`\operatorname` 换成参数本身；仍排不了的公式由 unicodeit 把命令逐个换成符号，写成一行。
+答复中的数学公式与图表（`mermaid`、`vega-lite`）在支持 `Kitty`、`Sixel` 或 `iTerm2` 的全屏终端里会直接在正文中后台渲染为高清图片：顶层块公式（`$$...$$`、`\[...\]`、`` ```math ``、`` ```katex ``）在本机装有 `latex` 与 `dvipng` 时于隔离临时目录安全栅格化（禁 shell escape、禁外部读写、限时、支持中文 `CJKutf8`）；顶层 `mermaid` 和 `vega-lite` 复用现有矢量渲染管线。流式输出阶段保持文本显示，避免半截公式或图表频繁重绘。处于 `Halfblocks`/`/images off`、缺少 TeX 工具、渲染中或渲染失败时，块公式自动退回跟随终端背景的 Unicode 排版（不再套代码块深灰底；宽于正文时退回单行避免分数线折断），图表退回 `mermaid-text` / `tui-chart` 文本图，再退回源码。行内公式（`$...$`、`\(...\)`）保持文字基线；完整选中单个公式（含已渲染为图片的块公式）仍可复制 LaTeX 源码。模型侧的公式、Mermaid 与 Vega-Lite 格式规范见内置技能 `praxis-charts`。
 
 顶层 `mermaid` 围栏默认渲染为透明背景的方框字符图。其中 `pie` 与 `xychart-beta` 取 mermaid-text 的解析结果，用 tui-chart 画成饼图、柱状图或折线图；围栏标注为 `vega-lite`（或 `vegalite`）的代码块按 Vega-Lite JSON 子集画图：数据只认内联 `data.values`，`mark` 支持 `line`、`area`、`bar`（竖向、横向、按 `color` 分组）、`point`/`circle`（散点）、`arc`（饼图，`theta`）、`rect`（热力图），`x` 上 `bin: true`、`y` 为 `aggregate: count` 且没有 `color` 的 `bar` 画直方图（其他位置的 `bin` 不渲染），`encoding` 取 `x`、`y`、`color`、`theta` 的 `field` 与 `type`，`title` 显示在图上方；`transform`、`aggregate`、`layer`、`concat`、`repeat`、`data.url` 等不渲染。
 

@@ -1692,9 +1692,45 @@ impl Driver {
         }
     }
 
+    fn send_diagram_job(&mut self, job: vector_diagram::DiagramJob) {
+        if self.diagram_tx.is_none() {
+            let (dtx, drx) = vector_diagram::spawn_worker();
+            let out = self.tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("diagram-bridge".into())
+                .spawn(move || {
+                    while let Ok(res) = drx.recv() {
+                        if out.send(Msg::DiagramDone(res)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            self.diagram_tx = Some(dtx);
+        }
+        let action = job.action;
+        if let Some(dtx) = &self.diagram_tx
+            && dtx.send(job).is_err()
+            && action != vector_diagram::DiagramAction::Inline
+        {
+            self.app.hint = Some("图表渲染线程已退出".into());
+        }
+    }
+
     /// Fetch the image files the last frame needed, through the connection the
     /// terminal uses for everything else, so a remote daemon works too.
     fn fetch_images(&mut self) {
+        for req in self.app.pictures.take_rich_pending() {
+            self.send_diagram_job(vector_diagram::DiagramJob {
+                tab: 0,
+                kind: req.kind,
+                source: req.source,
+                dark: req.dark,
+                fg: req.fg,
+                dpi: req.dpi,
+                action: vector_diagram::DiagramAction::Inline,
+                dir: std::path::PathBuf::from("."),
+            });
+        }
         let missing = self.app.pictures.take_missing();
         let Some(session) = self.app.session.clone().filter(|_| !missing.is_empty()) else {
             return;
@@ -2342,25 +2378,7 @@ impl Driver {
                 }
             }
             Effect::DiagramRender(job) => {
-                if self.diagram_tx.is_none() {
-                    let (dtx, drx) = vector_diagram::spawn_worker();
-                    let out = self.tx.clone();
-                    let _ = std::thread::Builder::new()
-                        .name("diagram-bridge".into())
-                        .spawn(move || {
-                            while let Ok(res) = drx.recv() {
-                                if out.send(Msg::DiagramDone(res)).is_err() {
-                                    break;
-                                }
-                            }
-                        });
-                    self.diagram_tx = Some(dtx);
-                }
-                if let Some(dtx) = &self.diagram_tx
-                    && dtx.send(job).is_err()
-                {
-                    self.app.hint = Some("图表渲染线程已退出".into());
-                }
+                self.send_diagram_job(job);
             }
             Effect::Fork {
                 target: position,
