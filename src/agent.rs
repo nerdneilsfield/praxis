@@ -2115,7 +2115,27 @@ impl Session {
             let meter = self.meter(last_estimate)?;
             let request_input = self.request_values(&view);
             self.history.mark_seen();
-            let response = match model.respond(json!({
+            let hosted_web_search = matches!(
+                self.fixed.web.mode,
+                crate::config::WebMode::Auto | crate::config::WebMode::Hosted
+            )
+            .then(|| {
+                crate::web_search::route_supports_hosted_probe(
+                    self.fixed.model.api,
+                    self.fixed.model.provider.as_deref(),
+                    self.fixed.model.base_url.as_deref(),
+                )
+                .then(|| {
+                    json!({
+                        "tool_name": crate::web_search::hosted_tool_name(
+                            self.fixed.model.provider.as_deref(),
+                            self.fixed.model.base_url.as_deref(),
+                        )
+                    })
+                })
+            })
+            .flatten();
+            let mut body = json!({
                 "input": request_input,
                 "meter":meter,
                 "instructions": instructions,
@@ -2124,7 +2144,11 @@ impl Session {
                 "turn_id": self.history.turn_id(),
                 "store": false,
                 "stream": true
-            })) {
+            });
+            if let Some(hosted) = hosted_web_search {
+                body["hosted_web_search"] = hosted;
+            }
+            let response = match model.respond(body) {
                 Ok(response) => {
                     overflow_stage = 0;
                     response

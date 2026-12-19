@@ -77,6 +77,9 @@ impl std::error::Error for QuotaParked {}
 #[derive(Clone)]
 struct Route {
     key: String,
+    provider: Option<String>,
+    model_id: String,
+    auth_kind: &'static str,
     base_url: Option<String>,
     target: ServiceTarget,
     api: ModelApi,
@@ -89,6 +92,18 @@ struct Route {
 impl Route {
     fn from_runtime(mut config: RuntimeModel) -> Result<Self> {
         let key = config.key.clone();
+        let model_id = config.id.clone();
+        let provider = config
+            .auth
+            .as_ref()
+            .map(|(_, p, _)| p.clone())
+            .or_else(|| key.split_once('/').map(|(p, _)| p.to_owned()));
+        let auth_kind = match config.auth.as_ref().map(|(_, _, m)| m) {
+            Some(AuthMethod::OAuth) => "oauth",
+            Some(AuthMethod::ApiKey) => "api_key",
+            None if config.api_key.is_some() => "api_key",
+            None => "none",
+        };
         let base_url = config.base_url.clone();
         let api = config.api;
         let max_tokens = config.max_tokens;
@@ -97,6 +112,9 @@ impl Route {
         let target = destination(&mut config)?;
         Ok(Self {
             key,
+            provider,
+            model_id,
+            auth_kind,
             base_url,
             target,
             api,
@@ -105,6 +123,16 @@ impl Route {
             auth,
             pricing,
         })
+    }
+
+    fn search_key(&self) -> crate::web_search::RouteKey {
+        crate::web_search::RouteKey::new(
+            self.provider.as_deref(),
+            self.base_url.as_deref(),
+            self.api,
+            &self.model_id,
+            self.auth_kind,
+        )
     }
 
     fn cooldown_key(&self) -> String {
@@ -374,6 +402,11 @@ impl Provider for Chat {
         let turn_id = request["turn_id"].as_str().map(str::to_owned);
         // A request with `"stream": false` (compaction) is not the assistant's answer: nothing streams.
         let quiet = request["stream"] == false;
+        let raw_tools = request["tools"].as_array().cloned().unwrap_or_default();
+        let requested_hosted = request["hosted_web_search"]
+            .get("tool_name")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let (request, tool_choice) = request_from(request)?;
         let Self {
             client,
@@ -483,7 +516,38 @@ impl Provider for Chat {
                     continue;
                 }
                 let route = &routes[cand.route_idx];
+                let search_key = route.search_key();
+                let hosted_tool = requested_hosted
+                    .as_deref()
+                    .filter(|_| {
+                        crate::web_search::route_supports_hosted_probe(
+                            route.api,
+                            route.provider.as_deref(),
+                            route.base_url.as_deref(),
+                        )
+                    })
+                    .filter(|_| {
+                        !matches!(
+                            crate::web_search::global_cache().get(&search_key),
+                            crate::web_search::SearchCapability::Unsupported { .. }
+                        )
+                    });
+                let merged_tools = hosted_tool.map(|tool_name| {
+                    let mut tools = raw_tools.clone();
+                    tools.push(json!({"type": tool_name}));
+                    tools
+                });
                 let mut options = request_options(route.api, route.max_tokens, effort.as_deref())?;
+                if let Some(tools) = merged_tools {
+                    let mut extra = serde_json::Map::new();
+                    if effort.as_deref() == Some("persistent")
+                        && route.api == ModelApi::OpenaiCodexResponses
+                    {
+                        extra.insert("reasoning".into(), json!({"effort": "disabled"}));
+                    }
+                    extra.insert("tools".into(), Value::Array(tools));
+                    options = options.with_extra_body(Value::Object(extra));
+                }
                 if let Some(choice) = tool_choice.clone() {
                     options = options.with_tool_choice(choice);
                 }
@@ -524,11 +588,20 @@ impl Provider for Chat {
                         route.auth.as_ref(),
                         cand.account.as_deref(),
                         refresh_now,
+                        hosted_tool,
                         delta.as_mut().filter(|_| !quiet),
                     )
                     .await;
                     let error = match result {
                         Ok(mut response) => {
+                            if let Some(tool_name) = hosted_tool {
+                                crate::web_search::global_cache().set(
+                                    search_key.clone(),
+                                    crate::web_search::SearchCapability::Hosted {
+                                        tool_name: tool_name.to_owned(),
+                                    },
+                                );
+                            }
                             cooldown::clear(&cand.route_cd_key);
                             if let Some(acct_key) = cand.acct_cd_key.as_deref() {
                                 cooldown::clear(acct_key);
@@ -582,11 +655,27 @@ impl Provider for Chat {
                             return Err(Box::new(ContextOverflow(msg.clone()))
                                 as Box<dyn std::error::Error>);
                         }
-                        Failure::Permanent(_) => {
+                        Failure::Permanent(msg) => {
+                            if hosted_tool.is_some() {
+                                crate::web_search::global_cache().set(
+                                    search_key.clone(),
+                                    crate::web_search::SearchCapability::Unsupported {
+                                        reason: msg.clone(),
+                                    },
+                                );
+                            }
                             last_error = Some(error);
                             break;
                         }
                         Failure::AuthRefresh { reason, .. } => {
+                            if hosted_tool.is_some() {
+                                crate::web_search::global_cache().set(
+                                    search_key.clone(),
+                                    crate::web_search::SearchCapability::Unsupported {
+                                        reason: reason.clone(),
+                                    },
+                                );
+                            }
                             if route.is_oauth() && !auth_refreshed {
                                 auth_refreshed = true;
                                 force_refresh = true;
@@ -873,6 +962,7 @@ async fn exchange(
     auth: Option<&(AuthStore, String, AuthMethod)>,
     account: Option<&str>,
     force_refresh: bool,
+    hosted_tool: Option<&str>,
     mut delta: Option<&mut DeltaSink>,
 ) -> Result<ProviderResponse> {
     let mut is_oauth = false;
@@ -911,9 +1001,12 @@ async fn exchange(
     // from a missing field.
     let reported = Arc::new(Mutex::new(ReportedCache::default()));
     let frames = Arc::clone(&reported);
+    let hosted = Arc::new(Mutex::new(HostedSearchState::default()));
+    let hosted_frames = Arc::clone(&hosted);
     options = options.with_raw_frame_fn(move |_, frame| {
         if let Some(frame) = frame.json() {
             frames.lock().unwrap().scan(&frame);
+            hosted_frames.lock().unwrap().scan(&frame);
         }
     });
     let started = Instant::now();
@@ -971,7 +1064,12 @@ async fn exchange(
             }
             ChatStreamEvent::End(end) => {
                 let reported = *reported.lock().unwrap();
-                return output(end, first_token_ms, reported);
+                let mut res = output(end, first_token_ms, reported)?;
+                let (searches, citations) =
+                    std::mem::take(&mut *hosted.lock().unwrap()).finish(hosted_tool);
+                res.web_searches = searches;
+                res.citations = citations;
+                return Ok(res);
             }
             ChatStreamEvent::ToolCallChunk(_) => {
                 last_activity = Instant::now();
@@ -1321,6 +1419,160 @@ impl ReportedCache {
             "/input_tokens_details/cache_write_tokens",
         ])
         .or(self.creation);
+    }
+}
+
+#[derive(Default)]
+struct HostedSearchState {
+    calls: Vec<crate::web_search::WebSearchEvent>,
+    citations: Vec<crate::web_search::WebCitation>,
+}
+
+impl HostedSearchState {
+    fn scan(&mut self, frame: &Value) {
+        if let Some(item) = frame.get("item") {
+            self.scan_item(item);
+        }
+        if let Some(ann) = frame.get("annotation") {
+            self.scan_annotation(ann);
+        }
+        if let Some(items) = frame.pointer("/response/output").and_then(Value::as_array) {
+            for item in items {
+                self.scan_item(item);
+            }
+        }
+    }
+
+    fn scan_item(&mut self, item: &Value) {
+        if item["type"] == "web_search_call" {
+            let call_id = item["id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("web_search")
+                .to_owned();
+            let query = item
+                .pointer("/action/query")
+                .or_else(|| item.get("query"))
+                .or_else(|| item.pointer("/action/url"))
+                .or_else(|| item.pointer("/action/pattern"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let mut results = Vec::new();
+            let mut item_citations = Vec::new();
+            if let Some(sources) = item.pointer("/action/sources").and_then(Value::as_array) {
+                for src in sources {
+                    if let Some(url) = src["url"].as_str().filter(|u| !u.is_empty()) {
+                        let title = src["title"].as_str().unwrap_or(url).to_owned();
+                        let snippet = src["snippet"].as_str().unwrap_or_default().to_owned();
+                        let citation = crate::web_search::WebCitation {
+                            url: url.to_owned(),
+                            title: src["title"].as_str().map(str::to_owned),
+                            start_index: None,
+                            end_index: None,
+                        };
+                        self.push_citation(citation.clone());
+                        item_citations.push(citation.clone());
+                        results.push(crate::web_search::WebSearchResult {
+                            backend: "hosted:web_search".into(),
+                            query: query.clone(),
+                            title,
+                            url: url.to_owned(),
+                            snippet,
+                            published_at: src["published_at"].as_str().map(str::to_owned),
+                            citations: vec![citation],
+                        });
+                    }
+                }
+            }
+            let event = crate::web_search::WebSearchEvent {
+                session_id: None,
+                turn_id: None,
+                call_id: call_id.clone(),
+                backend: "hosted:web_search".into(),
+                query,
+                provider_executed: true,
+                results,
+                citations: item_citations,
+                error: (item["status"] == "failed").then(|| "hosted web_search failed".into()),
+            };
+            if let Some(existing) = self.calls.iter_mut().find(|c| c.call_id == call_id) {
+                if !event.query.is_empty() {
+                    existing.query = event.query;
+                }
+                if !event.results.is_empty() {
+                    existing.results = event.results;
+                }
+                if !event.citations.is_empty() {
+                    existing.citations = event.citations;
+                }
+                if event.error.is_some() {
+                    existing.error = event.error;
+                }
+            } else {
+                self.calls.push(event);
+            }
+        }
+        if let Some(contents) = item.get("content").and_then(Value::as_array) {
+            for part in contents {
+                if let Some(annotations) = part.get("annotations").and_then(Value::as_array) {
+                    for ann in annotations {
+                        self.scan_annotation(ann);
+                    }
+                }
+            }
+        }
+    }
+
+    fn scan_annotation(&mut self, ann: &Value) {
+        if ann["type"] != "url_citation" {
+            return;
+        }
+        let Some(url) = ann["url"].as_str().filter(|u| !u.is_empty()) else {
+            return;
+        };
+        let citation = crate::web_search::WebCitation {
+            url: url.to_owned(),
+            title: ann["title"].as_str().map(str::to_owned),
+            start_index: ann["start_index"]
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok()),
+            end_index: ann["end_index"]
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok()),
+        };
+        self.push_citation(citation);
+    }
+
+    fn push_citation(&mut self, citation: crate::web_search::WebCitation) {
+        if !self.citations.iter().any(|c| {
+            c.url == citation.url
+                && c.start_index == citation.start_index
+                && c.end_index == citation.end_index
+        }) {
+            self.citations.push(citation);
+        }
+    }
+
+    fn finish(
+        self,
+        hosted_tool: Option<&str>,
+    ) -> (
+        Vec<crate::web_search::WebSearchEvent>,
+        Vec<crate::web_search::WebCitation>,
+    ) {
+        let backend = format!("hosted:{}", hosted_tool.unwrap_or("web_search"));
+        let mut calls = self.calls;
+        for call in &mut calls {
+            call.backend = backend.clone();
+            for res in &mut call.results {
+                res.backend = backend.clone();
+            }
+            if call.citations.is_empty() && !self.citations.is_empty() {
+                call.citations = self.citations.clone();
+            }
+        }
+        (calls, self.citations)
     }
 }
 
@@ -2428,6 +2680,193 @@ mod tests {
         assert_eq!(
             remaining_stream_idle(start, start + STREAM_IDLE_TIMEOUT + Duration::from_secs(5)),
             None
+        );
+    }
+
+    #[test]
+    fn hosted_web_search_declares_tool_parses_events_and_caches_unsupported() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        // 1. Supported Responses route merges hosted web_search with function tools,
+        //    parses web_search_call + url_citation, and never produces a local function_call.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let sse_ok = concat!(
+            "event: response.output_item.done\r\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"web_search_call\",\"id\":\"ws_1\",\"status\":\"completed\",\"action\":{\"type\":\"search\",\"query\":\"rust ratatui\",\"sources\":[{\"url\":\"https://ratatui.rs\",\"title\":\"Ratatui\"}]}}}\r\n\r\n",
+            "event: response.output_text.delta\r\n",
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"See Ratatui.\"}\r\n\r\n",
+            "event: response.output_text.annotation.added\r\n",
+            "data: {\"type\":\"response.output_text.annotation.added\",\"annotation\":{\"type\":\"url_citation\",\"url\":\"https://ratatui.rs\",\"title\":\"Ratatui\",\"start_index\":4,\"end_index\":11}}\r\n\r\n",
+            "event: response.completed\r\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"grok-test\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"See Ratatui.\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":4}}}\r\n\r\n",
+        );
+        let server_ok = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                    len = n.trim().parse().unwrap();
+                }
+            }
+            let mut buf = vec![0; len];
+            reader.read_exact(&mut buf).unwrap();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse_ok}",
+                sse_ok.len()
+            )
+            .unwrap();
+            serde_json::from_slice::<Value>(&buf).unwrap()
+        });
+        let mut chat = Chat::new(
+            RuntimeModel {
+                key: "xai/grok-test".into(),
+                id: "grok-test".into(),
+                api: ModelApi::OpenaiResponses,
+                base_url: Some(url.clone()),
+                api_key: Some("k".into()),
+                max_tokens: 1024,
+                headers: BTreeMap::new(),
+                auth: None,
+                pricing: None,
+            },
+            None,
+        )
+        .unwrap();
+        let req = json!({
+            "instructions": "brief",
+            "input": [{"role": "user", "content": "search"}],
+            "tools": [{"type":"function","name":"shell","description":"sh","parameters":{"type":"object"}}],
+            "hosted_web_search": {"tool_name": "web_search"},
+        });
+        let res = chat.respond(req.clone()).unwrap();
+        let sent_body = server_ok.join().unwrap();
+        let tools = sent_body["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|t| t["name"] == "shell"), "{sent_body}");
+        assert!(
+            tools.iter().any(|t| t["type"] == "web_search"),
+            "{sent_body}"
+        );
+        assert!(
+            !res.output.iter().any(|i| i["type"] == "function_call"),
+            "{:?}",
+            res.output
+        );
+        assert_eq!(res.web_searches.len(), 1);
+        assert!(res.web_searches[0].provider_executed);
+        assert_eq!(res.web_searches[0].query, "rust ratatui");
+        assert_eq!(res.web_searches[0].results[0].url, "https://ratatui.rs");
+        assert!(
+            res.citations
+                .iter()
+                .any(|c| c.url == "https://ratatui.rs" && c.start_index == Some(4))
+        );
+        let key = crate::web_search::RouteKey::new(
+            Some("xai"),
+            Some(&url),
+            ModelApi::OpenaiResponses,
+            "grok-test",
+            "api_key",
+        );
+        assert!(matches!(
+            crate::web_search::global_cache().get(&key),
+            crate::web_search::SearchCapability::Hosted { .. }
+        ));
+
+        // 2. Rejected hosted tool caches Unsupported, returns error without silent replay,
+        //    and next request on same route omits hosted tool and succeeds.
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url2 = format!("http://{}/v1", listener2.local_addr().unwrap());
+        let err_body = r#"{"error":{"message":"unsupported tool: web_search"}}"#;
+        let ok_plain = concat!(
+            "event: response.completed\r\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r2\",\"model\":\"no-search\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\r\n\r\n",
+        );
+        let server_rej = thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for (status, ctype, body) in [
+                ("400 Bad Request", "application/json", err_body),
+                ("200 OK", "text/event-stream", ok_plain),
+            ] {
+                let (mut stream, _) = listener2.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                        len = n.trim().parse().unwrap();
+                    }
+                }
+                let mut buf = vec![0; len];
+                reader.read_exact(&mut buf).unwrap();
+                bodies.push(serde_json::from_slice::<Value>(&buf).unwrap());
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            bodies
+        });
+        let mut chat2 = Chat::new(
+            RuntimeModel {
+                key: "openai/no-search".into(),
+                id: "no-search".into(),
+                api: ModelApi::OpenaiResponses,
+                base_url: Some(url2.clone()),
+                api_key: Some("k".into()),
+                max_tokens: 1024,
+                headers: BTreeMap::new(),
+                auth: None,
+                pricing: None,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(chat2.respond(req.clone()).is_err());
+        let key2 = crate::web_search::RouteKey::new(
+            Some("openai"),
+            Some(&url2),
+            ModelApi::OpenaiResponses,
+            "no-search",
+            "api_key",
+        );
+        assert!(matches!(
+            crate::web_search::global_cache().get(&key2),
+            crate::web_search::SearchCapability::Unsupported { .. }
+        ));
+        assert!(chat2.respond(req).is_ok());
+        let bodies = server_rej.join().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert!(
+            bodies[0]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["type"] == "web_search")
+        );
+        assert!(
+            !bodies[1]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["type"] == "web_search"),
+            "unsupported route must not re-send web_search: {}",
+            bodies[1]
         );
     }
 }
