@@ -583,7 +583,7 @@ impl Log {
         };
         let path = Config::path(&options)?;
         let (named, _) = resolve(options.config, "PRAXIS_CONFIG", None, "");
-        let global: Global = decode(&read(&path, named.is_none())?, &path)?;
+        let global: Global = read_typed(&path, named.is_none())?;
         validate_log(&global.log, &path)?;
         Ok(global.log)
     }
@@ -652,6 +652,19 @@ impl Default for Tui {
     }
 }
 
+fn validate_tui(tui: &Tui, path: &Path) -> Result<()> {
+    if tui.max_width != 0 && !TUI_MAX_WIDTH.contains(&tui.max_width) {
+        return Err(format!(
+            "{}: tui.max_width must be 0 (no limit) or between {} and {} columns",
+            path.display(),
+            TUI_MAX_WIDTH.start(),
+            TUI_MAX_WIDTH.end()
+        )
+        .into());
+    }
+    Ok(())
+}
+
 impl Tui {
     /// Read the `[tui]` section of the user configuration on this machine.
     pub fn load(config: Option<&Path>) -> Result<Self> {
@@ -661,16 +674,8 @@ impl Tui {
         };
         let path = Config::path(&options)?;
         let (named, _) = resolve(options.config, "PRAXIS_CONFIG", None, "");
-        let global: Global = decode(&read(&path, named.is_none())?, &path)?;
-        if global.tui.max_width != 0 && !TUI_MAX_WIDTH.contains(&global.tui.max_width) {
-            return Err(format!(
-                "{}: tui.max_width must be 0 (no limit) or between {} and {} columns",
-                path.display(),
-                TUI_MAX_WIDTH.start(),
-                TUI_MAX_WIDTH.end()
-            )
-            .into());
-        }
+        let global: Global = read_typed(&path, named.is_none())?;
+        validate_tui(&global.tui, &path)?;
         Ok(global.tui)
     }
 }
@@ -1100,7 +1105,7 @@ impl Daemon {
         let path = Config::path(&options)?;
         // A configuration the user named must exist, as for every other command.
         let (named, _) = resolve(options.config, "PRAXIS_CONFIG", None, "");
-        let global: Global = decode(&read(&path, named.is_none())?, &path)?;
+        let global: Global = read_typed(&path, named.is_none())?;
         validate_log(&global.log, &path)?;
         for bridge in &global.bridge {
             if bridge.name.is_empty() || bridge.name.contains('/') {
@@ -1466,12 +1471,22 @@ pub struct Config {
     pub project_trusted: bool,
     pub agents: Agents,
     pub log: Log,
+    pub tui: Tui,
     /// The `[[hooks]]` of the user's configuration, then those of the
     /// project's when it is trusted.
     pub hooks: Vec<Hook>,
     fields: Vec<(String, String, String)>,
 }
 
+fn read_typed<T: serde::de::DeserializeOwned + Default>(path: &Path, optional: bool) -> Result<T> {
+    match fs::read_to_string(path) {
+        Ok(data) => toml::from_str(&data)
+            .map_err(|e: toml::de::Error| format!("{}: {}", path.display(), e.message()).into()),
+        Err(e) if optional && e.kind() == io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(format!("{}: {e}", path.display()).into()),
+    }
+}
+#[cfg(feature = "local")]
 fn read(path: &Path, optional: bool) -> Result<toml::Table> {
     match fs::read_to_string(path) {
         Ok(data) => data
@@ -1481,6 +1496,7 @@ fn read(path: &Path, optional: bool) -> Result<toml::Table> {
         Err(e) => Err(format!("{}: {e}", path.display()).into()),
     }
 }
+#[cfg(feature = "local")]
 fn decode<T: serde::de::DeserializeOwned>(table: &toml::Table, path: &Path) -> Result<T> {
     table
         .clone()
@@ -1594,8 +1610,153 @@ fn expand_values(values: &mut [String]) -> Result<()> {
 }
 
 #[cfg(feature = "local")]
+fn git_env_overridden() -> bool {
+    env::var_os("GIT_DIR").is_some() || env::var_os("GIT_WORK_TREE").is_some()
+}
+
+/// Returns `Some(false)` when `config_path` is missing or has no `core.worktree`
+/// (and no `[include]` / `[includeIf]` section that could supply one),
+/// `Some(true)` when the caller should fall back to `git`, and `None` on I/O error.
+#[cfg(feature = "local")]
+fn config_has_core_worktree(config_path: &Path) -> Option<bool> {
+    let text = match fs::read_to_string(config_path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(false),
+        Err(_) => return None,
+    };
+    let mut in_core = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('[') {
+            let Some((header, after)) = rest.split_once(']') else {
+                return Some(true);
+            };
+            let after = after.trim();
+            if !after.is_empty() && !after.starts_with('#') && !after.starts_with(';') {
+                return Some(true);
+            }
+            let section = header.split(['"', ' ', '\t']).next().unwrap_or("");
+            if section.eq_ignore_ascii_case("include") || section.eq_ignore_ascii_case("includeif")
+            {
+                return Some(true);
+            }
+            in_core = section.eq_ignore_ascii_case("core");
+            continue;
+        }
+        if in_core {
+            let key = trimmed.split(['=', ' ', '\t']).next().unwrap_or("");
+            if key.eq_ignore_ascii_case("worktree") {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
+}
+
+#[cfg(feature = "local")]
+fn parse_gitdir_file(dot_git: &Path, dir: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(dot_git).ok()?;
+    let target = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let path = Path::new(target);
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        dir.join(path)
+    };
+    resolved.canonicalize().ok()
+}
+
+/// For a `.git` file belonging to a standard linked worktree listed by its
+/// main repository (without `core.worktree`), returns the main checkout root.
+#[cfg(feature = "local")]
+fn standard_linked_worktree_main(dot_git: &Path, dir: &Path) -> Option<PathBuf> {
+    let git_dir = parse_gitdir_file(dot_git, dir)?;
+    let commondir_text = fs::read_to_string(git_dir.join("commondir")).ok()?;
+    let common_raw = commondir_text.trim();
+    if common_raw.is_empty() {
+        return None;
+    }
+    let common_path = Path::new(common_raw);
+    let common = if common_path.is_absolute() {
+        common_path.to_path_buf()
+    } else {
+        git_dir.join(common_path)
+    }
+    .canonicalize()
+    .ok()?;
+    let mut inside = git_dir
+        .strip_prefix(common.join("worktrees"))
+        .ok()?
+        .components();
+    if !matches!(
+        (inside.next(), inside.next()),
+        (Some(Component::Normal(_)), None)
+    ) {
+        return None;
+    }
+    let listed = fs::read_to_string(git_dir.join("gitdir")).ok()?;
+    if Path::new(listed.trim()).canonicalize().ok()? != dot_git.canonicalize().ok()? {
+        return None;
+    }
+    if config_has_core_worktree(&common.join("config")) != Some(false)
+        || config_has_core_worktree(&git_dir.join("config")) != Some(false)
+        || config_has_core_worktree(&git_dir.join("config.worktree")) != Some(false)
+    {
+        return None;
+    }
+    if common.file_name() != Some(std::ffi::OsStr::new(".git")) {
+        return None;
+    }
+    let main = common.parent()?.to_path_buf();
+    main.is_dir().then_some(main)
+}
+
+/// Fast-path pure-filesystem git layout discovery. Returns `Some((toplevel, main_root))`
+/// for a plain repo or standard linked worktree, `None` when not in a git repo,
+/// and `Err(())` when the caller should fall back to `git`.
+#[cfg(feature = "local")]
+fn probe_git_layout(start: &Path) -> std::result::Result<Option<(PathBuf, PathBuf)>, ()> {
+    if git_env_overridden() {
+        return Err(());
+    }
+    for dir in start.ancestors() {
+        let dot_git = dir.join(".git");
+        let meta = match fs::symlink_metadata(&dot_git) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(()),
+        };
+        if meta.is_dir() {
+            if config_has_core_worktree(&dot_git.join("config")) != Some(false) {
+                return Err(());
+            }
+            let root = dir.canonicalize().map_err(|_| ())?;
+            return Ok(Some((root.clone(), root)));
+        }
+        if meta.is_file() {
+            let main = standard_linked_worktree_main(&dot_git, dir).ok_or(())?;
+            let toplevel = dir.canonicalize().map_err(|_| ())?;
+            return Ok(Some((toplevel, main)));
+        }
+        return Err(());
+    }
+    Ok(None)
+}
+
+#[cfg(feature = "local")]
 fn workspace() -> Result<PathBuf> {
     let cwd = env::current_dir()?;
+    match probe_git_layout(&cwd) {
+        Ok(Some((toplevel, _))) => return Ok(toplevel),
+        Ok(None) => return Ok(cwd),
+        Err(()) => {}
+    }
     if let Ok(out) = Command::new("git")
         .args(["-c", "core.fsmonitor=false", "rev-parse", "--show-toplevel"])
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -1624,6 +1785,11 @@ fn project_config(project_root: &Path) -> PathBuf {
 /// own project.
 #[cfg(feature = "local")]
 pub(crate) fn project_root(workspace: &Path) -> Result<PathBuf> {
+    match probe_git_layout(workspace) {
+        Ok(Some((_, main))) => return Ok(main),
+        Ok(None) => return Ok(workspace.to_path_buf()),
+        Err(()) => {}
+    }
     let git = |dir: &Path, args: &[&str]| {
         Command::new("git")
             .args(["-c", "core.fsmonitor=false"])
@@ -2311,6 +2477,14 @@ impl ModelCatalog {
     }
 
     pub fn runtime(&self, model: &SessionModel) -> Result<RuntimeModel> {
+        self.runtime_with_auth(model, None)
+    }
+
+    fn runtime_with_auth(
+        &self,
+        model: &SessionModel,
+        auth_snapshot: Option<&auth::AuthSnapshot>,
+    ) -> Result<RuntimeModel> {
         let Some(provider_id) = model.provider.as_deref() else {
             let api_key = if model.api_key_env.is_empty() {
                 None
@@ -2359,14 +2533,19 @@ impl ModelCatalog {
             })
             .transpose()?;
         let mut api_key = None;
+        let mut owned_snapshot = None;
         if auth.is_none() {
             let path = self
                 .config_path
                 .as_deref()
                 .ok_or("model catalog has no config path")?;
             let store = AuthStore::new(path);
-            api_key = store.api_key(provider_id)?;
-            if store.has_saved_provider(provider_id)? {
+            let snap = match auth_snapshot {
+                Some(snap) => snap,
+                None => owned_snapshot.insert(store.snapshot()?),
+            };
+            api_key = snap.api_key(provider_id)?;
+            if snap.has_saved_provider(provider_id)? {
                 auth = Some((store, provider_id.to_owned(), auth::AuthMethod::ApiKey));
             }
         }
@@ -2392,10 +2571,16 @@ impl ModelCatalog {
         }
         if api_key.is_none()
             && auth.as_ref().is_none_or(|(store, provider_id, _)| {
-                store
-                    .ordered_accounts(provider_id)
-                    .unwrap_or_default()
-                    .is_empty()
+                match auth_snapshot.or(owned_snapshot.as_ref()) {
+                    Some(snap) => snap
+                        .ordered_accounts(provider_id)
+                        .unwrap_or_default()
+                        .is_empty(),
+                    None => store
+                        .ordered_accounts(provider_id)
+                        .unwrap_or_default()
+                        .is_empty(),
+                }
             })
             && auth::builtin_provider(provider_id)
                 .is_some_and(|provider| provider.method == auth::AuthMethod::ApiKey)
@@ -2434,6 +2619,10 @@ impl ModelCatalog {
             seen.insert(current.key.clone());
         }
         let mut out = Vec::new();
+        let auth_snapshot = self
+            .config_path
+            .as_deref()
+            .and_then(|path| AuthStore::new(path).snapshot().ok());
         let mut try_push = |spec: &ModelSpec| {
             if !seen.insert(spec.key.clone()) {
                 return;
@@ -2454,7 +2643,7 @@ impl ModelCatalog {
                 fallback: Vec::new(),
                 pricing: spec.pricing,
             };
-            if let Ok(rt) = self.runtime(&candidate)
+            if let Ok(rt) = self.runtime_with_auth(&candidate, auth_snapshot.as_ref())
                 && has_usable_credentials(&rt, spec)
             {
                 out.push(rt);
@@ -2795,10 +2984,27 @@ impl Config {
         Self::load_for_env(opts, wanted, None)
     }
 
+    pub fn load_with_trust(
+        opts: Options,
+        wanted: Option<CatalogUse<'_>>,
+        trust: ProjectTrust,
+    ) -> Result<Self> {
+        Self::load_inner(opts, wanted, None, Some(trust))
+    }
+
     pub fn load_for_env(
         opts: Options,
         wanted: Option<CatalogUse<'_>>,
         env_override: Option<&ConfigEnv>,
+    ) -> Result<Self> {
+        Self::load_inner(opts, wanted, env_override, None)
+    }
+
+    fn load_inner(
+        opts: Options,
+        wanted: Option<CatalogUse<'_>>,
+        env_override: Option<&ConfigEnv>,
+        precomputed_trust: Option<ProjectTrust>,
     ) -> Result<Self> {
         let mut fields = Vec::new();
         let mut add = |key: &str, value: String, source: &str| {
@@ -2850,7 +3056,10 @@ impl Config {
             }
         };
         add("state_dir", state_dir.display().to_string(), source);
-        let trust = ProjectTrust::resolve(workspace.clone(), state_dir.clone())?;
+        let trust = match precomputed_trust {
+            Some(trust) => trust,
+            None => ProjectTrust::resolve(workspace.clone(), state_dir.clone())?,
+        };
         add("project.trust", trust.status.as_str().into(), "trust state");
         let project_enabled = trust.status.is_trusted();
         add(
@@ -2868,6 +3077,7 @@ impl Config {
             }
         };
         validate_log(&g.log, &path)?;
+        validate_tui(&g.tui, &path)?;
         let (
             praxis_file_level,
             praxis_log,
@@ -3303,7 +3513,7 @@ impl Config {
         }
         let project = project_config(&trust.root);
         let local = project.display().to_string();
-        let p: Project = match read(&project, true).and_then(|table| decode(&table, &project)) {
+        let p: Project = match read_typed(&project, true) {
             Ok(project) => project,
             Err(_) if !project_enabled => Project::default(),
             Err(error) => return Err(error),
@@ -3396,6 +3606,7 @@ impl Config {
             project_trusted: project_enabled,
             agents: g.agents,
             log,
+            tui: g.tui,
             hooks,
             fields,
         })

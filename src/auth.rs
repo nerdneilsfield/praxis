@@ -191,6 +191,74 @@ struct StoredCredential {
     account_id: Option<String>,
 }
 
+/// One-shot read of `auth.json` and `active-accounts.json` to avoid repeated
+/// disk reads when checking multiple candidate providers.
+#[cfg(feature = "local")]
+pub(crate) struct AuthSnapshot {
+    data: Map<String, Value>,
+    active: Map<String, Value>,
+}
+
+#[cfg(feature = "local")]
+impl AuthSnapshot {
+    fn active_account(&self, provider: &str) -> Result<Option<String>> {
+        let provider = validate_provider_id(provider)?;
+        active_account_from(&self.active, provider)
+    }
+
+    pub(crate) fn has_saved_provider(&self, provider: &str) -> Result<bool> {
+        let provider = validate_provider_id(provider)?;
+        Ok(self
+            .data
+            .keys()
+            .any(|key| split_account_key(key).0 == provider))
+    }
+
+    pub(crate) fn api_key(&self, provider: &str) -> Result<Option<String>> {
+        let active = self.active_account(provider)?;
+        let key_name = account_key(provider, active.as_deref())?;
+        let Some(value) = self.data.get(&key_name) else {
+            return Ok(None);
+        };
+        if value["type"] != "api_key" {
+            return Err(format!("{provider} has an OAuth credential, not an API key").into());
+        }
+        let key = value["key"]
+            .as_str()
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| format!("invalid {provider} API key in auth.json"))?;
+        Ok(Some(key.to_owned()))
+    }
+
+    pub(crate) fn ordered_accounts(&self, provider: &str) -> Result<Vec<Option<String>>> {
+        let provider = validate_provider_id(provider)?;
+        let active = self.active_account(provider)?;
+        let mut accounts = Vec::new();
+        for (key, value) in &self.data {
+            let (key_provider, name) = split_account_key(key);
+            if key_provider != provider {
+                continue;
+            }
+            if matches!(
+                credential_status(provider, Some(value.clone()))?,
+                Status::LoggedIn { .. }
+            ) {
+                accounts.push(name.map(str::to_owned));
+            }
+        }
+        accounts.sort();
+        if let Some(pos) = accounts
+            .iter()
+            .position(|entry| entry.as_deref() == active.as_deref())
+            && pos > 0
+        {
+            let active_entry = accounts.remove(pos);
+            accounts.insert(0, active_entry);
+        }
+        Ok(accounts)
+    }
+}
+
 /// Owns the private Pi-format `auth.json` and global `active-accounts.json` next to `config.toml`.
 #[cfg(feature = "local")]
 #[derive(Clone)]
@@ -215,6 +283,13 @@ impl AuthStore {
     pub fn with_stdin_paste(mut self) -> Self {
         self.paste_stdin = true;
         self
+    }
+
+    pub(crate) fn snapshot(&self) -> Result<AuthSnapshot> {
+        Ok(AuthSnapshot {
+            data: self.read_map()?,
+            active: self.read_active_map()?,
+        })
     }
 
     pub(crate) fn path_key(&self) -> String {
@@ -252,7 +327,7 @@ impl AuthStore {
             )
         })?;
         if provider == "zcode" {
-            return zcode::credentials(&account_http()?, &current).await;
+            return zcode::credentials(&account_http()?, &current, force_refresh).await;
         }
         if force_refresh || current.expires <= now_ms() + REFRESH_MARGIN_MS {
             current = self.refresh(provider, &current).await.map_err(|error| {
@@ -903,11 +978,17 @@ fn oauth_credential(provider: &str, value: Value) -> Result<StoredCredential> {
 }
 
 #[cfg(feature = "local")]
-fn account_http() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+static ACCOUNT_HTTP: LazyLock<std::result::Result<reqwest::Client, String>> = LazyLock::new(|| {
+    reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(AUTH_HTTP_TIMEOUT)
-        .build()?)
+        .build()
+        .map_err(|error| error.to_string())
+});
+
+#[cfg(feature = "local")]
+fn account_http() -> Result<reqwest::Client> {
+    ACCOUNT_HTTP.clone().map_err(Into::into)
 }
 
 #[cfg(feature = "local")]

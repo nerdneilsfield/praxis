@@ -225,8 +225,76 @@ pub(crate) fn command(
 /// files inside the workspace say where to look, and the model can write
 /// them; a `.git` file of its own fails one of the two, so it cannot make
 /// another directory writable.
+fn probe_linked_common_dir(workspace: &Path) -> std::result::Result<Option<PathBuf>, ()> {
+    use std::path::Component;
+    if env::var_os("GIT_DIR").is_some() || env::var_os("GIT_WORK_TREE").is_some() {
+        return Err(());
+    }
+    for dir in workspace.ancestors() {
+        let dot_git = dir.join(".git");
+        let meta = match std::fs::symlink_metadata(&dot_git) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(()),
+        };
+        if meta.is_dir() {
+            return Ok(None);
+        }
+        if !meta.is_file() {
+            return Err(());
+        }
+        let text = std::fs::read_to_string(&dot_git).map_err(|_| ())?;
+        let target = text
+            .lines()
+            .next()
+            .and_then(|line| line.strip_prefix("gitdir:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(())?;
+        let git_dir = Path::new(target);
+        let git_dir = if git_dir.is_absolute() {
+            git_dir.to_owned()
+        } else {
+            dir.join(git_dir)
+        }
+        .canonicalize()
+        .map_err(|_| ())?;
+        let common_raw = std::fs::read_to_string(git_dir.join("commondir")).map_err(|_| ())?;
+        let common_raw = common_raw.trim();
+        if common_raw.is_empty() {
+            return Err(());
+        }
+        let common = Path::new(common_raw);
+        let common = if common.is_absolute() {
+            common.to_owned()
+        } else {
+            git_dir.join(common)
+        }
+        .canonicalize()
+        .map_err(|_| ())?;
+        let mut inside = git_dir
+            .strip_prefix(common.join("worktrees"))
+            .map_err(|_| ())?
+            .components();
+        if !matches!(
+            (inside.next(), inside.next()),
+            (Some(Component::Normal(_)), None)
+        ) {
+            return Err(());
+        }
+        let listed = std::fs::read_to_string(git_dir.join("gitdir")).map_err(|_| ())?;
+        let listed = Path::new(listed.trim()).canonicalize().map_err(|_| ())?;
+        let expected = dot_git.canonicalize().map_err(|_| ())?;
+        return Ok((listed == expected).then_some(common));
+    }
+    Ok(None)
+}
+
 fn linked_common_dir(workspace: &Path) -> Option<PathBuf> {
     use std::path::Component;
+    if let Ok(found) = probe_linked_common_dir(workspace) {
+        return found;
+    }
     let output = Command::new("git")
         .current_dir(workspace)
         .args([

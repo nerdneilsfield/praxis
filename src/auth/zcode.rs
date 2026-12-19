@@ -2,11 +2,24 @@ use super::{Credentials, Result, StoredCredential};
 use reqwest::{Client, RequestBuilder, StatusCode};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
 
 const ZCODE_BASE_URL: &str = "https://zcode.z.ai/api/v1";
 const ZAI_BASE_URL: &str = "https://api.z.ai";
 const OAUTH_TIMEOUT_CODE: i64 = 3004;
+const PROJECT_TOKEN_TTL: Duration = Duration::from_secs(10 * 60);
+
+struct CachedProjectToken {
+    token: String,
+    expires_at: Instant,
+}
+
+static PROJECT_TOKENS: LazyLock<Mutex<HashMap<(&'static str, String), CachedProjectToken>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Deserialize)]
 struct Envelope<T> {
@@ -96,9 +109,38 @@ pub(super) async fn login(http: &Client, show: &(dyn Fn(&str) + Sync)) -> Result
     })
 }
 
-pub(super) async fn credentials(http: &Client, current: &StoredCredential) -> Result<Credentials> {
+pub(super) async fn credentials(
+    http: &Client,
+    current: &StoredCredential,
+    force_refresh: bool,
+) -> Result<Credentials> {
+    let key = (ZAI_BASE_URL, current.access.clone());
+    if let Ok(mut cache) = PROJECT_TOKENS.lock() {
+        if force_refresh {
+            cache.remove(&key);
+        } else if let Some(entry) = cache.get(&key)
+            && entry.expires_at > Instant::now()
+        {
+            return Ok(Credentials {
+                access_token: entry.token.clone(),
+                account_id: None,
+            });
+        }
+    }
+    let token = project_token(http, &current.access).await?;
+    if let Ok(mut cache) = PROJECT_TOKENS.lock() {
+        let now = Instant::now();
+        cache.retain(|_, entry| entry.expires_at > now);
+        cache.insert(
+            key,
+            CachedProjectToken {
+                token: token.clone(),
+                expires_at: now + PROJECT_TOKEN_TTL,
+            },
+        );
+    }
     Ok(Credentials {
-        access_token: project_token(http, &current.access).await?,
+        access_token: token,
         account_id: None,
     })
 }

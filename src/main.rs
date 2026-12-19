@@ -882,7 +882,7 @@ fn options(global: &Global, start: Option<&Start>) -> Options {
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime> {
-    Ok(tokio::runtime::Builder::new_multi_thread()
+    Ok(tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?)
 }
@@ -1316,7 +1316,7 @@ fn cli() -> Result<ExitCode> {
             images: tui.images,
             max_width: tui.max_width,
         };
-        praxis::tui::run_open(target, worker_cfg, client, open_path, *preview)?;
+        praxis::tui::run_open(target, worker_cfg, tui.density, client, open_path, *preview)?;
         return Ok(ExitCode::SUCCESS);
     }
     let Some(action) = action else {
@@ -1326,9 +1326,9 @@ fn cli() -> Result<ExitCode> {
         #[cfg(feature = "local")]
         if !target.is_remote() && start.session.is_none() && !start.last {
             let opts = options(&global, Some(&start));
-            prepare_trust_local(&opts)?;
-            let config = Config::load(opts)?;
-            let tui = praxis::config::Tui::load(global.config.as_deref())?;
+            let trust = prepare_trust_local(&opts)?;
+            let config = Config::load_with_trust(opts, None, trust)?;
+            let tui = config.tui;
             let worker_cfg = WorkerConfig {
                 workspace: config.workspace.clone(),
                 tabs_dir: (!inline).then(|| config.state_dir.join("tui-tabs")),
@@ -1353,7 +1353,7 @@ fn cli() -> Result<ExitCode> {
                 .config_explicit
                 .then(|| worker_cfg.config_path.clone());
             let resume_state = global.state_dir.as_deref().map(absolutize).transpose()?;
-            let (session_id, busy) = run_tui(target, worker_cfg, None, None, prompt)?;
+            let (session_id, busy) = run_tui(target, worker_cfg, tui.density, None, None, prompt)?;
             let cmd = session_id.as_deref().and_then(|id| {
                 resume_command(
                     if cfg!(feature = "local") {
@@ -1530,7 +1530,14 @@ fn cli() -> Result<ExitCode> {
             images: tui.images,
             max_width: tui.max_width,
         };
-        let (session_id, busy) = run_tui(target, worker_cfg, Some(client), session, prompt)?;
+        let (session_id, busy) = run_tui(
+            target,
+            worker_cfg,
+            tui.density,
+            Some(client),
+            session,
+            prompt,
+        )?;
         let cmd = session_id.as_deref().and_then(|id| {
             resume_command(
                 if cfg!(feature = "local") {
@@ -2040,8 +2047,8 @@ fn exec_command(global: &Global, target: &RpcTarget, args: Exec) -> Result<ExitC
         #[cfg(feature = "local")]
         {
             let opts = options(global, Some(&args.start));
-            prepare_trust_local(&opts)?;
-            let config = Config::load_for(opts, Some(CatalogUse::Turn))?;
+            let trust = prepare_trust_local(&opts)?;
+            let config = Config::load_with_trust(opts, Some(CatalogUse::Turn), trust)?;
             let session = local_continued_session(&config, &args.start)?;
             exec::foreground(
                 &config,

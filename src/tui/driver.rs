@@ -270,6 +270,7 @@ struct Driver {
     tab_subs: HashMap<u64, (String, AbortHandle)>,
     btw_tasks: HashMap<u64, BtwTask>,
     tabs_restored: bool,
+    tabs_path: Option<PathBuf>,
     inbox_tx: UnboundedSender<InboxWork>,
     term: Term<BufWriter<Stdout>>,
     alt: Option<ratatui::Terminal<CrosstermBackend<Stdout>>>,
@@ -488,28 +489,39 @@ pub fn quick_resume_command(
 pub fn run(
     target: RpcTarget,
     cfg: WorkerConfig,
+    density: crate::config::Density,
     client: Option<Arc<RpcClient>>,
     session: Option<String>,
     first_message: Option<String>,
 ) -> Result<(Option<String>, bool)> {
-    run_inner(target, cfg, client, session, first_message, None)
+    run_inner(target, cfg, density, client, session, first_message, None)
 }
 
 /// Run the standalone file workbench without attaching or creating any session.
 pub fn run_open(
     target: RpcTarget,
     cfg: WorkerConfig,
+    density: crate::config::Density,
     client: Arc<RpcClient>,
     path: String,
     preview: bool,
 ) -> Result<()> {
-    let _ = run_inner(target, cfg, Some(client), None, None, Some((path, preview)))?;
+    let _ = run_inner(
+        target,
+        cfg,
+        density,
+        Some(client),
+        None,
+        None,
+        Some((path, preview)),
+    )?;
     Ok(())
 }
 
 fn run_inner(
     target: RpcTarget,
     cfg: WorkerConfig,
+    density: crate::config::Density,
     client: Option<Arc<RpcClient>>,
     session: Option<String>,
     first_message: Option<String>,
@@ -543,7 +555,9 @@ fn run_inner(
     let model = cfg.model.clone();
     let effort = cfg.effort.clone();
     let mut app = App::new(cfg, model, effort);
+    app.density = density;
     app.standalone = standalone;
+    let tabs_path = tabs_path(&app.cfg);
     if !standalone {
         app.sync_sessions(&initial_sessions, true);
     }
@@ -554,7 +568,7 @@ fn run_inner(
         hook(info);
     }));
     theme::init(app.cfg.theme);
-    let (width, height, top) = setup()?;
+    let (width, height, top) = setup(!app.cfg.fullscreen)?;
     if app.cfg.fullscreen {
         app.pictures.detect(app.cfg.images);
     }
@@ -607,6 +621,7 @@ fn run_inner(
         tab_subs: HashMap::new(),
         btw_tasks: HashMap::new(),
         tabs_restored,
+        tabs_path,
         inbox_tx,
         term: Term::new(
             BufWriter::with_capacity(1 << 16, io::stdout()),
@@ -679,15 +694,20 @@ static ALT: AtomicBool = AtomicBool::new(false);
 /// Raw mode, bracketed paste and, where the terminal has it, the keyboard
 /// protocol that tells Shift+Enter from Enter. Returns the size and the row
 /// the cursor is on.
-fn setup() -> Result<(u16, u16, u16)> {
+fn setup(query_cursor: bool) -> Result<(u16, u16, u16)> {
     enable_raw_mode()?;
     let (width, height) = crossterm::terminal::size()?;
-    let (column, mut row) = crossterm::cursor::position().unwrap_or((0, 0));
     let mut out = io::stdout();
-    if column > 0 {
-        write!(out, "\r\n")?;
-        row = (row + 1).min(height.saturating_sub(1));
-    }
+    let row = if query_cursor {
+        let (column, mut row) = crossterm::cursor::position().unwrap_or((0, 0));
+        if column > 0 {
+            write!(out, "\r\n")?;
+            row = (row + 1).min(height.saturating_sub(1));
+        }
+        row
+    } else {
+        0
+    };
     let kitty = supports_keyboard_enhancement().unwrap_or(false);
     execute!(out, EnableBracketedPaste, Hide)?;
     if kitty {
@@ -877,7 +897,7 @@ impl Driver {
         restore();
         signal_hook::low_level::raise(signal_hook::consts::SIGTSTP)?;
         // fg resumes here. The shell may have scrolled or resized the terminal.
-        let (width, height, top) = setup()?;
+        let (width, height, top) = setup(!self.app.cfg.fullscreen)?;
         self.term = Term::new(
             BufWriter::with_capacity(1 << 16, io::stdout()),
             Size::new(width, height),
@@ -920,7 +940,7 @@ impl Driver {
                 .raw_arg(command)
                 .status()
         };
-        setup()?;
+        setup(false)?;
         // The scrollback stays; only the live area is painted again.
         self.term.invalidate()?;
         self.dirty = true;
@@ -1075,7 +1095,7 @@ impl Driver {
                     self.tabs_restored = true;
                     let known: HashSet<String> =
                         sessions.iter().map(|s| s.session_id.clone()).collect();
-                    let saved = load_tabs(&self.app.cfg);
+                    let saved = load_tabs(self.tabs_path.as_deref());
                     for id in saved.sessions {
                         if known.contains(&id) {
                             self.open(Some(id));
@@ -3288,7 +3308,7 @@ impl Driver {
         first_message: Option<String>,
         known: &HashSet<String>,
     ) {
-        let saved = load_tabs(&self.app.cfg);
+        let saved = load_tabs(self.tabs_path.as_deref());
         for id in saved.sessions {
             if known.contains(&id) {
                 self.open(Some(id));
@@ -3316,7 +3336,7 @@ impl Driver {
 
     fn save_tabs(&mut self) {
         self.app.tabs_changed = false;
-        let Some(path) = tabs_path(&self.app.cfg) else {
+        let Some(path) = self.tabs_path.clone() else {
             return;
         };
         let (sessions, active) = self.app.open_sessions();
@@ -4757,9 +4777,8 @@ fn tabs_path(cfg: &WorkerConfig) -> Option<PathBuf> {
     Some(dir.join(format!("{}.json", &hash[..16])))
 }
 
-fn load_tabs(cfg: &WorkerConfig) -> SavedTabs {
-    tabs_path(cfg)
-        .and_then(|path| std::fs::read(path).ok())
+fn load_tabs(path: Option<&Path>) -> SavedTabs {
+    path.and_then(|path| std::fs::read(path).ok())
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
 }

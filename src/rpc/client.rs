@@ -471,24 +471,26 @@ pub async fn ensure_local(
 }
 
 #[cfg(feature = "local")]
-pub async fn start_fresh_local(
+async fn start_fresh_local_client(
     state: &Path,
     config: Option<&Path>,
-) -> SendResult<DaemonStatusResult> {
+    client_name: &str,
+) -> SendResult<RpcClient> {
     let mut child = daemon::spawn_background(state, config).map_err(|e| e.to_string())?;
     let sock = daemon::socket_path(state);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut delay = Duration::from_millis(5);
     loop {
-        if let Some(status) = status_local(state).await? {
-            return if status.build_match {
-                Ok(status)
-            } else {
-                Err(format!(
-                    "daemon pid {} started with version {}",
-                    status.pid, status.version
-                )
-                .into())
-            };
+        if let Some(client) = try_connect_local(state, client_name).await? {
+            if client.initialize_info().build_match {
+                return Ok(client);
+            }
+            let status = client.daemon_status().await?;
+            return Err(format!(
+                "daemon pid {} started with version {}",
+                status.pid, status.version
+            )
+            .into());
         }
         if let Some(exit) = child.try_wait()? {
             let stderr_path = state.join("daemon.stderr");
@@ -503,8 +505,18 @@ pub async fn start_fresh_local(
         if tokio::time::Instant::now() >= deadline {
             return Err(format!("daemon did not accept connections on {}", sock.display()).into());
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_millis(20));
     }
+}
+
+#[cfg(feature = "local")]
+pub async fn start_fresh_local(
+    state: &Path,
+    config: Option<&Path>,
+) -> SendResult<DaemonStatusResult> {
+    let client = start_fresh_local_client(state, config, "praxis").await?;
+    Ok(client.daemon_status().await?)
 }
 
 #[cfg(feature = "local")]
@@ -558,8 +570,9 @@ async fn connect_local_rpc(
         return Ok(None);
     }
     tracing::debug!(state_dir = %state.display(), "starting local daemon");
-    start_fresh_local(state, config).await?;
-    try_connect_local(state, client_name).await
+    Ok(Some(
+        start_fresh_local_client(state, config, client_name).await?,
+    ))
 }
 
 pub fn rpc_error_code(err: &RpcClientError) -> Option<String> {

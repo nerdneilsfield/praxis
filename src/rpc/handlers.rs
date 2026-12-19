@@ -953,17 +953,18 @@ pub(super) fn sessions_list(
         ));
     };
 
-    if params.config.is_some() {
-        let _ = build_options(
-            svc,
-            params.origin.as_ref(),
-            None,
-            params.config.as_deref(),
-            None,
-            None,
-            None,
-        )?;
-    }
+    let opts = build_options(
+        svc,
+        params.origin.as_ref(),
+        None,
+        params.config.as_deref(),
+        None,
+        None,
+        None,
+    )?;
+    // Validate the TOML config file without loading the full model catalog.
+    config::Tui::load(opts.config.as_deref())
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
 
     let admitted_filter = if params.workspace.is_none() {
         admitted_workspaces.as_deref()
