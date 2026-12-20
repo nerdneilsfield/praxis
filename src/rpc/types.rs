@@ -2444,3 +2444,71 @@ pub struct WebCrawlParams {
     #[serde(default)]
     pub origin: Option<Origin>,
 }
+
+/// Output format for `session/handoff`.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum HandoffFormat {
+    #[default]
+    Prompt,
+    Bundle,
+}
+
+impl HandoffFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Prompt => "prompt",
+            Self::Bundle => "bundle",
+        }
+    }
+}
+
+/// Parameters for `session/handoff`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionHandoffParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub through_seq: Option<i64>,
+    #[serde(default)]
+    pub before: Option<i64>,
+    #[serde(default)]
+    pub after: Option<i64>,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub format: Option<HandoffFormat>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Parameters for `session/handoffRead`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionHandoffReadParams {
+    pub handoff_id: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Immutable agent handoff returned by `session/handoff` and `session/handoffRead`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct HandoffResult {
+    pub handoff_id: String,
+    pub session_id: String,
+    pub workspace: String,
+    pub workspace_label: String,
+    pub through_seq: i64,
+    pub before: i64,
+    pub after: i64,
+    pub format: HandoffFormat,
+    pub history_command: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub artifacts: Vec<ArtifactInfo>,
+    pub created_at: i64,
+}

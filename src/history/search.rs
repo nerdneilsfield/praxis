@@ -635,7 +635,7 @@ mod tests {
         let db = connect(state)?;
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-            21
+            crate::history::SCHEMA_VERSION
         );
         let hits = run_search(
             state,
@@ -832,7 +832,7 @@ mod tests {
         let db = connect(state)?;
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-            21
+            crate::history::SCHEMA_VERSION
         );
         let fts_count: i64 = db.query_row("SELECT count(*) FROM events_fts", [], |r| r.get(0))?;
         assert_eq!(fts_count, 1999);

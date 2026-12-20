@@ -9203,3 +9203,361 @@ allow = ["read"]
     let _ = http_thread.join();
     Ok(())
 }
+
+#[tokio::test]
+async fn session_handoff_creates_reads_enforces_boundaries_and_archives_files() -> Result<()> {
+    use base64::Engine as _;
+    use praxis::rpc::types::{
+        ArtifactReadResult, ArtifactsReadParams, HandoffFormat, HandoffResult,
+        SessionHandoffParams, SessionHandoffReadParams, SessionHistoryAroundParams,
+        SessionHistoryAroundResult,
+    };
+
+    let schema = praxis::rpc::schema::document();
+    assert!(schema["methods"]["session/handoff"].is_object());
+    assert!(schema["methods"]["session/handoffRead"].is_object());
+
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let extra = r#"
+[[remote]]
+channel = "feishu"
+user = "reader"
+allow = ["read"]
+
+[[remote]]
+channel = "feishu"
+user = "messenger"
+allow = ["message"]
+
+[[remote]]
+channel = "feishu"
+user = "both"
+allow = ["read", "message"]
+"#;
+    let (trusted_ws, state, config_path, _guard) =
+        setup_gateway_daemon_with(&root.path, &gateway.base_url(), extra)?;
+    let untrusted_ws = root.path.join("untrusted_ws");
+    let outside_file = root.path.join("secret.txt");
+    fs::create_dir_all(&untrusted_ws)?;
+    fs::write(&outside_file, "outside secret\n")?;
+    fs::write(trusted_ws.join("notes.md"), "# Handoff Note\nhello world\n")?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside_file, trusted_ws.join("escape.txt"))?;
+        let fifo = trusted_ws.join("blocked.fifo");
+        let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed");
+    }
+    let big_file = trusted_ws.join("too_big.bin");
+    fs::write(&big_file, vec![b'a'; MAX_FILE_RPC_BYTES + 1])?;
+
+    praxis::config::set_project_trust(&state, &trusted_ws, true)?;
+
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-rpc-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+
+    let turn: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: trusted_ws.display().to_string(),
+                turn: TurnOp::Message("please check notes.md and continue".into()),
+                session_id: None,
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(config_path.display().to_string()),
+                client_msg_id: None,
+                origin: None,
+                images: Vec::new(),
+            },
+        )
+        .await?;
+    let mut sub = client.subscribe_session(&turn.session_id, 0).await?;
+    gateway.next_request().await?;
+    gateway.respond(final_answer("checked notes.md, ready to hand off"))?;
+    wait_turn_finished(&mut sub, &turn.turn_id).await?;
+
+    let untrusted_sess: SessionCreateResult = client
+        .request(
+            "session/create",
+            SessionCreateParams {
+                workspace: untrusted_ws.display().to_string(),
+                model: None,
+                effort: None,
+                base_url: None,
+                config: None,
+                origin: None,
+            },
+        )
+        .await?;
+
+    let reader = Origin {
+        channel: "feishu".into(),
+        user: "reader".into(),
+    };
+    let messenger = Origin {
+        channel: "feishu".into(),
+        user: "messenger".into(),
+    };
+    let both = Origin {
+        channel: "feishu".into(),
+        user: "both".into(),
+    };
+
+    // 1. Create requires BOTH Read and Message permissions.
+    for lacking in [&reader, &messenger] {
+        let err = client
+            .request::<_, HandoffResult>(
+                "session/handoff",
+                SessionHandoffParams {
+                    session_id: turn.session_id.clone(),
+                    through_seq: None,
+                    before: None,
+                    after: None,
+                    files: Vec::new(),
+                    format: Some(HandoffFormat::Prompt),
+                    note: None,
+                    origin: Some(lacking.clone()),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            praxis::rpc::client::rpc_error_code(&err).as_deref(),
+            Some("denied"),
+            "origin {:?} should be denied",
+            lacking
+        );
+    }
+
+    // 2. Untrusted workspace is denied.
+    let err = client
+        .request::<_, HandoffResult>(
+            "session/handoff",
+            SessionHandoffParams {
+                session_id: untrusted_sess.session_id.clone(),
+                through_seq: None,
+                before: None,
+                after: None,
+                files: Vec::new(),
+                format: None,
+                note: None,
+                origin: Some(both.clone()),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        praxis::rpc::client::rpc_error_code(&err).as_deref(),
+        Some("denied")
+    );
+
+    // 3. deny_unknown_fields rejects extra config/base_url fields.
+    let err = client
+        .request::<_, Value>(
+            "session/handoff",
+            json!({
+                "session_id": turn.session_id,
+                "config": "/tmp/evil.toml",
+                "origin": {"channel": "feishu", "user": "both"}
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("unknown field") || err.to_string().contains("-32602"),
+        "{err}"
+    );
+
+    // 4. Prompt-only handoff produces 0 artifacts, contains no host absolute path, and anchored history works.
+    let first: HandoffResult = client
+        .request(
+            "session/handoff",
+            SessionHandoffParams {
+                session_id: turn.session_id.clone(),
+                through_seq: None,
+                before: Some(5),
+                after: Some(3),
+                files: Vec::new(),
+                format: Some(HandoffFormat::Prompt),
+                note: Some(format!("see {} for details", trusted_ws.display())),
+                origin: Some(both.clone()),
+            },
+        )
+        .await?;
+    assert_eq!(first.format, HandoffFormat::Prompt);
+    assert!(first.artifacts.is_empty());
+    assert!(first.through_seq > 0);
+    assert!(!first.prompt.contains(&trusted_ws.display().to_string()));
+    assert!(!first.prompt.contains("python"));
+    assert!(
+        first
+            .prompt
+            .contains(&format!("praxis handoff show {} --json", first.handoff_id))
+    );
+    assert!(first.prompt.contains(&first.history_command));
+    assert!(first.prompt.contains("praxis skill praxis-handoff"));
+    assert!(first.prompt.contains("checked notes.md, ready to hand off"));
+
+    let around: SessionHistoryAroundResult = client
+        .request(
+            "session/historyAround",
+            SessionHistoryAroundParams {
+                session_id: first.session_id.clone(),
+                seq: first.through_seq,
+                before: Some(first.before),
+                after: Some(first.after),
+                origin: Some(reader.clone()),
+            },
+        )
+        .await?;
+    assert!(!around.events.is_empty());
+
+    // 5. Bundle handoff snapshots workspace file into artifacts readable via artifacts/read,
+    //    and does NOT overwrite the first handoff!
+    let second: HandoffResult = client
+        .request(
+            "session/handoff",
+            SessionHandoffParams {
+                session_id: turn.session_id.clone(),
+                through_seq: Some(first.through_seq),
+                before: Some(10),
+                after: Some(10),
+                files: vec!["notes.md".into()],
+                format: Some(HandoffFormat::Bundle),
+                note: None,
+                origin: Some(both.clone()),
+            },
+        )
+        .await?;
+    assert_ne!(first.handoff_id, second.handoff_id);
+    assert_eq!(second.format, HandoffFormat::Bundle);
+    assert_eq!(second.artifacts.len(), 1);
+    assert_eq!(second.artifacts[0].name.as_deref(), Some("notes.md"));
+    assert!(
+        second
+            .prompt
+            .contains(&format!("praxis artifacts read {}", second.artifacts[0].id))
+    );
+
+    let art_chunk: ArtifactReadResult = client
+        .request(
+            "artifacts/read",
+            ArtifactsReadParams {
+                session_id: Some(turn.session_id.clone()),
+                reference: second.artifacts[0].id.clone(),
+                offset: 0,
+                limit: Some(4096),
+                caller: None,
+                origin: Some(reader.clone()),
+            },
+        )
+        .await?;
+    let decoded =
+        String::from_utf8(base64::engine::general_purpose::STANDARD.decode(&art_chunk.data)?)?;
+    assert_eq!(decoded, "# Handoff Note\nhello world\n");
+
+    // 6. Both handoffs remain independently readable by Read-only origin; cross-session scope returns not_found.
+    let read1: HandoffResult = client
+        .request(
+            "session/handoffRead",
+            SessionHandoffReadParams {
+                handoff_id: first.handoff_id.clone(),
+                session_id: Some(turn.session_id.clone()),
+                origin: Some(reader.clone()),
+            },
+        )
+        .await?;
+    assert_eq!(read1.prompt, first.prompt);
+    assert!(read1.artifacts.is_empty());
+
+    let read2: HandoffResult = client
+        .request(
+            "session/handoffRead",
+            SessionHandoffReadParams {
+                handoff_id: second.handoff_id.clone(),
+                session_id: None,
+                origin: Some(reader.clone()),
+            },
+        )
+        .await?;
+    assert_eq!(read2.artifacts.len(), 1);
+    assert_eq!(read2.artifacts[0].id, second.artifacts[0].id);
+
+    let wrong_sess = client
+        .request::<_, HandoffResult>(
+            "session/handoffRead",
+            SessionHandoffReadParams {
+                handoff_id: first.handoff_id.clone(),
+                session_id: Some(untrusted_sess.session_id.clone()),
+                origin: Some(reader.clone()),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        praxis::rpc::client::rpc_error_code(&wrong_sess).as_deref(),
+        Some("not_found")
+    );
+
+    // 7. File security boundaries: absolute path, .., symlink escape, FIFO, oversized, and prompt+files all rejected.
+    for (path, expected) in [
+        ("/etc/passwd", "denied"),
+        ("../secret.txt", "denied"),
+        ("escape.txt", "denied"),
+        ("blocked.fifo", "invalid"),
+        ("too_big.bin", "limit"),
+    ] {
+        let err = client
+            .request::<_, HandoffResult>(
+                "session/handoff",
+                SessionHandoffParams {
+                    session_id: turn.session_id.clone(),
+                    through_seq: None,
+                    before: None,
+                    after: None,
+                    files: vec![path.into()],
+                    format: Some(HandoffFormat::Bundle),
+                    note: None,
+                    origin: Some(both.clone()),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            praxis::rpc::client::rpc_error_code(&err).as_deref(),
+            Some(expected),
+            "path={path} err={err}"
+        );
+    }
+
+    let prompt_with_files = client
+        .request::<_, HandoffResult>(
+            "session/handoff",
+            SessionHandoffParams {
+                session_id: turn.session_id.clone(),
+                through_seq: None,
+                before: None,
+                after: None,
+                files: vec!["notes.md".into()],
+                format: Some(HandoffFormat::Prompt),
+                note: None,
+                origin: Some(both),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        praxis::rpc::client::rpc_error_code(&prompt_with_files).as_deref(),
+        Some("invalid")
+    );
+    Ok(())
+}

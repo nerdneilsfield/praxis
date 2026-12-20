@@ -677,6 +677,18 @@ pub fn document() -> Value {
     add("session/webSearches", p, r);
 
     let p = generator
+        .subschema_for::<types::SessionHandoffParams>()
+        .to_value();
+    let r = generator.subschema_for::<types::HandoffResult>().to_value();
+    add("session/handoff", p, r);
+
+    let p = generator
+        .subschema_for::<types::SessionHandoffReadParams>()
+        .to_value();
+    let r = generator.subschema_for::<types::HandoffResult>().to_value();
+    add("session/handoffRead", p, r);
+
+    let p = generator
         .subschema_for::<types::WebSearchParams>()
         .to_value();
     let r = generator

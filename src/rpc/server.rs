@@ -287,6 +287,12 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
         "session/webSearches",
         handlers::session_web_searches,
     );
+    register_blocking(&mut module, "session/handoff", handlers::session_handoff);
+    register_blocking(
+        &mut module,
+        "session/handoffRead",
+        handlers::session_handoff_read,
+    );
     register_blocking(&mut module, "web/search", handlers::web_search);
     register_blocking(&mut module, "web/fetch", handlers::web_fetch);
     register_blocking(&mut module, "web/scrape", handlers::web_scrape);

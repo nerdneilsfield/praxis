@@ -185,7 +185,7 @@ pub(crate) struct History {
 /// Serializes SQLite schema creation/migration inside this process.
 static MIGRATE: Mutex<()> = Mutex::new(());
 
-const SCHEMA_VERSION: i64 = 21;
+const SCHEMA_VERSION: i64 = 22;
 const MAX_POOLED_DBS: usize = 16;
 const MAX_IDLE_PER_DB: usize = 8;
 const MAX_MIGRATED_KEYS: usize = 128;
@@ -377,7 +377,7 @@ fn backfill_projects(db: &Connection) -> Result<()> {
 }
 
 /// Schema steps in order: the first creates version 3, each later one adds one.
-const MIGRATIONS: [&str; 19] = [
+const MIGRATIONS: [&str; 20] = [
     include_str!("../migrations/001.sql"),
     include_str!("../migrations/002.sql"),
     include_str!("../migrations/003.sql"),
@@ -397,6 +397,7 @@ const MIGRATIONS: [&str; 19] = [
     include_str!("../migrations/017.sql"),
     include_str!("../migrations/018.sql"),
     include_str!("../migrations/019.sql"),
+    include_str!("../migrations/020.sql"),
 ];
 
 fn open_configured(db_path: &Path) -> Result<Connection> {
@@ -422,7 +423,7 @@ fn ensure_migrated(db: &mut Connection) -> Result<()> {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let step = match tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
                 0 => 0,
-                v @ 3..=20 => v - 2,
+                v @ 3..=21 => v - 2,
                 SCHEMA_VERSION => break,
                 v => return Err(format!("unsupported history schema {v}").into()),
             };
@@ -3668,6 +3669,8 @@ impl History {
         self.db
             .execute("DELETE FROM snapshots WHERE session_id=?1", [&self.session])?;
         self.db
+            .execute("DELETE FROM handoffs WHERE session_id=?1", [&self.session])?;
+        self.db
             .execute("DELETE FROM sessions WHERE id=?1", [&self.session])?;
         Ok(())
     }
@@ -4908,6 +4911,176 @@ impl History {
             created_at: Some(created_at),
         })
     }
+
+    /// Compact summary up to `through_seq` used to build a handoff prompt without dumping full history.
+    pub(crate) fn handoff_summary(&self, through_seq: i64) -> Result<HandoffContextSummary> {
+        let name: Option<String> = self
+            .db
+            .query_row(
+                "SELECT name FROM sessions WHERE id=?1",
+                [&self.session],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let goal_events = query_events(
+            &self.db,
+            "SELECT rowid,seq,turn_id,kind,payload,at FROM events \
+             WHERE session_id=?1 AND seq<=?2 AND kind IN ('goal_set','goal_done','goal_cleared') \
+             ORDER BY seq",
+            params![&self.session, through_seq],
+        )?;
+        let mut goal_text: Option<String> = None;
+        let mut goal_done = false;
+        let mut goal_set_seq: i64 = 0;
+        for event in goal_events {
+            match event.kind.as_str() {
+                "goal_set" => {
+                    goal_text = event.payload["text"].as_str().map(str::to_owned);
+                    goal_done = false;
+                    goal_set_seq = event.seq;
+                }
+                "goal_done" => goal_done = true,
+                "goal_cleared" => {
+                    goal_text = None;
+                    goal_done = false;
+                    goal_set_seq = event.seq;
+                }
+                _ => {}
+            }
+        }
+        let todo_payload: Option<String> = self
+            .db
+            .query_row(
+                "SELECT payload FROM events WHERE session_id=?1 AND seq<=?2 AND kind='todo_updated' \
+                 AND seq > ?3 ORDER BY seq DESC LIMIT 1",
+                params![&self.session, through_seq, goal_set_seq],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let todos = match todo_payload {
+            Some(payload) => {
+                todo::parse_items(&serde_json::from_str(&payload)?).unwrap_or_default()
+            }
+            None => Vec::new(),
+        };
+        let latest_user: Option<String> = self
+            .db
+            .query_row(
+                "SELECT COALESCE(json_extract(payload,'$.content'), json_extract(payload,'$.text')) \
+                 FROM events WHERE session_id=?1 AND seq<=?2 AND kind='user_message' \
+                 ORDER BY seq DESC LIMIT 1",
+                params![&self.session, through_seq],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+        let latest_reply: Option<String> = self
+            .db
+            .query_row(
+                "SELECT json_extract(payload,'$.text') FROM events \
+                 WHERE session_id=?1 AND seq<=?2 AND kind='turn_finished' \
+                   AND turn_id NOT LIKE 'compact-%' \
+                 ORDER BY seq DESC LIMIT 1",
+                params![&self.session, through_seq],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
+        let latest_turn_outcome: Option<(String, Option<String>)> = self
+            .db
+            .query_row(
+                "SELECT kind, payload FROM events WHERE session_id=?1 AND seq<=?2 \
+                 AND kind IN ('turn_finished','turn_failed','turn_cancelled') \
+                 ORDER BY seq DESC LIMIT 1",
+                params![&self.session, through_seq],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?
+            .map(|(kind, raw)| {
+                let reason = serde_json::from_str::<Value>(&raw).ok().and_then(|v| {
+                    v["error"]
+                        .as_str()
+                        .or_else(|| v["reason"].as_str())
+                        .map(str::to_owned)
+                });
+                (kind, reason)
+            });
+        let blocker = match latest_turn_outcome {
+            Some((kind, reason)) if kind == "turn_failed" || kind == "turn_cancelled" => {
+                Some(reason.unwrap_or(kind))
+            }
+            _ => None,
+        };
+        let key_files = self.changed_paths_before(through_seq.saturating_add(1))?;
+        Ok(HandoffContextSummary {
+            name,
+            goal_text,
+            goal_done,
+            todos,
+            blocker,
+            key_files,
+            latest_user,
+            latest_reply,
+        })
+    }
+}
+
+pub(crate) struct HandoffContextSummary {
+    pub name: Option<String>,
+    pub goal_text: Option<String>,
+    pub goal_done: bool,
+    pub todos: Vec<TodoItem>,
+    pub blocker: Option<String>,
+    pub key_files: Vec<String>,
+    pub latest_user: Option<String>,
+    pub latest_reply: Option<String>,
+}
+
+pub(crate) struct HandoffRecord<'a> {
+    pub id: &'a str,
+    pub session_id: &'a str,
+    pub through_seq: i64,
+    pub before_count: i64,
+    pub after_count: i64,
+    pub format: &'a str,
+    pub payload: &'a str,
+    pub created_at: i64,
+}
+
+pub(crate) fn save_handoff(state: &Path, record: &HandoffRecord<'_>) -> Result<()> {
+    let db = connect(&state.canonicalize()?)?;
+    db.execute(
+        "INSERT INTO handoffs (id, session_id, through_seq, before_count, after_count, format, payload, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            record.id,
+            record.session_id,
+            record.through_seq,
+            record.before_count,
+            record.after_count,
+            record.format,
+            record.payload,
+            record.created_at
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn load_handoff(state: &Path, id: &str) -> Result<Option<(String, String)>> {
+    if !state.join("history.db").exists() {
+        return Ok(None);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    Ok(db
+        .query_row(
+            "SELECT session_id, payload FROM handoffs WHERE id=?1",
+            [id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?)
 }
 
 #[cfg(test)]

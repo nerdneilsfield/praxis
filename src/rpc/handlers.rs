@@ -11,33 +11,34 @@ use super::{
         DaemonLogsResult, DaemonStopResult, DecisionAnswerParams, DecisionAnswerResult,
         DoctorRunParams, EmptyResult, GroupAddParams, GroupCancelResult, GroupGetResult,
         GroupListParams, GroupListResult, GroupMembersResult, GroupNameParams, GroupSendParams,
-        GroupSendResult, GroupSent, InboxDismissParams, InboxDismissResult, InboxQueueParams,
-        InboxQueueResult, InboxRedirectParams, InboxRedirectResult, InboxSteerParams,
-        InboxSteerResult, JobInfo, JobsGetParams, JobsListParams, JobsListResult, JobsReadParams,
-        JobsReadResult, JobsStartParams, JobsStopParams, MAX_FILE_RPC_BYTES, ModelsListParams,
-        Origin, RpcErrorCode, RpcErrorData, ScheduleAddParams, ScheduleInfo, ScheduleListParams,
-        ScheduleListResult, ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult,
-        SessionBlobParams, SessionBlobResult, SessionBtwCancelParams, SessionBtwParams,
-        SessionBtwResult, SessionCreateParams, SessionCreateResult, SessionDiscardResult,
-        SessionEnqueueParams, SessionEvent, SessionExportParams, SessionExportResult,
-        SessionForkParams, SessionForkResult, SessionHistoryAroundParams,
-        SessionHistoryAroundResult, SessionHistoryPageParams, SessionHistoryPageResult,
-        SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionImportParams,
-        SessionImportPreviewParams, SessionImportPreviewResult, SessionImportResult,
-        SessionNameParams, SessionNameResult, SessionPeerControlParams, SessionPeerStatusResult,
-        SessionPeersResult, SessionPendingResult, SessionQuestionReplyParams, SessionReplyResult,
-        SessionResolveParams, SessionResolveResult, SessionRevertResult, SessionRunState,
-        SessionSummary, SessionUnwatchParams, SessionWatchInfo, SessionWatchParams,
-        SessionWatchResult, SessionWatchesParams, SessionWatchesResult, SessionWebSearchesParams,
-        SessionWebSearchesResult, SessionWorktreeRemoveParams, SessionsListParams,
-        SessionsListResult, TrustStatusKind, TurnCancelParams, TurnCancelResult, TurnStartParams,
-        TurnStartResult, UiPanelInfo, UiPanelsParams, UiPanelsResult, WebCrawlParams,
-        WebFetchParams, WebFetchResult, WebMapParams, WebScrapeParams, WebSearchParams,
-        WebSearchRecord, WebSearchRpcResult, WorkspaceCompleteParams, WorkspaceCompleteResult,
-        WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceFileReadParams,
-        WorkspaceFileReadResult, WorkspaceFileWriteParams, WorkspaceFileWriteResult,
-        WorkspaceGitResult, WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams,
-        WorkspaceTrustResult,
+        GroupSendResult, GroupSent, HandoffFormat, HandoffResult, InboxDismissParams,
+        InboxDismissResult, InboxQueueParams, InboxQueueResult, InboxRedirectParams,
+        InboxRedirectResult, InboxSteerParams, InboxSteerResult, JobInfo, JobsGetParams,
+        JobsListParams, JobsListResult, JobsReadParams, JobsReadResult, JobsStartParams,
+        JobsStopParams, MAX_FILE_RPC_BYTES, ModelsListParams, Origin, RpcErrorCode, RpcErrorData,
+        ScheduleAddParams, ScheduleInfo, ScheduleListParams, ScheduleListResult,
+        ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult, SessionBlobParams,
+        SessionBlobResult, SessionBtwCancelParams, SessionBtwParams, SessionBtwResult,
+        SessionCreateParams, SessionCreateResult, SessionDiscardResult, SessionEnqueueParams,
+        SessionEvent, SessionExportParams, SessionExportResult, SessionForkParams,
+        SessionForkResult, SessionHandoffParams, SessionHandoffReadParams,
+        SessionHistoryAroundParams, SessionHistoryAroundResult, SessionHistoryPageParams,
+        SessionHistoryPageResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
+        SessionImportParams, SessionImportPreviewParams, SessionImportPreviewResult,
+        SessionImportResult, SessionNameParams, SessionNameResult, SessionPeerControlParams,
+        SessionPeerStatusResult, SessionPeersResult, SessionPendingResult,
+        SessionQuestionReplyParams, SessionReplyResult, SessionResolveParams, SessionResolveResult,
+        SessionRevertResult, SessionRunState, SessionSummary, SessionUnwatchParams,
+        SessionWatchInfo, SessionWatchParams, SessionWatchResult, SessionWatchesParams,
+        SessionWatchesResult, SessionWebSearchesParams, SessionWebSearchesResult,
+        SessionWorktreeRemoveParams, SessionsListParams, SessionsListResult, TrustStatusKind,
+        TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult, UiPanelInfo,
+        UiPanelsParams, UiPanelsResult, WebCrawlParams, WebFetchParams, WebFetchResult,
+        WebMapParams, WebScrapeParams, WebSearchParams, WebSearchRecord, WebSearchRpcResult,
+        WorkspaceCompleteParams, WorkspaceCompleteResult, WorkspaceConfigParams,
+        WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceFileReadParams, WorkspaceFileReadResult,
+        WorkspaceFileWriteParams, WorkspaceFileWriteResult, WorkspaceGitResult,
+        WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams, WorkspaceTrustResult,
     },
 };
 use crate::{
@@ -3672,6 +3673,408 @@ pub(super) fn web_crawl(
     let exec = ctx.exec_ctx();
     crate::runtime::run_web_crawl(&exec, &options)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))
+}
+
+fn handoff_mime(path: &str) -> (&'static str, &'static str) {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("md" | "markdown") => ("md", "text/markdown"),
+        Some("csv") => ("csv", "text/csv"),
+        Some("json") => ("json", "application/json"),
+        Some("toml") => ("toml", "application/toml"),
+        Some("yaml" | "yml") => ("yaml", "application/yaml"),
+        Some("png") => ("png", "image/png"),
+        Some("jpg" | "jpeg") => ("jpg", "image/jpeg"),
+        Some("svg") => ("svg", "image/svg+xml"),
+        Some("rs" | "ts" | "tsx" | "js" | "mjs" | "py" | "sh" | "txt" | "log" | "sql") => {
+            ("txt", "text/plain")
+        }
+        _ => ("bin", "application/octet-stream"),
+    }
+}
+
+fn sanitize_handoff_text(raw: &str, ws_canon: &Path, ws_raw: &Path, limit: usize) -> String {
+    let mut text = raw.trim().to_owned();
+    for root in [ws_canon, ws_raw] {
+        let s = root.display().to_string();
+        if s.len() > 1 {
+            text = text.replace(&s, "<workspace>");
+            if let Some(alias) = s.strip_prefix("/private")
+                && alias.len() > 1
+            {
+                text = text.replace(alias, "<workspace>");
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && home.len() > 1
+    {
+        text = text.replace(&home, "~");
+    }
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (cut, truncated) = crate::web::truncate_utf8(&collapsed, limit);
+    if truncated {
+        format!("{cut}…")
+    } else {
+        cut.to_owned()
+    }
+}
+
+fn workspace_display_label(ws: &Path) -> String {
+    ws.file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("workspace")
+        .to_owned()
+}
+
+pub(super) fn session_handoff(
+    svc: &Service,
+    params: SessionHandoffParams,
+) -> std::result::Result<HandoffResult, ErrorObjectOwned> {
+    use std::io::Read as _;
+
+    // Creating a handoff writes a persistent snapshot and may read workspace files:
+    // require both Message and Read permissions on the session's admitted workspace.
+    check_origin(svc, params.origin.as_ref(), Permission::Read, None)?;
+    check_origin(svc, params.origin.as_ref(), Permission::Message, None)?;
+    let ws = authorize_session(
+        svc,
+        params.origin.as_ref(),
+        Permission::Message,
+        &params.session_id,
+        None,
+    )?;
+    authorize_session(
+        svc,
+        params.origin.as_ref(),
+        Permission::Read,
+        &params.session_id,
+        None,
+    )?;
+
+    let before = params.before.unwrap_or(20);
+    let after = params.after.unwrap_or(20);
+    if !(0..=100).contains(&before) || !(0..=100).contains(&after) {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            "before and after must be between 0 and 100",
+        ));
+    }
+
+    let mut unique_files = Vec::new();
+    for raw in &params.files {
+        if !unique_files.iter().any(|existing| existing == raw) {
+            unique_files.push(raw.clone());
+        }
+    }
+    let format = match params.format {
+        Some(HandoffFormat::Prompt) if !unique_files.is_empty() => {
+            return Err(rpc_error(
+                RpcErrorCode::Invalid,
+                "format=prompt does not accept files; use format=bundle",
+            ));
+        }
+        Some(explicit) => explicit,
+        None => {
+            if unique_files.is_empty() {
+                HandoffFormat::Prompt
+            } else {
+                HandoffFormat::Bundle
+            }
+        }
+    };
+
+    let hist = history::History::open(&ws, &svc.state, &params.session_id, false)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    let last_seq = hist.last_seq();
+    let through_seq = match params.through_seq {
+        Some(seq) => {
+            if seq < 0 || (last_seq > 0 && seq == 0) || seq > last_seq {
+                return Err(rpc_error(
+                    RpcErrorCode::Invalid,
+                    format!("through_seq {seq} is out of range (last_seq={last_seq})"),
+                ));
+            }
+            seq
+        }
+        None => last_seq,
+    };
+
+    let ws_canon = ws
+        .canonicalize()
+        .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?;
+    let mut artifacts = Vec::new();
+    if format == HandoffFormat::Bundle && !unique_files.is_empty() {
+        for raw in &unique_files {
+            let (resolved, canon_rel) = resolve_workspace_file(&ws_canon, raw)?;
+            // Stat before open so FIFOs/pipes without a writer cannot block the RPC worker.
+            let pre_meta = std::fs::metadata(&resolved).map_err(|e| {
+                let code = if e.kind() == std::io::ErrorKind::NotFound {
+                    RpcErrorCode::NotFound
+                } else {
+                    RpcErrorCode::Failed
+                };
+                rpc_error(code, format!("cannot stat {canon_rel}: {e}"))
+            })?;
+            if !pre_meta.is_file() {
+                return Err(rpc_error(
+                    RpcErrorCode::Invalid,
+                    format!("{canon_rel} is not a regular file"),
+                ));
+            }
+            if pre_meta.len() > MAX_FILE_RPC_BYTES as u64 {
+                return Err(rpc_error(
+                    RpcErrorCode::Limit,
+                    format!(
+                        "file {canon_rel} is {} bytes (limit {MAX_FILE_RPC_BYTES} bytes)",
+                        pre_meta.len()
+                    ),
+                ));
+            }
+            let file = std::fs::File::open(&resolved).map_err(|e| {
+                rpc_error(
+                    RpcErrorCode::Failed,
+                    format!("cannot open {canon_rel}: {e}"),
+                )
+            })?;
+            let meta = file.metadata().map_err(|e| {
+                rpc_error(
+                    RpcErrorCode::Failed,
+                    format!("cannot stat {canon_rel}: {e}"),
+                )
+            })?;
+            if !meta.is_file() {
+                return Err(rpc_error(
+                    RpcErrorCode::Invalid,
+                    format!("{canon_rel} is not a regular file"),
+                ));
+            }
+            let mut bytes = Vec::new();
+            file.take(MAX_FILE_RPC_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|e| {
+                    rpc_error(
+                        RpcErrorCode::Failed,
+                        format!("cannot read {canon_rel}: {e}"),
+                    )
+                })?;
+            if bytes.len() > MAX_FILE_RPC_BYTES {
+                return Err(rpc_error(
+                    RpcErrorCode::Limit,
+                    format!("file {canon_rel} exceeds limit of {MAX_FILE_RPC_BYTES} bytes"),
+                ));
+            }
+            let (ext, mime) = handoff_mime(&canon_rel);
+            let row = hist
+                .archive_artifact(ext, &canon_rel, mime, &bytes)
+                .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+            artifacts.push(artifact_info(row));
+        }
+    }
+
+    let summary = hist
+        .handoff_summary(through_seq)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    let handoff_id = uuid::Uuid::new_v4().to_string();
+    let created_at = crate::schedule::now_millis();
+    let workspace_label = workspace_display_label(&ws_canon);
+    let history_command = format!(
+        "praxis history around {} {} --before {} --after {} --json",
+        params.session_id, through_seq, before, after
+    );
+
+    let mut prompt = String::new();
+    prompt.push_str(&format!("# Praxis Session Handoff ({handoff_id})\n\n"));
+    if let Some(name) = summary.name.as_deref().filter(|s| !s.trim().is_empty()) {
+        prompt.push_str(&format!(
+            "- Session: `{}` ({})\n",
+            params.session_id,
+            name.trim()
+        ));
+    } else {
+        prompt.push_str(&format!("- Session: `{}`\n", params.session_id));
+    }
+    prompt.push_str(&format!("- Workspace: `{workspace_label}`\n"));
+    prompt.push_str(&format!(
+        "- Through seq: `{through_seq}` (window: before={before}, after={after})\n"
+    ));
+    prompt.push_str(&format!("- Format: `{}`\n", format.as_str()));
+
+    if let Some(note) = params.note.as_deref().filter(|s| !s.trim().is_empty()) {
+        let clean = sanitize_handoff_text(note, &ws_canon, &ws, 360);
+        prompt.push_str(&format!("\n## Handoff Note\n{clean}\n"));
+    }
+
+    if summary.goal_text.is_some()
+        || !summary.todos.is_empty()
+        || summary.blocker.is_some()
+        || !summary.key_files.is_empty()
+        || summary.latest_user.is_some()
+        || summary.latest_reply.is_some()
+    {
+        prompt.push_str("\n## Summary\n");
+        if let Some(goal) = summary.goal_text.as_deref() {
+            let status = if summary.goal_done { "done" } else { "active" };
+            let clean = sanitize_handoff_text(goal, &ws_canon, &ws, 240);
+            prompt.push_str(&format!("- Goal ({status}): {clean}\n"));
+        }
+        let done_todos: Vec<_> = summary
+            .todos
+            .iter()
+            .filter(|t| t.status == "done")
+            .take(5)
+            .collect();
+        if !done_todos.is_empty() {
+            prompt.push_str("- Completed:\n");
+            for item in done_todos {
+                let clean = sanitize_handoff_text(&item.text, &ws_canon, &ws, 160);
+                prompt.push_str(&format!("  - {clean}\n"));
+            }
+        }
+        let next_todos: Vec<_> = summary
+            .todos
+            .iter()
+            .filter(|t| t.status != "done")
+            .take(5)
+            .collect();
+        if !next_todos.is_empty() {
+            prompt.push_str("- In progress / Next:\n");
+            for item in next_todos {
+                let clean = sanitize_handoff_text(&item.text, &ws_canon, &ws, 160);
+                prompt.push_str(&format!("  - [{}] {clean}\n", item.status));
+            }
+        }
+        if let Some(blocker) = summary.blocker.as_deref() {
+            let clean = sanitize_handoff_text(blocker, &ws_canon, &ws, 240);
+            prompt.push_str(&format!("- Blocker: {clean}\n"));
+        }
+        if !summary.key_files.is_empty() {
+            let files: Vec<String> = summary
+                .key_files
+                .iter()
+                .take(8)
+                .map(|p| format!("`{p}`"))
+                .collect();
+            prompt.push_str(&format!("- Key files: {}\n", files.join(", ")));
+        }
+        if let Some(last_u) = summary.latest_user.as_deref() {
+            let clean = sanitize_handoff_text(last_u, &ws_canon, &ws, 220);
+            prompt.push_str(&format!("- Latest request: {clean}\n"));
+        }
+        if let Some(last_r) = summary.latest_reply.as_deref() {
+            let clean = sanitize_handoff_text(last_r, &ws_canon, &ws, 280);
+            prompt.push_str(&format!("- Latest status: {clean}\n"));
+        }
+    }
+
+    prompt.push_str("\n## Evidence & CLI Pointers\n");
+    prompt.push_str(&format!(
+        "- Inspect this handoff: `praxis handoff show {handoff_id} --json`\n"
+    ));
+    prompt.push_str(&format!("- Anchored history window: `{history_command}`\n"));
+    prompt.push_str(&format!(
+        "- Search thread history: `praxis search \"<query>\" --session {} --json`\n",
+        params.session_id
+    ));
+    prompt.push_str("- Handoff guide skill: `praxis skill praxis-handoff`\n");
+
+    if !artifacts.is_empty() {
+        prompt.push_str("\n## Attached File Snapshots\n");
+        for art in &artifacts {
+            let name = art.name.as_deref().unwrap_or(&art.id);
+            let mime = art.mime.as_deref().unwrap_or("application/octet-stream");
+            prompt.push_str(&format!(
+                "- `{name}` ({} B, `{mime}`, id=`{}`): `praxis artifacts read {}`\n",
+                art.size, art.id, art.id
+            ));
+        }
+    }
+
+    prompt.push_str(
+        "\n## Takeover Steps\n1. Read this summary first.\n2. Run the CLI pointers above in a plain shell to inspect the anchored history window and any attached file snapshots as needed.\n3. Verify current workspace state before editing; do not assume unverified changes beyond `through_seq`.\n",
+    );
+
+    let result = HandoffResult {
+        handoff_id: handoff_id.clone(),
+        session_id: params.session_id.clone(),
+        workspace: ws.display().to_string(),
+        workspace_label,
+        through_seq,
+        before,
+        after,
+        format,
+        history_command,
+        prompt,
+        artifacts,
+        created_at,
+    };
+    let payload = serde_json::to_string(&result)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    history::save_handoff(
+        &svc.state,
+        &history::HandoffRecord {
+            id: &handoff_id,
+            session_id: &params.session_id,
+            through_seq,
+            before_count: before,
+            after_count: after,
+            format: format.as_str(),
+            payload: &payload,
+            created_at,
+        },
+    )
+    .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    Ok(result)
+}
+
+pub(super) fn session_handoff_read(
+    svc: &Service,
+    params: SessionHandoffReadParams,
+) -> std::result::Result<HandoffResult, ErrorObjectOwned> {
+    check_origin(svc, params.origin.as_ref(), Permission::Read, None)?;
+    let id = params.handoff_id.trim();
+    if id.is_empty() {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            "handoff_id must not be empty",
+        ));
+    }
+    let Some((owner_session, payload)) = history::load_handoff(&svc.state, id)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
+    else {
+        return Err(rpc_error(
+            RpcErrorCode::NotFound,
+            format!("unknown handoff {id}"),
+        ));
+    };
+    if let Some(scoped) = params
+        .session_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        && scoped != owner_session
+    {
+        return Err(rpc_error(
+            RpcErrorCode::NotFound,
+            format!("unknown handoff {id}"),
+        ));
+    }
+    authorize_session(
+        svc,
+        params.origin.as_ref(),
+        Permission::Read,
+        &owner_session,
+        None,
+    )?;
+    serde_json::from_str(&payload).map_err(|e| {
+        rpc_error(
+            RpcErrorCode::Failed,
+            format!("corrupt handoff payload: {e}"),
+        )
+    })
 }
 
 #[cfg(test)]
