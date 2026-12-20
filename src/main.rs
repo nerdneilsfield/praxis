@@ -374,18 +374,33 @@ enum Action {
     )]
     #[command(subcommand)]
     Daemon(DaemonAction),
-    /// Show recent log entries
+    /// Show and filter recent log entries
     #[command(visible_alias = "log")]
     Logs {
-        /// Number of lines to show from the end
+        /// Number of matching lines to show from the end
         #[arg(short = 'n', long, default_value_t = 100)]
         lines: usize,
-        /// Follow new log lines (local only)
+        /// Follow new matching log lines (local only)
         #[arg(short = 'f', long)]
         follow: bool,
-        /// Filter lines by minimum level (error, warn, info, debug, trace)
+        /// Filter by minimum level (error, warn, info, debug, trace)
         #[arg(short = 'l', long, value_name = "LEVEL")]
         level: Option<String>,
+        /// Keep entries containing TEXT (case-insensitive; repeatable, all must match)
+        #[arg(short = 'g', long, value_name = "TEXT")]
+        grep: Vec<String>,
+        /// Exclude entries containing TEXT (case-insensitive; repeatable)
+        #[arg(short = 'v', long, value_name = "TEXT")]
+        exclude: Vec<String>,
+        /// Filter by tracing target module substring (e.g. `daemon`, `rpc`, `provider`)
+        #[arg(short = 't', long, value_name = "MODULE")]
+        target: Option<String>,
+        /// Only show entries at or after TIME (`10m`, `2h`, RFC 3339, `YYYY-MM-DD HH:MM:SS`, `HH:MM`)
+        #[arg(long, value_name = "TIME")]
+        since: Option<String>,
+        /// Only show entries at or before TIME (`10m`, `2h`, RFC 3339, `YYYY-MM-DD HH:MM:SS`, `HH:MM`)
+        #[arg(long, value_name = "TIME")]
+        until: Option<String>,
         /// Show a bridge's log (`bridge-<NAME>.log`) instead of the main log
         #[arg(short = 'b', long, value_name = "NAME", conflicts_with = "stderr")]
         bridge: Option<String>,
@@ -393,7 +408,10 @@ enum Action {
         #[arg(long, conflicts_with = "bridge")]
         stderr: bool,
         /// Print the resolved log file path and exit
-        #[arg(long, conflicts_with_all = ["follow", "level"])]
+        #[arg(
+            long,
+            conflicts_with_all = ["follow", "level", "grep", "exclude", "target", "since", "until"]
+        )]
         path: bool,
     },
     /// Check the workspace, the configuration and the tools Praxis needs
@@ -1941,6 +1959,11 @@ fn cli() -> Result<ExitCode> {
             lines,
             follow,
             level,
+            grep,
+            exclude,
+            target: log_target,
+            since,
+            until,
             bridge,
             stderr,
             path,
@@ -1948,12 +1971,19 @@ fn cli() -> Result<ExitCode> {
             logs_command(
                 &global,
                 &target,
-                lines,
-                follow,
-                level.as_deref(),
-                bridge.as_deref(),
-                stderr,
-                path,
+                LogsArgs {
+                    lines,
+                    follow,
+                    level,
+                    grep,
+                    exclude,
+                    target: log_target,
+                    since,
+                    until,
+                    bridge,
+                    stderr,
+                    path_only: path,
+                },
             )?;
         }
         #[cfg(feature = "local")]
@@ -2188,40 +2218,56 @@ fn list_workspaces_cmd(global: &Global, target: &RpcTarget) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn logs_command(
-    global: &Global,
-    target: &RpcTarget,
+struct LogsArgs {
     lines: usize,
     follow: bool,
-    level: Option<&str>,
-    bridge: Option<&str>,
+    level: Option<String>,
+    grep: Vec<String>,
+    exclude: Vec<String>,
+    target: Option<String>,
+    since: Option<String>,
+    until: Option<String>,
+    bridge: Option<String>,
     stderr: bool,
     path_only: bool,
-) -> Result<()> {
+}
+
+fn logs_command(global: &Global, rpc_target: &RpcTarget, args: LogsArgs) -> Result<()> {
     let style = cli_style::Style::stdout();
-    let min_level = level.map(praxis::logging::parse_min_level).transpose()?;
-    if target.is_remote() {
-        if follow {
+    let filter = praxis::logging::LogFilter::build(
+        args.level.as_deref(),
+        args.target.as_deref(),
+        &args.grep,
+        &args.exclude,
+        args.since.as_deref(),
+        args.until.as_deref(),
+    )?;
+    if rpc_target.is_remote() {
+        if args.follow {
             usage_error("--follow is not supported with --remote");
         }
         let res: DaemonLogsResult = runtime()?.block_on(async {
-            let client = connect_required_rpc(target, false).await?;
+            let client = connect_required_rpc(rpc_target, false).await?;
             client
                 .request(
                     "daemon/logs",
                     DaemonLogsParams {
-                        lines: (!path_only).then_some(lines),
-                        level: level.map(str::to_owned),
-                        bridge: bridge.map(str::to_owned),
-                        stderr: stderr.then_some(true),
+                        lines: (!args.path_only).then_some(args.lines),
+                        level: args.level.clone(),
+                        bridge: args.bridge.clone(),
+                        stderr: args.stderr.then_some(true),
+                        grep: args.grep.clone(),
+                        exclude: args.exclude.clone(),
+                        target: args.target.clone(),
+                        since: args.since.clone(),
+                        until: args.until.clone(),
                         origin: None,
                     },
                 )
                 .await
                 .map_err(rpc_error)
         })?;
-        if path_only {
+        if args.path_only {
             out(res.path)?;
             return Ok(());
         }
@@ -2230,7 +2276,9 @@ fn logs_command(
             return Ok(());
         }
         for line in res.lines {
-            out(cli_style::style_log_line(&line, style))?;
+            out(cli_style::style_log_line_with_highlights(
+                &line, style, &args.grep,
+            ))?;
         }
         return Ok(());
     }
@@ -2239,35 +2287,45 @@ fn logs_command(
         use std::io::{Seek, SeekFrom};
         let state_dir = praxis::config::resolve_state_dir(global.state_dir.as_deref())?;
         let log_cfg = praxis::config::Log::load(global.config.as_deref()).unwrap_or_default();
-        let (display_path, files) =
-            praxis::logging::resolve_target_files(&state_dir, &log_cfg, bridge, stderr)?;
-        if path_only {
+        let (display_path, files) = praxis::logging::resolve_target_files(
+            &state_dir,
+            &log_cfg,
+            args.bridge.as_deref(),
+            args.stderr,
+        )?;
+        if args.path_only {
             out(display_path.display())?;
             return Ok(());
         }
-        if files.is_empty() && !follow {
+        if files.is_empty() && !args.follow {
             out(style.warn(&format!("no log file at {}", display_path.display())))?;
             return Ok(());
         }
-        let (initial, mut offset, mut level_keep) =
-            praxis::logging::read_tail_lines_with_state(&files, lines, min_level)?;
+        let (initial, mut offset, mut filter_state) =
+            praxis::logging::read_tail_lines_filtered_with_state(&files, args.lines, &filter)?;
         for line in initial {
-            out(cli_style::style_log_line(&line, style))?;
+            out(cli_style::style_log_line_with_highlights(
+                &line, style, &args.grep,
+            ))?;
         }
-        if !follow {
+        if !args.follow {
             return Ok(());
         }
         let mut current_path = files.last().cloned();
         let mut pending = String::new();
         loop {
             std::thread::sleep(std::time::Duration::from_millis(250));
-            let (_, latest_files) =
-                praxis::logging::resolve_target_files(&state_dir, &log_cfg, bridge, stderr)?;
+            let (_, latest_files) = praxis::logging::resolve_target_files(
+                &state_dir,
+                &log_cfg,
+                args.bridge.as_deref(),
+                args.stderr,
+            )?;
             let next_path = latest_files.last().cloned();
             if next_path != current_path {
                 current_path = next_path;
                 offset = 0;
-                level_keep = false;
+                filter_state = praxis::logging::FollowFilterState::default();
                 pending.clear();
             }
             let Some(ref path) = current_path else {
@@ -2278,7 +2336,7 @@ fn logs_command(
             };
             if meta.len() < offset {
                 offset = 0;
-                level_keep = false;
+                filter_state = praxis::logging::FollowFilterState::default();
                 pending.clear();
             }
             if meta.len() > offset {
@@ -2292,16 +2350,12 @@ fn logs_command(
                     let complete = pending[..last_nl].to_owned();
                     pending.drain(..=last_nl);
                     let raw: Vec<String> = complete.lines().map(str::to_owned).collect();
-                    let filtered = match min_level {
-                        Some(lvl) => praxis::logging::filter_lines_by_level_stateful(
-                            &raw,
-                            lvl,
-                            &mut level_keep,
-                        ),
-                        None => raw,
-                    };
+                    let filtered =
+                        praxis::logging::filter_lines_stateful(&raw, &filter, &mut filter_state);
                     for line in filtered {
-                        out(cli_style::style_log_line(&line, style))?;
+                        out(cli_style::style_log_line_with_highlights(
+                            &line, style, &args.grep,
+                        ))?;
                     }
                     io::stdout().flush()?;
                 }
@@ -2310,7 +2364,7 @@ fn logs_command(
     }
     #[cfg(not(feature = "local"))]
     {
-        let _ = (global, lines, follow, min_level, bridge, stderr, path_only);
+        let _ = (global, filter, args);
         unreachable!("non-local build requires --remote");
     }
 }

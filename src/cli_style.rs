@@ -101,6 +101,10 @@ impl Style {
         self.paint("1;31", text)
     }
 
+    pub fn match_highlight(self, text: &str) -> String {
+        self.paint("1;30;43", text)
+    }
+
     pub fn status(self, word: &str) -> String {
         match word.trim().to_ascii_lowercase().as_str() {
             "running" | "ok" | "enabled" | "trusted" | "done" | "completed" | "succeeded"
@@ -343,16 +347,22 @@ fn style_bridge_summary(val: &str, s: Style) -> String {
 /// and common bridge/stderr level prefixes without mutating arbitrary payload
 /// text or adding ANSI codes when `s` is disabled.
 pub fn style_log_line(line: &str, s: Style) -> String {
+    style_log_line_with_highlights(line, s, &[])
+}
+
+/// Like [`style_log_line`], additionally highlighting case-insensitive matches
+/// of any non-empty `highlights` terms (e.g. from `praxis log --grep`).
+pub fn style_log_line_with_highlights(line: &str, s: Style, highlights: &[String]) -> String {
     if !s.enabled || line.is_empty() {
         return line.to_owned();
     }
-    if let Some(styled) = style_tracing_log_line(line, s) {
+    if let Some(styled) = style_tracing_log_line(line, s, highlights) {
         return styled;
     }
-    if let Some(styled) = style_prefixed_log_line(line, s) {
+    if let Some(styled) = style_prefixed_log_line(line, s, highlights) {
         return styled;
     }
-    line.to_owned()
+    highlight_matches(line, highlights, s, None)
 }
 
 fn style_level_token(level: &str, s: Style) -> Option<String> {
@@ -366,7 +376,76 @@ fn style_level_token(level: &str, s: Style) -> Option<String> {
     }
 }
 
-fn style_tracing_log_line(line: &str, s: Style) -> Option<String> {
+fn highlight_matches(text: &str, needles: &[String], s: Style, base_code: Option<&str>) -> String {
+    let terms: Vec<Vec<char>> = needles
+        .iter()
+        .map(|n| n.trim().to_lowercase().chars().collect::<Vec<_>>())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let paint_base = |seg: &str| match base_code {
+        Some(code) => s.paint(code, seg),
+        None => seg.to_owned(),
+    };
+    if terms.is_empty() || text.is_empty() {
+        return paint_base(text);
+    }
+    // Map each lowercase char back to its source byte span so Unicode case
+    // folding (including multi-char expansions) stays on valid UTF-8 boundaries.
+    let mut lower_chars: Vec<char> = Vec::with_capacity(text.len());
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(text.len());
+    for (start, ch) in text.char_indices() {
+        let end = start + ch.len_utf8();
+        for lch in ch.to_lowercase() {
+            lower_chars.push(lch);
+            spans.push((start, end));
+        }
+    }
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for term in &terms {
+        let len = term.len();
+        if len > lower_chars.len() {
+            continue;
+        }
+        let mut i = 0;
+        while i + len <= lower_chars.len() {
+            if lower_chars[i..i + len] == term[..] {
+                ranges.push((spans[i].0, spans[i + len - 1].1));
+                i += len;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    if ranges.is_empty() {
+        return paint_base(text);
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    let mut out = String::with_capacity(text.len() + merged.len() * 16);
+    let mut cursor = 0;
+    for (start, end) in merged {
+        if start > cursor {
+            out.push_str(&paint_base(&text[cursor..start]));
+        }
+        out.push_str(&s.match_highlight(&text[start..end]));
+        cursor = end;
+    }
+    if cursor < text.len() {
+        out.push_str(&paint_base(&text[cursor..]));
+    }
+    out
+}
+
+fn style_tracing_log_line(line: &str, s: Style, highlights: &[String]) -> Option<String> {
     // Match `<YYYY-...><spaces><LEVEL><spaces><target>: <message>`
     let ts_end = line.find(|c: char| c.is_ascii_whitespace())?;
     let ts = &line[..ts_end];
@@ -383,6 +462,7 @@ fn style_tracing_log_line(line: &str, s: Style) -> Option<String> {
     let lvl = &from_lvl[..lvl_end];
     let styled_lvl = style_level_token(lvl, s)?;
     let rest = &from_lvl[lvl_end..];
+    let msg_code = (lvl == "ERROR").then_some("31");
 
     let styled_rest = if let Some(target_rel) = rest.find(|c: char| !c.is_ascii_whitespace()) {
         let ws2 = &rest[..target_rel];
@@ -392,16 +472,14 @@ fn style_tracing_log_line(line: &str, s: Style) -> Option<String> {
         {
             let target = &after_ws2[..colon];
             let msg = &after_ws2[colon + 2..];
-            let styled_msg = if lvl == "ERROR" {
-                s.error(msg)
-            } else {
-                msg.to_owned()
-            };
-            format!("{ws2}{}{} {styled_msg}", s.accent(target), s.dim(":"))
-        } else if lvl == "ERROR" {
-            format!("{ws2}{}", s.error(after_ws2))
+            let styled_target = highlight_matches(target, highlights, s, Some("36"));
+            let styled_msg = highlight_matches(msg, highlights, s, msg_code);
+            format!("{ws2}{styled_target}{} {styled_msg}", s.dim(":"))
         } else {
-            rest.to_owned()
+            format!(
+                "{ws2}{}",
+                highlight_matches(after_ws2, highlights, s, msg_code)
+            )
         }
     } else {
         rest.to_owned()
@@ -410,7 +488,7 @@ fn style_tracing_log_line(line: &str, s: Style) -> Option<String> {
     Some(format!("{}{ws1}{styled_lvl}{styled_rest}", s.dim(ts)))
 }
 
-fn style_prefixed_log_line(line: &str, s: Style) -> Option<String> {
+fn style_prefixed_log_line(line: &str, s: Style, highlights: &[String]) -> Option<String> {
     for (prefix, styled) in [
         ("[ERROR]", s.error_bold("[ERROR]")),
         ("[WARN]", s.warn_bold("[WARN]")),
@@ -422,7 +500,8 @@ fn style_prefixed_log_line(line: &str, s: Style) -> Option<String> {
         ("warning:", s.warn_bold("warning:")),
     ] {
         if let Some(rest) = line.strip_prefix(prefix) {
-            return Some(format!("{styled}{rest}"));
+            let styled_rest = highlight_matches(rest, highlights, s, None);
+            return Some(format!("{styled}{styled_rest}"));
         }
     }
     None
@@ -808,6 +887,14 @@ mod tests {
 
         let info_c = style_log_line(info, Style::new(true));
         assert!(info_c.contains("\x1b[32mINFO\x1b[0m"));
+
+        let highlighted = style_log_line_with_highlights(
+            "2026-12-20T12:00:01.000Z  WARN praxis::rpc: Timeout 连接超时",
+            Style::new(true),
+            &["timeout".into(), "连接".into()],
+        );
+        assert!(highlighted.contains("\x1b[1;30;43mTimeout\x1b[0m"));
+        assert!(highlighted.contains("\x1b[1;30;43m连接\x1b[0m"));
     }
 
     #[test]

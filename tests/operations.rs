@@ -504,6 +504,39 @@ fn log_alias_short_flags_and_praxis_local_name() {
         "2026-12-20T10:03:00Z ERROR praxis::daemon: err-line"
     );
 
+    // Filter by `-t` (target), `-g` (grep), `-v` (exclude), `--since` / `--until`.
+    let rpc_only = cli.run(&["log", "-t", "rpc"]);
+    assert_eq!(
+        rpc_only.trim(),
+        "2026-12-20T10:02:00Z DEBUG praxis::rpc: debug-line"
+    );
+    let filtered = cli.run(&[
+        "log",
+        "-l",
+        "warn",
+        "-g",
+        "line",
+        "-v",
+        "warn-line",
+        "--since",
+        "2026-12-20T10:00:30Z",
+        "--until",
+        "2026-12-20T10:05:00Z",
+    ]);
+    assert_eq!(
+        filtered.trim(),
+        "2026-12-20T10:03:00Z ERROR praxis::daemon: err-line"
+    );
+
+    // Unstructured stderr log supports `-g` and `-v`.
+    std::fs::write(
+        cli.0.path().join("state").join("daemon.stderr"),
+        "noise line\nfatal: bind failed\n",
+    )
+    .unwrap();
+    let stderr_filtered = cli.run(&["log", "--stderr", "-g", "bind", "-v", "noise"]);
+    assert_eq!(stderr_filtered.trim(), "fatal: bind failed");
+
     // Invoking via `praxis-local` preserves the binary name in diagnostics and manages the daemon.
     let local_bin = cli.0.path().join("praxis-local");
     symlink(env!("CARGO_BIN_EXE_praxis"), &local_bin).unwrap();

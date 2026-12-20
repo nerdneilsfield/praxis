@@ -263,12 +263,15 @@ pub(super) fn daemon_logs(
     params: DaemonLogsParams,
 ) -> std::result::Result<DaemonLogsResult, ErrorObjectOwned> {
     check_origin(svc, params.origin.as_ref(), Permission::Read, None)?;
-    let min_level = params
-        .level
-        .as_deref()
-        .map(crate::logging::parse_min_level)
-        .transpose()
-        .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?;
+    let filter = crate::logging::LogFilter::build(
+        params.level.as_deref(),
+        params.target.as_deref(),
+        &params.grep,
+        &params.exclude,
+        params.since.as_deref(),
+        params.until.as_deref(),
+    )
+    .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?;
     let log_cfg = match crate::logging::active_config() {
         Some(active) => config::Log {
             file: active.file.clone(),
@@ -286,7 +289,7 @@ pub(super) fn daemon_logs(
     .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?;
     let max_lines = params.lines.unwrap_or(100).min(10_000);
     let exists = !files.is_empty();
-    let lines = crate::logging::read_tail_lines(&files, max_lines, min_level)
+    let lines = crate::logging::read_tail_lines_filtered(&files, max_lines, &filter)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     Ok(DaemonLogsResult {
         path: display_path.display().to_string(),

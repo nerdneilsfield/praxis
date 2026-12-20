@@ -2,6 +2,7 @@ use crate::{
     Result,
     config::{Log, LogRotation},
 };
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use std::{
     env,
     fs::{self, File},
@@ -471,20 +472,247 @@ pub fn parse_min_level(spec: &str) -> Result<u8> {
     }
 }
 
-fn line_level(line: &str) -> Option<u8> {
-    let mut parts = line.split_whitespace();
-    let ts = parts.next()?;
+#[derive(Clone, Copy, Debug)]
+struct LineHeader<'a> {
+    ts_ms: Option<i64>,
+    level: u8,
+    target: Option<&'a str>,
+}
+
+fn parse_line_header(line: &str) -> Option<LineHeader<'_>> {
+    let ts_end = line.find(|c: char| c.is_ascii_whitespace())?;
+    let ts = &line[..ts_end];
     if ts.len() < 10 || !ts.bytes().take(4).all(|b| b.is_ascii_digit()) {
         return None;
     }
-    match parts.next()? {
-        "ERROR" => Some(0),
-        "WARN" => Some(1),
-        "INFO" => Some(2),
-        "DEBUG" => Some(3),
-        "TRACE" => Some(4),
-        _ => None,
+    let after_ts = line[ts_end..].trim_start();
+    let lvl_end = after_ts
+        .find(|c: char| c.is_ascii_whitespace())
+        .unwrap_or(after_ts.len());
+    let level = match &after_ts[..lvl_end] {
+        "ERROR" => 0,
+        "WARN" => 1,
+        "INFO" => 2,
+        "DEBUG" => 3,
+        "TRACE" => 4,
+        _ => return None,
+    };
+    let rest = after_ts[lvl_end..].trim_start();
+    let target = rest
+        .find(": ")
+        .filter(|&colon| !rest[..colon].contains(char::is_whitespace))
+        .map(|colon| &rest[..colon]);
+    let ts_ms = DateTime::parse_from_rfc3339(ts)
+        .ok()
+        .map(|dt| dt.timestamp_millis());
+    Some(LineHeader {
+        ts_ms,
+        level,
+        target,
+    })
+}
+
+fn line_level(line: &str) -> Option<u8> {
+    parse_line_header(line).map(|h| h.level)
+}
+
+fn contains_icase(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
     }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let nb = needle_lower.as_bytes();
+        haystack
+            .as_bytes()
+            .windows(nb.len())
+            .any(|w| w.eq_ignore_ascii_case(nb))
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
+}
+
+/// Parse a time bound for `--since` / `--until`:
+/// relative duration (`10m`, `2h`, `1d`), RFC 3339 (`2026-12-20T12:00:00Z`),
+/// local datetime (`2026-12-20 20:00:00`, `2026-12-20T20:00`, `2026-12-20`),
+/// or today's local time (`20:00:00`, `20:00`).
+pub fn parse_time_bound(spec: &str) -> Result<i64> {
+    parse_time_bound_at(spec, Utc::now().timestamp_millis())
+}
+
+fn parse_time_bound_at(spec: &str, now_ms: i64) -> Result<i64> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("time filter cannot be empty".into());
+    }
+    if let Ok(dur) = humantime::parse_duration(trimmed) {
+        let delta = i64::try_from(dur.as_millis())?;
+        return Ok(now_ms.saturating_sub(delta));
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+        return Ok(dt.timestamp_millis());
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%dT%H:%M",
+    ] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, fmt)
+            && let Some(local) = Local.from_local_datetime(&naive).earliest()
+        {
+            return Ok(local.timestamp_millis());
+        }
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
+        && let Some(naive) = date.and_hms_opt(0, 0, 0)
+        && let Some(local) = Local.from_local_datetime(&naive).earliest()
+    {
+        return Ok(local.timestamp_millis());
+    }
+    for fmt in ["%H:%M:%S", "%H:%M"] {
+        if let Ok(time) = NaiveTime::parse_from_str(trimmed, fmt) {
+            let today = DateTime::from_timestamp_millis(now_ms)
+                .map(|dt| dt.with_timezone(&Local).date_naive())
+                .unwrap_or_else(|| Local::now().date_naive());
+            let naive = today.and_time(time);
+            if let Some(local) = Local.from_local_datetime(&naive).earliest() {
+                return Ok(local.timestamp_millis());
+            }
+        }
+    }
+    Err(format!(
+        "invalid time {spec:?}: expected duration like `10m`/`2h`, RFC 3339, `YYYY-MM-DD HH:MM:SS`, or `HH:MM`"
+    )
+    .into())
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LogFilter {
+    pub min_level: Option<u8>,
+    pub target: Option<String>,
+    pub grep: Vec<String>,
+    pub exclude: Vec<String>,
+    pub since_ms: Option<i64>,
+    pub until_ms: Option<i64>,
+}
+
+impl LogFilter {
+    pub fn build(
+        level: Option<&str>,
+        target: Option<&str>,
+        grep: &[String],
+        exclude: &[String],
+        since: Option<&str>,
+        until: Option<&str>,
+    ) -> Result<Self> {
+        let min_level = level.map(parse_min_level).transpose()?;
+        let target = target
+            .map(|t| t.trim().to_lowercase())
+            .filter(|t| !t.is_empty());
+        let grep: Vec<String> = grep
+            .iter()
+            .map(|g| g.trim().to_lowercase())
+            .filter(|g| !g.is_empty())
+            .collect();
+        let exclude: Vec<String> = exclude
+            .iter()
+            .map(|e| e.trim().to_lowercase())
+            .filter(|e| !e.is_empty())
+            .collect();
+        let since_ms = since.map(parse_time_bound).transpose()?;
+        let until_ms = until.map(parse_time_bound).transpose()?;
+        if let (Some(s), Some(u)) = (since_ms, until_ms)
+            && s > u
+        {
+            return Err("invalid time range: --since is after --until".into());
+        }
+        Ok(Self {
+            min_level,
+            target,
+            grep,
+            exclude,
+            since_ms,
+            until_ms,
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.min_level.is_none()
+            && self.target.is_none()
+            && self.grep.is_empty()
+            && self.exclude.is_empty()
+            && self.since_ms.is_none()
+            && self.until_ms.is_none()
+    }
+
+    fn requires_header(&self) -> bool {
+        self.min_level.is_some()
+            || self.target.is_some()
+            || self.since_ms.is_some()
+            || self.until_ms.is_some()
+    }
+
+    fn matches_header(&self, h: &LineHeader<'_>) -> bool {
+        if let Some(lvl) = self.min_level
+            && h.level > lvl
+        {
+            return false;
+        }
+        if let Some(ref target) = self.target
+            && !h.target.is_some_and(|t| contains_icase(t, target))
+        {
+            return false;
+        }
+        if let Some(since) = self.since_ms
+            && !h.ts_ms.is_some_and(|ts| ts >= since)
+        {
+            return false;
+        }
+        if let Some(until) = self.until_ms
+            && !h.ts_ms.is_some_and(|ts| ts <= until)
+        {
+            return false;
+        }
+        true
+    }
+
+    fn matches_text_single(&self, line: &str) -> bool {
+        self.grep.iter().all(|needle| contains_icase(line, needle))
+            && !self
+                .exclude
+                .iter()
+                .any(|needle| contains_icase(line, needle))
+    }
+
+    fn matches_record(&self, header_line: &str, h: &LineHeader<'_>, cont: &[String]) -> bool {
+        if !self.matches_header(h) {
+            return false;
+        }
+        if !self.grep.is_empty()
+            && !self.grep.iter().all(|needle| {
+                contains_icase(header_line, needle)
+                    || cont.iter().any(|c| contains_icase(c, needle))
+            })
+        {
+            return false;
+        }
+        if !self.exclude.is_empty()
+            && self.exclude.iter().any(|needle| {
+                contains_icase(header_line, needle)
+                    || cont.iter().any(|c| contains_icase(c, needle))
+            })
+        {
+            return false;
+        }
+        true
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FollowFilterState {
+    pub seen_header: bool,
+    pub header_ok: bool,
+    pub record_keep: bool,
 }
 
 pub fn filter_lines_by_level(lines: &[String], min_level: u8) -> Vec<String> {
@@ -509,12 +737,54 @@ pub fn filter_lines_by_level_stateful(
     out
 }
 
+pub fn filter_lines_stateful(
+    lines: &[String],
+    filter: &LogFilter,
+    state: &mut FollowFilterState,
+) -> Vec<String> {
+    if filter.is_empty() {
+        return lines.to_vec();
+    }
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        if let Some(h) = parse_line_header(line) {
+            state.seen_header = true;
+            state.header_ok = filter.matches_header(&h);
+            state.record_keep = state.header_ok && filter.matches_text_single(line);
+            if state.record_keep {
+                out.push(line.clone());
+            }
+        } else if state.seen_header {
+            if state.record_keep {
+                if filter.exclude.iter().any(|n| contains_icase(line, n)) {
+                    continue;
+                }
+                out.push(line.clone());
+            } else if state.header_ok && !filter.grep.is_empty() && filter.matches_text_single(line)
+            {
+                out.push(line.clone());
+            }
+        } else if !filter.requires_header() && filter.matches_text_single(line) {
+            out.push(line.clone());
+        }
+    }
+    out
+}
+
 pub fn read_tail_lines(
     files: &[PathBuf],
     max_lines: usize,
     min_level: Option<u8>,
 ) -> Result<Vec<String>> {
     read_tail_lines_with_state(files, max_lines, min_level).map(|(lines, _, _)| lines)
+}
+
+pub fn read_tail_lines_filtered(
+    files: &[PathBuf],
+    max_lines: usize,
+    filter: &LogFilter,
+) -> Result<Vec<String>> {
+    read_tail_lines_filtered_with_state(files, max_lines, filter).map(|(lines, _, _)| lines)
 }
 
 fn strip_cr(line: &[u8], terminated_by_nl: bool) -> &[u8] {
@@ -525,24 +795,36 @@ fn strip_cr(line: &[u8], terminated_by_nl: bool) -> &[u8] {
     }
 }
 
+struct TailReadChunk {
+    len: u64,
+    state: FollowFilterState,
+    before_since: bool,
+    lines: Vec<String>,
+}
+
 fn read_file_tail_reverse(
     path: &Path,
     max_lines: usize,
-    min_level: Option<u8>,
-    need_keep: bool,
-) -> Result<Option<(u64, bool, Vec<String>)>> {
+    filter: &LogFilter,
+    need_state: bool,
+) -> Result<Option<TailReadChunk>> {
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(format!("{}: {err}", path.display()).into()),
     };
-    let need_keep = need_keep && min_level.is_some();
+    let need_state = need_state && !filter.is_empty();
     let file_len = file
         .metadata()
         .map_err(|err| format!("{}: {err}", path.display()))?
         .len();
-    if file_len == 0 || (max_lines == 0 && !need_keep) {
-        return Ok(Some((file_len, false, Vec::new())));
+    if file_len == 0 || (max_lines == 0 && !need_state) {
+        return Ok(Some(TailReadChunk {
+            len: file_len,
+            state: FollowFilterState::default(),
+            before_since: false,
+            lines: Vec::new(),
+        }));
     }
 
     let mut pos = file_len;
@@ -551,38 +833,49 @@ fn read_file_tail_reverse(
     let mut chunk = Vec::with_capacity(TAIL_CHUNK_BYTES);
     let mut carry = Vec::new();
     let mut rev_lines = Vec::new();
-    let mut pending_cont = Vec::new();
-    let mut latest_keep: Option<bool> = None;
+    let mut pending_cont: Vec<String> = Vec::new();
+    let mut latest_state: Option<FollowFilterState> = None;
+    let mut before_since = false;
 
     let mut process_line = |raw: &[u8], terminated_by_nl: bool| -> bool {
         let text = String::from_utf8_lossy(strip_cr(raw, terminated_by_nl));
-        match min_level {
-            Some(lvl) => {
-                if let Some(level) = line_level(&text) {
-                    if latest_keep.is_none() {
-                        latest_keep = Some(level <= lvl);
-                    }
-                    if max_lines > 0 {
-                        if level <= lvl {
-                            rev_lines.append(&mut pending_cont);
-                            rev_lines.push(text.into_owned());
-                        } else {
-                            pending_cont.clear();
-                        }
-                    }
-                } else if max_lines > 0 {
-                    pending_cont.push(text.into_owned());
-                }
+        if filter.is_empty() {
+            if max_lines > 0 {
+                rev_lines.push(text.into_owned());
             }
-            None => {
-                if max_lines > 0 {
+        } else if let Some(h) = parse_line_header(&text) {
+            let header_ok = filter.matches_header(&h);
+            let record_keep = filter.matches_record(&text, &h, &pending_cont);
+            if latest_state.is_none() {
+                latest_state = Some(FollowFilterState {
+                    seen_header: true,
+                    header_ok,
+                    record_keep,
+                });
+            }
+            if let Some(since) = filter.since_ms
+                && h.ts_ms.is_some_and(|ts| ts < since)
+            {
+                pending_cont.clear();
+                before_since = true;
+                return true;
+            }
+            if max_lines > 0 {
+                if record_keep {
+                    rev_lines.append(&mut pending_cont);
                     rev_lines.push(text.into_owned());
+                } else {
+                    pending_cont.clear();
                 }
+            } else {
+                pending_cont.clear();
             }
+        } else if max_lines > 0 {
+            pending_cont.push(text.into_owned());
         }
         let lines_done = max_lines == 0 || rev_lines.len() >= max_lines;
-        let keep_done = !need_keep || latest_keep.is_some();
-        lines_done && keep_done
+        let state_done = !need_state || latest_state.is_some();
+        lines_done && state_done
     };
 
     'scan: while pos > 0 {
@@ -617,6 +910,18 @@ fn read_file_tail_reverse(
         }
         if start == 0 {
             let _ = process_line(&chunk[..end], cur_has_nl);
+            // Leading lines without any tracing header (e.g. daemon.stderr or bridge logs):
+            // if only text filters (`grep`/`exclude`) are active, evaluate each line directly.
+            if !pending_cont.is_empty() && !filter.requires_header() && max_lines > 0 {
+                for line in pending_cont.drain(..) {
+                    if filter.matches_text_single(&line) {
+                        rev_lines.push(line);
+                        if rev_lines.len() >= max_lines {
+                            break;
+                        }
+                    }
+                }
+            }
             break;
         }
         carry.extend_from_slice(&chunk[..end]);
@@ -624,7 +929,12 @@ fn read_file_tail_reverse(
     }
 
     rev_lines.reverse();
-    Ok(Some((file_len, latest_keep.unwrap_or(false), rev_lines)))
+    Ok(Some(TailReadChunk {
+        len: file_len,
+        state: latest_state.unwrap_or_default(),
+        before_since,
+        lines: rev_lines,
+    }))
 }
 
 pub fn read_tail_lines_with_state(
@@ -632,43 +942,54 @@ pub fn read_tail_lines_with_state(
     max_lines: usize,
     min_level: Option<u8>,
 ) -> Result<(Vec<String>, u64, bool)> {
+    let filter = LogFilter {
+        min_level,
+        ..Default::default()
+    };
+    let (lines, offset, state) = read_tail_lines_filtered_with_state(files, max_lines, &filter)?;
+    Ok((lines, offset, state.record_keep))
+}
+
+pub fn read_tail_lines_filtered_with_state(
+    files: &[PathBuf],
+    max_lines: usize,
+    filter: &LogFilter,
+) -> Result<(Vec<String>, u64, FollowFilterState)> {
     let Some(latest) = files.last() else {
-        return Ok((Vec::new(), 0, false));
+        return Ok((Vec::new(), 0, FollowFilterState::default()));
     };
     if max_lines == 0 {
-        if let Some(lvl) = min_level {
-            let Some((offset, latest_keep, _)) =
-                read_file_tail_reverse(latest, 0, Some(lvl), true)?
-            else {
-                return Ok((Vec::new(), 0, false));
+        if !filter.is_empty() {
+            let Some(chunk) = read_file_tail_reverse(latest, 0, filter, true)? else {
+                return Ok((Vec::new(), 0, FollowFilterState::default()));
             };
-            return Ok((Vec::new(), offset, latest_keep));
+            return Ok((Vec::new(), chunk.len, chunk.state));
         }
         let meta = match fs::metadata(latest) {
             Ok(meta) => meta,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), 0, false)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok((Vec::new(), 0, FollowFilterState::default()));
+            }
             Err(err) => return Err(format!("{}: {err}", latest.display()).into()),
         };
-        return Ok((Vec::new(), meta.len(), false));
+        return Ok((Vec::new(), meta.len(), FollowFilterState::default()));
     }
     let mut chunks = Vec::new();
     let mut total = 0usize;
     let mut latest_offset = 0u64;
-    let mut latest_keep = false;
+    let mut latest_state = FollowFilterState::default();
     for (idx, path) in files.iter().rev().enumerate() {
         let remaining = max_lines.saturating_sub(total);
-        let Some((len, keep, filtered)) =
-            read_file_tail_reverse(path, remaining, min_level, idx == 0)?
-        else {
+        let Some(chunk) = read_file_tail_reverse(path, remaining, filter, idx == 0)? else {
             continue;
         };
         if idx == 0 {
-            latest_offset = len;
-            latest_keep = keep;
+            latest_offset = chunk.len;
+            latest_state = chunk.state;
         }
-        total += filtered.len();
-        chunks.push(filtered);
-        if total >= max_lines {
+        total += chunk.lines.len();
+        chunks.push(chunk.lines);
+        if total >= max_lines || chunk.before_since {
             break;
         }
     }
@@ -680,7 +1001,7 @@ pub fn read_tail_lines_with_state(
         let drop_n = combined.len() - max_lines;
         combined.drain(..drop_n);
     }
-    Ok((combined, latest_offset, latest_keep))
+    Ok((combined, latest_offset, latest_state))
 }
 
 pub fn read_single_file_tail(
@@ -732,11 +1053,13 @@ pub fn resolve_target_files(
 #[cfg(test)]
 mod tests {
     use super::{
-        build_file_appender, filter_lines_by_level, filter_lines_by_level_stateful, list_log_files,
-        parse_filter, read_tail_lines, read_tail_lines_with_state, resolve_file_level_from,
-        resolve_stream_level_from,
+        FollowFilterState, LogFilter, build_file_appender, filter_lines_by_level,
+        filter_lines_by_level_stateful, filter_lines_stateful, list_log_files, parse_filter,
+        parse_time_bound_at, read_tail_lines, read_tail_lines_filtered, read_tail_lines_with_state,
+        resolve_file_level_from, resolve_stream_level_from,
     };
     use crate::config::LogRotation;
+    use chrono::DateTime;
     use std::{fs, io::Write};
 
     #[test]
@@ -920,6 +1243,112 @@ mod tests {
         assert_eq!(
             tail_state,
             vec!["2026-12-17T10:01:00Z ERROR praxis::daemon: err-1"]
+        );
+    }
+
+    #[test]
+    fn filtered_log_reads_handle_grep_exclude_target_time_and_unstructured_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let f1 = logs.join("praxis.2026-12-19.log");
+        let f2 = logs.join("praxis.2026-12-20.log");
+        fs::write(
+            &f1,
+            "2026-12-19T09:00:00Z  INFO praxis::daemon: startup ok\n\
+             2026-12-19T09:05:00Z ERROR praxis::rpc::server: request failed\n\
+             \x20\x20caused by: Connection Timeout\n",
+        )
+        .unwrap();
+        fs::write(
+            &f2,
+            "2026-12-20T10:00:00Z  WARN praxis::rpc::server: heartbeat slow\n\
+             2026-12-20T10:05:00Z  WARN praxis::provider: retry timeout sess=s1\n\
+             2026-12-20T10:10:00Z ERROR praxis::daemon: disk full sess=s2\n",
+        )
+        .unwrap();
+        let paths = vec![f1, f2];
+
+        // Grep matches continuation line and keeps the full multi-line record.
+        let grep_cont = LogFilter::build(None, None, &["timeout".into()], &[], None, None).unwrap();
+        let matched = read_tail_lines_filtered(&paths, 10, &grep_cont).unwrap();
+        assert_eq!(
+            matched,
+            vec![
+                "2026-12-19T09:05:00Z ERROR praxis::rpc::server: request failed",
+                "  caused by: Connection Timeout",
+                "2026-12-20T10:05:00Z  WARN praxis::provider: retry timeout sess=s1",
+            ]
+        );
+
+        // Target + exclude + time window.
+        let combo = LogFilter::build(
+            Some("warn"),
+            Some("rpc"),
+            &[],
+            &["heartbeat".into()],
+            Some("2026-12-19T09:00:00Z"),
+            Some("2026-12-20T10:06:00Z"),
+        )
+        .unwrap();
+        let combo_lines = read_tail_lines_filtered(&paths, 10, &combo).unwrap();
+        assert_eq!(
+            combo_lines,
+            vec![
+                "2026-12-19T09:05:00Z ERROR praxis::rpc::server: request failed",
+                "  caused by: Connection Timeout",
+            ]
+        );
+
+        // Since > until is rejected.
+        assert!(
+            LogFilter::build(
+                None,
+                None,
+                &[],
+                &[],
+                Some("2026-12-20T11:00:00Z"),
+                Some("2026-12-20T10:00:00Z"),
+            )
+            .is_err()
+        );
+
+        // Relative duration parses cleanly.
+        let now = DateTime::parse_from_rfc3339("2026-12-20T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        assert_eq!(
+            parse_time_bound_at("15m", now).unwrap(),
+            now - 15 * 60 * 1000
+        );
+
+        // Unstructured log file (e.g. daemon.stderr / bridge log) supports grep + exclude.
+        let stderr = dir.path().join("daemon.stderr");
+        fs::write(&stderr, "boot ok\nWARN: slow ping\nERROR: fatal crash\n").unwrap();
+        let plain_filter =
+            LogFilter::build(None, None, &["error".into()], &["ping".into()], None, None).unwrap();
+        assert_eq!(
+            read_tail_lines_filtered(&[stderr], 10, &plain_filter).unwrap(),
+            vec!["ERROR: fatal crash"]
+        );
+
+        // Stateful follow filtering preserves header state across chunks.
+        let mut st = FollowFilterState::default();
+        let flt = LogFilter::build(Some("warn"), Some("daemon"), &[], &[], None, None).unwrap();
+        assert_eq!(
+            filter_lines_stateful(
+                &[
+                    "2026-12-20T11:00:00Z  INFO praxis::daemon: skip".into(),
+                    "2026-12-20T11:01:00Z  WARN praxis::daemon: keep-me".into(),
+                ],
+                &flt,
+                &mut st,
+            ),
+            vec!["2026-12-20T11:01:00Z  WARN praxis::daemon: keep-me"]
+        );
+        assert_eq!(
+            filter_lines_stateful(&["  continued detail".into()], &flt, &mut st),
+            vec!["  continued detail"]
         );
     }
 }
