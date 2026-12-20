@@ -50,7 +50,7 @@ mod runtime;
 pub mod sandbox;
 pub mod schedule;
 #[cfg(feature = "local")]
-mod skills;
+pub mod skills;
 pub mod todo;
 pub mod tui;
 #[cfg(feature = "local")]

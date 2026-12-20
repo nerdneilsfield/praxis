@@ -83,6 +83,12 @@ For work that must outlive the current turn, use `praxis.jobs.start(command, *, 
 - `await praxis.artifacts.list(session=None, turn_id=None)` returns metadata only (no file bytes). `await praxis.artifacts.get(ref, session=None)` returns one `Artifact`. `await artifact.read(offset=0, limit=None)` returns an `ArtifactChunk` (`data` as `bytes`, `nextOffset`, `eof`, `size`, `mime`, `name`, `sha256`, `capped`, `.text()`). Single reads are capped at 64 KiB.
 - `await praxis.publish(title, *, text="", files=())` archives any file entries (`Artifact`, path, `bytes`, or `(source, name)`) and records a `PublishedResult` with a `result_published` lifecycle event.
 
+## Handoffs (optional in-turn supplement)
+
+- `await praxis.handoff.create(*, through_seq=None, before=None, after=None, files=(), format=None, note=None)` creates an immutable `Handoff` snapshot (`handoff_id`, `session_id`, `workspace`, `workspace_label`, `through_seq`, `before`, `after`, `format`, `history_command`, `prompt`, `artifacts: list[Artifact]`, `created_at`). Requires the daemon.
+- `await praxis.handoff.read(handoff_id, *, session=None)` returns the stored `Handoff` (read-only).
+- Handoff takeover does **not** require Python. Recipients should use plain-shell CLI pointers as the primary workflow: `praxis handoff show <id> --json`, `praxis history around <session> <seq> --before N --after N --json`, `praxis search <query> --session <session> --json`, `praxis artifacts read <id>`, and `praxis skill praxis-handoff`.
+
 ## Structured UI (select, form, table, panel)
 
 - `await praxis.ui.select(title, options, *, multi=False, header=None)` reuses `user.ask` and single-shot decision settlement; options accept strings or `{value, label, description}` dicts and return stable option `value`(s).

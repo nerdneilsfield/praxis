@@ -900,6 +900,9 @@ impl Kernels {
                         | Request::ArtifactsRead { .. } => {
                             serve_artifacts(stream, req, history, hosted)?;
                         }
+                        Request::HandoffCreate { .. } | Request::HandoffRead { .. } => {
+                            serve_handoff(stream, req, history, hosted)?;
+                        }
                         Request::McpTools { server } => {
                             scope.spawn(move || {
                                 let result = mcp
@@ -1524,6 +1527,8 @@ impl Kernels {
                                     | Request::ArtifactsList { .. }
                                     | Request::ArtifactsGet { .. }
                                     | Request::ArtifactsRead { .. }
+                                    | Request::HandoffCreate { .. }
+                                    | Request::HandoffRead { .. }
                                     | Request::WebFetch { .. }
                                     | Request::WebScrape { .. }
                                     | Request::WebMap { .. }
@@ -3280,6 +3285,56 @@ fn serve_agent(
             Err(host::failure("invalid", "not an agent request")),
         ),
     }
+    Ok(())
+}
+
+fn serve_handoff(stream: UnixStream, req: Request, history: &History, hosted: bool) -> Result<()> {
+    let result = if hosted {
+        match req {
+            Request::HandoffCreate {
+                through_seq,
+                before,
+                after,
+                files,
+                format,
+                note,
+            } => daemon_call::<_, crate::rpc::types::HandoffResult>(
+                &history.state,
+                "session/handoff",
+                crate::rpc::types::SessionHandoffParams {
+                    session_id: history.session.clone(),
+                    through_seq,
+                    before,
+                    after,
+                    files,
+                    format,
+                    note,
+                    origin: None,
+                },
+            )
+            .and_then(|res| Ok(serde_json::to_value(res)?)),
+            Request::HandoffRead {
+                handoff_id,
+                session_id,
+            } => daemon_call::<_, crate::rpc::types::HandoffResult>(
+                &history.state,
+                "session/handoffRead",
+                crate::rpc::types::SessionHandoffReadParams {
+                    handoff_id,
+                    session_id,
+                    origin: None,
+                },
+            )
+            .and_then(|res| Ok(serde_json::to_value(res)?)),
+            _ => Err(host::failure("invalid", "not a handoff request")),
+        }
+    } else {
+        Err(host::failure(
+            "denied",
+            "handoff needs the daemon; this turn runs in the foreground",
+        ))
+    };
+    host::respond(stream, result);
     Ok(())
 }
 

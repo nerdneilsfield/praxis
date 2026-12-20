@@ -9550,7 +9550,7 @@ allow = ["read", "message"]
                 files: vec!["notes.md".into()],
                 format: Some(HandoffFormat::Prompt),
                 note: None,
-                origin: Some(both),
+                origin: Some(both.clone()),
             },
         )
         .await
@@ -9559,5 +9559,134 @@ allow = ["read", "message"]
         praxis::rpc::client::rpc_error_code(&prompt_with_files).as_deref(),
         Some("invalid")
     );
+
+    // 8. Distilled history summary (context_compact, agent_report, result_published, decisions,
+    //    multi-turn timeline), through_seq boundary isolation, and secret redaction.
+    let cutoff_seq = {
+        let db = rusqlite::Connection::open(state.join("history.db"))?;
+        let mut seq: i64 = db.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id = ?1",
+            [&turn.session_id],
+            |row| row.get(0),
+        )?;
+        let mut push_event = |turn_id: &str, kind: &str, payload: Value| -> Result<i64> {
+            seq += 1;
+            db.execute(
+                "INSERT INTO events(session_id, seq, turn_id, kind, payload) VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![&turn.session_id, seq, turn_id, kind, payload.to_string()],
+            )?;
+            Ok(seq)
+        };
+        push_event(
+            "compact-1",
+            "context_compact",
+            json!({
+                "summary": "Earlier turns migrated auth module with api_key=supersecretvalue123",
+                "from_seq": 1,
+                "to_seq": first.through_seq,
+                "tail_start_seq": first.through_seq
+            }),
+        )?;
+        push_event(
+            "t-summary",
+            "decision_opened",
+            json!({
+                "decision_id": "dec-1",
+                "kind": "approval",
+                "summary": "Keep SQLite WAL mode enabled",
+                "paths": [],
+                "diff": null
+            }),
+        )?;
+        push_event(
+            "t-summary",
+            "decision_resolved",
+            json!({
+                "decision_id": "dec-1",
+                "accepted": true
+            }),
+        )?;
+        push_event(
+            "t-summary",
+            "agent_report",
+            json!({
+                "summary": "Implemented handoff SQLite storage and RPC handlers",
+                "validation": "cargo test --test rpc handoff passed 1/1",
+                "blockers": "Waiting on downstream Feishu card review"
+            }),
+        )?;
+        let cutoff = push_event(
+            "t-summary",
+            "result_published",
+            json!({
+                "id": "res-1",
+                "title": "Handoff RPC Spec",
+                "text": "Verified Bearer abcdef1234567890 token is stripped",
+                "artifacts": [],
+                "created_at": 1
+            }),
+        )?;
+        push_event(
+            "t-future",
+            "result_published",
+            json!({
+                "id": "res-2",
+                "title": "POST_CUTOFF_MARKER",
+                "text": "Must not leak when through_seq=cutoff_seq",
+                "artifacts": [],
+                "created_at": 2
+            }),
+        )?;
+        cutoff
+    };
+
+    let distilled: HandoffResult = client
+        .request(
+            "session/handoff",
+            SessionHandoffParams {
+                session_id: turn.session_id.clone(),
+                through_seq: Some(cutoff_seq),
+                before: Some(15),
+                after: Some(15),
+                files: Vec::new(),
+                format: Some(HandoffFormat::Prompt),
+                note: Some("check key sk-proj-9876543210abcdef1234 before release".into()),
+                origin: Some(both),
+            },
+        )
+        .await?;
+    assert!(distilled.prompt.contains("Prior context summary:"));
+    assert!(
+        distilled
+            .prompt
+            .contains("Earlier turns migrated auth module")
+    );
+    assert!(
+        distilled
+            .prompt
+            .contains("Implemented handoff SQLite storage")
+    );
+    assert!(
+        distilled
+            .prompt
+            .contains("cargo test --test rpc handoff passed 1/1")
+    );
+    assert!(
+        distilled
+            .prompt
+            .contains("[accepted] Keep SQLite WAL mode enabled")
+    );
+    assert!(distilled.prompt.contains("Handoff RPC Spec:"));
+    assert!(
+        distilled
+            .prompt
+            .contains("Waiting on downstream Feishu card review")
+    );
+    assert!(distilled.prompt.contains("Recent turns:"));
+    assert!(!distilled.prompt.contains("POST_CUTOFF_MARKER"));
+    assert!(!distilled.prompt.contains("supersecretvalue123"));
+    assert!(!distilled.prompt.contains("abcdef1234567890"));
+    assert!(!distilled.prompt.contains("sk-proj-9876543210abcdef1234"));
+    assert!(distilled.prompt.contains("[REDACTED]"));
     Ok(())
 }

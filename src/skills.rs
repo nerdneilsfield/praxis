@@ -29,12 +29,13 @@ struct Skill {
 }
 
 /// Skills shipped in the binary, in the order they are listed.
-const BUILTIN: [&str; 7] = [
+const BUILTIN: [&str; 8] = [
     include_str!("skills/builtin/praxis-python/SKILL.md"),
     include_str!("skills/builtin/praxis-agents/SKILL.md"),
     include_str!("skills/builtin/praxis-host/SKILL.md"),
     include_str!("skills/builtin/praxis-interpreters/SKILL.md"),
     include_str!("skills/builtin/praxis-charts/SKILL.md"),
+    include_str!("skills/builtin/praxis-handoff/SKILL.md"),
     include_str!("skills/builtin/web-search/SKILL.md"),
     concat!(
         include_str!("skills/builtin/praxis-workflow/SKILL.md"),
@@ -78,14 +79,22 @@ pub(crate) fn is_builtin(name: &str) -> bool {
     BUILTIN_CACHE.names.contains(name)
 }
 
+/// Return the embedded text of a built-in skill without requiring a daemon or config.
+pub fn read_builtin(name: &str) -> Option<&'static str> {
+    builtin()
+        .iter()
+        .find(|skill| skill.name == name)
+        .and_then(|skill| skill.text)
+}
+
 #[derive(Clone)]
-pub(crate) struct Skills {
+pub struct Skills {
     global: Vec<PathBuf>,
     project: Option<PathBuf>,
 }
 
 impl Skills {
-    pub(crate) fn from_config(config: &Config) -> Self {
+    pub fn from_config(config: &Config) -> Self {
         let mut global = Vec::new();
         if let Some(home) = env::var_os("HOME") {
             global.push(PathBuf::from(home).join(".agents/skills"));
@@ -130,7 +139,7 @@ impl Skills {
         )
     }
 
-    pub(crate) fn read(&self, name: &str) -> Result<Value> {
+    pub fn read(&self, name: &str) -> Result<Value> {
         let skill = self
             .find()
             .into_iter()
@@ -489,6 +498,7 @@ mod tests {
                 ("praxis-host", "builtin"),
                 ("praxis-interpreters", "builtin"),
                 ("praxis-charts", "builtin"),
+                ("praxis-handoff", "builtin"),
                 ("web-search", "builtin"),
                 ("praxis-workflow", "builtin"),
                 ("alpha", "global"),

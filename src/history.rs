@@ -4912,7 +4912,8 @@ impl History {
         })
     }
 
-    /// Compact summary up to `through_seq` used to build a handoff prompt without dumping full history.
+    /// Distilled, bounded historical summary up to `through_seq` used to build a handoff prompt
+    /// without dumping raw event history.
     pub(crate) fn handoff_summary(&self, through_seq: i64) -> Result<HandoffContextSummary> {
         let name: Option<String> = self
             .db
@@ -4923,6 +4924,18 @@ impl History {
             )
             .optional()?
             .flatten();
+        let compact_summary: Option<String> = self
+            .db
+            .query_row(
+                "SELECT json_extract(payload,'$.summary') FROM events \
+                 WHERE session_id=?1 AND seq<=?2 AND kind='context_compact' \
+                 ORDER BY seq DESC LIMIT 1",
+                params![&self.session, through_seq],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+            .filter(|s| !s.trim().is_empty());
         let goal_events = query_events(
             &self.db,
             "SELECT rowid,seq,turn_id,kind,payload,at FROM events \
@@ -4932,18 +4945,28 @@ impl History {
         )?;
         let mut goal_text: Option<String> = None;
         let mut goal_done = false;
+        let mut goal_done_summary: Option<String> = None;
         let mut goal_set_seq: i64 = 0;
         for event in goal_events {
             match event.kind.as_str() {
                 "goal_set" => {
                     goal_text = event.payload["text"].as_str().map(str::to_owned);
                     goal_done = false;
+                    goal_done_summary = None;
                     goal_set_seq = event.seq;
                 }
-                "goal_done" => goal_done = true,
+                "goal_done" => {
+                    goal_done = true;
+                    goal_done_summary = event.payload["summary"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                }
                 "goal_cleared" => {
                     goal_text = None;
                     goal_done = false;
+                    goal_done_summary = None;
                     goal_set_seq = event.seq;
                 }
                 _ => {}
@@ -4964,36 +4987,218 @@ impl History {
             }
             None => Vec::new(),
         };
-        let latest_user: Option<String> = self
-            .db
-            .query_row(
-                "SELECT COALESCE(json_extract(payload,'$.content'), json_extract(payload,'$.text')) \
-                 FROM events WHERE session_id=?1 AND seq<=?2 AND kind='user_message' \
-                 ORDER BY seq DESC LIMIT 1",
-                params![&self.session, through_seq],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()?
-            .flatten()
-            .filter(|s| !s.trim().is_empty());
-        let latest_reply: Option<String> = self
-            .db
-            .query_row(
-                "SELECT json_extract(payload,'$.text') FROM events \
-                 WHERE session_id=?1 AND seq<=?2 AND kind='turn_finished' \
-                   AND turn_id NOT LIKE 'compact-%' \
-                 ORDER BY seq DESC LIMIT 1",
-                params![&self.session, through_seq],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()?
-            .flatten()
-            .filter(|s| !s.trim().is_empty());
+
+        // Formal agent reports (summary / validation / blockers), latest 3 in chronological order.
+        let mut report_events = query_events(
+            &self.db,
+            "SELECT rowid,seq,turn_id,kind,payload,at FROM events \
+             WHERE session_id=?1 AND seq<=?2 AND kind='agent_report' \
+             ORDER BY seq DESC LIMIT 3",
+            params![&self.session, through_seq],
+        )?;
+        report_events.reverse();
+        let reports: Vec<HandoffReport> = report_events
+            .into_iter()
+            .filter_map(|e| {
+                let summary = e.payload["summary"]
+                    .as_str()
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_owned();
+                let validation = e.payload["validation"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let blockers = e.payload["blockers"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if summary.is_empty() && validation.is_none() && blockers.is_none() {
+                    None
+                } else {
+                    Some(HandoffReport {
+                        summary,
+                        validation,
+                        blockers,
+                    })
+                }
+            })
+            .collect();
+
+        // Published results (title + text), latest 3 in chronological order.
+        let mut published_events = query_events(
+            &self.db,
+            "SELECT rowid,seq,turn_id,kind,payload,at FROM events \
+             WHERE session_id=?1 AND seq<=?2 AND kind='result_published' \
+             ORDER BY seq DESC LIMIT 3",
+            params![&self.session, through_seq],
+        )?;
+        published_events.reverse();
+        let published_results: Vec<HandoffPublished> = published_events
+            .into_iter()
+            .filter_map(|e| {
+                let title = e.payload["title"]
+                    .as_str()
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_owned();
+                let text = e.payload["text"]
+                    .as_str()
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_owned();
+                if title.is_empty() && text.is_empty() {
+                    None
+                } else {
+                    Some(HandoffPublished { title, text })
+                }
+            })
+            .collect();
+
+        // Decisions up to `through_seq`: correlate opened summaries with resolution status.
+        let decision_events = query_events(
+            &self.db,
+            "SELECT rowid,seq,turn_id,kind,payload,at FROM events \
+             WHERE session_id=?1 AND seq<=?2 AND kind IN ('decision_opened','decision_resolved') \
+             ORDER BY seq",
+            params![&self.session, through_seq],
+        )?;
+        let mut decision_order: Vec<String> = Vec::new();
+        let mut decision_map: std::collections::HashMap<String, HandoffDecision> =
+            std::collections::HashMap::new();
+        for event in decision_events {
+            let Some(id) = event.payload["decision_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            match event.kind.as_str() {
+                "decision_opened" => {
+                    let summary = event.payload["summary"]
+                        .as_str()
+                        .map(str::trim)
+                        .unwrap_or_default()
+                        .to_owned();
+                    if !decision_map.contains_key(id) {
+                        decision_order.push(id.to_owned());
+                    }
+                    decision_map.insert(
+                        id.to_owned(),
+                        HandoffDecision {
+                            summary,
+                            status: "pending".into(),
+                        },
+                    );
+                }
+                "decision_resolved" => {
+                    let accepted = event.payload["accepted"].as_bool().unwrap_or(false);
+                    let status = if accepted { "accepted" } else { "declined" };
+                    let entry = decision_map.entry(id.to_owned()).or_insert_with(|| {
+                        decision_order.push(id.to_owned());
+                        HandoffDecision {
+                            summary: id.to_owned(),
+                            status: status.into(),
+                        }
+                    });
+                    entry.status = status.into();
+                }
+                _ => {}
+            }
+        }
+        let mut decisions: Vec<HandoffDecision> = decision_order
+            .into_iter()
+            .filter_map(|id| decision_map.remove(&id))
+            .filter(|d| !d.summary.is_empty())
+            .collect();
+        if decisions.len() > 3 {
+            decisions = decisions.split_off(decisions.len() - 3);
+        }
+
+        // Recent non-compact turn timeline up to `through_seq` (bounded to latest 4 turns).
+        let turn_events = query_events(
+            &self.db,
+            "SELECT rowid,seq,turn_id,kind,payload,at FROM events \
+             WHERE session_id=?1 AND seq<=?2 \
+               AND kind IN ('user_message','turn_finished','turn_failed','turn_cancelled') \
+               AND turn_id NOT LIKE 'compact-%' \
+             ORDER BY seq DESC LIMIT 24",
+            params![&self.session, through_seq],
+        )?;
+        let mut turn_order: Vec<String> = Vec::new();
+        let mut turn_map: std::collections::HashMap<String, HandoffTurn> =
+            std::collections::HashMap::new();
+        for event in turn_events.into_iter().rev() {
+            let tid = event.turn.clone();
+            let entry = turn_map.entry(tid.clone()).or_insert_with(|| {
+                turn_order.push(tid);
+                HandoffTurn {
+                    request: None,
+                    outcome: "in_progress".into(),
+                    detail: None,
+                }
+            });
+            match event.kind.as_str() {
+                "user_message" => {
+                    let text = event.payload["content"]
+                        .as_str()
+                        .or_else(|| event.payload["text"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(t) = text {
+                        entry.request = Some(t.to_owned());
+                    }
+                }
+                "turn_finished" => {
+                    entry.outcome = "finished".into();
+                    let text = event.payload["text"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(t) = text {
+                        entry.detail = Some(t.to_owned());
+                    }
+                }
+                "turn_failed" | "turn_cancelled" => {
+                    entry.outcome = if event.kind == "turn_failed" {
+                        "failed".into()
+                    } else {
+                        "cancelled".into()
+                    };
+                    let reason = event.payload["error"]
+                        .as_str()
+                        .or_else(|| event.payload["reason"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    entry.detail = reason.map(str::to_owned);
+                }
+                _ => {}
+            }
+        }
+        let mut recent_turns: Vec<HandoffTurn> = turn_order
+            .into_iter()
+            .filter_map(|tid| turn_map.remove(&tid))
+            .filter(|t| t.request.is_some() || t.detail.is_some())
+            .collect();
+        if recent_turns.len() > 4 {
+            recent_turns = recent_turns.split_off(recent_turns.len() - 4);
+        }
+
+        let latest_user = recent_turns.iter().rev().find_map(|t| t.request.clone());
+        let latest_reply = recent_turns
+            .iter()
+            .rev()
+            .find(|t| t.outcome == "finished")
+            .and_then(|t| t.detail.clone());
         let latest_turn_outcome: Option<(String, Option<String>)> = self
             .db
             .query_row(
                 "SELECT kind, payload FROM events WHERE session_id=?1 AND seq<=?2 \
                  AND kind IN ('turn_finished','turn_failed','turn_cancelled') \
+                 AND turn_id NOT LIKE 'compact-%' \
                  ORDER BY seq DESC LIMIT 1",
                 params![&self.session, through_seq],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
@@ -5012,14 +5217,25 @@ impl History {
             Some((kind, reason)) if kind == "turn_failed" || kind == "turn_cancelled" => {
                 Some(reason.unwrap_or(kind))
             }
-            _ => None,
+            _ => decisions
+                .iter()
+                .rev()
+                .find(|d| d.status == "pending")
+                .map(|d| format!("pending decision: {}", d.summary))
+                .or_else(|| reports.last().and_then(|r| r.blockers.clone())),
         };
         let key_files = self.changed_paths_before(through_seq.saturating_add(1))?;
         Ok(HandoffContextSummary {
             name,
+            compact_summary,
             goal_text,
             goal_done,
+            goal_done_summary,
             todos,
+            reports,
+            published_results,
+            decisions,
+            recent_turns,
             blocker,
             key_files,
             latest_user,
@@ -5028,11 +5244,39 @@ impl History {
     }
 }
 
+pub(crate) struct HandoffReport {
+    pub summary: String,
+    pub validation: Option<String>,
+    pub blockers: Option<String>,
+}
+
+pub(crate) struct HandoffPublished {
+    pub title: String,
+    pub text: String,
+}
+
+pub(crate) struct HandoffDecision {
+    pub summary: String,
+    pub status: String,
+}
+
+pub(crate) struct HandoffTurn {
+    pub request: Option<String>,
+    pub outcome: String,
+    pub detail: Option<String>,
+}
+
 pub(crate) struct HandoffContextSummary {
     pub name: Option<String>,
+    pub compact_summary: Option<String>,
     pub goal_text: Option<String>,
     pub goal_done: bool,
+    pub goal_done_summary: Option<String>,
     pub todos: Vec<TodoItem>,
+    pub reports: Vec<HandoffReport>,
+    pub published_results: Vec<HandoffPublished>,
+    pub decisions: Vec<HandoffDecision>,
+    pub recent_turns: Vec<HandoffTurn>,
     pub blocker: Option<String>,
     pub key_files: Vec<String>,
     pub latest_user: Option<String>,

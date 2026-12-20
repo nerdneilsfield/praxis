@@ -147,6 +147,81 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
             {"action": "move", "seq": 8, "before": None}, {"action": "remove", "seq": 9},
         ])
 
+    async def test_handoff_create_and_read(self):
+        payload = {
+            "handoff_id": "h1",
+            "session_id": "s1",
+            "workspace": "/repo",
+            "workspace_label": "repo",
+            "through_seq": 42,
+            "before": 10,
+            "after": 5,
+            "format": "bundle",
+            "history_command": "praxis history around s1 42 --before 10 --after 5 --json",
+            "prompt": "# Praxis Session Handoff (h1)\n",
+            "artifacts": [
+                {
+                    "id": "a1",
+                    "session_id": "s1",
+                    "turn_id": "t1",
+                    "name": "notes.md",
+                    "mime": "text/markdown",
+                    "size": 128,
+                    "sha256": "deadbeef",
+                    "created_at": 1000,
+                }
+            ],
+            "created_at": 2000,
+        }
+        async with FakeHost({"result": payload}) as host:
+            created = await praxis.handoff.create(
+                through_seq=42,
+                before=10,
+                after=5,
+                files=("notes.md",),
+                format="bundle",
+                note="continue verification",
+            )
+            loaded = await praxis.handoff.read("h1", session="s1")
+
+        self.assertEqual(
+            host.requests[0][1],
+            {
+                "op": "handoff.create",
+                "through_seq": 42,
+                "before": 10,
+                "after": 5,
+                "files": ["notes.md"],
+                "format": "bundle",
+                "note": "continue verification",
+            },
+        )
+        self.assertEqual(
+            host.requests[1][1],
+            {"op": "handoff.read", "handoff_id": "h1", "session": "s1"},
+        )
+        for item in (created, loaded):
+            self.assertIsInstance(item, praxis.Handoff)
+            self.assertEqual(item.handoff_id, "h1")
+            self.assertEqual(item.session_id, "s1")
+            self.assertEqual(item.workspace, "/repo")
+            self.assertEqual(item.workspace_label, "repo")
+            self.assertEqual(item.through_seq, 42)
+            self.assertEqual(item.before, 10)
+            self.assertEqual(item.after, 5)
+            self.assertEqual(item.format, "bundle")
+            self.assertEqual(
+                item.history_command,
+                "praxis history around s1 42 --before 10 --after 5 --json",
+            )
+            self.assertEqual(item.prompt, "# Praxis Session Handoff (h1)\n")
+            self.assertEqual(item.created_at, 2000)
+            self.assertEqual(len(item.artifacts), 1)
+            self.assertIsInstance(item.artifacts[0], praxis.Artifact)
+            self.assertEqual(item.artifacts[0].id, "a1")
+            self.assertEqual(item.artifacts[0].name, "notes.md")
+            self.assertEqual(item.artifacts[0].size, 128)
+
     async def test_history_read_request_omits_empty_limit(self):
         async with FakeHost({"result": [{"seq": 1, "kind": "user_message", "text": "hi"}]}) as host:
             events = await praxis.history.read(after=4)

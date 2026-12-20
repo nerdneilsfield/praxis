@@ -27,6 +27,7 @@ import json
 import os
 import socket
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field, fields
 
 _OUTSIDE = "praxis 只能在执行中的程序里使用"
@@ -1766,6 +1767,61 @@ class PublishedResult:
     text: str
     artifacts: list
     created_at: int
+
+
+@dataclass
+class Handoff:
+    """不可变会话交接快照（回合内可选补充 API；接手方无需 Python，优先使用 CLI 指针）。"""
+
+    handoff_id: str
+    session_id: str
+    workspace: str
+    workspace_label: str
+    through_seq: int
+    before: int
+    after: int
+    format: str
+    history_command: str
+    prompt: str
+    artifacts: list[Artifact] = field(default_factory=list)
+    created_at: int = 0
+
+
+def _handoff_from(row):
+    items = [_take(Artifact, item) for item in row.get("artifacts") or []]
+    return _take(Handoff, {**row, "artifacts": items})
+
+
+class handoff:
+    """会话交接快照（回合内可选补充 API；接手方无需 Python，优先使用 CLI 指针）。"""
+
+    @staticmethod
+    async def create(
+        *,
+        through_seq: int | None = None,
+        before: int | None = None,
+        after: int | None = None,
+        files: Sequence[str] = (),
+        format: str | None = None,
+        note: str | None = None,
+    ) -> Handoff:
+        """为当前会话创建不可变交接快照，返回 Handoff。需要 Daemon。"""
+        row = await _call(
+            "handoff.create",
+            through_seq=through_seq,
+            before=before,
+            after=after,
+            files=list(files) if files else None,
+            format=format,
+            note=note,
+        )
+        return _handoff_from(row)
+
+    @staticmethod
+    async def read(handoff_id: str, *, session: str | None = None) -> Handoff:
+        """按 handoff_id 只读查询不可变交接快照，返回 Handoff。需要 Daemon。"""
+        row = await _call("handoff.read", handoff_id=handoff_id, session=session)
+        return _handoff_from(row)
 
 
 class artifacts:

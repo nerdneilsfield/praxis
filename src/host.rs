@@ -260,6 +260,12 @@ pub(crate) fn capabilities(
         ),
         entry("context.status", "await praxis.context.status()", None),
         entry("skills.list", "await praxis.skills.list()", None),
+        entry(
+            "handoff.create",
+            "praxis host handoff create [--file PATH]...",
+            bridge.or(daemon),
+        ),
+        entry("handoff.read", "praxis host handoff show <ID>", daemon),
         entry("mcp.tools", "await praxis.mcp.servers()", bridge.or(mcp)),
         entry("process.network", "/permissions", bridge.or(network)),
         entry("workspace.write", "/permissions", bridge.or(write)),
@@ -815,6 +821,27 @@ pub(crate) enum Request {
         #[serde(default)]
         backend: Option<String>,
     },
+    #[serde(rename = "handoff.create")]
+    HandoffCreate {
+        #[serde(default)]
+        through_seq: Option<i64>,
+        #[serde(default)]
+        before: Option<i64>,
+        #[serde(default)]
+        after: Option<i64>,
+        #[serde(default)]
+        files: Vec<String>,
+        #[serde(default)]
+        format: Option<crate::rpc::types::HandoffFormat>,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    #[serde(rename = "handoff.read")]
+    HandoffRead {
+        handoff_id: String,
+        #[serde(default)]
+        session_id: Option<String>,
+    },
     /// Unified web search via MCP/Magpie or configured Praxis fallback backend.
     #[serde(rename = "web.search")]
     WebSearch {
@@ -854,6 +881,9 @@ pub enum Action {
     /// Show, fold, or pin the context of this session
     #[command(subcommand)]
     Session(Session),
+    /// Create or read immutable session handoffs
+    #[command(subcommand)]
+    Handoff(Handoff),
     /// Schedule prompts for this or another session
     #[command(subcommand)]
     Schedule(Schedule),
@@ -1068,6 +1098,41 @@ pub enum Session {
     },
     Unpin {
         seq: i64,
+    },
+}
+
+fn handoff_format_arg(raw: &str) -> std::result::Result<crate::rpc::types::HandoffFormat, String> {
+    match raw {
+        "prompt" => Ok(crate::rpc::types::HandoffFormat::Prompt),
+        "bundle" => Ok(crate::rpc::types::HandoffFormat::Bundle),
+        other => Err(format!(
+            "invalid format {other:?}: expected prompt or bundle"
+        )),
+    }
+}
+
+#[derive(Subcommand)]
+pub enum Handoff {
+    /// Create an immutable handoff snapshot for this session
+    Create {
+        #[arg(long)]
+        through_seq: Option<i64>,
+        #[arg(long)]
+        before: Option<i64>,
+        #[arg(long)]
+        after: Option<i64>,
+        #[arg(long = "file")]
+        files: Vec<String>,
+        #[arg(long, value_parser = handoff_format_arg)]
+        format: Option<crate::rpc::types::HandoffFormat>,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Read an immutable handoff snapshot by ID
+    Show {
+        id: String,
+        #[arg(long)]
+        session: Option<String>,
     },
 }
 #[derive(Subcommand)]
@@ -1494,6 +1559,25 @@ fn to_request(action: Action) -> Result<Request> {
         }
         Action::Session(Session::Pin { seq }) => Request::SessionPin { seq },
         Action::Session(Session::Unpin { seq }) => Request::SessionUnpin { seq },
+        Action::Handoff(Handoff::Create {
+            through_seq,
+            before,
+            after,
+            files,
+            format,
+            note,
+        }) => Request::HandoffCreate {
+            through_seq,
+            before,
+            after,
+            files,
+            format,
+            note,
+        },
+        Action::Handoff(Handoff::Show { id, session }) => Request::HandoffRead {
+            handoff_id: id,
+            session_id: session,
+        },
         Action::Schedule(Schedule::Add {
             at,
             every,
@@ -2013,5 +2097,111 @@ mod tests {
             }
             other => panic!("unexpected request: {other:?}"),
         }
+    }
+
+    #[test]
+    fn host_handoff_cli_and_capabilities() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(subcommand)]
+            action: super::Action,
+        }
+
+        let fg_caps = super::capabilities(
+            super::Access::Foreground,
+            &crate::config::Sandbox::default(),
+            &serde_json::json!([]),
+            &super::WebCapabilities::default(),
+        );
+        fn find<'a>(caps: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+            caps.as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["name"] == name)
+                .unwrap()
+        }
+        assert_eq!(find(&fg_caps, "handoff.create")["available"], false);
+        assert_eq!(find(&fg_caps, "handoff.create")["reason"], "需要 daemon");
+        assert_eq!(find(&fg_caps, "handoff.read")["available"], false);
+        assert_eq!(find(&fg_caps, "handoff.read")["reason"], "需要 daemon");
+
+        let bridge_caps = super::capabilities(
+            super::Access::Bridge { control: false },
+            &crate::config::Sandbox::default(),
+            &serde_json::json!([]),
+            &super::WebCapabilities::default(),
+        );
+        assert_eq!(find(&bridge_caps, "handoff.create")["available"], false);
+        assert_eq!(
+            find(&bridge_caps, "handoff.create")["reason"],
+            "Bridge 不支持直接执行"
+        );
+        assert_eq!(find(&bridge_caps, "handoff.read")["available"], true);
+
+        let daemon_caps = super::capabilities(
+            super::Access::Daemon,
+            &crate::config::Sandbox::default(),
+            &serde_json::json!([]),
+            &super::WebCapabilities::default(),
+        );
+        assert_eq!(find(&daemon_caps, "handoff.create")["available"], true);
+        assert_eq!(find(&daemon_caps, "handoff.read")["available"], true);
+
+        let created = Wrapper::try_parse_from([
+            "host",
+            "handoff",
+            "create",
+            "--through-seq",
+            "12",
+            "--before",
+            "5",
+            "--after",
+            "7",
+            "--file",
+            "plan.md",
+            "--file",
+            "notes.md",
+            "--format",
+            "bundle",
+            "--note",
+            "continue here",
+        ])
+        .unwrap();
+        match super::to_request(created.action).unwrap() {
+            super::Request::HandoffCreate {
+                through_seq,
+                before,
+                after,
+                files,
+                format,
+                note,
+            } => {
+                assert_eq!(through_seq, Some(12));
+                assert_eq!(before, Some(5));
+                assert_eq!(after, Some(7));
+                assert_eq!(files, vec!["plan.md", "notes.md"]);
+                assert_eq!(format, Some(crate::rpc::types::HandoffFormat::Bundle));
+                assert_eq!(note.as_deref(), Some("continue here"));
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+
+        let shown =
+            Wrapper::try_parse_from(["host", "handoff", "show", "h-123", "--session", "sess-1"])
+                .unwrap();
+        match super::to_request(shown.action).unwrap() {
+            super::Request::HandoffRead {
+                handoff_id,
+                session_id,
+            } => {
+                assert_eq!(handoff_id, "h-123");
+                assert_eq!(session_id.as_deref(), Some("sess-1"));
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+
+        assert!(Wrapper::try_parse_from(["host", "handoff", "create", "--format", "bad"]).is_err());
     }
 }

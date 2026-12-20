@@ -19,6 +19,7 @@ praxis host agent spawn [--name NAME] [--model ID] [--effort LEVEL] [--detach] [
 praxis host agent list | status ID | wait [--any] [--timeout MS] [ID...] | events ID [--after SEQ] | cancel ID
 praxis host agent send (ID|parent) TEXT --how queue|steer|redirect
 praxis host session context | fold [--through SEQ] | unfold | compact [--instructions TEXT] | pin SEQ | unpin SEQ
+praxis host handoff create [--through SEQ] [--before N] [--after N] [--file PATH]... [--format prompt|bundle] [--note TEXT] | show ID [--session ID]   # optional in-turn supplement; recipients use standalone CLI without Python
 praxis host schedule add (--at SPEC | --every DURATION | --cron EXPR) [--session ID] PROMPT | list | rm ID
 praxis host web fetch [--raw] URL
 praxis host web scrape [--format FMT]... [--full-page] [--include-tag TAG]... [--exclude-tag TAG]... [--max-length N] [--backend BACKEND] URL
@@ -62,3 +63,7 @@ For a nonempty page, pass `before=page[0].seq` for older rows or
 Use `peer = praxis.session("name-or-id")` in Python. `await peer.summary()` returns the latest turn's status, call count, seq and final answer. Use `await peer.summary("folded")` for a tool list, `"light"` for commands and previews, or `"full"` for stored payloads. Scope any level with `turn_id=` and an exclusive `after=` seq. Spawned agents and `praxis.parent` have the same API.
 
 The daemon sends a short reminder for unread results. Successful `praxis host agent wait`, Python agent waits and reading the terminal answer through summary/history consume that reminder. A timeout or progress check preserves it. Python `spawn`, session and group `send` accept `notify="auto"` (default), `True` (always send full reply) or `False` (silent). See `praxis-agents` for background examples.
+
+## Handoffs
+
+`praxis host handoff create` and `praxis host handoff show <id>` are optional in-turn supplements when you are already inside an active Praxis turn. Standalone recipients may have no Python at all, so give them plain-shell CLI pointers as the primary takeover workflow: `praxis handoff show <id> --json`, `praxis history around <session> <seq> --before N --after N --json`, `praxis search <query> --session <session> --json`, `praxis artifacts read <id>`, and `praxis skill praxis-handoff`.

@@ -3696,6 +3696,129 @@ fn handoff_mime(path: &str) -> (&'static str, &'static str) {
     }
 }
 
+fn is_secret_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
+}
+
+fn redact_secrets(input: &str) -> String {
+    // 1. Redact Bearer tokens and explicit secret key-value assignments, plus known token prefixes.
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        // Case-insensitive "Bearer <token>"
+        if rest.len() >= 7 && rest.is_char_boundary(7) && rest[..7].eq_ignore_ascii_case("bearer ")
+        {
+            out.push_str(&rest[..7]);
+            rest = &rest[7..];
+            let token_len = rest
+                .bytes()
+                .take_while(|b| is_secret_token_char(*b))
+                .count();
+            if token_len >= 8 {
+                out.push_str("[REDACTED]");
+                rest = &rest[token_len..];
+                continue;
+            }
+        }
+
+        // Known credential prefixes (sk-, sk_, pk_live_, ghp_, gho_, ghu_, ghs_, github_pat_, xoxb-, xoxp-, AIza, AKIA)
+        const PREFIXES: &[&str] = &[
+            "github_pat_",
+            "sk-ant-",
+            "sk-proj-",
+            "pk_live_",
+            "sk_live_",
+            "xoxb-",
+            "xoxp-",
+            "ghp_",
+            "gho_",
+            "ghu_",
+            "ghs_",
+            "AIza",
+            "AKIA",
+            "sk-",
+        ];
+        if let Some(prefix) = PREFIXES.iter().find(|p| rest.starts_with(**p)) {
+            let token_len = rest
+                .bytes()
+                .take_while(|b| is_secret_token_char(*b))
+                .count();
+            if token_len >= prefix.len() + 8 {
+                out.push_str("[REDACTED]");
+                rest = &rest[token_len..];
+                continue;
+            }
+        }
+
+        // Key-value assignments like api_key=..., token: "...", secret=..., password=...
+        const KV_KEYS: &[&str] = &[
+            "client_secret",
+            "refresh_token",
+            "access_token",
+            "auth_token",
+            "api_secret",
+            "api_key",
+            "apikey",
+            "password",
+            "passwd",
+            "secret",
+            "token",
+        ];
+        let mut matched_kv = false;
+        for key in KV_KEYS {
+            let klen = key.len();
+            if rest.len() > klen
+                && rest.is_char_boundary(klen)
+                && rest[..klen].eq_ignore_ascii_case(key)
+            {
+                let after_key = &rest[klen..];
+                let trimmed = after_key.trim_start_matches([' ', '\t']);
+                if let Some(sep) = trimmed.as_bytes().first().copied()
+                    && (sep == b'=' || sep == b':')
+                {
+                    let after_sep = &trimmed[1..];
+                    let val_ws = after_sep.len() - after_sep.trim_start_matches([' ', '\t']).len();
+                    let val_start = &after_sep[val_ws..];
+                    let (quote, val_body) = match val_start.as_bytes().first().copied() {
+                        Some(q @ (b'"' | b'\'')) => (Some(q as char), &val_start[1..]),
+                        _ => (None, val_start),
+                    };
+                    let val_len = val_body
+                        .bytes()
+                        .take_while(|b| is_secret_token_char(*b))
+                        .count();
+                    if val_len >= 6 {
+                        let prefix_len = rest.len() - val_start.len();
+                        out.push_str(&rest[..prefix_len]);
+                        if let Some(q) = quote {
+                            out.push(q);
+                            out.push_str("[REDACTED]");
+                            rest = &val_body[val_len..];
+                            if rest.starts_with(q) {
+                                out.push(q);
+                                rest = &rest[1..];
+                            }
+                        } else {
+                            out.push_str("[REDACTED]");
+                            rest = &val_body[val_len..];
+                        }
+                        matched_kv = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if matched_kv {
+            continue;
+        }
+
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    out
+}
+
 fn sanitize_handoff_text(raw: &str, ws_canon: &Path, ws_raw: &Path, limit: usize) -> String {
     let mut text = raw.trim().to_owned();
     for root in [ws_canon, ws_raw] {
@@ -3714,6 +3837,7 @@ fn sanitize_handoff_text(raw: &str, ws_canon: &Path, ws_raw: &Path, limit: usize
     {
         text = text.replace(&home, "~");
     }
+    text = redact_secrets(&text);
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let (cut, truncated) = crate::web::truncate_utf8(&collapsed, limit);
     if truncated {
@@ -3909,32 +4033,104 @@ pub(super) fn session_handoff(
         prompt.push_str(&format!("\n## Handoff Note\n{clean}\n"));
     }
 
-    if summary.goal_text.is_some()
+    let has_summary = summary.compact_summary.is_some()
+        || summary.goal_text.is_some()
         || !summary.todos.is_empty()
+        || !summary.reports.is_empty()
+        || !summary.published_results.is_empty()
+        || !summary.decisions.is_empty()
+        || !summary.recent_turns.is_empty()
         || summary.blocker.is_some()
         || !summary.key_files.is_empty()
         || summary.latest_user.is_some()
-        || summary.latest_reply.is_some()
-    {
+        || summary.latest_reply.is_some();
+
+    if has_summary {
         prompt.push_str("\n## Summary\n");
         if let Some(goal) = summary.goal_text.as_deref() {
             let status = if summary.goal_done { "done" } else { "active" };
             let clean = sanitize_handoff_text(goal, &ws_canon, &ws, 240);
-            prompt.push_str(&format!("- Goal ({status}): {clean}\n"));
-        }
-        let done_todos: Vec<_> = summary
-            .todos
-            .iter()
-            .filter(|t| t.status == "done")
-            .take(5)
-            .collect();
-        if !done_todos.is_empty() {
-            prompt.push_str("- Completed:\n");
-            for item in done_todos {
-                let clean = sanitize_handoff_text(&item.text, &ws_canon, &ws, 160);
-                prompt.push_str(&format!("  - {clean}\n"));
+            if let Some(done_sum) = summary.goal_done_summary.as_deref() {
+                let clean_done = sanitize_handoff_text(done_sum, &ws_canon, &ws, 200);
+                prompt.push_str(&format!("- Goal ({status}): {clean} — {clean_done}\n"));
+            } else {
+                prompt.push_str(&format!("- Goal ({status}): {clean}\n"));
             }
         }
+        if let Some(compact) = summary.compact_summary.as_deref() {
+            let clean = sanitize_handoff_text(compact, &ws_canon, &ws, 480);
+            if !clean.is_empty() {
+                prompt.push_str(&format!("- Prior context summary: {clean}\n"));
+            }
+        }
+
+        // Completed work: done todos + agent reports + published results (deduplicated, bounded).
+        let mut completed_lines: Vec<String> = Vec::new();
+        let push_unique = |list: &mut Vec<String>, item: String| {
+            if !item.is_empty() && !list.iter().any(|existing| existing == &item) {
+                list.push(item);
+            }
+        };
+        for item in summary.todos.iter().filter(|t| t.status == "done").take(5) {
+            push_unique(
+                &mut completed_lines,
+                sanitize_handoff_text(&item.text, &ws_canon, &ws, 160),
+            );
+        }
+        for report in &summary.reports {
+            if !report.summary.is_empty() {
+                push_unique(
+                    &mut completed_lines,
+                    sanitize_handoff_text(&report.summary, &ws_canon, &ws, 200),
+                );
+            }
+        }
+        for pub_res in &summary.published_results {
+            let entry = match (pub_res.title.is_empty(), pub_res.text.is_empty()) {
+                (false, false) => format!(
+                    "{}: {}",
+                    sanitize_handoff_text(&pub_res.title, &ws_canon, &ws, 80),
+                    sanitize_handoff_text(&pub_res.text, &ws_canon, &ws, 180)
+                ),
+                (false, true) => sanitize_handoff_text(&pub_res.title, &ws_canon, &ws, 160),
+                (true, false) => sanitize_handoff_text(&pub_res.text, &ws_canon, &ws, 180),
+                (true, true) => String::new(),
+            };
+            push_unique(&mut completed_lines, entry);
+        }
+        if !completed_lines.is_empty() {
+            prompt.push_str("- Completed:\n");
+            for line in completed_lines.iter().take(6) {
+                prompt.push_str(&format!("  - {line}\n"));
+            }
+        }
+
+        // Verification / validation notes from formal agent reports.
+        let mut validations: Vec<String> = Vec::new();
+        for report in &summary.reports {
+            if let Some(val) = report.validation.as_deref() {
+                push_unique(
+                    &mut validations,
+                    sanitize_handoff_text(val, &ws_canon, &ws, 200),
+                );
+            }
+        }
+        if !validations.is_empty() {
+            prompt.push_str("- Verification:\n");
+            for line in validations.iter().take(3) {
+                prompt.push_str(&format!("  - {line}\n"));
+            }
+        }
+
+        // Key decisions up to through_seq.
+        if !summary.decisions.is_empty() {
+            prompt.push_str("- Decisions:\n");
+            for dec in &summary.decisions {
+                let clean = sanitize_handoff_text(&dec.summary, &ws_canon, &ws, 160);
+                prompt.push_str(&format!("  - [{}] {clean}\n", dec.status));
+            }
+        }
+
         let next_todos: Vec<_> = summary
             .todos
             .iter()
@@ -3956,18 +4152,45 @@ pub(super) fn session_handoff(
             let files: Vec<String> = summary
                 .key_files
                 .iter()
-                .take(8)
+                .take(10)
                 .map(|p| format!("`{p}`"))
                 .collect();
             prompt.push_str(&format!("- Key files: {}\n", files.join(", ")));
         }
-        if let Some(last_u) = summary.latest_user.as_deref() {
-            let clean = sanitize_handoff_text(last_u, &ws_canon, &ws, 220);
-            prompt.push_str(&format!("- Latest request: {clean}\n"));
+
+        // Compact, deduplicated recent turn timeline (bounded to latest 4 turns).
+        let mut turn_lines: Vec<String> = Vec::new();
+        for turn in &summary.recent_turns {
+            let req = turn
+                .request
+                .as_deref()
+                .map(|s| sanitize_handoff_text(s, &ws_canon, &ws, 130));
+            let det = turn
+                .detail
+                .as_deref()
+                .map(|s| sanitize_handoff_text(s, &ws_canon, &ws, 180));
+            let line = match (req, det) {
+                (Some(r), Some(d)) => format!("`{}` {r} → {d}", turn.outcome),
+                (Some(r), None) => format!("`{}` {r}", turn.outcome),
+                (None, Some(d)) => format!("`{}` {d}", turn.outcome),
+                (None, None) => String::new(),
+            };
+            push_unique(&mut turn_lines, line);
         }
-        if let Some(last_r) = summary.latest_reply.as_deref() {
-            let clean = sanitize_handoff_text(last_r, &ws_canon, &ws, 280);
-            prompt.push_str(&format!("- Latest status: {clean}\n"));
+        if !turn_lines.is_empty() {
+            prompt.push_str("- Recent turns:\n");
+            for line in &turn_lines {
+                prompt.push_str(&format!("  - {line}\n"));
+            }
+        } else {
+            if let Some(last_u) = summary.latest_user.as_deref() {
+                let clean = sanitize_handoff_text(last_u, &ws_canon, &ws, 220);
+                prompt.push_str(&format!("- Latest request: {clean}\n"));
+            }
+            if let Some(last_r) = summary.latest_reply.as_deref() {
+                let clean = sanitize_handoff_text(last_r, &ws_canon, &ws, 280);
+                prompt.push_str(&format!("- Latest status: {clean}\n"));
+            }
         }
     }
 

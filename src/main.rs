@@ -35,8 +35,9 @@ use praxis::{
         format as rpc_format,
         types::{
             ConfigShowParams, ControlApplyParams, ControlApplyResult, DaemonLogsParams,
-            DaemonLogsResult, DaemonStatusResult, SearchScope, SearchSort, SessionCreateParams,
-            SessionCreateResult, SessionHistoryAroundParams, SessionHistoryAroundResult,
+            DaemonLogsResult, DaemonStatusResult, HandoffFormat, HandoffResult, SearchScope,
+            SearchSort, SessionCreateParams, SessionCreateResult, SessionHandoffParams,
+            SessionHandoffReadParams, SessionHistoryAroundParams, SessionHistoryAroundResult,
             SessionIdParams, SessionResolveParams, SessionResolveResult, SessionSearchParams,
             SessionSearchResult, SessionSummary, SessionsListParams, SessionsListResult,
             TrustStatusKind, WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams,
@@ -349,9 +350,18 @@ enum Action {
     #[cfg(feature = "local")]
     #[command(subcommand)]
     Auth(AuthAction),
-    /// List available skills
+    /// List or read available skills
     #[cfg(feature = "local")]
     Skills {
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<SkillsAction>,
+    },
+    /// Read a skill's instructions without needing a daemon
+    #[cfg(feature = "local")]
+    Skill {
+        name: String,
         #[arg(long)]
         json: bool,
     },
@@ -421,6 +431,16 @@ enum Action {
     History {
         #[command(subcommand)]
         op: HistoryOp,
+    },
+    /// Create or read immutable session handoffs
+    Handoff {
+        #[command(subcommand)]
+        op: HandoffOp,
+    },
+    /// Read archived session artifacts
+    Artifacts {
+        #[command(subcommand)]
+        op: ArtifactsOp,
     },
     /// Show and filter recent log entries
     #[command(visible_alias = "log")]
@@ -1778,31 +1798,18 @@ fn cli() -> Result<ExitCode> {
             }
         }
         #[cfg(feature = "local")]
-        Action::Skills { json } => {
-            let ws = workspace_arg(&global, &target, false)?;
-            let res: Value = runtime()?.block_on(async {
-                let client = connect_required_rpc(&target, true).await?;
-                client
-                    .request(
-                        "skills/list",
-                        WorkspaceConfigParams {
-                            workspace: ws,
-                            config: cfg_arg,
-                            origin: None,
-                        },
-                    )
-                    .await
-                    .map_err(rpc_error)
-            })?;
-            if json {
-                out_json(&res)?;
-            } else {
-                out(cli_style::style_key_value_lines(
-                    &rpc_format::skills_report(&res),
-                    cli_style::Style::stdout(),
-                ))?;
+        Action::Skills { json, action } => match action {
+            Some(SkillsAction::Read {
+                name,
+                json: read_json,
+            }) => skill_read_command(&global, &target, &name, json || read_json)?,
+            Some(SkillsAction::List { json: list_json }) => {
+                skills_list_command(&global, &target, cfg_arg, json || list_json)?
             }
-        }
+            None => skills_list_command(&global, &target, cfg_arg, json)?,
+        },
+        #[cfg(feature = "local")]
+        Action::Skill { name, json } => skill_read_command(&global, &target, &name, json)?,
         #[cfg(feature = "local")]
         Action::Mcp { json } => {
             let ws = workspace_arg(&global, &target, false)?;
@@ -2043,6 +2050,50 @@ fn cli() -> Result<ExitCode> {
                 after,
                 json,
             } => history_around_command(&target, &session, seq, before, after, json)?,
+        },
+        Action::Handoff { op } => match op {
+            HandoffOp::Create {
+                session,
+                through_seq,
+                before,
+                after,
+                files,
+                format,
+                note,
+                output,
+                json,
+            } => handoff_create_command(
+                &global,
+                &target,
+                HandoffCreateArgs {
+                    session,
+                    through_seq,
+                    before,
+                    after,
+                    files,
+                    format,
+                    note,
+                    output,
+                    json,
+                },
+            )?,
+            HandoffOp::Show { id, session, json } => {
+                handoff_show_command(&target, &id, session.as_deref(), json)?
+            }
+        },
+        Action::Artifacts { op } => match op {
+            ArtifactsOp::Read {
+                reference,
+                session,
+                output,
+                json,
+            } => artifacts_read_command(
+                &target,
+                &reference,
+                session.as_deref(),
+                output.as_deref(),
+                json,
+            )?,
         },
         Action::Logs {
             lines,
@@ -2307,6 +2358,22 @@ fn list_workspaces_cmd(global: &Global, target: &RpcTarget) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "local")]
+#[derive(Subcommand)]
+enum SkillsAction {
+    /// List available skills
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read a skill's instructions without needing a daemon
+    Read {
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[derive(Subcommand)]
 enum HistoryOp {
     /// Read events surrounding a sequence number (read-only)
@@ -2317,6 +2384,64 @@ enum HistoryOp {
         before: i64,
         #[arg(long, default_value_t = 20)]
         after: i64,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn handoff_format_arg(raw: &str) -> std::result::Result<HandoffFormat, String> {
+    match raw {
+        "prompt" => Ok(HandoffFormat::Prompt),
+        "bundle" => Ok(HandoffFormat::Bundle),
+        other => Err(format!(
+            "invalid format {other:?}: expected prompt or bundle"
+        )),
+    }
+}
+
+#[derive(Subcommand)]
+enum HandoffOp {
+    /// Create an immutable handoff snapshot for a session (defaults to latest in this workspace)
+    Create {
+        /// Session id, prefix, or nickname
+        session: Option<String>,
+        #[arg(long)]
+        through_seq: Option<i64>,
+        #[arg(long)]
+        before: Option<i64>,
+        #[arg(long)]
+        after: Option<i64>,
+        #[arg(long = "file")]
+        files: Vec<String>,
+        #[arg(long, value_parser = handoff_format_arg)]
+        format: Option<HandoffFormat>,
+        #[arg(long)]
+        note: Option<String>,
+        /// Write the ready-to-paste handoff prompt to a file
+        #[arg(long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect an immutable handoff snapshot by ID
+    Show {
+        id: String,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ArtifactsOp {
+    /// Read an archived artifact by ID or reference (no truncation)
+    Read {
+        reference: String,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        output: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -2454,6 +2579,262 @@ fn history_around_command(
         out_json(&serde_json::to_value(&res)?)?;
     } else {
         out(cli_style::style_history_window(&res, style))?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "local")]
+fn skills_list_command(
+    global: &Global,
+    target: &RpcTarget,
+    cfg_arg: Option<String>,
+    json: bool,
+) -> Result<()> {
+    let ws = workspace_arg(global, target, false)?;
+    let res: Value = runtime()?.block_on(async {
+        let client = connect_required_rpc(target, true).await?;
+        client
+            .request(
+                "skills/list",
+                WorkspaceConfigParams {
+                    workspace: ws,
+                    config: cfg_arg,
+                    origin: None,
+                },
+            )
+            .await
+            .map_err(rpc_error)
+    })?;
+    if json {
+        out_json(&res)?;
+    } else {
+        out(cli_style::style_key_value_lines(
+            &rpc_format::skills_report(&res),
+            cli_style::Style::stdout(),
+        ))?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "local")]
+fn write_exact_text(text: &str) -> Result<()> {
+    let mut stdout = io::stdout();
+    stdout.write_all(text.as_bytes())?;
+    if !text.ends_with('\n') {
+        stdout.write_all(b"\n")?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "local")]
+fn skill_read_command(global: &Global, target: &RpcTarget, name: &str, json: bool) -> Result<()> {
+    if let Some(text) = praxis::skills::read_builtin(name) {
+        if json {
+            out_json(&json!({
+                "name": name,
+                "scope": "builtin",
+                "path": format!("builtin:{name}"),
+                "text": text,
+            }))?;
+        } else {
+            write_exact_text(text)?;
+        }
+        return Ok(());
+    }
+    if target.is_remote() {
+        usage_error("reading non-builtin skills is not supported with --remote");
+    }
+    let opts = options(global, None);
+    let trust = prepare_trust_local(&opts)?;
+    let config = Config::load_with_trust(opts, None, trust)?;
+    let value = praxis::skills::Skills::from_config(&config).read(name)?;
+    if json {
+        out_json(&value)?;
+    } else {
+        write_exact_text(value["text"].as_str().unwrap_or_default())?;
+    }
+    Ok(())
+}
+
+struct HandoffCreateArgs {
+    session: Option<String>,
+    through_seq: Option<i64>,
+    before: Option<i64>,
+    after: Option<i64>,
+    files: Vec<String>,
+    format: Option<HandoffFormat>,
+    note: Option<String>,
+    output: Option<PathBuf>,
+    json: bool,
+}
+
+fn write_atomic(path: &Path, content: &str) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(content.as_bytes())?;
+    file.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+fn handoff_create_command(
+    global: &Global,
+    target: &RpcTarget,
+    args: HandoffCreateArgs,
+) -> Result<()> {
+    let ws = if args.session.is_none() {
+        Some(workspace_arg(global, target, true)?.unwrap())
+    } else {
+        None
+    };
+    let res: HandoffResult = runtime()?.block_on(async {
+        let client = connect_required_rpc(target, true).await?;
+        let session_id = match args.session {
+            Some(reference) => {
+                let resolved: SessionResolveResult = client
+                    .request(
+                        "session/resolve",
+                        SessionResolveParams {
+                            reference,
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)?;
+                resolved.session_id
+            }
+            None => rpc_continued_session(
+                &client,
+                ws.as_deref().unwrap(),
+                &Start {
+                    last: true,
+                    ..Default::default()
+                },
+            )
+            .await?
+            .ok_or("no sessions in this workspace")?,
+        };
+        let created: HandoffResult = client
+            .request(
+                "session/handoff",
+                SessionHandoffParams {
+                    session_id,
+                    through_seq: args.through_seq,
+                    before: args.before,
+                    after: args.after,
+                    files: args.files,
+                    format: args.format,
+                    note: args.note,
+                    origin: None,
+                },
+            )
+            .await
+            .map_err(rpc_error)?;
+        Ok::<_, Box<dyn std::error::Error>>(created)
+    })?;
+    if let Some(path) = args.output.as_deref() {
+        write_atomic(path, &res.prompt)?;
+    }
+    if args.json {
+        out_json(&serde_json::to_value(&res)?)?;
+    } else if let Some(path) = args.output.as_deref() {
+        out(format!(
+            "handoff {} saved to {} ({} artifacts)",
+            res.handoff_id,
+            path.display(),
+            res.artifacts.len()
+        ))?;
+    } else {
+        let mut stdout = io::stdout();
+        stdout.write_all(res.prompt.as_bytes())?;
+        if !res.prompt.ends_with('\n') {
+            stdout.write_all(b"\n")?;
+        }
+    }
+    Ok(())
+}
+
+fn handoff_show_command(
+    target: &RpcTarget,
+    id: &str,
+    raw_session: Option<&str>,
+    json: bool,
+) -> Result<()> {
+    let res: HandoffResult = runtime()?.block_on(async {
+        let client = connect_required_rpc(target, true).await?;
+        let session_id = match raw_session {
+            Some(reference) => {
+                let resolved: SessionResolveResult = client
+                    .request(
+                        "session/resolve",
+                        SessionResolveParams {
+                            reference: reference.to_owned(),
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)?;
+                Some(resolved.session_id)
+            }
+            None => None,
+        };
+        client
+            .request(
+                "session/handoffRead",
+                SessionHandoffReadParams {
+                    handoff_id: id.to_owned(),
+                    session_id,
+                    origin: None,
+                },
+            )
+            .await
+            .map_err(rpc_error)
+    })?;
+    if json {
+        out_json(&serde_json::to_value(&res)?)?;
+    } else {
+        let mut stdout = io::stdout();
+        stdout.write_all(res.prompt.as_bytes())?;
+        if !res.prompt.ends_with('\n') {
+            stdout.write_all(b"\n")?;
+        }
+    }
+    Ok(())
+}
+
+fn artifacts_read_command(
+    target: &RpcTarget,
+    reference: &str,
+    raw_session: Option<&str>,
+    output: Option<&Path>,
+    json: bool,
+) -> Result<()> {
+    let content = runtime()?.block_on(async {
+        let client = connect_required_rpc(target, true).await?;
+        let session_id = match raw_session {
+            Some(raw) => {
+                let resolved: SessionResolveResult = client
+                    .request(
+                        "session/resolve",
+                        SessionResolveParams {
+                            reference: raw.to_owned(),
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)?;
+                Some(resolved.session_id)
+            }
+            None => None,
+        };
+        exec::artifacts::read_all(&client, session_id.as_deref(), reference, output, json).await
+    })?;
+    let mut stdout = io::stdout();
+    stdout.write_all(content.as_bytes())?;
+    if json && !content.ends_with('\n') {
+        stdout.write_all(b"\n")?;
     }
     Ok(())
 }

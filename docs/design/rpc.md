@@ -28,17 +28,17 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 
 ## 方法
 
-当前 `src/rpc/schema.rs` 与 `src/rpc/server.rs` 一致注册 98 个方法和 8 个订阅。方法名按领域分组，参数与结果沿用 [Daemon](daemon.md)、[Bridge](bridge.md)、[Agents](agents.md) 和 [Orchestration](orchestration.md) 中的命名。
+当前 `src/rpc/schema.rs` 与 `src/rpc/server.rs` 一致注册 100 个方法和 8 个订阅。方法名按领域分组，参数与结果沿用 [Daemon](daemon.md)、[Bridge](bridge.md)、[Agents](agents.md) 和 [Orchestration](orchestration.md) 中的命名。
 
 对话、工作区、配置、事件查询与会话管理方法接受可选的 `origin` 并按 [Bridge 信任模型](bridge.md#信任模型) 校验（`check_origin` / `authorize_session`）：
 
 - 一律调用 `reject_remote` 拒绝远程 `origin` 的方法：`daemon/stop`、`workspace/trust`（传入 `set` 时）、`session/markRead`、`schedule/runs`、`session/export`、`session/importPreview`、`session/import`。此外 `jobs/start` 对任何远程 `origin` 直接返回 `denied`，`workspace/complete` 对远程 `origin` 禁止绝对路径，`session/peerHistory` 对远程 `origin` 仅允许 `calls=true` 且不含 `full`、`diff`、`view` 的预览查询。
 - 拒绝远程 `origin` 同时传入 `caller`（`reject_remote_caller`）的方法：`schedule/add`、`schedule/list`、`schedule/remove`、`jobs/list`、`jobs/get`、`jobs/read`、`jobs/stop`、`artifacts/list`、`artifacts/get`、`artifacts/read`、`session/webSearches`、`ui/panels`。
 - `daemon/status` 与 `daemon/logs` 需要 `read` 权限；`daemon/status` 带 `origin` 时会话、计数与用量只覆盖已放行项目。
-- `session/revert` 与 `session/discard` 需要 `control` 权限；`session/fork` 需要 `message` 权限（指定 `turn_id` 时还需 `read`）；`auth/status` 需要 `read` 权限。
+- `session/revert` 与 `session/discard` 需要 `control` 权限；`session/fork` 需要 `message` 权限（指定 `turn_id` 时还需 `read`）；`session/handoff` 需要 `message` 与 `read` 权限；`session/handoffRead` 需要 `read` 权限；`auth/status` 需要 `read` 权限。
 - 带 `origin` 的请求一律使用 Daemon 启动时的配置，传入 `config`、`base_url`、`env` 或 `state_dir_cli` 返回 `denied`；`models/list`、`config/show`、`skills/list`、`mcp/list`、`doctor/run` 带 `origin` 时必须传入已放行的 `workspace`（省略返回 `invalid`，未放行返回 `denied`）。远程请求的拒绝信息不含路径，路径不存在与未放行返回同一个 `denied`。
 - `turn/start`、`inbox/queue`、`inbox/steer`、`inbox/redirect` 接受可选的 `client_msg_id`；需要加载配置的方法接受可选的 `config?`。
-- 启用 `deny_unknown_fields` 的参数结构包括：`inbox/move`、`session/enqueue`、`agent/spawn`、`agent/list`、`agent/status`、`agent/send`、`agent/cancel`、`agent/wait`、`agent/events`、`session/peers`、`session/peerStatus`、`session/peerHistory`、`session/callOutput`、`session/send`、`session/ask`、`session/questionReply`、`session/events`、`session/cancelDelivery`、`session/peerCancel`、`session/peerControl`、`session/watch`、`web/search`、`web/fetch`、`web/scrape`、`web/map`、`web/crawl`。其中除 `inbox/move`、`session/peerHistory`、`session/callOutput` 与 `web/*` 接受可选 `origin` 外，其余均不接受 `origin`，传入多余字段会报 `-32602` 参数错误，不会静默退化为本机调用。
+- 启用 `deny_unknown_fields` 的参数结构包括：`inbox/move`、`session/enqueue`、`session/handoff`、`session/handoffRead`、`agent/spawn`、`agent/list`、`agent/status`、`agent/send`、`agent/cancel`、`agent/wait`、`agent/events`、`session/peers`、`session/peerStatus`、`session/peerHistory`、`session/callOutput`、`session/send`、`session/ask`、`session/questionReply`、`session/events`、`session/cancelDelivery`、`session/peerCancel`、`session/peerControl`、`session/watch`、`web/search`、`web/fetch`、`web/scrape`、`web/map`、`web/crawl`。其中除 `inbox/move`、`session/handoff`、`session/handoffRead`、`session/peerHistory`、`session/callOutput` 与 `web/*` 接受可选 `origin` 外，其余均不接受 `origin`，传入多余字段会报 `-32602` 参数错误，不会静默退化为本机调用。
 
 会话、快照、产物、回调、通知、问题与待决定事项编号均使用小写连字符 UUID（UUID v4）。
 
@@ -61,6 +61,8 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `session/create` | `workspace`、`model?`、`effort?`、`base_url?`、`config?`、`origin?` | `{session_id, model, effort, name}`，需 `message`。`name` 是创建时分配的绰号，没有则为 null |
 | `session/revert` | `session_id`、`workspace?`、`config?`、`origin?` | 写入 `decision_opened` 后挂起等待回答或超时，完成后返回 `{text}`，需 `control` |
 | `session/fork` | `session_id`、`turn_id?`、`boundary?`（`before` \| `after`）、`prompt?`、`name?`、`by_model?`、`btw_turns?`（`[{question, answer}]`）、`workspace?`、`config?`、`origin?` | `{turn_id, boundary, through_seq, draft, session_id}`，需 `message`（传 `turn_id` 时还需 `read`）。`boundary` 须配 `turn_id`、`turn_id` 与 `btw_turns` 互斥、`boundary="before"` 与 `prompt` 互斥；`draft`（`{content, images}`）仅在 `boundary="before"` 时返回 |
+| `session/handoff` | `session_id`、`through_seq?`、`before?`（0..=100，默认 20）、`after?`（0..=100，默认 20）、`files?`、`format?`（`prompt` \| `bundle`）、`note?`、`origin?` | `HandoffResult`（`handoff_id`、`session_id`、`workspace`、`workspace_label`、`through_seq`、`before`、`after`、`format`、`history_command`、`prompt`、`artifacts: [ArtifactInfo]`、`created_at`）。需 `message` 与 `read` 权限，`deny_unknown_fields`；`files` 复用 `resolve_workspace_file` 边界校验与 `MAX_FILE_RPC_BYTES` 限制（open 前 stat 防 FIFO 阻塞），`format=prompt` 拒绝 `files`，`bundle` 时将文件快照归档为不可变产物；生成的 `prompt` 以纯 shell CLI 指针为主（无需 Python） |
+| `session/handoffRead` | `handoff_id`、`session_id?`、`origin?` | `HandoffResult`（只读）。需 `read` 权限，`deny_unknown_fields`；传入 `session_id` 且与快照归属不符时返回 `not_found` |
 | `session/enqueue` | `session_id`、`op`（`TurnOp`） | `{}`。在活动回合后排队 `TurnOp`；`deny_unknown_fields`，无 `origin` |
 | `session/arm_auto` | `session_id`、`workspace?`、`config?`、`origin?` | `{}`。启用自动回合截止时间（处理器未校验 `origin`） |
 | `session/btw` | `session_id`、`question`、`history?`（`[{question, answer}]`）、`request_id?`、`workspace?`、`config?`、`origin?` | `{text}`。一次性旁路多轮对话：只读打开会话不占写锁，不写入历史，只写一条 `purpose` 为 `btw` 的 `model_usage`；按 `(session_id, request_id)` 隔离取消（同键重发会取消旧请求）；需要 `read` 与 `message` 权限 |

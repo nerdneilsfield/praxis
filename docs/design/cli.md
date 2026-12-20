@@ -31,7 +31,11 @@ praxis import <SOURCE> [--workspace DIR] [-y|--yes] [--json]
 praxis models [--refresh] [--json]
 praxis auth login [<PROVIDER>] [--custom [--base-url URL] [--api FORMAT]] [--account NAME]
 praxis auth use <PROVIDER> [--account NAME] | logout <PROVIDER> [--account NAME] | status [--json]
-praxis skills [--json]
+praxis skills [--json] | list [--json] | read <NAME> [--json]
+praxis skill <NAME> [--json]
+praxis handoff create [--session ID] [--through SEQ] [--before N] [--after N] [--file PATH]... [--format prompt|bundle] [--note TEXT] [--json]
+praxis handoff show <ID> [--session ID] [--json]
+praxis artifacts read <ID> [--session ID] [--offset N] [--limit N] [--json]
 praxis mcp [--json]
 praxis trust status | allow | deny              信任按项目配置的摘要记录，配置改动后需重新 allow
 praxis config show [--sources] [--json]
@@ -86,6 +90,7 @@ praxis host <宿主操作>                       只供回合内的程序使用
 | 权限预设 | `permissions <PRESET>` | `control/apply`（`set_permissions`），回合进行中也可用 |
 | 产生回合的整理 | `compact`、`refine [--global] [--yes]`、`distill [--yes] <GOAL>` | Daemon `turn/start` |
 | 派生与撤销 | `fork`、`revert [--yes]` | Daemon `session/fork` 与 `session/revert` |
+| 交接快照 | `praxis handoff create \| show <ID>`、`praxis history around <SESSION> <SEQ> --before N --after N --json`、`praxis search <QUERY> --session <SESSION> --json`、`praxis artifacts read <ID>`、`praxis skill praxis-handoff` | 主接手流程（纯 shell，不依赖 Python）；回合内可选用 `praxis host handoff` 或 Python `praxis.handoff` |
 | 命名、回调与隔离 | `name <NAME>`、`watches`、`unwatch <WATCH>`、`worktree show \| remove [--force]` | Daemon 元数据、回调与 Worktree 管理 RPC |
 
 `reply` 把最近一条答复原样写到标准输出，便于通过管道直接交给 `| pbcopy` 或 `| wl-copy` 这类剪贴板工具。`artifacts` 不带参数列出本会话产物，带 `<REF>` 预览前 8192 B UTF-8 文本（二进制仅报告字节数），加 `-o/--output` 按 256 KiB 分块经临时文件无覆盖写入（`REF` 与 `--json` 互斥，`--output` 须带 `REF`）。`export` 默认携带可达图片与产物（`--no-artifacts` 仅导出元数据），输出消息、事件、图片/产物包含与缺失数、排除的运行时项（`decisions`、`jobs`、`inbox`、`watches`、`schedules`、`permissions`）及敏感内容提示。`import-preview` 与 `import` 分别调用 `session/importPreview` 与 `session/import`，`--workspace` 覆盖全局选项（缺省为当前目录）；`import` 未传 `-y/--yes` 时先打印预览并在标准错误询问 `[y/N]`，拒绝则打印 `cancelled` 并以 `0` 退出。
