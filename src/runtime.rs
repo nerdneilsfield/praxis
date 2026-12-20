@@ -956,19 +956,34 @@ impl Kernels {
                             let result = (|| -> Result<Value> {
                                 Ok(match req {
                                     Request::HistorySearch(mut params) => {
-                                        let session = &mut params.scope.session_id;
+                                        let mut resolved = history::resolve_search(&params)?;
                                         if hosted {
-                                            if let Some(id) = session {
-                                                *id = history::resolve_session(&history.state, id)?;
+                                            if let Some(id) = resolved.session_id.take() {
+                                                params.scope.session_id =
+                                                    Some(history::resolve_session(&history.state, &id)?);
+                                                params.query =
+                                                    history::search_query::strip_inline_session_filter(
+                                                        &params.query,
+                                                    );
                                             }
                                             daemon_call::<_, Value>(&history.state, "session/search", params)?
                                         } else {
-                                            let id = session.get_or_insert_with(|| history.session.clone());
+                                            let id = resolved
+                                                .session_id
+                                                .get_or_insert_with(|| history.session.clone());
                                             if id != &history.session {
                                                 agents.status(&history.state, id)?;
                                             }
-                                            let project = params.scope.project.as_ref().map(|p| history.workspace.join(p));
-                                            serde_json::to_value(history::search(&history.state, &params, project.as_deref(), None)?)?
+                                            let project = resolved
+                                                .project
+                                                .as_ref()
+                                                .map(|p| history.workspace.join(p));
+                                            serde_json::to_value(history::search(
+                                                &history.state,
+                                                &resolved,
+                                                project.as_deref(),
+                                                None,
+                                            )?)?
                                         }
                                     }
                                     Request::HistoryRead { after, limit } => Value::Array(

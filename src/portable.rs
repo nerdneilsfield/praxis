@@ -1089,6 +1089,13 @@ pub(crate) fn import_session(
                 event.payload.to_string(),
                 at
             ])?;
+            history::search::index_event(
+                &tx,
+                tx.last_insert_rowid(),
+                &event.kind,
+                &event.turn_id,
+                &event.payload,
+            )?;
             kept.insert(event.seq);
         }
     }

@@ -752,7 +752,7 @@ impl Ask {
     }
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum PickerKind {
     Palette,
     Search(Box<super::search::Search>),

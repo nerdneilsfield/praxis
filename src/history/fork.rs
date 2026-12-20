@@ -40,6 +40,7 @@ impl History {
              AND json_extract(payload,'$.source_seq') IN (SELECT seq FROM events WHERE session_id=?1)",
             params![session, self.session, result.through_seq],
         )?;
+        super::search::index_session_events(&tx, session)?;
         tx.execute(
             "INSERT INTO artifacts(id,session_id,path,size,name,mime,turn_id,sha256,created_at) SELECT id,?1,path,size,name,mime,turn_id,sha256,created_at FROM artifacts WHERE session_id=?2
              AND (?3 OR id IN (SELECT json_extract(payload,'$.id') FROM events WHERE session_id=?1 AND kind='artifact_added') OR id IN (SELECT json_extract(json_extract(payload,'$.output'),'$.outputId')

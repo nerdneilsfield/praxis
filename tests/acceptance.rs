@@ -805,12 +805,10 @@ async fn final_acceptance_mainline_and_stop_branch() -> Result<()> {
                 query: "mainline-complete".into(),
                 scope: SearchScope {
                     session_id: Some(parent_id.clone()),
-                    project: None,
+                    ..Default::default()
                 },
-                kinds: None,
-                before: None,
                 limit: Some(10),
-                origin: None,
+                ..Default::default()
             },
         )
         .await?;

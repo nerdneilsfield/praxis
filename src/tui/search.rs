@@ -7,7 +7,7 @@ use crate::rpc::types::{
     SearchHit, SearchScope, SessionEvent, SessionSearchParams, SessionSearchResult,
 };
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 pub struct Search {
     params: SessionSearchParams,
     hits: Vec<SearchHit>,
@@ -29,10 +29,7 @@ impl Tab {
         let params = SessionSearchParams {
             query,
             scope,
-            kinds: None,
-            before: None,
-            limit: None,
-            origin: None,
+            ..Default::default()
         };
         self.show_picker(
             PickerKind::Search(Box::new(Search {

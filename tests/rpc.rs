@@ -2564,7 +2564,7 @@ async fn watch_empty_admitted_denied_and_workspace_filter_persists_across_other_
     }
 
     let first: Value = client
-        .request("session/search", json!({"query":"r","limit":1}))
+        .request("session/search", json!({"query":"b","limit":1}))
         .await?;
     assert_eq!(first["items"][0]["kind"], "answer");
     assert!(first["next_before"].is_number());
@@ -2617,7 +2617,7 @@ async fn watch_empty_admitted_denied_and_workspace_filter_persists_across_other_
     let older: Value = client
         .request(
             "session/search",
-            json!({"query":"r","before":first["next_before"]}),
+            json!({"query":"b","before":first["next_before"]}),
         )
         .await?;
     assert_eq!(older["items"].as_array().unwrap().len(), 1);
@@ -2631,7 +2631,8 @@ async fn watch_empty_admitted_denied_and_workspace_filter_persists_across_other_
             json!({"query":"turn in","scope":{"project":ws_b}}),
         )
         .await?;
-    assert_eq!(scoped["items"], older["items"]);
+    assert_eq!(scoped["items"][0]["cursor"], older["items"][0]["cursor"]);
+    assert_eq!(scoped["items"][0]["snippet"], older["items"][0]["snippet"]);
     praxis::config::set_project_trust(&state, &ws_b, true)?;
     let origin = json!({"channel":"feishu","user":"u_empty"});
     let allowed: Value = client
@@ -2640,7 +2641,8 @@ async fn watch_empty_admitted_denied_and_workspace_filter_persists_across_other_
             json!({"query":"reply","limit":1,"origin":origin}),
         )
         .await?;
-    assert_eq!(allowed["items"], first["items"]);
+    assert_eq!(allowed["items"][0]["cursor"], first["items"][0]["cursor"]);
+    assert_eq!(allowed["items"][0]["snippet"], first["items"][0]["snippet"]);
     assert!(allowed["next_before"].is_null());
     let denied = client
         .request::<_, Value>(
@@ -2651,6 +2653,28 @@ async fn watch_empty_admitted_denied_and_workspace_filter_persists_across_other_
         .unwrap_err();
     assert_eq!(
         praxis::rpc::client::rpc_error_code(&denied).as_deref(),
+        Some("denied")
+    );
+    let inline_denied = client
+        .request::<_, Value>(
+            "session/search",
+            json!({"query":format!("reply session:{}", turn_a.session_id),"origin":origin}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        praxis::rpc::client::rpc_error_code(&inline_denied).as_deref(),
+        Some("denied")
+    );
+    let inline_project_denied = client
+        .request::<_, Value>(
+            "session/search",
+            json!({"query":format!("reply project:\"{}\"", ws_a.display()),"origin":origin}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        praxis::rpc::client::rpc_error_code(&inline_project_denied).as_deref(),
         Some("denied")
     );
     Ok(())

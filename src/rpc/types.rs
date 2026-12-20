@@ -930,14 +930,24 @@ pub struct SessionHistoryResult {
     pub events: Vec<SessionEvent>,
 }
 
-/// Both constraints, when present, apply before pagination.
+/// All constraints, when present, apply before pagination.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct SearchScope {
     pub session_id: Option<String>,
     pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchSort {
+    #[default]
+    Recent,
+    Relevance,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct SessionSearchParams {
     pub query: String,
     #[serde(default)]
@@ -948,9 +958,17 @@ pub struct SessionSearchParams {
     pub before: Option<i64>,
     pub limit: Option<i64>,
     pub origin: Option<Origin>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<SearchSort>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SearchHit {
     pub project: String,
     pub session_id: String,
@@ -961,6 +979,12 @@ pub struct SearchHit {
     pub at: String,
     pub kind: String,
     pub snippet: String,
+    /// Sorted, non-overlapping UTF-8 byte ranges relative to `snippet`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_ranges: Vec<(usize, usize)>,
+    /// Relevance score (higher is better) when `sort=relevance` and positive terms exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]

@@ -4569,7 +4569,7 @@ impl Tab {
                 vec![self.start_search(
                     crate::rpc::types::SearchScope {
                         session_id: Some(session),
-                        project: None,
+                        ..Default::default()
                     },
                     query,
                 )]
