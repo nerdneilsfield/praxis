@@ -287,6 +287,7 @@ pub enum Effect {
     Attach {
         session: String,
         after: i64,
+        snapshot_only: bool,
     },
     Query(Query),
     /// `/trust`: `None` shows the picker, `Some` sets the decision.
@@ -353,8 +354,12 @@ pub enum Effect {
         hit: crate::rpc::types::SearchHit,
         new_tab: bool,
     },
-    LoadFullHistory {
+    LoadHistoryAround {
         session: String,
+        seq: i64,
+        before: i64,
+        after: i64,
+        mode: HistoryWindowMode,
     },
     /// Follow a session the board shows, without a tab.
     Peek(String),
@@ -409,6 +414,27 @@ struct Stream {
     calling: bool,
     /// First cell index emitted by this in-flight stream attempt (for retry rollback).
     cells_start: Option<usize>,
+}
+
+pub const JUMP_WINDOW_HALF: i64 = 40;
+pub(crate) const WINDOW_TOP_NOTICE: &str = "↑ 更早历史未载入 · 向上翻页继续加载";
+pub(crate) const WINDOW_BOTTOM_NOTICE: &str = "↓ 后续历史未载入 · 向下翻页继续加载";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryWindowMode {
+    Replace,
+    Prepend,
+    Append,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HistoryWindow {
+    pub first_seq: i64,
+    pub last_seq: i64,
+    pub before_truncated: bool,
+    pub after_truncated: bool,
+    pub loading_before: bool,
+    pub loading_after: bool,
 }
 
 /// Deferred scroll target while a session's history is being loaded.
@@ -575,6 +601,9 @@ pub struct Tab {
     pub jump_reply: bool,
     pub jump_cell: Option<usize>,
     pub pending_jump: Option<PendingJump>,
+    pub history_window: Option<HistoryWindow>,
+    window_events: Vec<Event>,
+    pub snapshot_pending: bool,
     pub end: Option<End>,
     /// A short message for the status line, until the next key.
     pub hint: Option<String>,
@@ -696,6 +725,9 @@ impl Tab {
             jump_reply: false,
             jump_cell: None,
             pending_jump: None,
+            history_window: None,
+            window_events: Vec::new(),
+            snapshot_pending: false,
             end: None,
             hint: None,
             menu_index: 0,
@@ -786,9 +818,7 @@ impl Tab {
         false
     }
 
-    /// Rebuild conversation cells from a full chronological history while
-    /// preserving the editor draft, popups, selection and `pending_jump`.
-    pub fn reload_history(&mut self, events: Vec<Event>) {
+    fn reset_conversation(&mut self) {
         self.cells.clear();
         self.cell_seqs.clear();
         self.cells_rev = self.cells_rev.wrapping_add(1);
@@ -820,13 +850,158 @@ impl Tab {
         self.ended_turns.clear();
         self.plain_turns.clear();
         self.clock.clear();
+    }
+
+    fn rebuild_window_cells(
+        &mut self,
+        events: Vec<Event>,
+        before_truncated: bool,
+        after_truncated: bool,
+        prev_last_seq: i64,
+        prev_last_cursor: i64,
+    ) {
+        self.reset_conversation();
+        if before_truncated {
+            self.push(Cell::Notice(WINDOW_TOP_NOTICE.into()));
+        }
         self.replay = true;
-        for event in events {
-            self.apply(event);
+        for event in &events {
+            self.apply(event.clone());
         }
         self.replay = false;
+        if after_truncated {
+            self.push(Cell::Notice(WINDOW_BOTTOM_NOTICE.into()));
+        }
+        self.last_seq = self.last_seq.max(prev_last_seq);
+        self.last_cursor = self.last_cursor.max(prev_last_cursor);
         self.state_loaded = true;
         self.unseen = None;
+        if (before_truncated || after_truncated)
+            && let (Some(first), Some(last)) = (events.first(), events.last())
+        {
+            self.history_window = Some(HistoryWindow {
+                first_seq: first.seq,
+                last_seq: last.seq,
+                before_truncated,
+                after_truncated,
+                loading_before: false,
+                loading_after: false,
+            });
+            self.window_events = events;
+        } else {
+            self.history_window = None;
+            self.window_events.clear();
+        }
+    }
+
+    /// Apply a bounded history window fetched via `session/historyAround`,
+    /// preserving the editor draft, popups, `pending_jump`, and max live cursor.
+    pub fn apply_history_window(
+        &mut self,
+        mode: HistoryWindowMode,
+        events: Vec<Event>,
+        before_truncated: bool,
+        after_truncated: bool,
+    ) {
+        match mode {
+            HistoryWindowMode::Replace => {
+                let prev_last_seq = self.last_seq;
+                let prev_last_cursor = self.last_cursor;
+                self.rebuild_window_cells(
+                    events,
+                    before_truncated,
+                    after_truncated,
+                    prev_last_seq,
+                    prev_last_cursor,
+                );
+            }
+            HistoryWindowMode::Prepend => {
+                let Some(win) = self.history_window else {
+                    return;
+                };
+                let prev_last_seq = self.last_seq;
+                let prev_last_cursor = self.last_cursor;
+                let anchor_seq = win.first_seq;
+                let mut merged: Vec<Event> =
+                    events.into_iter().filter(|e| e.seq < anchor_seq).collect();
+                merged.append(&mut self.window_events);
+                self.rebuild_window_cells(
+                    merged,
+                    before_truncated,
+                    win.after_truncated,
+                    prev_last_seq,
+                    prev_last_cursor,
+                );
+                self.jump_cell = self.cell_index_for_seq(anchor_seq);
+            }
+            HistoryWindowMode::Append => {
+                let Some(mut win) = self.history_window else {
+                    return;
+                };
+                win.loading_after = false;
+                let prev_last_seq = self.last_seq;
+                let prev_last_cursor = self.last_cursor;
+                let new_events: Vec<Event> = events
+                    .into_iter()
+                    .filter(|e| e.seq > win.last_seq)
+                    .collect();
+                if matches!(
+                    self.cells.last(),
+                    Some(Cell::Notice(text)) if text == WINDOW_BOTTOM_NOTICE
+                ) {
+                    let keep = self.cells.len() - 1;
+                    self.cells.pop();
+                    self.cell_seqs.pop();
+                    self.rendered.truncate_cells(keep);
+                }
+                self.replay = true;
+                for event in new_events {
+                    win.last_seq = win.last_seq.max(event.seq);
+                    self.window_events.push(event.clone());
+                    self.apply(event);
+                }
+                self.replay = false;
+                win.after_truncated = after_truncated;
+                if win.after_truncated {
+                    self.push(Cell::Notice(WINDOW_BOTTOM_NOTICE.into()));
+                }
+                self.cells_rev = self.cells_rev.wrapping_add(1);
+                self.last_seq = self.last_seq.max(prev_last_seq);
+                self.last_cursor = self.last_cursor.max(prev_last_cursor);
+                if win.before_truncated || win.after_truncated {
+                    self.history_window = Some(win);
+                } else {
+                    self.history_window = None;
+                    self.window_events.clear();
+                }
+            }
+        }
+    }
+
+    pub fn maybe_load_window_edge(&mut self, dir: isize) -> Option<Effect> {
+        let session = self.session.as_ref()?;
+        let win = self.history_window.as_mut()?;
+        if dir < 0 && self.timeline.scroll == 0 && win.before_truncated && !win.loading_before {
+            win.loading_before = true;
+            return Some(Effect::LoadHistoryAround {
+                session: session.clone(),
+                seq: win.first_seq,
+                before: JUMP_WINDOW_HALF,
+                after: 0,
+                mode: HistoryWindowMode::Prepend,
+            });
+        }
+        if dir > 0 && self.timeline.at_end() && win.after_truncated && !win.loading_after {
+            win.loading_after = true;
+            return Some(Effect::LoadHistoryAround {
+                session: session.clone(),
+                seq: win.last_seq,
+                before: 0,
+                after: JUMP_WINDOW_HALF,
+                mode: HistoryWindowMode::Append,
+            });
+        }
+        None
     }
 
     /// A part of an answer. The first part after other records is headed;
@@ -871,6 +1046,7 @@ impl Tab {
             Some(session) => vec![Effect::Attach {
                 session: session.clone(),
                 after: self.last_seq,
+                snapshot_only: false,
             }],
             None => Vec::new(),
         }
@@ -1149,8 +1325,40 @@ impl Tab {
 
     /// Apply one event of the shown session. Returns whether it was new.
     pub fn apply(&mut self, event: Event) -> bool {
+        if !self.replay
+            && let Some(win) = self.history_window
+            && win.after_truncated
+            && event.seq > win.last_seq
+        {
+            let fresh = event.seq > self.last_seq;
+            self.last_seq = self.last_seq.max(event.seq);
+            self.last_cursor = self.last_cursor.max(event.cursor);
+            if matches!(
+                event.kind.as_str(),
+                "turn_finished" | "turn_failed" | "turn_cancelled"
+            ) && !event.turn.starts_with("compact-")
+            {
+                self.pending_read = self.pending_read.max(event.seq);
+            }
+            if fresh {
+                match event.kind.as_str() {
+                    "turn_finished" => self.unseen = Some(Unseen::Done),
+                    "turn_failed" => self.unseen = Some(Unseen::Failed),
+                    _ => {}
+                }
+            }
+            return fresh;
+        }
         if !self.seen.insert(event.seq) {
             return false;
+        }
+        if !self.replay
+            && let Some(win) = self.history_window.as_mut()
+            && !win.after_truncated
+            && event.seq > win.last_seq
+        {
+            win.last_seq = event.seq;
+            self.window_events.push(event.clone());
         }
         if matches!(
             event.kind.as_str(),
@@ -1898,6 +2106,7 @@ impl Tab {
                 vec![Effect::Attach {
                     session,
                     after: self.last_seq,
+                    snapshot_only: false,
                 }]
             }
             _ => Vec::new(),
@@ -2285,6 +2494,7 @@ impl Tab {
                         return vec![Effect::Attach {
                             session,
                             after: self.last_seq,
+                            snapshot_only: false,
                         }];
                     }
                 }

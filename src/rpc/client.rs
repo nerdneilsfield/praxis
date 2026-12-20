@@ -338,11 +338,27 @@ impl RpcClient {
         session_id: impl Into<String>,
         after: i64,
     ) -> std::result::Result<Subscription<SessionNotification>, RpcClientError> {
+        self.subscribe_session_with(session_id, after, false).await
+    }
+
+    pub async fn subscribe_session_snapshot(
+        &self,
+        session_id: impl Into<String>,
+    ) -> std::result::Result<Subscription<SessionNotification>, RpcClientError> {
+        self.subscribe_session_with(session_id, 0, true).await
+    }
+
+    async fn subscribe_session_with(
+        &self,
+        session_id: impl Into<String>,
+        after: i64,
+        snapshot_only: bool,
+    ) -> std::result::Result<Subscription<SessionNotification>, RpcClientError> {
         self.inner
             .subscribe(
                 "session/subscribe",
                 NamedParams(SessionSubscribeParams {
-                    snapshot_only: false,
+                    snapshot_only,
                     session_id: session_id.into(),
                     after,
                     origin: None,

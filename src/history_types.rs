@@ -1,7 +1,7 @@
 use crate::images::ImageRef;
 use serde_json::Value;
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 pub(crate) struct Event {
     pub seq: i64,
     /// The row of the event in the history of every session, in write order.

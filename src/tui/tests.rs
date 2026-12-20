@@ -400,9 +400,10 @@ fn pending_messages_are_rebuilt_from_the_history_when_a_session_is_shown() {
         event(4, "inbox", "inbox_dismissed", json!({"source_seq": 3})),
     ];
     let effects = app.open_tab("s2".into(), (Some("local/model".into()), None), events);
-    assert!(
-        matches!(effects.as_slice(), [(_, Effect::Attach { session, after: 4 })] if session == "s2")
-    );
+    assert!(matches!(
+        effects.as_slice(),
+        [(_, Effect::Attach { session, after: 4, snapshot_only: false })] if session == "s2"
+    ));
     assert_eq!(app.pending_count(), 1);
 
     let mut screen = Screen::new(80, 20);
@@ -664,7 +665,7 @@ fn search_enter_jumps_same_session_and_ctrl_o_or_cross_session_uses_pending_jump
     assert_eq!(app.editor.expanded(), "keep draft");
     app.jump_cell = None;
 
-    // Same-session older seq missing from loaded cells sets PendingJump and asks for full history.
+    // Same-session older seq missing from loaded cells sets PendingJump and asks for bounded window.
     app.editor.set("/find old");
     let effects = app.key(key(KeyCode::Enter));
     let [(_, Effect::Search(old_params))] = effects.as_slice() else {
@@ -682,7 +683,16 @@ fn search_enter_jumps_same_session_and_ctrl_o_or_cross_session_uses_pending_jump
     let effects = app.key(key(KeyCode::Enter));
     assert!(matches!(
         effects.as_slice(),
-        [(_, Effect::LoadFullHistory { session })] if session == "s1"
+        [(
+            _,
+            Effect::LoadHistoryAround {
+                session,
+                seq: 0,
+                before: 40,
+                after: 40,
+                mode: super::state::HistoryWindowMode::Replace,
+            }
+        )] if session == "s1"
     ));
     assert_eq!(
         app.pending_jump,
@@ -694,7 +704,7 @@ fn search_enter_jumps_same_session_and_ctrl_o_or_cross_session_uses_pending_jump
     );
     app.pending_jump = None;
 
-    // Cross-session Enter opens a new tab with PendingJump and resolves after catchup.
+    // Cross-session Enter opens a new tab with snapshot_only Attach + bounded LoadHistoryAround.
     app.editor.set("/search remote");
     let effects = app.key(key(KeyCode::Enter));
     let [(_, Effect::Search(cross_params))] = effects.as_slice() else {
@@ -711,10 +721,32 @@ fn search_enter_jumps_same_session_and_ctrl_o_or_cross_session_uses_pending_jump
     .unwrap();
     app.search_page(cross_params.clone(), Ok(cross_hit));
     let effects = app.key(key(KeyCode::Enter));
-    let [(s2_tab_id, Effect::Attach { session, after: 0 })] = effects.as_slice() else {
-        panic!("expected attach for s2");
+    let [
+        (
+            s2_tab_id,
+            Effect::Attach {
+                session,
+                after: 0,
+                snapshot_only: true,
+            },
+        ),
+        (
+            s2_win_tab_id,
+            Effect::LoadHistoryAround {
+                session: win_session,
+                seq: 2,
+                before: 40,
+                after: 40,
+                mode: super::state::HistoryWindowMode::Replace,
+            },
+        ),
+    ] = effects.as_slice()
+    else {
+        panic!("expected snapshot attach + bounded window load for s2");
     };
     assert_eq!(session, "s2");
+    assert_eq!(win_session, "s2");
+    assert_eq!(s2_tab_id, s2_win_tab_id);
     assert_eq!(
         app.pending_jump,
         Some(super::state::PendingJump {
@@ -723,13 +755,24 @@ fn search_enter_jumps_same_session_and_ctrl_o_or_cross_session_uses_pending_jump
             cursor: 500,
         })
     );
-    app.load(vec![
-        event(1, "t1", "user_message", json!({"content": "q"})),
-        event(2, "t1", "turn_finished", json!({"text": "remote answer"})),
-    ]);
+    // Snapshot SubState arriving before HistoryWindowLoaded must not fail pending_jump.
     app.finish_sub_state(*s2_tab_id);
+    assert!(app.pending_jump.is_some());
+    assert!(app.hint.is_none());
+    app.snapshot_pending = false;
+    app.apply_history_window(
+        super::state::HistoryWindowMode::Replace,
+        vec![
+            event(1, "t1", "user_message", json!({"content": "q"})),
+            event(2, "t1", "turn_finished", json!({"text": "remote answer"})),
+        ],
+        false,
+        false,
+    );
+    assert!(app.resolve_pending_jump(true));
     assert_eq!(app.jump_cell, Some(1));
     assert!(app.pending_jump.is_none());
+    assert!(app.history_window.is_none());
 
     // Switching back to an already-open tab via Ctrl+O preserves both drafts.
     app.editor.set("s2 draft");
@@ -755,7 +798,7 @@ fn search_enter_jumps_same_session_and_ctrl_o_or_cross_session_uses_pending_jump
     assert_eq!(app.editor.expanded(), "s1 draft");
     assert_eq!(app.tabs()[1].editor.expanded(), "s2 draft");
 
-    // Missing seq after catchup shows hint and never confuses cursor with seq.
+    // Missing seq after bounded window load shows hint and never confuses cursor with seq.
     app.editor.set("/search ghost");
     let effects = app.key(key(KeyCode::Enter));
     let [(_, Effect::Search(ghost_params))] = effects.as_slice() else {
@@ -771,20 +814,163 @@ fn search_enter_jumps_same_session_and_ctrl_o_or_cross_session_uses_pending_jump
     .unwrap();
     app.search_page(ghost_params.clone(), Ok(ghost_hit));
     let effects = app.key(key(KeyCode::Enter));
-    let [(s3_tab_id, Effect::Attach { session, after: 0 })] = effects.as_slice() else {
-        panic!();
+    let [
+        (
+            _s3_tab_id,
+            Effect::Attach {
+                session,
+                after: 0,
+                snapshot_only: true,
+            },
+        ),
+        (
+            _s3_win_tab_id,
+            Effect::LoadHistoryAround {
+                session: win_session,
+                seq: 50,
+                before: 40,
+                after: 40,
+                mode: super::state::HistoryWindowMode::Replace,
+            },
+        ),
+    ] = effects.as_slice()
+    else {
+        panic!("expected snapshot attach + bounded window load for s3");
     };
     assert_eq!(session, "s3");
-    app.load(vec![event(
-        1,
-        "t1",
-        "user_message",
-        json!({"content": "only seq 1 matches cursor 1, not seq 50"}),
-    )]);
-    app.finish_sub_state(*s3_tab_id);
+    assert_eq!(win_session, "s3");
+    app.snapshot_pending = false;
+    app.apply_history_window(
+        super::state::HistoryWindowMode::Replace,
+        vec![event(
+            1,
+            "t1",
+            "user_message",
+            json!({"content": "only seq 1 matches cursor 1, not seq 50"}),
+        )],
+        false,
+        false,
+    );
+    app.resolve_pending_jump(true);
     assert!(app.jump_cell.is_none());
     assert!(app.pending_jump.is_none());
     assert_eq!(app.hint.as_deref(), Some("命中事件已无法定位"));
+}
+
+#[test]
+fn history_window_preserves_cursor_paginates_edges_and_clears_when_complete() {
+    let mut app = app();
+    app.session = Some("s1".into());
+    app.last_seq = 500;
+    app.last_cursor = 5000;
+    app.pending_jump = Some(super::state::PendingJump {
+        session_id: "s1".into(),
+        seq: 11,
+        cursor: 110,
+    });
+
+    let mut e10 = event(10, "t1", "user_message", json!({"content": "q10"}));
+    e10.cursor = 100;
+    let mut e11 = event(11, "t1", "turn_finished", json!({"text": "a11"}));
+    e11.cursor = 110;
+    app.apply_history_window(
+        super::state::HistoryWindowMode::Replace,
+        vec![e10.clone(), e11.clone()],
+        true,
+        true,
+    );
+    assert!(app.resolve_pending_jump(true));
+    assert_eq!(app.jump_cell, Some(2));
+    assert_eq!(app.last_seq, 500);
+    assert_eq!(app.last_cursor, 5000);
+    assert!(matches!(
+        app.cells.first(),
+        Some(Cell::Notice(s)) if s == super::state::WINDOW_TOP_NOTICE
+    ));
+    assert!(matches!(
+        app.cells.last(),
+        Some(Cell::Notice(s)) if s == super::state::WINDOW_BOTTOM_NOTICE
+    ));
+
+    // Live event beyond truncated window advances cursor without splicing into middle.
+    let mut live = event(501, "t9", "turn_finished", json!({"text": "live answer"}));
+    live.cursor = 5010;
+    let cells_before_live = app.cells.len();
+    assert!(app.apply(live));
+    assert_eq!(app.cells.len(), cells_before_live);
+    assert_eq!(app.last_seq, 501);
+    assert_eq!(app.last_cursor, 5010);
+    assert!(matches!(app.unseen, Some(super::state::Unseen::Done)));
+
+    // Scroll up at top triggers Prepend once; repeat while loading_before is ignored.
+    app.timeline.scroll = 0;
+    app.timeline.max = 10;
+    assert!(matches!(
+        app.maybe_load_window_edge(-1),
+        Some(Effect::LoadHistoryAround {
+            session,
+            seq: 10,
+            before: super::state::JUMP_WINDOW_HALF,
+            after: 0,
+            mode: super::state::HistoryWindowMode::Prepend,
+        }) if session == "s1"
+    ));
+    assert!(app.maybe_load_window_edge(-1).is_none());
+
+    // Scroll down at bottom triggers Append once; repeat while loading_after is ignored.
+    app.timeline.scroll = 10;
+    assert!(matches!(
+        app.maybe_load_window_edge(1),
+        Some(Effect::LoadHistoryAround {
+            session,
+            seq: 11,
+            before: 0,
+            after: super::state::JUMP_WINDOW_HALF,
+            mode: super::state::HistoryWindowMode::Append,
+        }) if session == "s1"
+    ));
+    assert!(app.maybe_load_window_edge(1).is_none());
+
+    // Prepend merges older events strictly before first_seq without duplicates, anchoring seq 10.
+    let mut e9 = event(9, "t0", "user_message", json!({"content": "q9"}));
+    e9.cursor = 90;
+    app.apply_history_window(
+        super::state::HistoryWindowMode::Prepend,
+        vec![e9, e10.clone()],
+        false,
+        true,
+    );
+    assert_eq!(app.last_seq, 501);
+    assert_eq!(app.last_cursor, 5010);
+    assert_eq!(app.jump_cell, app.cell_index_for_seq(10));
+    assert_eq!(app.cell_seqs.iter().filter(|s| **s == Some(10)).count(), 1);
+    assert!(!matches!(
+        app.cells.first(),
+        Some(Cell::Notice(s)) if s == super::state::WINDOW_TOP_NOTICE
+    ));
+    assert!(matches!(
+        app.cells.last(),
+        Some(Cell::Notice(s)) if s == super::state::WINDOW_BOTTOM_NOTICE
+    ));
+
+    // Append merges newer events strictly after last_seq and clears history_window when done.
+    let mut e12 = event(12, "t2", "user_message", json!({"content": "q12"}));
+    e12.cursor = 120;
+    app.apply_history_window(
+        super::state::HistoryWindowMode::Append,
+        vec![e11.clone(), e12],
+        false,
+        false,
+    );
+    assert_eq!(app.last_seq, 501);
+    assert_eq!(app.last_cursor, 5010);
+    assert_eq!(app.cell_seqs.iter().filter(|s| **s == Some(11)).count(), 1);
+    assert!(app.cell_index_for_seq(12).is_some());
+    assert!(app.history_window.is_none());
+    assert!(!matches!(
+        app.cells.last(),
+        Some(Cell::Notice(s)) if s == super::state::WINDOW_BOTTOM_NOTICE
+    ));
 }
 
 #[test]
@@ -1352,9 +1538,10 @@ fn a_watched_turn_start_does_not_skip_the_events_before_it() {
         None,
         event(7, "t1", "turn_started", json!({"kind": "message"})),
     );
-    assert!(
-        matches!(effects.as_slice(), [(_, Effect::Attach { session, after: 0 })] if session == "s1")
-    );
+    assert!(matches!(
+        effects.as_slice(),
+        [(_, Effect::Attach { session, after: 0, snapshot_only: false })] if session == "s1"
+    ));
     assert_eq!(app.last_seq, 0);
 }
 

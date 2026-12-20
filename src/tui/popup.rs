@@ -1565,6 +1565,10 @@ impl Pager {
     pub fn down(&mut self, rows: usize) {
         self.scroll = self.scroll.saturating_add(rows);
     }
+
+    pub fn at_end(&self) -> bool {
+        self.scroll == usize::MAX || self.scroll >= self.max
+    }
 }
 
 pub fn model_row(key: &str, search: &str, logged_in: bool, current: bool) -> PickerRow {

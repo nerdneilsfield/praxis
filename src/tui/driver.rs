@@ -9,7 +9,7 @@ use super::{
     commands::Query,
     editor::EditorImage,
     popup::{self, JobRequest, JobUpdate, PickerKind, Popup, SessionInfo},
-    state::{Effect, InboxAction, Reply, WorkerConfig},
+    state::{Effect, HistoryWindowMode, InboxAction, Reply, WorkerConfig},
     term::Term,
     theme, vector_diagram, view,
 };
@@ -29,16 +29,16 @@ use crate::{
             ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult, SessionBlobParams,
             SessionBlobResult, SessionBtwCancelParams, SessionBtwNotification, SessionBtwParams,
             SessionCreateParams, SessionCreateResult, SessionForkParams, SessionForkResult,
-            SessionHistoryPageParams, SessionHistoryPageResult, SessionHistoryParams,
-            SessionHistoryResult, SessionIdParams, SessionNameParams, SessionNameResult,
-            SessionNotification, SessionRevertResult, SessionRunState, SessionSummary,
-            SessionWatchesParams, SessionWatchesResult, SessionsListParams, SessionsListResult,
-            TrustStatusKind, TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
-            WatchNotification, WorkspaceCompleteParams, WorkspaceCompleteResult,
-            WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult,
-            WorkspaceFileReadParams, WorkspaceFileReadResult, WorkspaceFileWriteParams,
-            WorkspaceFileWriteResult, WorkspaceGitResult, WorkspaceTrustParams,
-            WorkspaceTrustResult,
+            SessionHistoryAroundParams, SessionHistoryAroundResult, SessionHistoryPageParams,
+            SessionHistoryPageResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
+            SessionNameParams, SessionNameResult, SessionNotification, SessionRevertResult,
+            SessionRunState, SessionSummary, SessionWatchesParams, SessionWatchesResult,
+            SessionsListParams, SessionsListResult, TrustStatusKind, TurnCancelParams,
+            TurnCancelResult, TurnStartParams, TurnStartResult, WatchNotification,
+            WorkspaceCompleteParams, WorkspaceCompleteResult, WorkspaceConfigParams,
+            WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceFileReadParams,
+            WorkspaceFileReadResult, WorkspaceFileWriteParams, WorkspaceFileWriteResult,
+            WorkspaceGitResult, WorkspaceTrustParams, WorkspaceTrustResult,
         },
     },
     schedule::format_local,
@@ -167,10 +167,12 @@ enum Msg {
         crate::rpc::types::SearchHit,
         std::result::Result<crate::rpc::types::SessionEvent, String>,
     ),
-    HistoryLoaded(
+    #[allow(clippy::type_complexity)]
+    HistoryWindowLoaded(
         u64,
         String,
-        std::result::Result<Vec<history::Event>, String>,
+        HistoryWindowMode,
+        std::result::Result<(Vec<history::Event>, bool, bool), String>,
     ),
     QueryDone(u64, std::result::Result<String, String>),
     StatusDone(u64, std::result::Result<Box<StatusOverview>, String>),
@@ -1110,7 +1112,7 @@ impl Driver {
                         self.app.switch(index);
                     }
                 }
-                let reconnect: Vec<(u64, String, i64)> = self
+                let reconnect: Vec<(u64, String, i64, bool)> = self
                     .app
                     .tabs()
                     .iter()
@@ -1123,11 +1125,12 @@ impl Driver {
                         {
                             return None;
                         }
-                        Some((tab.id, session.clone(), tab.last_seq))
+                        let snapshot_only = tab.history_window.is_some() || tab.snapshot_pending;
+                        Some((tab.id, session.clone(), tab.last_seq, snapshot_only))
                     })
                     .collect();
-                for (tab_id, session, after) in reconnect {
-                    self.ensure_subscribed(tab_id, &session, after);
+                for (tab_id, session, after, snapshot_only) in reconnect {
+                    self.ensure_subscribed(tab_id, &session, after, snapshot_only);
                 }
                 self.refresh_branch();
                 self.refresh_skills();
@@ -1262,13 +1265,13 @@ impl Driver {
                 Vec::new()
             }
             Msg::Resubscribe(id, session) => {
-                let after = self
+                let target = self
                     .app
                     .find(id)
                     .filter(|t| t.session.as_deref() == Some(&session))
-                    .map(|t| t.last_seq);
-                if let Some(after) = after {
-                    self.ensure_subscribed(id, &session, after);
+                    .map(|t| (t.last_seq, t.history_window.is_some() || t.snapshot_pending));
+                if let Some((after, snapshot_only)) = target {
+                    self.ensure_subscribed(id, &session, after, snapshot_only);
                 }
                 Vec::new()
             }
@@ -1295,7 +1298,7 @@ impl Driver {
                             self.app.tabs_changed = true;
                         }
                     }
-                    self.ensure_subscribed(id, &session_id, 0);
+                    self.ensure_subscribed(id, &session_id, 0, false);
                 }
                 self.app.note_name(&session_id, nick);
                 Vec::new()
@@ -1406,7 +1409,7 @@ impl Driver {
                 if let Some((id, name)) = created {
                     let after = self.app.find(tab).map(|t| t.last_seq).unwrap_or_default();
                     self.app.created(tab, id.clone(), name);
-                    self.ensure_subscribed(tab, &id, after);
+                    self.ensure_subscribed(tab, &id, after, false);
                 }
                 let sync = matches!(
                     &op,
@@ -1467,15 +1470,24 @@ impl Driver {
                 }
                 Vec::new()
             }
-            Msg::HistoryLoaded(tab_id, session, result) => {
+            Msg::HistoryWindowLoaded(tab_id, session, mode, result) => {
                 let fullscreen = self.app.cfg.fullscreen;
                 if let Some(tab) = self.app.find(tab_id)
                     && tab.session.as_deref() == Some(&session)
                 {
+                    if mode == HistoryWindowMode::Replace {
+                        tab.snapshot_pending = false;
+                    }
                     match result {
-                        Ok(events) => {
-                            tab.reload_history(events);
-                            if tab.resolve_pending_jump(true)
+                        Ok((events, before_truncated, after_truncated)) => {
+                            tab.apply_history_window(
+                                mode,
+                                events,
+                                before_truncated,
+                                after_truncated,
+                            );
+                            if mode == HistoryWindowMode::Replace
+                                && tab.resolve_pending_jump(true)
                                 && !fullscreen
                                 && !matches!(
                                     tab.popups.last(),
@@ -1489,10 +1501,23 @@ impl Driver {
                                 )));
                             }
                         }
-                        Err(_) => {
-                            tab.pending_jump = None;
-                            tab.hint = Some("命中事件已无法定位".into());
-                        }
+                        Err(_) => match mode {
+                            HistoryWindowMode::Replace => {
+                                tab.pending_jump = None;
+                                tab.state_loaded = true;
+                                tab.hint = Some("命中事件已无法定位".into());
+                            }
+                            HistoryWindowMode::Prepend => {
+                                if let Some(win) = tab.history_window.as_mut() {
+                                    win.loading_before = false;
+                                }
+                            }
+                            HistoryWindowMode::Append => {
+                                if let Some(win) = tab.history_window.as_mut() {
+                                    win.loading_after = false;
+                                }
+                            }
+                        },
                     }
                 }
                 Vec::new()
@@ -2166,7 +2191,7 @@ impl Driver {
         (self.target.clone(), self.client.clone())
     }
 
-    fn ensure_subscribed(&mut self, tab: u64, session: &str, after: i64) {
+    fn ensure_subscribed(&mut self, tab: u64, session: &str, after: i64, snapshot_only: bool) {
         if self.tab_subs.get(&tab).is_some_and(|(s, _)| s == session) {
             return;
         }
@@ -2180,6 +2205,7 @@ impl Driver {
             tab,
             session_owned.clone(),
             after,
+            snapshot_only,
             target,
             client,
             tx,
@@ -2241,7 +2267,7 @@ impl Driver {
                 let generation = self.follow(tab);
                 if let Some(sid) = &session {
                     let after = self.app.find(tab).map(|t| t.last_seq).unwrap_or_default();
-                    self.ensure_subscribed(tab, sid, after);
+                    self.ensure_subscribed(tab, sid, after, false);
                 }
                 let restore = match &op {
                     TurnOp::Message(text) => Some((text.clone(), images.clone())),
@@ -2322,7 +2348,7 @@ impl Driver {
             Effect::Undo(session) => {
                 let generation = self.follow(tab);
                 let after = self.app.find(tab).map(|t| t.last_seq).unwrap_or_default();
-                self.ensure_subscribed(tab, &session, after);
+                self.ensure_subscribed(tab, &session, after, false);
                 tokio::spawn(async move {
                     let res = async {
                         let client = rpc_connect(&target, client).await?;
@@ -2506,8 +2532,12 @@ impl Driver {
                     }
                 });
             }
-            Effect::Attach { session, after } => {
-                self.ensure_subscribed(tab, &session, after);
+            Effect::Attach {
+                session,
+                after,
+                snapshot_only,
+            } => {
+                self.ensure_subscribed(tab, &session, after, snapshot_only);
             }
             Effect::Name { session, name } => {
                 tokio::spawn(async move {
@@ -3010,39 +3040,45 @@ impl Driver {
                     let _ = tx.send(Msg::HitDone(tab, hit, result));
                 });
             }
-            Effect::LoadFullHistory { session } => {
+            Effect::LoadHistoryAround {
+                session,
+                seq,
+                before,
+                after,
+                mode,
+            } => {
                 tokio::spawn(async move {
                     let result = async {
-                        let history: SessionHistoryResult = rpc_connect(&target, client)
+                        let window: SessionHistoryAroundResult = rpc_connect(&target, client)
                             .await?
                             .request(
-                                "session/history",
-                                SessionHistoryParams {
+                                "session/historyAround",
+                                SessionHistoryAroundParams {
                                     session_id: session.clone(),
-                                    after: 0,
-                                    limit: None,
+                                    seq,
+                                    before: Some(before),
+                                    after: Some(after),
                                     origin: None,
                                 },
                             )
                             .await
                             .map_err(|e| rpc_error(e).to_string())?;
-                        Ok::<_, String>(
-                            history
-                                .events
-                                .into_iter()
-                                .map(|e| history::Event {
-                                    seq: e.seq,
-                                    cursor: e.cursor,
-                                    at: e.at,
-                                    turn: e.turn_id,
-                                    kind: e.kind,
-                                    payload: e.payload,
-                                })
-                                .collect(),
-                        )
+                        let events = window
+                            .events
+                            .into_iter()
+                            .map(|e| history::Event {
+                                seq: e.seq,
+                                cursor: e.cursor,
+                                at: e.at,
+                                turn: e.turn_id,
+                                kind: e.kind,
+                                payload: e.payload,
+                            })
+                            .collect();
+                        Ok::<_, String>((events, window.before_truncated, window.after_truncated))
                     }
                     .await;
-                    let _ = tx.send(Msg::HistoryLoaded(tab, session, result));
+                    let _ = tx.send(Msg::HistoryWindowLoaded(tab, session, mode, result));
                 });
             }
             Effect::JumpHit { .. } => {}
@@ -3718,6 +3754,7 @@ async fn subscribe_session_task(
     tab: u64,
     session: String,
     after: i64,
+    snapshot_only: bool,
     target: RpcTarget,
     existing: Option<Arc<RpcClient>>,
     tx: UnboundedSender<Msg>,
@@ -3726,7 +3763,12 @@ async fn subscribe_session_task(
         let _ = tx.send(Msg::SubClosed(tab, session));
         return;
     };
-    let Ok(mut sub) = client.subscribe_session(&session, after).await else {
+    let sub_res = if snapshot_only {
+        client.subscribe_session_snapshot(&session).await
+    } else {
+        client.subscribe_session(&session, after).await
+    };
+    let Ok(mut sub) = sub_res else {
         let _ = tx.send(Msg::SubClosed(tab, session));
         return;
     };

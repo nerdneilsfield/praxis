@@ -2834,11 +2834,11 @@ impl App {
                     }
                     return Vec::new();
                 }
-                KeyCode::PageUp => return self.scroll(|timeline| timeline.up(page)),
-                KeyCode::PageDown => return self.scroll(|timeline| timeline.down(page)),
-                KeyCode::Home if ctrl => return self.scroll(|timeline| timeline.scroll = 0),
+                KeyCode::PageUp => return self.scroll(-1, |timeline| timeline.up(page)),
+                KeyCode::PageDown => return self.scroll(1, |timeline| timeline.down(page)),
+                KeyCode::Home if ctrl => return self.scroll(-1, |timeline| timeline.scroll = 0),
                 KeyCode::End if ctrl => {
-                    return self.scroll(|timeline| timeline.scroll = usize::MAX);
+                    return self.scroll(1, |timeline| timeline.scroll = usize::MAX);
                 }
                 _ => {}
             }
@@ -3610,9 +3610,12 @@ impl App {
         Vec::new()
     }
 
-    fn scroll(&mut self, by: impl FnOnce(&mut Pager)) -> Effects {
-        by(&mut self.tabs[self.active].timeline);
-        Vec::new()
+    fn scroll(&mut self, dir: isize, by: impl FnOnce(&mut Pager)) -> Effects {
+        let tab = &mut self.tabs[self.active];
+        by(&mut tab.timeline);
+        tab.maybe_load_window_edge(dir)
+            .map(|effect| vec![(tab.id, effect)])
+            .unwrap_or_default()
     }
 
     /// The wheel scrolls the timeline or the popup. In the full-screen
@@ -3819,7 +3822,7 @@ impl App {
                     .replace((Instant::now(), up))
                     .is_some_and(|(t, d)| d == up && t.elapsed() <= Duration::from_millis(30));
                 let step = if fast { 6 } else { 3 };
-                return self.scroll(|timeline| {
+                return self.scroll(if up { -1 } else { 1 }, |timeline| {
                     if up {
                         timeline.up(step)
                     } else {
@@ -3955,13 +3958,23 @@ impl App {
             return Vec::new();
         }
         let session = hit.session_id.clone();
+        let seq = hit.seq;
         tab.pending_jump = Some(super::state::PendingJump {
             session_id: session.clone(),
-            seq: hit.seq,
+            seq,
             cursor: hit.cursor,
         });
-        if tab.state_loaded {
-            vec![(tab.id, Effect::LoadFullHistory { session })]
+        if tab.state_loaded || tab.snapshot_pending {
+            vec![(
+                tab.id,
+                Effect::LoadHistoryAround {
+                    session,
+                    seq,
+                    before: super::state::JUMP_WINDOW_HALF,
+                    after: super::state::JUMP_WINDOW_HALF,
+                    mode: super::state::HistoryWindowMode::Replace,
+                },
+            )]
         } else {
             Vec::new()
         }
@@ -3989,14 +4002,36 @@ impl App {
                         self.switch(index);
                         out.extend(self.jump_in_active(hit));
                     } else {
+                        let session = hit.session_id.clone();
+                        let seq = hit.seq;
                         let pending = super::state::PendingJump {
-                            session_id: hit.session_id.clone(),
-                            seq: hit.seq,
+                            session_id: session.clone(),
+                            seq,
                             cursor: hit.cursor,
                         };
-                        let effects = self.open_tab(hit.session_id, (None, None), Vec::new());
-                        self.tabs[self.active].pending_jump = Some(pending);
-                        out.extend(effects);
+                        let tab = self.make(Some(session.clone()), (None, None), None);
+                        let tab_id = self.add(tab);
+                        let tab = &mut self.tabs[self.active];
+                        tab.pending_jump = Some(pending);
+                        tab.snapshot_pending = true;
+                        out.push((
+                            tab_id,
+                            Effect::Attach {
+                                session: session.clone(),
+                                after: 0,
+                                snapshot_only: true,
+                            },
+                        ));
+                        out.push((
+                            tab_id,
+                            Effect::LoadHistoryAround {
+                                session,
+                                seq,
+                                before: super::state::JUMP_WINDOW_HALF,
+                                after: super::state::JUMP_WINDOW_HALF,
+                                mode: super::state::HistoryWindowMode::Replace,
+                            },
+                        ));
                     }
                 }
                 Effect::Close => out.extend(self.close()),
@@ -4344,6 +4379,9 @@ impl App {
         else {
             return Vec::new();
         };
+        if !tab.state_loaded && tab.snapshot_pending {
+            return Vec::new();
+        }
         tab.state_loaded = true;
         if tab.resolve_pending_jump(true)
             && !self.cfg.fullscreen
