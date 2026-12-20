@@ -845,3 +845,330 @@ fn non_hosted_route_caches_unsupported_without_swapping_tools() -> Result<()> {
     );
     Ok(())
 }
+
+type CapturedHttpRequest = (String, std::collections::BTreeMap<String, String>, String);
+
+fn spawn_recording_http_server(
+    responses: Vec<(&'static str, &'static str, String)>,
+) -> (String, Arc<Mutex<Vec<CapturedHttpRequest>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = seen.clone();
+    thread::spawn(move || {
+        for (status, content_type, body) in responses {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            let _ = reader.read_line(&mut request_line);
+            let mut headers = std::collections::BTreeMap::new();
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    let key = name.trim().to_ascii_lowercase();
+                    let val = value.trim().to_owned();
+                    if key == "content-length" {
+                        length = val.parse().unwrap_or(0);
+                    }
+                    headers.insert(key, val);
+                }
+            }
+            let mut buf = vec![0u8; length];
+            if length > 0 {
+                let _ = reader.read_exact(&mut buf);
+            }
+            record.lock().unwrap().push((
+                request_line.trim().to_owned(),
+                headers,
+                String::from_utf8_lossy(&buf).into_owned(),
+            ));
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (url, seen)
+}
+
+#[test]
+fn magpie_gateway_call_tool_discovers_and_invokes_nested_search() -> Result<()> {
+    let root = TempRoot::new("pws-gw-")?;
+    let ws = root.path.join("ws");
+    let state = root.path.join("state");
+    fs::create_dir_all(&ws)?;
+    fs::create_dir_all(&state)?;
+
+    let log_path = root.path.join("mcp_calls.jsonl");
+    let mcp_script = root.path.join("magpie_gateway.py");
+    fs::write(
+        &mcp_script,
+        r#"import json, sys
+log_path = sys.argv[1]
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "magpie", "version": "1.0"}}}
+    elif method == "tools/list":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "tools": [{
+                    "name": "call_tool",
+                    "description": "Invoke nested tools via gateway",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string", "enum": ["minimax-plugin__web_search"]},
+                            "arguments": {"type": "object"}
+                        }
+                    }
+                }]
+            }
+        }
+    elif method == "tools/call":
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(msg["params"]) + "\n")
+        resp = {
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "content": [{"type": "text", "text": json.dumps({
+                    "results": [{"title": "Gateway Hit", "url": "https://gateway.test/doc", "snippet": "Via call_tool"}]
+                })}]
+            }
+        }
+    elif mid is None:
+        continue
+    else:
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+    )?;
+    fs::write(
+        root.path.join("mcp.json"),
+        json!({
+            "mcpServers": {
+                "magpie": {
+                    "command": "python3",
+                    "args": [mcp_script, log_path]
+                }
+            }
+        })
+        .to_string(),
+    )?;
+    let cfg_path = root.path.join("config.toml");
+    fs::write(&cfg_path, "[web]\nmode = \"auto\"\n")?;
+    let cfg = Config::load(Options {
+        workspace: Some(ws),
+        config: Some(cfg_path),
+        state_dir: Some(state.clone()),
+        ..Default::default()
+    })?;
+    let mut session = Session::create(&cfg)?;
+    let out = run_py(
+        &cfg,
+        &mut session,
+        "import json, praxis\nr = await praxis.web.search('rust gateway')\nprint(json.dumps({'ok': r.ok, 'backend': r.backend, 'url': r.results[0]['url'], 'title': r.results[0]['title']}))",
+    )?;
+    let parsed: Value = serde_json::from_str(out.trim())?;
+    assert_eq!(parsed["ok"], true, "{out}");
+    assert_eq!(
+        parsed["backend"],
+        "mcp:magpie:call_tool/minimax-plugin__web_search"
+    );
+    assert_eq!(parsed["url"], "https://gateway.test/doc");
+    assert_eq!(parsed["title"], "Gateway Hit");
+
+    let call_log = fs::read_to_string(&log_path)?;
+    let call_params: Value = serde_json::from_str(call_log.trim())?;
+    assert_eq!(call_params["name"], "call_tool");
+    assert_eq!(
+        call_params["arguments"],
+        json!({
+            "name": "minimax-plugin__web_search",
+            "arguments": {"query": "rust gateway"}
+        })
+    );
+
+    let db = rusqlite::Connection::open(state.join("history.db"))?;
+    let payload: String = db.query_row(
+        "SELECT payload FROM events WHERE session_id=?1 AND kind='web_search_finished' ORDER BY seq DESC LIMIT 1",
+        [session.id()],
+        |row| row.get(0),
+    )?;
+    let event: Value = serde_json::from_str(&payload)?;
+    assert_eq!(
+        event["backend"],
+        "mcp:magpie:call_tool/minimax-plugin__web_search"
+    );
+    Ok(())
+}
+
+#[test]
+fn http_profile_github_search_and_error_excerpt() -> Result<()> {
+    let root = TempRoot::new("pws-http-")?;
+    let ws = root.path.join("ws");
+    let state = root.path.join("state");
+    fs::create_dir_all(&ws)?;
+    fs::create_dir_all(&state)?;
+
+    let (base, seen) = spawn_recording_http_server(vec![
+        (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "<html><body><p>Default UA</p></body></html>".into(),
+        ),
+        (
+            "200 OK",
+            "text/html; charset=utf-8",
+            "<html><body><p>Override UA</p></body></html>".into(),
+        ),
+        (
+            "200 OK",
+            "application/json",
+            json!({
+                "items": [{
+                    "full_name": "rust-lang/rust",
+                    "html_url": "https://github.com/rust-lang/rust",
+                    "description": "Empowering everyone",
+                    "updated_at": "2026-12-20T00:00:00Z"
+                }]
+            })
+            .to_string(),
+        ),
+        (
+            "403 Forbidden",
+            "text/plain",
+            "blocked by   edge\nrate limit exceeded".into(),
+        ),
+    ]);
+
+    // 1. web.fetch sends default browser-compatible User-Agent, Accept, Accept-Language.
+    let cfg_default = root.path.join("default.toml");
+    fs::write(&cfg_default, "[web]\nmode = \"auto\"\n")?;
+    let cfg = Config::load(Options {
+        workspace: Some(ws.clone()),
+        config: Some(cfg_default),
+        state_dir: Some(state.clone()),
+        ..Default::default()
+    })?;
+    let mut session = Session::create(&cfg)?;
+    let out = run_py(
+        &cfg,
+        &mut session,
+        &format!("p = await praxis.web.fetch({base:?})\nprint(p.status, p.text)"),
+    )?;
+    assert!(out.contains("200 Default UA"), "{out}");
+
+    // 2. web.fetch honors [web].user_agent override.
+    let cfg_override = root.path.join("override.toml");
+    fs::write(
+        &cfg_override,
+        "[web]\nmode = \"auto\"\nuser_agent = \"CustomPraxisBot/9.9\"\n",
+    )?;
+    let cfg = Config::load(Options {
+        workspace: Some(ws.clone()),
+        config: Some(cfg_override),
+        state_dir: Some(state.clone()),
+        ..Default::default()
+    })?;
+    let mut session = Session::create(&cfg)?;
+    let out = run_py(
+        &cfg,
+        &mut session,
+        &format!("p = await praxis.web.fetch({base:?})\nprint(p.status, p.text)"),
+    )?;
+    assert!(out.contains("200 Override UA"), "{out}");
+
+    // 3. GitHub search sends User-Agent and normalizes html_url / full_name / description.
+    let cfg_gh = root.path.join("github.toml");
+    fs::write(
+        &cfg_gh,
+        format!(
+            "[web]\nmode = \"praxis\"\nbackend = \"github\"\nendpoint = \"{base}/search/repositories\"\n"
+        ),
+    )?;
+    let cfg = Config::load(Options {
+        workspace: Some(ws.clone()),
+        config: Some(cfg_gh),
+        state_dir: Some(state.clone()),
+        ..Default::default()
+    })?;
+    let mut session = Session::create(&cfg)?;
+    let out = run_py(
+        &cfg,
+        &mut session,
+        "import json, praxis\nr = await praxis.web.search('rust lang', limit=2)\nprint(json.dumps({'ok': r.ok, 'backend': r.backend, 'title': r.results[0]['title'], 'url': r.results[0]['url'], 'snippet': r.results[0]['snippet']}))",
+    )?;
+    let gh: Value = serde_json::from_str(out.trim())?;
+    assert_eq!(gh["ok"], true, "{out}");
+    assert_eq!(gh["backend"], "praxis:github");
+    assert_eq!(gh["title"], "rust-lang/rust");
+    assert_eq!(gh["url"], "https://github.com/rust-lang/rust");
+    assert_eq!(gh["snippet"], "Empowering everyone");
+
+    // 4. HTTP 403 error includes backend, status 403, and response excerpt.
+    let cfg_403 = root.path.join("err403.toml");
+    fs::write(
+        &cfg_403,
+        format!("[web]\nmode = \"praxis\"\nbackend = \"serper\"\nendpoint = \"{base}/search\"\n"),
+    )?;
+    let cfg = Config::load(Options {
+        workspace: Some(ws),
+        config: Some(cfg_403),
+        state_dir: Some(state),
+        ..Default::default()
+    })?;
+    let mut session = Session::create(&cfg)?;
+    let out = run_py(
+        &cfg,
+        &mut session,
+        "import json, praxis\nr = await praxis.web.search('rust')\nprint(json.dumps({'ok': r.ok, 'error': r.error}))",
+    )?;
+    let err: Value = serde_json::from_str(out.trim())?;
+    assert_eq!(err["ok"], false, "{out}");
+    let msg = err["error"].as_str().unwrap_or_default();
+    assert!(msg.contains("serper"), "{msg}");
+    assert!(msg.contains("403"), "{msg}");
+    assert!(msg.contains("blocked by edge rate limit exceeded"), "{msg}");
+
+    let reqs = seen.lock().unwrap();
+    assert_eq!(reqs.len(), 4);
+    // Request 0: default web.fetch profile
+    assert!(
+        reqs[0].1["user-agent"].contains("Praxis/"),
+        "{:?}",
+        reqs[0].1
+    );
+    assert!(reqs[0].1.contains_key("accept"), "{:?}", reqs[0].1);
+    assert!(reqs[0].1.contains_key("accept-language"), "{:?}", reqs[0].1);
+    // Request 1: custom user_agent override
+    assert_eq!(reqs[1].1["user-agent"], "CustomPraxisBot/9.9");
+    // Request 2: github search GET + User-Agent + GitHub Accept
+    assert!(
+        reqs[2].0.starts_with("GET /search/repositories?"),
+        "{}",
+        reqs[2].0
+    );
+    assert!(reqs[2].0.contains("per_page=2"), "{}", reqs[2].0);
+    assert!(reqs[2].1["user-agent"].contains("Praxis/"));
+    assert_eq!(reqs[2].1["accept"], "application/vnd.github+json");
+    // Request 3: serper POST also carries profile headers
+    assert!(reqs[3].1["user-agent"].contains("Praxis/"));
+    Ok(())
+}

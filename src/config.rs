@@ -245,6 +245,8 @@ pub struct Web {
     pub api_key_env: Option<String>,
     /// Optional preferred MCP server name for search (e.g. `magpie`).
     pub mcp_server: Option<String>,
+    /// Optional `User-Agent` header override for host web fetches and searches.
+    pub user_agent: Option<String>,
 }
 
 #[cfg(feature = "local")]
@@ -3491,6 +3493,11 @@ impl Config {
             }
             .to_owned(),
             origin("web", "mode"),
+        );
+        add(
+            "web.user_agent",
+            web.user_agent.clone().unwrap_or_default(),
+            origin("web", "user_agent"),
         );
         let mut sandbox = g.sandbox;
         for root in &mut sandbox.writable_roots {

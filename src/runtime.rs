@@ -902,10 +902,12 @@ impl Kernels {
                             });
                         }
                         Request::WebFetch { url, raw } => {
+                            let web = config.web.clone();
                             let (tx, rx) = mpsc::channel();
                             scope.spawn(move || {
                                 let _ = tx.send(
                                     fetch(
+                                        &web,
                                         &url,
                                         raw,
                                         options.result_bytes * FETCH_FACTOR,
@@ -1426,69 +1428,19 @@ const FETCH_FACTOR: usize = 256;
 
 /// The response of `web.fetch`, before its body is archived.
 struct Fetched {
-    url: String,
-    status: u16,
-    content_type: String,
-    body: String,
-    /// The page had more than the bytes that were read.
-    cut: bool,
+    page: crate::web::FetchedPage,
     raw: bool,
 }
 
-/// GET one http or https URL and follow its redirects. The host makes the
-/// request, so the network rules that bind the interpreter do not apply.
-/// The body is read up to `limit` bytes, and only when it is text.
-fn fetch(url: &str, raw: bool, limit: usize, cancellation: &Cancellation) -> Result<Fetched> {
-    let target = url::Url::parse(url).map_err(|error| format!("web.fetch url: {error}"))?;
-    if !matches!(target.scheme(), "http" | "https") {
-        return Err(format!(
-            "web.fetch accepts http and https urls, not {}",
-            target.scheme()
-        )
-        .into());
-    }
-    RUNTIME.block_on(async {
-        let client = &*HTTP_CLIENT;
-        let request = async {
-            let mut response = client.get(target).send().await?;
-            let content_type = response
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned);
-            if !content_type.as_deref().is_some_and(textual) {
-                return Err(format!(
-                    "web.fetch reads text, not {}",
-                    content_type
-                        .as_deref()
-                        .unwrap_or("a page without a Content-Type")
-                )
-                .into());
-            }
-            let content_type = content_type.unwrap_or_default();
-            let mut bytes = Vec::new();
-            while bytes.len() <= limit {
-                let Some(chunk) = response.chunk().await? else {
-                    break;
-                };
-                bytes.extend_from_slice(&chunk);
-            }
-            let cut = bytes.len() > limit;
-            bytes.truncate(limit);
-            Ok::<_, Box<dyn std::error::Error>>(Fetched {
-                url: response.url().to_string(),
-                status: response.status().as_u16(),
-                cut,
-                body: decode(&bytes, &content_type),
-                content_type,
-                raw,
-            })
-        };
-        tokio::select! {
-            fetched = request => Ok(fetched?),
-            () = cancellation.cancelled() => Err("turn cancelled".into()),
-        }
-    })
+fn fetch(
+    web: &crate::config::Web,
+    url: &str,
+    raw: bool,
+    limit: usize,
+    cancellation: &Cancellation,
+) -> Result<Fetched> {
+    let page = crate::web::fetch_page(&HTTP_CLIENT, &RUNTIME, web, url, limit, cancellation)?;
+    Ok(Fetched { page, raw })
 }
 
 fn find_mcp_search_tool(
@@ -1496,7 +1448,7 @@ fn find_mcp_search_tool(
     preferred: Option<&str>,
     cancellation: &Cancellation,
     deadline: Option<Instant>,
-) -> Option<(String, String)> {
+) -> Option<(String, crate::web_search::McpSearchInvocation)> {
     let cfg = mcp.config();
     let pref = preferred.filter(|s| !s.trim().is_empty()).filter(|s| {
         cfg.servers
@@ -1518,19 +1470,13 @@ fn find_mcp_search_tool(
             order.push(name.clone());
         }
     }
-    let find_in = |tools: &Value| {
-        tools.as_array().into_iter().flatten().find_map(|t| {
-            let name = t["name"].as_str()?;
-            crate::web_search::is_mcp_search_tool(name).then(|| name.to_owned())
-        })
-    };
     let mut checked = HashSet::new();
     if let Some(pref) = pref {
         checked.insert(pref.to_owned());
         if let Ok(tools) = mcp.tools(pref, cancellation, deadline)
-            && let Some(tool) = find_in(&tools)
+            && let Some(invocation) = crate::web_search::discover_mcp_search_tool(&tools)
         {
-            return Some((pref.to_owned(), tool));
+            return Some((pref.to_owned(), invocation));
         }
     }
     for server in &order {
@@ -1539,8 +1485,8 @@ fn find_mcp_search_tool(
         }
         if let Some(tools) = mcp.cached_tools(server) {
             checked.insert(server.clone());
-            if let Some(tool) = find_in(&tools) {
-                return Some((server.clone(), tool));
+            if let Some(invocation) = crate::web_search::discover_mcp_search_tool(&tools) {
+                return Some((server.clone(), invocation));
             }
         }
     }
@@ -1551,8 +1497,8 @@ fn find_mcp_search_tool(
         let Ok(tools) = mcp.tools(&server, cancellation, deadline) else {
             continue;
         };
-        if let Some(tool) = find_in(&tools) {
-            return Some((server, tool));
+        if let Some(invocation) = crate::web_search::discover_mcp_search_tool(&tools) {
+            return Some((server, invocation));
         }
     }
     None
@@ -1573,6 +1519,7 @@ fn praxis_backend_search(
         "serper" => Some("https://google.serper.dev/search"),
         "tavily" => Some("https://api.tavily.com/search"),
         "brave" => Some("https://api.search.brave.com/res/v1/web/search"),
+        "github" => Some("https://api.github.com/search/repositories"),
         _ => None,
     };
     let endpoint = web
@@ -1586,12 +1533,22 @@ fn praxis_backend_search(
     if !matches!(target.scheme(), "http" | "https") {
         return Err("web.search endpoint must use http or https".into());
     }
-    if backend_lc == "brave" {
-        let count = limit.to_string();
-        target
-            .query_pairs_mut()
-            .append_pair("q", query)
-            .append_pair("count", &count);
+    match backend_lc.as_str() {
+        "brave" => {
+            let count = limit.to_string();
+            target
+                .query_pairs_mut()
+                .append_pair("q", query)
+                .append_pair("count", &count);
+        }
+        "github" => {
+            let per_page = limit.to_string();
+            target
+                .query_pairs_mut()
+                .append_pair("q", query)
+                .append_pair("per_page", &per_page);
+        }
+        _ => {}
     }
     let key = match web
         .api_key_env
@@ -1609,8 +1566,8 @@ fn praxis_backend_search(
     let body = RUNTIME.block_on(async {
         let client = &*HTTP_CLIENT;
         let req = async {
-            let mut builder = match backend_lc.as_str() {
-                "brave" => client.get(target),
+            let builder = match backend_lc.as_str() {
+                "brave" | "github" => client.get(target),
                 "serper" => client.post(target).json(&json!({"q": query, "num": limit})),
                 "tavily" => client.post(target).json(&json!({
                     "query": query,
@@ -1621,6 +1578,10 @@ fn praxis_backend_search(
                     .post(target)
                     .json(&json!({"query": query, "limit": limit})),
             };
+            let mut builder = crate::web::apply_profile(builder, web, crate::web::API_ACCEPT);
+            if backend_lc == "github" {
+                builder = builder.header(reqwest::header::ACCEPT, "application/vnd.github+json");
+            }
             if let Some(token) = key.as_deref() {
                 match backend_lc.as_str() {
                     "serper" => builder = builder.header("X-API-KEY", token),
@@ -1633,9 +1594,13 @@ fn praxis_backend_search(
             let status = resp.status();
             let text = resp.text().await?;
             if !status.is_success() {
-                return Err(
-                    format!("web.search backend `{backend}` returned HTTP {status}").into(),
-                );
+                let excerpt = crate::web::error_excerpt(&text, 240);
+                return Err(if excerpt.is_empty() {
+                    format!("web.search backend `{backend}` returned HTTP {status}")
+                } else {
+                    format!("web.search backend `{backend}` returned HTTP {status}: {excerpt}")
+                }
+                .into());
             }
             serde_json::from_str::<Value>(&text).map_err(|e| {
                 format!("web.search backend `{backend}` returned invalid JSON: {e}").into()
@@ -1779,7 +1744,10 @@ fn execute_web_search(
     } else {
         None
     };
-    let mcp_pair = mcp_tool.as_ref().map(|(s, t)| (s.as_str(), t.as_str()));
+    let mcp_label = mcp_tool
+        .as_ref()
+        .map(|(server, inv)| (server.as_str(), inv.tool_label()));
+    let mcp_pair = mcp_label.as_ref().map(|(s, t)| (*s, t.as_str()));
     let selected = crate::web_search::select_backend(
         mode,
         &crate::web_search::SearchCapability::Unknown,
@@ -1799,15 +1767,14 @@ fn execute_web_search(
     };
     match selected {
         crate::web_search::SearchCapability::Mcp { server, tool } => {
-            event.backend = format!("mcp:{server}:{tool}");
+            let invocation = mcp_tool
+                .as_ref()
+                .map(|(_, inv)| inv.clone())
+                .unwrap_or(crate::web_search::McpSearchInvocation::Direct { tool });
+            event.backend = invocation.backend_label(&server);
             let _ = tx.send(WebSearchUpdate::Call(event.clone()));
-            match mcp.call(
-                &server,
-                &tool,
-                &json!({"query": query}),
-                cancellation,
-                deadline,
-            ) {
+            let (rpc_tool, args) = invocation.call_args(&query, limit);
+            match mcp.call(&server, rpc_tool, &args, cancellation, deadline) {
                 Ok(val) if val["isError"] == true => {
                     let msg = val["content"]
                         .as_array()
@@ -1861,51 +1828,21 @@ fn execute_web_search(
     let _ = tx.send(WebSearchUpdate::Done(event));
 }
 
-/// Whether a `Content-Type` says the body is text a program can read.
-fn textual(kind: &str) -> bool {
-    let kind = kind
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    let (nature, subtype) = kind.split_once('/').unwrap_or((kind.as_str(), ""));
-    nature == "text"
-        || ["json", "xml", "javascript", "yaml"]
-            .iter()
-            .any(|known| subtype.ends_with(known))
-}
-
-/// The bytes of a page as text, decoded the way its `Content-Type` says and
-/// as UTF-8 otherwise.
-fn decode(bytes: &[u8], kind: &str) -> String {
-    let charset = kind.split(';').find_map(|part| {
-        let (name, label) = part.trim().split_once('=')?;
-        name.eq_ignore_ascii_case("charset")
-            .then(|| encoding_rs::Encoding::for_label(label.trim_matches('"').as_bytes()))
-            .flatten()
-    });
-    let encoding = encoding_rs::Encoding::for_bom(bytes)
-        .map_or(charset.unwrap_or(encoding_rs::UTF_8), |(encoding, _)| {
-            encoding
-        });
-    encoding.decode(bytes).0.into_owned()
-}
-
 /// Archive the body of a fetched page. The caller sees its first
 /// `result_bytes` bytes and reads the rest with `output.lines(outputId)`.
 fn store(history: &History, fetched: Fetched, result_bytes: usize) -> Result<Value> {
-    let html = fetched.content_type.contains("html");
+    let page = fetched.page;
+    let html = page.content_type.contains("html");
     let (extension, body) = match (html, fetched.raw) {
         (true, false) => (
             "md",
             htmd::HtmlToMarkdown::builder()
                 .skip_tags(vec!["script", "style"])
                 .build()
-                .convert(&fetched.body)?,
+                .convert(&page.body)?,
         ),
-        (true, true) => ("html", fetched.body),
-        (false, _) => ("txt", fetched.body),
+        (true, true) => ("html", page.body),
+        (false, _) => ("txt", page.body),
     };
     let (output_id, _, ()) = history.archive(extension, |mut file| {
         file.write_all(body.as_bytes())?;
@@ -1916,12 +1853,12 @@ fn store(history: &History, fetched: Fetched, result_bytes: usize) -> Result<Val
         cut -= 1;
     }
     Ok(json!({
-        "url": fetched.url,
-        "status": fetched.status,
-        "contentType": fetched.content_type,
+        "url": page.final_url,
+        "status": page.status,
+        "contentType": page.content_type,
         "text": &body[..cut],
         "outputId": output_id,
-        "truncated": fetched.cut || cut < body.len(),
+        "truncated": page.cut || cut < body.len(),
     }))
 }
 fn stored_session(history: &History) -> Result<SessionConfig> {

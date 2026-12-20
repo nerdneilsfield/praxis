@@ -122,13 +122,196 @@ pub fn hosted_tool_name(_provider: Option<&str>, _base_url: Option<&str>) -> &'s
 
 pub fn is_mcp_search_tool(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower == "web_search"
-        || lower == "search_web"
-        || lower.ends_with("__web_search")
+    matches!(
+        lower.as_str(),
+        "web_search" | "search_web" | "crw_search" | "firecrawl_search"
+    ) || lower.ends_with("__web_search")
         || lower.ends_with("__search_web")
+        || lower.ends_with("__crw_search")
+        || lower.ends_with("__firecrawl_search")
 }
 
-/// Normalize search results from MCP (`CallToolResult`), Serper, Tavily, Brave, or generic JSON.
+fn is_mcp_gateway_tool(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "call_tool" || lower.ends_with("__call_tool")
+}
+
+/// Resolved MCP search invocation, either a direct tool or nested behind a `call_tool` gateway.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum McpSearchInvocation {
+    Direct {
+        tool: String,
+    },
+    Gateway {
+        gateway_tool: String,
+        nested_tool: String,
+        name_param: String,
+        args_param: String,
+    },
+}
+
+impl McpSearchInvocation {
+    pub fn backend_label(&self, server: &str) -> String {
+        match self {
+            Self::Direct { tool } => format!("mcp:{server}:{tool}"),
+            Self::Gateway {
+                gateway_tool,
+                nested_tool,
+                ..
+            } => format!("mcp:{server}:{gateway_tool}/{nested_tool}"),
+        }
+    }
+
+    pub fn tool_label(&self) -> String {
+        match self {
+            Self::Direct { tool } => tool.clone(),
+            Self::Gateway {
+                gateway_tool,
+                nested_tool,
+                ..
+            } => format!("{gateway_tool}/{nested_tool}"),
+        }
+    }
+
+    pub fn call_args(&self, query: &str, limit: usize) -> (&str, Value) {
+        let target = match self {
+            Self::Direct { tool } => tool.as_str(),
+            Self::Gateway { nested_tool, .. } => nested_tool.as_str(),
+        };
+        let lower = target.to_ascii_lowercase();
+        let nested_args = if lower == "crw_search"
+            || lower == "firecrawl_search"
+            || lower.ends_with("__crw_search")
+            || lower.ends_with("__firecrawl_search")
+        {
+            serde_json::json!({ "query": query, "limit": limit })
+        } else {
+            serde_json::json!({ "query": query })
+        };
+        match self {
+            Self::Direct { tool } => (tool.as_str(), nested_args),
+            Self::Gateway {
+                gateway_tool,
+                nested_tool,
+                name_param,
+                args_param,
+            } => (
+                gateway_tool.as_str(),
+                serde_json::json!({
+                    name_param: nested_tool,
+                    args_param: nested_args,
+                }),
+            ),
+        }
+    }
+}
+
+/// Discovers a direct search tool or a nested search tool exposed through a `call_tool` gateway.
+pub fn discover_mcp_search_tool(tools: &Value) -> Option<McpSearchInvocation> {
+    let entries = tools.as_array()?;
+    for tool in entries {
+        if let Some(name) = tool["name"].as_str()
+            && is_mcp_search_tool(name)
+        {
+            return Some(McpSearchInvocation::Direct {
+                tool: name.to_owned(),
+            });
+        }
+    }
+    for tool in entries {
+        let Some(gateway_name) = tool["name"].as_str() else {
+            continue;
+        };
+        if !is_mcp_gateway_tool(gateway_name) {
+            continue;
+        }
+        let schema = &tool["inputSchema"];
+        let props = schema.get("properties").and_then(Value::as_object);
+        let name_param =
+            pick_schema_param(props, &["name", "tool", "tool_name", "toolName"], "name");
+        let args_param = pick_schema_param(
+            props,
+            &["arguments", "args", "input", "params"],
+            "arguments",
+        );
+        let nested = props
+            .and_then(|p| p.get(&name_param))
+            .and_then(find_nested_search_tool_in_schema)
+            .or_else(|| find_nested_search_tool_in_schema(schema))
+            .or_else(|| tool["description"].as_str().and_then(find_tool_token));
+        if let Some(nested_tool) = nested {
+            return Some(McpSearchInvocation::Gateway {
+                gateway_tool: gateway_name.to_owned(),
+                nested_tool,
+                name_param,
+                args_param,
+            });
+        }
+    }
+    None
+}
+
+fn pick_schema_param(
+    props: Option<&serde_json::Map<String, Value>>,
+    candidates: &[&str],
+    default: &str,
+) -> String {
+    if let Some(props) = props {
+        for candidate in candidates {
+            if props.contains_key(*candidate) {
+                return (*candidate).to_owned();
+            }
+        }
+    }
+    default.to_owned()
+}
+
+fn find_nested_search_tool_in_schema(schema: &Value) -> Option<String> {
+    if let Some(c) = schema.get("const").and_then(Value::as_str)
+        && is_mcp_search_tool(c.trim())
+    {
+        return Some(c.trim().to_owned());
+    }
+    if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+        for v in values {
+            if let Some(s) = v.as_str()
+                && is_mcp_search_tool(s.trim())
+            {
+                return Some(s.trim().to_owned());
+            }
+        }
+    }
+    for key in ["oneOf", "anyOf"] {
+        if let Some(branches) = schema.get(key).and_then(Value::as_array) {
+            for branch in branches {
+                if let Some(found) = find_nested_search_tool_in_schema(branch) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+        for prop in props.values() {
+            if let Some(found) = find_nested_search_tool_in_schema(prop) {
+                return Some(found);
+            }
+        }
+    }
+    schema
+        .get("description")
+        .and_then(Value::as_str)
+        .and_then(find_tool_token)
+}
+
+fn find_tool_token(text: &str) -> Option<String> {
+    text.split(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-')))
+        .map(|tok| tok.trim_matches('.'))
+        .find(|tok| !tok.is_empty() && is_mcp_search_tool(tok))
+        .map(str::to_owned)
+}
+
+/// Normalize search results from MCP (`CallToolResult`), Serper, Tavily, Brave, Firecrawl/CRW, or GitHub.
 pub fn parse_search_results(
     raw: &Value,
     backend: &str,
@@ -142,6 +325,13 @@ pub fn parse_search_results(
         .and_then(Value::as_array)
         .or_else(|| root.get("results").and_then(Value::as_array))
         .or_else(|| root.pointer("/web/results").and_then(Value::as_array))
+        .or_else(|| root.get("web").and_then(Value::as_array))
+        .or_else(|| root.pointer("/data/results").and_then(Value::as_array))
+        .or_else(|| root.pointer("/data/organic").and_then(Value::as_array))
+        .or_else(|| root.pointer("/data/web/results").and_then(Value::as_array))
+        .or_else(|| root.pointer("/data/web").and_then(Value::as_array))
+        .or_else(|| root.get("data").and_then(Value::as_array))
+        .or_else(|| root.get("items").and_then(Value::as_array))
         .or_else(|| root.as_array());
     let mut results = Vec::new();
     let mut citations = Vec::new();
@@ -152,6 +342,7 @@ pub fn parse_search_results(
         let Some(url) = item["url"]
             .as_str()
             .or_else(|| item["link"].as_str())
+            .or_else(|| item["html_url"].as_str())
             .map(str::trim)
             .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
         else {
@@ -159,6 +350,8 @@ pub fn parse_search_results(
         };
         let title = item["title"]
             .as_str()
+            .or_else(|| item["full_name"].as_str())
+            .or_else(|| item["name"].as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(url)
@@ -175,6 +368,9 @@ pub fn parse_search_results(
             .or_else(|| item["published_date"].as_str())
             .or_else(|| item["date"].as_str())
             .or_else(|| item["age"].as_str())
+            .or_else(|| item["updated_at"].as_str())
+            .or_else(|| item["pushed_at"].as_str())
+            .or_else(|| item["created_at"].as_str())
             .map(str::to_owned);
         let citation = WebCitation {
             url: url.to_owned(),
@@ -518,6 +714,141 @@ mod tests {
         );
         assert!(is_mcp_search_tool("minimax-plugin__web_search"));
         assert!(is_mcp_search_tool("search_web"));
+        assert!(is_mcp_search_tool("crw_search"));
+        assert!(is_mcp_search_tool("firecrawl__firecrawl_search"));
         assert!(!is_mcp_search_tool("file_read"));
+        assert!(!is_mcp_search_tool("call_tool"));
+
+        let firecrawl = serde_json::json!({
+            "data": {"web": [{"title": "FC", "url": "https://fc.test", "description": "fc snippet"}]}
+        });
+        let fc_rows = parse_search_results(&firecrawl, "mcp:crw:crw_search", "q", 5).0;
+        assert_eq!(fc_rows.len(), 1);
+        assert_eq!(fc_rows[0].url, "https://fc.test");
+        assert_eq!(fc_rows[0].snippet, "fc snippet");
+
+        let web_array = serde_json::json!({
+            "web": [{"title": "FW", "url": "https://fw.test", "description": "fw"}]
+        });
+        assert_eq!(
+            parse_search_results(&web_array, "mcp:crw:crw_search", "q", 5).0[0].title,
+            "FW"
+        );
+
+        let github = serde_json::json!({
+            "items": [{
+                "full_name": "owner/repo",
+                "html_url": "https://github.com/owner/repo",
+                "description": "A Rust tool",
+                "updated_at": "2026-12-20T00:00:00Z"
+            }]
+        });
+        let gh_rows = parse_search_results(&github, "praxis:github", "q", 5).0;
+        assert_eq!(gh_rows.len(), 1);
+        assert_eq!(gh_rows[0].title, "owner/repo");
+        assert_eq!(gh_rows[0].url, "https://github.com/owner/repo");
+        assert_eq!(gh_rows[0].snippet, "A Rust tool");
+        assert_eq!(
+            gh_rows[0].published_at.as_deref(),
+            Some("2026-12-20T00:00:00Z")
+        );
+    }
+
+    #[test]
+    fn discover_mcp_search_tool_handles_direct_and_magpie_gateway() {
+        let direct = serde_json::json!([
+            {"name": "file_read"},
+            {"name": "crw_search"}
+        ]);
+        let inv = discover_mcp_search_tool(&direct).unwrap();
+        assert_eq!(
+            inv,
+            McpSearchInvocation::Direct {
+                tool: "crw_search".into()
+            }
+        );
+        let (tool, args) = inv.call_args("rust", 7);
+        assert_eq!(tool, "crw_search");
+        assert_eq!(args, serde_json::json!({"query": "rust", "limit": 7}));
+
+        let gateway_enum = serde_json::json!([
+            {
+                "name": "call_tool",
+                "description": "Dispatch nested MCP tools",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tool": {"type": "string", "enum": ["other_tool", "minimax-plugin__web_search"]},
+                        "args": {"type": "object"}
+                    }
+                }
+            }
+        ]);
+        let inv = discover_mcp_search_tool(&gateway_enum).unwrap();
+        assert_eq!(
+            inv,
+            McpSearchInvocation::Gateway {
+                gateway_tool: "call_tool".into(),
+                nested_tool: "minimax-plugin__web_search".into(),
+                name_param: "tool".into(),
+                args_param: "args".into(),
+            }
+        );
+        assert_eq!(
+            inv.backend_label("magpie"),
+            "mcp:magpie:call_tool/minimax-plugin__web_search"
+        );
+        let (tool, args) = inv.call_args("rust", 5);
+        assert_eq!(tool, "call_tool");
+        assert_eq!(
+            args,
+            serde_json::json!({
+                "tool": "minimax-plugin__web_search",
+                "args": {"query": "rust"}
+            })
+        );
+
+        let gateway_desc = serde_json::json!([
+            {
+                "name": "call_tool",
+                "description": "Call tools such as foo_bar, crw_search.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "arguments": {"type": "object"}
+                    }
+                }
+            }
+        ]);
+        let inv = discover_mcp_search_tool(&gateway_desc).unwrap();
+        assert_eq!(
+            inv.backend_label("magpie"),
+            "mcp:magpie:call_tool/crw_search"
+        );
+        let (tool, args) = inv.call_args("rust", 3);
+        assert_eq!(tool, "call_tool");
+        assert_eq!(
+            args,
+            serde_json::json!({
+                "name": "crw_search",
+                "arguments": {"query": "rust", "limit": 3}
+            })
+        );
+
+        let gateway_none = serde_json::json!([
+            {
+                "name": "call_tool",
+                "description": "Only calls file_read and list_dir.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "arguments": {"type": "object"}
+                    }
+                }
+            }
+        ]);
+        assert!(discover_mcp_search_tool(&gateway_none).is_none());
     }
 }

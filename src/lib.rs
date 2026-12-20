@@ -55,6 +55,7 @@ pub mod todo;
 pub mod tui;
 #[cfg(feature = "local")]
 mod undo;
+pub mod web;
 pub mod web_search;
 #[cfg(feature = "local")]
 mod worktree;
