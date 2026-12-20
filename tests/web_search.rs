@@ -1172,3 +1172,229 @@ fn http_profile_github_search_and_error_excerpt() -> Result<()> {
     assert!(reqs[3].1["user-agent"].contains("Praxis/"));
     Ok(())
 }
+
+#[test]
+fn web_scrape_local_integration() -> Result<()> {
+    let root = TempRoot::new("pws-scrape-")?;
+    let ws = root.path.join("ws");
+    let state = root.path.join("state");
+    fs::create_dir_all(&ws)?;
+    fs::create_dir_all(&state)?;
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let base = format!("http://{addr}");
+    let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_bg = Arc::clone(&seen);
+    let html_body = concat!(
+        "<!doctype html>",
+        "<html lang=\"en-US\"><head>",
+        "<title>Guide &amp; Docs</title>",
+        "<meta name=\"description\" content=\"Practical guide\">",
+        "<link rel=\"canonical\" href=\"/docs/canonical\">",
+        "</head><body>",
+        "<nav><a href=\"/nav\">Nav</a></nav>",
+        "<main>",
+        "<h1>Main Heading</h1>",
+        "<p>Body content for archive check. ",
+        "0123456789 0123456789 0123456789 0123456789</p>",
+        "<a href=\"/guide?a=1&amp;b=2\" title=\"Guide Title\">Guide</a>",
+        "<a href=\"/guide?a=1&amp;b=2\">Guide Dup</a>",
+        "<a href=\"javascript:alert(1)\">JS</a>",
+        "</main>",
+        "<footer>Footer Text</footer>",
+        "</body></html>"
+    )
+    .to_owned();
+
+    let server = thread::spawn(move || {
+        for _ in 0..7 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            let _ = reader.read_line(&mut req_line);
+            let path = req_line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+            let mut ua = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("user-agent")
+                {
+                    ua = v.trim().to_owned();
+                }
+            }
+            seen_bg.lock().unwrap().push((path.clone(), ua));
+
+            let response = match path.as_str() {
+                "/redirect" => b"HTTP/1.1 302 Found\r\nLocation: /page\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                "/page" => format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    html_body.len(),
+                    html_body
+                )
+                .into_bytes(),
+                "/data.json" => {
+                    let body = r#"{"hello":"world","count":2}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .into_bytes()
+                }
+                "/binary" => {
+                    let mut resp = b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 4\r\nConnection: close\r\n\r\n".to_vec();
+                    resp.extend_from_slice(&[0, 1, 2, 3]);
+                    resp
+                }
+                "/forbidden" => {
+                    let body = "access denied by local policy";
+                    format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .into_bytes()
+                }
+                _ => b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found".to_vec(),
+            };
+            let _ = stream.write_all(&response);
+            let _ = stream.flush();
+        }
+    });
+
+    let cfg_path = root.path.join("praxis.toml");
+    fs::write(&cfg_path, "[web]\nmode = \"auto\"\n")?;
+    let cfg = Config::load(Options {
+        workspace: Some(ws),
+        config: Some(cfg_path),
+        state_dir: Some(state),
+        ..Default::default()
+    })?;
+    let mut session = Session::create(&cfg)?;
+
+    let py = format!(
+        r#"
+import json, praxis
+
+# 1. Redirect + HTML metadata + markdown + deduped absolute links + archive readback
+p = await praxis.web.scrape({base:?} + "/redirect", formats=["markdown", "links"])
+archived = await praxis.output.lines(p.output_id)
+
+# 2. Truncation via max_length
+t = await praxis.web.scrape({base:?} + "/page", max_length=25)
+
+# 3. JSON passthrough
+j = await praxis.web.scrape({base:?} + "/data.json", formats=["markdown", "html", "links"])
+
+# 4. Non-text recoverable error
+b = await praxis.web.scrape({base:?} + "/binary")
+
+# 5. HTTP 403 recoverable error with status and excerpt
+f = await praxis.web.scrape({base:?} + "/forbidden")
+
+# 6. Legacy web.fetch compatibility
+legacy = await praxis.web.fetch({base:?} + "/page")
+
+print(json.dumps({{
+    "page": {{
+        "ok": p.ok,
+        "backend": p.backend,
+        "url": p.url,
+        "final_url": p.final_url,
+        "status": p.status,
+        "title": p.title,
+        "description": p.description,
+        "canonical": p.canonical,
+        "language": p.language,
+        "markdown": p.markdown,
+        "links": [{{"url": l.url, "text": l.text, "title": l.title}} for l in p.links],
+        "output_id": p.output_id,
+        "truncated": p.truncated,
+        "archived_text": "\n".join(archived.lines),
+    }},
+    "trunc": {{"ok": t.ok, "truncated": t.truncated, "len": len(t.markdown or "")}},
+    "json": {{"ok": j.ok, "markdown": j.markdown, "html": j.html, "links": j.links}},
+    "binary": {{"ok": b.ok, "error": b.error}},
+    "forbidden": {{"ok": f.ok, "status": f.status, "final_url": f.final_url, "error": f.error}},
+    "legacy": {{"url": legacy.url, "status": legacy.status, "has_output_id": bool(legacy.outputId), "has_heading": "Main Heading" in legacy.text}},
+}}))
+"#
+    );
+
+    let out = run_py(&cfg, &mut session, &py)?;
+    let _ = server.join();
+    let v: Value = serde_json::from_str(out.trim())?;
+
+    let p = &v["page"];
+    assert_eq!(p["ok"], true, "{p}");
+    assert_eq!(p["backend"], "local");
+    assert_eq!(p["url"], format!("{base}/redirect"));
+    assert_eq!(p["final_url"], format!("{base}/page"));
+    assert_eq!(p["status"], 200);
+    assert_eq!(p["title"], "Guide & Docs");
+    assert_eq!(p["description"], "Practical guide");
+    assert_eq!(p["canonical"], format!("{base}/docs/canonical"));
+    assert_eq!(p["language"], "en-US");
+    let md = p["markdown"].as_str().unwrap();
+    assert!(md.contains("Main Heading"), "{md}");
+    assert!(!md.contains("Footer Text"), "{md}");
+    assert!(
+        p["archived_text"]
+            .as_str()
+            .unwrap()
+            .contains("Main Heading")
+    );
+    assert!(!p["output_id"].as_str().unwrap().is_empty());
+    assert_eq!(p["truncated"], false);
+    let links = p["links"].as_array().unwrap();
+    assert_eq!(links.len(), 2, "{links:?}");
+    assert_eq!(links[0]["url"], format!("{base}/nav"));
+    assert_eq!(links[1]["url"], format!("{base}/guide?a=1&b=2"));
+    assert_eq!(links[1]["text"], "Guide");
+    assert_eq!(links[1]["title"], "Guide Title");
+
+    assert_eq!(v["trunc"]["ok"], true);
+    assert_eq!(v["trunc"]["truncated"], true);
+    assert!(v["trunc"]["len"].as_u64().unwrap() <= 25);
+
+    assert_eq!(v["json"]["ok"], true);
+    assert_eq!(v["json"]["markdown"], r#"{"hello":"world","count":2}"#);
+    assert!(v["json"]["html"].is_null());
+    assert_eq!(v["json"]["links"].as_array().unwrap().len(), 0);
+
+    assert_eq!(v["binary"]["ok"], false);
+    assert!(
+        v["binary"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("application/octet-stream"),
+        "{}",
+        v["binary"]
+    );
+
+    assert_eq!(v["forbidden"]["ok"], false);
+    assert_eq!(v["forbidden"]["status"], 403);
+    assert_eq!(v["forbidden"]["final_url"], format!("{base}/forbidden"));
+    let ferr = v["forbidden"]["error"].as_str().unwrap();
+    assert!(ferr.contains("403"), "{ferr}");
+    assert!(ferr.contains("access denied by local policy"), "{ferr}");
+
+    assert_eq!(v["legacy"]["url"], format!("{base}/page"));
+    assert_eq!(v["legacy"]["status"], 200);
+    assert_eq!(v["legacy"]["has_output_id"], true);
+    assert_eq!(v["legacy"]["has_heading"], true);
+
+    let reqs = seen.lock().unwrap();
+    assert_eq!(reqs.len(), 7, "{reqs:?}");
+    assert!(
+        reqs.iter().all(|(_, ua)| ua.contains("Praxis/")),
+        "{reqs:?}"
+    );
+    Ok(())
+}

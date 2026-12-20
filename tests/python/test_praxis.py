@@ -247,6 +247,53 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
             await praxis.web.fetch("https://example.com", raw=True)
         self.assertEqual(host.requests[0][1]["raw"], True)
 
+    async def test_web_scrape(self):
+        result = {
+            "ok": True,
+            "backend": "local",
+            "url": "https://example.com/start",
+            "final_url": "https://example.com/docs",
+            "status": 200,
+            "content_type": "text/html; charset=utf-8",
+            "title": "Docs",
+            "description": "Guide",
+            "canonical": "https://example.com/docs",
+            "language": "en",
+            "markdown": "# Docs",
+            "links": [{"url": "https://example.com/a", "text": "A"}],
+            "output_id": "o2",
+            "truncated": False,
+        }
+        async with FakeHost({"result": result}) as host:
+            page = await praxis.web.scrape(
+                "https://example.com/start",
+                formats=["markdown", "links"],
+                only_main_content=False,
+                include_tags=["main"],
+                exclude_tags=["aside"],
+                max_length=1024,
+                backend="local",
+            )
+        self.assertTrue(page.ok)
+        self.assertEqual(page.backend, "local")
+        self.assertEqual(page.final_url, "https://example.com/docs")
+        self.assertEqual(page.title, "Docs")
+        self.assertEqual(page.links, [praxis.WebLink(url="https://example.com/a", text="A")])
+        self.assertIsNone(page.error)
+        self.assertEqual(
+            host.requests[0][1],
+            {
+                "op": "web.scrape",
+                "url": "https://example.com/start",
+                "formats": ["markdown", "links"],
+                "only_main_content": False,
+                "include_tags": ["main"],
+                "exclude_tags": ["aside"],
+                "max_length": 1024,
+                "backend": "local",
+            },
+        )
+
     async def test_error_codes(self):
         cases = {
             "not_found": praxis.NotFound,

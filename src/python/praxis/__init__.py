@@ -819,6 +819,37 @@ class Fetched:
 
 
 @dataclass
+class WebLink:
+    """web.scrape 提取的单个绝对化、去重后的链接。"""
+
+    url: str
+    text: str | None = None
+    title: str | None = None
+
+
+@dataclass
+class ScrapedPage:
+    """web.scrape 的统一结构化结果。error 非空时表示可恢复失败。"""
+
+    ok: bool
+    backend: str
+    url: str
+    final_url: str
+    status: int
+    content_type: str
+    title: str | None = None
+    description: str | None = None
+    canonical: str | None = None
+    language: str | None = None
+    markdown: str | None = None
+    html: str | None = None
+    links: list[WebLink] = field(default_factory=list)
+    output_id: str | None = None
+    truncated: bool = False
+    error: str | None = None
+
+
+@dataclass
 class SearchResponse:
     """web.search 的统一结构化结果。error 非空时可由模型改选其他 backend。"""
 
@@ -846,6 +877,34 @@ class web:
         256 倍，余下丢弃并置 truncated。url 是重定向之后的最终地址。
         """
         return _take(Fetched, await _call("web.fetch", url=url, raw=raw or None))
+
+    @staticmethod
+    async def scrape(
+        url,
+        *,
+        formats=None,
+        only_main_content=True,
+        include_tags=None,
+        exclude_tags=None,
+        max_length=None,
+        backend=None,
+    ):
+        """抓取并解析单个网页为 metadata、Markdown、HTML 与去重绝对链接。
+
+        失败时不抛致命异常，而是返回带 error 的 ScrapedPage。
+        """
+        row = await _call(
+            "web.scrape",
+            url=url,
+            formats=list(formats) if formats is not None else None,
+            only_main_content=bool(only_main_content),
+            include_tags=list(include_tags) if include_tags is not None else None,
+            exclude_tags=list(exclude_tags) if exclude_tags is not None else None,
+            max_length=max_length,
+            backend=backend,
+        )
+        links = [_take(WebLink, item) for item in row.get("links") or []]
+        return _take(ScrapedPage, {**row, "links": links})
 
     @staticmethod
     async def search(query, *, limit=5, backend=None):

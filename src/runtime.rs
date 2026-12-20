@@ -526,6 +526,11 @@ impl Kernels {
             UnixStream,
             mpsc::Receiver<std::result::Result<Fetched, String>>,
         )> = Vec::new();
+        let mut scrapes: Vec<(
+            UnixStream,
+            mpsc::Receiver<crate::web::ScrapedPage>,
+            Option<usize>,
+        )> = Vec::new();
         let mut searches: Vec<(UnixStream, mpsc::Receiver<WebSearchUpdate>)> = Vec::new();
         type AskReply = std::result::Result<Option<Value>, String>;
         let mut proposals: Vec<mpsc::Receiver<(UnixStream, AskReply)>> = Vec::new();
@@ -579,6 +584,19 @@ impl Kernels {
                             );
                         }
                         Err(mpsc::TryRecvError::Empty) => fetches.push((stream, fetched)),
+                        Err(mpsc::TryRecvError::Disconnected) => activity = true,
+                    }
+                }
+                for (stream, scraped, max_length) in std::mem::take(&mut scrapes) {
+                    match scraped.try_recv() {
+                        Ok(page) => {
+                            activity = true;
+                            let budget = max_length.unwrap_or(options.result_bytes);
+                            host::respond(stream, store_scrape(history, page, budget));
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {
+                            scrapes.push((stream, scraped, max_length))
+                        }
                         Err(mpsc::TryRecvError::Disconnected) => activity = true,
                     }
                 }
@@ -917,6 +935,38 @@ impl Kernels {
                                 );
                             });
                             fetches.push((stream, rx));
+                        }
+                        Request::WebScrape {
+                            url,
+                            formats,
+                            only_main_content,
+                            include_tags,
+                            exclude_tags,
+                            max_length,
+                            backend,
+                        } => {
+                            let web = config.web.clone();
+                            let scrape_options = crate::web::WebScrapeOptions {
+                                formats,
+                                only_main_content,
+                                include_tags,
+                                exclude_tags,
+                                max_length,
+                                backend,
+                            };
+                            let (tx, rx) = mpsc::channel();
+                            scope.spawn(move || {
+                                let _ = tx.send(crate::web::scrape_page(
+                                    &HTTP_CLIENT,
+                                    &RUNTIME,
+                                    &web,
+                                    &url,
+                                    &scrape_options,
+                                    options.result_bytes * FETCH_FACTOR,
+                                    &cancellation,
+                                ));
+                            });
+                            scrapes.push((stream, rx, max_length));
                         }
                         Request::WebSearch {
                             query,
@@ -1381,6 +1431,7 @@ impl Kernels {
                                     | Request::ArtifactsGet { .. }
                                     | Request::ArtifactsRead { .. }
                                     | Request::WebFetch { .. }
+                                    | Request::WebScrape { .. }
                                     | Request::WebSearch { .. } => unreachable!(),
                                 })
                             })();
@@ -1860,6 +1911,37 @@ fn store(history: &History, fetched: Fetched, result_bytes: usize) -> Result<Val
         "outputId": output_id,
         "truncated": page.cut || cut < body.len(),
     }))
+}
+
+fn store_scrape(
+    history: &History,
+    mut scraped: crate::web::ScrapedPage,
+    budget: usize,
+) -> Result<Value> {
+    if let (Some(ext), Some(body)) = (scraped.archive_ext, scraped.archive_body.as_deref()) {
+        let (output_id, _, ()) = history.archive(ext, |mut file| {
+            file.write_all(body.as_bytes())?;
+            Ok(())
+        })?;
+        scraped.result.output_id = Some(output_id);
+    }
+    let mut truncated = scraped.cut;
+    if let Some(md) = scraped.result.markdown.as_deref() {
+        let (slice, cut) = crate::web::truncate_utf8(md, budget);
+        if cut {
+            scraped.result.markdown = Some(slice.to_owned());
+            truncated = true;
+        }
+    }
+    if let Some(html) = scraped.result.html.as_deref() {
+        let (slice, cut) = crate::web::truncate_utf8(html, budget);
+        if cut {
+            scraped.result.html = Some(slice.to_owned());
+            truncated = true;
+        }
+    }
+    scraped.result.truncated = truncated;
+    Ok(serde_json::to_value(scraped.result)?)
 }
 fn stored_session(history: &History) -> Result<SessionConfig> {
     Ok(serde_json::from_str(&history.stored_config()?)?)

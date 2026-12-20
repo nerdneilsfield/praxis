@@ -84,6 +84,10 @@ pub(crate) fn capabilities(
     ])
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op")]
 pub(crate) enum Request {
@@ -579,6 +583,23 @@ pub(crate) enum Request {
         #[serde(default)]
         raw: bool,
     },
+    /// Scrape one page into structured metadata, Markdown, HTML, and/or links.
+    #[serde(rename = "web.scrape")]
+    WebScrape {
+        url: String,
+        #[serde(default)]
+        formats: Vec<String>,
+        #[serde(default = "default_true")]
+        only_main_content: bool,
+        #[serde(default)]
+        include_tags: Vec<String>,
+        #[serde(default)]
+        exclude_tags: Vec<String>,
+        #[serde(default)]
+        max_length: Option<usize>,
+        #[serde(default)]
+        backend: Option<String>,
+    },
     /// Unified web search via MCP/Magpie or configured Praxis fallback backend.
     #[serde(rename = "web.search")]
     WebSearch {
@@ -862,6 +883,23 @@ pub enum Web {
         /// Return the response body as it is instead of converting HTML
         #[arg(long)]
         raw: bool,
+    },
+    /// Scrape a URL into structured metadata, Markdown, HTML, and/or links
+    Scrape {
+        url: String,
+        #[arg(long = "format")]
+        formats: Vec<String>,
+        /// Include header, nav, footer, and sidebar instead of selecting main content
+        #[arg(long)]
+        full_page: bool,
+        #[arg(long = "include-tag")]
+        include_tags: Vec<String>,
+        #[arg(long = "exclude-tag")]
+        exclude_tags: Vec<String>,
+        #[arg(long)]
+        max_length: Option<usize>,
+        #[arg(long)]
+        backend: Option<String>,
     },
     /// Search the web via MCP/Magpie or configured Praxis fallback backend
     Search {
@@ -1250,6 +1288,23 @@ fn to_request(action: Action) -> Result<Request> {
         },
         Action::Jobs(Jobs::Stop { id }) => Request::JobsStop { id },
         Action::Web(Web::Fetch { url, raw }) => Request::WebFetch { url, raw },
+        Action::Web(Web::Scrape {
+            url,
+            formats,
+            full_page,
+            include_tags,
+            exclude_tags,
+            max_length,
+            backend,
+        }) => Request::WebScrape {
+            url,
+            formats,
+            only_main_content: !full_page,
+            include_tags,
+            exclude_tags,
+            max_length,
+            backend,
+        },
         Action::Web(Web::Search {
             query,
             limit,
@@ -1454,5 +1509,57 @@ mod tests {
         }
 
         let _ = super::Action::augment_subcommands;
+    }
+
+    #[test]
+    fn host_web_scrape_cli_parses_options() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(subcommand)]
+            action: super::Action,
+        }
+
+        let parsed = Wrapper::try_parse_from([
+            "host",
+            "web",
+            "scrape",
+            "https://example.com/page",
+            "--format",
+            "markdown",
+            "--format",
+            "links",
+            "--full-page",
+            "--include-tag",
+            "article",
+            "--exclude-tag",
+            "aside",
+            "--max-length",
+            "512",
+            "--backend",
+            "local",
+        ])
+        .unwrap();
+        match super::to_request(parsed.action).unwrap() {
+            super::Request::WebScrape {
+                url,
+                formats,
+                only_main_content,
+                include_tags,
+                exclude_tags,
+                max_length,
+                backend,
+            } => {
+                assert_eq!(url, "https://example.com/page");
+                assert_eq!(formats, vec!["markdown", "links"]);
+                assert!(!only_main_content);
+                assert_eq!(include_tags, vec!["article"]);
+                assert_eq!(exclude_tags, vec!["aside"]);
+                assert_eq!(max_length, Some(512));
+                assert_eq!(backend.as_deref(), Some("local"));
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
     }
 }
