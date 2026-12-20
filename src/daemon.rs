@@ -729,23 +729,50 @@ pub fn manage(state: &Path, action: &str, config: Option<&Path>) -> Result<Strin
     rt.block_on(async {
         match action {
             "start" => {
-                let (label, status) = crate::rpc::client::ensure_local(state, config).await?;
-                Ok(format_status(label, &status))
+                let (label, status, replaced) =
+                    crate::rpc::client::ensure_local(state, config).await?;
+                Ok(format_manage_status(
+                    label,
+                    state,
+                    config,
+                    &status,
+                    replaced.as_ref().map(|old| ("replaced", Some(old))),
+                ))
             }
-            "stop" => {
-                if crate::rpc::client::stop_local(state).await? {
+            "stop" => match crate::rpc::client::stop_local(state).await? {
+                crate::rpc::client::StopLocal::Stopped(old) => {
                     wait_until_stopped(state)?;
-                    Ok("daemon stopped".into())
-                } else {
-                    Ok("daemon is not running".into())
+                    let mut lines = vec!["daemon stopped".to_owned()];
+                    if let Some(old) = old {
+                        lines.push(format!(
+                            "  pid      {} (version {}, build {})",
+                            old.pid, old.version, old.build
+                        ));
+                    }
+                    lines.push(format!("  socket   {}", socket_path(state).display()));
+                    Ok(lines.join("\n"))
                 }
-            }
+                crate::rpc::client::StopLocal::NotRunning => Ok(format!(
+                    "daemon is not running\n  socket   {}",
+                    socket_path(state).display()
+                )),
+            },
             "restart" => {
-                if crate::rpc::client::stop_local(state).await? {
+                let stopped = crate::rpc::client::stop_local(state).await?;
+                if matches!(stopped, crate::rpc::client::StopLocal::Stopped(_)) {
                     wait_until_stopped(state)?;
                 }
                 let status = crate::rpc::client::start_fresh_local(state, config).await?;
-                Ok(format_status("started", &status))
+                let previous = match &stopped {
+                    crate::rpc::client::StopLocal::Stopped(Some(old)) => {
+                        Some(("stopped", Some(old)))
+                    }
+                    crate::rpc::client::StopLocal::Stopped(None) => Some(("stopped", None)),
+                    crate::rpc::client::StopLocal::NotRunning => None,
+                };
+                Ok(format_manage_status(
+                    "started", state, config, &status, previous,
+                ))
             }
             "status" => match crate::rpc::client::status_local(state).await? {
                 Some(status) => Ok(format_status("running", &status)),
@@ -768,6 +795,55 @@ fn format_status(prefix: &str, status: &crate::rpc::types::DaemonStatusResult) -
             .filter(|session| session.busy)
             .count()
     )
+}
+
+fn format_manage_status(
+    prefix: &str,
+    state: &Path,
+    config: Option<&Path>,
+    status: &crate::rpc::types::DaemonStatusResult,
+    previous: Option<(&str, Option<&crate::rpc::types::InitializeResult>)>,
+) -> String {
+    let mut lines = vec![format_status(prefix, status)];
+    if let Some((tag, old)) = previous {
+        match old {
+            Some(old) => lines.push(format!(
+                "  {tag:<8} pid={} version={} build={}",
+                old.pid, old.version, old.build
+            )),
+            None => lines.push(format!("  {tag:<8} previous daemon")),
+        }
+    }
+    lines.push(format!("  build    {}", status.build));
+    lines.push(format!("  socket   {}", socket_path(state).display()));
+    if let Some(cfg) = config {
+        lines.push(format!("  config   {}", cfg.display()));
+    }
+    if !status.logs.file.is_empty() {
+        lines.push(format!("  log      {}", status.logs.file));
+    }
+    let bridges = if status.bridges.is_empty() {
+        "none".to_owned()
+    } else {
+        status
+            .bridges
+            .iter()
+            .map(|b| {
+                let state_str = match b.state {
+                    crate::rpc::types::BridgeState::Running => "running",
+                    crate::rpc::types::BridgeState::Exited => "exited",
+                    crate::rpc::types::BridgeState::Failed => "failed",
+                };
+                match b.pid {
+                    Some(pid) => format!("{} ({state_str} pid={pid})", b.name),
+                    None => format!("{} ({state_str})", b.name),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    lines.push(format!("  bridges  {bridges}"));
+    lines.join("\n")
 }
 
 pub(crate) fn spawn_background(state: &Path, config: Option<&Path>) -> Result<Child> {
@@ -832,7 +908,7 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
         crate::config::global_config_path(config)?,
     );
     let path = socket_path(&state);
-    prepare_socket(&state, &path)?;
+    let replaced = prepare_socket(&state, &path)?;
     // Recovery runs before the socket exists, so a client that sees the
     // socket sees a history that is already closed.
     for id in history::recover(&state)? {
@@ -909,6 +985,56 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
         Arc::clone(&svc.bridges),
     );
     let scheduler = start_scheduler(svc.clone());
+    if io::IsTerminal::is_terminal(&io::stderr()) {
+        let s = crate::cli_style::Style::stderr();
+        let mut lines = vec![format!(
+            "daemon listening · pid {} · version {} · build {}",
+            std::process::id(),
+            env!("CARGO_PKG_VERSION"),
+            crate::rpc::build_id()
+        )];
+        if let Some(old) = &replaced {
+            lines.push(format!(
+                "  replaced pid={} version={} build={}",
+                old.pid, old.version, old.build
+            ));
+        }
+        lines.push(format!("  socket   {}", path.display()));
+        if let Some(cfg) = config {
+            lines.push(format!("  config   {}", cfg.display()));
+        }
+        let log_file = crate::logging::active_config()
+            .and_then(|c| c.file.clone())
+            .unwrap_or_else(|| crate::logging::default_log_file(&svc.state));
+        lines.push(format!("  log      {}", log_file.display()));
+        let bridge_line = {
+            let guard = svc.bridges.lock().unwrap();
+            if guard.is_empty() {
+                "none".to_owned()
+            } else {
+                guard
+                    .iter()
+                    .map(|b| {
+                        let st = match b.state {
+                            crate::rpc::types::BridgeState::Running => "running",
+                            crate::rpc::types::BridgeState::Exited => "exited",
+                            crate::rpc::types::BridgeState::Failed => "failed",
+                        };
+                        match b.pid {
+                            Some(pid) => format!("{} ({st} pid={pid})", b.name),
+                            None => format!("{} ({st})", b.name),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        };
+        lines.push(format!("  bridges  {bridge_line}"));
+        eprintln!(
+            "{}",
+            crate::cli_style::style_daemon_manage(&lines.join("\n"), s)
+        );
+    }
     let outcome = listen(&listener, &svc, &rpc_ctx, rpc_rt.handle());
     halt(&svc);
     let _ = scheduler.join();
@@ -918,6 +1044,9 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
         let _ = bridges.join();
     }
     remove_owned_socket(&path, bound_id);
+    if io::IsTerminal::is_terminal(&io::stderr()) {
+        eprintln!("{}", crate::cli_style::Style::stderr().ok("daemon stopped"));
+    }
     rpc_rt.shutdown_timeout(Duration::from_millis(500));
     outcome
 }
@@ -1251,10 +1380,13 @@ fn supervise(
 /// Free the path for a new listener. A stale socket is removed, an idle daemon
 /// from an older build is stopped cleanly before taking over, and a running
 /// daemon of the same build (or any non-socket file) is refused untouched.
-fn prepare_socket(state: &Path, path: &Path) -> Result<()> {
+fn prepare_socket(
+    state: &Path,
+    path: &Path,
+) -> Result<Option<crate::rpc::types::InitializeResult>> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
     if !meta.file_type().is_socket() {
@@ -1266,12 +1398,13 @@ fn prepare_socket(state: &Path, path: &Path) -> Result<()> {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            rt.block_on(crate::rpc::client::stop_outdated_local(state))?;
-            clear(path)
+            let replaced = rt.block_on(crate::rpc::client::stop_outdated_local(state))?;
+            clear(path)?;
+            Ok(replaced)
         }
         Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
             fs::remove_file(path)?;
-            Ok(())
+            Ok(None)
         }
         Err(e) => Err(e.into()),
     }

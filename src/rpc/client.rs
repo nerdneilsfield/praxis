@@ -376,7 +376,7 @@ impl RpcClient {
 /// default login shell profile (which reads `~/.profile` in `$SHELL`) are
 /// loaded before invoking `praxis daemon proxy`, with an interactive fallback
 /// for `bash`/`zsh` when `praxis` is only configured in `~/.bashrc` or `~/.zshrc`.
-const REMOTE_PROXY_COMMAND: &str = r#"exec sh -c 'for f in "$HOME/.local/bin/env" "$HOME/.cargo/env"; do [ -r "$f" ] && . "$f" >/dev/null 2>&1; done; for d in "$HOME/.local/bin" "$HOME/.cargo/bin" /opt/homebrew/bin /home/linuxbrew/.linuxbrew/bin "$HOME/.linuxbrew/bin" /usr/local/bin; do case ":$PATH:" in *":$d:"*) ;; *) [ -d "$d" ] && PATH="$PATH:$d" ;; esac; done; export PATH; s="${SHELL:-/bin/sh}"; export SHELL="$s"; case "${s##*/}" in bash|zsh) exec "$s" -l -c "command -v praxis >/dev/null 2>&1 || exec \"\$SHELL\" -i -c \"exec praxis daemon proxy\"; exec praxis daemon proxy" ;; *) exec "$s" -l -c "exec praxis daemon proxy" ;; esac'"#;
+const REMOTE_PROXY_COMMAND: &str = r#"exec sh -c 'for f in "$HOME/.local/bin/env" "$HOME/.cargo/env"; do [ -r "$f" ] && . "$f" >/dev/null 2>&1; done; for d in "$HOME/.local/bin" "$HOME/.cargo/bin" /opt/homebrew/bin /home/linuxbrew/.linuxbrew/bin "$HOME/.linuxbrew/bin" /usr/local/bin; do case ":$PATH:" in *":$d:"*) ;; *) [ -d "$d" ] && PATH="$PATH:$d" ;; esac; done; export PATH; s="${SHELL:-/bin/sh}"; export SHELL="$s"; run="if command -v praxis >/dev/null 2>&1; then exec praxis daemon proxy; elif command -v praxis-local >/dev/null 2>&1; then exec praxis-local daemon proxy; fi"; case "${s##*/}" in bash|zsh) exec "$s" -l -c "$run; exec \"\$SHELL\" -i -c \"$run; exec praxis daemon proxy\"" ;; *) exec "$s" -l -c "$run; exec praxis daemon proxy" ;; esac'"#;
 
 /// Where a client sends JSON-RPC requests: local `daemon.sock` or `ssh -T -- HOST`
 /// running `praxis daemon proxy` inside the remote default login shell.
@@ -471,18 +471,25 @@ pub async fn status_local(state: &Path) -> SendResult<Option<DaemonStatusResult>
 }
 
 #[cfg(feature = "local")]
-pub async fn stop_local(state: &Path) -> SendResult<bool> {
+pub enum StopLocal {
+    NotRunning,
+    Stopped(Option<InitializeResult>),
+}
+
+#[cfg(feature = "local")]
+pub async fn stop_local(state: &Path) -> SendResult<StopLocal> {
     let client = match try_connect_local(state, "praxis").await {
         Ok(Some(client)) => client,
-        Ok(None) => return Ok(false),
+        Ok(None) => return Ok(StopLocal::NotRunning),
         Err(err) if err.is_transient_disconnect() => {
             daemon::wait_until_stopped_async(state)
                 .await
                 .map_err(|e| e.to_string())?;
-            return Ok(true);
+            return Ok(StopLocal::Stopped(None));
         }
         Err(err) => return Err(err),
     };
+    let info = client.initialize_info().clone();
     match client.daemon_stop().await {
         Ok(_) => {}
         Err(RpcClientError::Transport(_) | RpcClientError::RestartNeeded(_)) => {}
@@ -492,15 +499,16 @@ pub async fn stop_local(state: &Path) -> SendResult<bool> {
     daemon::wait_until_stopped_async(state)
         .await
         .map_err(|e| e.to_string())?;
-    Ok(true)
+    Ok(StopLocal::Stopped(Some(info)))
 }
 
 #[cfg(feature = "local")]
-pub(crate) async fn stop_outdated_local(state: &Path) -> SendResult<()> {
+pub(crate) async fn stop_outdated_local(state: &Path) -> SendResult<Option<InitializeResult>> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut stopped = None;
     loop {
         match try_connect_local(state, "praxis-daemon").await {
-            Ok(None) => return Ok(()),
+            Ok(None) => return Ok(stopped),
             Ok(Some(client)) => {
                 if build_matches(client.initialize_info()) {
                     return Err(format!(
@@ -509,15 +517,17 @@ pub(crate) async fn stop_outdated_local(state: &Path) -> SendResult<()> {
                     )
                     .into());
                 }
+                let info = client.initialize_info().clone();
                 match client.daemon_stop().await {
                     Ok(_) => {
                         drop(client);
                         daemon::wait_until_stopped_async(state)
                             .await
                             .map_err(|e| e.to_string())?;
-                        return Ok(());
+                        return Ok(Some(info));
                     }
                     Err(RpcClientError::Transport(_) | RpcClientError::RestartNeeded(_)) => {
+                        stopped = Some(info);
                         drop(client);
                     }
                     Err(err) => return Err(err.into()),
@@ -539,17 +549,20 @@ async fn ensure_local_client(
     config: Option<&Path>,
     client_name: &str,
     keep_busy_outdated: bool,
-) -> SendResult<(&'static str, RpcClient)> {
+) -> SendResult<(&'static str, RpcClient, Option<InitializeResult>)> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut replaced = None;
     loop {
         match try_connect_local(state, client_name).await {
             Ok(None) => break,
             Ok(Some(client)) => {
                 if build_matches(client.initialize_info()) {
-                    return Ok(("running", client));
+                    return Ok(("running", client, None));
                 }
+                let old_info = client.initialize_info().clone();
                 match client.daemon_stop().await {
                     Ok(_) => {
+                        replaced = Some(old_info);
                         drop(client);
                         daemon::wait_until_stopped_async(state)
                             .await
@@ -560,9 +573,10 @@ async fn ensure_local_client(
                         if keep_busy_outdated
                             && rpc_error_code(&err).as_deref() == Some("busy") =>
                     {
-                        return Ok(("running", client));
+                        return Ok(("running", client, None));
                     }
                     Err(RpcClientError::Transport(_) | RpcClientError::RestartNeeded(_)) => {
+                        replaced = Some(old_info);
                         drop(client);
                     }
                     Err(err) => return Err(err.into()),
@@ -578,17 +592,17 @@ async fn ensure_local_client(
     }
     tracing::debug!(state_dir = %state.display(), "starting local daemon");
     let client = start_fresh_local_client(state, config, client_name).await?;
-    Ok(("started", client))
+    Ok(("started", client, replaced))
 }
 
 #[cfg(feature = "local")]
 pub async fn ensure_local(
     state: &Path,
     config: Option<&Path>,
-) -> SendResult<(&'static str, DaemonStatusResult)> {
-    let (label, client) = ensure_local_client(state, config, "praxis", false).await?;
+) -> SendResult<(&'static str, DaemonStatusResult, Option<InitializeResult>)> {
+    let (label, client, replaced) = ensure_local_client(state, config, "praxis", false).await?;
     let status = client.daemon_status().await?;
-    Ok((label, status))
+    Ok((label, status, replaced))
 }
 
 #[cfg(feature = "local")]
@@ -710,7 +724,7 @@ async fn connect_local_rpc(
         }
         return try_connect_local(state, client_name).await;
     }
-    let (_, client) = ensure_local_client(state, config, client_name, true).await?;
+    let (_, client, _) = ensure_local_client(state, config, client_name, true).await?;
     Ok(Some(client))
 }
 
@@ -814,9 +828,17 @@ mod tests {
         )
         .unwrap();
 
+        // Remove host system bin dirs in the test command so a globally
+        // installed `praxis` on the developer machine does not shadow the
+        // isolated `praxis-local` fallback check.
+        let isolated_cmd = REMOTE_PROXY_COMMAND
+            .replace(" /opt/homebrew/bin", "")
+            .replace(" /home/linuxbrew/.linuxbrew/bin", "")
+            .replace(" \"$HOME/.linuxbrew/bin\"", "")
+            .replace(" /usr/local/bin", "");
         let mut child = std::process::Command::new("/bin/sh")
             .arg("-c")
-            .arg(REMOTE_PROXY_COMMAND)
+            .arg(&isolated_cmd)
             .env_clear()
             .env("HOME", &home)
             .env("PATH", "/usr/bin:/bin")
@@ -845,6 +867,78 @@ mod tests {
         assert_eq!(
             stdout.trim(),
             "ARGS:daemon proxy|STDIN:{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_proxy_command_falls_back_to_praxis_local() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Stdio;
+
+        let base = std::env::temp_dir().join(format!("px-remote-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let custom_bin = base.join("custom-bin");
+        let local_bin = home.join(".local/bin");
+        std::fs::create_dir_all(&custom_bin).unwrap();
+        std::fs::create_dir_all(&local_bin).unwrap();
+
+        let stub = custom_bin.join("praxis-local");
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\nIFS= read -r line\nprintf 'LOCAL:%s|STDIN:%s\\n' \"$*\" \"$line\"\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&stub, perms).unwrap();
+
+        std::fs::write(
+            local_bin.join("env"),
+            format!("export PATH=\"{}:$PATH\"\n", custom_bin.display()),
+        )
+        .unwrap();
+
+        // Remove host system bin dirs in the test command so a globally
+        // installed `praxis` on the developer machine does not shadow the
+        // isolated `praxis-local` fallback check.
+        let isolated_cmd = REMOTE_PROXY_COMMAND
+            .replace(" /opt/homebrew/bin", "")
+            .replace(" /home/linuxbrew/.linuxbrew/bin", "")
+            .replace(" \"$HOME/.linuxbrew/bin\"", "")
+            .replace(" /usr/local/bin", "");
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&isolated_cmd)
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("SHELL", "/bin/sh")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            let mut stdin = child.stdin.take().unwrap();
+            stdin
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n")
+                .unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            stdout.trim(),
+            "LOCAL:daemon proxy|STDIN:{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}"
         );
     }
 }

@@ -89,6 +89,10 @@ impl Style {
         self.paint("33", text)
     }
 
+    pub fn warn_bold(self, text: &str) -> String {
+        self.paint("1;33", text)
+    }
+
     pub fn error(self, text: &str) -> String {
         self.paint("31", text)
     }
@@ -233,6 +237,195 @@ fn style_check_tail(rest: &str, s: Style) -> String {
     } else {
         rest.to_owned()
     }
+}
+
+pub fn style_daemon_manage(report: &str, s: Style) -> String {
+    if !s.enabled {
+        return report.to_owned();
+    }
+    report
+        .lines()
+        .enumerate()
+        .map(|(idx, line)| {
+            if idx == 0 {
+                if let Some(rest) = line.strip_prefix("started ") {
+                    return format!("{} {}", s.ok_bold("started"), style_kv_tokens(rest, s));
+                }
+                if let Some(rest) = line.strip_prefix("running ") {
+                    return format!("{} {}", s.ok_bold("running"), style_kv_tokens(rest, s));
+                }
+                if let Some(rest) = line.strip_prefix("daemon listening") {
+                    return format!("{}{}", s.ok_bold("daemon listening"), rest);
+                }
+                if line == "daemon stopped" {
+                    return s.ok_bold(line);
+                }
+                if line == "daemon is not running" {
+                    return s.warn_bold(line);
+                }
+                return s.bold(line);
+            }
+            if let Some(body) = line.strip_prefix("  ")
+                && let Some(key_end) = body.find(' ')
+            {
+                let key = &body[..key_end];
+                let after_key = &body[key_end..];
+                let val_start = after_key
+                    .find(|c: char| !c.is_ascii_whitespace())
+                    .unwrap_or(after_key.len());
+                let pad = &after_key[..val_start];
+                let val = &after_key[val_start..];
+                let styled_key = match key {
+                    "replaced" | "stopped" => s.warn(key),
+                    _ => s.dim(key),
+                };
+                let styled_val = match key {
+                    "replaced" | "stopped" => style_kv_tokens(val, s),
+                    "build" | "pid" => s.accent(val),
+                    "bridges" if val == "none" => s.dim(val),
+                    "bridges" => style_bridge_summary(val, s),
+                    "socket" | "log" | "config" => s.dim(val),
+                    _ => val.to_owned(),
+                };
+                return format!("  {styled_key}{pad}{styled_val}");
+            }
+            line.to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn style_kv_tokens(rest: &str, s: Style) -> String {
+    rest.split(' ')
+        .map(|tok| {
+            if let Some((k, v)) = tok.split_once('=') {
+                let styled_v = match k {
+                    "pid" | "build" => s.accent(v),
+                    "build_match" if v == "true" => s.ok(v),
+                    "build_match" => s.warn_bold(v),
+                    "active" if v != "0" => s.warn(v),
+                    _ => v.to_owned(),
+                };
+                format!("{}={styled_v}", s.dim(k))
+            } else {
+                tok.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn style_bridge_summary(val: &str, s: Style) -> String {
+    val.split(", ")
+        .map(|entry| {
+            if let Some((name, rest)) = entry.split_once(" (") {
+                let rest_styled = if let Some(after) = rest.strip_prefix("running") {
+                    format!("{}{after}", s.ok("running"))
+                } else if let Some(after) = rest.strip_prefix("failed") {
+                    format!("{}{after}", s.error_bold("failed"))
+                } else if let Some(after) = rest.strip_prefix("exited") {
+                    format!("{}{after}", s.error("exited"))
+                } else {
+                    rest.to_owned()
+                };
+                format!("{} ({rest_styled}", s.accent(name))
+            } else {
+                entry.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Highlight a single log line for interactive terminal display.
+///
+/// Styles structured tracing prefixes (`<timestamp> <LEVEL> <target>: <msg>`)
+/// and common bridge/stderr level prefixes without mutating arbitrary payload
+/// text or adding ANSI codes when `s` is disabled.
+pub fn style_log_line(line: &str, s: Style) -> String {
+    if !s.enabled || line.is_empty() {
+        return line.to_owned();
+    }
+    if let Some(styled) = style_tracing_log_line(line, s) {
+        return styled;
+    }
+    if let Some(styled) = style_prefixed_log_line(line, s) {
+        return styled;
+    }
+    line.to_owned()
+}
+
+fn style_level_token(level: &str, s: Style) -> Option<String> {
+    match level {
+        "ERROR" => Some(s.error_bold(level)),
+        "WARN" => Some(s.warn_bold(level)),
+        "INFO" => Some(s.ok(level)),
+        "DEBUG" => Some(s.accent(level)),
+        "TRACE" => Some(s.dim(level)),
+        _ => None,
+    }
+}
+
+fn style_tracing_log_line(line: &str, s: Style) -> Option<String> {
+    // Match `<YYYY-...><spaces><LEVEL><spaces><target>: <message>`
+    let ts_end = line.find(|c: char| c.is_ascii_whitespace())?;
+    let ts = &line[..ts_end];
+    if ts.len() < 10 || !ts.bytes().take(4).all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let after_ts = &line[ts_end..];
+    let lvl_rel = after_ts.find(|c: char| !c.is_ascii_whitespace())?;
+    let ws1 = &after_ts[..lvl_rel];
+    let from_lvl = &after_ts[lvl_rel..];
+    let lvl_end = from_lvl
+        .find(|c: char| c.is_ascii_whitespace())
+        .unwrap_or(from_lvl.len());
+    let lvl = &from_lvl[..lvl_end];
+    let styled_lvl = style_level_token(lvl, s)?;
+    let rest = &from_lvl[lvl_end..];
+
+    let styled_rest = if let Some(target_rel) = rest.find(|c: char| !c.is_ascii_whitespace()) {
+        let ws2 = &rest[..target_rel];
+        let after_ws2 = &rest[target_rel..];
+        if let Some(colon) = after_ws2.find(": ")
+            && !after_ws2[..colon].contains(char::is_whitespace)
+        {
+            let target = &after_ws2[..colon];
+            let msg = &after_ws2[colon + 2..];
+            let styled_msg = if lvl == "ERROR" {
+                s.error(msg)
+            } else {
+                msg.to_owned()
+            };
+            format!("{ws2}{}{} {styled_msg}", s.accent(target), s.dim(":"))
+        } else if lvl == "ERROR" {
+            format!("{ws2}{}", s.error(after_ws2))
+        } else {
+            rest.to_owned()
+        }
+    } else {
+        rest.to_owned()
+    };
+
+    Some(format!("{}{ws1}{styled_lvl}{styled_rest}", s.dim(ts)))
+}
+
+fn style_prefixed_log_line(line: &str, s: Style) -> Option<String> {
+    for (prefix, styled) in [
+        ("[ERROR]", s.error_bold("[ERROR]")),
+        ("[WARN]", s.warn_bold("[WARN]")),
+        ("[INFO]", s.ok("[INFO]")),
+        ("[DEBUG]", s.accent("[DEBUG]")),
+        ("ERROR:", s.error_bold("ERROR:")),
+        ("WARN:", s.warn_bold("WARN:")),
+        ("error:", s.error_bold("error:")),
+        ("warning:", s.warn_bold("warning:")),
+    ] {
+        if let Some(rest) = line.strip_prefix(prefix) {
+            return Some(format!("{styled}{rest}"));
+        }
+    }
+    None
 }
 
 pub fn style_daemon_status(report: &str, s: Style) -> String {
@@ -591,5 +784,44 @@ mod tests {
         assert!(clines[1].contains(
             "\x1b[36mart-1\x1b[0m  训练  结果.csv  \x1b[2mtext/csv\x1b[0m  \x1b[2m128 B\x1b[0m"
         ));
+    }
+
+    #[test]
+    fn style_log_line_highlights_tracing_and_respects_plain_mode() {
+        let err = "2026-12-20T12:00:00.000Z ERROR praxis::daemon: socket failed";
+        let warn = "2026-12-20T12:00:01.000Z  WARN praxis::rpc: slow client";
+        let info = "2026-12-20T12:00:02.000Z  INFO praxis::daemon: listening";
+        let cont = "  detail line";
+
+        assert_eq!(style_log_line(err, Style::new(false)), err);
+        assert_eq!(style_log_line(cont, Style::new(true)), cont);
+
+        let err_c = style_log_line(err, Style::new(true));
+        assert!(err_c.contains("\x1b[2m2026-12-20T12:00:00.000Z\x1b[0m"));
+        assert!(err_c.contains("\x1b[1;31mERROR\x1b[0m"));
+        assert!(err_c.contains("\x1b[36mpraxis::daemon\x1b[0m"));
+        assert!(err_c.contains("\x1b[31msocket failed\x1b[0m"));
+
+        let warn_c = style_log_line(warn, Style::new(true));
+        assert!(warn_c.contains("\x1b[1;33mWARN\x1b[0m"));
+        assert!(warn_c.contains("slow client"));
+
+        let info_c = style_log_line(info, Style::new(true));
+        assert!(info_c.contains("\x1b[32mINFO\x1b[0m"));
+    }
+
+    #[test]
+    fn style_daemon_manage_highlights_fields_and_preserves_plain() {
+        let sample = "started pid=42 version=0.5.0 build_match=true active=0\n\
+            \x20 replaced pid=10 version=0.4.0 build=0.4.0+old\n\
+            \x20 build    0.5.0+new\n\
+            \x20 socket   /tmp/daemon.sock\n\
+            \x20 bridges  feishu (running pid=99)";
+        assert_eq!(style_daemon_manage(sample, Style::new(false)), sample);
+        let colored = style_daemon_manage(sample, Style::new(true));
+        assert!(colored.contains("\x1b[1;32mstarted\x1b[0m"));
+        assert!(colored.contains("\x1b[36m42\x1b[0m"));
+        assert!(colored.contains("\x1b[33mreplaced\x1b[0m"));
+        assert!(colored.contains("\x1b[36mfeishu\x1b[0m (\x1b[32mrunning\x1b[0m pid=99)"));
     }
 }

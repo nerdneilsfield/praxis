@@ -459,8 +459,8 @@ pub fn list_log_files(base_path: &Path, rotation: LogRotation) -> Vec<LogFileEnt
 
 pub fn parse_min_level(spec: &str) -> Result<u8> {
     match spec.trim().to_ascii_lowercase().as_str() {
-        "error" => Ok(0),
-        "warn" => Ok(1),
+        "error" | "err" => Ok(0),
+        "warn" | "warning" => Ok(1),
         "info" => Ok(2),
         "debug" => Ok(3),
         "trace" => Ok(4),

@@ -49,7 +49,10 @@ fn detached_daemon_lifecycle() {
     let cli = Cli(common::Scratch::new("praxis-ops-"));
     let daemon = |action| cli.run(&["daemon", action]);
     let started = daemon("start");
-    assert!(started.contains("started"));
+    assert!(started.contains("started"), "{started}");
+    assert!(started.contains("build    "), "{started}");
+    assert!(started.contains("socket   "), "{started}");
+    assert!(started.contains("bridges  none"), "{started}");
     let first_pid = started
         .split("pid=")
         .nth(1)
@@ -67,6 +70,11 @@ fn detached_daemon_lifecycle() {
     assert!(daemon("start").contains(&first_pid));
     assert!(cli.run(&["doctor"]).contains(&first_pid));
     let restarted = daemon("restart");
+    assert!(
+        restarted.contains(&format!("stopped  pid={first_pid}")),
+        "{restarted}"
+    );
+    assert!(restarted.contains("socket   "), "{restarted}");
     let restarted_pid = restarted
         .split("pid=")
         .nth(1)
@@ -76,7 +84,10 @@ fn detached_daemon_lifecycle() {
         .unwrap();
     assert_ne!(restarted_pid, first_pid);
     assert!(daemon("status").contains(restarted_pid));
-    assert!(daemon("stop").contains("stopped"));
+    let stopped = daemon("stop");
+    assert!(stopped.contains("daemon stopped"), "{stopped}");
+    assert!(stopped.contains(restarted_pid), "{stopped}");
+    assert!(stopped.contains("socket   "), "{stopped}");
     assert!(daemon("status").contains("not running"));
 }
 
@@ -167,7 +178,10 @@ fn a_new_installation_replaces_the_idle_daemon() {
         }
     });
     assert!(cli.run(&["doctor"]).contains("build_match=false"));
-    assert!(cli.run(&["daemon", "start"]).contains("build_match=true"));
+    let started = cli.run(&["daemon", "start"]);
+    assert!(started.contains("build_match=true"), "{started}");
+    assert!(started.contains("replaced pid="), "{started}");
+    assert!(started.contains("build=old-build"), "{started}");
     let _ = mock.join();
     cli.run(&["daemon", "stop"]);
 }
@@ -452,6 +466,75 @@ fn busy_outdated_daemon_blocks_restart_but_allows_client_commands() {
 
     done.store(true, Ordering::Release);
     mock.join().unwrap();
+}
+
+#[test]
+fn log_alias_short_flags_and_praxis_local_name() {
+    use std::os::unix::fs::symlink;
+
+    let cli = Cli(common::Scratch::new("praxis-ops-"));
+    let logs_dir = cli.0.path().join("state").join("logs");
+    std::fs::create_dir_all(&logs_dir).unwrap();
+    std::fs::write(
+        logs_dir.join("praxis.2026-12-20.log"),
+        "2026-12-20T10:00:00Z  INFO praxis::daemon: info-line\n\
+         2026-12-20T10:01:00Z  WARN praxis::daemon: warn-line\n\
+         2026-12-20T10:02:00Z DEBUG praxis::rpc: debug-line\n\
+         2026-12-20T10:03:00Z ERROR praxis::daemon: err-line\n",
+    )
+    .unwrap();
+
+    // `praxis log -n 2 -l warn` works and stays plain when piped.
+    let out = cli.run(&["log", "-n", "2", "-l", "warn"]);
+    assert!(
+        !out.contains('\x1b'),
+        "piped log must not contain ANSI: {out:?}"
+    );
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "2026-12-20T10:01:00Z  WARN praxis::daemon: warn-line",
+            "2026-12-20T10:03:00Z ERROR praxis::daemon: err-line",
+        ]
+    );
+    let tail_one = cli.run(&["log", "-n", "1"]);
+    assert_eq!(
+        tail_one.trim(),
+        "2026-12-20T10:03:00Z ERROR praxis::daemon: err-line"
+    );
+
+    // Invoking via `praxis-local` preserves the binary name in diagnostics and manages the daemon.
+    let local_bin = cli.0.path().join("praxis-local");
+    symlink(env!("CARGO_BIN_EXE_praxis"), &local_bin).unwrap();
+    let bad = Command::new(&local_bin)
+        .env_clear()
+        .env("HOME", cli.0.path())
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .current_dir(cli.0.path())
+        .args(["--state-dir", "state", "log", "-l", "bogus"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    let err = String::from_utf8_lossy(&bad.stderr);
+    assert!(err.starts_with("praxis-local:"), "{err}");
+
+    let started = Command::new(&local_bin)
+        .env_clear()
+        .env("HOME", cli.0.path())
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .current_dir(cli.0.path())
+        .args(["--state-dir", "state", "daemon", "start"])
+        .output()
+        .unwrap();
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let start_out = String::from_utf8(started.stdout).unwrap();
+    assert!(start_out.contains("started pid="), "{start_out}");
+    cli.run(&["daemon", "stop"]);
 }
 
 #[test]

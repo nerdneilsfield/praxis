@@ -153,6 +153,29 @@ fn auth_action(opts: Options, command: AuthCommand) -> Result<()> {
         .and_then(out)
 }
 
+fn program_name() -> &'static str {
+    #[cfg(not(feature = "local"))]
+    {
+        "praxis-remote"
+    }
+    #[cfg(feature = "local")]
+    {
+        static NAME: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+        NAME.get_or_init(|| {
+            let stem = std::env::args_os().next().and_then(|arg| {
+                Path::new(&arg)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_owned)
+            });
+            match stem.as_deref() {
+                Some("praxis-local") => "praxis-local",
+                _ => "praxis",
+            }
+        })
+    }
+}
+
 fn main() -> ExitCode {
     match cli() {
         Ok(code) => code,
@@ -165,10 +188,7 @@ fn main() -> ExitCode {
         }
         Err(err) => {
             let s = cli_style::Style::stderr();
-            #[cfg(feature = "local")]
-            eprintln!("{} {err}", s.error_bold("praxis:"));
-            #[cfg(not(feature = "local"))]
-            eprintln!("{} {err}", s.error_bold("praxis-remote:"));
+            eprintln!("{} {err}", s.error_bold(&format!("{}:", program_name())));
             ExitCode::FAILURE
         }
     }
@@ -355,6 +375,7 @@ enum Action {
     #[command(subcommand)]
     Daemon(DaemonAction),
     /// Show recent log entries
+    #[command(visible_alias = "log")]
     Logs {
         /// Number of lines to show from the end
         #[arg(short = 'n', long, default_value_t = 100)]
@@ -363,10 +384,10 @@ enum Action {
         #[arg(short = 'f', long)]
         follow: bool,
         /// Filter lines by minimum level (error, warn, info, debug, trace)
-        #[arg(long, value_name = "LEVEL")]
+        #[arg(short = 'l', long, value_name = "LEVEL")]
         level: Option<String>,
         /// Show a bridge's log (`bridge-<NAME>.log`) instead of the main log
-        #[arg(long, value_name = "NAME", conflicts_with = "stderr")]
+        #[arg(short = 'b', long, value_name = "NAME", conflicts_with = "stderr")]
         bridge: Option<String>,
         /// Show `daemon.stderr` instead of the main log
         #[arg(long, conflicts_with = "bridge")]
@@ -1365,11 +1386,7 @@ fn cli() -> Result<ExitCode> {
             let (session_id, busy) = run_tui(target, worker_cfg, tui.density, None, None, prompt)?;
             let cmd = session_id.as_deref().and_then(|id| {
                 resume_command(
-                    if cfg!(feature = "local") {
-                        "praxis"
-                    } else {
-                        "praxis-remote"
-                    },
+                    program_name(),
                     inline,
                     id,
                     &resume_ws,
@@ -1549,11 +1566,7 @@ fn cli() -> Result<ExitCode> {
         )?;
         let cmd = session_id.as_deref().and_then(|id| {
             resume_command(
-                if cfg!(feature = "local") {
-                    "praxis"
-                } else {
-                    "praxis-remote"
-                },
+                program_name(),
                 inline,
                 id,
                 &resume_ws,
@@ -1915,7 +1928,10 @@ fn cli() -> Result<ExitCode> {
                         }
                     };
                     let msg = daemon::manage(&state, op, global.config.as_deref())?;
-                    out(cli_style::Style::stdout().status(&msg))?;
+                    out(cli_style::style_daemon_manage(
+                        &msg,
+                        cli_style::Style::stdout(),
+                    ))?;
                 }
                 #[cfg(not(feature = "local"))]
                 unreachable!("non-local build requires --remote");
@@ -2011,10 +2027,7 @@ fn cli() -> Result<ExitCode> {
 }
 
 fn exit_code(outcome: Outcome) -> ExitCode {
-    #[cfg(feature = "local")]
-    let bin = "praxis";
-    #[cfg(not(feature = "local"))]
-    let bin = "praxis-remote";
+    let bin = program_name();
     let s = cli_style::Style::stderr();
     match outcome {
         Outcome::Completed => ExitCode::SUCCESS,
@@ -2186,6 +2199,7 @@ fn logs_command(
     stderr: bool,
     path_only: bool,
 ) -> Result<()> {
+    let style = cli_style::Style::stdout();
     let min_level = level.map(praxis::logging::parse_min_level).transpose()?;
     if target.is_remote() {
         if follow {
@@ -2212,11 +2226,11 @@ fn logs_command(
             return Ok(());
         }
         if !res.exists {
-            out(format!("no log file at {}", res.path))?;
+            out(style.warn(&format!("no log file at {}", res.path)))?;
             return Ok(());
         }
         for line in res.lines {
-            out(line)?;
+            out(cli_style::style_log_line(&line, style))?;
         }
         return Ok(());
     }
@@ -2232,13 +2246,13 @@ fn logs_command(
             return Ok(());
         }
         if files.is_empty() && !follow {
-            out(format!("no log file at {}", display_path.display()))?;
+            out(style.warn(&format!("no log file at {}", display_path.display())))?;
             return Ok(());
         }
         let (initial, mut offset, mut level_keep) =
             praxis::logging::read_tail_lines_with_state(&files, lines, min_level)?;
         for line in initial {
-            out(line)?;
+            out(cli_style::style_log_line(&line, style))?;
         }
         if !follow {
             return Ok(());
@@ -2287,7 +2301,7 @@ fn logs_command(
                         None => raw,
                     };
                     for line in filtered {
-                        out(line)?;
+                        out(cli_style::style_log_line(&line, style))?;
                     }
                     io::stdout().flush()?;
                 }
