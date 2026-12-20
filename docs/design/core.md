@@ -204,7 +204,7 @@ Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四
 
 多账户凭据保存在 `auth.json`（默认使用 `<provider>` 键，命名账户使用 `<provider>@<NAME>`），全局当前启用账户记录在同目录下的 `active-accounts.json`（两者权限均为 `0600`）。不在 `auth.json` 内部附加活跃标记字段，可使 `auth.json` 始终保持纯 Pi 兼容格式，外部工具读写同一凭据文件也不会受额外字段干扰；OAuth 刷新令牌时也会写回最初读出的那个条目键，避免覆盖其他账户。
 
-各 provider 所需的会话或回合关联请求头直接在 `builtin-models.json` 与用户 `models.json` 的 `headers` 模板中声明 `{session_id}` 与 `{turn_id}`（例如 `opencode-go` 发送 `x-opencode-session`、`x-opencode-request` 与 `x-opencode-client: "praxis"`，`minimax-code` 与 `minimax-code-global` 发送 `x-mavis-session-id`），由核心在构建客户端与发起每次请求时统一展开，不在 Rust 代码里按 provider 名称硬编码分支，第三方兼容网关也能用同样配置接入。如果用户在 `models.json` 中为某内置 provider 设置了非空 `headers`，它会整表替换该 provider 的内置映射，因此需要同时保留其中原有的会话头。
+各 provider 所需的会话或回合关联请求头直接在 `builtin-models.json` 与用户 `models.json` 的 `headers` 模板中声明 `{session_id}` 与 `{turn_id}`（例如 `command-code` 发送 `CommandCode-Session-Id: "{session_id}"`，`opencode-go` 发送 `x-opencode-session`、`x-opencode-request` 与 `x-opencode-client: "praxis"`，`minimax-code` 与 `minimax-code-global` 发送 `x-mavis-session-id`），由核心在构建客户端与发起每次请求时统一展开，不在 Rust 代码里按 provider 名称硬编码分支，第三方兼容网关也能用同样配置接入。如果用户在 `models.json` 中为某内置 provider 设置了非空 `headers`，它会整表替换该 provider 的内置映射，因此需要同时保留其中原有的会话头。
 
 每个完成的模型响应记录 `purpose`、总输入 `input_tokens`、`cached_input_tokens`、`cache_creation_tokens`、`output_tokens`、`cost_usd` 与首字延迟 `first_token_ms`。总输入包含缓存读取命中，未命中量等于总输入减去缓存读取量，其中缓存写入按供应商价格单独计算。上游明确报告为 0 的统计记为 0，没有报告的保留缺失或 `null`，不伪造为 0。压缩前后的账单都要对照查看，历史变短与实际费用降低可能发生在不同时间。
 

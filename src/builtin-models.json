@@ -434,6 +434,24 @@
         "x-mavis-session-id": "{session_id}"
       }
     },
+    "command-code": {
+      "name": "Command Code",
+      "baseUrl": "https://api.commandcode.ai/provider/v1",
+      "defaultModel": "deepseek/deepseek-v4-flash",
+      "api": "openai-completions",
+      "apiKeyEnv": "CMD_API_KEY",
+      "headers": {
+        "CommandCode-Session-Id": "{session_id}"
+      },
+      "models": [
+        {
+          "id": "deepseek/deepseek-v4-flash",
+          "name": "DeepSeek V4 Flash",
+          "contextWindow": 1000000,
+          "maxTokens": 131072
+        }
+      ]
+    },
     "opencode-go": {
       "name": "OpenCode Go",
       "baseUrl": "https://opencode.ai/inference/go/openai/v1",

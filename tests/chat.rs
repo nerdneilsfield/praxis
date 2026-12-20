@@ -948,6 +948,84 @@ fn custom_provider_session_id_header_is_expanded_per_session() {
 }
 
 #[test]
+fn command_code_provider_sends_stable_session_id_header_and_isolates_sessions() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path();
+    let server = MockServer::start();
+    fs::write(
+        root.join("config.toml"),
+        "[model]\nname = \"command-code/deepseek/deepseek-v4-flash\"\n",
+    )
+    .unwrap();
+    // Override only baseUrl + apiKey: built-in CommandCode-Session-Id: {session_id} must apply.
+    fs::write(
+        root.join("models.json"),
+        json!({"providers": {"command-code": {
+            "baseUrl": format!("{}/provider/v1", server.base_url()),
+            "apiKey": "cmd-test-secret-value"
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let config = praxis::config::Config::load(praxis::config::Options {
+        workspace: Some(root.to_path_buf()),
+        config: Some(root.join("config.toml")),
+        state_dir: Some(root.to_path_buf()),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let mut session_a = praxis::Session::create(&config).unwrap();
+    let mut session_b = praxis::Session::create(&config).unwrap();
+    let sid_a = session_a.id().to_owned();
+    let sid_b = session_b.id().to_owned();
+    assert_ne!(sid_a, sid_b);
+
+    let reply = openai(&[
+        json!({"choices":[{"index":0,"delta":{"content":"ok"}}]}),
+        json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+    ]);
+    let mock_a = server.mock(|when, then| {
+        when.method(POST)
+            .path("/provider/v1/chat/completions")
+            .header("authorization", "Bearer cmd-test-secret-value")
+            .header("CommandCode-Session-Id", sid_a.clone());
+        then.status(200)
+            .header("content-type", "text/event-stream")
+            .body(reply.clone());
+    });
+    let mock_b = server.mock(|when, then| {
+        when.method(POST)
+            .path("/provider/v1/chat/completions")
+            .header("authorization", "Bearer cmd-test-secret-value")
+            .header("CommandCode-Session-Id", sid_b.clone());
+        then.status(200)
+            .header("content-type", "text/event-stream")
+            .body(reply);
+    });
+
+    // Two turns on session A must reuse the exact same CommandCode-Session-Id.
+    let mut model_a = session_a.model().unwrap();
+    session_a.turn(&mut model_a, "turn 1").unwrap();
+    session_a.turn(&mut model_a, "turn 2").unwrap();
+    mock_a.assert_calls(2);
+
+    // A separate session B must send its own distinct CommandCode-Session-Id.
+    let mut model_b = session_b.model().unwrap();
+    session_b.turn(&mut model_b, "turn b").unwrap();
+    mock_b.assert_calls(1);
+
+    // API key must never leak into history.db.
+    let db_bytes = fs::read(root.join("history.db")).unwrap();
+    assert!(
+        !db_bytes
+            .windows(b"cmd-test-secret-value".len())
+            .any(|w| w == b"cmd-test-secret-value"),
+        "API key leaked into history.db"
+    );
+}
+
+#[test]
 fn empty_model_stream_feeds_back_and_records_usage() {
     let empty_stream = openai(&[
         json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),

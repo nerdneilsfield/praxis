@@ -4599,4 +4599,70 @@ mod tests {
         assert!(third.contains("cache-gw/m2-updated"));
         assert!(!third.contains("cache-gw/m1"));
     }
+
+    #[test]
+    fn command_code_builtin_preset_and_user_override() {
+        let root = tempfile::tempdir().unwrap();
+        let models_path = root.path().join("models.json");
+        let (catalog, _) = ModelCatalog::load(&models_path, root.path()).unwrap();
+
+        let (key, spec) = catalog
+            .resolve("command-code/deepseek/deepseek-v4-flash")
+            .unwrap();
+        assert_eq!(key, "command-code/deepseek/deepseek-v4-flash");
+        assert_eq!(spec.api, ModelApi::OpenaiCompletions);
+        assert_eq!(
+            spec.base_url.as_deref(),
+            Some("https://api.commandcode.ai/provider/v1")
+        );
+        assert_eq!(spec.api_key_env, "CMD_API_KEY");
+        assert!(spec.env_references.contains(&"CMD_API_KEY".to_owned()));
+        let provider = catalog.providers.get("command-code").unwrap();
+        assert_eq!(
+            provider.default_model.as_deref(),
+            Some("deepseek/deepseek-v4-flash")
+        );
+        assert_eq!(
+            provider
+                .headers
+                .get("CommandCode-Session-Id")
+                .map(String::as_str),
+            Some("{session_id}")
+        );
+
+        // User models.json overriding baseUrl and adding a model preserves built-in headers when headers is omitted.
+        fs::write(
+            &models_path,
+            r#"{"providers": {"command-code": {
+                "baseUrl": "https://proxy.commandcode.invalid/v1",
+                "api": "openai-completions",
+                "models": [{"id": "anthropic/claude-sonnet-4-5", "contextWindow": 200000, "maxTokens": 16384}]
+            }}}"#,
+        )
+        .unwrap();
+        let (overridden, _) = ModelCatalog::load(&models_path, root.path()).unwrap();
+        let (_, custom_spec) = overridden
+            .resolve("command-code/anthropic/claude-sonnet-4-5")
+            .unwrap();
+        assert_eq!(
+            custom_spec.base_url.as_deref(),
+            Some("https://proxy.commandcode.invalid/v1")
+        );
+        assert_eq!(
+            overridden.models["command-code/deepseek/deepseek-v4-flash"]
+                .base_url
+                .as_deref(),
+            Some("https://proxy.commandcode.invalid/v1")
+        );
+        assert_eq!(
+            overridden
+                .providers
+                .get("command-code")
+                .unwrap()
+                .headers
+                .get("CommandCode-Session-Id")
+                .map(String::as_str),
+            Some("{session_id}")
+        );
+    }
 }

@@ -67,6 +67,7 @@
 | `xiaomi-token-plan-ams` | Xiaomi Token Plan AMS | `openai-completions` | `mimo-v2.6-flash` | `XIAOMI_TOKEN_PLAN_AMS_API_KEY` |
 | `xiaomi-token-plan-cn` | Xiaomi Token Plan CN | `openai-completions` | `mimo-v2.6-flash` | `XIAOMI_TOKEN_PLAN_CN_API_KEY` |
 | `xiaomi-token-plan-sgp` | Xiaomi Token Plan SGP | `openai-completions` | `mimo-v2.6-flash` | `XIAOMI_TOKEN_PLAN_SGP_API_KEY` |
+| `command-code` | Command Code | `openai-completions` | `deepseek/deepseek-v4-flash` | `CMD_API_KEY` |
 | `opencode-go` | OpenCode Go | `openai-completions` | `glm-5.4` | `OPENCODE_API_KEY` |
 | `openrouter` | OpenRouter | `openai-completions` | `anthropic/claude-sonnet-5.5` | `OPENROUTER_API_KEY` |
 | `vercel-ai-gateway` | Vercel AI Gateway | `openai-completions` | `anthropic/claude-sonnet-5.5` | `AI_GATEWAY_API_KEY` |
@@ -257,9 +258,9 @@ command = "if ! git diff --quiet --check; then echo 'whitespace errors: run carg
 
 `apiKey` 与 `headers` 字段值支持 `$VAR` / `${VAR}` 与 `~` 展开，也支持以 `!` 开头通过 `/bin/sh -c <cmd>` 取值（如 `"!pass show api/openai"`，取标准输出并去除首尾空白）。`models.json` 引用到的环境变量名会自动加入子进程环境变量过滤清单，防止模型执行的命令或本地 MCP 服务读取用户密钥，展开后的凭据与请求头值也不会写入 `history.db`。`cost` 下的 `input`、`cacheRead`、`cacheWrite` 与 `output` 单位均为美元 / 百万 token。
 
-`headers` 值还支持 `{session_id}`（创建模型客户端时替换为当前会话 ID）与 `{turn_id}`（每次模型请求替换为当前回合 ID）模板变量。各 provider 的会话请求头统一由目录配置声明而不在客户端代码中硬编码分支，自定义网关也可复用同一机制；例如内置 `opencode-go` 声明了 `x-opencode-session`、`x-opencode-request` 与 `x-opencode-client: "praxis"`，`minimax-code` 与 `minimax-code-global` 声明了 `x-mavis-session-id`。
+`headers` 值还支持 `{session_id}`（创建模型客户端时替换为当前会话 ID）与 `{turn_id}`（每次模型请求替换为当前回合 ID）模板变量。各 provider 的会话请求头统一由目录配置声明而不在客户端代码中硬编码分支，自定义网关也可复用同一机制；例如内置 `command-code` 声明了 `CommandCode-Session-Id: "{session_id}"`（同一会话各回合保持稳定），`opencode-go` 声明了 `x-opencode-session`、`x-opencode-request` 与 `x-opencode-client: "praxis"`，`minimax-code` 与 `minimax-code-global` 声明了 `x-mavis-session-id`。
 
-> 注意：在用户 `models.json` 中为内置 provider 配置非空 `headers` 映射会整体替换而非合并其内置请求头；覆盖 `opencode-go`、`minimax-code` 等内置 provider 的请求头时，必须将需要保留的 `{session_id}`、`{turn_id}` 等请求头一并写入。
+> 注意：在用户 `models.json` 中为内置 provider 配置非空 `headers` 映射会整体替换而非合并其内置请求头；覆盖 `command-code`、`opencode-go`、`minimax-code` 等内置 provider 的请求头时，必须将需要保留的 `{session_id}`、`{turn_id}` 等请求头一并写入。
 
 ## 项目配置 `.praxis/project.toml`
 
