@@ -33,9 +33,9 @@ praxis auth login [<PROVIDER>] [--custom [--base-url URL] [--api FORMAT]] [--acc
 praxis auth use <PROVIDER> [--account NAME] | logout <PROVIDER> [--account NAME] | status [--json]
 praxis skills [--json] | list [--json] | read <NAME> [--json]
 praxis skill <NAME> [--json]
-praxis handoff create [--session ID] [--through SEQ] [--before N] [--after N] [--file PATH]... [--format prompt|bundle] [--note TEXT] [--json]
+praxis handoff create [SESSION] [--through-seq N] [--before N] [--after N] [--file PATH]... [--format prompt|bundle] [--note TEXT] [--output PATH] [--json]
 praxis handoff show <ID> [--session ID] [--json]
-praxis artifacts read <ID> [--session ID] [--offset N] [--limit N] [--json]
+praxis artifacts read <REF> [--session ID] [--output PATH] [--json]
 praxis mcp [--json]
 praxis trust status | allow | deny              信任按项目配置的摘要记录，配置改动后需重新 allow
 praxis config show [--sources] [--json]

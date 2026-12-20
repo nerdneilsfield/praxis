@@ -9650,8 +9650,11 @@ allow = ["read", "message"]
                 after: Some(15),
                 files: Vec::new(),
                 format: Some(HandoffFormat::Prompt),
-                note: Some("check key sk-proj-9876543210abcdef1234 before release".into()),
-                origin: Some(both),
+                note: Some(
+                    r#"check task-20260401 disk-space-check {"api_key": "jsonsecretvalue999"} Bearer "quotedtoken123456" sk-proj-9876543210abcdef1234"#
+                        .into(),
+                ),
+                origin: Some(both.clone()),
             },
         )
         .await?;
@@ -9683,10 +9686,33 @@ allow = ["read", "message"]
             .contains("Waiting on downstream Feishu card review")
     );
     assert!(distilled.prompt.contains("Recent turns:"));
+    assert!(distilled.prompt.contains("task-20260401"));
+    assert!(distilled.prompt.contains("disk-space-check"));
     assert!(!distilled.prompt.contains("POST_CUTOFF_MARKER"));
     assert!(!distilled.prompt.contains("supersecretvalue123"));
     assert!(!distilled.prompt.contains("abcdef1234567890"));
+    assert!(!distilled.prompt.contains("jsonsecretvalue999"));
+    assert!(!distilled.prompt.contains("quotedtoken123456"));
     assert!(!distilled.prompt.contains("sk-proj-9876543210abcdef1234"));
     assert!(distilled.prompt.contains("[REDACTED]"));
+
+    // 9. Canonical path deduplication (./notes.md + notes.md => single artifact).
+    let dedup: HandoffResult = client
+        .request(
+            "session/handoff",
+            SessionHandoffParams {
+                session_id: turn.session_id.clone(),
+                through_seq: Some(cutoff_seq),
+                before: None,
+                after: None,
+                files: vec!["./notes.md".into(), "notes.md".into()],
+                format: Some(HandoffFormat::Bundle),
+                note: None,
+                origin: Some(both),
+            },
+        )
+        .await?;
+    assert_eq!(dedup.artifacts.len(), 1);
+    assert_eq!(dedup.artifacts[0].name.as_deref(), Some("notes.md"));
     Ok(())
 }

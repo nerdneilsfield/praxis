@@ -28,32 +28,15 @@ struct Skill {
     text: Option<&'static str>,
 }
 
-/// Skills shipped in the binary, in the order they are listed.
-const BUILTIN: [&str; 8] = [
-    include_str!("skills/builtin/praxis-python/SKILL.md"),
-    include_str!("skills/builtin/praxis-agents/SKILL.md"),
-    include_str!("skills/builtin/praxis-host/SKILL.md"),
-    include_str!("skills/builtin/praxis-interpreters/SKILL.md"),
-    include_str!("skills/builtin/praxis-charts/SKILL.md"),
-    include_str!("skills/builtin/praxis-handoff/SKILL.md"),
-    include_str!("skills/builtin/web-search/SKILL.md"),
-    concat!(
-        include_str!("skills/builtin/praxis-workflow/SKILL.md"),
-        "\n```python\n",
-        include_str!("skills/builtin/praxis-workflow/review.py"),
-        "```\n",
-    ),
-];
-
 struct BuiltinCache {
     skills: Vec<Skill>,
     names: HashSet<String>,
 }
 
 static BUILTIN_CACHE: LazyLock<BuiltinCache> = LazyLock::new(|| {
-    let skills: Vec<Skill> = BUILTIN
+    let skills: Vec<Skill> = crate::BUILTIN_SKILLS
         .into_iter()
-        .map(|text| {
+        .map(|(_, text)| {
             let meta = metadata(text).expect("built-in skill front matter");
             let name = meta.name.expect("built-in skill name");
             Skill {

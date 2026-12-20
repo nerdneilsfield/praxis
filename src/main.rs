@@ -359,7 +359,6 @@ enum Action {
         action: Option<SkillsAction>,
     },
     /// Read a skill's instructions without needing a daemon
-    #[cfg(feature = "local")]
     Skill {
         name: String,
         #[arg(long)]
@@ -1808,7 +1807,6 @@ fn cli() -> Result<ExitCode> {
             }
             None => skills_list_command(&global, &target, cfg_arg, json)?,
         },
-        #[cfg(feature = "local")]
         Action::Skill { name, json } => skill_read_command(&global, &target, &name, json)?,
         #[cfg(feature = "local")]
         Action::Mcp { json } => {
@@ -2616,7 +2614,6 @@ fn skills_list_command(
     Ok(())
 }
 
-#[cfg(feature = "local")]
 fn write_exact_text(text: &str) -> Result<()> {
     let mut stdout = io::stdout();
     stdout.write_all(text.as_bytes())?;
@@ -2626,9 +2623,8 @@ fn write_exact_text(text: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "local")]
 fn skill_read_command(global: &Global, target: &RpcTarget, name: &str, json: bool) -> Result<()> {
-    if let Some(text) = praxis::skills::read_builtin(name) {
+    if let Some(text) = praxis::read_builtin_skill(name) {
         if json {
             out_json(&json!({
                 "name": name,
@@ -2641,19 +2637,27 @@ fn skill_read_command(global: &Global, target: &RpcTarget, name: &str, json: boo
         }
         return Ok(());
     }
-    if target.is_remote() {
-        usage_error("reading non-builtin skills is not supported with --remote");
+    #[cfg(feature = "local")]
+    {
+        if target.is_remote() {
+            usage_error("reading non-builtin skills is not supported with --remote");
+        }
+        let opts = options(global, None);
+        let trust = prepare_trust_local(&opts)?;
+        let config = Config::load_with_trust(opts, None, trust)?;
+        let value = praxis::skills::Skills::from_config(&config).read(name)?;
+        if json {
+            out_json(&value)?;
+        } else {
+            write_exact_text(value["text"].as_str().unwrap_or_default())?;
+        }
+        Ok(())
     }
-    let opts = options(global, None);
-    let trust = prepare_trust_local(&opts)?;
-    let config = Config::load_with_trust(opts, None, trust)?;
-    let value = praxis::skills::Skills::from_config(&config).read(name)?;
-    if json {
-        out_json(&value)?;
-    } else {
-        write_exact_text(value["text"].as_str().unwrap_or_default())?;
+    #[cfg(not(feature = "local"))]
+    {
+        let _ = (global, target);
+        Err(format!("unknown built-in skill: {name}").into())
     }
-    Ok(())
 }
 
 struct HandoffCreateArgs {
@@ -2668,14 +2672,20 @@ struct HandoffCreateArgs {
     json: bool,
 }
 
-fn write_atomic(path: &Path, content: &str) -> Result<()> {
+fn write_atomic_noclobber(path: &Path, content: &str, handoff_id: &str) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(content.as_bytes())?;
-    file.persist(path).map_err(|e| e.error)?;
+    file.persist_noclobber(path).map_err(|e| {
+        format!(
+            "handoff {handoff_id} was created, but failed to write {} (existing files are not overwritten): {}",
+            path.display(),
+            e.error
+        )
+    })?;
     Ok(())
 }
 
@@ -2735,7 +2745,7 @@ fn handoff_create_command(
         Ok::<_, Box<dyn std::error::Error>>(created)
     })?;
     if let Some(path) = args.output.as_deref() {
-        write_atomic(path, &res.prompt)?;
+        write_atomic_noclobber(path, &res.prompt, &res.handoff_id)?;
     }
     if args.json {
         out_json(&serde_json::to_value(&res)?)?;

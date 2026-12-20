@@ -11496,7 +11496,51 @@ fn handoff_command_parses_creates_preserves_draft_and_copies_from_pager() {
         ),
     }
 
-    // 4. Pressing `y` on the handoff Message Pager copies the prompt and keeps draft intact.
+    // 4. Dirty file refuses FileHandoff session_handoff without discarding file or draft.
+    let eff_dirty = app.open_file("dirty.txt");
+    let (dfid, dreq) = match eff_dirty.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        dfid,
+        dreq.epoch,
+        dreq.base_edit_gen,
+        Ok(("dirty.txt".into(), "d1".into(), b"orig\n".to_vec())),
+    );
+    app.key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE));
+    app.file_mut(dfid).unwrap().paste_edit("unsaved");
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.file(dfid).unwrap().is_dirty());
+    app.key(KeyEvent::new(KeyCode::Char('@'), KeyModifiers::NONE));
+    let dirty_idx = match app.popups.last() {
+        Some(Popup::Picker(p)) => p
+            .rows
+            .iter()
+            .position(|r| r.id == "session_handoff")
+            .expect("session_handoff option"),
+        _ => panic!("expected FileHandoff picker"),
+    };
+    for _ in 0..dirty_idx {
+        app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    }
+    let dirty_eff = app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        dirty_eff.is_empty(),
+        "dirty file must not emit Effect::Handoff"
+    );
+    assert!(
+        app.hint
+            .as_deref()
+            .is_some_and(|h| h.contains("未保存修改")),
+        "{:?}",
+        app.hint
+    );
+    assert_eq!(app.active_file, Some(dfid));
+    assert_eq!(app.editor.text(), "my unsent chat draft");
+    app.active_file = None;
+
+    // 5. Pressing `y` on the handoff Message Pager copies the prompt and keeps draft intact.
     let prompt_text = "# Praxis Session Handoff (h1)\n\n- Session: `sess-handoff-1`\n".to_owned();
     app.popups.push(Popup::Pager(super::popup::Pager::new(
         "交接 h1",

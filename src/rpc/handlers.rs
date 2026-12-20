@@ -3700,28 +3700,57 @@ fn is_secret_token_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
 }
 
+const MAX_HANDOFF_FILES: usize = 16;
+
+fn is_ident_boundary_before(out: &str) -> bool {
+    !out.as_bytes()
+        .last()
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
 fn redact_secrets(input: &str) -> String {
-    // 1. Redact Bearer tokens and explicit secret key-value assignments, plus known token prefixes.
+    // Redact Bearer tokens (quoted or unquoted), explicit secret key-value / JSON assignments,
+    // and known token prefixes with strict leading word boundaries.
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while !rest.is_empty() {
-        // Case-insensitive "Bearer <token>"
-        if rest.len() >= 7 && rest.is_char_boundary(7) && rest[..7].eq_ignore_ascii_case("bearer ")
+        let word_start = is_ident_boundary_before(&out);
+
+        // Case-insensitive "Bearer <token>" or Bearer "<token>"
+        if word_start
+            && rest.len() >= 7
+            && rest.is_char_boundary(7)
+            && rest[..7].eq_ignore_ascii_case("bearer ")
         {
-            out.push_str(&rest[..7]);
-            rest = &rest[7..];
-            let token_len = rest
+            let after_bearer = &rest[7..];
+            let (quote, body) = match after_bearer.as_bytes().first().copied() {
+                Some(q @ (b'"' | b'\'')) => (Some(q as char), &after_bearer[1..]),
+                _ => (None, after_bearer),
+            };
+            let token_len = body
                 .bytes()
                 .take_while(|b| is_secret_token_char(*b))
                 .count();
             if token_len >= 8 {
-                out.push_str("[REDACTED]");
-                rest = &rest[token_len..];
+                out.push_str(&rest[..7]);
+                if let Some(q) = quote {
+                    out.push(q);
+                    out.push_str("[REDACTED]");
+                    rest = &body[token_len..];
+                    if rest.starts_with(q) {
+                        out.push(q);
+                        rest = &rest[1..];
+                    }
+                } else {
+                    out.push_str("[REDACTED]");
+                    rest = &body[token_len..];
+                }
                 continue;
             }
         }
 
-        // Known credential prefixes (sk-, sk_, pk_live_, ghp_, gho_, ghu_, ghs_, github_pat_, xoxb-, xoxp-, AIza, AKIA)
+        // Known credential prefixes (must start on a non-identifier boundary so `task-20260401`,
+        // `disk-space-check`, `flask-migrate` are never mangled).
         const PREFIXES: &[&str] = &[
             "github_pat_",
             "sk-ant-",
@@ -3738,7 +3767,7 @@ fn redact_secrets(input: &str) -> String {
             "AKIA",
             "sk-",
         ];
-        if let Some(prefix) = PREFIXES.iter().find(|p| rest.starts_with(**p)) {
+        if word_start && let Some(prefix) = PREFIXES.iter().find(|p| rest.starts_with(**p)) {
             let token_len = rest
                 .bytes()
                 .take_while(|b| is_secret_token_char(*b))
@@ -3750,7 +3779,7 @@ fn redact_secrets(input: &str) -> String {
             }
         }
 
-        // Key-value assignments like api_key=..., token: "...", secret=..., password=...
+        // Key-value assignments like api_key=..., token: "...", {"api_key": "..."}, password=...
         const KV_KEYS: &[&str] = &[
             "client_secret",
             "refresh_token",
@@ -3765,45 +3794,52 @@ fn redact_secrets(input: &str) -> String {
             "token",
         ];
         let mut matched_kv = false;
-        for key in KV_KEYS {
-            let klen = key.len();
-            if rest.len() > klen
-                && rest.is_char_boundary(klen)
-                && rest[..klen].eq_ignore_ascii_case(key)
-            {
-                let after_key = &rest[klen..];
-                let trimmed = after_key.trim_start_matches([' ', '\t']);
-                if let Some(sep) = trimmed.as_bytes().first().copied()
-                    && (sep == b'=' || sep == b':')
+        if word_start {
+            for key in KV_KEYS {
+                let klen = key.len();
+                if rest.len() > klen
+                    && rest.is_char_boundary(klen)
+                    && rest[..klen].eq_ignore_ascii_case(key)
                 {
-                    let after_sep = &trimmed[1..];
-                    let val_ws = after_sep.len() - after_sep.trim_start_matches([' ', '\t']).len();
-                    let val_start = &after_sep[val_ws..];
-                    let (quote, val_body) = match val_start.as_bytes().first().copied() {
-                        Some(q @ (b'"' | b'\'')) => (Some(q as char), &val_start[1..]),
-                        _ => (None, val_start),
-                    };
-                    let val_len = val_body
-                        .bytes()
-                        .take_while(|b| is_secret_token_char(*b))
-                        .count();
-                    if val_len >= 6 {
-                        let prefix_len = rest.len() - val_start.len();
-                        out.push_str(&rest[..prefix_len]);
-                        if let Some(q) = quote {
-                            out.push(q);
-                            out.push_str("[REDACTED]");
-                            rest = &val_body[val_len..];
-                            if rest.starts_with(q) {
+                    let mut after_key = &rest[klen..];
+                    // Allow optional closing quote on JSON/quoted keys like `"api_key": "..."`
+                    if matches!(after_key.as_bytes().first().copied(), Some(b'"' | b'\'')) {
+                        after_key = &after_key[1..];
+                    }
+                    let trimmed = after_key.trim_start_matches([' ', '\t']);
+                    if let Some(sep) = trimmed.as_bytes().first().copied()
+                        && (sep == b'=' || sep == b':')
+                    {
+                        let after_sep = &trimmed[1..];
+                        let val_ws =
+                            after_sep.len() - after_sep.trim_start_matches([' ', '\t']).len();
+                        let val_start = &after_sep[val_ws..];
+                        let (quote, val_body) = match val_start.as_bytes().first().copied() {
+                            Some(q @ (b'"' | b'\'')) => (Some(q as char), &val_start[1..]),
+                            _ => (None, val_start),
+                        };
+                        let val_len = val_body
+                            .bytes()
+                            .take_while(|b| is_secret_token_char(*b))
+                            .count();
+                        if val_len >= 6 {
+                            let prefix_len = rest.len() - val_start.len();
+                            out.push_str(&rest[..prefix_len]);
+                            if let Some(q) = quote {
                                 out.push(q);
-                                rest = &rest[1..];
+                                out.push_str("[REDACTED]");
+                                rest = &val_body[val_len..];
+                                if rest.starts_with(q) {
+                                    out.push(q);
+                                    rest = &rest[1..];
+                                }
+                            } else {
+                                out.push_str("[REDACTED]");
+                                rest = &val_body[val_len..];
                             }
-                        } else {
-                            out.push_str("[REDACTED]");
-                            rest = &val_body[val_len..];
+                            matched_kv = true;
+                            break;
                         }
-                        matched_kv = true;
-                        break;
                     }
                 }
             }
@@ -3889,14 +3925,17 @@ pub(super) fn session_handoff(
         ));
     }
 
-    let mut unique_files = Vec::new();
-    for raw in &params.files {
-        if !unique_files.iter().any(|existing| existing == raw) {
-            unique_files.push(raw.clone());
-        }
+    if params.files.len() > MAX_HANDOFF_FILES {
+        return Err(rpc_error(
+            RpcErrorCode::Limit,
+            format!(
+                "too many handoff files: {} (limit {MAX_HANDOFF_FILES})",
+                params.files.len()
+            ),
+        ));
     }
     let format = match params.format {
-        Some(HandoffFormat::Prompt) if !unique_files.is_empty() => {
+        Some(HandoffFormat::Prompt) if !params.files.is_empty() => {
             return Err(rpc_error(
                 RpcErrorCode::Invalid,
                 "format=prompt does not accept files; use format=bundle",
@@ -3904,7 +3943,7 @@ pub(super) fn session_handoff(
         }
         Some(explicit) => explicit,
         None => {
-            if unique_files.is_empty() {
+            if params.files.is_empty() {
                 HandoffFormat::Prompt
             } else {
                 HandoffFormat::Bundle
@@ -3932,9 +3971,13 @@ pub(super) fn session_handoff(
         .canonicalize()
         .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?;
     let mut artifacts = Vec::new();
-    if format == HandoffFormat::Bundle && !unique_files.is_empty() {
-        for raw in &unique_files {
+    let mut seen_canon = std::collections::HashSet::new();
+    if format == HandoffFormat::Bundle && !params.files.is_empty() {
+        for raw in &params.files {
             let (resolved, canon_rel) = resolve_workspace_file(&ws_canon, raw)?;
+            if !seen_canon.insert(canon_rel.clone()) {
+                continue;
+            }
             // Stat before open so FIFOs/pipes without a writer cannot block the RPC worker.
             let pre_meta = std::fs::metadata(&resolved).map_err(|e| {
                 let code = if e.kind() == std::io::ErrorKind::NotFound {
@@ -4014,10 +4057,10 @@ pub(super) fn session_handoff(
     let mut prompt = String::new();
     prompt.push_str(&format!("# Praxis Session Handoff ({handoff_id})\n\n"));
     if let Some(name) = summary.name.as_deref().filter(|s| !s.trim().is_empty()) {
+        let clean_name = sanitize_handoff_text(name, &ws_canon, &ws, 120);
         prompt.push_str(&format!(
-            "- Session: `{}` ({})\n",
-            params.session_id,
-            name.trim()
+            "- Session: `{}` ({clean_name})\n",
+            params.session_id
         ));
     } else {
         prompt.push_str(&format!("- Session: `{}`\n", params.session_id));
@@ -4153,7 +4196,10 @@ pub(super) fn session_handoff(
                 .key_files
                 .iter()
                 .take(10)
-                .map(|p| format!("`{p}`"))
+                .map(|p| {
+                    let clean = sanitize_handoff_text(p, &ws_canon, &ws, 160);
+                    format!("`{clean}`")
+                })
                 .collect();
             prompt.push_str(&format!("- Key files: {}\n", files.join(", ")));
         }

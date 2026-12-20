@@ -1102,6 +1102,8 @@ impl App {
         }
         let doc_rel_path = doc.path.clone();
         let doc_is_artifact = doc.artifact_id.is_some();
+        let doc_dirty = doc.is_dirty();
+        let doc_workspace = doc.workspace.clone();
         let append_text = |existing: &str, addition: &str| -> String {
             if existing.is_empty() {
                 addition.to_owned()
@@ -1113,11 +1115,21 @@ impl App {
         };
         match target {
             "session_handoff" => {
+                if !doc_is_artifact && doc_dirty {
+                    self.hint =
+                        Some("文件有未保存修改，请先 Ctrl+S 保存后再生成跨 Agent 交接包".into());
+                    return Vec::new();
+                }
+                let expected_ws = self.cfg.workspace.to_string_lossy().into_owned();
                 let tab = &mut self.tabs[self.active];
                 let Some(session) = tab.session.clone() else {
                     self.hint = Some("当前标签还没有会话，请先发送一条消息后再生成交接".into());
                     return Vec::new();
                 };
+                if !doc_is_artifact && !doc_workspace.is_empty() && doc_workspace != expected_ws {
+                    self.hint = Some("该文件不属于当前会话工作区，无法附带为交接快照".into());
+                    return Vec::new();
+                }
                 let (files, format) = if doc_is_artifact {
                     (Vec::new(), Some(crate::rpc::types::HandoffFormat::Prompt))
                 } else {

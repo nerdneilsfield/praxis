@@ -63,6 +63,55 @@ mod worktree;
 #[cfg(feature = "local")]
 pub use agent::{Session, run_configured};
 pub use ops::{ControlOp, TurnOp, parse_auto_budget};
+
+/// Embedded built-in skills available in both `local` and `--no-default-features` builds.
+pub const BUILTIN_SKILLS: [(&str, &str); 8] = [
+    (
+        "praxis-python",
+        include_str!("skills/builtin/praxis-python/SKILL.md"),
+    ),
+    (
+        "praxis-agents",
+        include_str!("skills/builtin/praxis-agents/SKILL.md"),
+    ),
+    (
+        "praxis-host",
+        include_str!("skills/builtin/praxis-host/SKILL.md"),
+    ),
+    (
+        "praxis-interpreters",
+        include_str!("skills/builtin/praxis-interpreters/SKILL.md"),
+    ),
+    (
+        "praxis-charts",
+        include_str!("skills/builtin/praxis-charts/SKILL.md"),
+    ),
+    (
+        "praxis-handoff",
+        include_str!("skills/builtin/praxis-handoff/SKILL.md"),
+    ),
+    (
+        "web-search",
+        include_str!("skills/builtin/web-search/SKILL.md"),
+    ),
+    (
+        "praxis-workflow",
+        concat!(
+            include_str!("skills/builtin/praxis-workflow/SKILL.md"),
+            "\n```python\n",
+            include_str!("skills/builtin/praxis-workflow/review.py"),
+            "```\n",
+        ),
+    ),
+];
+
+/// Return the embedded text of a built-in skill without requiring a daemon, config, or `local` feature.
+pub fn read_builtin_skill(name: &str) -> Option<&'static str> {
+    BUILTIN_SKILLS
+        .iter()
+        .find(|(skill_name, _)| *skill_name == name)
+        .map(|(_, text)| *text)
+}
 #[cfg(feature = "local")]
 pub use provider::{Provider, ProviderResponse};
 pub use refine::{Approver, accept_answer};
