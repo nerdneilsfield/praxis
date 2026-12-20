@@ -532,6 +532,7 @@ impl Kernels {
             Option<usize>,
         )> = Vec::new();
         let mut maps: Vec<(UnixStream, mpsc::Receiver<crate::web::WebMapResult>)> = Vec::new();
+        let mut crawls: Vec<(UnixStream, mpsc::Receiver<crate::web::WebCrawlResult>)> = Vec::new();
         let mut searches: Vec<(UnixStream, mpsc::Receiver<WebSearchUpdate>)> = Vec::new();
         type AskReply = std::result::Result<Option<Value>, String>;
         let mut proposals: Vec<mpsc::Receiver<(UnixStream, AskReply)>> = Vec::new();
@@ -608,6 +609,19 @@ impl Kernels {
                             host::respond(stream, serde_json::to_value(result).map_err(Into::into));
                         }
                         Err(mpsc::TryRecvError::Empty) => maps.push((stream, mapped)),
+                        Err(mpsc::TryRecvError::Disconnected) => activity = true,
+                    }
+                }
+                for (stream, crawled) in std::mem::take(&mut crawls) {
+                    match crawled.try_recv() {
+                        Ok(result) => {
+                            activity = true;
+                            host::respond(
+                                stream,
+                                store_crawl(history, result, options.result_bytes),
+                            );
+                        }
+                        Err(mpsc::TryRecvError::Empty) => crawls.push((stream, crawled)),
                         Err(mpsc::TryRecvError::Disconnected) => activity = true,
                     }
                 }
@@ -967,14 +981,14 @@ impl Kernels {
                             };
                             let (tx, rx) = mpsc::channel();
                             scope.spawn(move || {
-                                let _ = tx.send(crate::web::scrape_page(
-                                    &HTTP_CLIENT,
-                                    &RUNTIME,
+                                let _ = tx.send(execute_web_scrape(
                                     &web,
+                                    mcp,
                                     &url,
                                     &scrape_options,
                                     options.result_bytes * FETCH_FACTOR,
                                     &cancellation,
+                                    deadline,
                                 ));
                             });
                             scrapes.push((stream, rx, max_length));
@@ -997,17 +1011,48 @@ impl Kernels {
                             };
                             let (tx, rx) = mpsc::channel();
                             scope.spawn(move || {
-                                let _ = tx.send(crate::web::map_site(
-                                    &HTTP_CLIENT,
-                                    &RUNTIME,
+                                let _ = tx.send(execute_web_map(
                                     &web,
+                                    mcp,
                                     &url,
                                     &map_options,
                                     options.result_bytes * FETCH_FACTOR,
                                     &cancellation,
+                                    deadline,
                                 ));
                             });
                             maps.push((stream, rx));
+                        }
+                        Request::WebCrawl {
+                            url,
+                            job_id,
+                            limit,
+                            max_depth,
+                            include_paths,
+                            exclude_paths,
+                            backend,
+                        } => {
+                            let web = config.web.clone();
+                            let crawl_options = crate::web::WebCrawlOptions {
+                                url,
+                                job_id,
+                                limit,
+                                max_depth,
+                                include_paths,
+                                exclude_paths,
+                                backend,
+                            };
+                            let (tx, rx) = mpsc::channel();
+                            scope.spawn(move || {
+                                let _ = tx.send(execute_web_crawl(
+                                    &web,
+                                    mcp,
+                                    &crawl_options,
+                                    &cancellation,
+                                    deadline,
+                                ));
+                            });
+                            crawls.push((stream, rx));
                         }
                         Request::WebSearch {
                             query,
@@ -1474,6 +1519,7 @@ impl Kernels {
                                     | Request::WebFetch { .. }
                                     | Request::WebScrape { .. }
                                     | Request::WebMap { .. }
+                                    | Request::WebCrawl { .. }
                                     | Request::WebSearch { .. } => unreachable!(),
                                 })
                             })();
@@ -1536,20 +1582,39 @@ fn fetch(
     Ok(Fetched { page, raw })
 }
 
-fn find_mcp_search_tool(
+fn find_mcp_tool(
     mcp: &Mcp,
-    preferred: Option<&str>,
+    preferred_server: Option<&str>,
+    prefer_hint: Option<&str>,
+    matcher: fn(&str) -> bool,
     cancellation: &Cancellation,
     deadline: Option<Instant>,
-) -> Option<(String, crate::web_search::McpSearchInvocation)> {
+) -> Option<(String, crate::web_search::McpToolInvocation, Value)> {
     let cfg = mcp.config();
-    let pref = preferred.filter(|s| !s.trim().is_empty()).filter(|s| {
-        cfg.servers
-            .get(*s)
-            .is_some_and(|srv| srv.enabled.unwrap_or(true))
-    });
+    let hint = prefer_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let pref = preferred_server
+        .filter(|s| !s.trim().is_empty())
+        .filter(|s| {
+            cfg.servers
+                .get(*s)
+                .is_some_and(|srv| srv.enabled.unwrap_or(true))
+        });
     let mut order: Vec<String> = Vec::new();
-    if let Some(pref) = pref {
+    let mut hint_servers: Vec<String> = Vec::new();
+    if let Some(h) = hint.as_deref() {
+        for (name, server) in &cfg.servers {
+            if server.enabled.unwrap_or(true) && name.to_ascii_lowercase().contains(h) {
+                hint_servers.push(name.clone());
+                order.push(name.clone());
+            }
+        }
+    }
+    if let Some(pref) = pref
+        && !order.iter().any(|s| s == pref)
+    {
         order.push(pref.to_owned());
     }
     if cfg.servers.contains_key("magpie")
@@ -1564,37 +1629,579 @@ fn find_mcp_search_tool(
         }
     }
     let mut checked = HashSet::new();
-    if let Some(pref) = pref {
-        checked.insert(pref.to_owned());
-        if let Ok(tools) = mcp.tools(pref, cancellation, deadline)
-            && let Some(invocation) = crate::web_search::discover_mcp_search_tool(&tools)
-        {
-            return Some((pref.to_owned(), invocation));
+    let mut check_server = |server: &str, cached_only: bool| {
+        if checked.contains(server) {
+            return None;
+        }
+        let tools = if cached_only {
+            mcp.cached_tools(server)
+        } else {
+            mcp.tools(server, cancellation, deadline).ok()
+        }?;
+        checked.insert(server.to_owned());
+        crate::web_search::discover_mcp_tool(&tools, matcher, hint.as_deref())
+            .map(|invocation| (server.to_owned(), invocation, tools))
+    };
+    for server in &hint_servers {
+        if let Some(found) = check_server(server, false) {
+            return Some(found);
         }
     }
+    if hint.is_none()
+        && let Some(pref) = pref
+        && let Some(found) = check_server(pref, false)
+    {
+        return Some(found);
+    }
     for server in &order {
-        if checked.contains(server) {
-            continue;
-        }
-        if let Some(tools) = mcp.cached_tools(server) {
-            checked.insert(server.clone());
-            if let Some(invocation) = crate::web_search::discover_mcp_search_tool(&tools) {
-                return Some((server.clone(), invocation));
-            }
+        if let Some(found) = check_server(server, true) {
+            return Some(found);
         }
     }
     for server in order {
-        if checked.contains(&server) {
-            continue;
-        }
-        let Ok(tools) = mcp.tools(&server, cancellation, deadline) else {
-            continue;
-        };
-        if let Some(invocation) = crate::web_search::discover_mcp_search_tool(&tools) {
-            return Some((server, invocation));
+        if let Some(found) = check_server(&server, false) {
+            return Some(found);
         }
     }
     None
+}
+
+enum WebRoute<'a> {
+    Local,
+    Auto,
+    Mcp {
+        label: &'a str,
+        prefer_hint: Option<&'a str>,
+    },
+    Unknown(String),
+}
+
+fn parse_web_backend(raw: Option<&str>) -> WebRoute<'static> {
+    match raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None | Some("local") => WebRoute::Local,
+        Some("auto") => WebRoute::Auto,
+        Some("mcp") => WebRoute::Mcp {
+            label: "mcp",
+            prefer_hint: None,
+        },
+        Some("crw") => WebRoute::Mcp {
+            label: "crw",
+            prefer_hint: Some("crw"),
+        },
+        Some("firecrawl") => WebRoute::Mcp {
+            label: "firecrawl",
+            prefer_hint: Some("firecrawl"),
+        },
+        Some(other) => WebRoute::Unknown(other.to_owned()),
+    }
+}
+
+fn scraped_page_from_result(result: crate::web::WebScrapeResult) -> crate::web::ScrapedPage {
+    let (archive_ext, archive_body) = if let Some(md) = &result.markdown {
+        (Some("md"), Some(md.clone()))
+    } else if let Some(h) = &result.html {
+        (Some("html"), Some(h.clone()))
+    } else {
+        (None, None)
+    };
+    let cut = result.truncated;
+    crate::web::ScrapedPage {
+        result,
+        archive_ext,
+        archive_body,
+        cut,
+    }
+}
+
+fn failed_scraped_page(url: &str, backend: &str, error: String) -> crate::web::ScrapedPage {
+    crate::web::ScrapedPage {
+        result: crate::web::WebScrapeResult {
+            ok: false,
+            backend: backend.to_owned(),
+            url: url.to_owned(),
+            error: Some(error),
+            ..Default::default()
+        },
+        archive_ext: None,
+        archive_body: None,
+        cut: false,
+    }
+}
+
+fn execute_web_scrape(
+    web: &crate::config::Web,
+    mcp: &Mcp,
+    url: &str,
+    options: &crate::web::WebScrapeOptions,
+    fetch_limit: usize,
+    cancellation: &Cancellation,
+    deadline: Option<Instant>,
+) -> crate::web::ScrapedPage {
+    let (prefer_hint, required, label) = match parse_web_backend(options.backend.as_deref()) {
+        WebRoute::Local => {
+            let mut local_opts = options.clone();
+            local_opts.backend = Some("local".into());
+            return crate::web::scrape_page(
+                &HTTP_CLIENT,
+                &RUNTIME,
+                web,
+                url,
+                &local_opts,
+                fetch_limit,
+                cancellation,
+            );
+        }
+        WebRoute::Auto => (None, false, "auto"),
+        WebRoute::Mcp { label, prefer_hint } => (prefer_hint, true, label),
+        WebRoute::Unknown(other) => {
+            return failed_scraped_page(
+                url,
+                &other,
+                format!("unknown web.scrape backend `{other}`"),
+            );
+        }
+    };
+    let found = find_mcp_tool(
+        mcp,
+        web.mcp_server.as_deref(),
+        prefer_hint,
+        crate::web_search::is_mcp_scrape_tool,
+        cancellation,
+        deadline,
+    );
+    let Some((server, invocation, tools)) = found else {
+        if !required {
+            let mut local_opts = options.clone();
+            local_opts.backend = Some("local".into());
+            return crate::web::scrape_page(
+                &HTTP_CLIENT,
+                &RUNTIME,
+                web,
+                url,
+                &local_opts,
+                fetch_limit,
+                cancellation,
+            );
+        }
+        return failed_scraped_page(url, label, "no MCP web scrape tool configured".into());
+    };
+    let backend_label = invocation.backend_label(&server);
+    let target = match url::Url::parse(url) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return failed_scraped_page(url, &backend_label, format!("web.scrape url: {error}"));
+        }
+    };
+    if !matches!(target.scheme(), "http" | "https") {
+        return failed_scraped_page(
+            url,
+            &backend_label,
+            format!(
+                "web.scrape accepts http and https urls, not {}",
+                target.scheme()
+            ),
+        );
+    }
+    let is_fc = invocation
+        .target_tool()
+        .to_ascii_lowercase()
+        .contains("firecrawl");
+    let mut inner = json!({ "url": url });
+    if !options.formats.is_empty() {
+        inner["formats"] = json!(options.formats);
+    }
+    let main_key = crate::web_search::pick_mcp_arg_key(
+        &tools,
+        &invocation,
+        &["only_main_content", "onlyMainContent"],
+        if is_fc {
+            "onlyMainContent"
+        } else {
+            "only_main_content"
+        },
+    );
+    inner[main_key] = json!(options.only_main_content);
+    if !options.include_tags.is_empty() {
+        let key = crate::web_search::pick_mcp_arg_key(
+            &tools,
+            &invocation,
+            &["include_tags", "includeTags"],
+            if is_fc { "includeTags" } else { "include_tags" },
+        );
+        inner[key] = json!(options.include_tags);
+    }
+    if !options.exclude_tags.is_empty() {
+        let key = crate::web_search::pick_mcp_arg_key(
+            &tools,
+            &invocation,
+            &["exclude_tags", "excludeTags"],
+            if is_fc { "excludeTags" } else { "exclude_tags" },
+        );
+        inner[key] = json!(options.exclude_tags);
+    }
+    let (rpc_tool, args) = invocation.wrap_args(inner);
+    match mcp.call(&server, rpc_tool, &args, cancellation, deadline) {
+        Ok(val) => {
+            let result = crate::web::parse_mcp_scrape_result(&val, &backend_label, url, options);
+            if result.ok {
+                scraped_page_from_result(result)
+            } else {
+                crate::web::ScrapedPage {
+                    result,
+                    archive_ext: None,
+                    archive_body: None,
+                    cut: false,
+                }
+            }
+        }
+        Err(err) => failed_scraped_page(url, &backend_label, err.to_string()),
+    }
+}
+
+fn execute_web_map(
+    web: &crate::config::Web,
+    mcp: &Mcp,
+    url: &str,
+    options: &crate::web::WebMapOptions,
+    fetch_limit: usize,
+    cancellation: &Cancellation,
+    deadline: Option<Instant>,
+) -> crate::web::WebMapResult {
+    let (prefer_hint, required, label) = match parse_web_backend(options.backend.as_deref()) {
+        WebRoute::Local => {
+            let mut local_opts = options.clone();
+            local_opts.backend = Some("local".into());
+            return crate::web::map_site(
+                &HTTP_CLIENT,
+                &RUNTIME,
+                web,
+                url,
+                &local_opts,
+                fetch_limit,
+                cancellation,
+            );
+        }
+        WebRoute::Auto => (None, false, "auto"),
+        WebRoute::Mcp { label, prefer_hint } => (prefer_hint, true, label),
+        WebRoute::Unknown(other) => {
+            return crate::web::WebMapResult {
+                ok: false,
+                backend: other.clone(),
+                url: url.to_owned(),
+                error: Some(format!("unknown web.map backend `{other}`")),
+                ..Default::default()
+            };
+        }
+    };
+    let found = find_mcp_tool(
+        mcp,
+        web.mcp_server.as_deref(),
+        prefer_hint,
+        crate::web_search::is_mcp_map_tool,
+        cancellation,
+        deadline,
+    );
+    let Some((server, invocation, tools)) = found else {
+        if !required {
+            let mut local_opts = options.clone();
+            local_opts.backend = Some("local".into());
+            return crate::web::map_site(
+                &HTTP_CLIENT,
+                &RUNTIME,
+                web,
+                url,
+                &local_opts,
+                fetch_limit,
+                cancellation,
+            );
+        }
+        return crate::web::WebMapResult {
+            ok: false,
+            backend: label.to_owned(),
+            url: url.to_owned(),
+            error: Some("no MCP web map tool configured".into()),
+            ..Default::default()
+        };
+    };
+    let backend_label = invocation.backend_label(&server);
+    let target = match url::Url::parse(url) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return crate::web::WebMapResult {
+                ok: false,
+                backend: backend_label,
+                url: url.to_owned(),
+                error: Some(format!("web.map url: {error}")),
+                ..Default::default()
+            };
+        }
+    };
+    if !matches!(target.scheme(), "http" | "https") {
+        return crate::web::WebMapResult {
+            ok: false,
+            backend: backend_label,
+            url: url.to_owned(),
+            error: Some(format!(
+                "web.map accepts http and https urls, not {}",
+                target.scheme()
+            )),
+            ..Default::default()
+        };
+    }
+    let is_fc = invocation
+        .target_tool()
+        .to_ascii_lowercase()
+        .contains("firecrawl");
+    let mut inner = json!({
+        "url": url,
+        "limit": options.limit,
+    });
+    if let Some(search) = options
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        inner["search"] = json!(search);
+    }
+    if !options.include_paths.is_empty() {
+        let key = crate::web_search::pick_mcp_arg_key(
+            &tools,
+            &invocation,
+            &["include_paths", "includePaths"],
+            if is_fc {
+                "includePaths"
+            } else {
+                "include_paths"
+            },
+        );
+        inner[key] = json!(options.include_paths);
+    }
+    if !options.exclude_paths.is_empty() {
+        let key = crate::web_search::pick_mcp_arg_key(
+            &tools,
+            &invocation,
+            &["exclude_paths", "excludePaths"],
+            if is_fc {
+                "excludePaths"
+            } else {
+                "exclude_paths"
+            },
+        );
+        inner[key] = json!(options.exclude_paths);
+    }
+    let (rpc_tool, args) = invocation.wrap_args(inner);
+    match mcp.call(&server, rpc_tool, &args, cancellation, deadline) {
+        Ok(val) => crate::web::parse_mcp_map_result(&val, &backend_label, url, options),
+        Err(err) => crate::web::WebMapResult {
+            ok: false,
+            backend: backend_label,
+            url: url.to_owned(),
+            error: Some(err.to_string()),
+            ..Default::default()
+        },
+    }
+}
+
+fn execute_web_crawl(
+    web: &crate::config::Web,
+    mcp: &Mcp,
+    options: &crate::web::WebCrawlOptions,
+    cancellation: &Cancellation,
+    deadline: Option<Instant>,
+) -> crate::web::WebCrawlResult {
+    let raw_backend = options
+        .backend
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let (label, prefer_hint) = match raw_backend.as_deref() {
+        None | Some("auto") | Some("mcp") => ("mcp", None),
+        Some("crw") => ("crw", Some("crw")),
+        Some("firecrawl") => ("firecrawl", Some("firecrawl")),
+        Some("local") => {
+            return crate::web::WebCrawlResult {
+                ok: false,
+                backend: "local".into(),
+                url: options.url.clone(),
+                job_id: options.job_id.clone(),
+                error: Some("web.crawl requires an MCP backend (CRW/Firecrawl)".into()),
+                ..Default::default()
+            };
+        }
+        Some(other) => {
+            return crate::web::WebCrawlResult {
+                ok: false,
+                backend: other.to_owned(),
+                url: options.url.clone(),
+                job_id: options.job_id.clone(),
+                error: Some(format!("unknown web.crawl backend `{other}`")),
+                ..Default::default()
+            };
+        }
+    };
+
+    if let Some(job_id) = options
+        .job_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let Some((server, invocation, tools)) = find_mcp_tool(
+            mcp,
+            web.mcp_server.as_deref(),
+            prefer_hint,
+            crate::web_search::is_mcp_crawl_status_tool,
+            cancellation,
+            deadline,
+        ) else {
+            return crate::web::WebCrawlResult {
+                ok: false,
+                backend: label.to_owned(),
+                job_id: Some(job_id.to_owned()),
+                error: Some("no MCP web crawl status tool configured".into()),
+                ..Default::default()
+            };
+        };
+        let backend_label = invocation.backend_label(&server);
+        let is_fc = invocation
+            .target_tool()
+            .to_ascii_lowercase()
+            .contains("firecrawl");
+        let id_key = crate::web_search::pick_mcp_arg_key(
+            &tools,
+            &invocation,
+            &["job_id", "jobId", "id"],
+            if is_fc { "id" } else { "job_id" },
+        );
+        let (rpc_tool, args) = invocation.wrap_args(json!({ id_key: job_id }));
+        return match mcp.call(&server, rpc_tool, &args, cancellation, deadline) {
+            Ok(val) => crate::web::parse_mcp_crawl_result(&val, &backend_label, None, Some(job_id)),
+            Err(err) => crate::web::WebCrawlResult {
+                ok: false,
+                backend: backend_label,
+                job_id: Some(job_id.to_owned()),
+                error: Some(err.to_string()),
+                ..Default::default()
+            },
+        };
+    }
+
+    let Some(url) = options
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return crate::web::WebCrawlResult {
+            ok: false,
+            backend: label.to_owned(),
+            error: Some("web.crawl requires either url or job_id".into()),
+            ..Default::default()
+        };
+    };
+    let target = match url::Url::parse(url) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return crate::web::WebCrawlResult {
+                ok: false,
+                backend: label.to_owned(),
+                url: Some(url.to_owned()),
+                error: Some(format!("web.crawl url: {error}")),
+                ..Default::default()
+            };
+        }
+    };
+    if !matches!(target.scheme(), "http" | "https") {
+        return crate::web::WebCrawlResult {
+            ok: false,
+            backend: label.to_owned(),
+            url: Some(url.to_owned()),
+            error: Some(format!(
+                "web.crawl accepts http and https urls, not {}",
+                target.scheme()
+            )),
+            ..Default::default()
+        };
+    }
+
+    let Some((server, invocation, tools)) = find_mcp_tool(
+        mcp,
+        web.mcp_server.as_deref(),
+        prefer_hint,
+        crate::web_search::is_mcp_crawl_tool,
+        cancellation,
+        deadline,
+    ) else {
+        return crate::web::WebCrawlResult {
+            ok: false,
+            backend: label.to_owned(),
+            url: Some(url.to_owned()),
+            error: Some("no MCP web crawl tool configured".into()),
+            ..Default::default()
+        };
+    };
+    let backend_label = invocation.backend_label(&server);
+    let is_fc = invocation
+        .target_tool()
+        .to_ascii_lowercase()
+        .contains("firecrawl");
+    let mut inner = json!({ "url": url });
+    if let Some(limit) = options.limit {
+        inner["limit"] = json!(limit);
+    }
+    if let Some(depth) = options.max_depth {
+        let key = crate::web_search::pick_mcp_arg_key(
+            &tools,
+            &invocation,
+            &["max_depth", "maxDepth"],
+            if is_fc { "maxDepth" } else { "max_depth" },
+        );
+        inner[key] = json!(depth);
+    }
+    if !options.include_paths.is_empty() {
+        let key = crate::web_search::pick_mcp_arg_key(
+            &tools,
+            &invocation,
+            &["include_paths", "includePaths"],
+            if is_fc {
+                "includePaths"
+            } else {
+                "include_paths"
+            },
+        );
+        inner[key] = json!(options.include_paths);
+    }
+    if !options.exclude_paths.is_empty() {
+        let key = crate::web_search::pick_mcp_arg_key(
+            &tools,
+            &invocation,
+            &["exclude_paths", "excludePaths"],
+            if is_fc {
+                "excludePaths"
+            } else {
+                "exclude_paths"
+            },
+        );
+        inner[key] = json!(options.exclude_paths);
+    }
+    let (rpc_tool, args) = invocation.wrap_args(inner);
+    match mcp.call(&server, rpc_tool, &args, cancellation, deadline) {
+        Ok(val) => crate::web::parse_mcp_crawl_result(&val, &backend_label, Some(url), None),
+        Err(err) => crate::web::WebCrawlResult {
+            ok: false,
+            backend: backend_label,
+            url: Some(url.to_owned()),
+            error: Some(err.to_string()),
+            ..Default::default()
+        },
+    }
 }
 
 fn praxis_backend_search(
@@ -1718,6 +2325,7 @@ struct PreparedWebSearch {
     query: String,
     limit: usize,
     mode: crate::config::WebMode,
+    prefer_hint: Option<String>,
 }
 
 enum WebSearchUpdate {
@@ -1751,17 +2359,19 @@ fn prepare_web_search(
         let _ = history.event("web_search_failed", &json!(event));
         return Err(Box::new(event));
     }
-    let mode = match backend_override
+    let (mode, prefer_hint) = match backend_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase)
         .as_deref()
     {
-        Some("mcp") | Some("magpie") => crate::config::WebMode::Mcp,
-        Some("praxis") => crate::config::WebMode::Praxis,
-        Some("hosted") => crate::config::WebMode::Hosted,
-        Some("off") => crate::config::WebMode::Off,
-        Some("auto") | None => config.web.mode,
+        Some("mcp") | Some("magpie") => (crate::config::WebMode::Mcp, None),
+        Some("crw") => (crate::config::WebMode::Mcp, Some("crw".to_owned())),
+        Some("firecrawl") => (crate::config::WebMode::Mcp, Some("firecrawl".to_owned())),
+        Some("praxis") => (crate::config::WebMode::Praxis, None),
+        Some("hosted") => (crate::config::WebMode::Hosted, None),
+        Some("off") => (crate::config::WebMode::Off, None),
+        Some("auto") | None => (config.web.mode, None),
         Some(other) => {
             let event = crate::web_search::WebSearchEvent {
                 session_id,
@@ -1810,6 +2420,7 @@ fn prepare_web_search(
         query: trimmed.to_owned(),
         limit,
         mode,
+        prefer_hint,
     })
 }
 
@@ -1828,18 +2439,26 @@ fn execute_web_search(
         query,
         limit,
         mode,
+        prefer_hint,
     } = prepared;
     let mcp_tool = if matches!(
         mode,
         crate::config::WebMode::Auto | crate::config::WebMode::Mcp
     ) {
-        find_mcp_search_tool(mcp, web.mcp_server.as_deref(), cancellation, deadline)
+        find_mcp_tool(
+            mcp,
+            web.mcp_server.as_deref(),
+            prefer_hint.as_deref(),
+            crate::web_search::is_mcp_search_tool,
+            cancellation,
+            deadline,
+        )
     } else {
         None
     };
     let mcp_label = mcp_tool
         .as_ref()
-        .map(|(server, inv)| (server.as_str(), inv.tool_label()));
+        .map(|(server, inv, _)| (server.as_str(), inv.tool_label()));
     let mcp_pair = mcp_label.as_ref().map(|(s, t)| (*s, t.as_str()));
     let selected = crate::web_search::select_backend(
         mode,
@@ -1862,29 +2481,28 @@ fn execute_web_search(
         crate::web_search::SearchCapability::Mcp { server, tool } => {
             let invocation = mcp_tool
                 .as_ref()
-                .map(|(_, inv)| inv.clone())
-                .unwrap_or(crate::web_search::McpSearchInvocation::Direct { tool });
+                .map(|(_, inv, _)| inv.clone())
+                .unwrap_or(crate::web_search::McpToolInvocation::Direct { tool });
             event.backend = invocation.backend_label(&server);
             let _ = tx.send(WebSearchUpdate::Call(event.clone()));
             let (rpc_tool, args) = invocation.call_args(&query, limit);
             match mcp.call(&server, rpc_tool, &args, cancellation, deadline) {
-                Ok(val) if val["isError"] == true => {
-                    let msg = val["content"]
-                        .as_array()
-                        .and_then(|arr| arr.first())
-                        .and_then(|item| item["text"].as_str())
-                        .unwrap_or("MCP web search returned isError=true");
-                    event.error = Some(msg.to_owned());
-                }
                 Ok(val) => {
-                    let (results, citations) = crate::web_search::parse_search_results(
+                    if let Some(msg) = crate::web_search::mcp_error_message(
                         &val,
-                        &event.backend,
-                        &query,
-                        limit,
-                    );
-                    event.results = results;
-                    event.citations = citations;
+                        "MCP web search returned isError=true",
+                    ) {
+                        event.error = Some(msg);
+                    } else {
+                        let (results, citations) = crate::web_search::parse_search_results(
+                            &val,
+                            &event.backend,
+                            &query,
+                            limit,
+                        );
+                        event.results = results;
+                        event.citations = citations;
+                    }
                 }
                 Err(err) => event.error = Some(err.to_string()),
             }
@@ -1984,6 +2602,44 @@ fn store_scrape(
     }
     scraped.result.truncated = truncated;
     Ok(serde_json::to_value(scraped.result)?)
+}
+
+fn store_crawl(
+    history: &History,
+    mut crawl: crate::web::WebCrawlResult,
+    budget: usize,
+) -> Result<Value> {
+    if crawl.ok {
+        let full = serde_json::to_string(&crawl)?;
+        if !crawl.pages.is_empty() || full.len() > budget {
+            let (output_id, _, ()) = history.archive("json", |mut file| {
+                file.write_all(full.as_bytes())?;
+                Ok(())
+            })?;
+            crawl.output_id = Some(output_id);
+        }
+        let mut truncated = crawl.truncated;
+        for page in &mut crawl.pages {
+            if let Some(md) = page.markdown.as_deref() {
+                let (slice, cut) = crate::web::truncate_utf8(md, budget);
+                if cut {
+                    page.markdown = Some(slice.to_owned());
+                    page.truncated = true;
+                    truncated = true;
+                }
+            }
+            if let Some(html) = page.html.as_deref() {
+                let (slice, cut) = crate::web::truncate_utf8(html, budget);
+                if cut {
+                    page.html = Some(slice.to_owned());
+                    page.truncated = true;
+                    truncated = true;
+                }
+            }
+        }
+        crawl.truncated = truncated;
+    }
+    Ok(serde_json::to_value(crawl)?)
 }
 fn stored_session(history: &History) -> Result<SessionConfig> {
     Ok(serde_json::from_str(&history.stored_config()?)?)

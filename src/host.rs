@@ -615,6 +615,24 @@ pub(crate) enum Request {
         #[serde(default)]
         backend: Option<String>,
     },
+    /// Start or poll a remote crawl job via MCP (CRW/Firecrawl passthrough).
+    #[serde(rename = "web.crawl")]
+    WebCrawl {
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        job_id: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        max_depth: Option<usize>,
+        #[serde(default)]
+        include_paths: Vec<String>,
+        #[serde(default)]
+        exclude_paths: Vec<String>,
+        #[serde(default)]
+        backend: Option<String>,
+    },
     /// Unified web search via MCP/Magpie or configured Praxis fallback backend.
     #[serde(rename = "web.search")]
     WebSearch {
@@ -923,6 +941,22 @@ pub enum Web {
         search: Option<String>,
         #[arg(long)]
         limit: Option<usize>,
+        #[arg(long = "include-path")]
+        include_paths: Vec<String>,
+        #[arg(long = "exclude-path")]
+        exclude_paths: Vec<String>,
+        #[arg(long)]
+        backend: Option<String>,
+    },
+    /// Start or poll a crawl job via MCP (CRW/Firecrawl passthrough)
+    Crawl {
+        url: Option<String>,
+        #[arg(long)]
+        job_id: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        max_depth: Option<usize>,
         #[arg(long = "include-path")]
         include_paths: Vec<String>,
         #[arg(long = "exclude-path")]
@@ -1349,6 +1383,23 @@ fn to_request(action: Action) -> Result<Request> {
             exclude_paths,
             backend,
         },
+        Action::Web(Web::Crawl {
+            url,
+            job_id,
+            limit,
+            max_depth,
+            include_paths,
+            exclude_paths,
+            backend,
+        }) => Request::WebCrawl {
+            url,
+            job_id,
+            limit,
+            max_depth,
+            include_paths,
+            exclude_paths,
+            backend,
+        },
         Action::Web(Web::Search {
             query,
             limit,
@@ -1651,6 +1702,79 @@ mod tests {
                 assert_eq!(include_paths, vec!["/docs", "/api"]);
                 assert_eq!(exclude_paths, vec!["/docs/old"]);
                 assert_eq!(backend.as_deref(), Some("local"));
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn host_web_crawl_cli_parses_options() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(subcommand)]
+            action: super::Action,
+        }
+
+        let start = Wrapper::try_parse_from([
+            "host",
+            "web",
+            "crawl",
+            "https://example.com/docs",
+            "--limit",
+            "10",
+            "--max-depth",
+            "2",
+            "--include-path",
+            "/docs",
+            "--exclude-path",
+            "/docs/old",
+            "--backend",
+            "crw",
+        ])
+        .unwrap();
+        match super::to_request(start.action).unwrap() {
+            super::Request::WebCrawl {
+                url,
+                job_id,
+                limit,
+                max_depth,
+                include_paths,
+                exclude_paths,
+                backend,
+            } => {
+                assert_eq!(url.as_deref(), Some("https://example.com/docs"));
+                assert_eq!(job_id, None);
+                assert_eq!(limit, Some(10));
+                assert_eq!(max_depth, Some(2));
+                assert_eq!(include_paths, vec!["/docs"]);
+                assert_eq!(exclude_paths, vec!["/docs/old"]);
+                assert_eq!(backend.as_deref(), Some("crw"));
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+
+        let poll = Wrapper::try_parse_from([
+            "host",
+            "web",
+            "crawl",
+            "--job-id",
+            "job-42",
+            "--backend",
+            "firecrawl",
+        ])
+        .unwrap();
+        match super::to_request(poll.action).unwrap() {
+            super::Request::WebCrawl {
+                url,
+                job_id,
+                backend,
+                ..
+            } => {
+                assert_eq!(url, None);
+                assert_eq!(job_id.as_deref(), Some("job-42"));
+                assert_eq!(backend.as_deref(), Some("firecrawl"));
             }
             other => panic!("unexpected request: {other:?}"),
         }

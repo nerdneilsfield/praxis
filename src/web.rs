@@ -120,6 +120,50 @@ pub struct WebMapResult {
     pub error: Option<String>,
 }
 
+/// Options for `web.crawl` (MCP passthrough).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WebCrawlOptions {
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub job_id: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub max_depth: Option<usize>,
+    #[serde(default)]
+    pub include_paths: Vec<String>,
+    #[serde(default)]
+    pub exclude_paths: Vec<String>,
+    #[serde(default)]
+    pub backend: Option<String>,
+}
+
+/// Unified result returned by `web.crawl`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WebCrawlResult {
+    pub ok: bool,
+    pub backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<WebScrapeResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_id: Option<String>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Default Praxis User-Agent containing a browser-compatible prefix and product version.
 pub fn default_user_agent() -> &'static str {
     concat!(
@@ -176,11 +220,598 @@ pub fn error_excerpt(body: &str, max_chars: usize) -> String {
     out
 }
 
+/// Truncates `text` to at most `max_bytes` on a UTF-8 char boundary.
+#[cfg(feature = "local")]
+pub(crate) fn truncate_utf8(text: &str, max_bytes: usize) -> (&str, bool) {
+    if text.len() <= max_bytes {
+        return (text, false);
+    }
+    let mut end = max_bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&text[..end], true)
+}
+
+struct RequestedFormats {
+    markdown: bool,
+    html: bool,
+    links: bool,
+}
+
+fn parse_formats(formats: &[String]) -> std::result::Result<RequestedFormats, String> {
+    if formats.is_empty() {
+        return Ok(RequestedFormats {
+            markdown: true,
+            html: false,
+            links: false,
+        });
+    }
+    let mut req = RequestedFormats {
+        markdown: false,
+        html: false,
+        links: false,
+    };
+    for raw in formats {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "markdown" => req.markdown = true,
+            "html" => req.html = true,
+            "links" => req.links = true,
+            other => {
+                return Err(format!(
+                    "unknown scrape format `{other}` (expected markdown, html, or links)"
+                ));
+            }
+        }
+    }
+    Ok(req)
+}
+
+fn normalize_map_url(raw: &str) -> Option<url::Url> {
+    let mut parsed = url::Url::parse(raw.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    parsed.set_fragment(None);
+    let trimmed_path = parsed.path().trim_end_matches('/');
+    if trimmed_path.is_empty() {
+        parsed.set_path("/");
+    } else if trimmed_path.len() != parsed.path().len() {
+        let owned = trimmed_path.to_owned();
+        parsed.set_path(&owned);
+    }
+    if parsed.query().is_some() {
+        let mut pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        pairs.sort();
+        pairs.dedup();
+        if pairs.is_empty() {
+            parsed.set_query(None);
+        } else {
+            parsed
+                .query_pairs_mut()
+                .clear()
+                .extend_pairs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        }
+    }
+    Some(parsed)
+}
+
+fn normalize_path_prefixes(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let with_slash = if trimmed.starts_with('/') {
+            trimmed.to_owned()
+        } else {
+            format!("/{trimmed}")
+        };
+        let norm = with_slash.trim_end_matches('/');
+        let norm = if norm.is_empty() { "/" } else { norm };
+        if !out.iter().any(|existing: &String| existing == norm) {
+            out.push(norm.to_owned());
+        }
+    }
+    out
+}
+
+fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    if prefix == "/" {
+        return path.starts_with('/');
+    }
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn matches_search(entry: &WebMapEntry, tokens: &[String]) -> bool {
+    if tokens.is_empty() {
+        return true;
+    }
+    let url_l = entry.url.to_lowercase();
+    let title_l = entry.title.as_deref().map(str::to_lowercase);
+    let desc_l = entry.description.as_deref().map(str::to_lowercase);
+    tokens.iter().all(|tok| {
+        url_l.contains(tok.as_str())
+            || title_l.as_deref().is_some_and(|t| t.contains(tok.as_str()))
+            || desc_l.as_deref().is_some_and(|d| d.contains(tok.as_str()))
+    })
+}
+
+fn filter_map_entries(
+    entries: Vec<(String, WebMapEntry)>,
+    options: &WebMapOptions,
+) -> (Vec<WebMapEntry>, bool) {
+    let include_paths = normalize_path_prefixes(&options.include_paths);
+    let exclude_paths = normalize_path_prefixes(&options.exclude_paths);
+    let tokens: Vec<String> = options
+        .search
+        .as_deref()
+        .map(|s| s.split_whitespace().map(str::to_lowercase).collect())
+        .unwrap_or_default();
+
+    let mut links: Vec<WebMapEntry> = entries
+        .into_iter()
+        .filter(|(path, _)| {
+            (include_paths.is_empty() || include_paths.iter().any(|p| path_matches_prefix(path, p)))
+                && !exclude_paths.iter().any(|p| path_matches_prefix(path, p))
+        })
+        .filter(|(_, entry)| matches_search(entry, &tokens))
+        .map(|(_, entry)| entry)
+        .collect();
+
+    let limit = options.limit.clamp(1, 500);
+    let over_limit = links.len() > limit;
+    links.truncate(limit);
+    (links, over_limit)
+}
+
+fn non_empty_str(val: &serde_json::Value) -> Option<String> {
+    val.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn looks_like_mcp_envelope(raw: &serde_json::Value) -> bool {
+    raw.is_object()
+        && (raw.get("content").is_some()
+            || raw.get("structuredContent").is_some()
+            || raw.get("isError").is_some())
+}
+
+fn parse_mcp_links(arr: &[serde_json::Value]) -> Vec<WebLink> {
+    let mut links: Vec<WebLink> = Vec::new();
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for item in arr {
+        let (raw_url, text, title) = if let Some(u) = item.as_str() {
+            (Some(u.trim()), None, None)
+        } else if let Some(obj) = item.as_object() {
+            let u = obj
+                .get("url")
+                .or_else(|| obj.get("href"))
+                .or_else(|| obj.get("link"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim);
+            let text = obj.get("text").and_then(non_empty_str);
+            let title = obj.get("title").and_then(non_empty_str);
+            (u, text, title)
+        } else {
+            (None, None, None)
+        };
+        let Some(url) = raw_url.filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+        else {
+            continue;
+        };
+        if let Some(&idx) = seen.get(url) {
+            if links[idx].text.is_none() {
+                links[idx].text = text;
+            }
+            if links[idx].title.is_none() {
+                links[idx].title = title;
+            }
+        } else {
+            seen.insert(url.to_owned(), links.len());
+            links.push(WebLink {
+                url: url.to_owned(),
+                text,
+                title,
+            });
+        }
+    }
+    links
+}
+
+/// Normalizes a CRW/Firecrawl MCP `scrape` result into the unified [`WebScrapeResult`].
+pub fn parse_mcp_scrape_result(
+    raw: &serde_json::Value,
+    backend: &str,
+    requested_url: &str,
+    options: &WebScrapeOptions,
+) -> WebScrapeResult {
+    if let Some(error) =
+        crate::web_search::mcp_error_message(raw, "MCP web scrape returned isError=true")
+    {
+        return WebScrapeResult {
+            ok: false,
+            backend: backend.to_owned(),
+            url: requested_url.to_owned(),
+            error: Some(error),
+            ..Default::default()
+        };
+    }
+
+    let formats = match parse_formats(&options.formats) {
+        Ok(f) => f,
+        Err(error) => {
+            return WebScrapeResult {
+                ok: false,
+                backend: backend.to_owned(),
+                url: requested_url.to_owned(),
+                error: Some(error),
+                ..Default::default()
+            };
+        }
+    };
+
+    let json_root = crate::web_search::extract_mcp_json(raw)
+        .or_else(|| (!looks_like_mcp_envelope(raw) && raw.is_object()).then(|| raw.clone()));
+
+    let Some(root) = json_root else {
+        let text = crate::web_search::extract_mcp_text(raw);
+        let markdown = formats.markdown.then_some(text).flatten();
+        return WebScrapeResult {
+            ok: true,
+            backend: backend.to_owned(),
+            url: requested_url.to_owned(),
+            final_url: requested_url.to_owned(),
+            status: 200,
+            content_type: if markdown.is_some() {
+                "text/markdown".into()
+            } else {
+                String::new()
+            },
+            markdown,
+            ..Default::default()
+        };
+    };
+
+    let obj = root.get("data").filter(|d| d.is_object()).unwrap_or(&root);
+
+    if obj["success"] == false || root["success"] == false {
+        let error = non_empty_str(&obj["error"])
+            .or_else(|| non_empty_str(&root["error"]))
+            .unwrap_or_else(|| "MCP web scrape reported success=false".into());
+        return WebScrapeResult {
+            ok: false,
+            backend: backend.to_owned(),
+            url: requested_url.to_owned(),
+            error: Some(error),
+            ..Default::default()
+        };
+    }
+
+    let meta = obj.get("metadata").filter(|m| m.is_object());
+    let final_url = non_empty_str(&obj["final_url"])
+        .or_else(|| non_empty_str(&obj["finalUrl"]))
+        .or_else(|| non_empty_str(&obj["url"]))
+        .or_else(|| meta.and_then(|m| non_empty_str(&m["sourceURL"])))
+        .or_else(|| meta.and_then(|m| non_empty_str(&m["sourceUrl"])))
+        .or_else(|| meta.and_then(|m| non_empty_str(&m["url"])))
+        .unwrap_or_else(|| requested_url.to_owned());
+    let status = obj["status"]
+        .as_u64()
+        .or_else(|| obj["statusCode"].as_u64())
+        .or_else(|| meta.and_then(|m| m["statusCode"].as_u64()))
+        .or_else(|| meta.and_then(|m| m["status"].as_u64()))
+        .and_then(|code| u16::try_from(code).ok())
+        .unwrap_or(200);
+    let markdown = if formats.markdown {
+        obj["markdown"]
+            .as_str()
+            .or_else(|| obj["content"].as_str())
+            .or_else(|| obj["text"].as_str())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    let html = if formats.html {
+        obj["html"]
+            .as_str()
+            .or_else(|| obj["rawHtml"].as_str())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    let links = if formats.links {
+        obj.get("links")
+            .and_then(serde_json::Value::as_array)
+            .or_else(|| obj.get("urls").and_then(serde_json::Value::as_array))
+            .map(|arr| parse_mcp_links(arr))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let content_type = non_empty_str(&obj["content_type"])
+        .or_else(|| non_empty_str(&obj["contentType"]))
+        .or_else(|| meta.and_then(|m| non_empty_str(&m["contentType"])))
+        .or_else(|| meta.and_then(|m| non_empty_str(&m["content_type"])))
+        .unwrap_or_else(|| {
+            if markdown.is_some() {
+                "text/markdown".into()
+            } else if html.is_some() {
+                "text/html".into()
+            } else {
+                String::new()
+            }
+        });
+    let title =
+        non_empty_str(&obj["title"]).or_else(|| meta.and_then(|m| non_empty_str(&m["title"])));
+    let description = non_empty_str(&obj["description"])
+        .or_else(|| meta.and_then(|m| non_empty_str(&m["description"])));
+    let canonical = non_empty_str(&obj["canonical"])
+        .or_else(|| meta.and_then(|m| non_empty_str(&m["canonical"])));
+    let language = non_empty_str(&obj["language"])
+        .or_else(|| meta.and_then(|m| non_empty_str(&m["language"])));
+
+    WebScrapeResult {
+        ok: true,
+        backend: backend.to_owned(),
+        url: requested_url.to_owned(),
+        final_url,
+        status,
+        content_type,
+        title,
+        description,
+        canonical,
+        language,
+        markdown,
+        html,
+        links,
+        output_id: None,
+        truncated: false,
+        error: None,
+    }
+}
+
+/// Normalizes a CRW/Firecrawl MCP `map` result into the unified [`WebMapResult`].
+pub fn parse_mcp_map_result(
+    raw: &serde_json::Value,
+    backend: &str,
+    requested_url: &str,
+    options: &WebMapOptions,
+) -> WebMapResult {
+    if let Some(error) =
+        crate::web_search::mcp_error_message(raw, "MCP web map returned isError=true")
+    {
+        return WebMapResult {
+            ok: false,
+            backend: backend.to_owned(),
+            url: requested_url.to_owned(),
+            error: Some(error),
+            ..Default::default()
+        };
+    }
+
+    let root = crate::web_search::extract_mcp_json(raw).unwrap_or_else(|| raw.clone());
+    if root["success"] == false {
+        let error = non_empty_str(&root["error"])
+            .unwrap_or_else(|| "MCP web map reported success=false".into());
+        return WebMapResult {
+            ok: false,
+            backend: backend.to_owned(),
+            url: requested_url.to_owned(),
+            error: Some(error),
+            ..Default::default()
+        };
+    }
+
+    let final_url = non_empty_str(&root["final_url"])
+        .or_else(|| non_empty_str(&root["finalUrl"]))
+        .or_else(|| non_empty_str(&root["url"]))
+        .unwrap_or_else(|| requested_url.to_owned());
+    let status = root["status"]
+        .as_u64()
+        .or_else(|| root["statusCode"].as_u64())
+        .and_then(|code| u16::try_from(code).ok())
+        .unwrap_or(200);
+
+    let candidates = root
+        .get("links")
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| root.get("urls").and_then(serde_json::Value::as_array))
+        .or_else(|| root.get("data").and_then(serde_json::Value::as_array))
+        .or_else(|| {
+            root.pointer("/data/links")
+                .and_then(serde_json::Value::as_array)
+        })
+        .or_else(|| {
+            root.pointer("/data/urls")
+                .and_then(serde_json::Value::as_array)
+        })
+        .or_else(|| root.as_array());
+
+    let mut entries: Vec<(String, WebMapEntry)> = Vec::new();
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for item in candidates.into_iter().flatten() {
+        let (raw_url, title, description, source) = if let Some(u) = item.as_str() {
+            (Some(u), None, None, "mcp".to_owned())
+        } else if let Some(obj) = item.as_object() {
+            let u = obj
+                .get("url")
+                .or_else(|| obj.get("href"))
+                .or_else(|| obj.get("link"))
+                .and_then(serde_json::Value::as_str);
+            let title = obj
+                .get("title")
+                .and_then(non_empty_str)
+                .or_else(|| obj.get("text").and_then(non_empty_str));
+            let description = obj.get("description").and_then(non_empty_str);
+            let source = obj
+                .get("source")
+                .and_then(non_empty_str)
+                .unwrap_or_else(|| "mcp".into());
+            (u, title, description, source)
+        } else {
+            continue;
+        };
+        let Some(raw_url) = raw_url else {
+            continue;
+        };
+        let Some(norm) = normalize_map_url(raw_url) else {
+            continue;
+        };
+        let key = norm.to_string();
+        if let Some(&idx) = seen.get(&key) {
+            if entries[idx].1.title.is_none() {
+                entries[idx].1.title = title;
+            }
+            if entries[idx].1.description.is_none() {
+                entries[idx].1.description = description;
+            }
+        } else {
+            seen.insert(key.clone(), entries.len());
+            entries.push((
+                norm.path().to_owned(),
+                WebMapEntry {
+                    url: key,
+                    title,
+                    description,
+                    source,
+                },
+            ));
+        }
+    }
+
+    let (links, truncated) = filter_map_entries(entries, options);
+    WebMapResult {
+        ok: true,
+        backend: backend.to_owned(),
+        url: requested_url.to_owned(),
+        final_url,
+        status,
+        links,
+        truncated,
+        error: None,
+    }
+}
+
+/// Normalizes a CRW/Firecrawl MCP `crawl` or `crawl_status` result into [`WebCrawlResult`].
+pub fn parse_mcp_crawl_result(
+    raw: &serde_json::Value,
+    backend: &str,
+    requested_url: Option<&str>,
+    requested_job_id: Option<&str>,
+) -> WebCrawlResult {
+    if let Some(error) =
+        crate::web_search::mcp_error_message(raw, "MCP web crawl returned isError=true")
+    {
+        return WebCrawlResult {
+            ok: false,
+            backend: backend.to_owned(),
+            url: requested_url.map(str::to_owned),
+            job_id: requested_job_id.map(str::to_owned),
+            error: Some(error),
+            ..Default::default()
+        };
+    }
+
+    let root = crate::web_search::extract_mcp_json(raw).unwrap_or_else(|| raw.clone());
+    let obj = root.get("data").filter(|d| d.is_object()).unwrap_or(&root);
+
+    let job_id = non_empty_str(&obj["job_id"])
+        .or_else(|| non_empty_str(&obj["jobId"]))
+        .or_else(|| non_empty_str(&obj["id"]))
+        .or_else(|| non_empty_str(&root["job_id"]))
+        .or_else(|| non_empty_str(&root["jobId"]))
+        .or_else(|| non_empty_str(&root["id"]))
+        .or_else(|| requested_job_id.map(str::to_owned));
+    let status = non_empty_str(&obj["status"])
+        .or_else(|| non_empty_str(&obj["state"]))
+        .or_else(|| non_empty_str(&root["status"]))
+        .or_else(|| non_empty_str(&root["state"]));
+    let total = obj["total"]
+        .as_u64()
+        .or_else(|| root["total"].as_u64())
+        .and_then(|n| usize::try_from(n).ok());
+    let completed = obj["completed"]
+        .as_u64()
+        .or_else(|| root["completed"].as_u64())
+        .and_then(|n| usize::try_from(n).ok());
+    let url = non_empty_str(&obj["url"])
+        .or_else(|| non_empty_str(&root["url"]))
+        .or_else(|| requested_url.map(str::to_owned));
+
+    let raw_pages = obj
+        .get("pages")
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| obj.get("results").and_then(serde_json::Value::as_array))
+        .or_else(|| obj.get("data").and_then(serde_json::Value::as_array))
+        .or_else(|| root.get("pages").and_then(serde_json::Value::as_array))
+        .or_else(|| root.get("results").and_then(serde_json::Value::as_array))
+        .or_else(|| root.get("data").and_then(serde_json::Value::as_array));
+
+    if (obj["success"] == false || root["success"] == false)
+        && job_id.is_none()
+        && raw_pages.is_none()
+    {
+        let error = non_empty_str(&obj["error"])
+            .or_else(|| non_empty_str(&root["error"]))
+            .unwrap_or_else(|| "MCP web crawl reported success=false".into());
+        return WebCrawlResult {
+            ok: false,
+            backend: backend.to_owned(),
+            url,
+            job_id,
+            status,
+            error: Some(error),
+            ..Default::default()
+        };
+    }
+
+    let page_opts = WebScrapeOptions {
+        formats: vec!["markdown".into(), "links".into()],
+        ..Default::default()
+    };
+    let pages: Vec<WebScrapeResult> = raw_pages
+        .into_iter()
+        .flatten()
+        .map(|item| {
+            let item_url = non_empty_str(&item["url"])
+                .or_else(|| item.pointer("/metadata/sourceURL").and_then(non_empty_str))
+                .or_else(|| url.clone())
+                .unwrap_or_default();
+            parse_mcp_scrape_result(item, backend, &item_url, &page_opts)
+        })
+        .collect();
+
+    WebCrawlResult {
+        ok: true,
+        backend: backend.to_owned(),
+        url,
+        job_id,
+        status,
+        total,
+        completed,
+        pages,
+        output_id: None,
+        truncated: false,
+        error: None,
+    }
+}
+
 #[cfg(feature = "local")]
 mod local {
     use super::{
-        ACCEPT_LANGUAGE, PAGE_ACCEPT, WebLink, WebMapEntry, WebMapOptions, WebMapResult,
-        WebScrapeOptions, WebScrapeResult, effective_user_agent, error_excerpt,
+        ACCEPT_LANGUAGE, PAGE_ACCEPT, RequestedFormats, WebLink, WebMapEntry, WebMapOptions,
+        WebMapResult, WebScrapeOptions, WebScrapeResult, effective_user_agent, error_excerpt,
+        filter_map_entries, normalize_map_url, parse_formats,
     };
     use crate::{Result, cancel::Cancellation, config::Web};
     use std::collections::HashMap;
@@ -227,18 +858,6 @@ mod local {
                 cut: false,
             }
         }
-    }
-
-    /// Truncates `text` to at most `max_bytes` on a UTF-8 char boundary.
-    pub(crate) fn truncate_utf8(text: &str, max_bytes: usize) -> (&str, bool) {
-        if text.len() <= max_bytes {
-            return (text, false);
-        }
-        let mut end = max_bytes;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        (&text[..end], true)
     }
 
     fn is_html_content_type(content_type: &str) -> bool {
@@ -894,42 +1513,6 @@ mod local {
         }
     }
 
-    pub(super) struct RequestedFormats {
-        markdown: bool,
-        html: bool,
-        links: bool,
-    }
-
-    pub(super) fn parse_formats(
-        formats: &[String],
-    ) -> std::result::Result<RequestedFormats, String> {
-        if formats.is_empty() {
-            return Ok(RequestedFormats {
-                markdown: true,
-                html: false,
-                links: false,
-            });
-        }
-        let mut req = RequestedFormats {
-            markdown: false,
-            html: false,
-            links: false,
-        };
-        for raw in formats {
-            match raw.trim().to_ascii_lowercase().as_str() {
-                "markdown" => req.markdown = true,
-                "html" => req.html = true,
-                "links" => req.links = true,
-                other => {
-                    return Err(format!(
-                        "unknown scrape format `{other}` (expected markdown, html, or links)"
-                    ));
-                }
-            }
-        }
-        Ok(req)
-    }
-
     fn html_to_markdown(
         html: &str,
         only_main_content: bool,
@@ -1152,83 +1735,6 @@ mod local {
         }
     }
 
-    pub(super) fn normalize_map_url(raw: &str) -> Option<url::Url> {
-        let mut parsed = url::Url::parse(raw).ok()?;
-        if !matches!(parsed.scheme(), "http" | "https") {
-            return None;
-        }
-        parsed.set_fragment(None);
-        let trimmed_path = parsed.path().trim_end_matches('/');
-        if trimmed_path.is_empty() {
-            parsed.set_path("/");
-        } else if trimmed_path.len() != parsed.path().len() {
-            let owned = trimmed_path.to_owned();
-            parsed.set_path(&owned);
-        }
-        if parsed.query().is_some() {
-            let mut pairs: Vec<(String, String)> = parsed
-                .query_pairs()
-                .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                .collect();
-            pairs.sort();
-            pairs.dedup();
-            if pairs.is_empty() {
-                parsed.set_query(None);
-            } else {
-                parsed
-                    .query_pairs_mut()
-                    .clear()
-                    .extend_pairs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-            }
-        }
-        Some(parsed)
-    }
-
-    fn normalize_path_prefixes(raw: &[String]) -> Vec<String> {
-        let mut out = Vec::new();
-        for item in raw {
-            let trimmed = item.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let with_slash = if trimmed.starts_with('/') {
-                trimmed.to_owned()
-            } else {
-                format!("/{trimmed}")
-            };
-            let norm = with_slash.trim_end_matches('/');
-            let norm = if norm.is_empty() { "/" } else { norm };
-            if !out.iter().any(|existing: &String| existing == norm) {
-                out.push(norm.to_owned());
-            }
-        }
-        out
-    }
-
-    fn path_matches_prefix(path: &str, prefix: &str) -> bool {
-        if prefix == "/" {
-            return path.starts_with('/');
-        }
-        path == prefix
-            || path
-                .strip_prefix(prefix)
-                .is_some_and(|rest| rest.starts_with('/'))
-    }
-
-    fn matches_search(entry: &WebMapEntry, tokens: &[String]) -> bool {
-        if tokens.is_empty() {
-            return true;
-        }
-        let url_l = entry.url.to_lowercase();
-        let title_l = entry.title.as_deref().map(str::to_lowercase);
-        let desc_l = entry.description.as_deref().map(str::to_lowercase);
-        tokens.iter().all(|tok| {
-            url_l.contains(tok.as_str())
-                || title_l.as_deref().is_some_and(|t| t.contains(tok.as_str()))
-                || desc_l.as_deref().is_some_and(|d| d.contains(tok.as_str()))
-        })
-    }
-
     /// Maps a scraped page into normalized, deduplicated, filtered same-origin URL entries.
     pub(super) fn map_scraped_page(scraped: ScrapedPage, options: &WebMapOptions) -> WebMapResult {
         if !scraped.result.ok {
@@ -1307,28 +1813,7 @@ mod local {
             push_candidate(&link.url, title, description, "link");
         }
 
-        let include_paths = normalize_path_prefixes(&options.include_paths);
-        let exclude_paths = normalize_path_prefixes(&options.exclude_paths);
-        let tokens: Vec<String> = options
-            .search
-            .as_deref()
-            .map(|s| s.split_whitespace().map(str::to_lowercase).collect())
-            .unwrap_or_default();
-
-        let mut links: Vec<WebMapEntry> = entries
-            .into_iter()
-            .filter(|(path, _)| {
-                (include_paths.is_empty()
-                    || include_paths.iter().any(|p| path_matches_prefix(path, p)))
-                    && !exclude_paths.iter().any(|p| path_matches_prefix(path, p))
-            })
-            .filter(|(_, entry)| matches_search(entry, &tokens))
-            .map(|(_, entry)| entry)
-            .collect();
-
-        let limit = options.limit.clamp(1, 500);
-        let over_limit = links.len() > limit;
-        links.truncate(limit);
+        let (links, over_limit) = filter_map_entries(entries, options);
 
         WebMapResult {
             ok: true,
@@ -1509,7 +1994,7 @@ pub(crate) use local::extract_links;
 #[cfg(feature = "local")]
 pub use local::{FetchedPage, apply_profile};
 #[cfg(feature = "local")]
-pub(crate) use local::{ScrapedPage, fetch_page, map_site, scrape_page, truncate_utf8};
+pub(crate) use local::{ScrapedPage, fetch_page, map_site, scrape_page};
 
 #[cfg(test)]
 mod tests {
@@ -1587,7 +2072,7 @@ mod tests {
             ..Default::default()
         };
         let scraped =
-            local::scrape_fetched_page(page, &local::parse_formats(&opts.formats).unwrap(), &opts);
+            local::scrape_fetched_page(page, &parse_formats(&opts.formats).unwrap(), &opts);
         let r = scraped.result;
         assert!(r.ok);
         assert_eq!(r.backend, "local");
@@ -1654,8 +2139,7 @@ mod tests {
             ..Default::default()
         };
         let r =
-            local::scrape_fetched_page(page, &local::parse_formats(&opts.formats).unwrap(), &opts)
-                .result;
+            local::scrape_fetched_page(page, &parse_formats(&opts.formats).unwrap(), &opts).result;
         assert!(r.ok);
         assert_eq!(r.title, None);
         assert_eq!(r.description, None);
@@ -1694,11 +2178,10 @@ mod tests {
             exclude_tags: vec!["span".into()],
             ..Default::default()
         };
-        let md =
-            local::scrape_fetched_page(page, &local::parse_formats(&opts.formats).unwrap(), &opts)
-                .result
-                .markdown
-                .unwrap();
+        let md = local::scrape_fetched_page(page, &parse_formats(&opts.formats).unwrap(), &opts)
+            .result
+            .markdown
+            .unwrap();
         assert!(md.contains("Keep"), "{md}");
         assert!(md.contains("Stay"), "{md}");
         assert!(!md.contains("Skip article"), "{md}");
@@ -1719,7 +2202,7 @@ mod tests {
         };
         let r = local::scrape_fetched_page(
             json_page,
-            &local::parse_formats(&json_opts.formats).unwrap(),
+            &parse_formats(&json_opts.formats).unwrap(),
             &json_opts,
         )
         .result;
@@ -1887,5 +2370,173 @@ mod tests {
         );
         assert_eq!(capped.links.len(), 2);
         assert!(capped.truncated);
+    }
+
+    #[test]
+    fn parse_mcp_scrape_handles_firecrawl_crw_plain_text_and_errors() {
+        let fc = serde_json::json!({
+            "structuredContent": {
+                "data": {
+                    "markdown": "# Hello",
+                    "html": "<h1>Hello</h1>",
+                    "links": [
+                        "https://example.com/a",
+                        {"url": "https://example.com/a", "text": "Link A", "title": "Title A"},
+                        "javascript:void(0)"
+                    ],
+                    "metadata": {
+                        "title": "Hello Page",
+                        "description": "Summary",
+                        "sourceURL": "https://example.com/final",
+                        "canonical": "https://example.com/canon",
+                        "language": "en",
+                        "statusCode": 201
+                    }
+                }
+            }
+        });
+        let opts = WebScrapeOptions {
+            formats: vec!["markdown".into(), "html".into(), "links".into()],
+            ..Default::default()
+        };
+        let r = parse_mcp_scrape_result(
+            &fc,
+            "mcp:crw:crw_scrape",
+            "https://example.com/start",
+            &opts,
+        );
+        assert!(r.ok);
+        assert_eq!(r.backend, "mcp:crw:crw_scrape");
+        assert_eq!(r.final_url, "https://example.com/final");
+        assert_eq!(r.status, 201);
+        assert_eq!(r.title.as_deref(), Some("Hello Page"));
+        assert_eq!(r.description.as_deref(), Some("Summary"));
+        assert_eq!(r.canonical.as_deref(), Some("https://example.com/canon"));
+        assert_eq!(r.language.as_deref(), Some("en"));
+        assert_eq!(r.markdown.as_deref(), Some("# Hello"));
+        assert_eq!(r.html.as_deref(), Some("<h1>Hello</h1>"));
+        assert_eq!(r.links.len(), 1);
+        assert_eq!(r.links[0].url, "https://example.com/a");
+        assert_eq!(r.links[0].text.as_deref(), Some("Link A"));
+        assert_eq!(r.links[0].title.as_deref(), Some("Title A"));
+
+        let plain = serde_json::json!({
+            "content": [{"type": "text", "text": "# Plain MD"}]
+        });
+        let pr = parse_mcp_scrape_result(
+            &plain,
+            "mcp:crw:crw_scrape",
+            "https://example.com/plain",
+            &WebScrapeOptions::default(),
+        );
+        assert!(pr.ok);
+        assert_eq!(pr.markdown.as_deref(), Some("# Plain MD"));
+        assert_eq!(pr.content_type, "text/markdown");
+
+        let err = serde_json::json!({
+            "isError": true,
+            "content": [{"type": "text", "text": "blocked by upstream"}]
+        });
+        let er = parse_mcp_scrape_result(
+            &err,
+            "mcp:crw:crw_scrape",
+            "https://example.com/err",
+            &WebScrapeOptions::default(),
+        );
+        assert!(!er.ok);
+        assert_eq!(er.backend, "mcp:crw:crw_scrape");
+        assert_eq!(er.error.as_deref(), Some("blocked by upstream"));
+    }
+
+    #[test]
+    fn parse_mcp_map_normalizes_strings_objects_and_filters() {
+        let raw = serde_json::json!({
+            "content": [{
+                "type": "text",
+                "text": serde_json::json!({
+                    "links": [
+                        "https://example.com/docs/",
+                        {"url": "https://example.com/docs#top", "title": "Docs", "description": "All docs", "source": "sitemap"},
+                        {"url": "https://example.com/docs/old", "title": "Old"},
+                        {"url": "https://example.com/blog/post", "title": "Blog"}
+                    ]
+                }).to_string()
+            }]
+        });
+        let mapped = parse_mcp_map_result(
+            &raw,
+            "mcp:crw:crw_map",
+            "https://example.com/",
+            &WebMapOptions {
+                include_paths: vec!["/docs".into()],
+                exclude_paths: vec!["/docs/old".into()],
+                search: Some("docs".into()),
+                limit: 10,
+                ..Default::default()
+            },
+        );
+        assert!(mapped.ok);
+        assert_eq!(mapped.backend, "mcp:crw:crw_map");
+        assert_eq!(mapped.links.len(), 1);
+        assert_eq!(mapped.links[0].url, "https://example.com/docs");
+        assert_eq!(mapped.links[0].title.as_deref(), Some("Docs"));
+        assert_eq!(mapped.links[0].description.as_deref(), Some("All docs"));
+
+        let err =
+            serde_json::json!({"isError": true, "content": [{"type": "text", "text": "map boom"}]});
+        let em = parse_mcp_map_result(
+            &err,
+            "mcp:crw:crw_map",
+            "https://example.com/",
+            &WebMapOptions::default(),
+        );
+        assert!(!em.ok);
+        assert_eq!(em.error.as_deref(), Some("map boom"));
+    }
+
+    #[test]
+    fn parse_mcp_crawl_handles_start_status_and_error() {
+        let start = serde_json::json!({
+            "content": [{"type": "text", "text": r#"{"id":"job-123","status":"queued"}"#}]
+        });
+        let sr = parse_mcp_crawl_result(
+            &start,
+            "mcp:crw:crw_crawl",
+            Some("https://example.com"),
+            None,
+        );
+        assert!(sr.ok);
+        assert_eq!(sr.job_id.as_deref(), Some("job-123"));
+        assert_eq!(sr.status.as_deref(), Some("queued"));
+        assert_eq!(sr.url.as_deref(), Some("https://example.com"));
+        assert!(sr.pages.is_empty());
+
+        let status = serde_json::json!({
+            "structuredContent": {
+                "job_id": "job-123",
+                "status": "completed",
+                "total": 2,
+                "completed": 2,
+                "data": [
+                    {"url": "https://example.com/a", "markdown": "# A", "metadata": {"title": "Page A"}},
+                    {"url": "https://example.com/b", "markdown": "# B", "metadata": {"title": "Page B"}}
+                ]
+            }
+        });
+        let done =
+            parse_mcp_crawl_result(&status, "mcp:crw:crw_crawl_status", None, Some("job-123"));
+        assert!(done.ok);
+        assert_eq!(done.job_id.as_deref(), Some("job-123"));
+        assert_eq!(done.status.as_deref(), Some("completed"));
+        assert_eq!(done.total, Some(2));
+        assert_eq!(done.completed, Some(2));
+        assert_eq!(done.pages.len(), 2);
+        assert_eq!(done.pages[0].title.as_deref(), Some("Page A"));
+        assert_eq!(done.pages[1].markdown.as_deref(), Some("# B"));
+
+        let err = serde_json::json!({"isError": true, "content": [{"type": "text", "text": "crawl failed"}]});
+        let er = parse_mcp_crawl_result(&err, "mcp:crw:crw_crawl_status", None, Some("job-123"));
+        assert!(!er.ok);
+        assert_eq!(er.error.as_deref(), Some("crawl failed"));
     }
 }

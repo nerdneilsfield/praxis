@@ -874,6 +874,23 @@ class MapResult:
 
 
 @dataclass
+class CrawlResult:
+    """web.crawl 的统一结构化结果（MCP 透传）。error 非空时表示可恢复失败。"""
+
+    ok: bool
+    backend: str
+    url: str | None = None
+    job_id: str | None = None
+    status: str | None = None
+    total: int | None = None
+    completed: int | None = None
+    pages: list[ScrapedPage] = field(default_factory=list)
+    output_id: str | None = None
+    truncated: bool = False
+    error: str | None = None
+
+
+@dataclass
 class SearchResponse:
     """web.search 的统一结构化结果。error 非空时可由模型改选其他 backend。"""
 
@@ -955,6 +972,44 @@ class web:
         )
         links = [_take(MapEntry, item) for item in row.get("links") or []]
         return _take(MapResult, {**row, "links": links})
+
+    @staticmethod
+    async def crawl(
+        url=None,
+        *,
+        job_id=None,
+        limit=None,
+        max_depth=None,
+        include_paths=None,
+        exclude_paths=None,
+        backend=None,
+    ):
+        """通过 MCP（CRW/Firecrawl）发起或查询多页爬取任务。
+
+        传入 url 发起任务，传入 job_id 查询任务状态与结果。失败时不抛致命异常，
+        而是返回带 error 的 CrawlResult。
+        """
+        row = await _call(
+            "web.crawl",
+            url=url,
+            job_id=job_id,
+            limit=limit,
+            max_depth=max_depth,
+            include_paths=list(include_paths) if include_paths is not None else None,
+            exclude_paths=list(exclude_paths) if exclude_paths is not None else None,
+            backend=backend,
+        )
+        pages = [
+            _take(
+                ScrapedPage,
+                {
+                    **item,
+                    "links": [_take(WebLink, link) for link in item.get("links") or []],
+                },
+            )
+            for item in row.get("pages") or []
+        ]
+        return _take(CrawlResult, {**row, "pages": pages})
 
     @staticmethod
     async def search(query, *, limit=5, backend=None):

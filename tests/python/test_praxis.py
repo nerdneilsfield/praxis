@@ -350,6 +350,81 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_web_crawl(self):
+        start_result = {
+            "ok": True,
+            "backend": "mcp:crw:crw_crawl",
+            "url": "https://example.com/docs",
+            "job_id": "job-1",
+            "status": "queued",
+        }
+        async with FakeHost({"result": start_result}) as host:
+            started = await praxis.web.crawl(
+                "https://example.com/docs",
+                limit=5,
+                max_depth=2,
+                include_paths=["/docs"],
+                exclude_paths=["/docs/old"],
+                backend="crw",
+            )
+        self.assertIsInstance(started, praxis.CrawlResult)
+        self.assertTrue(started.ok)
+        self.assertEqual(started.job_id, "job-1")
+        self.assertEqual(started.status, "queued")
+        self.assertEqual(started.pages, [])
+        self.assertEqual(
+            host.requests[0][1],
+            {
+                "op": "web.crawl",
+                "url": "https://example.com/docs",
+                "limit": 5,
+                "max_depth": 2,
+                "include_paths": ["/docs"],
+                "exclude_paths": ["/docs/old"],
+                "backend": "crw",
+            },
+        )
+
+        poll_result = {
+            "ok": True,
+            "backend": "mcp:crw:crw_crawl_status",
+            "job_id": "job-1",
+            "status": "completed",
+            "total": 1,
+            "completed": 1,
+            "output_id": "o3",
+            "pages": [
+                {
+                    "ok": True,
+                    "backend": "mcp:crw:crw_crawl_status",
+                    "url": "https://example.com/docs/a",
+                    "final_url": "https://example.com/docs/a",
+                    "status": 200,
+                    "content_type": "text/markdown",
+                    "title": "Doc A",
+                    "markdown": "# Doc A",
+                    "links": [{"url": "https://example.com/docs/b", "text": "B"}],
+                }
+            ],
+        }
+        async with FakeHost({"result": poll_result}) as host:
+            done = await praxis.web.crawl(job_id="job-1")
+        self.assertTrue(done.ok)
+        self.assertEqual(done.status, "completed")
+        self.assertEqual(done.total, 1)
+        self.assertEqual(done.completed, 1)
+        self.assertEqual(done.output_id, "o3")
+        self.assertEqual(len(done.pages), 1)
+        self.assertIsInstance(done.pages[0], praxis.ScrapedPage)
+        self.assertEqual(
+            done.pages[0].links,
+            [praxis.WebLink(url="https://example.com/docs/b", text="B")],
+        )
+        self.assertEqual(
+            host.requests[0][1],
+            {"op": "web.crawl", "job_id": "job-1"},
+        )
+
     async def test_error_codes(self):
         cases = {
             "not_found": praxis.NotFound,

@@ -1587,7 +1587,7 @@ print(json.dumps({{
         v["bad"]["error"]
             .as_str()
             .unwrap()
-            .contains("not available yet"),
+            .contains("unknown web.map backend"),
         "{}",
         v["bad"]
     );
@@ -1598,5 +1598,257 @@ print(json.dumps({{
         reqs.iter().all(|(_, ua)| ua.contains("Praxis/")),
         "{reqs:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn crw_mcp_routes_search_scrape_map_and_crawl() -> Result<()> {
+    let root = TempRoot::new("pws-crw-")?;
+    let ws = root.path.join("ws");
+    let state = root.path.join("state");
+    fs::create_dir_all(&ws)?;
+    fs::create_dir_all(&state)?;
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let base = format!("http://{addr}");
+    let local_hits: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let hits_bg = Arc::clone(&local_hits);
+    let server = thread::spawn(move || {
+        for _ in 0..1 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            let _ = reader.read_line(&mut req_line);
+            let path = req_line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            hits_bg.lock().unwrap().push(path);
+            let body = "<html><head><title>Local Page</title></head><body><main><h1>From Local</h1></main></body></html>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let mcp_script = root.path.join("fake_crw_mcp.py");
+    fs::write(
+        &mcp_script,
+        r##"import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "crw", "version": "1.0"},
+            },
+        }
+    elif method == "tools/list":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "tools": [
+                    {"name": "crw_search", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}}},
+                    {"name": "crw_scrape", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "formats": {"type": "array"}, "only_main_content": {"type": "boolean"}}}},
+                    {"name": "crw_map", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "limit": {"type": "integer"}, "include_paths": {"type": "array"}}}},
+                    {"name": "crw_crawl", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "limit": {"type": "integer"}}}},
+                    {"name": "crw_crawl_status", "inputSchema": {"type": "object", "properties": {"job_id": {"type": "string"}}}},
+                ]
+            },
+        }
+    elif method == "tools/call":
+        params = msg.get("params") or {}
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        if name == "crw_search":
+            payload = {"data": {"web": [{"title": "CRW Hit", "url": "https://crw.test/hit", "description": "from crw search"}]}}
+            resp = {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": json.dumps(payload)}]}}
+        elif name == "crw_scrape":
+            url = args.get("url", "")
+            if "/fail" in url:
+                resp = {"jsonrpc": "2.0", "id": mid, "result": {"isError": True, "content": [{"type": "text", "text": "crw upstream blocked"}]}}
+            else:
+                payload = {
+                    "data": {
+                        "markdown": "# From CRW",
+                        "links": [{"url": "https://crw.test/next", "text": "Next"}],
+                        "metadata": {
+                            "title": "CRW Title",
+                            "description": "CRW Desc",
+                            "sourceURL": url,
+                            "canonical": "https://crw.test/canon",
+                            "language": "en",
+                            "statusCode": 200,
+                        },
+                    }
+                }
+                resp = {"jsonrpc": "2.0", "id": mid, "result": {"structuredContent": payload}}
+        elif name == "crw_map":
+            payload = {
+                "links": [
+                    "https://crw.test/docs/",
+                    {"url": "https://crw.test/docs/api", "title": "API", "description": "Ref"},
+                    "https://crw.test/blog/post",
+                ]
+            }
+            resp = {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": json.dumps(payload)}]}}
+        elif name == "crw_crawl":
+            resp = {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": json.dumps({"id": "crw-job-7", "status": "queued"})}]}}
+        elif name == "crw_crawl_status":
+            jid = args.get("job_id")
+            if jid != "crw-job-7":
+                resp = {"jsonrpc": "2.0", "id": mid, "result": {"isError": True, "content": [{"type": "text", "text": f"missing job_id={jid}"}]}}
+            else:
+                payload = {
+                    "job_id": jid,
+                    "status": "completed",
+                    "total": 1,
+                    "completed": 1,
+                    "data": [
+                        {"url": "https://crw.test/docs/intro", "markdown": "# Intro", "metadata": {"title": "Intro"}}
+                    ],
+                }
+                resp = {"jsonrpc": "2.0", "id": mid, "result": {"structuredContent": payload}}
+        else:
+            resp = {"jsonrpc": "2.0", "id": mid, "result": {"isError": True, "content": [{"type": "text", "text": f"unknown tool {name}"}]}}
+    elif mid is None:
+        continue
+    else:
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"##,
+    )?;
+    fs::write(
+        root.path.join("mcp.json"),
+        json!({
+            "mcpServers": {
+                "crw": {
+                    "command": "python3",
+                    "args": [mcp_script]
+                }
+            }
+        })
+        .to_string(),
+    )?;
+    let cfg_path = root.path.join("praxis.toml");
+    fs::write(&cfg_path, "[web]\nmode = \"auto\"\n")?;
+    let cfg = Config::load(Options {
+        workspace: Some(ws),
+        config: Some(cfg_path),
+        state_dir: Some(state),
+        ..Default::default()
+    })?;
+    let mut session = Session::create(&cfg)?;
+
+    let py = format!(
+        r#"
+import json, praxis
+
+s = await praxis.web.search("rust crw", backend="crw")
+sc = await praxis.web.scrape("https://crw.test/page", formats=["markdown", "links"], backend="mcp")
+sc_err = await praxis.web.scrape({base:?} + "/fail", backend="mcp")
+sc_local = await praxis.web.scrape({base:?} + "/local")
+mp = await praxis.web.map("https://crw.test/", include_paths=["/docs"], backend="mcp")
+cw_start = await praxis.web.crawl("https://crw.test/docs", limit=5)
+cw_done = await praxis.web.crawl(job_id=cw_start.job_id)
+
+print(json.dumps({{
+    "search": {{"ok": s.ok, "backend": s.backend, "url": s.results[0]["url"] if s.results else None}},
+    "scrape": {{
+        "ok": sc.ok,
+        "backend": sc.backend,
+        "title": sc.title,
+        "canonical": sc.canonical,
+        "markdown": sc.markdown,
+        "links": [l.url for l in sc.links],
+        "output_id": sc.output_id,
+    }},
+    "scrape_err": {{"ok": sc_err.ok, "backend": sc_err.backend, "error": sc_err.error}},
+    "scrape_local": {{"ok": sc_local.ok, "backend": sc_local.backend, "title": sc_local.title}},
+    "map": {{"ok": mp.ok, "backend": mp.backend, "urls": [l.url for l in mp.links]}},
+    "crawl_start": {{"ok": cw_start.ok, "backend": cw_start.backend, "job_id": cw_start.job_id, "status": cw_start.status}},
+    "crawl_done": {{
+        "ok": cw_done.ok,
+        "backend": cw_done.backend,
+        "status": cw_done.status,
+        "output_id": cw_done.output_id,
+        "pages": [{{"title": p.title, "markdown": p.markdown}} for p in cw_done.pages],
+    }},
+}}))
+"#
+    );
+
+    let out = run_py(&cfg, &mut session, &py)?;
+    let _ = server.join();
+    let v: Value = serde_json::from_str(out.trim())?;
+
+    assert_eq!(v["search"]["ok"], true, "{v}");
+    assert_eq!(v["search"]["backend"], "mcp:crw:crw_search");
+    assert_eq!(v["search"]["url"], "https://crw.test/hit");
+
+    assert_eq!(v["scrape"]["ok"], true, "{v}");
+    assert_eq!(v["scrape"]["backend"], "mcp:crw:crw_scrape");
+    assert_eq!(v["scrape"]["title"], "CRW Title");
+    assert_eq!(v["scrape"]["canonical"], "https://crw.test/canon");
+    assert_eq!(v["scrape"]["markdown"], "# From CRW");
+    assert_eq!(v["scrape"]["links"], json!(["https://crw.test/next"]));
+    assert!(!v["scrape"]["output_id"].as_str().unwrap().is_empty());
+
+    assert_eq!(v["scrape_err"]["ok"], false, "{v}");
+    assert_eq!(v["scrape_err"]["backend"], "mcp:crw:crw_scrape");
+    assert!(
+        v["scrape_err"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("crw upstream blocked"),
+        "{}",
+        v["scrape_err"]
+    );
+
+    assert_eq!(v["scrape_local"]["ok"], true, "{v}");
+    assert_eq!(v["scrape_local"]["backend"], "local");
+    assert_eq!(v["scrape_local"]["title"], "Local Page");
+
+    assert_eq!(v["map"]["ok"], true, "{v}");
+    assert_eq!(v["map"]["backend"], "mcp:crw:crw_map");
+    assert_eq!(
+        v["map"]["urls"],
+        json!(["https://crw.test/docs", "https://crw.test/docs/api"])
+    );
+
+    assert_eq!(v["crawl_start"]["ok"], true, "{v}");
+    assert_eq!(v["crawl_start"]["backend"], "mcp:crw:crw_crawl");
+    assert_eq!(v["crawl_start"]["job_id"], "crw-job-7");
+    assert_eq!(v["crawl_start"]["status"], "queued");
+
+    assert_eq!(v["crawl_done"]["ok"], true, "{v}");
+    assert_eq!(v["crawl_done"]["backend"], "mcp:crw:crw_crawl_status");
+    assert_eq!(v["crawl_done"]["status"], "completed");
+    assert!(!v["crawl_done"]["output_id"].as_str().unwrap().is_empty());
+    assert_eq!(v["crawl_done"]["pages"][0]["title"], "Intro");
+    assert_eq!(v["crawl_done"]["pages"][0]["markdown"], "# Intro");
+
+    // Local HTTP server must only have received the default backend=None request, never /fail!
+    assert_eq!(*local_hits.lock().unwrap(), vec!["/local"]);
     Ok(())
 }
