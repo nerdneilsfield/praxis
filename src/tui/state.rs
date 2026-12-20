@@ -349,6 +349,13 @@ pub enum Effect {
     Board,
     Search(crate::rpc::types::SessionSearchParams),
     ReadHit(crate::rpc::types::SearchHit),
+    JumpHit {
+        hit: crate::rpc::types::SearchHit,
+        new_tab: bool,
+    },
+    LoadFullHistory {
+        session: String,
+    },
     /// Follow a session the board shows, without a tab.
     Peek(String),
     /// Read the board's rows again.
@@ -402,6 +409,15 @@ struct Stream {
     calling: bool,
     /// First cell index emitted by this in-flight stream attempt (for retry rollback).
     cells_start: Option<usize>,
+}
+
+/// Deferred scroll target while a session's history is being loaded.
+/// Strictly distinguishes session-local `seq` from global event `cursor`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingJump {
+    pub session_id: String,
+    pub seq: i64,
+    pub cursor: i64,
 }
 
 /// How a background tab ended its last turn, until somebody looks at it.
@@ -489,6 +505,8 @@ pub struct Tab {
     question_turns: HashMap<i64, String>,
     /// The records of the conversation; the first `printed` are in the scrollback.
     pub cells: Vec<Cell>,
+    /// Event `seq` associated with each entry in `cells` (kept in lockstep with `cells`).
+    pub cell_seqs: Vec<Option<i64>>,
     /// Incremented on in-place cell updates or truncations so cached views refresh.
     pub cells_rev: u64,
     /// Aggregated file changes from `workspace_changed` events for O(1) sidebar reads.
@@ -556,6 +574,7 @@ pub struct Tab {
     /// Ctrl+X r: the next frame scrolls the latest reply to the top.
     pub jump_reply: bool,
     pub jump_cell: Option<usize>,
+    pub pending_jump: Option<PendingJump>,
     pub end: Option<End>,
     /// A short message for the status line, until the next key.
     pub hint: Option<String>,
@@ -634,6 +653,7 @@ impl Tab {
             btw: BtwState::default(),
             question_turns: HashMap::new(),
             cells: Vec::new(),
+            cell_seqs: Vec::new(),
             cells_rev: 0,
             changed_files: Vec::new(),
             changed_files_index: HashMap::new(),
@@ -675,6 +695,7 @@ impl Tab {
             timeline: Pager::new("", PagerSource::Transcript),
             jump_reply: false,
             jump_cell: None,
+            pending_jump: None,
             end: None,
             hint: None,
             menu_index: 0,
@@ -716,6 +737,96 @@ impl Tab {
 
     fn push(&mut self, cell: Cell) {
         self.cells.push(cell);
+        self.cell_seqs.push(None);
+    }
+
+    fn push_seq(&mut self, seq: i64, cell: Cell) {
+        self.cells.push(cell);
+        self.cell_seqs.push(Some(seq));
+    }
+
+    /// Find the cell matching `seq`. Prefers an exact match, otherwise the
+    /// closest cell at or before `seq` when `seq` is within the loaded range.
+    pub fn cell_index_for_seq(&self, seq: i64) -> Option<usize> {
+        if let Some(idx) = self.cell_seqs.iter().position(|s| *s == Some(seq)) {
+            return Some(idx);
+        }
+        let earliest = self.cell_seqs.iter().flatten().copied().min()?;
+        let latest = self.cell_seqs.iter().flatten().copied().max()?;
+        if seq < earliest || seq > latest {
+            return None;
+        }
+        self.cell_seqs
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, s)| s.filter(|&n| n <= seq).map(|_| idx))
+    }
+
+    /// Resolve `pending_jump` against loaded cells. When `exhausted` is true and
+    /// `seq` is still absent, clears `pending_jump` and sets a status hint.
+    pub fn resolve_pending_jump(&mut self, exhausted: bool) -> bool {
+        let Some(pending) = self.pending_jump.as_ref() else {
+            return false;
+        };
+        if self.session.as_deref() != Some(pending.session_id.as_str()) {
+            self.pending_jump = None;
+            self.hint = Some("命中事件已无法定位".into());
+            return false;
+        }
+        if let Some(idx) = self.cell_index_for_seq(pending.seq) {
+            self.jump_cell = Some(idx);
+            self.pending_jump = None;
+            return true;
+        }
+        if exhausted {
+            self.pending_jump = None;
+            self.hint = Some("命中事件已无法定位".into());
+        }
+        false
+    }
+
+    /// Rebuild conversation cells from a full chronological history while
+    /// preserving the editor draft, popups, selection and `pending_jump`.
+    pub fn reload_history(&mut self, events: Vec<Event>) {
+        self.cells.clear();
+        self.cell_seqs.clear();
+        self.cells_rev = self.cells_rev.wrapping_add(1);
+        self.rendered = Default::default();
+        self.printed = 0;
+        self.panel_updates.clear();
+        self.stream.cells_start = None;
+        self.question_turns.clear();
+        self.changed_files.clear();
+        self.changed_files_index.clear();
+        self.open_file_notices.clear();
+        self.web_searches.clear();
+        self.seen.clear();
+        self.last_seq = 0;
+        self.last_cursor = 0;
+        self.pending_read = 0;
+        self.log.clear();
+        self.calls.clear();
+        self.last_answer = None;
+        self.turn_answers.clear();
+        self.turn_answer_order.clear();
+        self.usage = Usage::default();
+        self.spent = None;
+        self.context_tokens = 0;
+        self.questions.clear();
+        self.todo.clear();
+        self.jobs.clear();
+        self.inbox.clear();
+        self.ended_turns.clear();
+        self.plain_turns.clear();
+        self.clock.clear();
+        self.replay = true;
+        for event in events {
+            self.apply(event);
+        }
+        self.replay = false;
+        self.state_loaded = true;
+        self.unseen = None;
     }
 
     /// A part of an answer. The first part after other records is headed;
@@ -914,6 +1025,7 @@ impl Tab {
         if let Some(start) = stream.cells_start {
             let keep = start.max(self.printed);
             self.cells.truncate(keep);
+            self.cell_seqs.truncate(keep);
             self.rendered.truncate_cells(keep);
             self.cells_rev = self.cells_rev.wrapping_add(1);
         }
@@ -1110,13 +1222,16 @@ impl Tab {
                     .and_then(|images| serde_json::from_value(images.clone()).ok())
                     .unwrap_or_default();
                 self.question_turns.insert(event.seq, event.turn.clone());
-                self.push(Cell::User {
-                    text: text.to_owned(),
-                    seq: Some(event.seq),
-                    at: event.at.clone(),
-                    origin: origin(payload),
-                    images,
-                });
+                self.push_seq(
+                    event.seq,
+                    Cell::User {
+                        text: text.to_owned(),
+                        seq: Some(event.seq),
+                        at: event.at.clone(),
+                        origin: origin(payload),
+                        images,
+                    },
+                );
             }
             "model_output" => {
                 let same_stream = self.turn_id.as_deref().is_none_or(|cur| cur == event.turn);
@@ -1226,7 +1341,7 @@ impl Tab {
                     },
                 ));
                 self.count_unread();
-                self.push(Cell::Exec(exec));
+                self.push_seq(event.seq, Cell::Exec(exec));
             }
             "workspace_changed" => {
                 let files = cell::Change::parse(payload);
@@ -1277,6 +1392,7 @@ impl Tab {
                 }
             }
             "turn_finished" => {
+                let before = self.cells.len();
                 let same_stream = self.turn_id.as_deref().is_none_or(|cur| cur == event.turn);
                 if same_stream {
                     self.woke = None;
@@ -1316,8 +1432,39 @@ impl Tab {
                 } else {
                     self.deferred_streams.remove(&event.turn);
                 }
+                if self.cells.len() > before {
+                    let idx = self
+                        .cells
+                        .iter()
+                        .enumerate()
+                        .skip(before)
+                        .rev()
+                        .find_map(|(i, c)| matches!(c, Cell::Assistant { .. }).then_some(i))
+                        .unwrap_or(self.cells.len() - 1);
+                    self.cell_seqs[idx] = Some(event.seq);
+                } else if let Some(idx) = self
+                    .cells
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .take_while(|(_, c)| !matches!(c, Cell::User { .. }))
+                    .find_map(|(i, c)| matches!(c, Cell::Assistant { .. }).then_some(i))
+                    && self.cell_seqs[idx].is_none()
+                {
+                    self.cell_seqs[idx] = Some(event.seq);
+                }
                 if same_stream {
                     self.end = None;
+                }
+            }
+            "agent_report" => {
+                let text = ["summary", "validation", "blockers"]
+                    .into_iter()
+                    .filter_map(|key| payload[key].as_str().filter(|s| !s.is_empty()))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !text.is_empty() {
+                    self.push_seq(event.seq, Cell::Notice(text));
                 }
             }
             "turn_cancelled" => {
@@ -1353,7 +1500,7 @@ impl Tab {
                 } else {
                     reason.to_owned()
                 };
-                self.error(text);
+                self.push_seq(event.seq, Cell::Error(text));
             }
             "compact_started" => self.hint = Some("正在压缩上下文".into()),
             "compact_failed" | "compact_skipped" => {
@@ -1539,7 +1686,7 @@ impl Tab {
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
-                self.cells.push(Cell::Table {
+                self.push(Cell::Table {
                     title,
                     columns,
                     rows,
@@ -1591,7 +1738,7 @@ impl Tab {
                         }
                     }
                 } else {
-                    self.cells.push(panel);
+                    self.push(panel);
                 }
             }
             "web_search_started" => {
@@ -3557,65 +3704,71 @@ impl Tab {
                 }
                 Vec::new()
             }
-            Popup::Picker(picker) => match key.code {
-                KeyCode::Tab if picker.kind == PickerKind::Sessions => {
-                    picker.preview.focused = !picker.preview.focused && picker.current().is_some();
-                    Vec::new()
-                }
-                code if picker.preview.focused && code != KeyCode::Enter => {
-                    let page = picker.page.get() as isize;
-                    match code {
-                        KeyCode::Esc => picker.preview.focused = false,
-                        KeyCode::Up => picker.preview.scroll_by(-1),
-                        KeyCode::Down => picker.preview.scroll_by(1),
-                        KeyCode::PageUp => picker.preview.scroll_by(-page),
-                        KeyCode::PageDown => picker.preview.scroll_by(page),
-                        _ => {}
+            Popup::Picker(picker) => {
+                if let Some((close, effects)) = super::search::Search::handle_key(picker, key) {
+                    if close {
+                        self.popups.pop();
                     }
-                    Vec::new()
+                    return effects;
                 }
-                KeyCode::Char(c @ ('f' | 'r'))
-                    if picker.kind == PickerKind::Outline
-                        && key.modifiers.contains(KeyModifiers::CONTROL) =>
-                {
-                    let Some(id) = picker.current().map(|row| row.id.clone()) else {
-                        return Vec::new();
-                    };
-                    self.popups.pop();
-                    self.preview_fork(&id, c == 'r')
-                }
-                KeyCode::Esc => {
-                    self.popups.pop();
-                    Vec::new()
-                }
-                KeyCode::Up => {
-                    picker.step(false);
-                    Vec::new()
-                }
-                KeyCode::Down => {
-                    picker.step(true);
-                    Vec::new()
-                }
-                KeyCode::PageUp | KeyCode::PageDown => {
-                    picker.turn(key.code == KeyCode::PageDown);
-                    Vec::new()
-                }
-                KeyCode::Enter => {
-                    let Some(id) = picker.current().map(|row| row.id.clone()) else {
-                        return Vec::new();
-                    };
-                    if let PickerKind::Search(search) = &picker.kind {
-                        return vec![search.select(&id)];
+                match key.code {
+                    KeyCode::Tab if picker.kind == PickerKind::Sessions => {
+                        picker.preview.focused =
+                            !picker.preview.focused && picker.current().is_some();
+                        Vec::new()
                     }
-                    let kind = picker.kind.clone();
-                    self.popups.pop();
-                    self.pick(kind, id)
+                    code if picker.preview.focused && code != KeyCode::Enter => {
+                        let page = picker.page.get() as isize;
+                        match code {
+                            KeyCode::Esc => picker.preview.focused = false,
+                            KeyCode::Up => picker.preview.scroll_by(-1),
+                            KeyCode::Down => picker.preview.scroll_by(1),
+                            KeyCode::PageUp => picker.preview.scroll_by(-page),
+                            KeyCode::PageDown => picker.preview.scroll_by(page),
+                            _ => {}
+                        }
+                        Vec::new()
+                    }
+                    KeyCode::Char(c @ ('f' | 'r'))
+                        if picker.kind == PickerKind::Outline
+                            && key.modifiers.contains(KeyModifiers::CONTROL) =>
+                    {
+                        let Some(id) = picker.current().map(|row| row.id.clone()) else {
+                            return Vec::new();
+                        };
+                        self.popups.pop();
+                        self.preview_fork(&id, c == 'r')
+                    }
+                    KeyCode::Esc => {
+                        self.popups.pop();
+                        Vec::new()
+                    }
+                    KeyCode::Up => {
+                        picker.step(false);
+                        Vec::new()
+                    }
+                    KeyCode::Down => {
+                        picker.step(true);
+                        Vec::new()
+                    }
+                    KeyCode::PageUp | KeyCode::PageDown => {
+                        picker.turn(key.code == KeyCode::PageDown);
+                        Vec::new()
+                    }
+                    KeyCode::Enter => {
+                        let Some(id) = picker.current().map(|row| row.id.clone()) else {
+                            return Vec::new();
+                        };
+                        let kind = picker.kind.clone();
+                        self.popups.pop();
+                        self.pick(kind, id)
+                    }
+                    _ => {
+                        picker.filter_key(key);
+                        Vec::new()
+                    }
                 }
-                _ => {
-                    picker.filter_key(key);
-                    Vec::new()
-                }
-            },
+            }
         }
     }
 
@@ -4566,15 +4719,15 @@ impl Tab {
             }
             Command::Find(query) => {
                 let session = self.session.clone().ok_or("当前还没有会话")?;
-                vec![self.start_search(
+                self.start_search(
                     crate::rpc::types::SearchScope {
                         session_id: Some(session),
                         ..Default::default()
                     },
                     query,
-                )]
+                )
             }
-            Command::Search(scope, query) => vec![self.start_search(scope, query)],
+            Command::Search(scope, query) => self.start_search(scope, query),
             Command::Rewind => {
                 self.show_picker(
                     PickerKind::Rewind,

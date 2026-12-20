@@ -2737,7 +2737,13 @@ impl App {
         if std::mem::take(&mut self.leader) && self.popups.is_empty() {
             return self.leader_key(key);
         }
-        if ctrl && key.code == KeyCode::Char('o') {
+        if ctrl
+            && key.code == KeyCode::Char('o')
+            && !matches!(
+                self.tabs[self.active].popups.last(),
+                Some(Popup::Picker(p)) if matches!(p.kind, PickerKind::Search(_))
+            )
+        {
             self.detail = self.detail.next();
             let compact = self.compact_inline();
             self.hint = Some(if compact {
@@ -3362,7 +3368,9 @@ impl App {
             }
             return Vec::new();
         }
+        self.fill_search_project();
         let effects = self.tabs[self.active].key(key, &mut self.link);
+        self.fill_search_project();
         if !self.cfg.fullscreen && self.jump_cell.is_some() {
             self.popups.push(Popup::Pager(Pager::new(
                 "完整记录",
@@ -3919,6 +3927,46 @@ impl App {
         selected
     }
 
+    fn fill_search_project(&mut self) {
+        if let Some(Popup::Picker(picker)) = self.tabs[self.active].popups.last_mut()
+            && let PickerKind::Search(search) = &mut picker.kind
+            && search.current_project.is_none()
+        {
+            search.current_project = Some(self.cfg.workspace.to_string_lossy().into_owned());
+        }
+    }
+
+    fn jump_in_active(&mut self, hit: crate::rpc::types::SearchHit) -> Effects {
+        let tab = &mut self.tabs[self.active];
+        if let Some(idx) = tab.cell_index_for_seq(hit.seq) {
+            tab.jump_cell = Some(idx);
+            tab.pending_jump = None;
+            if !self.cfg.fullscreen
+                && !matches!(
+                    tab.popups.last(),
+                    Some(Popup::Pager(p)) if matches!(p.source, PagerSource::Transcript)
+                )
+            {
+                tab.popups.push(Popup::Pager(Pager::new(
+                    "完整记录",
+                    PagerSource::Transcript,
+                )));
+            }
+            return Vec::new();
+        }
+        let session = hit.session_id.clone();
+        tab.pending_jump = Some(super::state::PendingJump {
+            session_id: session.clone(),
+            seq: hit.seq,
+            cursor: hit.cursor,
+        });
+        if tab.state_loaded {
+            vec![(tab.id, Effect::LoadFullHistory { session })]
+        } else {
+            Vec::new()
+        }
+    }
+
     /// What the tab asks for and the app can do by itself is done here.
     fn absorb(&mut self, id: u64, effects: Vec<Effect>) -> Effects {
         let mut out = Vec::new();
@@ -3931,6 +3979,26 @@ impl App {
                     Some(index) => self.switch(index),
                     None => out.push((id, Effect::Open(Some(session)))),
                 },
+                Effect::JumpHit { hit, new_tab } => {
+                    if !new_tab
+                        && self.tabs[self.active].session.as_deref()
+                            == Some(hit.session_id.as_str())
+                    {
+                        out.extend(self.jump_in_active(hit));
+                    } else if let Some(index) = self.tab_of(&hit.session_id) {
+                        self.switch(index);
+                        out.extend(self.jump_in_active(hit));
+                    } else {
+                        let pending = super::state::PendingJump {
+                            session_id: hit.session_id.clone(),
+                            seq: hit.seq,
+                            cursor: hit.cursor,
+                        };
+                        let effects = self.open_tab(hit.session_id, (None, None), Vec::new());
+                        self.tabs[self.active].pending_jump = Some(pending);
+                        out.extend(effects);
+                    }
+                }
                 Effect::Close => out.extend(self.close()),
                 Effect::Quit => out.extend(self.request_quit(id)),
                 Effect::Board => out.extend(self.open_board()),
@@ -4277,6 +4345,18 @@ impl App {
             return Vec::new();
         };
         tab.state_loaded = true;
+        if tab.resolve_pending_jump(true)
+            && !self.cfg.fullscreen
+            && !matches!(
+                tab.popups.last(),
+                Some(Popup::Pager(p)) if matches!(p.source, PagerSource::Transcript)
+            )
+        {
+            tab.popups.push(Popup::Pager(Pager::new(
+                "完整记录",
+                PagerSource::Transcript,
+            )));
+        }
         if ready {
             let effects = tab.send_initial(&mut self.link);
             self.absorb(id, effects)

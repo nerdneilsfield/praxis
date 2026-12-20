@@ -167,6 +167,11 @@ enum Msg {
         crate::rpc::types::SearchHit,
         std::result::Result<crate::rpc::types::SessionEvent, String>,
     ),
+    HistoryLoaded(
+        u64,
+        String,
+        std::result::Result<Vec<history::Event>, String>,
+    ),
     QueryDone(u64, std::result::Result<String, String>),
     StatusDone(u64, std::result::Result<Box<StatusOverview>, String>),
     /// The trust of the project, and whether it was just set.
@@ -1459,6 +1464,36 @@ impl Driver {
             Msg::HitDone(tab, hit, result) => {
                 if let Some(tab) = self.app.find(tab) {
                     tab.show_hit(hit, result);
+                }
+                Vec::new()
+            }
+            Msg::HistoryLoaded(tab_id, session, result) => {
+                let fullscreen = self.app.cfg.fullscreen;
+                if let Some(tab) = self.app.find(tab_id)
+                    && tab.session.as_deref() == Some(&session)
+                {
+                    match result {
+                        Ok(events) => {
+                            tab.reload_history(events);
+                            if tab.resolve_pending_jump(true)
+                                && !fullscreen
+                                && !matches!(
+                                    tab.popups.last(),
+                                    Some(Popup::Pager(p))
+                                        if matches!(p.source, popup::PagerSource::Transcript)
+                                )
+                            {
+                                tab.popups.push(Popup::Pager(popup::Pager::new(
+                                    "完整记录",
+                                    popup::PagerSource::Transcript,
+                                )));
+                            }
+                        }
+                        Err(_) => {
+                            tab.pending_jump = None;
+                            tab.hint = Some("命中事件已无法定位".into());
+                        }
+                    }
                 }
                 Vec::new()
             }
@@ -2975,6 +3010,42 @@ impl Driver {
                     let _ = tx.send(Msg::HitDone(tab, hit, result));
                 });
             }
+            Effect::LoadFullHistory { session } => {
+                tokio::spawn(async move {
+                    let result = async {
+                        let history: SessionHistoryResult = rpc_connect(&target, client)
+                            .await?
+                            .request(
+                                "session/history",
+                                SessionHistoryParams {
+                                    session_id: session.clone(),
+                                    after: 0,
+                                    limit: None,
+                                    origin: None,
+                                },
+                            )
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())?;
+                        Ok::<_, String>(
+                            history
+                                .events
+                                .into_iter()
+                                .map(|e| history::Event {
+                                    seq: e.seq,
+                                    cursor: e.cursor,
+                                    at: e.at,
+                                    turn: e.turn_id,
+                                    kind: e.kind,
+                                    payload: e.payload,
+                                })
+                                .collect(),
+                        )
+                    }
+                    .await;
+                    let _ = tx.send(Msg::HistoryLoaded(tab, session, result));
+                });
+            }
+            Effect::JumpHit { .. } => {}
             Effect::Peek(session) => {
                 tokio::spawn(async move {
                     if let Ok((selection, events, name)) =

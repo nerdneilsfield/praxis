@@ -1843,10 +1843,12 @@ fn picker_status(picker: &Picker) -> String {
 }
 
 fn picker_hint(picker: &Picker) -> &'static str {
-    if picker.kind == PickerKind::Schedules {
-        "Enter 证据 · b 诊断草稿 · r 重跑一次 · d 删除计划 · Esc 关闭"
-    } else {
-        "↑↓ 选择 · PgUp/PgDn 翻页 · Enter 确认 · Esc 关闭"
+    match picker.kind {
+        PickerKind::Schedules => "Enter 证据 · b 诊断草稿 · r 重跑一次 · d 删除计划 · Esc 关闭",
+        PickerKind::Search(_) => {
+            "Enter 跳转 · ^O 新标签 · ^P 预览 · Tab 范围 · S-Tab 类型 · ^S 排序 · ^R 重搜 · Esc 关闭"
+        }
+        _ => "↑↓ 选择 · PgUp/PgDn 翻页 · Enter 确认 · Esc 关闭",
     }
 }
 

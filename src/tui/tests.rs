@@ -482,7 +482,7 @@ fn history_search_keeps_the_picker_and_draft_and_jumps_by_outline_number() {
     };
     assert_eq!(more.before, Some(201));
     app.search_page(more.clone(), Ok(page(17, 45, None)));
-    let effects = app.key(key(KeyCode::Enter));
+    let effects = app.key(ctrl('p'));
     let [(_, Effect::ReadHit(hit))] = effects.as_slice() else {
         panic!()
     };
@@ -516,6 +516,275 @@ fn history_search_keeps_the_picker_and_draft_and_jumps_by_outline_number() {
     app.key(key(KeyCode::Enter));
     assert_eq!(app.jump_cell, Some(1));
     assert!(matches!(app.popups.last(), Some(popup::Popup::Pager(_))));
+}
+
+#[test]
+fn interactive_search_cycles_filters_and_highlights_match_ranges() {
+    let mut app = app();
+    app.load(history("question", "answer"));
+    app.editor.set("/search");
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(effects.is_empty());
+    let Some(popup::Popup::Picker(p)) = app.popups.last() else {
+        panic!("expected search picker");
+    };
+    assert!(p.title.contains("全部"));
+    assert!(p.title.contains("全部类型"));
+    assert!(p.title.contains("按时间"));
+
+    // Type query into picker filter, then press Enter on empty rows to search server.
+    for ch in "搜索".chars() {
+        app.key(key(KeyCode::Char(ch)));
+    }
+    let effects = app.key(key(KeyCode::Enter));
+    let [(_, Effect::Search(params))] = effects.as_slice() else {
+        panic!("expected Effect::Search");
+    };
+    assert_eq!(params.query, "搜索");
+    assert!(params.before.is_none());
+
+    // Tab cycles scope: All -> CurrentSession -> CurrentProject -> All.
+    let effects = app.key(key(KeyCode::Tab));
+    let [(_, Effect::Search(p1))] = effects.as_slice() else {
+        panic!("expected scope cycle search");
+    };
+    assert_eq!(p1.scope.session_id.as_deref(), Some("s1"));
+    assert!(p1.scope.project.is_none());
+
+    let effects = app.key(key(KeyCode::Tab));
+    let [(_, Effect::Search(p2))] = effects.as_slice() else {
+        panic!("expected project scope search");
+    };
+    assert!(p2.scope.session_id.is_none());
+    assert_eq!(
+        p2.scope.project.as_deref(),
+        Some(app.cfg.workspace.to_string_lossy().as_ref())
+    );
+
+    // BackTab cycles kind: All -> question -> answer.
+    let effects = app.key(key(KeyCode::BackTab));
+    let [(_, Effect::Search(p3))] = effects.as_slice() else {
+        panic!("expected kind cycle search");
+    };
+    assert_eq!(p3.kinds.as_deref(), Some(&["question".to_owned()][..]));
+
+    // Ctrl+S toggles sort: Recent -> Relevance.
+    let effects = app.key(ctrl('s'));
+    let [(_, Effect::Search(p4))] = effects.as_slice() else {
+        panic!("expected sort toggle search");
+    };
+    assert_eq!(p4.sort, Some(crate::rpc::types::SearchSort::Relevance));
+
+    // Ctrl+R re-searches from filter input and clears filter.
+    for ch in "重试".chars() {
+        app.key(key(KeyCode::Char(ch)));
+    }
+    let effects = app.key(ctrl('r'));
+    let [(_, Effect::Search(p5))] = effects.as_slice() else {
+        panic!("expected Ctrl+R search");
+    };
+    assert_eq!(p5.query, "重试");
+    assert_eq!(p5.sort, Some(crate::rpc::types::SearchSort::Relevance));
+    assert!(matches!(app.popups.last(), Some(popup::Popup::Picker(p)) if p.filter.is_empty()));
+
+    // Snippet with newline before Chinese term preserves UTF-8 match_ranges offsets.
+    let snippet = "第一行\n重试目标";
+    let start = snippet.find("重试").unwrap();
+    let end = start + "重试".len();
+    let result = serde_json::from_value(json!({
+        "items":[{
+            "project":"/p","session_id":"s1","turn_id":"t1","seq":1,"cursor":10,
+            "at":"","kind":"question","snippet":snippet,"match_ranges":[[start, end]]
+        }],
+        "next_before":null
+    }))
+    .unwrap();
+    app.search_page(p5.clone(), Ok(result));
+    let Some(popup::Popup::Picker(p)) = app.popups.last() else {
+        panic!("expected search picker");
+    };
+    let highlighted = p.rows[0]
+        .line
+        .spans
+        .iter()
+        .find(|span| span.content == "重试")
+        .expect("highlighted span must match exact UTF-8 slice");
+    assert_eq!(highlighted.style.fg, Some(super::theme::palette().warn));
+    assert!(
+        highlighted
+            .style
+            .add_modifier
+            .contains(ratatui::style::Modifier::BOLD)
+    );
+}
+
+#[test]
+fn search_enter_jumps_same_session_and_ctrl_o_or_cross_session_uses_pending_jump() {
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    app.load(vec![
+        event(1, "t1", "user_message", json!({"content": "first question"})),
+        event(2, "t1", "model_output", json!([{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "first answer"}]}])),
+        event(3, "t1", "turn_finished", json!({"text": "first answer"})),
+        event(4, "t2", "user_message", json!({"content": "second question"})),
+        event(5, "t2", "turn_finished", json!({"text": "second answer"})),
+        event(6, "t3", "agent_report", json!({"summary": "done", "validation": "ok"})),
+        event(7, "t3", "turn_failed", json!({"reason": "boom"})),
+        event(8, "t3", "execution_finished", json!({"call_id": "c1", "error": "fail"})),
+    ]);
+    assert_eq!(app.cell_index_for_seq(1), Some(0));
+    assert_eq!(app.cell_index_for_seq(3), Some(1));
+    assert_eq!(app.cell_index_for_seq(4), Some(2));
+    assert_eq!(app.cell_index_for_seq(5), Some(3));
+    assert_eq!(app.cell_index_for_seq(6), Some(4));
+    assert_eq!(app.cell_index_for_seq(7), Some(5));
+    assert_eq!(app.cell_index_for_seq(8), Some(6));
+    assert_eq!(app.cells.len(), app.cell_seqs.len());
+
+    // Same-session Enter jump preserves draft and targets exact cell.
+    app.editor.set("/find first");
+    let effects = app.key(key(KeyCode::Enter));
+    let [(_, Effect::Search(params))] = effects.as_slice() else {
+        panic!();
+    };
+    app.editor.set("keep draft");
+    let same_hit = serde_json::from_value(json!({
+        "items":[{
+            "project":"/p","session_id":"s1","turn_id":"t1","seq":3,"cursor":300,
+            "at":"","kind":"answer","snippet":"first answer"
+        }],
+        "next_before":null
+    }))
+    .unwrap();
+    app.search_page(params.clone(), Ok(same_hit));
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(effects.is_empty());
+    assert!(app.popups.is_empty());
+    assert_eq!(app.jump_cell, Some(1));
+    assert_eq!(app.editor.expanded(), "keep draft");
+    app.jump_cell = None;
+
+    // Same-session older seq missing from loaded cells sets PendingJump and asks for full history.
+    app.editor.set("/find old");
+    let effects = app.key(key(KeyCode::Enter));
+    let [(_, Effect::Search(old_params))] = effects.as_slice() else {
+        panic!();
+    };
+    let old_hit = serde_json::from_value(json!({
+        "items":[{
+            "project":"/p","session_id":"s1","turn_id":"t0","seq":0,"cursor":999,
+            "at":"","kind":"question","snippet":"old"
+        }],
+        "next_before":null
+    }))
+    .unwrap();
+    app.search_page(old_params.clone(), Ok(old_hit));
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(matches!(
+        effects.as_slice(),
+        [(_, Effect::LoadFullHistory { session })] if session == "s1"
+    ));
+    assert_eq!(
+        app.pending_jump,
+        Some(super::state::PendingJump {
+            session_id: "s1".into(),
+            seq: 0,
+            cursor: 999,
+        })
+    );
+    app.pending_jump = None;
+
+    // Cross-session Enter opens a new tab with PendingJump and resolves after catchup.
+    app.editor.set("/search remote");
+    let effects = app.key(key(KeyCode::Enter));
+    let [(_, Effect::Search(cross_params))] = effects.as_slice() else {
+        panic!();
+    };
+    app.editor.set("s1 draft");
+    let cross_hit = serde_json::from_value(json!({
+        "items":[{
+            "project":"/p","session_id":"s2","turn_id":"t1","seq":2,"cursor":500,
+            "at":"","kind":"answer","snippet":"remote answer"
+        }],
+        "next_before":null
+    }))
+    .unwrap();
+    app.search_page(cross_params.clone(), Ok(cross_hit));
+    let effects = app.key(key(KeyCode::Enter));
+    let [(s2_tab_id, Effect::Attach { session, after: 0 })] = effects.as_slice() else {
+        panic!("expected attach for s2");
+    };
+    assert_eq!(session, "s2");
+    assert_eq!(
+        app.pending_jump,
+        Some(super::state::PendingJump {
+            session_id: "s2".into(),
+            seq: 2,
+            cursor: 500,
+        })
+    );
+    app.load(vec![
+        event(1, "t1", "user_message", json!({"content": "q"})),
+        event(2, "t1", "turn_finished", json!({"text": "remote answer"})),
+    ]);
+    app.finish_sub_state(*s2_tab_id);
+    assert_eq!(app.jump_cell, Some(1));
+    assert!(app.pending_jump.is_none());
+
+    // Switching back to an already-open tab via Ctrl+O preserves both drafts.
+    app.editor.set("s2 draft");
+    app.editor.set("/search first");
+    let effects = app.key(key(KeyCode::Enter));
+    let [(_, Effect::Search(back_params))] = effects.as_slice() else {
+        panic!();
+    };
+    app.editor.set("s2 draft");
+    let back_hit = serde_json::from_value(json!({
+        "items":[{
+            "project":"/p","session_id":"s1","turn_id":"t1","seq":4,"cursor":400,
+            "at":"","kind":"question","snippet":"second question"
+        }],
+        "next_before":null
+    }))
+    .unwrap();
+    app.search_page(back_params.clone(), Ok(back_hit));
+    let effects = app.key(ctrl('o'));
+    assert!(effects.is_empty());
+    assert_eq!(app.session.as_deref(), Some("s1"));
+    assert_eq!(app.jump_cell, Some(2));
+    assert_eq!(app.editor.expanded(), "s1 draft");
+    assert_eq!(app.tabs()[1].editor.expanded(), "s2 draft");
+
+    // Missing seq after catchup shows hint and never confuses cursor with seq.
+    app.editor.set("/search ghost");
+    let effects = app.key(key(KeyCode::Enter));
+    let [(_, Effect::Search(ghost_params))] = effects.as_slice() else {
+        panic!();
+    };
+    let ghost_hit = serde_json::from_value(json!({
+        "items":[{
+            "project":"/p","session_id":"s3","turn_id":"t1","seq":50,"cursor":1,
+            "at":"","kind":"question","snippet":"ghost"
+        }],
+        "next_before":null
+    }))
+    .unwrap();
+    app.search_page(ghost_params.clone(), Ok(ghost_hit));
+    let effects = app.key(key(KeyCode::Enter));
+    let [(s3_tab_id, Effect::Attach { session, after: 0 })] = effects.as_slice() else {
+        panic!();
+    };
+    assert_eq!(session, "s3");
+    app.load(vec![event(
+        1,
+        "t1",
+        "user_message",
+        json!({"content": "only seq 1 matches cursor 1, not seq 50"}),
+    )]);
+    app.finish_sub_state(*s3_tab_id);
+    assert!(app.jump_cell.is_none());
+    assert!(app.pending_jump.is_none());
+    assert_eq!(app.hint.as_deref(), Some("命中事件已无法定位"));
 }
 
 #[test]

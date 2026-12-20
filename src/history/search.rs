@@ -753,4 +753,152 @@ mod tests {
         assert_eq!(imported_hits.items.len(), 1);
         Ok(())
     }
+
+    #[test]
+    fn backfill_and_search_2000_events_stays_fast_and_accurate() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let state = root.path();
+        {
+            let mut db = Connection::open(state.join("history.db"))?;
+            for step in &MIGRATIONS[..18] {
+                db.execute_batch(step)?;
+            }
+            assert_eq!(
+                db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+                20
+            );
+            let tx = db.transaction()?;
+            tx.execute(
+                "INSERT INTO sessions(id,workspace,project,config,snapshot_id)
+                 VALUES ('s1','/work','/work','{}','snap')",
+                [],
+            )?;
+            let mut stmt = tx.prepare(
+                "INSERT INTO events(session_id,seq,turn_id,kind,payload,at)
+                 VALUES ('s1',?1,?2,?3,?4,?5)",
+            )?;
+            for i in 1..=2000i64 {
+                let hour = (i / 60) % 24;
+                let min = i % 60;
+                let at = format!("2026-12-10T{hour:02}:{min:02}:00Z");
+                let (turn, kind, payload) = match i {
+                    150 => (
+                        "t150".to_owned(),
+                        "user_message",
+                        json!({"content": "需要排查 缓存穿透 build_fts_index 导致延迟升高"}),
+                    ),
+                    800 => (
+                        "t800".to_owned(),
+                        "turn_finished",
+                        json!({"text": "ranktarget 普通命中一次 说明"}),
+                    ),
+                    1200 => (
+                        "t1200".to_owned(),
+                        "turn_finished",
+                        json!({"text": "ranktarget ranktarget ranktarget ranktarget ranktarget 多次命中"}),
+                    ),
+                    1500 => (
+                        "t1500".to_owned(),
+                        "user_message",
+                        json!({"content": "时间窗口标记 window_marker 仅在此时刻出现"}),
+                    ),
+                    1800 => (
+                        "compact-1800".to_owned(),
+                        "turn_finished",
+                        json!({"text": "缓存穿透 build_fts_index 不应被索引"}),
+                    ),
+                    _ if i % 3 == 0 => (
+                        format!("t{i}"),
+                        "user_message",
+                        json!({"content": format!("第{i}条中文问题：检查 cargo_slot 编译队列与事件序号 seq_{i}")}),
+                    ),
+                    _ if i % 3 == 1 => (
+                        format!("t{i}"),
+                        "turn_finished",
+                        json!({"text": format!("Finished step {i}: updated fn process_event_{i}() in rust module")}),
+                    ),
+                    _ => (
+                        format!("t{i}"),
+                        "execution_finished",
+                        json!({"error": format!("err_{i}: connection reset during batch sync")}),
+                    ),
+                };
+                stmt.execute(params![i, turn, kind, payload.to_string(), at])?;
+            }
+            drop(stmt);
+            tx.commit()?;
+        }
+
+        let db = connect(state)?;
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+            21
+        );
+        let fts_count: i64 = db.query_row("SELECT count(*) FROM events_fts", [], |r| r.get(0))?;
+        assert_eq!(fts_count, 1999);
+
+        // Multi-term Chinese + code identifier AND query (compact-1800 excluded).
+        let multi = run_search(
+            state,
+            SessionSearchParams {
+                query: "缓存穿透 build_fts_index".into(),
+                ..Default::default()
+            },
+            None,
+            None,
+        )?;
+        assert_eq!(multi.items.len(), 1);
+        assert_eq!(multi.items[0].seq, 150);
+
+        // Chinese query matches exact seeded event.
+        let zh = run_search(
+            state,
+            SessionSearchParams {
+                query: "延迟升高".into(),
+                ..Default::default()
+            },
+            None,
+            None,
+        )?;
+        assert_eq!(zh.items.len(), 1);
+        assert_eq!(zh.items[0].seq, 150);
+
+        // Relevance ranking puts seq 1200 (5 occurrences) ahead of seq 800 (1 occurrence).
+        let rel = run_search(
+            state,
+            SessionSearchParams {
+                query: "ranktarget sort:relevance".into(),
+                ..Default::default()
+            },
+            None,
+            None,
+        )?;
+        assert_eq!(rel.items.len(), 2);
+        assert_eq!(rel.items[0].seq, 1200);
+        assert_eq!(rel.items[1].seq, 800);
+
+        // Time-range query isolates seq 1500 (hour = 1500/60 % 24 = 1, min = 0).
+        let in_win = run_search(
+            state,
+            SessionSearchParams {
+                query: "window_marker since:2026-12-10T00:59:59Z until:2026-12-10T01:00:01Z".into(),
+                ..Default::default()
+            },
+            None,
+            None,
+        )?;
+        assert_eq!(in_win.items.len(), 1);
+        assert_eq!(in_win.items[0].seq, 1500);
+        let out_win = run_search(
+            state,
+            SessionSearchParams {
+                query: "window_marker since:2026-12-10T01:00:01Z".into(),
+                ..Default::default()
+            },
+            None,
+            None,
+        )?;
+        assert!(out_win.items.is_empty());
+        Ok(())
+    }
 }

@@ -493,6 +493,12 @@ pub fn parse(input: &str) -> Result<Command> {
         )?)),
         "/find" => Ok(Command::Find(text_arg("/find <关键词>")?)),
         "/search" => {
+            if arg.is_empty() {
+                return Ok(Command::Search(
+                    crate::rpc::types::SearchScope::default(),
+                    String::new(),
+                ));
+            }
             let usage = "用法: /search [--project <路径>] [--session <ID>] <关键词>";
             let mut scope = crate::rpc::types::SearchScope::default();
             let mut query = arg;
@@ -823,12 +829,12 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "/find",
         "搜索当前会话 · <关键词>",
-        "在当前会话的问题、回答、报告和错误中搜索。Enter 阅读原文，Esc 返回结果。",
+        "在当前会话的问题、回答、报告和错误中搜索。支持 kind:/since:/until:/sort:/-排除/\"短语\"。Enter 跳转，Ctrl+P 预览。",
     ),
     (
         "/search",
-        "搜索可见项目 · [--project 路径] [--session ID] <关键词>",
-        "按关键词搜索历史。可用 --project 或 --session 限定范围，路径有空格时加引号。选择「更早的结果」继续。",
+        "搜索可见项目 · [[--project 路径] [--session ID] <关键词>]",
+        "无参数打开交互搜索；也支持 kind:/since:/until:/sort:/session:/project:/group:/-排除/\"短语\"。Tab 切范围，Shift+Tab 切类型，Ctrl+S 切排序，Enter 跳转，Ctrl+P 预览。",
     ),
     (
         "/jump",
@@ -1167,7 +1173,6 @@ pub fn takes_argument(name: &str) -> bool {
             | "/image"
             | "/redirect"
             | "/find"
-            | "/search"
             | "/jump"
             | "/requeue"
             | "/pin"
