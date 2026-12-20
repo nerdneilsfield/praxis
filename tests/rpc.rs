@@ -8521,3 +8521,685 @@ async fn session_history_around_window_truncation_auth_and_validation() -> Resul
     assert!(schema["methods"]["session/historyAround"].is_object());
     Ok(())
 }
+
+#[tokio::test]
+async fn web_rpc_enforces_origin_permissions_trust_errors_truncation_and_crawl() -> Result<()> {
+    use base64::Engine as _;
+    use praxis::{
+        rpc::types::{
+            ArtifactReadResult, ArtifactsReadParams, WebCrawlParams, WebFetchParams,
+            WebFetchResult, WebMapParams, WebScrapeParams, WebSearchParams, WebSearchRpcResult,
+        },
+        web::{WebCrawlResult, WebMapResult, WebScrapeResult},
+    };
+
+    // 1. Verify schema exposes all 5 web/* RPC methods.
+    let schema = praxis::rpc::schema::document();
+    for method in [
+        "web/search",
+        "web/fetch",
+        "web/scrape",
+        "web/map",
+        "web/crawl",
+    ] {
+        assert!(
+            schema["methods"][method].is_object(),
+            "missing schema method {method}"
+        );
+    }
+
+    // 2. Local HTTP server covering 200 long HTML, 403 error, and custom Praxis search JSON.
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let web_addr = listener.local_addr()?;
+    let web_base = format!("http://{web_addr}");
+    let stop_http = Arc::new(AtomicBool::new(false));
+    let stop_http_bg = Arc::clone(&stop_http);
+    let long_para = "Rust web RPC payload line. ".repeat(80);
+    let long_para_bg = long_para.clone();
+    let http_thread = thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !stop_http_bg.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    let _ = reader.read_line(&mut req_line);
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0
+                            || line == "\r\n"
+                            || line == "\n"
+                        {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    if content_len > 0 {
+                        let mut body = vec![0u8; content_len];
+                        let _ = reader.read_exact(&mut body);
+                    }
+                    let (status, ct, body) = if path == "/forbidden" {
+                        (
+                            "403 Forbidden",
+                            "text/plain; charset=utf-8",
+                            "access denied by upstream".to_owned(),
+                        )
+                    } else if path == "/search" {
+                        (
+                            "200 OK",
+                            "application/json",
+                            json!({
+                                "results": [
+                                    {
+                                        "title": "Praxis Custom Search",
+                                        "url": "https://docs.example.test/praxis",
+                                        "snippet": "custom backend result"
+                                    }
+                                ]
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            "text/html; charset=utf-8",
+                            format!(
+                                "<html><head><title>RPC Page</title></head><body><main><h1>Heading</h1><p>{long_para_bg}</p><a href=\"/docs/a\">Doc A</a><a href=\"/docs/b\">Doc B</a><a href=\"https://external.test/x\">Ext</a></main></body></html>"
+                            ),
+                        )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // 3. Daemon with Feishu reader (read-only), Feishu writer (read + message),
+    //    custom Praxis search backend, result_bytes=256 (to exercise truncation + output_id),
+    //    and a mock CRW MCP server.
+    let root = TempDir::new()?;
+    let mcp_script = root.path.join("fake_crw_rpc_mcp.py");
+    fs::write(
+        &mcp_script,
+        r##"import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "crw", "version": "1.0"},
+            },
+        }
+    elif method == "tools/list":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "tools": [
+                    {"name": "crw_search", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer"}}}},
+                    {"name": "crw_scrape", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}}}},
+                    {"name": "crw_map", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}}}},
+                    {"name": "crw_crawl", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "limit": {"type": "integer"}}}},
+                    {"name": "crw_check_crawl_status", "inputSchema": {"type": "object", "properties": {"job_id": {"type": "string"}}}},
+                ]
+            },
+        }
+    elif method == "tools/call":
+        params = msg.get("params") or {}
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        if name == "crw_search":
+            payload = {"data": {"web": [{"title": "CRW RPC Hit", "url": "https://crw.test/rpc", "description": "from crw"}]}}
+            resp = {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": json.dumps(payload)}]}}
+        elif name == "crw_scrape":
+            if "/fail" in args.get("url", ""):
+                resp = {"jsonrpc": "2.0", "id": mid, "result": {"isError": True, "content": [{"type": "text", "text": "crw blocked upstream"}]}}
+            else:
+                payload = {"data": {"markdown": "# CRW RPC", "metadata": {"title": "CRW RPC", "statusCode": 200}}}
+                resp = {"jsonrpc": "2.0", "id": mid, "result": {"structuredContent": payload}}
+        elif name == "crw_crawl":
+            resp = {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": json.dumps({"id": "crw-job-9", "status": "queued"})}]}}
+        elif name == "crw_check_crawl_status":
+            jid = args.get("job_id")
+            payload = {
+                "job_id": jid,
+                "status": "completed",
+                "total": 1,
+                "completed": 1,
+                "data": [{"url": "https://crw.test/docs/1", "markdown": "# Crawled Page " + ("x" * 1500), "metadata": {"title": "Crawled 1"}}],
+            }
+            resp = {"jsonrpc": "2.0", "id": mid, "result": {"structuredContent": payload}}
+        else:
+            resp = {"jsonrpc": "2.0", "id": mid, "result": {"isError": True, "content": [{"type": "text", "text": f"unknown tool {name}"}]}}
+    elif mid is None:
+        continue
+    else:
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"##,
+    )?;
+
+    let gateway = StubGateway::start()?;
+    let extra = format!(
+        r#"
+[web]
+mode = "auto"
+backend = "custom"
+endpoint = "{web_base}/search"
+
+[[remote]]
+channel = "feishu"
+user = "reader"
+allow = ["read"]
+
+[[remote]]
+channel = "feishu"
+user = "writer"
+allow = ["read", "message"]
+"#
+    );
+    let (trusted_ws, state, config_path, _guard) =
+        setup_gateway_daemon_with(&root.path, &gateway.base_url(), &extra)?;
+    fs::write(
+        config_path.parent().unwrap().join("mcp.json"),
+        json!({
+            "mcpServers": {
+                "crw": {
+                    "command": "python3",
+                    "args": [mcp_script]
+                }
+            }
+        })
+        .to_string(),
+    )?;
+    let untrusted_ws = root.path.join("untrusted_ws");
+    fs::create_dir_all(&untrusted_ws)?;
+    praxis::config::set_project_trust(&state, &trusted_ws, true)?;
+
+    let trusted_str = trusted_ws.display().to_string();
+    let untrusted_str = untrusted_ws.display().to_string();
+
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-rpc-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+
+    let sess_trusted: SessionCreateResult = client
+        .request(
+            "session/create",
+            SessionCreateParams {
+                workspace: trusted_str.clone(),
+                model: None,
+                effort: None,
+                base_url: None,
+                config: None,
+                origin: None,
+            },
+        )
+        .await?;
+    let sess_untrusted: SessionCreateResult = client
+        .request(
+            "session/create",
+            SessionCreateParams {
+                workspace: untrusted_str.clone(),
+                model: None,
+                effort: None,
+                base_url: None,
+                config: None,
+                origin: None,
+            },
+        )
+        .await?;
+
+    let reader = Origin {
+        channel: "feishu".into(),
+        user: "reader".into(),
+    };
+    let writer = Origin {
+        channel: "feishu".into(),
+        user: "writer".into(),
+    };
+
+    // 4. Untrusted workspace is denied for all web/* RPCs.
+    let err = client
+        .request::<_, WebFetchResult>(
+            "web/fetch",
+            WebFetchParams {
+                workspace: untrusted_str.clone(),
+                url: format!("{web_base}/page"),
+                raw: false,
+                session_id: None,
+                origin: Some(reader.clone()),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        praxis::rpc::client::rpc_error_code(&err).as_deref(),
+        Some("denied")
+    );
+
+    // 5. Unknown fields (config / base_url / api_key) are rejected structurally.
+    let err = client
+        .request::<_, Value>(
+            "web/fetch",
+            json!({
+                "workspace": trusted_str,
+                "url": format!("{web_base}/page"),
+                "config": "/tmp/evil.toml",
+                "origin": {"channel": "feishu", "user": "reader"}
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("unknown field") || err.to_string().contains("-32602"),
+        "{err}"
+    );
+
+    // 6. Cross-workspace session_id is rejected by authorize_session.
+    let err = client
+        .request::<_, WebFetchResult>(
+            "web/fetch",
+            WebFetchParams {
+                workspace: trusted_str.clone(),
+                url: format!("{web_base}/page"),
+                raw: false,
+                session_id: Some(sess_untrusted.session_id.clone()),
+                origin: Some(reader.clone()),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        praxis::rpc::client::rpc_error_code(&err).as_deref(),
+        Some("invalid")
+    );
+
+    // 7. Read-only Feishu origin: web/search (praxis + crw), web/fetch (200 truncated+archive & 403),
+    //    web/scrape (200 truncated+archive, 403, MCP no-silent-fallback), web/map.
+    let search_praxis: WebSearchRpcResult = client
+        .request(
+            "web/search",
+            WebSearchParams {
+                workspace: trusted_str.clone(),
+                query: "praxis rpc".into(),
+                limit: Some(5),
+                backend: Some("praxis".into()),
+                session_id: Some(sess_trusted.session_id.clone()),
+                origin: Some(reader.clone()),
+            },
+        )
+        .await?;
+    assert!(search_praxis.ok, "{search_praxis:?}");
+    assert_eq!(search_praxis.backend, "praxis:custom");
+    assert_eq!(search_praxis.results.len(), 1);
+    assert_eq!(
+        search_praxis.results[0].url,
+        "https://docs.example.test/praxis"
+    );
+
+    let search_crw: WebSearchRpcResult = client
+        .request(
+            "web/search",
+            WebSearchParams {
+                workspace: trusted_str.clone(),
+                query: "crw rpc".into(),
+                limit: Some(3),
+                backend: Some("crw".into()),
+                session_id: None,
+                origin: Some(reader.clone()),
+            },
+        )
+        .await?;
+    assert!(search_crw.ok, "{search_crw:?}");
+    assert_eq!(search_crw.backend, "mcp:crw:crw_search");
+    assert_eq!(search_crw.results[0].url, "https://crw.test/rpc");
+
+    let fetched: WebFetchResult = client
+        .request(
+            "web/fetch",
+            WebFetchParams {
+                workspace: trusted_str.clone(),
+                url: format!("{web_base}/page"),
+                raw: false,
+                session_id: Some(sess_trusted.session_id.clone()),
+                origin: Some(reader.clone()),
+            },
+        )
+        .await?;
+    assert!(fetched.ok, "{fetched:?}");
+    assert_eq!(fetched.status, Some(200));
+    assert!(fetched.truncated, "expected long body to be truncated");
+    let fetch_out_id = fetched
+        .output_id
+        .clone()
+        .expect("output_id must be archived when session_id is provided");
+
+    // Full archived output is readable/paginated via artifacts/read with Feishu read origin.
+    let chunk1: ArtifactReadResult = client
+        .request(
+            "artifacts/read",
+            ArtifactsReadParams {
+                session_id: Some(sess_trusted.session_id.clone()),
+                reference: fetch_out_id.clone(),
+                offset: 0,
+                limit: Some(128),
+                caller: None,
+                origin: Some(reader.clone()),
+            },
+        )
+        .await?;
+    assert!(!chunk1.eof);
+    let chunk2: ArtifactReadResult = client
+        .request(
+            "artifacts/read",
+            ArtifactsReadParams {
+                session_id: Some(sess_trusted.session_id.clone()),
+                reference: fetch_out_id,
+                offset: chunk1.next_offset,
+                limit: Some(4096),
+                caller: None,
+                origin: Some(reader.clone()),
+            },
+        )
+        .await?;
+    let mut full_bytes = base64::engine::general_purpose::STANDARD.decode(&chunk1.data)?;
+    full_bytes.extend(base64::engine::general_purpose::STANDARD.decode(&chunk2.data)?);
+    let full_text = String::from_utf8(full_bytes)?;
+    assert!(full_text.contains("Heading"), "{full_text}");
+    assert!(full_text.len() > 1024, "len={}", full_text.len());
+
+    let fetch_403: WebFetchResult = client
+        .request(
+            "web/fetch",
+            WebFetchParams {
+                workspace: trusted_str.clone(),
+                url: format!("{web_base}/forbidden"),
+                raw: false,
+                session_id: None,
+                origin: Some(reader.clone()),
+            },
+        )
+        .await?;
+    assert!(!fetch_403.ok);
+    assert_eq!(fetch_403.status, Some(403));
+    assert!(
+        fetch_403
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("403") && e.contains("access denied by upstream")),
+        "{fetch_403:?}"
+    );
+
+    let scraped: WebScrapeResult = client
+        .request(
+            "web/scrape",
+            WebScrapeParams {
+                workspace: trusted_str.clone(),
+                url: format!("{web_base}/page"),
+                formats: vec!["markdown".into(), "links".into()],
+                only_main_content: true,
+                include_tags: Vec::new(),
+                exclude_tags: Vec::new(),
+                max_length: Some(200),
+                backend: None,
+                session_id: Some(sess_trusted.session_id.clone()),
+                origin: Some(reader.clone()),
+            },
+        )
+        .await?;
+    assert!(scraped.ok, "{scraped:?}");
+    assert_eq!(scraped.title.as_deref(), Some("RPC Page"));
+    assert!(scraped.truncated);
+    assert!(scraped.output_id.is_some());
+
+    let scrape_403: WebScrapeResult = client
+        .request(
+            "web/scrape",
+            WebScrapeParams {
+                workspace: trusted_str.clone(),
+                url: format!("{web_base}/forbidden"),
+                formats: Vec::new(),
+                only_main_content: true,
+                include_tags: Vec::new(),
+                exclude_tags: Vec::new(),
+                max_length: None,
+                backend: None,
+                session_id: None,
+                origin: Some(reader.clone()),
+            },
+        )
+        .await?;
+    assert!(!scrape_403.ok);
+    assert_eq!(scrape_403.status, 403);
+    assert!(
+        scrape_403
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("403")),
+        "{scrape_403:?}"
+    );
+
+    let scrape_mcp_err: WebScrapeResult = client
+        .request(
+            "web/scrape",
+            WebScrapeParams {
+                workspace: trusted_str.clone(),
+                url: format!("{web_base}/fail"),
+                formats: Vec::new(),
+                only_main_content: true,
+                include_tags: Vec::new(),
+                exclude_tags: Vec::new(),
+                max_length: None,
+                backend: Some("crw".into()),
+                session_id: None,
+                origin: Some(reader.clone()),
+            },
+        )
+        .await?;
+    assert!(!scrape_mcp_err.ok);
+    assert_eq!(scrape_mcp_err.backend, "mcp:crw:crw_scrape");
+    assert!(
+        scrape_mcp_err
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("crw blocked upstream")),
+        "{scrape_mcp_err:?}"
+    );
+
+    let mapped: WebMapResult = client
+        .request(
+            "web/map",
+            WebMapParams {
+                workspace: trusted_str.clone(),
+                url: format!("{web_base}/page"),
+                search: None,
+                limit: Some(10),
+                include_paths: vec!["/docs".into()],
+                exclude_paths: Vec::new(),
+                backend: None,
+                session_id: None,
+                origin: Some(reader.clone()),
+            },
+        )
+        .await?;
+    assert!(mapped.ok, "{mapped:?}");
+    let urls: Vec<&str> = mapped.links.iter().map(|e| e.url.as_str()).collect();
+    assert!(urls.iter().any(|u| u.ends_with("/docs/a")), "{urls:?}");
+    assert!(urls.iter().any(|u| u.ends_with("/docs/b")), "{urls:?}");
+    assert!(
+        !urls.iter().any(|u| u.contains("external.test")),
+        "{urls:?}"
+    );
+
+    // 8. web/crawl permission split: read-only origin DENIED on url start, ALLOWED on job_id poll.
+    let crawl_denied = client
+        .request::<_, WebCrawlResult>(
+            "web/crawl",
+            WebCrawlParams {
+                workspace: trusted_str.clone(),
+                url: Some("https://crw.test/docs".into()),
+                job_id: None,
+                limit: Some(5),
+                max_depth: None,
+                include_paths: Vec::new(),
+                exclude_paths: Vec::new(),
+                backend: None,
+                session_id: None,
+                origin: Some(reader.clone()),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        praxis::rpc::client::rpc_error_code(&crawl_denied).as_deref(),
+        Some("denied")
+    );
+
+    let crawl_started: WebCrawlResult = client
+        .request(
+            "web/crawl",
+            WebCrawlParams {
+                workspace: trusted_str.clone(),
+                url: Some("https://crw.test/docs".into()),
+                job_id: None,
+                limit: Some(5),
+                max_depth: None,
+                include_paths: Vec::new(),
+                exclude_paths: Vec::new(),
+                backend: None,
+                session_id: Some(sess_trusted.session_id.clone()),
+                origin: Some(writer.clone()),
+            },
+        )
+        .await?;
+    assert!(crawl_started.ok, "{crawl_started:?}");
+    assert_eq!(crawl_started.backend, "mcp:crw:crw_crawl");
+    assert_eq!(crawl_started.job_id.as_deref(), Some("crw-job-9"));
+
+    let crawl_polled: WebCrawlResult = client
+        .request(
+            "web/crawl",
+            WebCrawlParams {
+                workspace: trusted_str.clone(),
+                url: None,
+                job_id: Some("crw-job-9".into()),
+                limit: None,
+                max_depth: None,
+                include_paths: Vec::new(),
+                exclude_paths: Vec::new(),
+                backend: None,
+                session_id: Some(sess_trusted.session_id.clone()),
+                origin: Some(reader.clone()),
+            },
+        )
+        .await?;
+    assert!(crawl_polled.ok, "{crawl_polled:?}");
+    assert_eq!(crawl_polled.backend, "mcp:crw:crw_check_crawl_status");
+    assert_eq!(crawl_polled.status.as_deref(), Some("completed"));
+    assert!(crawl_polled.truncated);
+    assert!(crawl_polled.output_id.is_some());
+
+    // 9. web/crawl rejects both url+job_id or neither.
+    let err_both = client
+        .request::<_, WebCrawlResult>(
+            "web/crawl",
+            WebCrawlParams {
+                workspace: trusted_str.clone(),
+                url: Some("https://crw.test/docs".into()),
+                job_id: Some("crw-job-9".into()),
+                limit: None,
+                max_depth: None,
+                include_paths: Vec::new(),
+                exclude_paths: Vec::new(),
+                backend: None,
+                session_id: None,
+                origin: Some(writer.clone()),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        praxis::rpc::client::rpc_error_code(&err_both).as_deref(),
+        Some("invalid")
+    );
+
+    // 10. web.mode = "off" in daemon config cannot be bypassed via backend override.
+    let off_root = TempDir::new()?;
+    let off_extra = r#"
+[web]
+mode = "off"
+backend = "custom"
+
+[[remote]]
+channel = "feishu"
+user = "reader"
+allow = ["read"]
+"#;
+    let (off_ws, off_state, _off_cfg, _off_guard) =
+        setup_gateway_daemon_with(&off_root.path, &gateway.base_url(), off_extra)?;
+    praxis::config::set_project_trust(&off_state, &off_ws, true)?;
+    let off_client = RpcClient::connect_unix(
+        &daemon::socket_path(&off_state),
+        "praxis-rpc-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let off_res: WebSearchRpcResult = off_client
+        .request(
+            "web/search",
+            WebSearchParams {
+                workspace: off_ws.display().to_string(),
+                query: "blocked".into(),
+                limit: Some(5),
+                backend: Some("praxis".into()),
+                session_id: None,
+                origin: Some(reader),
+            },
+        )
+        .await?;
+    assert!(!off_res.ok, "{off_res:?}");
+    assert_eq!(off_res.backend, "off");
+    assert!(
+        off_res
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("web.mode = \"off\"")),
+        "{off_res:?}"
+    );
+
+    stop_http.store(true, Ordering::Release);
+    let _ = http_thread.join();
+    Ok(())
+}

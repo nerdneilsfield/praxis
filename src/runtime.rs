@@ -1078,13 +1078,13 @@ impl Kernels {
                                 let web = config.web.clone();
                                 let (tx, rx) = mpsc::channel();
                                 scope.spawn(move || {
-                                    execute_web_search(
+                                    let _ = execute_web_search(
                                         prepared,
                                         &web,
                                         mcp,
                                         &cancellation,
                                         deadline,
-                                        tx,
+                                        Some(tx),
                                     );
                                 });
                                 searches.push((stream, rx));
@@ -2341,19 +2341,18 @@ enum WebSearchUpdate {
     Done(crate::web_search::WebSearchEvent),
 }
 
-fn prepare_web_search(
-    history: &mut History,
-    config: &SessionConfig,
+fn resolve_web_search_request(
+    web_mode: crate::config::WebMode,
     query: &str,
     limit: usize,
     backend_override: Option<&str>,
+    session_id: Option<String>,
+    turn_id: Option<String>,
 ) -> std::result::Result<PreparedWebSearch, Box<crate::web_search::WebSearchEvent>> {
     let call_id = format!("ws-{}", uuid::Uuid::new_v4().simple());
-    let turn_id = Some(history.turn_id().to_owned());
-    let session_id = Some(history.session.clone());
     let trimmed = query.trim();
-    if config.web.mode == crate::config::WebMode::Off {
-        let event = crate::web_search::WebSearchEvent {
+    if web_mode == crate::config::WebMode::Off {
+        return Err(Box::new(crate::web_search::WebSearchEvent {
             session_id,
             turn_id,
             call_id,
@@ -2363,9 +2362,7 @@ fn prepare_web_search(
             results: Vec::new(),
             citations: Vec::new(),
             error: Some("web search is disabled (web.mode = \"off\")".into()),
-        };
-        let _ = history.event("web_search_failed", &json!(event));
-        return Err(Box::new(event));
+        }));
     }
     let (mode, prefer_hint) = match backend_override
         .map(str::trim)
@@ -2379,9 +2376,9 @@ fn prepare_web_search(
         Some("praxis") => (crate::config::WebMode::Praxis, None),
         Some("hosted") => (crate::config::WebMode::Hosted, None),
         Some("off") => (crate::config::WebMode::Off, None),
-        Some("auto") | None => (config.web.mode, None),
+        Some("auto") | None => (web_mode, None),
         Some(other) => {
-            let event = crate::web_search::WebSearchEvent {
+            return Err(Box::new(crate::web_search::WebSearchEvent {
                 session_id,
                 turn_id,
                 call_id,
@@ -2391,13 +2388,11 @@ fn prepare_web_search(
                 results: Vec::new(),
                 citations: Vec::new(),
                 error: Some(format!("unknown web.search backend `{other}`")),
-            };
-            let _ = history.event("web_search_failed", &json!(event));
-            return Err(Box::new(event));
+            }));
         }
     };
     if trimmed.is_empty() {
-        let event = crate::web_search::WebSearchEvent {
+        return Err(Box::new(crate::web_search::WebSearchEvent {
             session_id,
             turn_id,
             call_id,
@@ -2407,29 +2402,53 @@ fn prepare_web_search(
             results: Vec::new(),
             citations: Vec::new(),
             error: Some("web.search query must not be empty".into()),
-        };
-        let _ = history.event("web_search_failed", &json!(event));
-        return Err(Box::new(event));
+        }));
     }
-    let _ = history.event(
-        "web_search_started",
-        &json!({
-            "session_id": session_id,
-            "turn_id": turn_id,
-            "call_id": call_id,
-            "query": trimmed,
-            "provider_executed": false,
-        }),
-    );
     Ok(PreparedWebSearch {
         session_id,
         turn_id,
         call_id,
         query: trimmed.to_owned(),
-        limit,
+        limit: limit.clamp(1, 20),
         mode,
         prefer_hint,
     })
+}
+
+fn prepare_web_search(
+    history: &mut History,
+    config: &SessionConfig,
+    query: &str,
+    limit: usize,
+    backend_override: Option<&str>,
+) -> std::result::Result<PreparedWebSearch, Box<crate::web_search::WebSearchEvent>> {
+    let turn_id = Some(history.turn_id().to_owned());
+    let session_id = Some(history.session.clone());
+    let prepared = match resolve_web_search_request(
+        config.web.mode,
+        query,
+        limit,
+        backend_override,
+        session_id,
+        turn_id,
+    ) {
+        Ok(prepared) => prepared,
+        Err(event) => {
+            let _ = history.event("web_search_failed", &json!(event));
+            return Err(event);
+        }
+    };
+    let _ = history.event(
+        "web_search_started",
+        &json!({
+            "session_id": prepared.session_id,
+            "turn_id": prepared.turn_id,
+            "call_id": prepared.call_id,
+            "query": prepared.query,
+            "provider_executed": false,
+        }),
+    );
+    Ok(prepared)
 }
 
 fn execute_web_search(
@@ -2438,8 +2457,8 @@ fn execute_web_search(
     mcp: &Mcp,
     cancellation: &Cancellation,
     deadline: Option<Instant>,
-    tx: mpsc::Sender<WebSearchUpdate>,
-) {
+    tx: Option<mpsc::Sender<WebSearchUpdate>>,
+) -> crate::web_search::WebSearchEvent {
     let PreparedWebSearch {
         session_id,
         turn_id,
@@ -2492,7 +2511,9 @@ fn execute_web_search(
                 .map(|(_, inv, _)| inv.clone())
                 .unwrap_or(crate::web_search::McpToolInvocation::Direct { tool });
             event.backend = invocation.backend_label(&server);
-            let _ = tx.send(WebSearchUpdate::Call(event.clone()));
+            if let Some(tx) = &tx {
+                let _ = tx.send(WebSearchUpdate::Call(event.clone()));
+            }
             let (rpc_tool, args) = invocation.call_args(&query, limit);
             match mcp.call(&server, rpc_tool, &args, cancellation, deadline) {
                 Ok(val) => {
@@ -2517,7 +2538,9 @@ fn execute_web_search(
         }
         crate::web_search::SearchCapability::PraxisBackend { backend } => {
             event.backend = format!("praxis:{backend}");
-            let _ = tx.send(WebSearchUpdate::Call(event.clone()));
+            if let Some(tx) = &tx {
+                let _ = tx.send(WebSearchUpdate::Call(event.clone()));
+            }
             match praxis_backend_search(web, &backend, &query, limit, cancellation) {
                 Ok((results, citations)) => {
                     event.results = results;
@@ -2544,15 +2567,18 @@ fn execute_web_search(
             );
         }
     }
-    let _ = tx.send(WebSearchUpdate::Done(event));
+    if let Some(tx) = tx {
+        let _ = tx.send(WebSearchUpdate::Done(event.clone()));
+    }
+    event
 }
 
-/// Archive the body of a fetched page. The caller sees its first
-/// `result_bytes` bytes and reads the rest with `output.lines(outputId)`.
-fn store(history: &History, fetched: Fetched, result_bytes: usize) -> Result<Value> {
-    let page = fetched.page;
+fn format_fetched_body(
+    page: &crate::web::FetchedPage,
+    raw: bool,
+) -> Result<(&'static str, String)> {
     let html = page.content_type.contains("html");
-    let (extension, body) = match (html, fetched.raw) {
+    Ok(match (html, raw) {
         (true, false) => (
             "md",
             htmd::HtmlToMarkdown::builder()
@@ -2560,33 +2586,41 @@ fn store(history: &History, fetched: Fetched, result_bytes: usize) -> Result<Val
                 .build()
                 .convert(&page.body)?,
         ),
-        (true, true) => ("html", page.body),
-        (false, _) => ("txt", page.body),
-    };
+        (true, true) => ("html", page.body.clone()),
+        (false, _) => ("txt", page.body.clone()),
+    })
+}
+
+/// Archive the body of a fetched page. The caller sees its first
+/// `result_bytes` bytes and reads the rest with `output.lines(outputId)`.
+fn store(history: &History, fetched: Fetched, result_bytes: usize) -> Result<Value> {
+    let page = fetched.page;
+    let (extension, body) = format_fetched_body(&page, fetched.raw)?;
     let (output_id, _, ()) = history.archive(extension, |mut file| {
         file.write_all(body.as_bytes())?;
         Ok(())
     })?;
-    let mut cut = result_bytes.min(body.len());
-    while !body.is_char_boundary(cut) {
-        cut -= 1;
-    }
+    let (slice, cut) = crate::web::truncate_utf8(&body, result_bytes);
     Ok(json!({
         "url": page.final_url,
         "status": page.status,
         "contentType": page.content_type,
-        "text": &body[..cut],
+        "text": slice,
         "outputId": output_id,
-        "truncated": page.cut || cut < body.len(),
+        "truncated": page.cut || cut,
     }))
 }
 
-fn store_scrape(
-    history: &History,
+fn finalize_scrape(
+    history: Option<&History>,
     mut scraped: crate::web::ScrapedPage,
     budget: usize,
-) -> Result<Value> {
-    if let (Some(ext), Some(body)) = (scraped.archive_ext, scraped.archive_body.as_deref()) {
+) -> Result<crate::web::WebScrapeResult> {
+    if let (Some(history), Some(ext), Some(body)) = (
+        history,
+        scraped.archive_ext,
+        scraped.archive_body.as_deref(),
+    ) {
         let (output_id, _, ()) = history.archive(ext, |mut file| {
             file.write_all(body.as_bytes())?;
             Ok(())
@@ -2609,22 +2643,36 @@ fn store_scrape(
         }
     }
     scraped.result.truncated = truncated;
-    Ok(serde_json::to_value(scraped.result)?)
+    Ok(scraped.result)
 }
 
-fn store_crawl(
+fn store_scrape(
     history: &History,
-    mut crawl: crate::web::WebCrawlResult,
+    scraped: crate::web::ScrapedPage,
     budget: usize,
 ) -> Result<Value> {
+    Ok(serde_json::to_value(finalize_scrape(
+        Some(history),
+        scraped,
+        budget,
+    )?)?)
+}
+
+fn finalize_crawl(
+    history: Option<&History>,
+    mut crawl: crate::web::WebCrawlResult,
+    budget: usize,
+) -> Result<crate::web::WebCrawlResult> {
     if crawl.ok {
-        let full = serde_json::to_string(&crawl)?;
-        if !crawl.pages.is_empty() || full.len() > budget {
-            let (output_id, _, ()) = history.archive("json", |mut file| {
-                file.write_all(full.as_bytes())?;
-                Ok(())
-            })?;
-            crawl.output_id = Some(output_id);
+        if let Some(history) = history {
+            let full = serde_json::to_string(&crawl)?;
+            if !crawl.pages.is_empty() || full.len() > budget {
+                let (output_id, _, ()) = history.archive("json", |mut file| {
+                    file.write_all(full.as_bytes())?;
+                    Ok(())
+                })?;
+                crawl.output_id = Some(output_id);
+            }
         }
         let mut truncated = crawl.truncated;
         for page in &mut crawl.pages {
@@ -2647,7 +2695,169 @@ fn store_crawl(
         }
         crawl.truncated = truncated;
     }
-    Ok(serde_json::to_value(crawl)?)
+    Ok(crawl)
+}
+
+fn store_crawl(
+    history: &History,
+    crawl: crate::web::WebCrawlResult,
+    budget: usize,
+) -> Result<Value> {
+    Ok(serde_json::to_value(finalize_crawl(
+        Some(history),
+        crawl,
+        budget,
+    )?)?)
+}
+
+pub(crate) struct WebExecCtx<'a> {
+    pub web: &'a crate::config::Web,
+    pub mcp: &'a Mcp,
+    pub result_bytes: usize,
+    pub history: Option<&'a History>,
+    pub cancellation: &'a Cancellation,
+    pub deadline: Option<Instant>,
+}
+
+pub(crate) fn run_web_search(
+    ctx: &WebExecCtx<'_>,
+    query: &str,
+    limit: usize,
+    backend_override: Option<&str>,
+    session_id: Option<String>,
+) -> crate::rpc::types::WebSearchRpcResult {
+    let event = match resolve_web_search_request(
+        ctx.web.mode,
+        query,
+        limit,
+        backend_override,
+        session_id,
+        None,
+    ) {
+        Ok(prepared) => execute_web_search(
+            prepared,
+            ctx.web,
+            ctx.mcp,
+            ctx.cancellation,
+            ctx.deadline,
+            None,
+        ),
+        Err(event) => *event,
+    };
+    crate::rpc::types::WebSearchRpcResult {
+        ok: event.error.is_none(),
+        backend: event.backend,
+        query: event.query,
+        call_id: event.call_id,
+        results: event.results,
+        citations: event.citations,
+        provider_executed: event.provider_executed,
+        error: event.error,
+        session_id: event.session_id,
+    }
+}
+
+pub(crate) fn run_web_fetch(
+    ctx: &WebExecCtx<'_>,
+    url: &str,
+    raw: bool,
+) -> Result<crate::rpc::types::WebFetchResult> {
+    let fetched = match fetch(
+        ctx.web,
+        url,
+        raw,
+        ctx.result_bytes * FETCH_FACTOR,
+        ctx.cancellation,
+    ) {
+        Ok(fetched) => fetched,
+        Err(err) => {
+            return Ok(crate::rpc::types::WebFetchResult {
+                ok: false,
+                url: url.to_owned(),
+                status: None,
+                content_type: None,
+                text: None,
+                output_id: None,
+                truncated: false,
+                error: Some(err.to_string()),
+            });
+        }
+    };
+    let page = fetched.page;
+    let (extension, body) = format_fetched_body(&page, fetched.raw)?;
+    let output_id = if let Some(history) = ctx.history {
+        let (id, _, ()) = history.archive(extension, |mut file| {
+            file.write_all(body.as_bytes())?;
+            Ok(())
+        })?;
+        Some(id)
+    } else {
+        None
+    };
+    let (slice, cut) = crate::web::truncate_utf8(&body, ctx.result_bytes);
+    let ok = page.status < 400;
+    let error = if ok {
+        None
+    } else {
+        let excerpt = crate::web::error_excerpt(&body, 240);
+        Some(if excerpt.is_empty() {
+            format!("web.fetch HTTP {}", page.status)
+        } else {
+            format!("web.fetch HTTP {}: {excerpt}", page.status)
+        })
+    };
+    Ok(crate::rpc::types::WebFetchResult {
+        ok,
+        url: page.final_url,
+        status: Some(page.status),
+        content_type: Some(page.content_type),
+        text: Some(slice.to_owned()),
+        output_id,
+        truncated: page.cut || cut,
+        error,
+    })
+}
+
+pub(crate) fn run_web_scrape(
+    ctx: &WebExecCtx<'_>,
+    url: &str,
+    options: &crate::web::WebScrapeOptions,
+) -> Result<crate::web::WebScrapeResult> {
+    let scraped = execute_web_scrape(
+        ctx.web,
+        ctx.mcp,
+        url,
+        options,
+        ctx.result_bytes * FETCH_FACTOR,
+        ctx.cancellation,
+        ctx.deadline,
+    );
+    let budget = options.max_length.unwrap_or(ctx.result_bytes);
+    finalize_scrape(ctx.history, scraped, budget)
+}
+
+pub(crate) fn run_web_map(
+    ctx: &WebExecCtx<'_>,
+    url: &str,
+    options: &crate::web::WebMapOptions,
+) -> crate::web::WebMapResult {
+    execute_web_map(
+        ctx.web,
+        ctx.mcp,
+        url,
+        options,
+        ctx.result_bytes * FETCH_FACTOR,
+        ctx.cancellation,
+        ctx.deadline,
+    )
+}
+
+pub(crate) fn run_web_crawl(
+    ctx: &WebExecCtx<'_>,
+    options: &crate::web::WebCrawlOptions,
+) -> Result<crate::web::WebCrawlResult> {
+    let crawl = execute_web_crawl(ctx.web, ctx.mcp, options, ctx.cancellation, ctx.deadline);
+    finalize_crawl(ctx.history, crawl, ctx.result_bytes)
 }
 fn stored_session(history: &History) -> Result<SessionConfig> {
     Ok(serde_json::from_str(&history.stored_config()?)?)

@@ -1,6 +1,7 @@
 //! Shared HTTP request profile, text decoding, page fetching, and local scraping for web tools.
 
 use crate::config::Web;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 /// Browser-compatible `Accept` header for HTML and document fetches.
@@ -17,7 +18,7 @@ fn default_true() -> bool {
 }
 
 /// One extracted, absolutized, deduplicated hyperlink from a scraped HTML page.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WebLink {
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -44,7 +45,7 @@ pub struct WebScrapeOptions {
 }
 
 /// Unified result returned by `web.scrape`.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WebScrapeResult {
     pub ok: bool,
     pub backend: String,
@@ -94,7 +95,7 @@ pub struct WebMapOptions {
 }
 
 /// One discovered, normalized, same-origin URL entry from `web.map`.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WebMapEntry {
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -105,7 +106,7 @@ pub struct WebMapEntry {
 }
 
 /// Unified result returned by `web.map`.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WebMapResult {
     pub ok: bool,
     pub backend: String,
@@ -140,7 +141,7 @@ pub struct WebCrawlOptions {
 }
 
 /// Unified result returned by `web.crawl`.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WebCrawlResult {
     pub ok: bool,
     pub backend: String,

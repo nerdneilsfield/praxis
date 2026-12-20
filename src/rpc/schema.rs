@@ -677,6 +677,44 @@ pub fn document() -> Value {
     add("session/webSearches", p, r);
 
     let p = generator
+        .subschema_for::<types::WebSearchParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::WebSearchRpcResult>()
+        .to_value();
+    add("web/search", p, r);
+
+    let p = generator
+        .subschema_for::<types::WebFetchParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::WebFetchResult>()
+        .to_value();
+    add("web/fetch", p, r);
+
+    let p = generator
+        .subschema_for::<types::WebScrapeParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<crate::web::WebScrapeResult>()
+        .to_value();
+    add("web/scrape", p, r);
+
+    let p = generator.subschema_for::<types::WebMapParams>().to_value();
+    let r = generator
+        .subschema_for::<crate::web::WebMapResult>()
+        .to_value();
+    add("web/map", p, r);
+
+    let p = generator
+        .subschema_for::<types::WebCrawlParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<crate::web::WebCrawlResult>()
+        .to_value();
+    add("web/crawl", p, r);
+
+    let p = generator
         .subschema_for::<types::ArtifactsListParams>()
         .to_value();
     let r = generator

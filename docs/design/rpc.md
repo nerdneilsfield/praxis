@@ -28,7 +28,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 
 ## 方法
 
-当前 `src/rpc/schema.rs` 与 `src/rpc/server.rs` 一致注册 93 个方法和 8 个订阅。方法名按领域分组，参数与结果沿用 [Daemon](daemon.md)、[Bridge](bridge.md)、[Agents](agents.md) 和 [Orchestration](orchestration.md) 中的命名。
+当前 `src/rpc/schema.rs` 与 `src/rpc/server.rs` 一致注册 98 个方法和 8 个订阅。方法名按领域分组，参数与结果沿用 [Daemon](daemon.md)、[Bridge](bridge.md)、[Agents](agents.md) 和 [Orchestration](orchestration.md) 中的命名。
 
 对话、工作区、配置、事件查询与会话管理方法接受可选的 `origin` 并按 [Bridge 信任模型](bridge.md#信任模型) 校验（`check_origin` / `authorize_session`）：
 
@@ -38,7 +38,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 - `session/revert` 与 `session/discard` 需要 `control` 权限；`session/fork` 需要 `message` 权限（指定 `turn_id` 时还需 `read`）；`auth/status` 需要 `read` 权限。
 - 带 `origin` 的请求一律使用 Daemon 启动时的配置，传入 `config`、`base_url`、`env` 或 `state_dir_cli` 返回 `denied`；`models/list`、`config/show`、`skills/list`、`mcp/list`、`doctor/run` 带 `origin` 时必须传入已放行的 `workspace`（省略返回 `invalid`，未放行返回 `denied`）。远程请求的拒绝信息不含路径，路径不存在与未放行返回同一个 `denied`。
 - `turn/start`、`inbox/queue`、`inbox/steer`、`inbox/redirect` 接受可选的 `client_msg_id`；需要加载配置的方法接受可选的 `config?`。
-- 启用 `deny_unknown_fields` 的参数结构包括：`inbox/move`、`session/enqueue`、`agent/spawn`、`agent/list`、`agent/status`、`agent/send`、`agent/cancel`、`agent/wait`、`agent/events`、`session/peers`、`session/peerStatus`、`session/peerHistory`、`session/callOutput`、`session/send`、`session/ask`、`session/questionReply`、`session/events`、`session/cancelDelivery`、`session/peerCancel`、`session/peerControl`、`session/watch`。其中除 `inbox/move`、`session/peerHistory` 与 `session/callOutput` 接受可选 `origin` 外，其余均不接受 `origin`，传入多余字段会报 `-32602` 参数错误，不会静默退化为本机调用。
+- 启用 `deny_unknown_fields` 的参数结构包括：`inbox/move`、`session/enqueue`、`agent/spawn`、`agent/list`、`agent/status`、`agent/send`、`agent/cancel`、`agent/wait`、`agent/events`、`session/peers`、`session/peerStatus`、`session/peerHistory`、`session/callOutput`、`session/send`、`session/ask`、`session/questionReply`、`session/events`、`session/cancelDelivery`、`session/peerCancel`、`session/peerControl`、`session/watch`、`web/search`、`web/fetch`、`web/scrape`、`web/map`、`web/crawl`。其中除 `inbox/move`、`session/peerHistory`、`session/callOutput` 与 `web/*` 接受可选 `origin` 外，其余均不接受 `origin`，传入多余字段会报 `-32602` 参数错误，不会静默退化为本机调用。
 
 会话、快照、产物、回调、通知、问题与待决定事项编号均使用小写连字符 UUID（UUID v4）。
 
@@ -98,6 +98,11 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `artifacts/get` | `ref`、`session_id?`、`caller?`、`origin?` | `ArtifactInfo`（仅元数据）；远程需 `read` 且禁传 `caller`，跨会话 ID 歧义时远程返回 `invalid` 且不泄漏候选会话 ID |
 | `artifacts/read` | `ref`、`session_id?`、`offset?`、`limit?`（默认与上限 64 KiB）、`caller?`、`origin?` | `{id, session_id, name?, mime?, size, sha256?, data, nextOffset, eof, capped}`，`data` 为 base64 原始字节；远程需 `read` 且禁传 `caller` |
 | `session/webSearches` | `session_id`、`before?`、`limit?`（默认 20、上限 100）、`caller?`、`origin?` | `{items: [{seq, at, ok, event: WebSearchEvent}], has_more, next_before?}`（按 `seq` 降序分页读取 `web_search_result`/`web_search_failed`）；远程需 `read` 且禁传 `caller` |
+| `web/search` | `workspace`、`query`、`limit?`（默认 5、上限 20）、`backend?`、`session_id?`、`origin?` | `WebSearchRpcResult`（`{ok, backend, query, call_id, results, citations, provider_executed, error?, session_id?}`）；`deny_unknown_fields`，远程需 `read` 且校验已放行 `workspace`（带 `session_id` 时同步 `authorize_session`），遵循 `[web].mode` 与不静默回退 |
+| `web/fetch` | `workspace`、`url`、`raw?`、`session_id?`、`origin?` | `WebFetchResult`（`{ok, url, status?, content_type?, text?, output_id?, truncated, error?}`）；`deny_unknown_fields`，远程需 `read`；带 `session_id` 时归档完整正文并返 `output_id`（可经 `artifacts/read` 分页读取），HTTP ≥ 400 或不可读返回 `ok=false` 与 `error` |
+| `web/scrape` | `workspace`、`url`、`formats?`、`only_main_content?`、`include_tags?`、`exclude_tags?`、`max_length?`、`backend?`、`session_id?`、`origin?` | `WebScrapeResult`；`deny_unknown_fields`，远程需 `read`，复用宿主本地与 CRW/Firecrawl MCP 抓取逻辑，带 `session_id` 时归档并返回 `output_id` |
+| `web/map` | `workspace`、`url`、`search?`、`limit?`（默认 100、上限 500）、`include_paths?`、`exclude_paths?`、`backend?`、`session_id?`、`origin?` | `WebMapResult`；`deny_unknown_fields`，远程需 `read`，返回规范化同源链接列表 |
+| `web/crawl` | `workspace`、`url?`、`job_id?`、`limit?`、`max_depth?`、`include_paths?`、`exclude_paths?`、`backend?`、`session_id?`、`origin?` | `WebCrawlResult`；`deny_unknown_fields`，传 `job_id` 查询状态需 `read`、传 `url` 启动新爬取需 `message`（二者互斥且必传其一），MCP 透传不静默回退，带 `session_id` 时归档完整结果并返 `output_id` |
 | `ui/panels` | `session_id`、`caller?`、`origin?` | `{panels: [{id, session_id, turn_id, key?, title, body, actions: [{name, label, kind?}], revision, updated_at}]}`（按首次出现顺序返回每块面板 `id` 的最新持久化状态）；远程需 `read` 且禁传 `caller` |
 | `session/worktreeRemove` | `session_id`、`force?`、`origin?` | `{}`，需 `control`。有活动回合或撤销，或有 `starting`/`running` 持久作业占用该 worktree（`cwd` 在其根目录下）时返回 `busy`；有未提交改动或未合并提交时须 `force=true` 否则返回 `invalid`；删除后保留分支、会话保持只读可查 |
 | `session/peers` | `session_id` | `{sessions: [...]}`；`deny_unknown_fields`，无 `origin` |

@@ -31,11 +31,13 @@ use super::{
         SessionWatchResult, SessionWatchesParams, SessionWatchesResult, SessionWebSearchesParams,
         SessionWebSearchesResult, SessionWorktreeRemoveParams, SessionsListParams,
         SessionsListResult, TrustStatusKind, TurnCancelParams, TurnCancelResult, TurnStartParams,
-        TurnStartResult, UiPanelInfo, UiPanelsParams, UiPanelsResult, WebSearchRecord,
-        WorkspaceCompleteParams, WorkspaceCompleteResult, WorkspaceConfigParams,
-        WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceFileReadParams, WorkspaceFileReadResult,
-        WorkspaceFileWriteParams, WorkspaceFileWriteResult, WorkspaceGitResult,
-        WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams, WorkspaceTrustResult,
+        TurnStartResult, UiPanelInfo, UiPanelsParams, UiPanelsResult, WebCrawlParams,
+        WebFetchParams, WebFetchResult, WebMapParams, WebScrapeParams, WebSearchParams,
+        WebSearchRecord, WebSearchRpcResult, WorkspaceCompleteParams, WorkspaceCompleteResult,
+        WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceFileReadParams,
+        WorkspaceFileReadResult, WorkspaceFileWriteParams, WorkspaceFileWriteResult,
+        WorkspaceGitResult, WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams,
+        WorkspaceTrustResult,
     },
 };
 use crate::{
@@ -48,7 +50,10 @@ use crate::{
 use jsonrpsee::types::{ErrorObjectOwned, error::ErrorCode};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 fn map_op_err(err: OpError) -> ErrorObjectOwned {
     rpc_error(err.code, err.message)
@@ -3463,6 +3468,210 @@ pub(super) fn session_import(
     let source = expand_path(&params.source);
     crate::portable::import_session(&svc.state, &source, &ws)
         .map_err(|e| map_op_err(OpError::classify(e)))
+}
+
+const WEB_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct WebRpcContext {
+    config: Config,
+    history: Option<history::History>,
+    session_id: Option<String>,
+    mcp: crate::mcp::Mcp,
+    cancellation: crate::cancel::Cancellation,
+    deadline: Option<std::time::Instant>,
+}
+
+fn prepare_web_rpc(
+    svc: &Service,
+    origin: Option<&Origin>,
+    needed: Permission,
+    workspace: &str,
+    session_id: Option<&str>,
+) -> std::result::Result<WebRpcContext, ErrorObjectOwned> {
+    if workspace.trim().is_empty() {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            "workspace must not be empty",
+        ));
+    }
+    let ws = expand_path(workspace);
+    check_origin(svc, origin, needed, Some(&ws))?;
+    let (session_id, history) = match session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sid) => {
+            let session_ws = authorize_session(svc, origin, needed, sid, Some(workspace))?;
+            let hist = history::History::open(&session_ws, &svc.state, sid, false)
+                .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+            (Some(sid.to_owned()), Some(hist))
+        }
+        None => (None, None),
+    };
+    let options = build_options(svc, origin, Some(ws), None, None, None, None)?;
+    let config =
+        Config::load(options).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    let mut env_refs = config.env_references.clone();
+    env_refs.extend(config.mcp_env_references.iter().cloned());
+    let mcp = crate::mcp::Mcp::new(
+        config.mcp.clone(),
+        &config.workspace,
+        &config.execution,
+        &env_refs,
+    )
+    .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    let deadline = Some(std::time::Instant::now() + WEB_RPC_TIMEOUT);
+    let (cancellation, deadline) =
+        crate::cancel::Cancellation::new().follow_with_deadline(deadline);
+    Ok(WebRpcContext {
+        config,
+        history,
+        session_id,
+        mcp,
+        cancellation,
+        deadline,
+    })
+}
+
+impl WebRpcContext {
+    fn exec_ctx(&self) -> crate::runtime::WebExecCtx<'_> {
+        crate::runtime::WebExecCtx {
+            web: &self.config.web,
+            mcp: &self.mcp,
+            result_bytes: self.config.execution.result_bytes,
+            history: self.history.as_ref(),
+            cancellation: &self.cancellation,
+            deadline: self.deadline,
+        }
+    }
+}
+
+pub(super) fn web_search(
+    svc: &Service,
+    params: WebSearchParams,
+) -> std::result::Result<WebSearchRpcResult, ErrorObjectOwned> {
+    let ctx = prepare_web_rpc(
+        svc,
+        params.origin.as_ref(),
+        Permission::Read,
+        &params.workspace,
+        params.session_id.as_deref(),
+    )?;
+    let limit = params.limit.unwrap_or(5).clamp(1, 20);
+    let exec = ctx.exec_ctx();
+    Ok(crate::runtime::run_web_search(
+        &exec,
+        &params.query,
+        limit,
+        params.backend.as_deref(),
+        ctx.session_id.clone(),
+    ))
+}
+
+pub(super) fn web_fetch(
+    svc: &Service,
+    params: WebFetchParams,
+) -> std::result::Result<WebFetchResult, ErrorObjectOwned> {
+    let ctx = prepare_web_rpc(
+        svc,
+        params.origin.as_ref(),
+        Permission::Read,
+        &params.workspace,
+        params.session_id.as_deref(),
+    )?;
+    let exec = ctx.exec_ctx();
+    crate::runtime::run_web_fetch(&exec, &params.url, params.raw)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))
+}
+
+pub(super) fn web_scrape(
+    svc: &Service,
+    params: WebScrapeParams,
+) -> std::result::Result<crate::web::WebScrapeResult, ErrorObjectOwned> {
+    let ctx = prepare_web_rpc(
+        svc,
+        params.origin.as_ref(),
+        Permission::Read,
+        &params.workspace,
+        params.session_id.as_deref(),
+    )?;
+    let options = crate::web::WebScrapeOptions {
+        formats: params.formats,
+        only_main_content: params.only_main_content,
+        include_tags: params.include_tags,
+        exclude_tags: params.exclude_tags,
+        max_length: params.max_length,
+        backend: params.backend,
+    };
+    let exec = ctx.exec_ctx();
+    crate::runtime::run_web_scrape(&exec, &params.url, &options)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))
+}
+
+pub(super) fn web_map(
+    svc: &Service,
+    params: WebMapParams,
+) -> std::result::Result<crate::web::WebMapResult, ErrorObjectOwned> {
+    let ctx = prepare_web_rpc(
+        svc,
+        params.origin.as_ref(),
+        Permission::Read,
+        &params.workspace,
+        params.session_id.as_deref(),
+    )?;
+    let options = crate::web::WebMapOptions {
+        search: params.search,
+        limit: params.limit.unwrap_or(100).clamp(1, 500),
+        include_paths: params.include_paths,
+        exclude_paths: params.exclude_paths,
+        backend: params.backend,
+    };
+    let exec = ctx.exec_ctx();
+    Ok(crate::runtime::run_web_map(&exec, &params.url, &options))
+}
+
+pub(super) fn web_crawl(
+    svc: &Service,
+    params: WebCrawlParams,
+) -> std::result::Result<crate::web::WebCrawlResult, ErrorObjectOwned> {
+    let has_url = params.url.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let has_job = params
+        .job_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let needed = if has_url {
+        Permission::Message
+    } else {
+        Permission::Read
+    };
+    let ctx = prepare_web_rpc(
+        svc,
+        params.origin.as_ref(),
+        needed,
+        &params.workspace,
+        params.session_id.as_deref(),
+    )?;
+    if has_url && has_job {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            "web/crawl accepts either url or job_id, not both",
+        ));
+    }
+    if !has_url && !has_job {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            "web/crawl requires either url or job_id",
+        ));
+    }
+    let options = crate::web::WebCrawlOptions {
+        url: params.url,
+        job_id: params.job_id,
+        limit: params.limit,
+        max_depth: params.max_depth,
+        include_paths: params.include_paths,
+        exclude_paths: params.exclude_paths,
+        backend: params.backend,
+    };
+    let exec = ctx.exec_ctx();
+    crate::runtime::run_web_crawl(&exec, &options)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))
 }
 
 #[cfg(test)]
