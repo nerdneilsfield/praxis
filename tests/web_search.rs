@@ -1398,3 +1398,205 @@ print(json.dumps({{
     );
     Ok(())
 }
+
+#[test]
+fn web_map_local_integration() -> Result<()> {
+    let root = TempRoot::new("pws-map-")?;
+    let ws = root.path.join("ws");
+    let state = root.path.join("state");
+    fs::create_dir_all(&ws)?;
+    fs::create_dir_all(&state)?;
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let base = format!("http://{addr}");
+    let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_bg = Arc::clone(&seen);
+    let html_body = concat!(
+        "<!doctype html><html><head>",
+        "<title>Site Home</title>",
+        "<meta name=\"description\" content=\"Main index\">",
+        "<link rel=\"canonical\" href=\"/home/\">",
+        "</head><body>",
+        "<nav><a href=\"/docs/\">Docs Root</a></nav>",
+        "<main>",
+        "<a href=\"/docs/guide?b=2&amp;a=1#frag1\" title=\"Guide Desc\">Guide</a>",
+        "<a href=\"/docs/guide?a=1&amp;b=2&amp;a=1#frag2\">Guide Dup</a>",
+        "<a href=\"/docs/old\">Legacy Docs</a>",
+        "<a href=\"/docs2/skip\">Docs2</a>",
+        "<a href=\"/blog/news\">News Update</a>",
+        "<a href=\"https://external.example.org/docs/outside\">External</a>",
+        "</main></body></html>"
+    )
+    .to_owned();
+
+    let server = thread::spawn(move || {
+        for _ in 0..5 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            let _ = reader.read_line(&mut req_line);
+            let path = req_line.split_whitespace().nth(1).unwrap_or("/").to_owned();
+            let mut ua = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("user-agent")
+                {
+                    ua = v.trim().to_owned();
+                }
+            }
+            seen_bg.lock().unwrap().push((path.clone(), ua));
+
+            let response = match path.as_str() {
+                "/" => format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    html_body.len(),
+                    html_body
+                )
+                .into_bytes(),
+                "/forbidden" => {
+                    let body = "blocked locally";
+                    format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                    .into_bytes()
+                }
+                _ => b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found".to_vec(),
+            };
+            let _ = stream.write_all(&response);
+            let _ = stream.flush();
+        }
+    });
+
+    let cfg_path = root.path.join("praxis.toml");
+    fs::write(&cfg_path, "[web]\nmode = \"auto\"\n")?;
+    let cfg = Config::load(Options {
+        workspace: Some(ws),
+        config: Some(cfg_path),
+        state_dir: Some(state),
+        ..Default::default()
+    })?;
+    let mut session = Session::create(&cfg)?;
+
+    let py = format!(
+        r#"
+import json, praxis
+
+all_res = await praxis.web.map({base:?} + "/")
+filtered = await praxis.web.map({base:?} + "/", include_paths=["/docs"], exclude_paths=["/docs/old"])
+searched = await praxis.web.map({base:?} + "/", search="GUIDE desc")
+capped = await praxis.web.map({base:?} + "/", limit=2)
+err = await praxis.web.map({base:?} + "/forbidden")
+bad = await praxis.web.map({base:?} + "/", backend="unknown")
+
+def dump(r):
+    return {{
+        "ok": r.ok,
+        "backend": r.backend,
+        "status": r.status,
+        "final_url": r.final_url,
+        "truncated": r.truncated,
+        "error": r.error,
+        "links": [{{"url": l.url, "title": l.title, "description": l.description, "source": l.source}} for l in r.links],
+    }}
+
+print(json.dumps({{
+    "all": dump(all_res),
+    "filtered": dump(filtered),
+    "searched": dump(searched),
+    "capped": dump(capped),
+    "err": dump(err),
+    "bad": dump(bad),
+}}))
+"#
+    );
+
+    let out = run_py(&cfg, &mut session, &py)?;
+    let _ = server.join();
+    let v: Value = serde_json::from_str(out.trim())?;
+
+    let all = &v["all"];
+    assert_eq!(all["ok"], true, "{all}");
+    assert_eq!(all["backend"], "local");
+    assert_eq!(all["status"], 200);
+    assert_eq!(all["truncated"], false);
+    let urls: Vec<&str> = all["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["url"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        urls,
+        vec![
+            format!("{base}/"),
+            format!("{base}/home"),
+            format!("{base}/docs"),
+            format!("{base}/docs/guide?a=1&b=2"),
+            format!("{base}/docs/old"),
+            format!("{base}/docs2/skip"),
+            format!("{base}/blog/news"),
+        ]
+    );
+    assert_eq!(all["links"][0]["source"], "page");
+    assert_eq!(all["links"][0]["title"], "Site Home");
+    assert_eq!(all["links"][0]["description"], "Main index");
+    assert_eq!(all["links"][1]["source"], "canonical");
+    assert_eq!(all["links"][3]["source"], "link");
+    assert_eq!(all["links"][3]["title"], "Guide");
+    assert_eq!(all["links"][3]["description"], "Guide Desc");
+
+    let furls: Vec<&str> = v["filtered"]["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["url"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        furls,
+        vec![format!("{base}/docs"), format!("{base}/docs/guide?a=1&b=2")]
+    );
+
+    let surls: Vec<&str> = v["searched"]["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["url"].as_str().unwrap())
+        .collect();
+    assert_eq!(surls, vec![format!("{base}/docs/guide?a=1&b=2")]);
+
+    assert_eq!(v["capped"]["links"].as_array().unwrap().len(), 2);
+    assert_eq!(v["capped"]["truncated"], true);
+
+    assert_eq!(v["err"]["ok"], false);
+    assert_eq!(v["err"]["status"], 403);
+    let ferr = v["err"]["error"].as_str().unwrap();
+    assert!(ferr.contains("403"), "{ferr}");
+    assert!(ferr.contains("blocked locally"), "{ferr}");
+
+    assert_eq!(v["bad"]["ok"], false);
+    assert!(
+        v["bad"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("not available yet"),
+        "{}",
+        v["bad"]
+    );
+
+    let reqs = seen.lock().unwrap();
+    assert_eq!(reqs.len(), 5, "{reqs:?}");
+    assert!(
+        reqs.iter().all(|(_, ua)| ua.contains("Praxis/")),
+        "{reqs:?}"
+    );
+    Ok(())
+}

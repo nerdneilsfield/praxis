@@ -74,6 +74,52 @@ pub struct WebScrapeResult {
     pub error: Option<String>,
 }
 
+fn default_map_limit() -> usize {
+    100
+}
+
+/// Options for `web.map`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WebMapOptions {
+    #[serde(default)]
+    pub search: Option<String>,
+    #[serde(default = "default_map_limit")]
+    pub limit: usize,
+    #[serde(default)]
+    pub include_paths: Vec<String>,
+    #[serde(default)]
+    pub exclude_paths: Vec<String>,
+    #[serde(default)]
+    pub backend: Option<String>,
+}
+
+/// One discovered, normalized, same-origin URL entry from `web.map`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WebMapEntry {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub source: String,
+}
+
+/// Unified result returned by `web.map`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WebMapResult {
+    pub ok: bool,
+    pub backend: String,
+    pub url: String,
+    pub final_url: String,
+    pub status: u16,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<WebMapEntry>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Default Praxis User-Agent containing a browser-compatible prefix and product version.
 pub fn default_user_agent() -> &'static str {
     concat!(
@@ -133,8 +179,8 @@ pub fn error_excerpt(body: &str, max_chars: usize) -> String {
 #[cfg(feature = "local")]
 mod local {
     use super::{
-        ACCEPT_LANGUAGE, PAGE_ACCEPT, WebLink, WebScrapeOptions, WebScrapeResult,
-        effective_user_agent, error_excerpt,
+        ACCEPT_LANGUAGE, PAGE_ACCEPT, WebLink, WebMapEntry, WebMapOptions, WebMapResult,
+        WebScrapeOptions, WebScrapeResult, effective_user_agent, error_excerpt,
     };
     use crate::{Result, cancel::Cancellation, config::Web};
     use std::collections::HashMap;
@@ -1094,6 +1140,251 @@ mod local {
         scrape_fetched_page(page, &formats, options)
     }
 
+    impl WebMapResult {
+        fn failed(url: impl Into<String>, error: impl Into<String>) -> Self {
+            Self {
+                ok: false,
+                backend: "local".into(),
+                url: url.into(),
+                error: Some(error.into()),
+                ..Default::default()
+            }
+        }
+    }
+
+    pub(super) fn normalize_map_url(raw: &str) -> Option<url::Url> {
+        let mut parsed = url::Url::parse(raw).ok()?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return None;
+        }
+        parsed.set_fragment(None);
+        let trimmed_path = parsed.path().trim_end_matches('/');
+        if trimmed_path.is_empty() {
+            parsed.set_path("/");
+        } else if trimmed_path.len() != parsed.path().len() {
+            let owned = trimmed_path.to_owned();
+            parsed.set_path(&owned);
+        }
+        if parsed.query().is_some() {
+            let mut pairs: Vec<(String, String)> = parsed
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            pairs.sort();
+            pairs.dedup();
+            if pairs.is_empty() {
+                parsed.set_query(None);
+            } else {
+                parsed
+                    .query_pairs_mut()
+                    .clear()
+                    .extend_pairs(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+            }
+        }
+        Some(parsed)
+    }
+
+    fn normalize_path_prefixes(raw: &[String]) -> Vec<String> {
+        let mut out = Vec::new();
+        for item in raw {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let with_slash = if trimmed.starts_with('/') {
+                trimmed.to_owned()
+            } else {
+                format!("/{trimmed}")
+            };
+            let norm = with_slash.trim_end_matches('/');
+            let norm = if norm.is_empty() { "/" } else { norm };
+            if !out.iter().any(|existing: &String| existing == norm) {
+                out.push(norm.to_owned());
+            }
+        }
+        out
+    }
+
+    fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+        if prefix == "/" {
+            return path.starts_with('/');
+        }
+        path == prefix
+            || path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+
+    fn matches_search(entry: &WebMapEntry, tokens: &[String]) -> bool {
+        if tokens.is_empty() {
+            return true;
+        }
+        let url_l = entry.url.to_lowercase();
+        let title_l = entry.title.as_deref().map(str::to_lowercase);
+        let desc_l = entry.description.as_deref().map(str::to_lowercase);
+        tokens.iter().all(|tok| {
+            url_l.contains(tok.as_str())
+                || title_l.as_deref().is_some_and(|t| t.contains(tok.as_str()))
+                || desc_l.as_deref().is_some_and(|d| d.contains(tok.as_str()))
+        })
+    }
+
+    /// Maps a scraped page into normalized, deduplicated, filtered same-origin URL entries.
+    pub(super) fn map_scraped_page(scraped: ScrapedPage, options: &WebMapOptions) -> WebMapResult {
+        if !scraped.result.ok {
+            let error = scraped
+                .result
+                .error
+                .map(|msg| msg.replacen("web.scrape ", "web.map ", 1));
+            return WebMapResult {
+                ok: false,
+                backend: "local".into(),
+                url: scraped.result.url,
+                final_url: scraped.result.final_url,
+                status: scraped.result.status,
+                links: Vec::new(),
+                truncated: scraped.cut || scraped.result.truncated,
+                error,
+            };
+        }
+
+        let Some(base) = normalize_map_url(&scraped.result.final_url)
+            .or_else(|| normalize_map_url(&scraped.result.url))
+        else {
+            return WebMapResult::failed(
+                scraped.result.url,
+                "web.map could not parse final URL as http/https",
+            );
+        };
+        let origin = base.origin();
+
+        let mut entries: Vec<(String, WebMapEntry)> = Vec::new();
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        let mut push_candidate =
+            |raw_url: &str, title: Option<String>, description: Option<String>, source: &str| {
+                let Some(norm) = normalize_map_url(raw_url) else {
+                    return;
+                };
+                if norm.origin() != origin {
+                    return;
+                }
+                let key = norm.to_string();
+                if let Some(&idx) = seen.get(&key) {
+                    if entries[idx].1.title.is_none() {
+                        entries[idx].1.title = title;
+                    }
+                    if entries[idx].1.description.is_none() {
+                        entries[idx].1.description = description;
+                    }
+                } else {
+                    seen.insert(key.clone(), entries.len());
+                    entries.push((
+                        norm.path().to_owned(),
+                        WebMapEntry {
+                            url: key,
+                            title,
+                            description,
+                            source: source.to_owned(),
+                        },
+                    ));
+                }
+            };
+
+        push_candidate(
+            &scraped.result.final_url,
+            scraped.result.title,
+            scraped.result.description,
+            "page",
+        );
+        if let Some(canonical) = scraped.result.canonical.as_deref() {
+            push_candidate(canonical, None, None, "canonical");
+        }
+        for link in scraped.result.links {
+            let title = link.text.or_else(|| link.title.clone());
+            let description = link
+                .title
+                .filter(|lt| title.as_deref() != Some(lt.as_str()));
+            push_candidate(&link.url, title, description, "link");
+        }
+
+        let include_paths = normalize_path_prefixes(&options.include_paths);
+        let exclude_paths = normalize_path_prefixes(&options.exclude_paths);
+        let tokens: Vec<String> = options
+            .search
+            .as_deref()
+            .map(|s| s.split_whitespace().map(str::to_lowercase).collect())
+            .unwrap_or_default();
+
+        let mut links: Vec<WebMapEntry> = entries
+            .into_iter()
+            .filter(|(path, _)| {
+                (include_paths.is_empty()
+                    || include_paths.iter().any(|p| path_matches_prefix(path, p)))
+                    && !exclude_paths.iter().any(|p| path_matches_prefix(path, p))
+            })
+            .filter(|(_, entry)| matches_search(entry, &tokens))
+            .map(|(_, entry)| entry)
+            .collect();
+
+        let limit = options.limit.clamp(1, 500);
+        let over_limit = links.len() > limit;
+        links.truncate(limit);
+
+        WebMapResult {
+            ok: true,
+            backend: "local".into(),
+            url: scraped.result.url,
+            final_url: scraped.result.final_url,
+            status: scraped.result.status,
+            links,
+            truncated: over_limit || scraped.cut || scraped.result.truncated,
+            error: None,
+        }
+    }
+
+    /// Discovers normalized same-origin URLs from one page via local `scrape_page`.
+    pub(crate) fn map_site(
+        client: &reqwest::Client,
+        runtime: &tokio::runtime::Runtime,
+        web: &Web,
+        url: &str,
+        options: &WebMapOptions,
+        fetch_limit: usize,
+        cancellation: &Cancellation,
+    ) -> WebMapResult {
+        let backend = options
+            .backend
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .map(str::to_ascii_lowercase);
+        if let Some(name) = backend.as_deref()
+            && !matches!(name, "auto" | "local")
+        {
+            return WebMapResult::failed(
+                url,
+                format!("web.map backend `{name}` is not available yet"),
+            );
+        }
+
+        let scrape_options = WebScrapeOptions {
+            formats: vec!["links".into()],
+            only_main_content: false,
+            backend: options.backend.clone(),
+            ..Default::default()
+        };
+        let scraped = scrape_page(
+            client,
+            runtime,
+            web,
+            url,
+            &scrape_options,
+            fetch_limit,
+            cancellation,
+        );
+        map_scraped_page(scraped, options)
+    }
+
     /// Applies the unified Praxis HTTP request profile (`User-Agent`, `Accept`, `Accept-Language`).
     pub fn apply_profile(
         builder: reqwest::RequestBuilder,
@@ -1218,7 +1509,7 @@ pub(crate) use local::extract_links;
 #[cfg(feature = "local")]
 pub use local::{FetchedPage, apply_profile};
 #[cfg(feature = "local")]
-pub(crate) use local::{ScrapedPage, fetch_page, scrape_page, truncate_utf8};
+pub(crate) use local::{ScrapedPage, fetch_page, map_site, scrape_page, truncate_utf8};
 
 #[cfg(test)]
 mod tests {
@@ -1443,5 +1734,158 @@ mod tests {
         let (slice, cut) = truncate_utf8("abc", 10);
         assert_eq!(slice, "abc");
         assert!(!cut);
+    }
+
+    #[cfg(feature = "local")]
+    #[test]
+    fn map_normalizes_urls_dedups_and_filters_same_origin() {
+        let scraped = ScrapedPage {
+            result: WebScrapeResult {
+                ok: true,
+                backend: "local".into(),
+                url: "https://example.com/start".into(),
+                final_url: "https://example.com/docs/".into(),
+                status: 200,
+                content_type: "text/html".into(),
+                title: Some("Docs Home".into()),
+                description: Some("Site documentation".into()),
+                canonical: Some("https://example.com/docs?b=2&a=1&a=1#top".into()),
+                links: vec![
+                    WebLink {
+                        url: "https://example.com/docs/#section".into(),
+                        text: Some("Self Dup".into()),
+                        title: None,
+                    },
+                    WebLink {
+                        url: "https://example.com/docs?a=1&b=2#other".into(),
+                        text: Some("Canonical Page".into()),
+                        title: Some("Query Guide".into()),
+                    },
+                    WebLink {
+                        url: "https://other.example.org/docs/external".into(),
+                        text: Some("External".into()),
+                        title: None,
+                    },
+                    WebLink {
+                        url: "https://example.com/docs/guide/".into(),
+                        text: None,
+                        title: Some("Guide Title".into()),
+                    },
+                    WebLink {
+                        url: "https://example.com/docs2/nope".into(),
+                        text: Some("Docs2".into()),
+                        title: None,
+                    },
+                    WebLink {
+                        url: "https://example.com/blog/post".into(),
+                        text: Some("Blog Post".into()),
+                        title: None,
+                    },
+                    WebLink {
+                        url: "https://example.com/".into(),
+                        text: Some("Root".into()),
+                        title: None,
+                    },
+                ],
+                ..Default::default()
+            },
+            archive_ext: None,
+            archive_body: None,
+            cut: false,
+        };
+
+        let all = local::map_scraped_page(
+            ScrapedPage {
+                result: scraped.result.clone(),
+                archive_ext: None,
+                archive_body: None,
+                cut: false,
+            },
+            &WebMapOptions {
+                limit: 100,
+                ..Default::default()
+            },
+        );
+        assert!(all.ok);
+        assert_eq!(all.backend, "local");
+        assert!(!all.truncated);
+        let urls: Vec<&str> = all.links.iter().map(|e| e.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://example.com/docs",
+                "https://example.com/docs?a=1&b=2",
+                "https://example.com/docs/guide",
+                "https://example.com/docs2/nope",
+                "https://example.com/blog/post",
+                "https://example.com/",
+            ]
+        );
+        assert_eq!(all.links[0].source, "page");
+        assert_eq!(all.links[0].title.as_deref(), Some("Docs Home"));
+        assert_eq!(
+            all.links[0].description.as_deref(),
+            Some("Site documentation")
+        );
+        // Canonical entry gets title/description filled in from later matching link.
+        assert_eq!(all.links[1].source, "canonical");
+        assert_eq!(all.links[1].title.as_deref(), Some("Canonical Page"));
+        assert_eq!(all.links[1].description.as_deref(), Some("Query Guide"));
+        // Link with only title attribute uses it as title and leaves description None.
+        assert_eq!(all.links[2].source, "link");
+        assert_eq!(all.links[2].title.as_deref(), Some("Guide Title"));
+        assert_eq!(all.links[2].description, None);
+
+        // Segment-safe include_paths + exclude_paths
+        let filtered = local::map_scraped_page(
+            ScrapedPage {
+                result: scraped.result.clone(),
+                archive_ext: None,
+                archive_body: None,
+                cut: false,
+            },
+            &WebMapOptions {
+                limit: 100,
+                include_paths: vec!["docs/".into()],
+                exclude_paths: vec!["/docs/guide".into()],
+                ..Default::default()
+            },
+        );
+        let furls: Vec<&str> = filtered.links.iter().map(|e| e.url.as_str()).collect();
+        assert_eq!(
+            furls,
+            vec![
+                "https://example.com/docs",
+                "https://example.com/docs?a=1&b=2",
+            ]
+        );
+
+        // Multi-word case-insensitive search across URL, title, description + limit truncation
+        let searched = local::map_scraped_page(
+            ScrapedPage {
+                result: scraped.result.clone(),
+                archive_ext: None,
+                archive_body: None,
+                cut: false,
+            },
+            &WebMapOptions {
+                search: Some("CANONICAL   guide".into()),
+                limit: 10,
+                ..Default::default()
+            },
+        );
+        assert_eq!(searched.links.len(), 1);
+        assert_eq!(searched.links[0].url, "https://example.com/docs?a=1&b=2");
+        assert!(!searched.truncated);
+
+        let capped = local::map_scraped_page(
+            scraped,
+            &WebMapOptions {
+                limit: 2,
+                ..Default::default()
+            },
+        );
+        assert_eq!(capped.links.len(), 2);
+        assert!(capped.truncated);
     }
 }

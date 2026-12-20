@@ -850,6 +850,30 @@ class ScrapedPage:
 
 
 @dataclass
+class MapEntry:
+    """web.map 发现的单个同源规范化 URL 条目。"""
+
+    url: str
+    source: str
+    title: str | None = None
+    description: str | None = None
+
+
+@dataclass
+class MapResult:
+    """web.map 的统一结构化结果。error 非空时表示可恢复失败。"""
+
+    ok: bool
+    backend: str
+    url: str
+    final_url: str
+    status: int
+    links: list[MapEntry] = field(default_factory=list)
+    truncated: bool = False
+    error: str | None = None
+
+
+@dataclass
 class SearchResponse:
     """web.search 的统一结构化结果。error 非空时可由模型改选其他 backend。"""
 
@@ -905,6 +929,32 @@ class web:
         )
         links = [_take(WebLink, item) for item in row.get("links") or []]
         return _take(ScrapedPage, {**row, "links": links})
+
+    @staticmethod
+    async def map(
+        url,
+        *,
+        search=None,
+        limit=100,
+        include_paths=None,
+        exclude_paths=None,
+        backend=None,
+    ):
+        """从单页发现同源、规范化、去重后的站点 URL 目录。
+
+        失败时不抛致命异常，而是返回带 error 的 MapResult。
+        """
+        row = await _call(
+            "web.map",
+            url=url,
+            search=search,
+            limit=limit,
+            include_paths=list(include_paths) if include_paths is not None else None,
+            exclude_paths=list(exclude_paths) if exclude_paths is not None else None,
+            backend=backend,
+        )
+        links = [_take(MapEntry, item) for item in row.get("links") or []]
+        return _take(MapResult, {**row, "links": links})
 
     @staticmethod
     async def search(query, *, limit=5, backend=None):

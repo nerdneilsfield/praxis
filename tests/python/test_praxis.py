@@ -294,6 +294,62 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
             },
         )
 
+    async def test_web_map(self):
+        result = {
+            "ok": True,
+            "backend": "local",
+            "url": "https://example.com/",
+            "final_url": "https://example.com/",
+            "status": 200,
+            "links": [
+                {
+                    "url": "https://example.com/docs",
+                    "title": "Docs",
+                    "description": "Guide",
+                    "source": "link",
+                }
+            ],
+            "truncated": True,
+        }
+        async with FakeHost({"result": result}) as host:
+            mapped = await praxis.web.map(
+                "https://example.com/",
+                search="docs",
+                limit=10,
+                include_paths=["/docs"],
+                exclude_paths=["/docs/old"],
+                backend="local",
+            )
+        self.assertIsInstance(mapped, praxis.MapResult)
+        self.assertTrue(mapped.ok)
+        self.assertEqual(mapped.backend, "local")
+        self.assertEqual(mapped.final_url, "https://example.com/")
+        self.assertTrue(mapped.truncated)
+        self.assertIsNone(mapped.error)
+        self.assertEqual(
+            mapped.links,
+            [
+                praxis.MapEntry(
+                    url="https://example.com/docs",
+                    title="Docs",
+                    description="Guide",
+                    source="link",
+                )
+            ],
+        )
+        self.assertEqual(
+            host.requests[0][1],
+            {
+                "op": "web.map",
+                "url": "https://example.com/",
+                "search": "docs",
+                "limit": 10,
+                "include_paths": ["/docs"],
+                "exclude_paths": ["/docs/old"],
+                "backend": "local",
+            },
+        )
+
     async def test_error_codes(self):
         cases = {
             "not_found": praxis.NotFound,

@@ -531,6 +531,7 @@ impl Kernels {
             mpsc::Receiver<crate::web::ScrapedPage>,
             Option<usize>,
         )> = Vec::new();
+        let mut maps: Vec<(UnixStream, mpsc::Receiver<crate::web::WebMapResult>)> = Vec::new();
         let mut searches: Vec<(UnixStream, mpsc::Receiver<WebSearchUpdate>)> = Vec::new();
         type AskReply = std::result::Result<Option<Value>, String>;
         let mut proposals: Vec<mpsc::Receiver<(UnixStream, AskReply)>> = Vec::new();
@@ -597,6 +598,16 @@ impl Kernels {
                         Err(mpsc::TryRecvError::Empty) => {
                             scrapes.push((stream, scraped, max_length))
                         }
+                        Err(mpsc::TryRecvError::Disconnected) => activity = true,
+                    }
+                }
+                for (stream, mapped) in std::mem::take(&mut maps) {
+                    match mapped.try_recv() {
+                        Ok(result) => {
+                            activity = true;
+                            host::respond(stream, serde_json::to_value(result).map_err(Into::into));
+                        }
+                        Err(mpsc::TryRecvError::Empty) => maps.push((stream, mapped)),
                         Err(mpsc::TryRecvError::Disconnected) => activity = true,
                     }
                 }
@@ -967,6 +978,36 @@ impl Kernels {
                                 ));
                             });
                             scrapes.push((stream, rx, max_length));
+                        }
+                        Request::WebMap {
+                            url,
+                            search,
+                            limit,
+                            include_paths,
+                            exclude_paths,
+                            backend,
+                        } => {
+                            let web = config.web.clone();
+                            let map_options = crate::web::WebMapOptions {
+                                search,
+                                limit: limit.unwrap_or(100),
+                                include_paths,
+                                exclude_paths,
+                                backend,
+                            };
+                            let (tx, rx) = mpsc::channel();
+                            scope.spawn(move || {
+                                let _ = tx.send(crate::web::map_site(
+                                    &HTTP_CLIENT,
+                                    &RUNTIME,
+                                    &web,
+                                    &url,
+                                    &map_options,
+                                    options.result_bytes * FETCH_FACTOR,
+                                    &cancellation,
+                                ));
+                            });
+                            maps.push((stream, rx));
                         }
                         Request::WebSearch {
                             query,
@@ -1432,6 +1473,7 @@ impl Kernels {
                                     | Request::ArtifactsRead { .. }
                                     | Request::WebFetch { .. }
                                     | Request::WebScrape { .. }
+                                    | Request::WebMap { .. }
                                     | Request::WebSearch { .. } => unreachable!(),
                                 })
                             })();

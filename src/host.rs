@@ -600,6 +600,21 @@ pub(crate) enum Request {
         #[serde(default)]
         backend: Option<String>,
     },
+    /// Discover normalized same-origin URLs from one page.
+    #[serde(rename = "web.map")]
+    WebMap {
+        url: String,
+        #[serde(default)]
+        search: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        include_paths: Vec<String>,
+        #[serde(default)]
+        exclude_paths: Vec<String>,
+        #[serde(default)]
+        backend: Option<String>,
+    },
     /// Unified web search via MCP/Magpie or configured Praxis fallback backend.
     #[serde(rename = "web.search")]
     WebSearch {
@@ -898,6 +913,20 @@ pub enum Web {
         exclude_tags: Vec<String>,
         #[arg(long)]
         max_length: Option<usize>,
+        #[arg(long)]
+        backend: Option<String>,
+    },
+    /// Discover normalized same-origin URLs from one page
+    Map {
+        url: String,
+        #[arg(long)]
+        search: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long = "include-path")]
+        include_paths: Vec<String>,
+        #[arg(long = "exclude-path")]
+        exclude_paths: Vec<String>,
         #[arg(long)]
         backend: Option<String>,
     },
@@ -1305,6 +1334,21 @@ fn to_request(action: Action) -> Result<Request> {
             max_length,
             backend,
         },
+        Action::Web(Web::Map {
+            url,
+            search,
+            limit,
+            include_paths,
+            exclude_paths,
+            backend,
+        }) => Request::WebMap {
+            url,
+            search,
+            limit,
+            include_paths,
+            exclude_paths,
+            backend,
+        },
         Action::Web(Web::Search {
             query,
             limit,
@@ -1557,6 +1601,55 @@ mod tests {
                 assert_eq!(include_tags, vec!["article"]);
                 assert_eq!(exclude_tags, vec!["aside"]);
                 assert_eq!(max_length, Some(512));
+                assert_eq!(backend.as_deref(), Some("local"));
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn host_web_map_cli_parses_options() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(subcommand)]
+            action: super::Action,
+        }
+
+        let parsed = Wrapper::try_parse_from([
+            "host",
+            "web",
+            "map",
+            "https://example.com/",
+            "--search",
+            "api guide",
+            "--limit",
+            "25",
+            "--include-path",
+            "/docs",
+            "--include-path",
+            "/api",
+            "--exclude-path",
+            "/docs/old",
+            "--backend",
+            "local",
+        ])
+        .unwrap();
+        match super::to_request(parsed.action).unwrap() {
+            super::Request::WebMap {
+                url,
+                search,
+                limit,
+                include_paths,
+                exclude_paths,
+                backend,
+            } => {
+                assert_eq!(url, "https://example.com/");
+                assert_eq!(search.as_deref(), Some("api guide"));
+                assert_eq!(limit, Some(25));
+                assert_eq!(include_paths, vec!["/docs", "/api"]);
+                assert_eq!(exclude_paths, vec!["/docs/old"]);
                 assert_eq!(backend.as_deref(), Some("local"));
             }
             other => panic!("unexpected request: {other:?}"),
