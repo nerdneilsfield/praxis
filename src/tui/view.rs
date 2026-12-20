@@ -2014,11 +2014,12 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
             };
             let total = draw_pager(pager, &lines, page, jump, None, buffer);
             header(buffer, area, &format!("{} · {total} 行", pager.title));
-            footer(
-                buffer,
-                area,
-                "q/Esc 关闭 · ↑↓/PgUp/PgDn 滚动 · ←→ 横向 · g/G 首尾",
-            );
+            let hint = if matches!(pager.source, PagerSource::Message(_)) {
+                "y 复制 · q/Esc 关闭 · ↑↓/PgUp/PgDn 滚动 · ←→ 横向 · g/G 首尾"
+            } else {
+                "q/Esc 关闭 · ↑↓/PgUp/PgDn 滚动 · ←→ 横向 · g/G 首尾"
+            };
+            footer(buffer, area, hint);
         }
         Some(Popup::Jobs(jobs)) => draw_job(jobs, area, page, buffer),
         Some(Popup::Picker(picker)) => {

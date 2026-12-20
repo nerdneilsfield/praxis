@@ -1073,25 +1073,35 @@ impl App {
                 group: None,
                 line: ratatui::text::Line::raw("新 Agent · 生成处理 Python 脚本（手动提交）"),
             },
+            PickerRow {
+                id: "session_handoff".into(),
+                search: "handoff 交接 跨 agent 快照 bundle".into(),
+                group: None,
+                line: ratatui::text::Line::raw(
+                    "生成跨 Agent 交接包（/handoff，附带此文件快照，保留草稿）",
+                ),
+            },
         ];
         self.tabs[self.active].show_picker(PickerKind::FileHandoff, "交接选区给 Agent", rows, 0);
     }
 
-    fn handle_file_handoff_pick(&mut self, target: &str) {
+    fn handle_file_handoff_pick(&mut self, target: &str) -> Effects {
         let Some((snap_id, snap_rev, cite, ref_only)) = self.pending_handoff.take() else {
             self.hint = Some("交接快照已失效，请重新按 @ 选择选区".into());
-            return;
+            return Vec::new();
         };
         let Some(fid) = self.active_file else {
-            return;
+            return Vec::new();
         };
         let Some(doc) = self.file(fid) else {
-            return;
+            return Vec::new();
         };
         if doc.id != snap_id || doc.content_rev != snap_rev {
             self.hint = Some("文档内容已更新，请重新确认选区后再按 @ 交接".into());
-            return;
+            return Vec::new();
         }
+        let doc_rel_path = doc.path.clone();
+        let doc_is_artifact = doc.artifact_id.is_some();
         let append_text = |existing: &str, addition: &str| -> String {
             if existing.is_empty() {
                 addition.to_owned()
@@ -1102,6 +1112,39 @@ impl App {
             }
         };
         match target {
+            "session_handoff" => {
+                let tab = &mut self.tabs[self.active];
+                let Some(session) = tab.session.clone() else {
+                    self.hint = Some("当前标签还没有会话，请先发送一条消息后再生成交接".into());
+                    return Vec::new();
+                };
+                let (files, format) = if doc_is_artifact {
+                    (Vec::new(), Some(crate::rpc::types::HandoffFormat::Prompt))
+                } else {
+                    (
+                        vec![doc_rel_path],
+                        Some(crate::rpc::types::HandoffFormat::Bundle),
+                    )
+                };
+                self.active_file = None;
+                let tab_id = tab.id;
+                tab.hint = Some("正在生成跨 Agent 交接包…".into());
+                return vec![(
+                    tab_id,
+                    Effect::Handoff {
+                        session: Some(session),
+                        command: super::commands::HandoffCommand::Create {
+                            through_seq: None,
+                            before: None,
+                            after: None,
+                            files,
+                            format,
+                            note: Some(cite),
+                            output: None,
+                        },
+                    },
+                )];
+            }
             "input" => {
                 self.active_file = None;
                 let existing = self.tabs[self.active].editor.text().to_owned();
@@ -1144,6 +1187,7 @@ impl App {
             }
             _ => {}
         }
+        Vec::new()
     }
 
     fn open_table_chart(&mut self, fid: u64, kind: super::table::ChartKind) {
@@ -2460,7 +2504,7 @@ impl App {
                     PickerKind::FileLinks => return self.handle_file_link_pick(&id),
                     PickerKind::FileCheckboxes => self.handle_file_checkbox_pick(&id),
                     PickerKind::TableActions => self.handle_table_action_pick(&id),
-                    PickerKind::FileHandoff => self.handle_file_handoff_pick(&id),
+                    PickerKind::FileHandoff => return self.handle_file_handoff_pick(&id),
                     _ => {}
                 }
             }

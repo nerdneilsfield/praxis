@@ -11344,3 +11344,168 @@ fn web_search_card_updates_in_place_and_sources_picker_copies_cites_and_opens_wo
     assert_eq!(doc.path, "web-sources.md");
     assert!(doc.text.contains("https://ratatui.rs/docs"));
 }
+
+#[test]
+fn handoff_command_parses_creates_preserves_draft_and_copies_from_pager() {
+    use super::commands::{Command, HandoffCommand, parse};
+    use super::popup::Popup;
+    use crate::rpc::types::HandoffFormat;
+
+    // 1. Slash command parsing for create & show + validation.
+    let parsed = parse(
+        "/handoff --file src/main.rs --file \"notes 1.md\" --output /tmp/h.md --through-seq 42 --before 10 --after 5 --format bundle check release",
+    )
+    .unwrap();
+    match parsed {
+        Command::Handoff(HandoffCommand::Create {
+            through_seq,
+            before,
+            after,
+            files,
+            format,
+            note,
+            output,
+        }) => {
+            assert_eq!(through_seq, Some(42));
+            assert_eq!(before, Some(10));
+            assert_eq!(after, Some(5));
+            assert_eq!(files, vec!["src/main.rs", "notes 1.md"]);
+            assert_eq!(format, Some(HandoffFormat::Bundle));
+            assert_eq!(note.as_deref(), Some("check release"));
+            assert_eq!(output.as_deref(), Some("/tmp/h.md"));
+        }
+        _ => panic!("expected Command::Handoff(Create)"),
+    }
+    let show = parse("/handoff show h-abc --output h.md").unwrap();
+    assert!(matches!(
+        show,
+        Command::Handoff(HandoffCommand::Show {
+            ref handoff_id,
+            ref output
+        }) if handoff_id == "h-abc" && output.as_deref() == Some("h.md")
+    ));
+    assert!(parse("/handoff --format prompt --file a.rs").is_err());
+    assert!(parse("/handoff --before 101").is_err());
+
+    // 2. Running /handoff requires an active session and NEVER starts a turn.
+    let mut app = app();
+    app.session = None;
+    app.editor.set("/handoff");
+    let effects = app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(effects.is_empty(), "expected no effects without session");
+    assert!(
+        app.hint
+            .as_deref()
+            .is_some_and(|h| h.contains("还没有会话")),
+        "{:?}",
+        app.hint
+    );
+
+    // Attach a session and run /handoff with flags.
+    app.session = Some("sess-handoff-1".into());
+    app.editor.set("/handoff --file Cargo.toml continue work");
+    let effects = app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        !effects
+            .iter()
+            .any(|(_, e)| matches!(e, Effect::Turn { .. })),
+        "handoff must never auto-send a turn"
+    );
+    match effects.as_slice() {
+        [
+            (
+                _,
+                Effect::Handoff {
+                    session: Some(sid),
+                    command:
+                        HandoffCommand::Create {
+                            files,
+                            note: Some(note),
+                            ..
+                        },
+                },
+            ),
+        ] => {
+            assert_eq!(sid, "sess-handoff-1");
+            assert_eq!(files, &vec!["Cargo.toml".to_owned()]);
+            assert_eq!(note, "continue work");
+        }
+        other => panic!("expected Effect::Handoff, got {} effects", other.len()),
+    }
+
+    // 3. FileHandoff picker option preserves existing chat editor draft untouched and delegates to daemon.
+    app.editor.set("my unsent chat draft");
+    let eff = app.open_file("notes.txt");
+    let (fid, req) = match eff.as_slice() {
+        [(id, Effect::ReadFile(req))] => (*id, req.clone()),
+        other => panic!("expected ReadFile, got {} effects", other.len()),
+    };
+    app.finish_file_read(
+        fid,
+        req.epoch,
+        req.base_edit_gen,
+        Ok(("notes.txt".into(), "r1".into(), b"line1\nline2\n".to_vec())),
+    );
+    app.key(KeyEvent::new(KeyCode::Char('@'), KeyModifiers::NONE));
+    // Move selection to "session_handoff" via Down key.
+    let target_idx = match app.popups.last() {
+        Some(Popup::Picker(p)) => p
+            .rows
+            .iter()
+            .position(|r| r.id == "session_handoff")
+            .expect("session_handoff option in FileHandoff picker"),
+        _ => panic!("expected FileHandoff picker; hint={:?}", app.hint),
+    };
+    for _ in 0..target_idx {
+        app.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    }
+    let pick_eff = app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        app.editor.text(),
+        "my unsent chat draft",
+        "existing chat draft must remain intact"
+    );
+    assert!(
+        !pick_eff
+            .iter()
+            .any(|(_, e)| matches!(e, Effect::Turn { .. })),
+        "file handoff must never auto-send"
+    );
+    match pick_eff.as_slice() {
+        [
+            (
+                _,
+                Effect::Handoff {
+                    session: Some(sid),
+                    command:
+                        HandoffCommand::Create {
+                            files,
+                            format: Some(HandoffFormat::Bundle),
+                            note: Some(_),
+                            ..
+                        },
+                },
+            ),
+        ] => {
+            assert_eq!(sid, "sess-handoff-1");
+            assert_eq!(files, &vec!["notes.txt".to_owned()]);
+        }
+        other => panic!(
+            "expected Effect::Handoff from FileHandoff, got {} effects",
+            other.len()
+        ),
+    }
+
+    // 4. Pressing `y` on the handoff Message Pager copies the prompt and keeps draft intact.
+    let prompt_text = "# Praxis Session Handoff (h1)\n\n- Session: `sess-handoff-1`\n".to_owned();
+    app.popups.push(Popup::Pager(super::popup::Pager::new(
+        "交接 h1",
+        super::popup::PagerSource::Message(prompt_text.clone()),
+    )));
+    let copy_eff = app.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+    assert!(matches!(
+        copy_eff.as_slice(),
+        [(_, Effect::Copy(text))] if text == &prompt_text
+    ));
+    assert_eq!(app.editor.text(), "my unsent chat draft");
+}

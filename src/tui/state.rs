@@ -6,7 +6,9 @@
 mod fork;
 use super::{
     cell::{self, Cell, Exec, Running},
-    commands::{self, BtwCommand, Command, DropTarget, InboxTarget, PaletteAction, Query},
+    commands::{
+        self, BtwCommand, Command, DropTarget, HandoffCommand, InboxTarget, PaletteAction, Query,
+    },
     editor::{Editor, EditorImage, EditorSnapshot},
     markdown,
     popup::{
@@ -385,6 +387,11 @@ pub enum Effect {
     /// Refresh `workspace_files` via `workspace/complete(recursive=true)`.
     RefreshWorkspaceFiles,
     Diff(super::diff::Request),
+    /// `/handoff`: create or inspect a cross-agent handoff via the daemon.
+    Handoff {
+        session: Option<String>,
+        command: HandoffCommand,
+    },
     Quit,
 }
 
@@ -3654,6 +3661,14 @@ impl Tab {
                 {
                     return browser.key(key.code);
                 }
+                if key.code == KeyCode::Char('y')
+                    && key.modifiers.is_empty()
+                    && let PagerSource::Message(text) = &pager.source
+                {
+                    let copy = text.clone();
+                    self.hint = Some("已复制到剪贴板".into());
+                    return vec![Effect::Copy(copy)];
+                }
                 if pager.key(key, 20) {
                     self.popups.pop();
                 }
@@ -5169,6 +5184,19 @@ impl Tab {
             Command::PreviewFile(target) => vec![Effect::PreviewFile(target)],
             Command::EditFile(target) => vec![Effect::EditFile(target)],
             Command::Files => vec![Effect::Files],
+            Command::Handoff(command) => {
+                if matches!(command, HandoffCommand::Create { .. }) && self.session.is_none() {
+                    return Err("当前还没有会话，请先发送一条消息后再生成交接".into());
+                }
+                self.hint = Some(match command {
+                    HandoffCommand::Create { .. } => "正在生成跨 Agent 交接…".into(),
+                    HandoffCommand::Show { .. } => "正在读取交接记录…".into(),
+                });
+                vec![Effect::Handoff {
+                    session: self.session.clone(),
+                    command,
+                }]
+            }
             Command::Revert => {
                 let session = self.session.clone().ok_or("没有活动会话")?;
                 self.plain_result = true;

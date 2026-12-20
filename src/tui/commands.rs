@@ -49,6 +49,23 @@ pub enum BtwCommand {
     Ask(String),
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HandoffCommand {
+    Create {
+        through_seq: Option<i64>,
+        before: Option<i64>,
+        after: Option<i64>,
+        files: Vec<String>,
+        format: Option<crate::rpc::types::HandoffFormat>,
+        note: Option<String>,
+        output: Option<String>,
+    },
+    Show {
+        handoff_id: String,
+        output: Option<String>,
+    },
+}
+
 pub enum Command {
     Images(Option<crate::config::ImageMode>),
     Sidebar(String),
@@ -138,6 +155,142 @@ pub enum Command {
     EditFile(String),
     /// `/files`: fuzzy-search workspace files and open a peek preview.
     Files,
+    /// `/handoff`: create or inspect a cross-agent handoff prompt / bundle.
+    Handoff(HandoffCommand),
+}
+
+const HANDOFF_USAGE: &str = "用法: /handoff [--file <路径>]... [--output <路径>] [--through-seq <N>] [--before <N>] [--after <N>] [--format prompt|bundle] [说明] | /handoff show <ID> [--output <路径>]";
+
+fn handoff_command(arg: &str) -> Result<Command> {
+    let mut rest = arg.trim();
+    if let Some((first, tail)) = split_word(rest)
+        && first == "show"
+    {
+        let mut r = tail.trim_start();
+        let mut handoff_id: Option<String> = None;
+        let mut output: Option<String> = None;
+        while !r.is_empty() {
+            let Some((tok, next)) = split_word(r) else {
+                break;
+            };
+            if tok == "--output" || tok == "-o" {
+                let (val, after) = split_word(next.trim_start()).ok_or(HANDOFF_USAGE)?;
+                output = Some(val);
+                r = after.trim_start();
+            } else if tok.starts_with('-') {
+                return Err(HANDOFF_USAGE.into());
+            } else if handoff_id.is_none() {
+                handoff_id = Some(tok);
+                r = next.trim_start();
+            } else {
+                return Err(HANDOFF_USAGE.into());
+            }
+        }
+        let handoff_id = handoff_id.ok_or(HANDOFF_USAGE)?;
+        return Ok(Command::Handoff(HandoffCommand::Show {
+            handoff_id,
+            output,
+        }));
+    }
+
+    let mut through_seq = None;
+    let mut before = None;
+    let mut after = None;
+    let mut files = Vec::new();
+    let mut format = None;
+    let mut output = None;
+    let mut note_parts = Vec::new();
+    let mut end_of_flags = false;
+
+    while !rest.is_empty() {
+        let Some((tok, next)) = split_word(rest) else {
+            break;
+        };
+        if !end_of_flags && tok == "--" {
+            end_of_flags = true;
+            rest = next.trim_start();
+            continue;
+        }
+        if !end_of_flags {
+            match tok.as_str() {
+                "--file" | "-f" => {
+                    let (val, tail) = split_word(next.trim_start()).ok_or(HANDOFF_USAGE)?;
+                    files.push(val);
+                    rest = tail.trim_start();
+                    continue;
+                }
+                "--output" | "-o" => {
+                    let (val, tail) = split_word(next.trim_start()).ok_or(HANDOFF_USAGE)?;
+                    output = Some(val);
+                    rest = tail.trim_start();
+                    continue;
+                }
+                "--through-seq" => {
+                    let (val, tail) = split_word(next.trim_start()).ok_or(HANDOFF_USAGE)?;
+                    let seq_num: i64 = val
+                        .trim_start_matches('#')
+                        .parse()
+                        .map_err(|_| HANDOFF_USAGE)?;
+                    if seq_num < 0 {
+                        return Err(HANDOFF_USAGE.into());
+                    }
+                    through_seq = Some(seq_num);
+                    rest = tail.trim_start();
+                    continue;
+                }
+                "--before" => {
+                    let (val, tail) = split_word(next.trim_start()).ok_or(HANDOFF_USAGE)?;
+                    let n: i64 = val.parse().map_err(|_| HANDOFF_USAGE)?;
+                    if !(0..=100).contains(&n) {
+                        return Err("before 必须在 0..=100 之间".into());
+                    }
+                    before = Some(n);
+                    rest = tail.trim_start();
+                    continue;
+                }
+                "--after" => {
+                    let (val, tail) = split_word(next.trim_start()).ok_or(HANDOFF_USAGE)?;
+                    let n: i64 = val.parse().map_err(|_| HANDOFF_USAGE)?;
+                    if !(0..=100).contains(&n) {
+                        return Err("after 必须在 0..=100 之间".into());
+                    }
+                    after = Some(n);
+                    rest = tail.trim_start();
+                    continue;
+                }
+                "--format" => {
+                    let (val, tail) = split_word(next.trim_start()).ok_or(HANDOFF_USAGE)?;
+                    format = Some(match val.as_str() {
+                        "prompt" => crate::rpc::types::HandoffFormat::Prompt,
+                        "bundle" => crate::rpc::types::HandoffFormat::Bundle,
+                        _ => return Err("format 仅支持 prompt 或 bundle".into()),
+                    });
+                    rest = tail.trim_start();
+                    continue;
+                }
+                s if s.starts_with("--") => {
+                    return Err(HANDOFF_USAGE.into());
+                }
+                _ => {}
+            }
+        }
+        note_parts.push(tok);
+        rest = next.trim_start();
+    }
+
+    if format == Some(crate::rpc::types::HandoffFormat::Prompt) && !files.is_empty() {
+        return Err("format=prompt 不能附带 --file；请使用 --format bundle 或省略 --format".into());
+    }
+    let note = (!note_parts.is_empty()).then(|| note_parts.join(" "));
+    Ok(Command::Handoff(HandoffCommand::Create {
+        through_seq,
+        before,
+        after,
+        files,
+        format,
+        note,
+        output,
+    }))
 }
 
 const GOAL_USAGE: &str = "用法: /goal [--check <COMMAND>] [<text>|clear]";
@@ -565,6 +718,7 @@ pub fn parse(input: &str) -> Result<Command> {
             "global" => Ok(Command::Turn(TurnOp::Refine { global: true })),
             _ => Err("用法: /refine [global]".into()),
         },
+        "/handoff" => handoff_command(arg),
         "!sh" | "!py" => Ok(Command::Turn(TurnOp::Execute {
             python: name == "!py",
             command: text_arg(&format!("{name} <program>"))?,
@@ -594,6 +748,7 @@ impl Command {
                 | Command::OpenFile(_)
                 | Command::PreviewFile(_)
                 | Command::EditFile(_)
+                | Command::Handoff(_)
         )
     }
 
@@ -931,6 +1086,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "/compact",
         "压缩上下文",
         "把较早的对话压缩成检查点，释放上下文空间。",
+    ),
+    (
+        "/handoff",
+        "生成或查看跨 Agent 交接总结 · [--file 路径] [--output 路径] [说明] | show <ID>",
+        "通过 daemon 生成紧凑的跨 Agent 交接 prompt（附带 through_seq、CLI 查询指针与可选文件快照），不自动发送也不破坏会话状态。\n用法: `/handoff [--file <路径>]... [--output <路径>] [--through-seq <N>] [--before <N>] [--after <N>] [--format prompt|bundle] [说明]`，或 `/handoff show <ID>`。弹窗内按 `y` 复制。",
     ),
     (
         "/goal",

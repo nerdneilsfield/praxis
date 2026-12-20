@@ -6,7 +6,7 @@
 use super::popup::{Field, Form, FormKind};
 use super::{
     app::{App, Effects, Selection},
-    commands::Query,
+    commands::{HandoffCommand, Query},
     editor::EditorImage,
     popup::{self, JobRequest, JobUpdate, PickerKind, Popup, SessionInfo},
     state::{Effect, HistoryWindowMode, InboxAction, Reply, WorkerConfig},
@@ -21,7 +21,7 @@ use crate::{
         types::{
             ArtifactReadResult, ArtifactsReadParams, AuthStatusParams, AuthStatusResult,
             ConfigShowParams, ControlApplyParams, ControlApplyResult, DaemonStatusResult,
-            DecisionAnswerParams, DecisionAnswerResult, DoctorRunParams, ImageInput,
+            DecisionAnswerParams, DecisionAnswerResult, DoctorRunParams, HandoffResult, ImageInput,
             InboxDismissParams, InboxDismissResult, InboxQueueParams, InboxQueueResult,
             InboxRedirectParams, InboxRedirectResult, InboxSteerParams, InboxSteerResult,
             JobsGetParams, JobsListParams, JobsListResult, JobsStopParams, ModelsListParams,
@@ -29,16 +29,17 @@ use crate::{
             ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult, SessionBlobParams,
             SessionBlobResult, SessionBtwCancelParams, SessionBtwNotification, SessionBtwParams,
             SessionCreateParams, SessionCreateResult, SessionForkParams, SessionForkResult,
-            SessionHistoryAroundParams, SessionHistoryAroundResult, SessionHistoryPageParams,
-            SessionHistoryPageResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
-            SessionNameParams, SessionNameResult, SessionNotification, SessionRevertResult,
-            SessionRunState, SessionSummary, SessionWatchesParams, SessionWatchesResult,
-            SessionsListParams, SessionsListResult, TrustStatusKind, TurnCancelParams,
-            TurnCancelResult, TurnStartParams, TurnStartResult, WatchNotification,
-            WorkspaceCompleteParams, WorkspaceCompleteResult, WorkspaceConfigParams,
-            WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceFileReadParams,
-            WorkspaceFileReadResult, WorkspaceFileWriteParams, WorkspaceFileWriteResult,
-            WorkspaceGitResult, WorkspaceTrustParams, WorkspaceTrustResult,
+            SessionHandoffParams, SessionHandoffReadParams, SessionHistoryAroundParams,
+            SessionHistoryAroundResult, SessionHistoryPageParams, SessionHistoryPageResult,
+            SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionNameParams,
+            SessionNameResult, SessionNotification, SessionRevertResult, SessionRunState,
+            SessionSummary, SessionWatchesParams, SessionWatchesResult, SessionsListParams,
+            SessionsListResult, TrustStatusKind, TurnCancelParams, TurnCancelResult,
+            TurnStartParams, TurnStartResult, WatchNotification, WorkspaceCompleteParams,
+            WorkspaceCompleteResult, WorkspaceConfigParams, WorkspaceDiffParams,
+            WorkspaceDiffResult, WorkspaceFileReadParams, WorkspaceFileReadResult,
+            WorkspaceFileWriteParams, WorkspaceFileWriteResult, WorkspaceGitResult,
+            WorkspaceTrustParams, WorkspaceTrustResult,
         },
     },
     schedule::format_local,
@@ -175,6 +176,13 @@ enum Msg {
         std::result::Result<(Vec<history::Event>, bool, bool), String>,
     ),
     QueryDone(u64, std::result::Result<String, String>),
+    HandoffDone {
+        tab: u64,
+        result: std::result::Result<
+            (HandoffResult, Option<std::result::Result<String, String>>),
+            String,
+        >,
+    },
     StatusDone(u64, std::result::Result<Box<StatusOverview>, String>),
     /// The trust of the project, and whether it was just set.
     TrustDone(u64, bool, std::result::Result<WorkspaceTrustResult, String>),
@@ -1526,6 +1534,45 @@ impl Driver {
                 if let Some(tab) = self.app.find(tab) {
                     match result {
                         Ok(text) => tab.notice(text),
+                        Err(error) => tab.hint = Some(error),
+                    }
+                }
+                Vec::new()
+            }
+            Msg::HandoffDone { tab, result } => {
+                if let Some(tab) = self.app.find(tab) {
+                    match result {
+                        Ok((handoff, written)) => {
+                            let short_id: String = handoff.handoff_id.chars().take(8).collect();
+                            let title = format!(
+                                "交接 {} · seq {} · {} 附件",
+                                short_id,
+                                handoff.through_seq,
+                                handoff.artifacts.len()
+                            );
+                            let mut pager = popup::Pager::new(
+                                &title,
+                                popup::PagerSource::Message(handoff.prompt.clone()),
+                            );
+                            pager.scroll = 0;
+                            tab.popups.push(Popup::Pager(pager));
+                            let write_note = match written {
+                                Some(Ok(path)) => format!(" · 已写入 {path}"),
+                                Some(Err(err)) => format!(" · 写入文件失败：{err}"),
+                                None => String::new(),
+                            };
+                            tab.hint = Some(format!(
+                                "交接 {} 已就绪（按 y 复制，Esc 关闭）{write_note}",
+                                short_id
+                            ));
+                            tab.notice(format!(
+                                "交接 {}（seq {}，{} 个附件）· `praxis handoff show {}`{write_note}",
+                                handoff.handoff_id,
+                                handoff.through_seq,
+                                handoff.artifacts.len(),
+                                handoff.handoff_id
+                            ));
+                        }
                         Err(error) => tab.hint = Some(error),
                     }
                 }
@@ -3106,6 +3153,69 @@ impl Driver {
             | Effect::OpenArtifact(_)
             | Effect::Files => {}
             Effect::RefreshWorkspaceFiles => self.refresh_workspace_files(),
+            Effect::Handoff { session, command } => {
+                tokio::spawn(async move {
+                    let result = async {
+                        let client = rpc_connect(&target, client)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let (handoff, output_path): (HandoffResult, Option<String>) = match command
+                        {
+                            HandoffCommand::Create {
+                                through_seq,
+                                before,
+                                after,
+                                files,
+                                format,
+                                note,
+                                output,
+                            } => {
+                                let session_id = session.ok_or_else(|| {
+                                    "当前还没有会话，请先发送一条消息后再生成交接".to_owned()
+                                })?;
+                                let res: HandoffResult = client
+                                    .request(
+                                        "session/handoff",
+                                        SessionHandoffParams {
+                                            session_id,
+                                            through_seq,
+                                            before,
+                                            after,
+                                            files,
+                                            format,
+                                            note,
+                                            origin: None,
+                                        },
+                                    )
+                                    .await
+                                    .map_err(|e| rpc_error(e).to_string())?;
+                                (res, output)
+                            }
+                            HandoffCommand::Show { handoff_id, output } => {
+                                let res: HandoffResult = client
+                                    .request(
+                                        "session/handoffRead",
+                                        SessionHandoffReadParams {
+                                            handoff_id,
+                                            session_id: None,
+                                            origin: None,
+                                        },
+                                    )
+                                    .await
+                                    .map_err(|e| rpc_error(e).to_string())?;
+                                (res, output)
+                            }
+                        };
+                        let written = output_path.map(|path| {
+                            write_handoff_output(&path, &handoff.prompt)
+                                .map(|p| p.display().to_string())
+                        });
+                        Ok((handoff, written))
+                    }
+                    .await;
+                    let _ = tx.send(Msg::HandoffDone { tab, result });
+                });
+            }
             Effect::ReadArtifact(req) => {
                 let id = req.id;
                 let epoch = req.epoch;
@@ -4894,4 +5004,28 @@ fn load_tabs(path: Option<&Path>) -> SavedTabs {
     path.and_then(|path| std::fs::read(path).ok())
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
+}
+
+fn write_handoff_output(raw_path: &str, prompt: &str) -> std::result::Result<PathBuf, String> {
+    use std::io::Write as _;
+
+    let out_path = PathBuf::from(raw_path);
+    let parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| format!("无法创建输出目录: {e}"))?;
+    let mut tmp =
+        tempfile::NamedTempFile::new_in(parent).map_err(|e| format!("无法创建临时文件: {e}"))?;
+    tmp.write_all(prompt.as_bytes())
+        .and_then(|_| tmp.flush())
+        .map_err(|e| format!("写入失败: {e}"))?;
+    tmp.persist_noclobber(&out_path).map_err(|e| {
+        format!(
+            "目标文件已存在或无法落盘 ({}): {}",
+            out_path.display(),
+            e.error
+        )
+    })?;
+    Ok(out_path)
 }
