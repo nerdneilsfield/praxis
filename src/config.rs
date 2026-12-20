@@ -1459,7 +1459,7 @@ pub struct Config {
     pub effort: Option<String>,
     pub model_fallback: Vec<String>,
     pub pricing: ModelPrices,
-    pub model_catalog: ModelCatalog,
+    pub model_catalog: Arc<ModelCatalog>,
     pub execution: Execution,
     pub goal: Goal,
     pub context: Context,
@@ -2079,7 +2079,7 @@ impl ModelCatalog {
             })
     }
 
-    pub(crate) fn load(path: &Path, state_dir: &Path) -> Result<(Self, bool)> {
+    pub(crate) fn load(path: &Path, state_dir: &Path) -> Result<(Arc<Self>, bool)> {
         static LOADED: Mutex<Vec<(CatalogCacheKey, Arc<ModelCatalog>, bool)>> =
             Mutex::new(Vec::new());
         let key = CatalogCacheKey::capture(path, state_dir);
@@ -2096,7 +2096,7 @@ impl ModelCatalog {
                 })
         };
         if let Some((catalog, user_models)) = hit {
-            return Ok(((*catalog).clone(), user_models));
+            return Ok((catalog, user_models));
         }
 
         let mut catalog = builtin_catalog().clone();
@@ -2122,7 +2122,7 @@ impl ModelCatalog {
         catalog.fill_missing(&metadata::Index::load(state_dir));
         catalog.normalize_oauth_base_urls();
         catalog.config_path = Some(path.with_file_name("config.toml"));
-        let shared = Arc::new(catalog.clone());
+        let shared = Arc::new(catalog);
         {
             let mut entries = LOADED.lock().unwrap();
             if let Some(pos) = entries.iter().position(|(cached, _, _)| {
@@ -2132,9 +2132,9 @@ impl ModelCatalog {
             } else if entries.len() >= CATALOG_CACHE_CAP {
                 entries.remove(0);
             }
-            entries.push((key, shared, user_models));
+            entries.push((key, Arc::clone(&shared), user_models));
         }
-        Ok((catalog, user_models))
+        Ok((shared, user_models))
     }
 
     /// Fill what no catalog file set from the models.dev and LiteLLM cache.
@@ -3254,7 +3254,7 @@ impl Config {
             }
         }
         if let Some(base_url) = base_override.as_ref() {
-            for spec in model_catalog.models.values_mut() {
+            for spec in Arc::make_mut(&mut model_catalog).models.values_mut() {
                 if spec
                     .provider
                     .as_deref()
@@ -3653,8 +3653,8 @@ impl Config {
         self.model_catalog.resolve(name).map(|(_, spec)| spec)
     }
 
-    pub fn model_catalog(&self) -> ModelCatalog {
-        self.model_catalog.clone()
+    pub fn model_catalog(&self) -> Arc<ModelCatalog> {
+        Arc::clone(&self.model_catalog)
     }
 
     pub fn auth_providers(&self) -> Vec<AuthProvider> {
@@ -3757,7 +3757,7 @@ impl Config {
 #[cfg(all(test, feature = "local"))]
 mod tests {
     use super::{Config, ModelApi, ModelCatalog, ModelPrices, Options, env_name_matches};
-    use std::{fs, path::Path};
+    use std::{fs, path::Path, sync::Arc};
 
     fn config(root: &Path) -> std::path::PathBuf {
         root.join("config.toml")
@@ -4476,7 +4476,7 @@ mod tests {
             std::env::set_var("PRAXIS_TEST_PART_2", "beta");
         }
         let mut loaded = loaded;
-        loaded.config_path = Some(root.path().join("config.toml"));
+        Arc::make_mut(&mut loaded).config_path = Some(root.path().join("config.toml"));
         let runtime = loaded.runtime(&super::SessionModel {
             key: "gw/m1".into(),
             id: "m1".into(),
@@ -4566,5 +4566,30 @@ mod tests {
         ] {
             assert!(report.contains(&expected), "{expected}\n{report}");
         }
+    }
+
+    #[test]
+    fn model_catalog_load_reuses_arc_until_file_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let models_path = root.path().join("models.json");
+        fs::write(
+            &models_path,
+            r#"{"providers": {"cache-gw": {"baseUrl": "https://cache.invalid/v1", "api": "openai-responses", "models": [{"id": "m1"}]}}}"#,
+        )
+        .unwrap();
+        let (first, _) = ModelCatalog::load(&models_path, root.path()).unwrap();
+        let (second, _) = ModelCatalog::load(&models_path, root.path()).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(first.contains("cache-gw/m1"));
+
+        fs::write(
+            &models_path,
+            r#"{"providers": {"cache-gw": {"baseUrl": "https://cache.invalid/v1", "api": "openai-responses", "models": [{"id": "m2-updated"}]}}}"#,
+        )
+        .unwrap();
+        let (third, _) = ModelCatalog::load(&models_path, root.path()).unwrap();
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert!(third.contains("cache-gw/m2-updated"));
+        assert!(!third.contains("cache-gw/m1"));
     }
 }
