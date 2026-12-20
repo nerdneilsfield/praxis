@@ -4836,11 +4836,18 @@ impl App {
 
     pub fn diagram_done(&mut self, result: DiagramResult) {
         if result.action == DiagramAction::Inline {
-            let outcome = match result.outcome {
-                Ok(DiagramOutput::Preview(img_ref, image)) => Some((img_ref, image)),
-                _ => None,
-            };
-            self.pictures.insert_rich(result.key, outcome);
+            match result.outcome {
+                Ok(DiagramOutput::Preview(img_ref, image)) => {
+                    self.pictures
+                        .insert_rich(result.key, Some((img_ref, image)));
+                }
+                Ok(DiagramOutput::Dropped) => {
+                    self.pictures.cancel_rich_asked(&result.key);
+                }
+                Ok(DiagramOutput::Saved(_)) | Err(_) => {
+                    self.pictures.insert_rich(result.key, None);
+                }
+            }
             return;
         }
         let active_id = self.tabs[self.active].id;
@@ -4878,6 +4885,7 @@ impl App {
                     self.pictures.open(img_ref);
                 }
             }
+            Ok(DiagramOutput::Dropped) => {}
             Err(err) => {
                 if result.action != DiagramAction::Preview || in_diagrams {
                     target.hint = Some(err);

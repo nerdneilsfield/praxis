@@ -204,6 +204,11 @@ impl Pictures {
         std::mem::take(&mut self.rich_pending)
     }
 
+    pub(super) fn cancel_rich_asked(&mut self, key: &str) {
+        self.rich_asked.remove(key);
+        self.rich_sources.remove(key);
+    }
+
     pub fn insert_rich(&mut self, key: String, outcome: Option<(ImageRef, DynamicImage)>) {
         self.rich_asked.remove(&key);
         match outcome {

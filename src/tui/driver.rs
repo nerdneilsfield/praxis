@@ -286,7 +286,7 @@ struct Driver {
     deferred_reflow: bool,
     /// The draft to edit in an external editor, once the event loop is idle.
     editing: Option<String>,
-    diagram_tx: Option<std::sync::mpsc::Sender<vector_diagram::DiagramJob>>,
+    diagram_tx: Option<vector_diagram::DiagramSender>,
     tabs_save_seq: Arc<AtomicU64>,
 }
 

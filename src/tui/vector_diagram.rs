@@ -12,12 +12,13 @@ use mermaid_to_svg::render_mermaid_to_svg;
 use resvg::{tiny_skia, usvg};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::VecDeque,
     fs,
     io::Write,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock,
         mpsc::{Receiver, Sender, channel},
     },
     thread,
@@ -31,6 +32,7 @@ const MIN_PNG_WIDTH_PX: u32 = 1280;
 const MIN_INLINE_WIDTH_PX: u32 = 720;
 const VECTOR_WORKERS: usize = 2;
 const LATEX_WORKERS: usize = 2;
+const MAX_QUEUED_JOBS: usize = 32;
 /// Hard ceiling on output area (32 MP) and per-axis dimension to bound memory.
 const MAX_OUTPUT_MEGAPIXELS: f32 = 32.0;
 const MAX_OUTPUT_DIMENSION: u32 = 8192;
@@ -71,6 +73,7 @@ pub(super) struct DiagramResult {
 pub(super) enum DiagramOutput {
     Preview(ImageRef, DynamicImage),
     Saved(String),
+    Dropped,
 }
 
 pub(super) fn source_hash12(source: &str) -> String {
@@ -504,12 +507,16 @@ fn save_bytes(dir: &Path, source: &str, ext: &str, bytes: &[u8]) -> Result<PathB
     Ok(path)
 }
 
-fn run_job(job: DiagramJob) -> DiagramResult {
-    let key = if job.kind == "latex" {
+fn job_key(job: &DiagramJob) -> String {
+    if job.kind == "latex" {
         latex_image::render_key(&job.source, job.dark, job.fg, job.dpi)
     } else {
         render_key(&job.kind, &job.source, job.dark)
-    };
+    }
+}
+
+fn run_job(job: DiagramJob) -> DiagramResult {
+    let key = job_key(&job);
     let outcome = match job.action {
         DiagramAction::SaveSvg => render_svg(&job.kind, &job.source, job.dark).and_then(|svg| {
             save_bytes(&job.dir, &job.source, "svg", svg.as_bytes())
@@ -578,23 +585,147 @@ fn run_job(job: DiagramJob) -> DiagramResult {
     }
 }
 
-fn spawn_pool(prefix: &str, count: usize, rx: Receiver<DiagramJob>, res_tx: Sender<DiagramResult>) {
-    let shared = Arc::new(Mutex::new(rx));
+struct QueueState {
+    jobs: VecDeque<DiagramJob>,
+    closed: bool,
+}
+
+struct BoundedQueue {
+    state: Mutex<QueueState>,
+    cond: Condvar,
+}
+
+impl BoundedQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(QueueState {
+                jobs: VecDeque::new(),
+                closed: false,
+            }),
+            cond: Condvar::new(),
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.closed = true;
+            self.cond.notify_all();
+        }
+    }
+
+    fn pop(&self) -> Option<DiagramJob> {
+        let mut state = self.state.lock().ok()?;
+        loop {
+            if let Some(job) = state.jobs.pop_front() {
+                return Some(job);
+            }
+            if state.closed {
+                return None;
+            }
+            state = self.cond.wait(state).ok()?;
+        }
+    }
+}
+
+pub(super) struct DiagramSender {
+    vec: Arc<BoundedQueue>,
+    latex: Arc<BoundedQueue>,
+    res_tx: Sender<DiagramResult>,
+}
+
+impl Drop for DiagramSender {
+    fn drop(&mut self) {
+        self.vec.close();
+        self.latex.close();
+    }
+}
+
+fn same_job(a: &DiagramJob, b: &DiagramJob) -> bool {
+    a.tab == b.tab
+        && a.action == b.action
+        && a.kind == b.kind
+        && a.source == b.source
+        && a.dark == b.dark
+        && a.fg == b.fg
+        && a.dpi == b.dpi
+}
+
+fn notify_dropped(res_tx: &Sender<DiagramResult>, dropped: DiagramJob) {
+    let _ = res_tx.send(DiagramResult {
+        tab: dropped.tab,
+        key: job_key(&dropped),
+        action: dropped.action,
+        outcome: Ok(DiagramOutput::Dropped),
+    });
+}
+
+impl DiagramSender {
+    pub(super) fn send(&self, job: DiagramJob) -> std::result::Result<(), ()> {
+        let queue = if job.kind == "latex" {
+            &self.latex
+        } else {
+            &self.vec
+        };
+        let mut dropped = None;
+        {
+            let mut state = queue.state.lock().map_err(|_| ())?;
+            if state.closed {
+                return Err(());
+            }
+            if job.action == DiagramAction::Preview {
+                state.jobs.retain(|queued| {
+                    !(queued.action == DiagramAction::Preview && queued.tab == job.tab)
+                });
+            }
+            state.jobs.retain(|queued| !same_job(queued, &job));
+            if state.jobs.len() >= MAX_QUEUED_JOBS {
+                let victim = state
+                    .jobs
+                    .iter()
+                    .position(|queued| queued.action == DiagramAction::Inline)
+                    .or_else(|| {
+                        state
+                            .jobs
+                            .iter()
+                            .position(|queued| queued.action == DiagramAction::Preview)
+                    });
+                if let Some(idx) = victim {
+                    if let Some(evicted) = state.jobs.remove(idx)
+                        && evicted.action == DiagramAction::Inline
+                    {
+                        dropped = Some(evicted);
+                    }
+                } else if matches!(job.action, DiagramAction::Inline | DiagramAction::Preview) {
+                    if job.action == DiagramAction::Inline {
+                        dropped = Some(job);
+                    }
+                    drop(state);
+                    if let Some(evicted) = dropped {
+                        notify_dropped(&self.res_tx, evicted);
+                    }
+                    return Ok(());
+                }
+            }
+            state.jobs.push_back(job);
+            queue.cond.notify_one();
+        }
+        if let Some(evicted) = dropped {
+            notify_dropped(&self.res_tx, evicted);
+        }
+        Ok(())
+    }
+}
+
+fn spawn_pool(prefix: &str, count: usize, queue: Arc<BoundedQueue>, res_tx: Sender<DiagramResult>) {
     for i in 0..count {
-        let rx = Arc::clone(&shared);
+        let queue = Arc::clone(&queue);
         let res_tx = res_tx.clone();
         let _ = thread::Builder::new()
             .name(format!("{prefix}-{i}"))
             .spawn(move || {
-                loop {
-                    let job = match rx.lock() {
-                        Ok(guard) => match guard.recv() {
-                            Ok(job) => job,
-                            Err(_) => return,
-                        },
-                        Err(_) => return,
-                    };
+                while let Some(job) = queue.pop() {
                     if res_tx.send(run_job(job)).is_err() {
+                        queue.close();
                         return;
                     }
                 }
@@ -604,68 +735,23 @@ fn spawn_pool(prefix: &str, count: usize, rx: Receiver<DiagramJob>, res_tx: Send
 
 /// Spawn background render pools so slow external `latex` jobs never block fast pure-Rust
 /// vector diagrams (`mermaid`, `vega-lite`, `svg`), keeping UI drawing non-blocking.
-pub(super) fn spawn_worker() -> (Sender<DiagramJob>, Receiver<DiagramResult>) {
-    let (tx, rx) = channel::<DiagramJob>();
+pub(super) fn spawn_worker() -> (DiagramSender, Receiver<DiagramResult>) {
     let (res_tx, res_rx) = channel::<DiagramResult>();
-    let (vec_tx, vec_rx) = channel::<DiagramJob>();
-    let (latex_tx, latex_rx) = channel::<DiagramJob>();
-    spawn_pool("diagram-vec", VECTOR_WORKERS, vec_rx, res_tx.clone());
-    spawn_pool("diagram-tex", LATEX_WORKERS, latex_rx, res_tx);
-    let _ = thread::Builder::new()
-        .name("diagram-dispatch".into())
-        .spawn(move || {
-            let route = |job: DiagramJob| {
-                let target = if job.kind == "latex" {
-                    &latex_tx
-                } else {
-                    &vec_tx
-                };
-                target.send(job).is_ok()
-            };
-            let mut vec_alive = true;
-            let mut latex_alive = true;
-            while let Ok(first) = rx.recv() {
-                // Keep latest queued request when user flips diagrams or presses keys rapidly.
-                let mut latest = first;
-                while let Ok(next) = rx.try_recv() {
-                    if next.tab == latest.tab
-                        && next.action == latest.action
-                        && next.kind == latest.kind
-                        && next.source == latest.source
-                        && next.dark == latest.dark
-                        && next.fg == latest.fg
-                        && next.dpi == latest.dpi
-                    {
-                        latest = next;
-                        continue;
-                    }
-                    let is_latex = latest.kind == "latex";
-                    if !route(latest) {
-                        if is_latex {
-                            latex_alive = false;
-                        } else {
-                            vec_alive = false;
-                        }
-                        if !vec_alive && !latex_alive {
-                            return;
-                        }
-                    }
-                    latest = next;
-                }
-                let is_latex = latest.kind == "latex";
-                if !route(latest) {
-                    if is_latex {
-                        latex_alive = false;
-                    } else {
-                        vec_alive = false;
-                    }
-                    if !vec_alive && !latex_alive {
-                        return;
-                    }
-                }
-            }
-        });
-    (tx, res_rx)
+    let vec = Arc::new(BoundedQueue::new());
+    let latex = Arc::new(BoundedQueue::new());
+    spawn_pool(
+        "diagram-vec",
+        VECTOR_WORKERS,
+        Arc::clone(&vec),
+        res_tx.clone(),
+    );
+    spawn_pool(
+        "diagram-tex",
+        LATEX_WORKERS,
+        Arc::clone(&latex),
+        res_tx.clone(),
+    );
+    (DiagramSender { vec, latex, res_tx }, res_rx)
 }
 
 #[cfg(test)]
@@ -704,6 +790,74 @@ mod tests {
         let (seq_png, sw, sh) = render_png("mermaid", seq, true).unwrap();
         assert!(sw >= MIN_PNG_WIDTH_PX && sh > 0);
         assert!(image::load_from_memory(&seq_png).is_ok());
+    }
+
+    #[test]
+    fn bounded_queue_caps_inline_dedups_preview_and_preserves_exports() {
+        let make = |tab: u64, kind: &str, source: &str, action: DiagramAction| DiagramJob {
+            tab,
+            kind: kind.into(),
+            source: source.into(),
+            dark: true,
+            fg: (255, 255, 255),
+            dpi: 144,
+            action,
+            dir: PathBuf::from("."),
+        };
+        let (res_tx, res_rx) = channel();
+        let vec = Arc::new(BoundedQueue::new());
+        let tx = DiagramSender {
+            vec: Arc::clone(&vec),
+            latex: Arc::new(BoundedQueue::new()),
+            res_tx,
+        };
+
+        tx.send(make(1, "mermaid", "export-1", DiagramAction::SavePng))
+            .unwrap();
+        tx.send(make(1, "mermaid", "prev-old", DiagramAction::Preview))
+            .unwrap();
+        tx.send(make(1, "mermaid", "prev-new", DiagramAction::Preview))
+            .unwrap();
+        tx.send(make(2, "mermaid", "prev-other-tab", DiagramAction::Preview))
+            .unwrap();
+
+        let total_inline = MAX_QUEUED_JOBS + 5;
+        for i in 0..total_inline {
+            tx.send(make(
+                0,
+                "mermaid",
+                &format!("inline-{i}"),
+                DiagramAction::Inline,
+            ))
+            .unwrap();
+            let len = vec.state.lock().unwrap().jobs.len();
+            assert!(len <= MAX_QUEUED_JOBS);
+        }
+
+        let jobs: Vec<_> = vec.state.lock().unwrap().jobs.iter().cloned().collect();
+        assert_eq!(jobs.len(), MAX_QUEUED_JOBS);
+        assert!(
+            jobs.iter()
+                .any(|j| j.action == DiagramAction::SavePng && j.source == "export-1")
+        );
+        assert!(!jobs.iter().any(|j| j.source == "prev-old"));
+        assert!(jobs.iter().any(|j| j.source == "prev-new"));
+        assert!(jobs.iter().any(|j| j.source == "prev-other-tab"));
+
+        let mut dropped_keys = Vec::new();
+        while let Ok(res) = res_rx.try_recv() {
+            assert_eq!(res.action, DiagramAction::Inline);
+            assert!(matches!(res.outcome, Ok(DiagramOutput::Dropped)));
+            dropped_keys.push(res.key);
+        }
+        let expected_dropped = 3 + total_inline - MAX_QUEUED_JOBS;
+        assert_eq!(dropped_keys.len(), expected_dropped);
+        assert!(dropped_keys.contains(&render_key("mermaid", "inline-0", true)));
+        assert!(dropped_keys.contains(&render_key(
+            "mermaid",
+            &format!("inline-{}", expected_dropped - 1),
+            true
+        )));
     }
 
     #[test]
