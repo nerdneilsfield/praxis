@@ -2,7 +2,9 @@ use std::{fs, path::Path, process::Command, time::UNIX_EPOCH};
 
 fn main() {
     println!("cargo:rerun-if-changed=src");
+    println!("cargo:rerun-if-changed=migrations");
     println!("cargo:rerun-if-changed=Cargo.toml");
+    println!("cargo:rerun-if-changed=Cargo.lock");
     watch_git_path("HEAD");
     if let Some(branch_ref) = git(&["symbolic-ref", "-q", "HEAD"]) {
         watch_git_path(&branch_ref);
@@ -16,7 +18,16 @@ fn main() {
         git(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|out| !out.is_empty());
 
     let build_id = if dirty {
-        let stamp = newest_mtime(Path::new("src")).unwrap_or(0);
+        let stamp = [
+            newest_mtime(Path::new("src")),
+            newest_mtime(Path::new("migrations")),
+            file_mtime(Path::new("Cargo.toml")),
+            file_mtime(Path::new("Cargo.lock")),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(0);
         format!("{version}+{commit}-dirty-{stamp}")
     } else {
         format!("{version}+{commit}")
@@ -39,6 +50,16 @@ fn git(args: &[&str]) -> Option<String> {
         .success()
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
         .filter(|s| !s.is_empty())
+}
+
+fn file_mtime(path: &Path) -> Option<u128> {
+    fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_nanos())
 }
 
 fn newest_mtime(dir: &Path) -> Option<u128> {

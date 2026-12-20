@@ -832,7 +832,7 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
         crate::config::global_config_path(config)?,
     );
     let path = socket_path(&state);
-    clear(&path)?;
+    prepare_socket(&state, &path)?;
     // Recovery runs before the socket exists, so a client that sees the
     // socket sees a history that is already closed.
     for id in history::recover(&state)? {
@@ -1246,6 +1246,35 @@ fn supervise(
             thread::sleep(Duration::from_millis(100));
         }
     }))
+}
+
+/// Free the path for a new listener. A stale socket is removed, an idle daemon
+/// from an older build is stopped cleanly before taking over, and a running
+/// daemon of the same build (or any non-socket file) is refused untouched.
+fn prepare_socket(state: &Path, path: &Path) -> Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if !meta.file_type().is_socket() {
+        return Err(format!("{} exists and is not a socket", path.display()).into());
+    }
+    match UnixStream::connect(path) {
+        Ok(probe) => {
+            drop(probe);
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(crate::rpc::client::stop_outdated_local(state))?;
+            clear(path)
+        }
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+            fs::remove_file(path)?;
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Free the path for a new listener. Only a socket that nothing listens on is

@@ -123,6 +123,8 @@ pub struct RpcClient {
 pub struct ClientTransportError {
     pub message: String,
     pub io_kind: Option<io::ErrorKind>,
+    #[cfg(feature = "local")]
+    transient_disconnect: bool,
 }
 
 impl ClientTransportError {
@@ -130,7 +132,14 @@ impl ClientTransportError {
         Self {
             message: message.into(),
             io_kind: None,
+            #[cfg(feature = "local")]
+            transient_disconnect: false,
         }
+    }
+
+    #[cfg(feature = "local")]
+    fn is_transient_disconnect(&self) -> bool {
+        self.transient_disconnect
     }
 }
 
@@ -144,16 +153,35 @@ impl std::error::Error for ClientTransportError {}
 
 impl From<io::Error> for ClientTransportError {
     fn from(err: io::Error) -> Self {
+        let kind = err.kind();
         Self {
-            io_kind: Some(err.kind()),
+            io_kind: Some(kind),
             message: err.to_string(),
+            #[cfg(feature = "local")]
+            transient_disconnect: matches!(
+                kind,
+                io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::UnexpectedEof
+            ),
         }
     }
 }
 
 impl From<RpcClientError> for ClientTransportError {
     fn from(err: RpcClientError) -> Self {
-        Self::new(rpc_error_message(&err))
+        #[cfg(feature = "local")]
+        let transient_disconnect = matches!(
+            err,
+            RpcClientError::Transport(_) | RpcClientError::RestartNeeded(_)
+        );
+        Self {
+            message: rpc_error_message(&err),
+            io_kind: None,
+            #[cfg(feature = "local")]
+            transient_disconnect,
+        }
     }
 }
 
@@ -416,9 +444,13 @@ impl RpcTarget {
     }
 }
 
+fn build_matches(info: &InitializeResult) -> bool {
+    info.build_match && info.build == build_id()
+}
+
 pub fn warn_remote_mismatch(client: &RpcClient) {
     let info = client.initialize_info();
-    if !info.build_match {
+    if !build_matches(info) {
         let s = crate::cli_style::Style::stderr();
         eprintln!(
             "{} {} remote daemon build ({}) differs from local client ({}); continuing",
@@ -440,10 +472,22 @@ pub async fn status_local(state: &Path) -> SendResult<Option<DaemonStatusResult>
 
 #[cfg(feature = "local")]
 pub async fn stop_local(state: &Path) -> SendResult<bool> {
-    let Some(client) = try_connect_local(state, "praxis").await? else {
-        return Ok(false);
+    let client = match try_connect_local(state, "praxis").await {
+        Ok(Some(client)) => client,
+        Ok(None) => return Ok(false),
+        Err(err) if err.is_transient_disconnect() => {
+            daemon::wait_until_stopped_async(state)
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok(true);
+        }
+        Err(err) => return Err(err),
     };
-    client.daemon_stop().await?;
+    match client.daemon_stop().await {
+        Ok(_) => {}
+        Err(RpcClientError::Transport(_) | RpcClientError::RestartNeeded(_)) => {}
+        Err(err) => return Err(err.into()),
+    }
     drop(client);
     daemon::wait_until_stopped_async(state)
         .await
@@ -452,22 +496,119 @@ pub async fn stop_local(state: &Path) -> SendResult<bool> {
 }
 
 #[cfg(feature = "local")]
+pub(crate) async fn stop_outdated_local(state: &Path) -> SendResult<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        match try_connect_local(state, "praxis-daemon").await {
+            Ok(None) => return Ok(()),
+            Ok(Some(client)) => {
+                if build_matches(client.initialize_info()) {
+                    return Err(format!(
+                        "{} is already served by a running daemon",
+                        daemon::socket_path(state).display()
+                    )
+                    .into());
+                }
+                match client.daemon_stop().await {
+                    Ok(_) => {
+                        drop(client);
+                        daemon::wait_until_stopped_async(state)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        return Ok(());
+                    }
+                    Err(RpcClientError::Transport(_) | RpcClientError::RestartNeeded(_)) => {
+                        drop(client);
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            Err(err) if err.is_transient_disconnect() => {}
+            Err(err) => return Err(err),
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("daemon did not stop".into());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[cfg(feature = "local")]
+async fn ensure_local_client(
+    state: &Path,
+    config: Option<&Path>,
+    client_name: &str,
+    keep_busy_outdated: bool,
+) -> SendResult<(&'static str, RpcClient)> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        match try_connect_local(state, client_name).await {
+            Ok(None) => break,
+            Ok(Some(client)) => {
+                if build_matches(client.initialize_info()) {
+                    return Ok(("running", client));
+                }
+                match client.daemon_stop().await {
+                    Ok(_) => {
+                        drop(client);
+                        daemon::wait_until_stopped_async(state)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        break;
+                    }
+                    Err(err)
+                        if keep_busy_outdated
+                            && rpc_error_code(&err).as_deref() == Some("busy") =>
+                    {
+                        return Ok(("running", client));
+                    }
+                    Err(RpcClientError::Transport(_) | RpcClientError::RestartNeeded(_)) => {
+                        drop(client);
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            Err(err) if err.is_transient_disconnect() => {}
+            Err(err) => return Err(err),
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("daemon did not stop".into());
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    tracing::debug!(state_dir = %state.display(), "starting local daemon");
+    let client = start_fresh_local_client(state, config, client_name).await?;
+    Ok(("started", client))
+}
+
+#[cfg(feature = "local")]
 pub async fn ensure_local(
     state: &Path,
     config: Option<&Path>,
 ) -> SendResult<(&'static str, DaemonStatusResult)> {
-    if let Some(client) = try_connect_local(state, "praxis").await? {
-        if client.initialize_info().build_match {
-            let status = client.daemon_status().await?;
-            return Ok(("running", status));
+    let (label, client) = ensure_local_client(state, config, "praxis", false).await?;
+    let status = client.daemon_status().await?;
+    Ok((label, status))
+}
+
+#[cfg(feature = "local")]
+async fn try_reuse_concurrent_start(
+    state: &Path,
+    client_name: &str,
+) -> SendResult<Option<RpcClient>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    loop {
+        match try_connect_local(state, client_name).await {
+            Ok(Some(client)) if build_matches(client.initialize_info()) => return Ok(Some(client)),
+            Ok(_) => return Ok(None),
+            Err(err) if err.is_transient_disconnect() => {}
+            Err(_) => return Ok(None),
         }
-        client.daemon_stop().await?;
-        drop(client);
-        daemon::wait_until_stopped_async(state)
-            .await
-            .map_err(|e| e.to_string())?;
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    Ok(("started", start_fresh_local(state, config).await?))
 }
 
 #[cfg(feature = "local")]
@@ -481,18 +622,27 @@ async fn start_fresh_local_client(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut delay = Duration::from_millis(5);
     loop {
-        if let Some(client) = try_connect_local(state, client_name).await? {
-            if client.initialize_info().build_match {
-                return Ok(client);
+        match try_connect_local(state, client_name).await {
+            Ok(Some(client)) => {
+                if build_matches(client.initialize_info()) {
+                    return Ok(client);
+                }
+                let info = client.initialize_info();
+                return Err(format!(
+                    "daemon pid {} started with version {} (build {})",
+                    info.pid, info.version, info.build
+                )
+                .into());
             }
-            let status = client.daemon_status().await?;
-            return Err(format!(
-                "daemon pid {} started with version {}",
-                status.pid, status.version
-            )
-            .into());
+            Ok(None) => {}
+            Err(err) if err.is_transient_disconnect() && tokio::time::Instant::now() < deadline => {
+            }
+            Err(err) => return Err(err),
         }
         if let Some(exit) = child.try_wait()? {
+            if let Some(client) = try_reuse_concurrent_start(state, client_name).await? {
+                return Ok(client);
+            }
             let stderr_path = state.join("daemon.stderr");
             let log = std::fs::read_to_string(&stderr_path).unwrap_or_default();
             let log = log.trim();
@@ -554,25 +704,14 @@ async fn connect_local_rpc(
     auto_start: bool,
     client_name: &str,
 ) -> SendResult<Option<RpcClient>> {
-    if !auto_start && !daemon::socket_path(state).exists() {
-        return Ok(None);
-    }
-    if let Some(client) = try_connect_local(state, client_name).await? {
-        if client.initialize_info().build_match || !auto_start {
-            return Ok(Some(client));
+    if !auto_start {
+        if !daemon::socket_path(state).exists() {
+            return Ok(None);
         }
-        client.daemon_stop().await?;
-        drop(client);
-        daemon::wait_until_stopped_async(state)
-            .await
-            .map_err(|e| e.to_string())?;
-    } else if !auto_start {
-        return Ok(None);
+        return try_connect_local(state, client_name).await;
     }
-    tracing::debug!(state_dir = %state.display(), "starting local daemon");
-    Ok(Some(
-        start_fresh_local_client(state, config, client_name).await?,
-    ))
+    let (_, client) = ensure_local_client(state, config, client_name, true).await?;
+    Ok(Some(client))
 }
 
 pub fn rpc_error_code(err: &RpcClientError) -> Option<String> {
@@ -592,7 +731,7 @@ pub fn rpc_error_message(err: &RpcClientError) -> String {
 }
 
 pub fn rpc_error(err: RpcClientError) -> ClientTransportError {
-    ClientTransportError::new(rpc_error_message(&err))
+    err.into()
 }
 
 pub(crate) fn watch_to_event(notif: &WatchNotification) -> Option<(String, history::Event)> {
