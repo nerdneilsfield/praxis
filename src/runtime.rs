@@ -986,6 +986,61 @@ impl Kernels {
                                             )?)?
                                         }
                                     }
+                                    Request::HistoryAround {
+                                        session_id,
+                                        seq,
+                                        before,
+                                        after,
+                                    } => {
+                                        let id = session_id
+                                            .unwrap_or_else(|| history.session.clone());
+                                        if hosted {
+                                            let resolved =
+                                                history::resolve_session(&history.state, &id)?;
+                                            daemon_call::<_, Value>(
+                                                &history.state,
+                                                "session/historyAround",
+                                                crate::rpc::types::SessionHistoryAroundParams {
+                                                    session_id: resolved,
+                                                    seq,
+                                                    before,
+                                                    after,
+                                                    origin: None,
+                                                },
+                                            )?
+                                        } else {
+                                            if id != history.session {
+                                                agents.status(&history.state, &id)?;
+                                            }
+                                            let (events, before_truncated, after_truncated) =
+                                                history::read_around(
+                                                    &history.state,
+                                                    &id,
+                                                    seq,
+                                                    before.unwrap_or(20),
+                                                    after.unwrap_or(20),
+                                                )?;
+                                            serde_json::to_value(
+                                                crate::rpc::types::SessionHistoryAroundResult {
+                                                    session_id: id,
+                                                    center_seq: seq,
+                                                    events: events
+                                                        .into_iter()
+                                                        .map(|e| crate::rpc::types::SessionEvent {
+                                                            seq: e.seq,
+                                                            cursor: e.cursor,
+                                                            at: e.at,
+                                                            turn_id: e.turn,
+                                                            kind: e.kind,
+                                                            payload: e.payload,
+                                                        })
+                                                        .collect(),
+                                                    before_truncated,
+                                                    after_truncated,
+                                                },
+                                            )?
+                                        }
+                                    }
                                     Request::HistoryRead { after, limit } => Value::Array(
                                         history
                                             .events(after, limit.unwrap_or(-1))?

@@ -20,7 +20,8 @@ use super::{
         SessionBlobParams, SessionBlobResult, SessionBtwCancelParams, SessionBtwParams,
         SessionBtwResult, SessionCreateParams, SessionCreateResult, SessionDiscardResult,
         SessionEnqueueParams, SessionEvent, SessionExportParams, SessionExportResult,
-        SessionForkParams, SessionForkResult, SessionHistoryPageParams, SessionHistoryPageResult,
+        SessionForkParams, SessionForkResult, SessionHistoryAroundParams,
+        SessionHistoryAroundResult, SessionHistoryPageParams, SessionHistoryPageResult,
         SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionImportParams,
         SessionImportPreviewParams, SessionImportPreviewResult, SessionImportResult,
         SessionNameParams, SessionNameResult, SessionPeerControlParams, SessionPeerStatusResult,
@@ -1286,6 +1287,46 @@ pub(super) fn session_history_page(
     Ok(SessionHistoryPageResult {
         events: events.into_iter().map(session_event).collect(),
         has_more,
+    })
+}
+
+pub(super) fn session_history_around(
+    svc: &Service,
+    params: SessionHistoryAroundParams,
+) -> std::result::Result<SessionHistoryAroundResult, ErrorObjectOwned> {
+    let before = params.before.unwrap_or(20);
+    let after = params.after.unwrap_or(20);
+    if params.seq < 1 {
+        return Err(rpc_error(RpcErrorCode::Invalid, "seq must be at least 1"));
+    }
+    if !(0..=100).contains(&before) {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            "before must be between 0 and 100",
+        ));
+    }
+    if !(0..=100).contains(&after) {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            "after must be between 0 and 100",
+        ));
+    }
+    authorize_session(
+        svc,
+        params.origin.as_ref(),
+        Permission::Read,
+        &params.session_id,
+        None,
+    )?;
+    let (events, before_truncated, after_truncated) =
+        history::read_around(&svc.state, &params.session_id, params.seq, before, after)
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    Ok(SessionHistoryAroundResult {
+        session_id: params.session_id,
+        center_seq: params.seq,
+        events: events.into_iter().map(session_event).collect(),
+        before_truncated,
+        after_truncated,
     })
 }
 

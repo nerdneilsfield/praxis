@@ -1111,6 +1111,64 @@ pub(crate) fn read_page(
     Ok((events, has_more))
 }
 
+/// Read a read-only window of committed events centered around `center_seq`.
+/// Counting actual rows before/after handles sequence gaps and reports exact
+/// truncation flags without touching `read_through` or peer acknowledgements.
+pub(crate) fn read_around(
+    state: &Path,
+    session_id: &str,
+    center_seq: i64,
+    before: i64,
+    after: i64,
+) -> Result<(Vec<Event>, bool, bool)> {
+    if center_seq < 1 {
+        return Err("seq must be at least 1".into());
+    }
+    if !(0..=100).contains(&before) {
+        return Err("before must be between 0 and 100".into());
+    }
+    if !(0..=100).contains(&after) {
+        return Err("after must be between 0 and 100".into());
+    }
+    if !state.join("history.db").exists() {
+        return Ok((Vec::new(), false, false));
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let mut prev = query_events(
+        &db,
+        "SELECT rowid,seq,turn_id,kind,payload,at FROM events
+         WHERE session_id=?1 AND seq<?2 ORDER BY seq DESC LIMIT ?3",
+        params![session_id, center_seq, before + 1],
+    )?;
+    let before_truncated = prev.len() as i64 > before;
+    if before_truncated {
+        prev.pop();
+    }
+    prev.reverse();
+
+    let center = query_events(
+        &db,
+        "SELECT rowid,seq,turn_id,kind,payload,at FROM events
+         WHERE session_id=?1 AND seq=?2",
+        params![session_id, center_seq],
+    )?;
+
+    let mut next = query_events(
+        &db,
+        "SELECT rowid,seq,turn_id,kind,payload,at FROM events
+         WHERE session_id=?1 AND seq>?2 ORDER BY seq ASC LIMIT ?3",
+        params![session_id, center_seq, after + 1],
+    )?;
+    let after_truncated = next.len() as i64 > after;
+    if after_truncated {
+        next.pop();
+    }
+
+    prev.extend(center);
+    prev.extend(next);
+    Ok((prev, before_truncated, after_truncated))
+}
+
 pub fn require_workspace(workspace: &Path, state: &Path, id: &str) -> Result<()> {
     let db = connect(&state.canonicalize()?)?;
     check_workspace(&db, &workspace.canonicalize()?, id)
@@ -5477,5 +5535,51 @@ mod tests {
             .event_in("t2", "goal_set", &json!({"text": "goal B"}))
             .unwrap();
         assert!(todo_items_at(&fx.state, &id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn read_around_handles_gaps_truncation_and_validation() {
+        let mut fx = fixture();
+        let id = fx.history.session.clone();
+        for i in 1..=5 {
+            fx.history
+                .event_in(
+                    "t1",
+                    "user_message",
+                    &json!({"content": format!("msg-{i}")}),
+                )
+                .unwrap();
+        }
+        // Delete seq=2 to create a gap (remaining seqs: 1, 3, 4, 5).
+        fx.history
+            .db
+            .execute(
+                "DELETE FROM events WHERE session_id=?1 AND seq=2",
+                params![id],
+            )
+            .unwrap();
+
+        let (events, before_trunc, after_trunc) = read_around(&fx.state, &id, 4, 1, 1).unwrap();
+        let seqs: Vec<i64> = events.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs, vec![3, 4, 5]);
+        assert!(before_trunc);
+        assert!(!after_trunc);
+
+        let (center_only, before_trunc0, after_trunc0) =
+            read_around(&fx.state, &id, 3, 0, 0).unwrap();
+        let seqs0: Vec<i64> = center_only.iter().map(|e| e.seq).collect();
+        assert_eq!(seqs0, vec![3]);
+        assert!(before_trunc0);
+        assert!(after_trunc0);
+
+        let (wide, wb, wa) = read_around(&fx.state, &id, 3, 10, 10).unwrap();
+        let wseqs: Vec<i64> = wide.iter().map(|e| e.seq).collect();
+        assert_eq!(wseqs, vec![1, 3, 4, 5]);
+        assert!(!wb);
+        assert!(!wa);
+
+        assert!(read_around(&fx.state, &id, 0, 1, 1).is_err());
+        assert!(read_around(&fx.state, &id, 1, -1, 1).is_err());
+        assert!(read_around(&fx.state, &id, 1, 1, 101).is_err());
     }
 }

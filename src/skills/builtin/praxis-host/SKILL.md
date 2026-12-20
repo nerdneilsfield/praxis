@@ -10,6 +10,8 @@ Works in both interpreters and in programs they start (Bash children inherit the
 ```
 praxis host output lines ID [--offset BYTES] [--contains TEXT] [--limit N]
 praxis host history read [--after SEQ] [--limit N]
+praxis host history search QUERY [--session ID] [--project DIR] [--group NAME] [-k KIND] [-v EXCLUDE] [--since TIME] [--until TIME] [--sort recent|relevance] [--before CURSOR] [-n|--limit N]
+praxis host history around SEQ [--session ID] [--before N] [--after N]
 praxis host process start COMMAND | read ID [--offset BYTES] [--limit N] | stop ID
 praxis host skills [list | read NAME]
 praxis host mcp list | tools SERVER | call SERVER TOOL [ARGS or - for stdin]

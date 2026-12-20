@@ -144,6 +144,8 @@ hits = await praxis.web.search("rust ratatui", limit=5)                # unified
 
 page = await praxis.output.lines(output_id, offset=0, contains="error", limit=50)   # Page(lines, nextOffset, eof)
 events = await praxis.history.read(after=0, limit=20)  # [Event(seq, kind, text)]
+found = await praxis.history.search("cache \"lock timeout\" -noise", kinds=["answer"], since="7d", sort="relevance")
+win = await praxis.history.around(found.items[0], before=10, after=10)  # or around(session_or_id, seq)
 # Read a peer's archive through the selected call.
 for call in await peer.calls(turn_id=turn_id, failed=True, limit=5):
     print(call.output)  # first 512 characters, the only evidence if outputId is None

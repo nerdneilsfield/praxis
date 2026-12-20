@@ -577,3 +577,124 @@ fn workspace_commands_run_without_credentials() {
         assert!(!cli.run(args).trim().is_empty(), "{args:?}");
     }
 }
+
+#[test]
+fn search_and_history_around_cli_against_real_daemon() {
+    let cli = Cli(common::Scratch::new("praxis-ops-"));
+    let state = cli.0.path().join("state");
+    let ws = cli.0.path().join("ws");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    let ws_str = ws.canonicalize().unwrap().display().to_string();
+
+    // Seed a v20 history.db; the daemon migrates it to v21 and backfills events_fts.
+    {
+        let db = rusqlite::Connection::open(state.join("history.db")).unwrap();
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        for i in 1..=18 {
+            let sql = std::fs::read_to_string(manifest.join(format!("{i:03}.sql"))).unwrap();
+            db.execute_batch(&sql).unwrap();
+        }
+        db.execute(
+            "INSERT INTO sessions(id,workspace,project,config,snapshot_id,name)
+             VALUES ('sess-ops-1',?1,?1,'{}','snap','ops-demo')",
+            [&ws_str],
+        )
+        .unwrap();
+        db.execute_batch(
+            "INSERT INTO events(session_id,seq,turn_id,kind,payload,at) VALUES
+               ('sess-ops-1',1,'t1','user_message','{\"content\":\"cache eviction lock timeout\"}','2026-12-20T10:00:00Z'),
+               ('sess-ops-1',2,'t1','turn_finished','{\"text\":\"cache eviction fixed without noise\"}','2026-12-20T10:00:05Z'),
+               ('sess-ops-1',3,'t2','user_message','{\"content\":\"cache eviction noise debug\"}','2026-12-20T10:01:00Z'),
+               ('sess-ops-1',4,'t2','turn_failed','{\"reason\":\"timeout error noise\"}','2026-12-20T10:01:05Z');",
+        )
+        .unwrap();
+    }
+
+    cli.run(&["daemon", "start"]);
+
+    // Human output (piped => zero ANSI) + multi-term FTS5 + --kind + --exclude.
+    let plain = cli.run(&[
+        "search",
+        "cache",
+        "eviction",
+        "--kind",
+        "answer",
+        "--exclude",
+        "noise",
+    ]);
+    // seq=2 contains "noise", so excluding "noise" yields no matches.
+    assert!(plain.contains("no matches"), "{plain}");
+
+    let ans = cli.run(&[
+        "search",
+        "cache",
+        "eviction",
+        "--kind",
+        "answer",
+        "--sort",
+        "relevance",
+    ]);
+    assert!(
+        !ans.contains('\x1b'),
+        "piped search must not contain ANSI: {ans:?}"
+    );
+    assert!(ans.contains("answer ops-demo (sess-ops-1) seq=2"), "{ans}");
+    assert!(ans.contains("score="), "{ans}");
+
+    // --json output is pure JSON with match_ranges and score.
+    let json_raw = cli.run(&["search", "cache eviction", "--sort", "relevance", "--json"]);
+    let parsed: serde_json::Value = serde_json::from_str(&json_raw).unwrap();
+    let items = parsed["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3, "{json_raw}");
+    assert!(items[0]["score"].as_f64().unwrap() > 0.0);
+    assert!(!items[0]["match_ranges"].as_array().unwrap().is_empty());
+
+    // --jsonl output emits one SearchHit JSON object per line.
+    let jsonl_raw = cli.run(&["search", "eviction", "-v", "noise", "--jsonl"]);
+    let lines: Vec<serde_json::Value> = jsonl_raw
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1, "{jsonl_raw}");
+    assert_eq!(lines[0]["seq"], 1);
+
+    // `praxis history around <nickname> <seq>` works in both plain and --json modes.
+    let around_plain = cli.run(&[
+        "history", "around", "ops-demo", "2", "--before", "1", "--after", "1",
+    ]);
+    assert!(
+        !around_plain.contains('\x1b'),
+        "piped history around must not contain ANSI: {around_plain:?}"
+    );
+    assert!(around_plain.contains("▶ seq=2"), "{around_plain}");
+    assert!(
+        around_plain.contains("later events truncated"),
+        "{around_plain}"
+    );
+
+    let around_json: serde_json::Value = serde_json::from_str(&cli.run(&[
+        "history",
+        "around",
+        "sess-ops-1",
+        "2",
+        "--before",
+        "1",
+        "--after",
+        "1",
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(around_json["center_seq"], 2);
+    assert_eq!(around_json["before_truncated"], false);
+    assert_eq!(around_json["after_truncated"], true);
+    let seqs: Vec<i64> = around_json["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["seq"].as_i64().unwrap())
+        .collect();
+    assert_eq!(seqs, vec![1, 2, 3]);
+
+    cli.run(&["daemon", "stop"]);
+}

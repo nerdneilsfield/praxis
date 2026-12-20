@@ -8377,3 +8377,147 @@ async fn f6a_ssh_proxy_remote_file_isolation() -> Result<()> {
     assert_eq!(fs::read(ws_local.join("note.md"))?, b"LOCAL-ONLY");
     Ok(())
 }
+
+#[tokio::test]
+async fn session_history_around_window_truncation_auth_and_validation() -> Result<()> {
+    use praxis::rpc::types::{Origin, SessionHistoryAroundParams, SessionHistoryAroundResult};
+
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let extra = "\n[[remote]]\nchannel = \"feishu\"\nuser = \"reader\"\nallow = [\"read\"]\n";
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon_with(&root.path, &gateway.base_url(), extra)?;
+    let ws_str = workspace.display().to_string();
+    let cfg_str = config_path.display().to_string();
+
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-rpc-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+
+    let turn: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: ws_str,
+                turn: TurnOp::Message("hello around".into()),
+                session_id: None,
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(cfg_str),
+                client_msg_id: None,
+                origin: None,
+                images: Vec::new(),
+            },
+        )
+        .await?;
+    let mut sub = client.subscribe_session(&turn.session_id, 0).await?;
+    gateway.next_request().await?;
+    gateway.respond(final_answer("around reply"))?;
+    wait_turn_finished(&mut sub, &turn.turn_id).await?;
+
+    let full: SessionHistoryAroundResult = client
+        .request(
+            "session/historyAround",
+            SessionHistoryAroundParams {
+                session_id: turn.session_id.clone(),
+                seq: 2,
+                before: Some(20),
+                after: Some(20),
+                origin: None,
+            },
+        )
+        .await?;
+    assert_eq!(full.session_id, turn.session_id);
+    assert_eq!(full.center_seq, 2);
+    assert!(!full.before_truncated);
+    assert!(!full.after_truncated);
+    assert!(full.events.len() >= 3);
+    assert!(full.events.windows(2).all(|w| w[0].seq < w[1].seq));
+
+    let tight: SessionHistoryAroundResult = client
+        .request(
+            "session/historyAround",
+            SessionHistoryAroundParams {
+                session_id: turn.session_id.clone(),
+                seq: 2,
+                before: Some(1),
+                after: Some(1),
+                origin: None,
+            },
+        )
+        .await?;
+    let seqs: Vec<i64> = tight.events.iter().map(|e| e.seq).collect();
+    assert_eq!(seqs, vec![1, 2, 3]);
+    assert!(!tight.before_truncated);
+    assert!(tight.after_truncated);
+
+    // Unauthorized remote origin (workspace not trusted) must be denied.
+    let origin = Origin {
+        channel: "feishu".into(),
+        user: "reader".into(),
+    };
+    let denied = client
+        .request::<_, SessionHistoryAroundResult>(
+            "session/historyAround",
+            SessionHistoryAroundParams {
+                session_id: turn.session_id.clone(),
+                seq: 2,
+                before: Some(2),
+                after: Some(2),
+                origin: Some(origin.clone()),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        praxis::rpc::client::rpc_error_code(&denied).as_deref(),
+        Some("denied")
+    );
+
+    // Once trusted, read-only remote origin is allowed.
+    praxis::config::set_project_trust(&state, &workspace, true)?;
+    let allowed: SessionHistoryAroundResult = client
+        .request(
+            "session/historyAround",
+            SessionHistoryAroundParams {
+                session_id: turn.session_id.clone(),
+                seq: 2,
+                before: Some(1),
+                after: Some(1),
+                origin: Some(origin),
+            },
+        )
+        .await?;
+    assert_eq!(allowed.center_seq, 2);
+
+    // Out-of-range params are rejected with invalid.
+    for (seq, before, after) in [(0, 1, 1), (1, -1, 1), (1, 1, 101)] {
+        let err = client
+            .request::<_, SessionHistoryAroundResult>(
+                "session/historyAround",
+                SessionHistoryAroundParams {
+                    session_id: turn.session_id.clone(),
+                    seq,
+                    before: Some(before),
+                    after: Some(after),
+                    origin: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            praxis::rpc::client::rpc_error_code(&err).as_deref(),
+            Some("invalid")
+        );
+    }
+
+    // Schema lists session/historyAround.
+    let schema = praxis::rpc::schema::document();
+    assert!(schema["methods"]["session/historyAround"].is_object());
+    Ok(())
+}

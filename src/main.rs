@@ -35,10 +35,12 @@ use praxis::{
         format as rpc_format,
         types::{
             ConfigShowParams, ControlApplyParams, ControlApplyResult, DaemonLogsParams,
-            DaemonLogsResult, DaemonStatusResult, SessionCreateParams, SessionCreateResult,
-            SessionIdParams, SessionResolveParams, SessionResolveResult, SessionSummary,
-            SessionsListParams, SessionsListResult, TrustStatusKind, WorkspaceListParams,
-            WorkspaceListResult, WorkspaceTrustParams, WorkspaceTrustResult,
+            DaemonLogsResult, DaemonStatusResult, SearchScope, SearchSort, SessionCreateParams,
+            SessionCreateResult, SessionHistoryAroundParams, SessionHistoryAroundResult,
+            SessionIdParams, SessionResolveParams, SessionResolveResult, SessionSearchParams,
+            SessionSearchResult, SessionSummary, SessionsListParams, SessionsListResult,
+            TrustStatusKind, WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams,
+            WorkspaceTrustResult,
         },
     },
     tui::{RemoteChoice, WorkerConfig, pick_remote_target, resume_command, run as run_tui},
@@ -374,6 +376,52 @@ enum Action {
     )]
     #[command(subcommand)]
     Daemon(DaemonAction),
+    /// Search committed session history (questions, answers, reports, errors)
+    Search {
+        /// Search query (multi-term, phrases, -exclude, inline filters)
+        query: Vec<String>,
+        /// Maximum number of hits to return (1..=100)
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: i64,
+        /// Filter by kind (question, answer, report, error; repeatable)
+        #[arg(short = 'k', long, value_name = "KIND")]
+        kind: Vec<String>,
+        /// Restrict to one session (id, prefix, or nickname)
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        /// Restrict to one project directory
+        #[arg(long, value_name = "DIR")]
+        project: Option<String>,
+        /// Restrict to one session group
+        #[arg(long, value_name = "NAME")]
+        group: Option<String>,
+        /// Exclude matching text (repeatable)
+        #[arg(short = 'v', long, value_name = "TEXT")]
+        exclude: Vec<String>,
+        /// Only show events at or after TIME
+        #[arg(long, value_name = "TIME")]
+        since: Option<String>,
+        /// Only show events at or before TIME
+        #[arg(long, value_name = "TIME")]
+        until: Option<String>,
+        /// Sort order: recent or relevance
+        #[arg(long, value_parser = search_sort_arg, default_value = "recent")]
+        sort: SearchSort,
+        /// Exclusive global event cursor from a previous search
+        #[arg(long, value_name = "CURSOR")]
+        before: Option<i64>,
+        /// Print the full SessionSearchResult as JSON
+        #[arg(long, conflicts_with = "jsonl")]
+        json: bool,
+        /// Print one SearchHit JSON object per line
+        #[arg(long, conflicts_with = "json")]
+        jsonl: bool,
+    },
+    /// Read committed session history windows
+    History {
+        #[command(subcommand)]
+        op: HistoryOp,
+    },
     /// Show and filter recent log entries
     #[command(visible_alias = "log")]
     Logs {
@@ -1955,6 +2003,47 @@ fn cli() -> Result<ExitCode> {
                 unreachable!("non-local build requires --remote");
             }
         }
+        Action::Search {
+            query,
+            limit,
+            kind,
+            session,
+            project,
+            group,
+            exclude,
+            since,
+            until,
+            sort,
+            before,
+            json,
+            jsonl,
+        } => search_command(
+            &target,
+            SearchArgs {
+                query: query.join(" "),
+                limit,
+                kind,
+                session,
+                project,
+                group,
+                exclude,
+                since,
+                until,
+                sort,
+                before,
+                json,
+                jsonl,
+            },
+        )?,
+        Action::History { op } => match op {
+            HistoryOp::Around {
+                session,
+                seq,
+                before,
+                after,
+                json,
+            } => history_around_command(&target, &session, seq, before, after, json)?,
+        },
         Action::Logs {
             lines,
             follow,
@@ -2214,6 +2303,157 @@ fn list_workspaces_cmd(global: &Global, target: &RpcTarget) -> Result<()> {
         for (path, count) in workspaces {
             out(format!("{path}\t{count} sessions"))?;
         }
+    }
+    Ok(())
+}
+
+#[derive(Subcommand)]
+enum HistoryOp {
+    /// Read events surrounding a sequence number (read-only)
+    Around {
+        session: String,
+        seq: i64,
+        #[arg(long, default_value_t = 20)]
+        before: i64,
+        #[arg(long, default_value_t = 20)]
+        after: i64,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn search_sort_arg(raw: &str) -> std::result::Result<SearchSort, String> {
+    match raw {
+        "recent" => Ok(SearchSort::Recent),
+        "relevance" => Ok(SearchSort::Relevance),
+        other => Err(format!(
+            "invalid sort {other:?}: expected recent or relevance"
+        )),
+    }
+}
+
+struct SearchArgs {
+    query: String,
+    limit: i64,
+    kind: Vec<String>,
+    session: Option<String>,
+    project: Option<String>,
+    group: Option<String>,
+    exclude: Vec<String>,
+    since: Option<String>,
+    until: Option<String>,
+    sort: SearchSort,
+    before: Option<i64>,
+    json: bool,
+    jsonl: bool,
+}
+
+fn search_command(target: &RpcTarget, args: SearchArgs) -> Result<()> {
+    let style = cli_style::Style::stdout();
+    let res: SessionSearchResult = runtime()?.block_on(async {
+        let client = connect_required_rpc(target, true).await?;
+        let session_id = match args.session {
+            Some(reference) => {
+                let resolved: SessionResolveResult = client
+                    .request(
+                        "session/resolve",
+                        SessionResolveParams {
+                            reference,
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)?;
+                Some(resolved.session_id)
+            }
+            None => None,
+        };
+        let params = SessionSearchParams {
+            query: args.query,
+            scope: SearchScope {
+                session_id,
+                project: args.project,
+                group: args.group,
+            },
+            kinds: (!args.kind.is_empty()).then_some(args.kind),
+            before: args.before,
+            limit: Some(args.limit),
+            origin: None,
+            exclude: args.exclude,
+            since: args.since,
+            until: args.until,
+            sort: Some(args.sort),
+        };
+        client
+            .request("session/search", params)
+            .await
+            .map_err(rpc_error)
+    })?;
+    if args.json {
+        out_json(&serde_json::to_value(&res)?)?;
+        return Ok(());
+    }
+    if args.jsonl {
+        for hit in &res.items {
+            out(serde_json::to_string(hit)?)?;
+        }
+        return Ok(());
+    }
+    if res.items.is_empty() {
+        out(style.dim("no matches"))?;
+        return Ok(());
+    }
+    for (i, hit) in res.items.iter().enumerate() {
+        if i > 0 {
+            out("")?;
+        }
+        out(cli_style::style_search_hit(hit, style))?;
+    }
+    if let Some(next) = res.next_before {
+        out(style.dim(&format!("more results: --before {next}")))?;
+    }
+    Ok(())
+}
+
+fn history_around_command(
+    target: &RpcTarget,
+    raw_session: &str,
+    seq: i64,
+    before: i64,
+    after: i64,
+    json: bool,
+) -> Result<()> {
+    let style = cli_style::Style::stdout();
+    let res: SessionHistoryAroundResult = runtime()?.block_on(async {
+        let client = connect_required_rpc(target, true).await?;
+        let resolved: SessionResolveResult = client
+            .request(
+                "session/resolve",
+                SessionResolveParams {
+                    reference: raw_session.to_owned(),
+                    origin: None,
+                },
+            )
+            .await
+            .map_err(rpc_error)?;
+        client
+            .request(
+                "session/historyAround",
+                SessionHistoryAroundParams {
+                    session_id: resolved.session_id,
+                    seq,
+                    before: Some(before),
+                    after: Some(after),
+                    origin: None,
+                },
+            )
+            .await
+            .map_err(rpc_error)
+    })?;
+    if json {
+        out_json(&serde_json::to_value(&res)?)?;
+    } else {
+        out(cli_style::style_history_window(&res, style))?;
     }
     Ok(())
 }

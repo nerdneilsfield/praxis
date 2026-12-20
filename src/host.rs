@@ -69,6 +69,12 @@ pub(crate) fn capabilities(
             daemon.or(control)
         ),
         entry("models", "await praxis.models()", None),
+        entry("history.search", "await praxis.history.search(query)", None),
+        entry(
+            "history.around",
+            "await praxis.history.around(session, seq)",
+            None,
+        ),
         entry("web.search", "await praxis.web.search(query)", None),
         entry("context.status", "await praxis.context.status()", None),
         entry("skills.list", "await praxis.skills.list()", None),
@@ -93,6 +99,16 @@ pub(crate) enum Request {
     },
     #[serde(rename = "history.search")]
     HistorySearch(crate::rpc::types::SessionSearchParams),
+    #[serde(rename = "history.around")]
+    HistoryAround {
+        #[serde(default)]
+        session_id: Option<String>,
+        seq: i64,
+        #[serde(default)]
+        before: Option<i64>,
+        #[serde(default)]
+        after: Option<i64>,
+    },
     #[serde(rename = "history.read")]
     HistoryRead {
         #[serde(default)]
@@ -631,6 +647,40 @@ pub enum History {
         #[arg(long, default_value_t = -1)]
         limit: i64,
     },
+    /// Search committed session events (questions, answers, reports, errors)
+    Search {
+        query: String,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        group: Option<String>,
+        #[arg(short = 'k', long)]
+        kind: Vec<String>,
+        #[arg(short = 'v', long)]
+        exclude: Vec<String>,
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        until: Option<String>,
+        #[arg(long)]
+        sort: Option<String>,
+        #[arg(long)]
+        before: Option<i64>,
+        #[arg(short = 'n', long)]
+        limit: Option<i64>,
+    },
+    /// Read events surrounding a sequence number
+    Around {
+        seq: i64,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        before: Option<i64>,
+        #[arg(long)]
+        after: Option<i64>,
+    },
 }
 #[derive(Subcommand)]
 pub enum Process {
@@ -956,6 +1006,10 @@ pub(crate) fn code_of(message: &str) -> &'static str {
         || message.starts_with("invalid mode")
         || message.starts_with("auto ")
         || message.starts_with("name ")
+        || message.starts_with("seq must be ")
+        || message.starts_with("before must be ")
+        || message.starts_with("after must be ")
+        || message.starts_with("invalid sort ")
     {
         "invalid"
     } else if message.contains("max_running")
@@ -1022,6 +1076,57 @@ fn to_request(action: Action) -> Result<Request> {
         Action::History(History::Read { after, limit }) => Request::HistoryRead {
             after,
             limit: (limit >= 0).then_some(limit),
+        },
+        Action::History(History::Search {
+            query,
+            session,
+            project,
+            group,
+            kind,
+            exclude,
+            since,
+            until,
+            sort,
+            before,
+            limit,
+        }) => {
+            let sort = match sort.as_deref() {
+                None => None,
+                Some("recent") => Some(crate::rpc::types::SearchSort::Recent),
+                Some("relevance") => Some(crate::rpc::types::SearchSort::Relevance),
+                Some(other) => {
+                    return Err(
+                        format!("invalid sort {other:?}: expected recent or relevance").into(),
+                    );
+                }
+            };
+            Request::HistorySearch(crate::rpc::types::SessionSearchParams {
+                query,
+                scope: crate::rpc::types::SearchScope {
+                    session_id: session,
+                    project,
+                    group,
+                },
+                kinds: (!kind.is_empty()).then_some(kind),
+                before,
+                limit,
+                origin: None,
+                exclude,
+                since,
+                until,
+                sort,
+            })
+        }
+        Action::History(History::Around {
+            seq,
+            session,
+            before,
+            after,
+        }) => Request::HistoryAround {
+            session_id: session,
+            seq,
+            before,
+            after,
         },
         Action::Process(Process::Start { command }) => Request::ProcessStart { command },
         Action::Process(Process::Read { id, offset, limit }) => {
@@ -1248,5 +1353,106 @@ mod tests {
             "invalid"
         );
         assert_eq!(code_of("Transport closed"), "failed");
+        assert_eq!(code_of("seq must be at least 1"), "invalid");
+        assert_eq!(code_of("before must be between 0 and 100"), "invalid");
+        assert_eq!(code_of("after must be between 0 and 100"), "invalid");
+        assert_eq!(code_of("invalid sort \"bad\""), "invalid");
+    }
+
+    #[test]
+    fn host_history_search_and_around_cli_and_capabilities() {
+        use clap::{Parser, Subcommand};
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(subcommand)]
+            action: super::Action,
+        }
+
+        let caps = super::capabilities(
+            super::Access::Foreground,
+            &crate::config::Sandbox::default(),
+            &serde_json::json!([]),
+        );
+        let names: Vec<&str> = caps
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["name"].as_str())
+            .collect();
+        assert!(names.contains(&"history.search"));
+        assert!(names.contains(&"history.around"));
+
+        let parsed = Wrapper::try_parse_from([
+            "host",
+            "history",
+            "search",
+            "cache evict",
+            "--session",
+            "alpha",
+            "--project",
+            ".",
+            "--group",
+            "team",
+            "-k",
+            "answer",
+            "-v",
+            "noise",
+            "--since",
+            "7d",
+            "--until",
+            "1h",
+            "--sort",
+            "relevance",
+            "--limit",
+            "10",
+        ])
+        .unwrap();
+        let req = super::to_request(parsed.action).unwrap();
+        match req {
+            super::Request::HistorySearch(p) => {
+                assert_eq!(p.query, "cache evict");
+                assert_eq!(p.scope.session_id.as_deref(), Some("alpha"));
+                assert_eq!(p.scope.project.as_deref(), Some("."));
+                assert_eq!(p.scope.group.as_deref(), Some("team"));
+                assert_eq!(p.kinds.as_deref(), Some(&["answer".to_owned()][..]));
+                assert_eq!(p.exclude, vec!["noise".to_owned()]);
+                assert_eq!(p.since.as_deref(), Some("7d"));
+                assert_eq!(p.until.as_deref(), Some("1h"));
+                assert_eq!(p.sort, Some(crate::rpc::types::SearchSort::Relevance));
+                assert_eq!(p.limit, Some(10));
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+
+        let around = Wrapper::try_parse_from([
+            "host",
+            "history",
+            "around",
+            "42",
+            "--session",
+            "alpha",
+            "--before",
+            "5",
+            "--after",
+            "7",
+        ])
+        .unwrap();
+        match super::to_request(around.action).unwrap() {
+            super::Request::HistoryAround {
+                session_id,
+                seq,
+                before,
+                after,
+            } => {
+                assert_eq!(session_id.as_deref(), Some("alpha"));
+                assert_eq!(seq, 42);
+                assert_eq!(before, Some(5));
+                assert_eq!(after, Some(7));
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+
+        let _ = super::Action::augment_subcommands;
     }
 }

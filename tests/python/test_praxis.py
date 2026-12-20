@@ -159,6 +159,68 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
             await praxis.history.read(limit=2)
         self.assertEqual(host.requests[0][1]["limit"], 2)
 
+    async def test_history_search_and_around_requests(self):
+        hit_row = {
+            "project": "/repo",
+            "session_id": "s1",
+            "name": "alpha",
+            "turn_id": "t1",
+            "seq": 7,
+            "cursor": 19,
+            "at": "2026-12-20T10:00:00Z",
+            "kind": "answer",
+            "snippet": "cache evict ok",
+            "match_ranges": [[0, 5]],
+            "score": 1.5,
+        }
+        async with FakeHost({"result": {"items": [hit_row], "next_before": None}}) as host:
+            page = await praxis.history.search(
+                "cache",
+                session="s1",
+                group="team",
+                kinds=["answer"],
+                exclude=["noise"],
+                since="7d",
+                until="1h",
+                sort="relevance",
+                limit=5,
+            )
+        self.assertEqual(page.items[0].match_ranges, [[0, 5]])
+        self.assertEqual(page.items[0].score, 1.5)
+        self.assertEqual(
+            host.requests[0][1],
+            {
+                "op": "history.search",
+                "query": "cache",
+                "scope": {"session_id": "s1", "project": None, "group": "team"},
+                "kinds": ["answer"],
+                "exclude": ["noise"],
+                "since": "7d",
+                "until": "1h",
+                "sort": "relevance",
+                "limit": 5,
+            },
+        )
+
+        win_payload = {
+            "session_id": "s1",
+            "center_seq": 7,
+            "events": [
+                {"seq": 6, "turn_id": "t1", "kind": "user_message", "at": "t", "payload": {"content": "q"}},
+                {"seq": 7, "turn_id": "t1", "kind": "turn_finished", "at": "t", "payload": {"text": "a"}},
+            ],
+            "before_truncated": True,
+            "after_truncated": False,
+        }
+        async with FakeHost({"result": win_payload}) as host:
+            win = await praxis.history.around(page.items[0], before=1, after=2)
+        self.assertEqual((win.session_id, win.center_seq, win.before_truncated, win.after_truncated), ("s1", 7, True, False))
+        self.assertEqual([(e.seq, e.kind, e.text) for e in win.events], [(6, "user_message", "q"), (7, "turn_finished", "a")])
+        self.assertEqual(
+            host.requests[0][1],
+            {"op": "history.around", "session_id": "s1", "seq": 7, "before": 1, "after": 2},
+        )
+
     async def test_web_fetch_request_omits_raw_unless_asked(self):
         result = {
             "url": "https://example.com/",

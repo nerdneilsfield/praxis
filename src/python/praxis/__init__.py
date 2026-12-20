@@ -238,6 +238,17 @@ class Hit:
     at: str
     kind: str
     snippet: str
+    match_ranges: list = field(default_factory=list)
+    score: float | None = None
+
+
+@dataclass
+class HistoryWindow:
+    session_id: str
+    center_seq: int
+    events: list[Event]
+    before_truncated: bool
+    after_truncated: bool
 
 
 @dataclass
@@ -415,18 +426,74 @@ class history:
     """已提交的会话事件。"""
 
     @staticmethod
-    async def search(query, *, session=None, project=None, kinds=None, before=None, limit=20):
+    async def search(
+        query,
+        *,
+        session=None,
+        project=None,
+        group=None,
+        kinds=None,
+        exclude=None,
+        since=None,
+        until=None,
+        sort=None,
+        before=None,
+        limit=20,
+    ):
         """搜索问题、回答、报告和错误，不标记已读。kinds 可选 question、answer、report、error。
-        按新到旧返回 items。将 next_before 传给 before 翻页，None 表示已到末页。
+        支持多词、短语、-排除词及 inline filter；sort 可选 recent 或 relevance。
+        将 next_before 传给 before 翻页（仅 recent 排序），None 表示已到末页。
         默认搜索守护进程可见的会话，独立运行时默认只搜当前会话。
         """
         ref = session.id if isinstance(session, Session) else session
+        scope = {
+            "session_id": ref,
+            "project": os.path.abspath(project) if project is not None else None,
+        }
+        if group is not None:
+            scope["group"] = group
         page = await _call(
-            "history.search", query=query,
-            scope={"session_id": ref, "project": os.path.abspath(project) if project is not None else None},
-            kinds=kinds, before=before, limit=limit,
+            "history.search",
+            query=query,
+            scope=scope,
+            kinds=kinds,
+            exclude=exclude or None,
+            since=since,
+            until=until,
+            sort=sort,
+            before=before,
+            limit=limit,
         )
         return SearchPage([_take(Hit, row) for row in page["items"]], page["next_before"])
+
+    @staticmethod
+    async def around(session, seq=None, *, before=20, after=20):
+        """读取指定 seq 前后的会话事件窗口（只读，不标记已读）。
+
+        第一个参数可传 Hit、Session 或会话 id（None 表示当前会话）。
+        """
+        if isinstance(session, Hit):
+            if seq is not None:
+                raise ValueError("seq must be omitted when passing a Hit")
+            ref, seq = session.session_id, session.seq
+        else:
+            if seq is None:
+                raise ValueError("seq is required")
+            ref = session.id if isinstance(session, Session) else session
+        data = await _call(
+            "history.around",
+            session_id=ref,
+            seq=seq,
+            before=before,
+            after=after,
+        )
+        return HistoryWindow(
+            session_id=data["session_id"],
+            center_seq=data["center_seq"],
+            events=[_event_from(row) for row in data["events"]],
+            before_truncated=data["before_truncated"],
+            after_truncated=data["after_truncated"],
+        )
 
     @staticmethod
     async def read(*, after=0, limit=None):

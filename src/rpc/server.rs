@@ -179,6 +179,11 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
         "session/historyPage",
         handlers::session_history_page,
     );
+    register_blocking(
+        &mut module,
+        "session/historyAround",
+        handlers::session_history_around,
+    );
     register_blocking(&mut module, "session/blob", handlers::session_blob);
     register_blocking(&mut module, "session/export", handlers::session_export);
     register_blocking(

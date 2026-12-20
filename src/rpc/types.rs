@@ -1016,6 +1016,29 @@ pub struct SessionHistoryPageResult {
     pub has_more: bool,
 }
 
+/// Parameters for `session/historyAround`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionHistoryAroundParams {
+    pub session_id: String,
+    pub seq: i64,
+    #[serde(default)]
+    pub before: Option<i64>,
+    #[serde(default)]
+    pub after: Option<i64>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `session/historyAround`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionHistoryAroundResult {
+    pub session_id: String,
+    pub center_seq: i64,
+    pub events: Vec<SessionEvent>,
+    pub before_truncated: bool,
+    pub after_truncated: bool,
+}
+
 /// Parameters for `session/blob`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionBlobParams {

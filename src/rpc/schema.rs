@@ -291,6 +291,14 @@ pub fn document() -> Value {
     add("session/historyPage", p, r);
 
     let p = generator
+        .subschema_for::<types::SessionHistoryAroundParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::SessionHistoryAroundResult>()
+        .to_value();
+    add("session/historyAround", p, r);
+
+    let p = generator
         .subschema_for::<types::SessionBlobParams>()
         .to_value();
     let r = generator

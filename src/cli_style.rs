@@ -749,6 +749,121 @@ pub fn artifact_table(items: &[crate::rpc::types::ArtifactInfo], s: Style) -> St
     table_lines(&["ID", "NAME", "MIME", "SIZE", "ORIGIN"], &rows, s)
 }
 
+pub fn style_search_hit(hit: &crate::rpc::types::SearchHit, s: Style) -> String {
+    let badge = match hit.kind.as_str() {
+        "question" => s.accent("question"),
+        "answer" => s.ok("answer"),
+        "report" => s.accent_bold("report"),
+        "error" => s.error_bold("error"),
+        other => other.to_owned(),
+    };
+    let who = match hit.name.as_deref() {
+        Some(name) if !name.is_empty() => format!("{name} ({})", hit.session_id),
+        _ => hit.session_id.clone(),
+    };
+    let score = hit
+        .score
+        .map(|v| format!(" {}", s.dim(&format!("score={v:.2}"))))
+        .unwrap_or_default();
+    let header = format!(
+        "{badge} {} {} {}{score}",
+        s.accent(&who),
+        s.dim(&format!("seq={}", hit.seq)),
+        s.dim(&hit.at),
+    );
+    let snippet = render_match_ranges(&hit.snippet, &hit.match_ranges, s);
+    let body = snippet.replace('\n', "\n  ");
+    format!("{header}\n  {body}")
+}
+
+fn render_match_ranges(text: &str, ranges: &[(usize, usize)], s: Style) -> String {
+    if !s.enabled || ranges.is_empty() {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len() + ranges.len() * 16);
+    let mut cursor = 0;
+    for &(start, end) in ranges {
+        if start < cursor || start > end || end > text.len() {
+            continue;
+        }
+        let (Some(prefix), Some(matched)) = (text.get(cursor..start), text.get(start..end)) else {
+            continue;
+        };
+        out.push_str(prefix);
+        out.push_str(&s.match_highlight(matched));
+        cursor = end;
+    }
+    if let Some(tail) = text.get(cursor..) {
+        out.push_str(tail);
+    }
+    out
+}
+
+pub fn style_history_window(
+    win: &crate::rpc::types::SessionHistoryAroundResult,
+    s: Style,
+) -> String {
+    let mut lines = Vec::with_capacity(win.events.len() + 3);
+    lines.push(format!(
+        "{} {} · {} {}",
+        s.bold("session"),
+        s.accent(&win.session_id),
+        s.dim("around seq"),
+        s.accent_bold(&win.center_seq.to_string()),
+    ));
+    if win.before_truncated {
+        lines.push(s.dim("  … earlier events truncated"));
+    }
+    for ev in &win.events {
+        let is_center = ev.seq == win.center_seq;
+        let marker = if is_center {
+            s.accent_bold("▶")
+        } else {
+            " ".to_owned()
+        };
+        let kind = match ev.kind.as_str() {
+            "user_message" => s.accent(&ev.kind),
+            "turn_finished" => s.ok(&ev.kind),
+            "agent_report" => s.accent_bold(&ev.kind),
+            "turn_failed" | "execution_finished" if ev.payload.get("error").is_some() => {
+                s.error_bold(&ev.kind)
+            }
+            _ => s.dim(&ev.kind),
+        };
+        let summary = event_summary(&ev.payload);
+        let text = if is_center { s.bold(&summary) } else { summary };
+        lines.push(format!(
+            "{marker} {} {} {kind}: {text}",
+            s.dim(&format!("seq={}", ev.seq)),
+            s.dim(&ev.at),
+        ));
+    }
+    if win.after_truncated {
+        lines.push(s.dim("  … later events truncated"));
+    }
+    lines.join("\n")
+}
+
+fn event_summary(payload: &serde_json::Value) -> String {
+    let raw = payload
+        .get("content")
+        .or_else(|| payload.get("text"))
+        .or_else(|| payload.get("summary"))
+        .or_else(|| payload.get("reason"))
+        .or_else(|| payload.get("error"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| payload.to_string());
+    let flat = raw.replace(['\r', '\n'], " ");
+    let mut chars = flat.chars();
+    let head: String = chars.by_ref().take(240).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
 pub fn style_key_value_lines(report: &str, s: Style) -> String {
     if !s.enabled {
         return report.to_owned();
@@ -910,5 +1025,36 @@ mod tests {
         assert!(colored.contains("\x1b[36m42\x1b[0m"));
         assert!(colored.contains("\x1b[33mreplaced\x1b[0m"));
         assert!(colored.contains("\x1b[36mfeishu\x1b[0m (\x1b[32mrunning\x1b[0m pid=99)"));
+    }
+
+    #[test]
+    fn style_search_hit_highlights_utf8_ranges_and_preserves_plain() {
+        let snippet = "排查缓存淘汰和 build_match 逻辑";
+        let cjk_start = snippet.find("缓存淘汰").unwrap();
+        let cjk_end = cjk_start + "缓存淘汰".len();
+        let id_start = snippet.find("build_match").unwrap();
+        let id_end = id_start + "build_match".len();
+        let hit = crate::rpc::types::SearchHit {
+            project: "/repo".into(),
+            session_id: "sess-1".into(),
+            name: Some("alpha".into()),
+            turn_id: "t1".into(),
+            seq: 7,
+            cursor: 42,
+            at: "2026-12-20T12:00:00Z".into(),
+            kind: "question".into(),
+            snippet: snippet.into(),
+            match_ranges: vec![(cjk_start, cjk_end), (id_start, id_end)],
+            score: Some(1.234),
+        };
+        let plain = style_search_hit(&hit, Style::new(false));
+        assert!(!plain.contains('\x1b'));
+        assert!(plain.contains("question alpha (sess-1) seq=7 2026-12-20T12:00:00Z score=1.23"));
+        assert!(plain.contains(&format!("  {snippet}")));
+
+        let colored = style_search_hit(&hit, Style::new(true));
+        assert!(colored.contains("\x1b[36mquestion\x1b[0m"));
+        assert!(colored.contains("\x1b[1;30;43m缓存淘汰\x1b[0m"));
+        assert!(colored.contains("\x1b[1;30;43mbuild_match\x1b[0m"));
     }
 }
