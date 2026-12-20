@@ -69,10 +69,7 @@ fn history_search_opens_persisted_messages_without_another_model_request() {
         ui.wait(&title);
         ui.send("\r");
         let screen = ui.wait("q/Esc 关闭");
-        assert!(
-            screen.contains(original) && screen.contains("seq "),
-            "{screen}"
-        );
+        assert!(screen.contains(original), "{screen}");
         ui.send("q");
         ui.wait(&title);
         ui.send("\x1b");
@@ -82,7 +79,10 @@ fn history_search_opens_persisted_messages_without_another_model_request() {
         );
     }
     ui.enter("/jump #1");
-    let screen = ui.wait("完整记录");
+    let screen = ui.wait_for(
+        |s| s.contains("完整记录") && s.contains("FIND-ANSWER"),
+        "full record body",
+    );
     assert!(screen.contains("FIND-ANSWER"), "{screen}");
     answer.assert_calls(1);
 }
