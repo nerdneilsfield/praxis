@@ -50,15 +50,8 @@ pub(crate) struct WebCapabilities {
     pub crawl_mcp: Option<String>,
 }
 
-fn should_probe_web_mcp(name: &str, preferred: Option<&str>) -> bool {
-    if preferred.is_some_and(|p| p == name) {
-        return true;
-    }
-    let lower = name.to_ascii_lowercase();
-    lower.contains("crw") || lower.contains("firecrawl") || lower.contains("magpie")
-}
-
-/// Inspect `[web]` config and MCP tools. Uses cached tools only when `probe` is `None`.
+/// Inspect `[web]` config and enabled MCP servers with the same discovery scope as runtime.
+/// Uses cached tools only when `probe` is `None`.
 pub(crate) fn web_capabilities(
     web: &crate::config::Web,
     mcp: &crate::mcp::Mcp,
@@ -95,17 +88,28 @@ pub(crate) fn web_capabilities(
 
     let mut caps = WebCapabilities::default();
     let mut search_mcp: Option<String> = None;
+    let mut checked = std::collections::HashSet::new();
 
-    for server in order {
+    let mut inspect = |server: &str, allow_probe: bool| {
+        if checked.contains(server)
+            || (search_mcp.is_some()
+                && caps.scrape_mcp.is_some()
+                && caps.map_mcp.is_some()
+                && caps.crawl_mcp.is_some())
+        {
+            return;
+        }
         let tools = mcp.cached_tools(server).or_else(|| {
+            if !allow_probe {
+                return None;
+            }
             let (cancellation, deadline) = probe?;
-            should_probe_web_mcp(server, pref)
-                .then(|| mcp.tools(server, cancellation, deadline).ok())
-                .flatten()
+            mcp.tools(server, cancellation, deadline).ok()
         });
         let Some(tools) = tools else {
-            continue;
+            return;
         };
+        checked.insert(server.to_owned());
         if search_mcp.is_none() {
             search_mcp = crate::web_search::discover_mcp_tool(
                 &tools,
@@ -138,13 +142,16 @@ pub(crate) fn web_capabilities(
             )
             .map(|inv| inv.backend_label(server));
         }
-        if search_mcp.is_some()
-            && caps.scrape_mcp.is_some()
-            && caps.map_mcp.is_some()
-            && caps.crawl_mcp.is_some()
-        {
-            break;
-        }
+    };
+
+    if let Some(p) = pref {
+        inspect(p, true);
+    }
+    for server in &order {
+        inspect(server, false);
+    }
+    for server in &order {
+        inspect(server, true);
     }
 
     let praxis_backend = web

@@ -1690,7 +1690,7 @@ for line in sys.stdin:
                     {"name": "crw_scrape", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "formats": {"type": "array"}, "only_main_content": {"type": "boolean"}}}},
                     {"name": "crw_map", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "limit": {"type": "integer"}, "include_paths": {"type": "array"}}}},
                     {"name": "crw_crawl", "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "limit": {"type": "integer"}}}},
-                    {"name": "crw_crawl_status", "inputSchema": {"type": "object", "properties": {"job_id": {"type": "string"}}}},
+                    {"name": "crw_check_crawl_status", "inputSchema": {"type": "object", "properties": {"job_id": {"type": "string"}}}},
                 ]
             },
         }
@@ -1732,7 +1732,7 @@ for line in sys.stdin:
             resp = {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": json.dumps(payload)}]}}
         elif name == "crw_crawl":
             resp = {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": json.dumps({"id": "crw-job-7", "status": "queued"})}]}}
-        elif name == "crw_crawl_status":
+        elif name == "crw_check_crawl_status":
             jid = args.get("job_id")
             if jid != "crw-job-7":
                 resp = {"jsonrpc": "2.0", "id": mid, "result": {"isError": True, "content": [{"type": "text", "text": f"missing job_id={jid}"}]}}
@@ -1864,7 +1864,7 @@ print(json.dumps({{
     assert_eq!(v["crawl_start"]["status"], "queued");
 
     assert_eq!(v["crawl_done"]["ok"], true, "{v}");
-    assert_eq!(v["crawl_done"]["backend"], "mcp:crw:crw_crawl_status");
+    assert_eq!(v["crawl_done"]["backend"], "mcp:crw:crw_check_crawl_status");
     assert_eq!(v["crawl_done"]["status"], "completed");
     assert!(!v["crawl_done"]["output_id"].as_str().unwrap().is_empty());
     assert_eq!(v["crawl_done"]["pages"][0]["title"], "Intro");
@@ -1894,5 +1894,119 @@ print(json.dumps({{
     assert_eq!(caps["web.crawl"]["available"], true, "{caps}");
     assert_eq!(caps["web.crawl"]["backend"], "mcp:crw:crw_crawl", "{caps}");
     assert!(caps["web.crawl"]["reason"].is_null(), "{caps}");
+    Ok(())
+}
+
+#[test]
+fn custom_named_mcp_search_is_discovered_by_capabilities_and_runtime() -> Result<()> {
+    let root = TempRoot::new("pws-custom-mcp-")?;
+    let ws = root.path.join("ws");
+    let state = root.path.join("state");
+    fs::create_dir_all(&ws)?;
+    fs::create_dir_all(&state)?;
+
+    let mcp_script = root.path.join("fake_custom_search_mcp.py");
+    fs::write(
+        &mcp_script,
+        r##"import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "custom-search", "version": "1.0"},
+            },
+        }
+    elif method == "tools/list":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "tools": [
+                    {
+                        "name": "web_search",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {"query": {"type": "string"}},
+                        },
+                    }
+                ]
+            },
+        }
+    elif method == "tools/call":
+        params = msg.get("params") or {}
+        if params.get("name") == "web_search":
+            q = (params.get("arguments") or {}).get("query", "")
+            payload = {"results": [{"title": f"Hit {q}", "url": "https://custom.test/hit", "snippet": "from custom-search"}]}
+            resp = {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": json.dumps(payload)}]}}
+        else:
+            resp = {"jsonrpc": "2.0", "id": mid, "result": {"isError": True, "content": [{"type": "text", "text": "unknown tool"}]}}
+    elif mid is None:
+        continue
+    else:
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"##,
+    )?;
+    fs::write(
+        root.path.join("mcp.json"),
+        json!({
+            "mcpServers": {
+                "custom-search": {
+                    "command": "python3",
+                    "args": [mcp_script]
+                }
+            }
+        })
+        .to_string(),
+    )?;
+    let cfg_path = root.path.join("praxis.toml");
+    fs::write(&cfg_path, "[web]\nmode = \"mcp\"\n")?;
+    let cfg = Config::load(Options {
+        workspace: Some(ws),
+        config: Some(cfg_path),
+        state_dir: Some(state),
+        ..Default::default()
+    })?;
+    let mut session = Session::create(&cfg)?;
+
+    let py = r#"
+import json, praxis
+
+caps = {c["name"]: c for c in (await praxis.capabilities())["capabilities"]}
+res = await praxis.web.search("rust custom mcp")
+print(json.dumps({
+    "web_search_cap": caps["web.search"],
+    "search": {
+        "ok": res.ok,
+        "backend": res.backend,
+        "url": res.results[0]["url"] if res.results else None,
+    },
+}))
+"#;
+    let out = run_py(&cfg, &mut session, py)?;
+    let v: Value = serde_json::from_str(out.trim())?;
+    assert_eq!(v["web_search_cap"]["available"], true, "{v}");
+    assert_eq!(
+        v["web_search_cap"]["backend"], "mcp:custom-search:web_search",
+        "{v}"
+    );
+    assert!(v["web_search_cap"]["reason"].is_null(), "{v}");
+    assert_eq!(v["search"]["ok"], true, "{v}");
+    assert_eq!(
+        v["search"]["backend"], "mcp:custom-search:web_search",
+        "{v}"
+    );
+    assert_eq!(v["search"]["url"], "https://custom.test/hit", "{v}");
     Ok(())
 }

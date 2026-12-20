@@ -159,6 +159,7 @@ pub fn is_mcp_crawl_status_tool(name: &str) -> bool {
     matches_mcp_tool(
         name,
         &[
+            "crw_check_crawl_status",
             "crw_crawl_status",
             "firecrawl_check_crawl_status",
             "crw_get_crawl_status",
@@ -1008,10 +1009,12 @@ mod tests {
         assert!(is_mcp_map_tool("firecrawl_map"));
         assert!(is_mcp_crawl_tool("crw_crawl"));
         assert!(is_mcp_crawl_tool("firecrawl_crawl"));
+        assert!(is_mcp_crawl_status_tool("crw_check_crawl_status"));
         assert!(is_mcp_crawl_status_tool("crw_crawl_status"));
         assert!(is_mcp_crawl_status_tool("firecrawl_check_crawl_status"));
         assert!(is_mcp_crawl_status_tool("crw_get_crawl_status"));
         assert!(is_mcp_crawl_status_tool("crawl_status"));
+        assert!(!is_mcp_crawl_tool("crw_check_crawl_status"));
         assert!(!is_mcp_crawl_tool("crw_crawl_status"));
 
         let direct = serde_json::json!([
@@ -1020,7 +1023,7 @@ mod tests {
             {"name": "crw_map"},
             {"name": "crw_crawl"},
             {"name": "firecrawl_check_crawl_status", "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}}},
-            {"name": "crw_crawl_status", "inputSchema": {"type": "object", "properties": {"job_id": {"type": "string"}}}}
+            {"name": "crw_check_crawl_status", "inputSchema": {"type": "object", "properties": {"job_id": {"type": "string"}}}}
         ]);
         assert_eq!(
             discover_mcp_tool(&direct, is_mcp_scrape_tool, Some("crw"))
@@ -1053,6 +1056,7 @@ mod tests {
             "id"
         );
         let crw_status = discover_mcp_tool(&direct, is_mcp_crawl_status_tool, Some("crw")).unwrap();
+        assert_eq!(crw_status.target_tool(), "crw_check_crawl_status");
         assert_eq!(
             pick_mcp_arg_key(&direct, &crw_status, &["job_id", "jobId", "id"], "id"),
             "job_id"
