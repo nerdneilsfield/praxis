@@ -1301,7 +1301,10 @@ f = await praxis.web.scrape({base:?} + "/forbidden")
 # 6. Legacy web.fetch compatibility
 legacy = await praxis.web.fetch({base:?} + "/page")
 
+caps = {{c["name"]: c for c in (await praxis.capabilities())["capabilities"]}}
+
 print(json.dumps({{
+    "caps": {{k: caps[k] for k in ["web.search", "web.fetch", "web.scrape", "web.map", "web.crawl"]}},
     "page": {{
         "ok": p.ok,
         "backend": p.backend,
@@ -1395,6 +1398,22 @@ print(json.dumps({{
     assert!(
         reqs.iter().all(|(_, ua)| ua.contains("Praxis/")),
         "{reqs:?}"
+    );
+
+    let caps = &v["caps"];
+    assert_eq!(caps["web.search"]["available"], true, "{caps}");
+    assert_eq!(caps["web.search"]["backend"], "auto", "{caps}");
+    assert_eq!(caps["web.fetch"]["available"], true, "{caps}");
+    assert_eq!(caps["web.fetch"]["backend"], "local", "{caps}");
+    assert_eq!(caps["web.scrape"]["available"], true, "{caps}");
+    assert_eq!(caps["web.scrape"]["backend"], "local", "{caps}");
+    assert_eq!(caps["web.map"]["available"], true, "{caps}");
+    assert_eq!(caps["web.map"]["backend"], "local", "{caps}");
+    assert_eq!(caps["web.crawl"]["available"], false, "{caps}");
+    assert!(caps["web.crawl"]["backend"].is_null(), "{caps}");
+    assert_eq!(
+        caps["web.crawl"]["reason"], "需要配置 CRW/Firecrawl MCP",
+        "{caps}"
     );
     Ok(())
 }
@@ -1764,6 +1783,8 @@ for line in sys.stdin:
         r#"
 import json, praxis
 
+caps = {{c["name"]: c for c in (await praxis.capabilities())["capabilities"]}}
+
 s = await praxis.web.search("rust crw", backend="crw")
 sc = await praxis.web.scrape("https://crw.test/page", formats=["markdown", "links"], backend="mcp")
 sc_err = await praxis.web.scrape({base:?} + "/fail", backend="mcp")
@@ -1773,6 +1794,7 @@ cw_start = await praxis.web.crawl("https://crw.test/docs", limit=5)
 cw_done = await praxis.web.crawl(job_id=cw_start.job_id)
 
 print(json.dumps({{
+    "caps": {{k: caps[k] for k in ["web.search", "web.fetch", "web.scrape", "web.map", "web.crawl"]}},
     "search": {{"ok": s.ok, "backend": s.backend, "url": s.results[0]["url"] if s.results else None}},
     "scrape": {{
         "ok": sc.ok,
@@ -1850,5 +1872,27 @@ print(json.dumps({{
 
     // Local HTTP server must only have received the default backend=None request, never /fail!
     assert_eq!(*local_hits.lock().unwrap(), vec!["/local"]);
+
+    let caps = &v["caps"];
+    assert_eq!(caps["web.search"]["available"], true, "{caps}");
+    assert_eq!(
+        caps["web.search"]["backend"], "mcp:crw:crw_search",
+        "{caps}"
+    );
+    assert_eq!(caps["web.fetch"]["available"], true, "{caps}");
+    assert_eq!(caps["web.fetch"]["backend"], "local", "{caps}");
+    assert_eq!(caps["web.scrape"]["available"], true, "{caps}");
+    assert_eq!(
+        caps["web.scrape"]["backend"], "local, mcp:crw:crw_scrape",
+        "{caps}"
+    );
+    assert_eq!(caps["web.map"]["available"], true, "{caps}");
+    assert_eq!(
+        caps["web.map"]["backend"], "local, mcp:crw:crw_map",
+        "{caps}"
+    );
+    assert_eq!(caps["web.crawl"]["available"], true, "{caps}");
+    assert_eq!(caps["web.crawl"]["backend"], "mcp:crw:crw_crawl", "{caps}");
+    assert!(caps["web.crawl"]["reason"].is_null(), "{caps}");
     Ok(())
 }

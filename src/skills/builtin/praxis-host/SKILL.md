@@ -1,6 +1,6 @@
 ---
 name: praxis-host
-description: Read before calling the host from Bash with `praxis host ...` (outputs, history, background processes, skills, MCP, child agents, context control, schedules, web fetch).
+description: Read before calling the host from Bash with `praxis host ...` (outputs, history, background processes, skills, MCP, child agents, context control, schedules, web fetch/scrape/map/crawl/search).
 ---
 
 # `praxis host` from Bash
@@ -21,6 +21,10 @@ praxis host agent send (ID|parent) TEXT --how queue|steer|redirect
 praxis host session context | fold [--through SEQ] | unfold | compact [--instructions TEXT] | pin SEQ | unpin SEQ
 praxis host schedule add (--at SPEC | --every DURATION | --cron EXPR) [--session ID] PROMPT | list | rm ID
 praxis host web fetch [--raw] URL
+praxis host web scrape [--format FMT]... [--full-page] [--include-tag TAG]... [--exclude-tag TAG]... [--max-length N] [--backend BACKEND] URL
+praxis host web map [--search TEXT] [--limit N] [--include-path PATH]... [--exclude-path PATH]... [--backend BACKEND] URL
+praxis host web crawl [URL] [--job-id ID] [--limit N] [--max-depth N] [--include-path PATH]... [--exclude-path PATH]... [--backend BACKEND]
+praxis host web search [--limit N] [--backend BACKEND] QUERY
 praxis host sleep SECONDS      # rest without using tokens, at most 12 h; a new message for this session ends it early (needs the daemon)
 ```
 

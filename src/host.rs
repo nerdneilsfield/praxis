@@ -42,10 +42,134 @@ pub(crate) enum Access {
     Bridge { control: bool },
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct WebCapabilities {
+    pub search_backend: Option<String>,
+    pub scrape_mcp: Option<String>,
+    pub map_mcp: Option<String>,
+    pub crawl_mcp: Option<String>,
+}
+
+fn should_probe_web_mcp(name: &str, preferred: Option<&str>) -> bool {
+    if preferred.is_some_and(|p| p == name) {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.contains("crw") || lower.contains("firecrawl") || lower.contains("magpie")
+}
+
+/// Inspect `[web]` config and MCP tools. Uses cached tools only when `probe` is `None`.
+pub(crate) fn web_capabilities(
+    web: &crate::config::Web,
+    mcp: &crate::mcp::Mcp,
+    probe: Option<(&crate::cancel::Cancellation, Option<std::time::Instant>)>,
+) -> WebCapabilities {
+    let cfg = mcp.config();
+    let pref = web
+        .mcp_server
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|s| {
+            cfg.servers
+                .get(*s)
+                .is_some_and(|srv| srv.enabled.unwrap_or(true))
+        });
+    let mut order: Vec<&str> = Vec::new();
+    if let Some(p) = pref {
+        order.push(p);
+    }
+    if cfg
+        .servers
+        .get("magpie")
+        .is_some_and(|srv| srv.enabled.unwrap_or(true))
+        && !order.contains(&"magpie")
+    {
+        order.push("magpie");
+    }
+    for (name, server) in &cfg.servers {
+        if server.enabled.unwrap_or(true) && !order.contains(&name.as_str()) {
+            order.push(name.as_str());
+        }
+    }
+
+    let mut caps = WebCapabilities::default();
+    let mut search_mcp: Option<String> = None;
+
+    for server in order {
+        let tools = mcp.cached_tools(server).or_else(|| {
+            let (cancellation, deadline) = probe?;
+            should_probe_web_mcp(server, pref)
+                .then(|| mcp.tools(server, cancellation, deadline).ok())
+                .flatten()
+        });
+        let Some(tools) = tools else {
+            continue;
+        };
+        if search_mcp.is_none() {
+            search_mcp = crate::web_search::discover_mcp_tool(
+                &tools,
+                crate::web_search::is_mcp_search_tool,
+                None,
+            )
+            .map(|inv| inv.backend_label(server));
+        }
+        if caps.scrape_mcp.is_none() {
+            caps.scrape_mcp = crate::web_search::discover_mcp_tool(
+                &tools,
+                crate::web_search::is_mcp_scrape_tool,
+                None,
+            )
+            .map(|inv| inv.backend_label(server));
+        }
+        if caps.map_mcp.is_none() {
+            caps.map_mcp = crate::web_search::discover_mcp_tool(
+                &tools,
+                crate::web_search::is_mcp_map_tool,
+                None,
+            )
+            .map(|inv| inv.backend_label(server));
+        }
+        if caps.crawl_mcp.is_none() {
+            caps.crawl_mcp = crate::web_search::discover_mcp_tool(
+                &tools,
+                crate::web_search::is_mcp_crawl_tool,
+                None,
+            )
+            .map(|inv| inv.backend_label(server));
+        }
+        if search_mcp.is_some()
+            && caps.scrape_mcp.is_some()
+            && caps.map_mcp.is_some()
+            && caps.crawl_mcp.is_some()
+        {
+            break;
+        }
+    }
+
+    let praxis_backend = web
+        .backend
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|b| format!("praxis:{b}"));
+    caps.search_backend = match web.mode {
+        crate::config::WebMode::Off => Some("off".into()),
+        crate::config::WebMode::Hosted => Some("hosted".into()),
+        crate::config::WebMode::Praxis => praxis_backend,
+        crate::config::WebMode::Mcp => search_mcp,
+        crate::config::WebMode::Auto => search_mcp
+            .or(praxis_backend)
+            .or_else(|| Some("auto".into())),
+    };
+    caps
+}
+
 pub(crate) fn capabilities(
     access: Access,
     sandbox: &crate::config::Sandbox,
     servers: &Value,
+    web_caps: &WebCapabilities,
 ) -> Value {
     use crate::config::SandboxMode;
     let bridge = matches!(access, Access::Bridge { .. }).then_some("Bridge 不支持直接执行");
@@ -58,6 +182,28 @@ pub(crate) fn capabilities(
         .is_none_or(Vec::is_empty)
         .then_some("没有启用的 MCP 服务");
     let entry = |name: &str, help: &str, reason: Option<&str>| json!({"name": name, "available": reason.is_none(), "reason": reason, "help": help});
+    let web_entry = |name: &str, help: &str, reason: Option<&str>, backend: Option<&str>| json!({"name": name, "available": reason.is_none(), "reason": reason, "help": help, "backend": backend});
+    let search_reason = match web_caps.search_backend.as_deref() {
+        Some("off") => Some("web.mode = off"),
+        Some(_) => None,
+        None => Some("未配置搜索后端"),
+    };
+    let scrape_backend = web_caps
+        .scrape_mcp
+        .as_deref()
+        .map(|m| format!("local, {m}"))
+        .unwrap_or_else(|| "local".into());
+    let map_backend = web_caps
+        .map_mcp
+        .as_deref()
+        .map(|m| format!("local, {m}"))
+        .unwrap_or_else(|| "local".into());
+    let crawl_reason = bridge.or_else(|| {
+        web_caps
+            .crawl_mcp
+            .is_none()
+            .then_some("需要配置 CRW/Firecrawl MCP")
+    });
     json!([
         entry("process.start", "help(praxis.process.start)", bridge),
         entry("jobs.start", "help(praxis.jobs.start)", bridge.or(daemon)),
@@ -75,7 +221,36 @@ pub(crate) fn capabilities(
             "await praxis.history.around(session, seq)",
             None,
         ),
-        entry("web.search", "await praxis.web.search(query)", None),
+        web_entry(
+            "web.search",
+            "await praxis.web.search(query)",
+            bridge.or(search_reason),
+            web_caps.search_backend.as_deref(),
+        ),
+        web_entry(
+            "web.fetch",
+            "await praxis.web.fetch(url, raw=False)",
+            bridge,
+            Some("local"),
+        ),
+        web_entry(
+            "web.scrape",
+            "await praxis.web.scrape(url)",
+            bridge,
+            Some(&scrape_backend),
+        ),
+        web_entry(
+            "web.map",
+            "await praxis.web.map(url)",
+            bridge,
+            Some(&map_backend),
+        ),
+        web_entry(
+            "web.crawl",
+            "await praxis.web.crawl(url)",
+            crawl_reason,
+            web_caps.crawl_mcp.as_deref(),
+        ),
         entry("context.status", "await praxis.context.status()", None),
         entry("skills.list", "await praxis.skills.list()", None),
         entry("mcp.tools", "await praxis.mcp.servers()", bridge.or(mcp)),
@@ -1523,6 +1698,10 @@ mod tests {
             super::Access::Foreground,
             &crate::config::Sandbox::default(),
             &serde_json::json!([]),
+            &super::WebCapabilities {
+                search_backend: Some("auto".into()),
+                ..Default::default()
+            },
         );
         let names: Vec<&str> = caps
             .as_array()
@@ -1532,6 +1711,55 @@ mod tests {
             .collect();
         assert!(names.contains(&"history.search"));
         assert!(names.contains(&"history.around"));
+        let find = |name: &str| {
+            caps.as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["name"] == name)
+                .unwrap()
+        };
+        assert_eq!(find("web.search")["available"], true);
+        assert_eq!(find("web.search")["backend"], "auto");
+        assert_eq!(find("web.fetch")["available"], true);
+        assert_eq!(find("web.fetch")["backend"], "local");
+        assert_eq!(find("web.scrape")["available"], true);
+        assert_eq!(find("web.scrape")["backend"], "local");
+        assert_eq!(find("web.map")["available"], true);
+        assert_eq!(find("web.map")["backend"], "local");
+        assert_eq!(find("web.crawl")["available"], false);
+        assert_eq!(find("web.crawl")["reason"], "需要配置 CRW/Firecrawl MCP");
+        assert!(find("web.crawl")["backend"].is_null());
+
+        let crw_caps = super::capabilities(
+            super::Access::Daemon,
+            &crate::config::Sandbox::default(),
+            &serde_json::json!(["crw"]),
+            &super::WebCapabilities {
+                search_backend: Some("off".into()),
+                scrape_mcp: Some("mcp:crw:crw_scrape".into()),
+                map_mcp: Some("mcp:crw:crw_map".into()),
+                crawl_mcp: Some("mcp:crw:crw_crawl".into()),
+            },
+        );
+        let find_crw = |name: &str| {
+            crw_caps
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["name"] == name)
+                .unwrap()
+        };
+        assert_eq!(find_crw("web.search")["available"], false);
+        assert_eq!(find_crw("web.search")["backend"], "off");
+        assert_eq!(find_crw("web.search")["reason"], "web.mode = off");
+        assert_eq!(
+            find_crw("web.scrape")["backend"],
+            "local, mcp:crw:crw_scrape"
+        );
+        assert_eq!(find_crw("web.map")["backend"], "local, mcp:crw:crw_map");
+        assert_eq!(find_crw("web.crawl")["available"], true);
+        assert_eq!(find_crw("web.crawl")["backend"], "mcp:crw:crw_crawl");
+        assert!(find_crw("web.crawl")["reason"].is_null());
 
         let parsed = Wrapper::try_parse_from([
             "host",

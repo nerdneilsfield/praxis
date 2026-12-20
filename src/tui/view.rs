@@ -3085,8 +3085,13 @@ pub(super) fn capability_lines(items: &serde_json::Value) -> Vec<Line<'static>> 
             } else {
                 item["reason"].as_str().unwrap_or("不可用")
             };
+            let backend = item["backend"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|b| format!(" [{b}]"))
+                .unwrap_or_default();
             Line::raw(format!(
-                "  {} · {state} · {}",
+                "  {} · {state}{backend} · {}",
                 item["name"].as_str().unwrap_or_default(),
                 item["help"].as_str().unwrap_or_default()
             ))

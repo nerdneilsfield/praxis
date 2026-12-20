@@ -1277,6 +1277,7 @@ impl Session {
         let auto = self.history.auto_state()?;
         let name = self.name()?;
         let effective = self.effective_config()?;
+        let web_caps = crate::host::web_capabilities(&effective.web, &self.mcp, None);
         Ok(json!({
             "session_id": self.id(),
             "name": name,
@@ -1287,7 +1288,7 @@ impl Session {
             "mode": self.history.mode()?.as_str(),
             "sandbox": effective.sandbox.mode.as_str(),
             "permissions": effective.sandbox.permissions(),
-            "capabilities": crate::host::capabilities(access, &effective.sandbox, &self.mcp.servers()),
+            "capabilities": crate::host::capabilities(access, &effective.sandbox, &self.mcp.servers(), &web_caps),
             "last_seq": self.history.last_seq(),
             "last_turn": last_turn,
             "pending": crate::history::pending_inbox(&self.history.state, self.id())?.len(),
