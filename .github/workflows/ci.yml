@@ -33,7 +33,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y git pkg-config ripgrep sqlite3
 
       - name: Build Web UI
-        run: bun --cwd web install --frozen-lockfile && bun --cwd web run build
+        working-directory: web
+        run: bun install --frozen-lockfile && bun run build
 
       - name: Web UI tests
         working-directory: web
@@ -68,7 +69,8 @@ jobs:
       - uses: oven-sh/setup-bun@v2
 
       - name: Build Web UI
-        run: bun --cwd web install --frozen-lockfile && bun --cwd web run build
+        working-directory: web
+        run: bun install --frozen-lockfile && bun run build
 
       - name: Build and package
         run: |
@@ -102,7 +104,8 @@ jobs:
 
       - name: Build Web UI
         shell: bash
-        run: bun --cwd web install --frozen-lockfile && bun --cwd web run build
+        working-directory: web
+        run: bun install --frozen-lockfile && bun run build
 
       - name: Clippy thin remote client
         run: cargo clippy --locked --no-default-features --features web -- -D warnings

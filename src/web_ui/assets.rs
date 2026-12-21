@@ -53,8 +53,8 @@ pub async fn static_handler(uri: Uri, headers: HeaderMap) -> Response {
             <body style='font-family:system-ui,sans-serif;max-width:560px;margin:64px auto;padding:0 20px;line-height:1.6'>\
             <h1>Praxis Web UI is not embedded yet</h1>\
             <p>Build the frontend assets first, then rebuild <code>praxis</code>:</p>\
-            <pre>bun --cwd web install &amp;&amp; bun --cwd web run build\ncargo build</pre>\
-            <p>Or start the Vite dev server with <code>bun --cwd web run dev</code> while running \
+            <pre>cd web &amp;&amp; bun install &amp;&amp; bun run build\ncd .. &amp;&amp; cargo build</pre>\
+            <p>Or start the Vite dev server with <code>cd web &amp;&amp; bun run dev</code> while running \
             <code>praxis web --dev-origin http://localhost:5173</code>.</p></body>",
         ),
     )

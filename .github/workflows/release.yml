@@ -23,7 +23,8 @@ jobs:
           persist-credentials: false
       - uses: oven-sh/setup-bun@v2
       - name: Build Web UI
-        run: bun --cwd web install --frozen-lockfile && bun --cwd web run build
+        working-directory: web
+        run: bun install --frozen-lockfile && bun run build
       - uses: actions/upload-artifact@v7
         with:
           name: web-dist

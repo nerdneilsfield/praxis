@@ -393,7 +393,7 @@ fn print_startup_banner(args: &WebArgs, info: &PreparedInfo) -> String {
         eprintln!(
             "  {} {}",
             s.dim("ui:"),
-            s.warn("web/dist not embedded (run `bun --cwd web install && bun --cwd web run build` or use Vite dev server)")
+            s.warn("web/dist not embedded (run `(cd web && bun install && bun run build)` or use Vite dev server)")
         );
     }
 

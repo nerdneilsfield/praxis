@@ -28,7 +28,7 @@ SQLite 由 `rusqlite` 的 `bundled` 特性静态编入二进制，无需系统 `
 
 ```bash
 # 构建嵌入静态资源的 Web UI（完整版与 praxis-remote 均需提前构建 web/dist/）
-bun --cwd web install --frozen-lockfile && bun --cwd web run build
+(cd web && bun install --frozen-lockfile && bun run build)
 cargo build --release --locked
 cargo install --path . --locked
 
@@ -41,11 +41,12 @@ cargo build --release --no-default-features --features web --locked
 前端源码位于 `web/`，常用脚本定义在 [`web/package.json`](../web/package.json)：
 
 ```bash
-bun --cwd web run dev        # 启动 Vite 开发服务器
-bun --cwd web run typecheck  # 运行 tsc -b --noEmit 类型检查
-bun --cwd web run build      # 类型检查并构建 web/dist/ 静态资源
-bun --cwd web run gen:types  # 从 praxis daemon schema 生成 TypeScript 类型
-bun --cwd web run test       # 运行前端 Bun 测试
+cd web
+bun run dev        # 启动 Vite 开发服务器
+bun run typecheck  # 运行 tsc -b --noEmit 类型检查
+bun run build      # 类型检查并构建 web/dist/ 静态资源
+bun run gen:types  # 从 praxis daemon schema 生成 TypeScript 类型
+bun test           # 运行前端 Bun 测试
 ```
 
 ## 测试、基准与静态检查
