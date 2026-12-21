@@ -1,7 +1,7 @@
 //! Daemon-owned interactive PTY terminal manager.
 
 use crate::rpc::types::TerminalInfo;
-use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::{
     collections::{HashMap, VecDeque},
     fmt,
@@ -69,6 +69,8 @@ struct PtySession {
     workspace: PathBuf,
     title: String,
     shell: String,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    child_pid: Option<u32>,
     state: Mutex<PtyState>,
     tx: broadcast::Sender<PtyChunk>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
@@ -92,6 +94,17 @@ impl PtySession {
     }
 
     fn terminate(&self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self
+            .child_pid
+            .and_then(|p| libc::pid_t::try_from(p).ok())
+            .filter(|&p| p > 0)
+        {
+            unsafe {
+                libc::kill(-pgid, libc::SIGHUP);
+                libc::kill(-pgid, libc::SIGTERM);
+            }
+        }
         if let Ok(mut killer) = self.killer.lock() {
             let _ = killer.kill();
         }
@@ -201,6 +214,7 @@ impl PtyManager {
             .map_err(|e| PtyError::Failed(format!("failed to spawn shell `{shell}`: {e}")))?;
         drop(pair.slave);
 
+        let child_pid = child.process_id();
         let killer = child.clone_killer();
 
         let id = format!("term-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
@@ -212,6 +226,7 @@ impl PtyManager {
             workspace,
             title,
             shell,
+            child_pid,
             state: Mutex::new(PtyState {
                 scrollback: VecDeque::new(),
                 alive: true,
@@ -238,6 +253,9 @@ impl PtyManager {
             map.insert(id.clone(), Arc::clone(&session));
         }
 
+        let child_slot: Arc<Mutex<Option<Box<dyn Child + Send + Sync>>>> =
+            Arc::new(Mutex::new(Some(child)));
+        let child_bg = Arc::clone(&child_slot);
         let session_bg = Arc::clone(&session);
         let thread_name = format!("pty-read-{}", &id[..id.len().min(16)]);
         thread::Builder::new()
@@ -258,7 +276,12 @@ impl PtyManager {
                         Err(_) => break,
                     }
                 }
-                let exit_code = child.wait().ok().map(|status| status.exit_code() as i32);
+                let exit_code = child_bg
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .and_then(|mut child| child.wait().ok())
+                    .map(|status| status.exit_code() as i32);
                 let mut state = session_bg.state.lock().unwrap_or_else(|e| e.into_inner());
                 if state.alive {
                     state.alive = false;
@@ -272,6 +295,14 @@ impl PtyManager {
                     .unwrap_or_else(|err| err.into_inner())
                     .remove(&id);
                 session.terminate();
+                if let Some(mut child) = child_slot
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .take()
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
                 PtyError::Failed(format!("failed to spawn PTY reader thread: {e}"))
             })?;
 
@@ -351,6 +382,12 @@ impl PtyManager {
         let exit_code = state.exit_code;
         let rx = session.tx.subscribe();
         Ok((replay, alive, exit_code, rx))
+    }
+
+    pub fn snapshot_scrollback(&self, terminal_id: &str) -> Option<Vec<u8>> {
+        let session = self.get(terminal_id).ok()?;
+        let state = session.state.lock().unwrap_or_else(|e| e.into_inner());
+        Some(state.scrollback.iter().copied().collect())
     }
 
     pub fn shutdown_all(&self) {

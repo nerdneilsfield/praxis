@@ -787,6 +787,15 @@ impl Session {
         &self.history.workspace
     }
 
+    pub(crate) fn set_worktree(
+        &mut self,
+        workspace: &Path,
+        branch: &str,
+        base: &str,
+    ) -> Result<()> {
+        self.history.set_worktree(workspace, branch, base)
+    }
+
     pub fn name(&self) -> Result<Option<String>> {
         self.history.name()
     }

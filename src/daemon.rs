@@ -1166,11 +1166,12 @@ pub(crate) fn acp_config_options(
 pub(crate) fn attach_session_worktree(
     state: &Path,
     parent_ws: &Path,
-    session_id: &str,
+    session: &mut Session,
     name: Option<&str>,
     requested_branch: Option<&str>,
     base: &str,
 ) -> Result<(PathBuf, String)> {
+    let session_id = session.id();
     let branch = requested_branch.map(str::to_owned).unwrap_or_else(|| {
         let label = name
             .filter(|n| !n.is_empty())
@@ -1180,32 +1181,12 @@ pub(crate) fn attach_session_worktree(
     });
     let dest = state.join("worktrees").join(session_id);
     crate::worktree::add(parent_ws, &dest, &branch)?;
-    let dest_canon = match dest.canonicalize() {
-        Ok(path) => path,
-        Err(err) => {
-            let _ = crate::worktree::remove(parent_ws, &dest, true);
-            let _ = crate::worktree::delete_branch(parent_ws, &branch);
-            return Err(err.into());
-        }
-    };
-    let Some(dest_str) = dest_canon.to_str() else {
-        let _ = crate::worktree::remove(parent_ws, &dest, true);
-        let _ = crate::worktree::delete_branch(parent_ws, &branch);
-        return Err("non UTF-8 worktree path".into());
-    };
-    let updated = history::open_state(state).and_then(|db| {
-        db.execute(
-            "UPDATE sessions SET workspace=?2, worktree_branch=?3, worktree_base=?4 WHERE id=?1",
-            rusqlite::params![session_id, dest_str, branch, base],
-        )?;
-        Ok(())
-    });
-    if let Err(err) = updated {
+    if let Err(err) = session.set_worktree(&dest, &branch, base) {
         let _ = crate::worktree::remove(parent_ws, &dest, true);
         let _ = crate::worktree::delete_branch(parent_ws, &branch);
         return Err(err);
     }
-    Ok((dest_canon, branch))
+    Ok((session.workspace().to_path_buf(), branch))
 }
 
 pub(crate) fn create_acp_session_op(
@@ -1226,7 +1207,7 @@ pub(crate) fn create_acp_session_op(
         })
     };
     let mut spec = resolve_launch(config.workspace.clone())?;
-    let session = Session::create(config).map_err(OpError::classify)?;
+    let mut session = Session::create(config).map_err(OpError::classify)?;
     let id = session.id().to_owned();
     let name = match session.name() {
         Ok(name) => name,
@@ -1239,7 +1220,7 @@ pub(crate) fn create_acp_session_op(
         match attach_session_worktree(
             &svc.state,
             parent_ws,
-            &id,
+            &mut session,
             name.as_deref(),
             req_branch,
             base,

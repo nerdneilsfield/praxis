@@ -78,6 +78,7 @@ type TerminalRpcClient = {
 const terminalRpc = rpc as unknown as TerminalRpcClient;
 
 const utf8Encoder = new TextEncoder();
+const MAX_CHUNK = 32 * 1024;
 
 function base64ToBytes(b64: string): Uint8Array {
   const bin = atob(b64);
@@ -88,8 +89,7 @@ function base64ToBytes(b64: string): Uint8Array {
   return bytes;
 }
 
-function stringToBase64(text: string): string {
-  const bytes = utf8Encoder.encode(text);
+function bytesToBase64(bytes: Uint8Array): string {
   let bin = "";
   const chunk = 0x8000;
   for (let i = 0; i < bytes.length; i += chunk) {
@@ -282,6 +282,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<XTerm | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
+  const writeQueueRef = useRef<Promise<void>>(Promise.resolve());
   const autoSpawnedKeyRef = useRef<string | null>(null);
   const refreshTerminalsRef = useRef<(allowAutoSpawn?: boolean) => Promise<void>>(async () => {});
 
@@ -474,21 +475,49 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
       }
     });
 
+    writeQueueRef.current = Promise.resolve();
+    let lastWriteErrMsg: string | null = null;
+    let lastWriteErrAt = 0;
+
+    const reportWriteError = (err: unknown) => {
+      if (disposed) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      const now = Date.now();
+      if (msg === lastWriteErrMsg && now - lastWriteErrAt < 3000) return;
+      lastWriteErrMsg = msg;
+      lastWriteErrAt = now;
+      useAppStore.getState().pushToast("error", `终端写入失败: ${msg}`);
+    };
+
     const dataDisposable = term.onData((data) => {
       if (disposed || !data) return;
-      void terminalRpc
-        .call("terminal/write", {
-          terminal_id: activeTerminalId,
-          data_base64: stringToBase64(data),
-        })
-        .catch(() => {
-          // Ignore writes after PTY exit.
-        });
+      const bytes = utf8Encoder.encode(data);
+      const chunks: Uint8Array[] = [];
+      for (let offset = 0; offset < bytes.length; offset += MAX_CHUNK) {
+        chunks.push(bytes.subarray(offset, offset + MAX_CHUNK));
+      }
+      writeQueueRef.current = writeQueueRef.current.then(async () => {
+        for (const chunk of chunks) {
+          if (disposed) return;
+          try {
+            await terminalRpc.call("terminal/write", {
+              terminal_id: activeTerminalId,
+              data_base64: bytesToBase64(chunk),
+            });
+          } catch (err) {
+            reportWriteError(err);
+            return;
+          }
+        }
+      });
     });
 
     void terminalRpc
       .subscribe("terminal/subscribe", { terminal_id: activeTerminalId }, (notif) => {
         if (disposed) return;
+        if (notif.replay) {
+          term.reset();
+        }
         if (notif.data_base64) {
           term.write(base64ToBytes(notif.data_base64));
         }

@@ -1142,7 +1142,21 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                                 let _ = send_notif(&sink, &notif).await;
                                 break;
                             }
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                if let Some(snap) = svc.pty.snapshot_scrollback(&terminal_id) {
+                                    let notif = TerminalOutputNotification {
+                                        terminal_id: terminal_id.clone(),
+                                        data_base64: base64::engine::general_purpose::STANDARD
+                                            .encode(&snap),
+                                        replay: true,
+                                        exited: false,
+                                        exit_code: None,
+                                    };
+                                    if send_notif(&sink, &notif).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         }
                     }

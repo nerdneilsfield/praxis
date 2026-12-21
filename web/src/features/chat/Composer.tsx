@@ -765,14 +765,15 @@ export const Composer: React.FC<ComposerProps> = ({
     pushToast("ok", `已将 #${item.seq} 转为旁白提问`);
   };
 
-  const handleQueueDrop = (targetIdx: number, pos: "before" | "after") => {
+  const handleQueueDrop = (targetSeq: number, pos: "before" | "after") => {
     const dragged = dragSeq;
     setDragSeq(null);
     setDropTarget(null);
-    if (dragged === null) return;
+    if (dragged === null || dragged === targetSeq) return;
     const list = live.pending;
     const fromIdx = list.findIndex((x) => x.seq === dragged);
-    if (fromIdx < 0) return;
+    const targetIdx = list.findIndex((x) => x.seq === targetSeq);
+    if (fromIdx < 0 || targetIdx < 0) return;
     const insertIdx = pos === "before" ? targetIdx : targetIdx + 1;
     if (insertIdx === fromIdx || insertIdx === fromIdx + 1) return;
     const beforeSeq = insertIdx < list.length ? list[insertIdx].seq : null;
@@ -875,7 +876,7 @@ export const Composer: React.FC<ComposerProps> = ({
                       e.stopPropagation();
                       const rect = e.currentTarget.getBoundingClientRect();
                       const pos = e.clientY - rect.top < rect.height / 2 ? "before" : "after";
-                      handleQueueDrop(idx, pos);
+                      handleQueueDrop(item.seq, pos);
                     }}
                     onDragEnd={() => {
                       setDragSeq(null);

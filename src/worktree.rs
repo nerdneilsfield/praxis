@@ -13,6 +13,7 @@ pub(crate) fn git_command(dir: &Path) -> Command {
         "-c",
         "core.fsmonitor=false",
     ])
+    .env("GIT_TERMINAL_PROMPT", "0")
     .current_dir(dir);
     cmd
 }
@@ -34,8 +35,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
 
 /// `HEAD` of a git workspace. A directory that is not a repository is an error.
 pub(crate) fn require_head(workspace: &Path) -> Result<String> {
-    let inside = Command::new("git")
-        .current_dir(workspace)
+    let inside = git_command(workspace)
         .args(["rev-parse", "--is-inside-work-tree"])
         .output()?;
     if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {

@@ -423,6 +423,7 @@ export const FileWorkbenchPanel: React.FC<{
     requestedMode?: "preview" | "source" | "table",
     line?: number | null,
   ) => {
+    if (!workspace) return;
     setLoading(true);
     try {
       const res = await rpc.call("workspace/fileRead", { workspace, path: relPath });
@@ -556,12 +557,14 @@ export const FileWorkbenchPanel: React.FC<{
     }
     if (latestSeq > lastWsChangedSeqRef.current) {
       lastWsChangedSeqRef.current = latestSeq;
-      void refetchFiles();
-      void refetchGitStatus();
-      const paths = touched.size > 0 ? Array.from(touched) : undefined;
-      void checkTabStaleness(paths);
+      if (workspace) {
+        void refetchFiles();
+        void refetchGitStatus();
+        const paths = touched.size > 0 ? Array.from(touched) : undefined;
+        void checkTabStaleness(paths);
+      }
     }
-  }, [liveEvents, refetchFiles, refetchGitStatus, checkTabStaleness]);
+  }, [liveEvents, workspace, refetchFiles, refetchGitStatus, checkTabStaleness]);
 
   // Also check active tab for external changes when browser window regains focus
   useEffect(() => {
@@ -601,13 +604,13 @@ export const FileWorkbenchPanel: React.FC<{
 
   // Honor external openWorkspaceFile triggers (from /open, diff, timeline links)
   useEffect(() => {
-    if (!openFileTarget) return;
-    if (openFileTarget.workspace === workspace || !workspace) {
+    if (!openFileTarget || !workspace) return;
+    if (openFileTarget.workspace === workspace) {
       const target = openFileTarget;
       clearOpenFileTarget();
       openOrActivateFile(target.path, target.mode, target.line);
     }
-  }, [openFileTarget?.nonce]);
+  }, [openFileTarget?.nonce, workspace]);
 
   // Honor pendingLine jump in CodeMirror once source editor mounts
   useEffect(() => {
@@ -626,7 +629,7 @@ export const FileWorkbenchPanel: React.FC<{
 
   // Log follow mode auto-refresh
   useEffect(() => {
-    if (!activeTab || !activeTab.logFollow || !isLogPath(activeTab.path)) return;
+    if (!workspace || !activeTab || !activeTab.logFollow || !isLogPath(activeTab.path)) return;
     const path = activeTab.path;
     const timer = setInterval(() => {
       void rpc
@@ -1085,6 +1088,36 @@ export const FileWorkbenchPanel: React.FC<{
       </div>
     );
   };
+
+  if (!workspace) {
+    return (
+      <div
+        ref={panelRef}
+        className="praxis-studio-canvas flex h-full flex-col items-center justify-center gap-3 p-6 text-center text-xs"
+        style={{ color: "var(--text-muted)" }}
+      >
+        <FolderOpen size={28} className="opacity-60" style={{ color: "var(--accent)" }} />
+        <div className="text-sm font-medium" style={{ color: "var(--text-primary)" }}>
+          请先在左侧选择或打开一个工作区
+        </div>
+        {fullScreen && onToggleFullScreen && (
+          <button
+            type="button"
+            onClick={onToggleFullScreen}
+            className="inline-flex items-center gap-1 rounded border px-2.5 py-1 hover:bg-[var(--bg-hover)]"
+            style={{
+              borderColor: "var(--border-default)",
+              background: "var(--bg-surface)",
+              color: "var(--text-secondary)",
+            }}
+          >
+            <Minimize2 size={12} />
+            <span>退出全屏</span>
+          </button>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div ref={panelRef} className="flex h-full flex-col text-xs">
@@ -1851,8 +1884,8 @@ export const FileWorkbenchPanel: React.FC<{
                   <span className="inline-flex items-center gap-1.5">
                     {activeTab.htmlAllowScripts ? <ShieldAlert size={13} /> : <ShieldCheck size={13} />}
                     {activeTab.htmlAllowScripts
-                      ? "警告：已启用沙箱内脚本执行 (allow-scripts)，仅对可信 HTML 开启"
-                      : "安全沙箱预览（脚本默认禁用 · sandbox=allow-same-origin）"}
+                      ? '沙箱脚本已启用（sandbox="allow-scripts" · 隔离 Cookie 与 RPC）'
+                      : "安全沙箱预览（脚本禁用 · 独立不透明源）"}
                   </span>
                   <button
                     type="button"
@@ -1870,7 +1903,7 @@ export const FileWorkbenchPanel: React.FC<{
                 <iframe
                   key={`${activeTab.path}:${activeTab.htmlAllowScripts ? "js" : "safe"}`}
                   title={activeTab.path}
-                  sandbox={activeTab.htmlAllowScripts ? "allow-same-origin allow-scripts" : "allow-same-origin"}
+                  sandbox={activeTab.htmlAllowScripts ? "allow-scripts" : ""}
                   srcDoc={activeTab.content}
                   className="min-h-0 w-full flex-1 rounded border bg-white"
                   style={{ borderColor: "var(--border-subtle)" }}

@@ -722,7 +722,7 @@ pub(super) fn session_create(
         .filter(|s| !s.is_empty());
     match (requested_backend, requested_profile) {
         (None | Some("native"), None) => {
-            let session = Session::create(&config)
+            let mut session = Session::create(&config)
                 .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
             let name = session
                 .name()
@@ -731,7 +731,7 @@ pub(super) fn session_create(
                 match daemon::attach_session_worktree(
                     &svc.state,
                     &config.workspace,
-                    session.id(),
+                    &mut session,
                     name.as_deref(),
                     requested_branch.as_deref(),
                     base,
@@ -1634,6 +1634,19 @@ fn run_git_cmd(
     if std::env::var_os("GIT_SSH_COMMAND").is_none() {
         cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) == -1 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+    }
 
     let mut child = cmd.spawn()?;
     let stdout_pipe = child.stdout.take();
@@ -1653,8 +1666,18 @@ fn run_git_cmd(
         }
         let now = Instant::now();
         if now >= deadline {
+            #[cfg(unix)]
+            if let Ok(pgid) = libc::pid_t::try_from(child.id())
+                && pgid > 0
+            {
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
             let _ = child.kill();
             let _ = child.wait();
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 format!("git command timed out after {}s", timeout.as_secs()),
