@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    net::{IpAddr, SocketAddr},
+    fmt,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -25,11 +26,189 @@ const DOWNLOAD_TOKEN_TTL: Duration = Duration::from_secs(60);
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const RATE_LIMIT_MAX_FAILURES: u32 = 20;
 
+/// IP address or CIDR rule (`192.168.14.5`, `192.168.14.0/24`, `::1`, `fd00::/8`, or `any`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IpRule {
+    Any,
+    V4 { network: u32, prefix: u8 },
+    V6 { network: u128, prefix: u8 },
+}
+
+impl IpRule {
+    pub fn parse(raw: &str) -> std::result::Result<Self, String> {
+        let s = raw.trim();
+        if s.eq_ignore_ascii_case("any") || s == "*" {
+            return Ok(Self::Any);
+        }
+        if let Some((addr_s, prefix_s)) = s.split_once('/') {
+            let ip: IpAddr = addr_s
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid IP/CIDR {raw:?}: bad IP address"))?;
+            let prefix: u8 = prefix_s
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid IP/CIDR {raw:?}: bad prefix length"))?;
+            match ip {
+                IpAddr::V4(v4) => {
+                    if prefix > 32 {
+                        return Err(format!("invalid IPv4 CIDR {raw:?}: prefix {prefix} > 32"));
+                    }
+                    let mask = v4_mask(prefix);
+                    Ok(Self::V4 {
+                        network: u32::from(v4) & mask,
+                        prefix,
+                    })
+                }
+                IpAddr::V6(v6) => {
+                    if prefix > 128 {
+                        return Err(format!("invalid IPv6 CIDR {raw:?}: prefix {prefix} > 128"));
+                    }
+                    let mask = v6_mask(prefix);
+                    Ok(Self::V6 {
+                        network: u128::from(v6) & mask,
+                        prefix,
+                    })
+                }
+            }
+        } else {
+            let ip: IpAddr = s
+                .parse()
+                .map_err(|_| format!("invalid IP/CIDR {raw:?}: expected IP, CIDR, or 'any'"))?;
+            match ip.to_canonical() {
+                IpAddr::V4(v4) => Ok(Self::V4 {
+                    network: u32::from(v4),
+                    prefix: 32,
+                }),
+                IpAddr::V6(v6) => Ok(Self::V6 {
+                    network: u128::from(v6),
+                    prefix: 128,
+                }),
+            }
+        }
+    }
+
+    pub fn matches(&self, ip: IpAddr) -> bool {
+        let canonical = ip.to_canonical();
+        match (self, canonical) {
+            (Self::Any, _) => true,
+            (Self::V4 { network, prefix }, IpAddr::V4(v4)) => {
+                (u32::from(v4) & v4_mask(*prefix)) == *network
+            }
+            (Self::V6 { network, prefix }, IpAddr::V6(v6)) => {
+                (u128::from(v6) & v6_mask(*prefix)) == *network
+            }
+            _ => false,
+        }
+    }
+}
+
+impl fmt::Display for IpRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Any => f.write_str("any"),
+            Self::V4 { network, prefix } => {
+                let ip = Ipv4Addr::from(network);
+                if prefix == 32 {
+                    write!(f, "{ip}")
+                } else {
+                    write!(f, "{ip}/{prefix}")
+                }
+            }
+            Self::V6 { network, prefix } => {
+                let ip = Ipv6Addr::from(network);
+                if prefix == 128 {
+                    write!(f, "{ip}")
+                } else {
+                    write!(f, "{ip}/{prefix}")
+                }
+            }
+        }
+    }
+}
+
+fn v4_mask(prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    }
+}
+
+fn v6_mask(prefix: u8) -> u128 {
+    if prefix == 0 {
+        0
+    } else {
+        u128::MAX << (128 - prefix)
+    }
+}
+
+fn looks_like_hostname(s: &str) -> bool {
+    !s.is_empty()
+        && !s.contains('/')
+        && !s.contains(':')
+        && !s.starts_with('.')
+        && !s.ends_with('.')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        && s.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+pub fn parse_ip_rules(raws: &[String]) -> std::result::Result<Vec<IpRule>, String> {
+    let mut out = Vec::with_capacity(raws.len());
+    for raw in raws {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match IpRule::parse(trimmed) {
+                Ok(rule) => {
+                    if !out.contains(&rule) {
+                        out.push(rule);
+                    }
+                }
+                Err(parse_err) => {
+                    if looks_like_hostname(trimmed) {
+                        let addrs = (trimmed, 0u16)
+                            .to_socket_addrs()
+                            .map_err(|err| format!("failed to resolve host {trimmed:?}: {err}"))?;
+                        let mut resolved = 0usize;
+                        for addr in addrs {
+                            let rule = match addr.ip().to_canonical() {
+                                IpAddr::V4(v4) => IpRule::V4 {
+                                    network: u32::from(v4),
+                                    prefix: 32,
+                                },
+                                IpAddr::V6(v6) => IpRule::V6 {
+                                    network: u128::from(v6),
+                                    prefix: 128,
+                                },
+                            };
+                            if !out.contains(&rule) {
+                                out.push(rule);
+                            }
+                            resolved += 1;
+                        }
+                        if resolved == 0 {
+                            return Err(format!("host {trimmed:?} resolved to no IP addresses"));
+                        }
+                    } else {
+                        return Err(parse_err);
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub struct AuthConfig {
     pub port: u16,
     pub token: Option<String>,
     pub no_auth: bool,
-    pub trust_proxy: bool,
+    pub trusted_proxies: Vec<IpRule>,
+    pub trusted_clients: Vec<IpRule>,
     pub allowed_origins: Vec<String>,
 }
 
@@ -42,7 +221,8 @@ pub struct DownloadEntry {
 
 pub struct AuthManager {
     no_auth: bool,
-    trust_proxy: bool,
+    trusted_proxies: Vec<IpRule>,
+    trusted_clients: Vec<IpRule>,
     cookie_name: String,
     token_hash: Option<[u8; 32]>,
     signing_key: [u8; 32],
@@ -54,8 +234,10 @@ pub struct AuthManager {
 
 impl AuthManager {
     pub fn new(cfg: AuthConfig) -> (Self, Option<String>, Option<String>) {
+        let effective_no_auth =
+            cfg.no_auth || cfg.trusted_clients.iter().any(|r| matches!(r, IpRule::Any));
         let mut generated_token = None;
-        let effective_token = if cfg.no_auth {
+        let effective_token = if effective_no_auth {
             None
         } else {
             match cfg.token.filter(|t| !t.trim().is_empty()) {
@@ -80,7 +262,7 @@ impl AuthManager {
         };
 
         let mut pairing_codes = HashMap::new();
-        let pair_code = if cfg.no_auth {
+        let pair_code = if effective_no_auth {
             None
         } else {
             let code = random_b64(18);
@@ -96,8 +278,9 @@ impl AuthManager {
             .collect();
 
         let manager = Self {
-            no_auth: cfg.no_auth,
-            trust_proxy: cfg.trust_proxy,
+            no_auth: effective_no_auth,
+            trusted_proxies: cfg.trusted_proxies,
+            trusted_clients: cfg.trusted_clients,
             cookie_name: format!("praxis_web_{}", cfg.port),
             token_hash,
             signing_key,
@@ -118,11 +301,38 @@ impl AuthManager {
         &self.cookie_name
     }
 
+    pub fn is_trusted_proxy(&self, peer_ip: IpAddr) -> bool {
+        self.trusted_proxies.iter().any(|rule| rule.matches(peer_ip))
+    }
+
+    /// Resolve effective client IP. Only honors `X-Forwarded-For` when the direct TCP
+    /// peer matches `--trust-proxy`; otherwise always uses the raw TCP peer IP.
+    pub fn effective_client_ip(&self, headers: &HeaderMap, peer_ip: IpAddr) -> IpAddr {
+        let canonical_peer = peer_ip.to_canonical();
+        if !self.is_trusted_proxy(canonical_peer) {
+            return canonical_peer;
+        }
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            let parsed: Vec<IpAddr> = xff
+                .split(',')
+                .filter_map(|part| part.trim().parse::<IpAddr>().ok())
+                .map(|ip| ip.to_canonical())
+                .collect();
+            if let Some(&client) = parsed.iter().rev().find(|&&ip| !self.is_trusted_proxy(ip)) {
+                return client;
+            }
+            if let Some(&first) = parsed.first() {
+                return first;
+            }
+        }
+        canonical_peer
+    }
+
     /// Verify browser `Origin` header against the request `Host` (or `X-Forwarded-Host`
-    /// when `--trust-proxy` is set) and configured allowlist.
+    /// when `peer_ip` matches `--trust-proxy`) and configured allowlist.
     /// Requests without an `Origin` header are allowed (non-browser CLI/test callers),
     /// while any cross-origin browser request is rejected.
-    pub fn check_origin(&self, headers: &HeaderMap) -> bool {
+    pub fn check_origin(&self, headers: &HeaderMap, peer_ip: IpAddr) -> bool {
         let Some(origin_raw) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
             return true;
         };
@@ -135,13 +345,14 @@ impl AuthManager {
             return true;
         }
 
-        let Some(request_host) = self.request_host(headers) else {
+        let trust_proxy = self.is_trusted_proxy(peer_ip);
+        let Some(request_host) = self.request_host(headers, trust_proxy) else {
             return false;
         };
         let Ok(origin_url) = Url::parse(normalized) else {
             return false;
         };
-        let expected_scheme = if self.is_https(headers) {
+        let expected_scheme = if self.is_https(headers, trust_proxy) {
             "https"
         } else {
             "http"
@@ -149,12 +360,22 @@ impl AuthManager {
         if !origin_url.scheme().eq_ignore_ascii_case(expected_scheme) {
             if origin_url.scheme().eq_ignore_ascii_case("https")
                 && expected_scheme == "http"
-                && !self.trust_proxy
+                && !trust_proxy
             {
                 tracing::warn!(
                     origin = %normalized,
                     host = %request_host,
+                    peer = %peer_ip,
                     "rejected HTTPS Origin on HTTP listener; if accessing via Tailscale Serve or an HTTPS reverse proxy, restart with `--trust-proxy`"
+                );
+            } else {
+                tracing::warn!(
+                    origin = %normalized,
+                    host = %request_host,
+                    peer = %peer_ip,
+                    expected_scheme,
+                    trust_proxy,
+                    "rejected web request with mismatched Origin scheme"
                 );
             }
             return false;
@@ -183,13 +404,32 @@ impl AuthManager {
                 return true;
             }
         }
+        tracing::warn!(
+            origin = %normalized,
+            host = %request_host,
+            peer = %peer_ip,
+            forwarded_host = ?headers.get("x-forwarded-host").and_then(|v| v.to_str().ok()),
+            forwarded_proto = ?headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()),
+            trust_proxy,
+            "rejected cross-origin web request"
+        );
         false
     }
 
-    /// Check whether the request holds a valid session cookie or Bearer token.
-    pub fn is_authenticated(&self, headers: &HeaderMap) -> bool {
+    /// Check whether the request is from a trusted client IP/CIDR or holds a valid session cookie / Bearer token.
+    pub fn is_authenticated(&self, headers: &HeaderMap, peer_ip: IpAddr) -> bool {
         if self.no_auth {
             return true;
+        }
+        if !self.trusted_clients.is_empty() {
+            let client_ip = self.effective_client_ip(headers, peer_ip);
+            if self
+                .trusted_clients
+                .iter()
+                .any(|rule| rule.matches(client_ip))
+            {
+                return true;
+            }
         }
         if let Some(cookie) = self.extract_session_cookie(headers)
             && self.verify_session_cookie(&cookie)
@@ -225,12 +465,12 @@ impl AuthManager {
         exp > now
     }
 
-    pub fn issue_session_cookie(&self, headers: &HeaderMap) -> HeaderValue {
+    pub fn issue_session_cookie(&self, headers: &HeaderMap, peer_ip: IpAddr) -> HeaderValue {
         let exp = unix_now_secs() + SESSION_TTL_SECS;
         let nonce = random_b64(12);
         let payload = format!("{exp}.{nonce}");
         let sig = hmac_sha256_b64(&self.signing_key, payload.as_bytes());
-        let secure = if self.is_https(headers) {
+        let secure = if self.is_https(headers, self.is_trusted_proxy(peer_ip)) {
             "; Secure"
         } else {
             ""
@@ -242,8 +482,8 @@ impl AuthManager {
         HeaderValue::from_str(&cookie).expect("valid set-cookie header")
     }
 
-    pub fn clear_session_cookie(&self, headers: &HeaderMap) -> HeaderValue {
-        let secure = if self.is_https(headers) {
+    pub fn clear_session_cookie(&self, headers: &HeaderMap, peer_ip: IpAddr) -> HeaderValue {
+        let secure = if self.is_https(headers, self.is_trusted_proxy(peer_ip)) {
             "; Secure"
         } else {
             ""
@@ -346,8 +586,8 @@ impl AuthManager {
         None
     }
 
-    fn request_host(&self, headers: &HeaderMap) -> Option<String> {
-        if self.trust_proxy
+    fn request_host(&self, headers: &HeaderMap, trust_proxy: bool) -> Option<String> {
+        if trust_proxy
             && let Some(fwd) = headers
                 .get("x-forwarded-host")
                 .and_then(|v| v.to_str().ok())
@@ -364,8 +604,8 @@ impl AuthManager {
             .filter(|s| !s.is_empty())
     }
 
-    fn is_https(&self, headers: &HeaderMap) -> bool {
-        if !self.trust_proxy {
+    fn is_https(&self, headers: &HeaderMap, trust_proxy: bool) -> bool {
+        if !trust_proxy {
             return false;
         }
         headers
@@ -388,10 +628,11 @@ pub struct AuthStatusResponse {
 
 pub async fn status_handler(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Json<AuthStatusResponse> {
     Json(AuthStatusResponse {
-        authenticated: state.auth.is_authenticated(&headers),
+        authenticated: state.auth.is_authenticated(&headers, peer.ip()),
         no_auth: state.auth.is_no_auth(),
         version: env!("CARGO_PKG_VERSION"),
         remote: state.remote_host.clone(),
@@ -411,21 +652,22 @@ pub async fn pair_handler(
     headers: HeaderMap,
     Json(body): Json<PairRequest>,
 ) -> Response {
-    if !state.auth.check_origin(&headers) {
+    if !state.auth.check_origin(&headers, peer.ip()) {
         return (StatusCode::FORBIDDEN, "cross-origin request rejected").into_response();
     }
-    if !state.auth.check_rate_limit(peer.ip()) {
+    let client_ip = state.auth.effective_client_ip(&headers, peer.ip());
+    if !state.auth.check_rate_limit(client_ip) {
         return (StatusCode::TOO_MANY_REQUESTS, "too many attempts").into_response();
     }
     if !state.auth.consume_pair_code(&body.code) {
-        state.auth.record_failure(peer.ip());
+        state.auth.record_failure(client_ip);
         return (StatusCode::UNAUTHORIZED, "invalid or expired pairing code").into_response();
     }
-    state.auth.clear_failures(peer.ip());
+    state.auth.clear_failures(client_ip);
     let mut resp = Json(serde_json::json!({ "authenticated": true })).into_response();
     resp.headers_mut().insert(
         header::SET_COOKIE,
-        state.auth.issue_session_cookie(&headers),
+        state.auth.issue_session_cookie(&headers, peer.ip()),
     );
     resp
 }
@@ -441,33 +683,38 @@ pub async fn login_handler(
     headers: HeaderMap,
     Json(body): Json<LoginRequest>,
 ) -> Response {
-    if !state.auth.check_origin(&headers) {
+    if !state.auth.check_origin(&headers, peer.ip()) {
         return (StatusCode::FORBIDDEN, "cross-origin request rejected").into_response();
     }
-    if !state.auth.check_rate_limit(peer.ip()) {
+    let client_ip = state.auth.effective_client_ip(&headers, peer.ip());
+    if !state.auth.check_rate_limit(client_ip) {
         return (StatusCode::TOO_MANY_REQUESTS, "too many attempts").into_response();
     }
     if !state.auth.verify_token(&body.token) {
-        state.auth.record_failure(peer.ip());
+        state.auth.record_failure(client_ip);
         return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
     }
-    state.auth.clear_failures(peer.ip());
+    state.auth.clear_failures(client_ip);
     let mut resp = Json(serde_json::json!({ "authenticated": true })).into_response();
     resp.headers_mut().insert(
         header::SET_COOKIE,
-        state.auth.issue_session_cookie(&headers),
+        state.auth.issue_session_cookie(&headers, peer.ip()),
     );
     resp
 }
 
-pub async fn logout_handler(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !state.auth.check_origin(&headers) {
+pub async fn logout_handler(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if !state.auth.check_origin(&headers, peer.ip()) {
         return (StatusCode::FORBIDDEN, "cross-origin request rejected").into_response();
     }
     let mut resp = Json(serde_json::json!({ "authenticated": false })).into_response();
     resp.headers_mut().insert(
         header::SET_COOKIE,
-        state.auth.clear_session_cookie(&headers),
+        state.auth.clear_session_cookie(&headers, peer.ip()),
     );
     resp
 }
@@ -607,12 +854,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ip_rule_parses_and_matches_v4_v6_cidr_and_mapped() {
+        let lan = IpRule::parse("192.168.14.0/24").unwrap();
+        assert!(lan.matches("192.168.14.1".parse().unwrap()));
+        assert!(lan.matches("192.168.14.254".parse().unwrap()));
+        assert!(lan.matches("::ffff:192.168.14.42".parse().unwrap()));
+        assert!(!lan.matches("192.168.15.1".parse().unwrap()));
+
+        let single = IpRule::parse("192.168.14.9").unwrap();
+        assert!(single.matches("192.168.14.9".parse().unwrap()));
+        assert!(!single.matches("192.168.14.10".parse().unwrap()));
+
+        let v6 = IpRule::parse("fd00::/8").unwrap();
+        assert!(v6.matches("fd12:3456::1".parse().unwrap()));
+        assert!(!v6.matches("fe80::1".parse().unwrap()));
+
+        assert!(
+            IpRule::parse("any")
+                .unwrap()
+                .matches("1.2.3.4".parse().unwrap())
+        );
+        assert!(IpRule::parse("192.168.14.0/33").is_err());
+        assert!(IpRule::parse("not-an-ip").is_err());
+
+        let rules = parse_ip_rules(&["192.168.14.0/24,localhost".to_owned()]).unwrap();
+        assert!(rules.iter().any(|r| r.matches("192.168.14.5".parse().unwrap())));
+        assert!(
+            rules
+                .iter()
+                .any(|r| r.matches("127.0.0.1".parse().unwrap()) || r.matches("::1".parse().unwrap()))
+        );
+    }
+
+    #[test]
     fn check_origin_rejects_https_on_http_without_trust_proxy() {
+        let peer: IpAddr = "192.168.14.2".parse().unwrap();
         let (auth, _, _) = AuthManager::new(AuthConfig {
             port: 3847,
             token: Some("tok".to_owned()),
             no_auth: false,
-            trust_proxy: false,
+            trusted_proxies: Vec::new(),
+            trusted_clients: Vec::new(),
             allowed_origins: Vec::new(),
         });
         let mut headers = HeaderMap::new();
@@ -624,19 +906,40 @@ mod tests {
             header::HOST,
             HeaderValue::from_static("praxis.tailnet.ts.net"),
         );
-        headers.insert(
-            "x-forwarded-proto",
-            HeaderValue::from_static("https"),
-        );
-        assert!(!auth.check_origin(&headers));
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert!(!auth.check_origin(&headers, peer));
 
         let (trusted_auth, _, _) = AuthManager::new(AuthConfig {
             port: 3847,
             token: Some("tok".to_owned()),
             no_auth: false,
-            trust_proxy: true,
+            trusted_proxies: vec![IpRule::parse("192.168.14.0/24").unwrap()],
+            trusted_clients: Vec::new(),
             allowed_origins: Vec::new(),
         });
-        assert!(trusted_auth.check_origin(&headers));
+        assert!(trusted_auth.check_origin(&headers, peer));
+        assert!(!trusted_auth.check_origin(&headers, "10.0.0.5".parse().unwrap()));
+    }
+
+    #[test]
+    fn trusted_client_cidr_bypasses_auth_without_xff_spoofing() {
+        let (auth, _, _) = AuthManager::new(AuthConfig {
+            port: 3847,
+            token: Some("tok".to_owned()),
+            no_auth: false,
+            trusted_proxies: vec![IpRule::parse("127.0.0.1").unwrap()],
+            trusted_clients: vec![IpRule::parse("192.168.14.0/24").unwrap()],
+            allowed_origins: Vec::new(),
+        });
+        let empty = HeaderMap::new();
+        assert!(auth.is_authenticated(&empty, "192.168.14.88".parse().unwrap()));
+        assert!(!auth.is_authenticated(&empty, "10.0.0.5".parse().unwrap()));
+
+        // Untrusted peer cannot spoof X-Forwarded-For to bypass auth.
+        let mut spoof = HeaderMap::new();
+        spoof.insert("x-forwarded-for", HeaderValue::from_static("192.168.14.88"));
+        assert!(!auth.is_authenticated(&spoof, "10.0.0.5".parse().unwrap()));
+        // Trusted proxy forwarding a trusted LAN client is allowed.
+        assert!(auth.is_authenticated(&spoof, "127.0.0.1".parse().unwrap()));
     }
 }

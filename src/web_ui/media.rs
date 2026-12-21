@@ -8,13 +8,13 @@ use crate::rpc::types::{
 use axum::{
     Json,
     body::Body,
-    extract::{Path, Query, State},
+    extract::{ConnectInfo, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 
 const ARTIFACT_CHUNK_LIMIT: u64 = 64 * 1024;
 const SANDBOX_CSP: &str =
@@ -23,10 +23,11 @@ const SANDBOX_CSP: &str =
 /// `GET /api/blobs/{session_id}/{sha256}` — immutable image blob proxy.
 pub async fn blob_handler(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path((session_id, sha256)): Path<(String, String)>,
 ) -> Response {
-    if !state.auth.is_authenticated(&headers) {
+    if !state.auth.is_authenticated(&headers, peer.ip()) {
         return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
     }
     let result: SessionBlobResult = match state
@@ -84,13 +85,14 @@ pub struct ArtifactTokenResponse {
 /// `POST /api/artifacts/token` — mint a single-use 60s download token (no auth tokens in URLs).
 pub async fn artifact_token_handler(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(body): Json<ArtifactTokenRequest>,
 ) -> Response {
-    if !state.auth.check_origin(&headers) {
+    if !state.auth.check_origin(&headers, peer.ip()) {
         return (StatusCode::FORBIDDEN, "cross-origin request rejected").into_response();
     }
-    if !state.auth.is_authenticated(&headers) {
+    if !state.auth.is_authenticated(&headers, peer.ip()) {
         return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
     }
     if body.reference.trim().is_empty() {
@@ -112,11 +114,12 @@ pub struct DownloadQuery {
 /// `GET /api/artifacts/download/{token}` — stream an artifact from `artifacts/read` chunks.
 pub async fn artifact_download_handler(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(token): Path<String>,
     Query(query): Query<DownloadQuery>,
 ) -> Response {
-    if !state.auth.is_authenticated(&headers) {
+    if !state.auth.is_authenticated(&headers, peer.ip()) {
         return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
     }
     let Some(entry) = state.auth.consume_download_token(&token) else {
@@ -254,10 +257,11 @@ pub struct RawFileQuery {
 /// `GET /api/files/raw?workspace=...&path=...` — serve workspace file bytes with ETag caching.
 pub async fn file_raw_handler(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Query(query): Query<RawFileQuery>,
 ) -> Response {
-    if !state.auth.is_authenticated(&headers) {
+    if !state.auth.is_authenticated(&headers, peer.ip()) {
         return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
     }
     let if_revision = headers
@@ -339,5 +343,8 @@ fn rpc_err_response(msg: &str) -> Response {
     } else {
         StatusCode::BAD_GATEWAY
     };
+    if status == StatusCode::BAD_GATEWAY {
+        tracing::warn!(error = %msg, "web media endpoint returned 502 bad gateway");
+    }
     (status, msg.to_owned()).into_response()
 }

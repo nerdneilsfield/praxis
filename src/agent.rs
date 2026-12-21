@@ -794,6 +794,14 @@ impl Session {
             .into());
         }
         let mut fixed: SessionConfig = serde_json::from_str(&history.stored_config()?)?;
+        if fixed.model.key.is_empty()
+            && let Some(name) = fixed.model.name.as_deref().filter(|s| !s.is_empty())
+        {
+            fixed.model.key = name.to_owned();
+            if fixed.model.id.is_empty() {
+                fixed.model.id = name.to_owned();
+            }
+        }
         if writer && fixed.model.name.is_none() && config.model.is_some() {
             let effort = fixed.model.effort.take();
             fixed.model = config.session().model;

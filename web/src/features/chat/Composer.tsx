@@ -1329,7 +1329,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
                   {modelMenuOpen && (
                     <div
-                      className="praxis-animate-in fixed inset-x-3 bottom-20 z-40 mb-2 flex max-h-[45dvh] w-auto flex-col overflow-y-auto overscroll-contain rounded-xl border text-xs sm:absolute sm:inset-x-auto sm:bottom-full sm:left-0 sm:w-72"
+                      className="praxis-animate-in fixed inset-x-3 bottom-20 z-40 mb-2 flex max-h-[45dvh] w-auto flex-col overflow-y-auto overscroll-contain rounded-xl border text-xs sm:absolute sm:inset-x-auto sm:bottom-full sm:left-0 sm:w-[min(440px,calc(100vw-2rem))]"
                       style={{
                         background: "var(--bg-surface)",
                         borderColor: "var(--border-default)",
@@ -1378,6 +1378,7 @@ export const Composer: React.FC<ComposerProps> = ({
                                 type="button"
                                 disabled={modelBusy}
                                 onClick={() => void selectModel(m.key)}
+                                title={m.key}
                                 className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:opacity-50"
                                 style={{
                                   background: active ? "var(--accent-soft)" : "transparent",
@@ -1437,7 +1438,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
                   {modelMenuOpen && (
                     <div
-                      className="praxis-animate-in fixed inset-x-3 bottom-20 z-40 mb-2 flex max-h-[45dvh] w-auto flex-col overflow-y-auto overscroll-contain rounded-xl border text-xs sm:absolute sm:inset-x-auto sm:bottom-full sm:left-0 sm:w-80"
+                      className="praxis-animate-in fixed inset-x-3 bottom-20 z-40 mb-2 flex max-h-[45dvh] w-auto flex-col overflow-y-auto overscroll-contain rounded-xl border text-xs sm:absolute sm:inset-x-auto sm:bottom-full sm:left-0 sm:w-[min(440px,calc(100vw-2rem))]"
                       style={{
                         background: "var(--bg-surface)",
                         borderColor: "var(--border-default)",

@@ -235,7 +235,7 @@ mod tests {
             "/favicon.ico",
             "/apple-touch-icon.png",
             "/assets/missing-1234.js",
-            "/manifest.webmanifest",
+            "/missing.webmanifest",
             "/robots.txt",
         ] {
             let resp = static_handler(path.parse().unwrap(), HeaderMap::new()).await;

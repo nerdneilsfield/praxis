@@ -14,7 +14,7 @@ pub mod upstream;
 pub mod ws;
 
 use crate::{Result, cli_style, rpc::client::RpcTarget};
-use auth::{AuthConfig, AuthManager};
+use auth::{AuthConfig, AuthManager, IpRule, parse_ip_rules};
 use axum::{
     Router,
     extract::DefaultBodyLimit,
@@ -38,15 +38,27 @@ pub struct WebArgs {
     /// Access token/password (also read from `PRAXIS_WEB_TOKEN`; auto-generated when omitted)
     #[arg(long, value_name = "TOKEN")]
     pub token: Option<String>,
-    /// Disable authentication (ONLY permitted on loopback addresses such as 127.0.0.1)
+    /// Disable authentication (ONLY permitted on loopback addresses; also `PRAXIS_WEB_NO_AUTH=1`)
     #[arg(long)]
     pub no_auth: bool,
+    /// Explicitly disable authentication even on non-loopback addresses (INSECURE; also `PRAXIS_WEB_UNSAFE_NO_AUTH=1`)
+    #[arg(long)]
+    pub unsafe_no_auth: bool,
     /// Open the pairing URL in the default browser after startup
     #[arg(long)]
     pub open: bool,
-    /// Trust `X-Forwarded-Proto` and `X-Forwarded-Host` from a reverse proxy (e.g. Tailscale Serve / Caddy)
+    /// Trust `X-Forwarded-Proto`/`X-Forwarded-Host`/`X-Forwarded-For` from any reverse proxy
+    /// (also `PRAXIS_WEB_TRUST_PROXY=1`; prefer `--trust-proxies` to restrict to specific IPs/CIDRs/hosts)
     #[arg(long)]
     pub trust_proxy: bool,
+    /// Comma-separated or repeatable list of trusted proxy IPs, CIDRs, or hostnames
+    /// (e.g. `127.0.0.1,192.168.14.0/24,proxy.example.com`; also `PRAXIS_WEB_TRUST_PROXIES`)
+    #[arg(long, value_name = "IP_CIDR_OR_HOST_LIST")]
+    pub trust_proxies: Vec<String>,
+    /// Comma-separated or repeatable list of client IPs, CIDRs, or hostnames allowed without login
+    /// (e.g. `192.168.14.0/24,192.168.14.5` or `any`; also `PRAXIS_WEB_TRUST_CLIENTS`)
+    #[arg(long, visible_alias = "trust-client", value_name = "IP_CIDR_OR_HOST_LIST")]
+    pub trust_clients: Vec<String>,
     /// Extra allowed browser `Origin` headers (repeatable)
     #[arg(long, value_name = "ORIGIN")]
     pub allowed_origin: Vec<String>,
@@ -98,13 +110,41 @@ pub async fn prepare(
     target: RpcTarget,
     default_workspace: Option<String>,
 ) -> Result<(TcpListener, Router, PreparedInfo)> {
-    if args.no_auth && !args.bind.ip().is_loopback() {
+    let no_auth = args.no_auth || env_flag("PRAXIS_WEB_NO_AUTH");
+    let unsafe_no_auth = args.unsafe_no_auth || env_flag("PRAXIS_WEB_UNSAFE_NO_AUTH");
+
+    if no_auth && !unsafe_no_auth && !args.bind.ip().is_loopback() {
         return Err(format!(
-            "--no-auth is only allowed on loopback addresses (127.0.0.1 / ::1), refusing to bind {}",
+            "--no-auth is only allowed on loopback addresses (127.0.0.1 / ::1), refusing to bind {} (use --trust-client 192.168.x.0/24 for a LAN subnet, or --unsafe-no-auth to disable auth on all interfaces)",
             args.bind
         )
         .into());
     }
+
+    let trust_proxy_all = args.trust_proxy || env_flag("PRAXIS_WEB_TRUST_PROXY");
+    let mut proxy_specs = args.trust_proxies.clone();
+    if let Ok(val) = std::env::var("PRAXIS_WEB_TRUST_PROXIES")
+        && !val.trim().is_empty()
+    {
+        proxy_specs.push(val);
+    }
+    let mut trusted_proxies = parse_ip_rules(&proxy_specs)?;
+    if trust_proxy_all && !trusted_proxies.contains(&IpRule::Any) {
+        trusted_proxies.insert(0, IpRule::Any);
+    }
+
+    let mut client_specs = args.trust_clients.clone();
+    for env_key in ["PRAXIS_WEB_TRUST_CLIENT", "PRAXIS_WEB_TRUST_CLIENTS"] {
+        if let Ok(val) = std::env::var(env_key)
+            && !val.trim().is_empty()
+        {
+            client_specs.push(val);
+        }
+    }
+    let trusted_clients = parse_ip_rules(&client_specs)?;
+
+    let effective_no_auth =
+        no_auth || unsafe_no_auth || trusted_clients.iter().any(|r| matches!(r, IpRule::Any));
 
     let listener = TcpListener::bind(args.bind)
         .await
@@ -125,8 +165,9 @@ pub async fn prepare(
     let (auth_manager, generated_token, pair_code) = AuthManager::new(AuthConfig {
         port: local_addr.port(),
         token,
-        no_auth: args.no_auth,
-        trust_proxy: args.trust_proxy,
+        no_auth: effective_no_auth,
+        trusted_proxies: trusted_proxies.clone(),
+        trusted_clients: trusted_clients.clone(),
         allowed_origins,
     });
 
@@ -150,7 +191,9 @@ pub async fn prepare(
         local_addr,
         generated_token,
         pair_code,
-        no_auth: args.no_auth,
+        no_auth: effective_no_auth,
+        trusted_proxies,
+        trusted_clients,
         remote_host,
     };
     Ok((listener, router, info))
@@ -161,6 +204,8 @@ pub struct PreparedInfo {
     pub generated_token: Option<String>,
     pub pair_code: Option<String>,
     pub no_auth: bool,
+    pub trusted_proxies: Vec<IpRule>,
+    pub trusted_clients: Vec<IpRule>,
     pub remote_host: Option<String>,
 }
 
@@ -171,6 +216,14 @@ pub async fn run(
     default_workspace: Option<String>,
 ) -> Result<()> {
     let (listener, router, info) = prepare(&args, target, default_workspace).await?;
+    tracing::info!(
+        addr = %info.local_addr,
+        trusted_proxies = ?info.trusted_proxies.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        trusted_clients = ?info.trusted_clients.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        no_auth = info.no_auth,
+        remote = ?info.remote_host,
+        "praxis web listening"
+    );
     let open_url = print_startup_banner(&args, &info);
 
     if args.open {
@@ -260,12 +313,37 @@ fn print_startup_banner(args: &WebArgs, info: &PreparedInfo) -> String {
         eprintln!("  {} {}", s.dim("network:"), s.accent(&lan_base));
     }
 
-    if info.no_auth {
+    if !info.trusted_proxies.is_empty() {
+        let joined = info
+            .trusted_proxies
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        eprintln!("  {} {}", s.dim("trust proxy:"), s.accent(&joined));
+    }
+    if !info.trusted_clients.is_empty() && !info.no_auth {
+        let joined = info
+            .trusted_clients
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
         eprintln!(
-            "  {} {}",
-            s.dim("auth:"),
-            s.warn("disabled (--no-auth, loopback only)")
+            "  {} {} {}",
+            s.dim("trust client:"),
+            s.warn(&joined),
+            s.dim("(no login required)")
         );
+    }
+
+    if info.no_auth {
+        let auth_note = if info.local_addr.ip().is_loopback() {
+            "disabled (--no-auth, loopback only)"
+        } else {
+            "DISABLED on non-loopback (--unsafe-no-auth / --trust-client any) — ANY reachable client has full owner access"
+        };
+        eprintln!("  {} {}", s.dim("auth:"), s.warn(auth_note));
     } else {
         if let Some(code) = &info.pair_code {
             let pair_url = if info.local_addr.ip().is_loopback() {
@@ -308,4 +386,53 @@ fn print_startup_banner(args: &WebArgs, info: &PreparedInfo) -> String {
     }
 
     open_url
+}
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        web: WebArgs,
+    }
+
+    #[test]
+    fn web_args_distinguishes_trust_proxy_bool_and_trust_proxies_list() {
+        let bare = Wrapper::try_parse_from(["web", "--trust-proxy"]).unwrap();
+        assert!(bare.web.trust_proxy);
+        assert!(bare.web.trust_proxies.is_empty());
+
+        let multi = Wrapper::try_parse_from([
+            "web",
+            "--trust-proxies",
+            "127.0.0.1,192.168.14.0/24",
+            "--trust-proxies",
+            "10.0.0.0/8,localhost",
+            "--trust-clients",
+            "192.168.14.0/24,192.168.14.5",
+            "--trust-client",
+            "fd00::/8",
+            "--unsafe-no-auth",
+        ])
+        .unwrap();
+        assert!(!multi.web.trust_proxy);
+        let parsed_proxies = parse_ip_rules(&multi.web.trust_proxies).unwrap();
+        assert!(parsed_proxies.iter().any(|r| r.matches("192.168.14.99".parse().unwrap())));
+        assert!(parsed_proxies.iter().any(|r| r.matches("10.1.2.3".parse().unwrap())));
+        let parsed_clients = parse_ip_rules(&multi.web.trust_clients).unwrap();
+        assert_eq!(parsed_clients.len(), 3);
+        assert!(multi.web.unsafe_no_auth);
+    }
 }

@@ -3,7 +3,7 @@
 use super::AppState;
 use axum::{
     extract::{
-        State,
+        ConnectInfo, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, StatusCode},
@@ -12,6 +12,7 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{
+    net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -30,12 +31,14 @@ const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(60);
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    if !state.auth.check_origin(&headers) {
+    if !state.auth.check_origin(&headers, peer.ip()) {
         return (StatusCode::FORBIDDEN, "cross-origin WebSocket rejected").into_response();
     }
-    if !state.auth.is_authenticated(&headers) {
+    if !state.auth.is_authenticated(&headers, peer.ip()) {
+        tracing::warn!(peer = %peer.ip(), "rejected unauthenticated web WebSocket upgrade");
         return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
     }
     ws.max_message_size(MAX_WS_MESSAGE_BYTES)

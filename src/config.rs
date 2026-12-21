@@ -799,6 +799,7 @@ pub struct Options {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
+#[serde(default)]
 pub struct Execution {
     pub shell: String,
     pub timeout_ms: Option<u64>,
@@ -923,6 +924,7 @@ fn env_name_matches(pattern: &str, name: &str) -> bool {
 /// created. The token itself is read from the environment on every run.
 /// `config_path` is the file named by `--config` or `PRAXIS_CONFIG`.
 #[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SessionConfig {
     pub model: SessionModel,
     pub execution: Execution,
@@ -949,6 +951,7 @@ impl SessionConfig {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SessionModel {
     pub name: Option<String>,
     pub key: String,
@@ -5529,5 +5532,14 @@ args = ["acp", "--print-logs"]
         let (second, added2) = append_missing_acp_profiles(&merged, &detected).unwrap();
         assert!(added2.is_empty());
         assert_eq!(second, merged);
+    }
+
+    #[test]
+    fn session_config_deserializes_legacy_model_without_key() {
+        let legacy = r#"{"model":{"name":"gpt-5","base_url":null,"api_key_env":"OPENAI_API_KEY","context_window":200000,"reserve_output_tokens":16384,"effort":null,"pricing":{}},"execution":{"shell":"/bin/bash","timeout_ms":null,"result_bytes":16384,"env_exclude":[]},"sandbox":{"mode":"workspace-write","network":false,"writable_roots":[]}}"#;
+        let parsed: super::SessionConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.model.name.as_deref(), Some("gpt-5"));
+        assert_eq!(parsed.model.key, "");
+        assert_eq!(parsed.model.api_key_env, "OPENAI_API_KEY");
     }
 }

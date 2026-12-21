@@ -61,8 +61,11 @@ fn default_web_args(bind: SocketAddr) -> WebArgs {
         bind,
         token: None,
         no_auth: false,
+        unsafe_no_auth: false,
         open: false,
         trust_proxy: false,
+        trust_proxies: Vec::new(),
+        trust_clients: Vec::new(),
         allowed_origin: Vec::new(),
         dev_origin: None,
         allow_daemon_stop: false,
@@ -379,12 +382,14 @@ async fn web_gateway_auth_origin_ws_relay_and_media_endpoints() -> Result<()> {
 
     // Cross-scheme Origin mismatch under --trust-proxy must be rejected, and HTTPS Origin on HTTP without --trust-proxy must also be rejected.
     {
+        let peer: std::net::IpAddr = "127.0.0.1".parse().unwrap();
         let (non_proxy_auth, _, _) =
             praxis::web_ui::auth::AuthManager::new(praxis::web_ui::auth::AuthConfig {
                 port: 3847,
                 token: Some("tok".to_owned()),
                 no_auth: false,
-                trust_proxy: false,
+                trusted_proxies: Vec::new(),
+                trusted_clients: Vec::new(),
                 allowed_origins: Vec::new(),
             });
         let mut https_hdrs = axum::http::HeaderMap::new();
@@ -397,7 +402,7 @@ async fn web_gateway_auth_origin_ws_relay_and_media_endpoints() -> Result<()> {
             axum::http::HeaderValue::from_static("praxis.example.com"),
         );
         assert!(
-            !non_proxy_auth.check_origin(&https_hdrs),
+            !non_proxy_auth.check_origin(&https_hdrs, peer),
             "https origin must be rejected on http listener without --trust-proxy"
         );
 
@@ -406,7 +411,8 @@ async fn web_gateway_auth_origin_ws_relay_and_media_endpoints() -> Result<()> {
                 port: 443,
                 token: Some("tok".to_owned()),
                 no_auth: false,
-                trust_proxy: true,
+                trusted_proxies: vec![praxis::web_ui::auth::IpRule::Any],
+                trusted_clients: Vec::new(),
                 allowed_origins: Vec::new(),
             });
         let mut h = axum::http::HeaderMap::new();
@@ -423,7 +429,7 @@ async fn web_gateway_auth_origin_ws_relay_and_media_endpoints() -> Result<()> {
             axum::http::HeaderValue::from_static("https"),
         );
         assert!(
-            !proxy_auth.check_origin(&h),
+            !proxy_auth.check_origin(&h, peer),
             "http origin must be rejected when proxied request is https"
         );
         h.insert(
@@ -431,7 +437,7 @@ async fn web_gateway_auth_origin_ws_relay_and_media_endpoints() -> Result<()> {
             axum::http::HeaderValue::from_static("https://praxis.example.com"),
         );
         assert!(
-            proxy_auth.check_origin(&h),
+            proxy_auth.check_origin(&h, peer),
             "matching https origin must be accepted"
         );
     }
