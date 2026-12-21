@@ -304,9 +304,36 @@ connection. Do not add client filesystem/terminal/MCP proxy work to this plan
 unless a real supported Agent fails the base flow and the interface is first
 re-scoped.
 
-Current status: plan written, no implementation started.
-Next action: Antigravity starts T1, then continues through T6 on the same
-dependency chain and reports each commit and acceptance result.
+Current status: T1–T6 completed locally on macOS (not pushed).
+
+Commits (Rust `praxis`):
+- T1 `492e33d` — `test(rpc): make concurrent BTW gateway cancellation deterministic`
+- T2 `fda1157` — `feat(acp): replace prototype with persistent streaming ACP v1 process client`
+- T3 `17a1628` — `feat(daemon): integrate persistent ACP agent sessions into daemon, history, and RPC`
+- T4 `c67fbdf` — `feat(tui): add /agent command, Ctrl+X a shortcut, and ACP badges on normal session tabs`
+- T5 `a7def53` — `feat(cli,python,docs): add praxis agent CLI, Python profile spawn, and ACP design docs`
+
+Commits (`praxis-feishu`):
+- T5 `5daa7ca` — `feat(acp): sync RPC schema types and show ACP backend badge on session cards`
+
+Verification evidence (macOS):
+- `cargo fmt --check`: pass
+- `cargo clippy --locked --all-targets -- -D warnings`: pass
+- `cargo clippy --locked --no-default-features -- -D warnings`: pass
+- `cargo test --locked --lib acp_client:: -- --test-threads=2`: 2/2 pass
+- `cargo test --locked --lib history:: -- --test-threads=2`: 27/27 pass
+- `cargo test --locked --lib config:: -- --test-threads=2`: 27/27 pass
+- `cargo test --locked --lib host:: -- --test-threads=2`: 6/6 pass
+- `cargo test --locked --lib skills:: -- --test-threads=2`: 4/4 pass
+- `cargo test --locked --lib tui:: -- --test-threads=2`: 198/198 pass (1 ignored sample export)
+- `cargo test --locked --test rpc rpc_acp_ -- --test-threads=2`: 2/2 pass
+- `cargo test --locked --test rpc rpc_btw_subscribe_isolates_concurrent_requests_and_keeps_main_stream_clean`: pass (1-thread & 8-thread runs)
+- `cargo test --locked --test acp -- --test-threads=2`: 6/6 pass (existing `praxis acp` server compatibility)
+- `python3 -m unittest tests/python/test_praxis.py`: 43/43 pass
+- `praxis-feishu`: `npm run typecheck`, `npm run build`, `PRAXIS_BIN=... npm test`: 15/15 files, 133/133 tests pass
+
+Environment limitation:
+- T1 concurrent BTW fixture fix was verified on macOS (`--test-threads=1` and `--test-threads=8`), not on a Linux CI runner; Linux CI verification remains to be confirmed when pushed.
 
 ## Final acceptance
 
