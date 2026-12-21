@@ -4,12 +4,12 @@
 
 全局配置默认为 `$HOME/.config/praxis/config.toml`。当通过 `--config` 或 `PRAXIS_CONFIG` 指定其他路径时，同目录下的 `models.json`、`mcp.json`、`auth.json`、`active-accounts.json`、`AGENTS.md`、`memories/MEMORY.md` 与 `skills/` 同步切换到该目录；`$HOME/.agents/AGENTS.md` 始终作为更宽泛的全局指令单独加载，不受 `--config` 或 `PRAXIS_CONFIG` 影响。项目受信任时，工作区根目录的 `AGENTS.md` 之后还会加载同目录的 `AGENTS.local.md`。远端同步的模型目录缓存 `catalog.cache` 与模型元数据缓存 `model-metadata.json` 保存在状态目录（默认 `$HOME/.local/state/praxis`）。
 
-本机第一次启动（TUI、`exec`、`chat`、`models` 以及其他会加载配置的命令）时，如果全局目录里还没有 `config.toml`、`AGENTS.md` 和 `skills/`，Praxis 会创建它们。`--remote` 不在本机创建，由远端 daemon 自己处理。`praxis init` 在当前项目根（Git worktree 归主检出）创建 `.praxis/project.toml` 和 `AGENTS.md`；`praxis init --global` 创建上述全局文件，并逐个打印路径。已有文件不会被覆盖，目录已经存在也不算错误。
+本机第一次启动（TUI、`exec`、`chat`、`models` 以及其他会加载配置的命令）时，如果全局目录里还没有 `config.toml`、`AGENTS.md` 和 `skills/`，Praxis 会创建它们。`--remote` 不在本机创建，由远端 daemon 自己处理。`praxis init` 在当前项目根（Git worktree 归主检出）创建 `.praxis/project.toml` 和 `AGENTS.md`；`praxis init --global` 创建上述全局文件，并逐个打印路径。已有文件默认不会被覆盖，目录已经存在也不算错误。传入 `--update`（`praxis init --global --update` 或 `praxis init --update`）时，会将新版默认配置中缺失的节、键以及本机新探测到的外部 ACP Agent profile 无损合并进现有配置文件，同时保留已有注释和用户修改。首次生成或 `--update` 全局 `config.toml` 时，会自动探测本机已安装的 `opencode`、`kimi`、`command-code`、`agy` 与 `codex`（需同时存在 `codex` 与 `npx`）并写入对应的 `[agents.profiles.<name>]`。
 
 配置值按以下优先级由高到低生效：
 
 1. 命令行选项：`--workspace`、`--config`、`--state-dir`、`--model`、`--effort`、`--base-url`
-2. 环境变量：`PRAXIS_CONFIG`、`PRAXIS_STATE_DIR`、`PRAXIS_MODEL`、`PRAXIS_BASE_URL`、`PRAXIS_LOG`、`PRAXIS_LOG_FILE_LEVEL`、`PRAXIS_LOG_STDERR`、`PRAXIS_LOG_STDOUT`、`PRAXIS_LOG_FILE`、`RUST_LOG`
+2. 环境变量：`PRAXIS_CONFIG`、`PRAXIS_STATE_DIR`、`PRAXIS_MODEL`、`PRAXIS_BASE_URL`、`PRAXIS_LOG`、`PRAXIS_LOG_FILE_LEVEL`、`PRAXIS_LOG_STDERR`、`PRAXIS_LOG_STDOUT`、`PRAXIS_LOG_FILE`、`RUST_LOG`，以及 Web 网关环境变量 `PRAXIS_WEB_TOKEN`、`PRAXIS_WEB_NO_AUTH`、`PRAXIS_WEB_UNSAFE_NO_AUTH`、`PRAXIS_WEB_TRUST_PROXY`、`PRAXIS_WEB_TRUST_PROXIES`、`PRAXIS_WEB_TRUST_CLIENT` / `PRAXIS_WEB_TRUST_CLIENTS`
 3. 配置文件：`models.json` 与 `config.toml`
 4. 状态目录缓存：`catalog.cache`
 5. 内置模型目录
@@ -17,6 +17,17 @@
 7. 默认值
 
 传递 `--remote <HOST>` 或 `PRAXIS_REMOTE` 时，客户端转而在远端主机上按同一顺序解析远端的配置与状态目录（仅由 `--remote` 和 `PRAXIS_REMOTE` 控制连接目标）。
+
+Web 网关（`praxis web`）额外读取以下环境变量（命令行同名参数优先）：
+
+| 环境变量 | 对应参数与说明 |
+| --- | --- |
+| `PRAXIS_WEB_TOKEN` | 对应 `--token`，指定 Web 访问令牌/密码；省略时自动生成并打印一次性配对码 |
+| `PRAXIS_WEB_NO_AUTH` | 设为真值（等效 `--no-auth`）时关闭鉴权，仅允许绑定回环地址（`127.0.0.1` / `::1`） |
+| `PRAXIS_WEB_UNSAFE_NO_AUTH` | 设为真值（等效 `--unsafe-no-auth`）时在非回环地址上也关闭鉴权（不安全） |
+| `PRAXIS_WEB_TRUST_PROXY` | 设为真值（等效 `--trust-proxy`）时信任任意反向代理传入的 `X-Forwarded-*` 请求头 |
+| `PRAXIS_WEB_TRUST_PROXIES` | 对应 `--trust-proxies`，以逗号分隔的可信代理 IP、CIDR 或主机名列表 |
+| `PRAXIS_WEB_TRUST_CLIENT` / `PRAXIS_WEB_TRUST_CLIENTS` | 对应 `--trust-client` / `--trust-clients`，免登录访问的客户端 IP、CIDR、主机名列表或 `any` |
 
 ## 账户认证与内置订阅
 
@@ -94,6 +105,15 @@
 | `volcengine-coding-plan` | Volcengine Ark Coding Plan | `openai-completions` | `ark-code-latest` | `VOLCENGINE_CODING_PLAN_API_KEY` |
 | `scnet-token-plan` | SCNet Token Plan | `openai-completions` | `Kimi-K2.7-Code` | `SCNET_API_KEY` |
 
+### 模型重试、故障切换与配额停靠
+
+模型请求链路内置了单路由重试、被动配额跟踪、多账户/备用模型故障切换以及长限流自动停靠恢复（`quota_park`）：
+
+- **超时与单路由重试**：连接超时 `30s`，响应超时与流空闲超时均为 `120s`。单路由唯一时最多重试 `5` 次，存在其他账户或 `[model].fallback` 备用候选时每个候选最多重试 `3` 次；退避间隔 `1s`–`16s`（带抖动），单路由重试总等待上限 `120s`（重试连接不复用共享连接池）。HTTP/2 异常会自动降级为 HTTP/1.1 重试，OAuth 401 会强制刷新令牌重试一次，流式输出中途断连也会在安全可回滚时重试。
+- **被动配额缓存与冷却**：每次模型响应或限流错误都会被动解析响应头中的配额窗口，包括 `x-codex-primary-*`/`x-codex-secondary-*`（`5h`/`7d`）、`x-ratelimit-*`（`requests`/`tokens`）与 `anthropic-ratelimit-*`（`unified`/`requests`/`tokens`），缓存在 Daemon 内存中并通过 `praxis auth status`（或 `auth/status` RPC）展示。候选失败后会按上游重置时间或默认阶梯退避（`60s` → `180s` → `600s` → `1800s`，最长 `24h`）进入冷却；请求成功或冷却到期后再空闲 `1h` 会重置退避计数。
+- **多账户与备用模型切换**：候选顺序依次展开为主模型名下所有已启用的多账户、`[model].fallback` 中配置的备用模型（及其多账户），以及模型目录中相同模型 ID 的其他可用 provider。处于冷却中的候选会被跳过；只有当全部候选均在冷却中且最短剩余冷却不超过 `120s` 时，才原地等待后继续尝试。
+- **`quota_park` 自动停靠与恢复**：当全部候选因配额耗尽或长限流冷却，且存在预计恢复时间不超过 `24h`（`86400s`）的冷却候选时，Daemon 会暂停当前回合，写入 `quota_parked` 事件，并创建一次性定时唤醒（在预计解除冷却后附加 `10s` 缓冲）。到期后调度器自动发送恢复提示从中断处继续执行（不受非用户唤醒上限与 `queue_paused` 阻塞）。同一会话最多连续自动停靠 `8` 次；Daemon 停机中或 `/auto` 预算已耗尽时不再自动停靠。
+
 ## 模型目录同步与缓存
 
 远端模型列表缓存在状态目录的 `catalog.cache` 中，请求采用 HTTP `ETag` 与 `4 s` 单次超时，默认缓存有效期为 4 小时。其中 `clinepass` 从 `https://api.cline.bot/api/v1/ai/cline/recommended-models` 仅读取 `clinePass` 列表，其余内置 provider 从 `https://pi.dev` 同步，`zcode`、`minimax-code` 与 `minimax-code-global` 继承对应上游列表变化。
@@ -125,6 +145,7 @@
 | 节与键 | 默认值 | 说明 |
 | --- | --- | --- |
 | `[model].name` | 无 | 默认模型名或 `<provider>/<id>` 标识 |
+| `[model].fallback` | `[]` | 主模型限流、配额耗尽、鉴权失败或重试耗尽时，按顺序切换的备用模型列表（模型名或 `<provider>/<id>`） |
 | `[model].effort` | 无 | 推理强度：`none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`、`persistent`（仅 `openai-codex`） |
 | `[model].base_url` | 无 | 直连或非 OAuth provider 接口根地址；传入非目录模型时使用 OpenAI Responses API |
 | `[model].api_key_env` | `"PRAXIS_API_KEY"` | 密钥环境变量名；直连无鉴权网关时设为空字符串 `""` |
@@ -135,7 +156,13 @@
 | `[execution].result_bytes` | `16384` | 单次执行返回截断字节上限 |
 | `[execution].env_exclude` | `[]` | 从模型进程与本地 MCP 子进程中移除的环境变量名列表，支持 `*` 通配 |
 | `[goal].check` | 未设置 | 用户在设置目标时未指定检查命令时，`goal.done` 默认运行的检查命令；在工作区经会话 shell 于 sandbox 内执行，在本次 `goal.done` 执行的期限内运行，受 `[execution].timeout_ms` 约束，最多 10 分钟 |
-| `[context].auto_compact` | `0.1` | 输入预算只剩这个比例时，Core 在回合内下一次模型请求前自动压缩上下文；`0` 关闭，取值须在 `[0, 1)` 内。见 [Core](design/core.md#折叠压缩与用户原话) |
+| `[context].auto_compact` | `0.1` | 按模型总 `context_window` 计算主动压缩阈值：预留空间取 `round(context_window * auto_compact)` 与最小保留下限 `min(16384, context_window / 4)` 中的较大值，输入达到 `context_window - 预留空间` 时触发；触发后先尝试折叠较早的未折叠工具输出，折叠后仍超阈值再执行压缩。设为 `0` 仅关闭主动阈值压缩，上游返回上下文超长时仍启用三阶段溢出恢复（模型摘要 → 全部工具输出折叠加摘要 → 紧急本地摘要）。取值须在 `[0, 1)` 内，见 [Core](design/core.md#折叠压缩与用户原话) |
+| `[web].mode` | `"auto"` | 联网搜索与抓取模式：`"auto"`（优先托管搜索或 MCP，不可用时回退本地后端）、`"hosted"`、`"mcp"`、`"praxis"`、`"off"` |
+| `[web].backend` | 未设置 | `[web].mode` 回退到本地模式时使用的搜索后端 ID（如 `"tavily"`、`"brave"`、`"serper"`） |
+| `[web].endpoint` | 未设置 | 本地搜索后端自定义 HTTP 接口地址 |
+| `[web].api_key_env` | 未设置 | 本地搜索后端使用的密钥环境变量名 |
+| `[web].mcp_server` | 未设置 | 优先使用的搜索 MCP 服务名（如 `"magpie"`） |
+| `[web].user_agent` | 未设置 | 覆盖宿主网页抓取与搜索请求的 `User-Agent` 请求头 |
 | `[sandbox].mode` | `"workspace-write"` | 解释器和后台进程的 sandbox 默认模式：`"workspace-write"` 可写工作区、`/tmp`、`$TMPDIR` 与 `writable_roots`；`"read-only"` 只可写 `/tmp` 与 `$TMPDIR`；`"off"` 不设 sandbox。会话可以单独覆盖模式（见下文说明），plan 模式期间强制使用 `read-only` 并禁用越权（`approval = "never"`）。见 [Core](design/core.md#sandbox-与越权) |
 | `[sandbox].network` | `false` | 是否允许 sandbox 内的程序联网。无论取值，程序都不能新建 Unix socket |
 | `[sandbox].gpu` | `false` | 是否允许 sandbox 内的程序访问 GPU（Linux 开放 `/dev/nvidia*`/`/dev/dri`，macOS 开放 Metal / IOAccelerator 设备访问） |
@@ -144,17 +171,19 @@
 | `[workspaces."<abs_path>"].memory_dir` | 无 | 覆写对应绝对路径工作区的项目记忆目录（工作区内相对路径，不含 `..`） |
 | `[tui].fullscreen` | `true` | TUI 启动即进入备用屏幕并在整个会话期间捕获鼠标；设为 `false` 使用 inline 模式，把记录写入终端回滚区并保留终端原生选择，见 [TUI 交互](cli-and-tui.md#tui-交互) |
 | `[tui].theme` | `"auto"` | TUI 配色：`"auto"` 在启动时（进入原始模式前）用 OSC 11 查询终端背景色，终端不应答或无法判断时用深色；`"dark"` / `"light"` 强制指定。文字配色取自日本传统色，深色终端用浅色调（白群、藤紫、若竹、芥子、今様色），浅色终端用深色调（納戸、菫、常磐、琥珀、臙脂）；代码块底色和语法高亮主题（`src/tui/theme/*.tmTheme`）同样分两套 |
+| `[tui].images` | `"auto"` | TUI 图片渲染协议：`"auto"` 自动探测终端，也可设为 `"halfblocks"`、`"kitty"`、`"sixel"`、`"iterm2"` 或 `"off"` |
 | `[tui].max_width` | `0` | 对话记录（正文、代码块、表格、图、工具调用详情）的最大宽度，单位列。`0` 不限制，对话占满终端；其他取值允许 40–200，超出范围时加载配置报错。对话列靠左，从第 3 列开始，左右各至少留 2 列空白。顶部标签栏，以及底部的状态行、信息栏、输入框和提示行不受它限制，占满终端宽度并在两侧各留 2 列；Overview 浮在对话列右侧的空白里，放不下时盖在对话列右上角 |
-| `[log].file_level` | `"warn"` | 日志文件级别：支持 `off`、`error`、`warn`、`info`、`debug`、`trace`（不区分大小写）或 `EnvFilter` 指令（含 `=` 或 `,`，如 `"praxis=debug,reqwest=info,warn"`）。单独指定 `info`、`debug`、`trace` 时仅开启 `praxis` 的对应级别并将第三方依赖保持在 `warn`。优先级：`PRAXIS_LOG_FILE_LEVEL` > `PRAXIS_LOG` > `RUST_LOG` > `[log].file_level` |
-| `[log].stderr_level` | 按运行模式 | `stderr` 日志级别；未设置时 `daemon run`、`daemon proxy` 与 `acp` 为 `"warn"`，其余 TUI 与 CLI 命令为 `"off"`。优先级：`PRAXIS_LOG_STDERR` > `[log].stderr_level` |
-| `[log].stdout_level` | `"off"` | `stdout` 日志级别。优先级：`PRAXIS_LOG_STDOUT` > `[log].stdout_level` |
-| `[log].file` | `<state_dir>/logs/praxis.log` | 日志输出文件基础路径，支持 `~` 与环境变量展开；可由 `PRAXIS_LOG_FILE` 覆盖。文件级别为 `off` 时不创建文件 |
+| `[tui].density` | `"auto"` | 界面留白密度：`"auto"` 在不超过 24 行的终端使用 `"compact"`，否则用 `"normal"`；`"compact"` 输入框与消息之间不留空行，`"normal"` 输入框在文字上下各留一行 |
+| `[log].file_level` | `"warn"` | 日志文件级别：支持 `off`、`error`、`warn`、`info`、`debug`、`trace`（不区分大小写）或 `EnvFilter` 指令（含 `=` 或 `,`，如 `"praxis=debug,reqwest=info,warn"`）。单独指定 `info`、`debug`、`trace` 时仅开启 `praxis` 的对应级别并将第三方依赖保持在 `warn`。优先级：`PRAXIS_LOG_FILE_LEVEL` > `PRAXIS_LOG` > `RUST_LOG` > `[log].file_level`。错误与配额日志中的敏感查询参数（如 `key`、`api_key`、`token`、`secret`、`password`、`auth` 等）及 `Bearer` 令牌会自动脱敏 |
+| `[log].stderr_level` | 按运行模式 | `stderr` 日志级别；未设置时 `daemon run`、`daemon proxy`、`mcp serve`、`acp` 与 `web` 为 `"warn"`，其余 CLI 命令为 `"off"`。TUI 模式下无论此项或 `PRAXIS_LOG_STDERR` 取何值都强制抑制 `stderr` 输出。优先级：`PRAXIS_LOG_STDERR` > `[log].stderr_level` |
+| `[log].stdout_level` | `"off"` | `stdout` 日志级别（TUI 与 `--json` / `--jsonl` 等结构化输出命令强制禁用）。优先级：`PRAXIS_LOG_STDOUT` > `[log].stdout_level` |
+| `[log].file` | `<state_dir>/logs/praxis.log` | 日志输出文件基础路径，支持 `~` 与环境变量展开；可由 `PRAXIS_LOG_FILE` 覆盖。文件级别为 `off` 时不创建文件。Unix 下日志目录权限设为 `0700`、日志文件设为 `0600`，文件行内带 `[pid=<N>]` 进程标识；`daemon/logs` RPC 仅限本机访问 |
 | `[log].rotation` | `"daily"` | 日志轮转策略：`"daily"`（按天，生成如 `praxis.2026-12-17.log`）、`"hourly"`（按小时，生成如 `praxis.2026-12-17-21.log`）或 `"never"`（直接写入目标文件名） |
 | `[log].max_files` | `7` | 保留的轮转日志文件数量；`0` 表示不自动清理旧文件 |
 | `[agents].max_running` | `4` | 全局同时运行中的子会话数量上限 |
 | `[agents].max_wake_depth` | `3` | 由用户回合触发的跨会话连锁唤醒深度上限 |
 | `[agents].max_unattended_wakes` | `20` | 自上次用户消息后，允许由其他会话自动唤醒开启回合的最大次数 |
-| `[agents.profiles.<name>]` | 空 | 命名外部 ACP Agent 配置（`name`、`command`、`args`、`env`），仅从全局配置读取；模型与客户端只能按 profile 名引用，不能传任意命令或密钥 |
+| `[agents.profiles.<name>]` | 空 | 命名外部 ACP Agent 配置（`name`、`command`、`args`、`env`、`inject_mcp`），仅从全局配置读取；模型与客户端只能按 profile 名引用，不能传任意命令或密钥。`inject_mcp` 默认 `true`，自动向外部 ACP Agent 注入 Praxis stdio MCP（`praxis mcp serve`），设为 `false` 可禁用 |
 | `[decisions.write].timeout` | 未设置 | 写入审批等待人工应答的超时时长（`humantime` 格式，如 `"20m"`、`"90s"`） |
 | `[decisions.write].on_timeout` | `"deny"` | 写入超时后的自动结论，取 `"accept"` 或 `"deny"` |
 | `[decisions.undo].timeout` | 未设置 | 撤销确认等待应答的超时时长 |
@@ -173,17 +202,25 @@
 | `[[hooks]].event` | 必填 | 钩子触发时机：`before_execution`、`after_execution` 或 `turn_end`，见[钩子](#钩子) |
 | `[[hooks]].command` | 必填 | 钩子命令，经 `[execution].shell -c` 在工作区运行，事件 JSON 写入标准输入 |
 
-`[execution]`、`[goal]`、`[sandbox]` 与 `[tui]` 仅存于全局配置。会话创建时记录 `[execution]` 与 `[sandbox]`；修改 `[sandbox]` 后，已有会话在 `/reload` 后改用新策略，常驻解释器随之重启，下一次执行结果带 `stateReset`（`/reload` 同时更新项目信任、入口快照、技能、`mcp.json` 与钩子，不重新读取 `[execution]` 与 `[goal]`）。会话级权限设置（`mode`、`approval` 与可选的 `network`、`gpu`、`writable_roots`）写入 `sandbox_changed` 事件而不修改全局配置：`praxis --permissions <PRESET>` 为命令新建的会话设置，`praxis session <ID> permissions <PRESET>`、TUI `/permissions` 或带 `control` 权限的远程 `control/apply` 修改已有会话；有效权限优先级为 plan 模式强制 `read-only` 与 `approval = "never"`、会话级覆盖、`[sandbox]` 默认配置（其中 `network`、`gpu` 与 `writable_roots` 在会话未显式覆盖时沿用全局配置）。策略变化后下一次执行会重建解释器；fork 与派生子会话继承该设置。模型自身调用无权直接修改 sandbox。远程 `[[remote]]` 请求须在对应工作区经 `praxis trust allow` 信任且具备匹配的 `allow` 权限：`control` 可调用 `SetPermissions`、`session/revert` 与 `session/discard`，`message` 可调用 `session/fork`，`read` 可调用 `daemon/logs` 与 `auth/status`；而 `workspace/trust`、`daemon/stop` 以及覆盖 `config`/`base_url` 仍只允许本机或 SSH 发起。`[[hooks]]` 在全局与项目配置中都可声明，项目文件的条目只在项目受信任时加载，排在全局条目之后运行。`[tui]` 由 TUI 进程在本机读取，修改后重新打开 TUI 即生效；使用 `--remote` 时同样读取本机配置。`[decisions]`、`[[remote]]`、`[[bridge]]` 与 `[agents]` 也仅从启动 Daemon 时传入的用户配置文件读取（项目配置文件无权修改，避免随仓库分发的配置绕过环境隔离、写入审批或远程权限边界）；修改这些服务端配置后需执行 `praxis daemon restart` 使常驻服务中的设置生效。
+`[execution]`、`[goal]`、`[web]`、`[sandbox]` 与 `[tui]` 仅存于全局配置。会话创建时记录 `[execution]` 与 `[sandbox]`；修改 `[sandbox]` 后，已有会话在 `/reload` 后改用新策略，常驻解释器随之重启，下一次执行结果带 `stateReset`（`/reload` 同时更新项目信任、入口快照、技能、`mcp.json` 与钩子，不重新读取 `[execution]` 与 `[goal]`）。会话级权限设置（`mode`、`approval` 与可选的 `network`、`gpu`、`writable_roots`）写入 `sandbox_changed` 事件而不修改全局配置：`praxis --permissions <PRESET>` 为命令新建的会话设置，`praxis session <ID> permissions <PRESET>`、TUI `/permissions` 或带 `control` 权限的远程 `control/apply` 修改已有会话；有效权限优先级为 plan 模式强制 `read-only` 与 `approval = "never"`、会话级覆盖、`[sandbox]` 默认配置（其中 `network`、`gpu` 与 `writable_roots` 在会话未显式覆盖时沿用全局配置）。策略变化后下一次执行会重建解释器；fork 与派生子会话继承该设置。模型自身调用无权直接修改 sandbox。远程 `[[remote]]` 请求须在对应工作区经 `praxis trust allow` 信任且具备匹配的 `allow` 权限：`control` 可调用 `SetPermissions`、`session/revert` 与 `session/discard`，`message` 可调用 `session/fork`，`read` 可调用 `auth/status`；而 `daemon/logs`、`workspace/trust`、`daemon/stop` 以及覆盖 `config`/`base_url` 仍只允许本机或 SSH 发起。`[[hooks]]` 在全局与项目配置中都可声明，项目文件的条目只在项目受信任时加载，排在全局条目之后运行。`[tui]` 由 TUI 进程在本机读取，修改后重新打开 TUI 即生效；使用 `--remote` 时同样读取本机配置。`[decisions]`、`[[remote]]`、`[[bridge]]` 与 `[agents]` 也仅从启动 Daemon 时传入的用户配置文件读取（项目配置文件无权修改，避免随仓库分发的配置绕过环境隔离、写入审批或远程权限边界）；修改这些服务端配置后需执行 `praxis daemon restart` 使常驻服务中的设置生效。
 
 > 警告：将 `[decisions.write].on_timeout`、`[decisions.undo].on_timeout` 或 `[decisions.auto].on_timeout` 设为 `"accept"` 后，无人及时应答时 Daemon 会自动批准文件写入、撤销或开启自主模式，可能导致未审核的变更落盘或在无人值守时消耗模型预算；在 `[[remote]]` 中授予 `"message"` 或 `"decide"` 权限允许远程用户向本机任一受信任项目提交任务或审批写入。配置前核对 `<state_dir>/trust.toml` 中受信任的项目，并按最小权限原则设置 `allow`；对无人值守的待决定事项保持默认的 `"deny"`。
 
 示例配置：
 
 ```toml
+[model]
+fallback = ["anthropic/claude-sonnet-4-6"]
+
+[web]
+mode = "auto"
+
 [tui]
 fullscreen = true
 theme = "auto"
+images = "auto"
 max_width = 0
+density = "auto"
 
 [sandbox]
 mode = "workspace-write"
@@ -210,6 +247,7 @@ name = "Codex CLI"
 command = "codex-acp"
 args = []
 env = { OPENAI_API_KEY = "$OPENAI_API_KEY" }
+inject_mcp = true
 
 [[bridge]]
 name = "feishu"

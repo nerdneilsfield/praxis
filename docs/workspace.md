@@ -27,7 +27,7 @@ Praxis 在创建会话时把下列入口文件内容固定为上下文快照，�
 
 ## 自定义技能
 
-每个技能对应一个包含 `SKILL.md` 的目录，文件顶部通过 YAML front matter 声明名称与用途。二进制内置五个技能（`praxis-python`、`praxis-agents`、`praxis-host`、`praxis-interpreters`、`praxis-charts`，范围 `builtin`，路径显示为 `builtin:<名字>`），它们在所有技能列表中固定排在最前，其余技能按名称排序。Praxis 先载入内置技能，再按以下顺序扫描并加载其余技能，同名时后者覆盖前者（覆盖内置技能的同名技能沿用其位置）：
+每个技能对应一个包含 `SKILL.md` 的目录，文件顶部通过 YAML front matter 声明名称与用途。二进制内置九个技能（`praxis-python`、`praxis-agents`、`praxis-host`、`praxis-interpreters`、`praxis-charts`、`praxis-handoff`、`web-search`、`praxis-workflow`、`praxis-acp`，范围 `builtin`，路径显示为 `builtin:<名字>`），它们在所有技能列表中固定排在最前，其余技能按名称排序。Praxis 先载入内置技能，再按以下顺序扫描并加载其余技能，同名时后者覆盖前者（覆盖内置技能的同名技能沿用其位置）：
 
 1. 全局 `$HOME/.agents/skills/`
 2. 全局配置目录下的 `skills/`
@@ -43,6 +43,8 @@ Inspect the staged or unstaged diff and report concrete failing scenarios.
 ```
 
 在 front matter 中加入 `disable-model-invocation: true` 后，该技能只出现在 `praxis skills` / `/skills` 列表中，不会放入提供给模型按需调用的技能目录。技能目录按字符估算超过当前模型 `context_window` 的 `2%` 时，系统提示只列出技能名称并提示模型通过 `await praxis.skills.list()` 读取简介；内置技能始终保留简介。
+
+在消息中写入 `$skill-name` 可在该回合把对应技能正文作为 `<skill>` 块随用户消息注入上下文，未匹配到技能名的标记（如 `$PATH`）会原样保留；在 TUI 输入 `$`（不在首行 `/` 命令中）会弹出匹配技能名与简介的补全菜单，按 `Tab` 或 `Enter` 插入 `$<name> `。仅直接由用户发出的消息会展开带有 `disable-model-invocation: true` 的技能，智能体之间转发的消息不会展开此类技能。
 
 ## MCP 服务
 
@@ -82,6 +84,10 @@ MCP 服务器定义在 Pi 兼容的 `mcp.json` 中，顶层字段为 `mcpServers
 ## 钩子
 
 用户可在全局配置与项目配置中定义两类钩子：全局 `config.toml` 或受信任项目 `.praxis/project.toml` 中的 `[[hooks]]` 命令钩子，以及 `<config_dir>/hooks/*.py` 或受信任项目 `.praxis/hooks/*.py` 中的 Python 钩子。执行时先运行全局配置，再运行项目配置，最后按路径顺序运行 Python 钩子。运行时机、事件字段与退出码约定见[配置参考](configuration.md#钩子)，Python 写法见 [Python 库](design/python.md#钩子)。
+
+## 目标阻塞
+
+在 `/auto` 或目标模式下遇到缺少凭据、需求不明确等外部阻塞时，模型可调用 `praxis.goal.block(reason, category=...)`（宿主操作 `goal.block`）写入一条 `goal_blocked` 历史事件，并在 TUI、Web 与 `sessions/list` 中展示阻塞原因。处于 `/auto` 模式时，活动的 `goal_blocked` 状态会暂停后续自动回合（停止原因为 `blocked: <reason>`），直到用户直接发送新消息或变更、完成、清除目标后才解除；智能体之间转发的消息不会解除该状态。
 
 ## 编辑器接入（ACP）
 

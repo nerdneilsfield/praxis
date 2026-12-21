@@ -33,19 +33,23 @@ praxis auth login [<PROVIDER>] [--custom [--base-url URL] [--api FORMAT]] [--acc
 praxis auth use <PROVIDER> [--account NAME] | logout <PROVIDER> [--account NAME] | status [--json]
 praxis skills [--json] | list [--json] | read <NAME> [--json]
 praxis skill <NAME> [--json]
+praxis search <QUERY>... [-n|--limit N] [-k|--kind KIND]... [--session ID] [--project DIR] [--group NAME] [-v|--exclude TEXT]... [--since TIME] [--until TIME] [--sort recent|relevance] [--before CURSOR] [--json | --jsonl]
+praxis history around <SESSION> <SEQ> [--before N] [--after N] [--json]
 praxis handoff create [SESSION] [--through-seq N] [--before N] [--after N] [--file PATH]... [--format prompt|bundle] [--note TEXT] [--output PATH] [--json]
 praxis handoff show <ID> [--session ID] [--json]
+praxis agent list [--json] | create <PROFILE> [--json]
 praxis artifacts read <REF> [--session ID] [--output PATH] [--json]
-praxis mcp [--json]
+praxis mcp [--json] | serve --session <SESSION_ID>
 praxis trust status | allow | deny              信任按项目配置的摘要记录，配置改动后需重新 allow
 praxis config show [--sources] [--json]
 praxis daemon start | stop | restart | status [--json] | run | proxy | schema
-praxis logs [-n|--lines N] [-f|--follow] [--level LEVEL] [--bridge NAME | --stderr] [--path]
+praxis logs [-n|--lines N] [-f|--follow] [--level LEVEL] [-g|--grep TEXT]... [-v|--exclude TEXT]... [-t|--target MODULE] [--since TIME] [--until TIME] [--bridge NAME | --stderr] [--path]   （别名 `log`）
 praxis schedule add (--at SPEC | --every DURATION | --cron EXPR) [--session ID] <PROMPT | -> | list [--session ID] [--json] | rm <ID>
 praxis doctor [--json]
-praxis init [--global]                      创建还没有的项目配置；--global 创建全局配置
-praxis web [--bind <ADDR>] [--open]         启动嵌入式 Web 工作台（支持 --trust-proxy/--trust-proxies/--trust-clients/--no-auth/--unsafe-no-auth）
+praxis init [--global] [--update]           创建项目/全局配置；--update 增量合并新增默认配置项而不覆盖已有编辑
+praxis web [--bind <ADDR>] [--token TOKEN] [--no-auth] [--unsafe-no-auth] [--open] [--trust-proxy] [--trust-proxies LIST]... [--trust-clients|--trust-client LIST]... [--allowed-origin ORIGIN]... [--dev-origin ORIGIN] [--allow-daemon-stop] [--no-qr]
 praxis acp
+praxis open <PATH> [--preview]              直接打开工作区文件（支持 `:LINE`），不创建会话
 praxis host <宿主操作>                       只供回合内的程序使用
 ```
 
@@ -53,13 +57,13 @@ praxis host <宿主操作>                       只供回合内的程序使用
 
 `--workspace`、`--config`、`--state-dir` 和 `--remote`（也读自 `PRAXIS_REMOTE`）是全局选项，用来选择工作区、配置、状态目录或远程主机，另有 `-h`/`--help` 与 `-V`/`--version`（没有 `version` 子命令）。全局选项不与任何子命令的选项同名，避免位置不同带来歧义。
 
-`--remote <HOST>` 启动 `ssh -T -- <HOST> praxis daemon proxy` 在标准输入输出上运行 JSON-RPC 协议，不与 `--foreground` 同时使用，也不加载本机配置或访问本机状态目录；远端模式下需要工作区的命令要求显式传 `--workspace`。`daemon proxy` 把标准输入输出与本机 `daemon.sock` 双向转发；`daemon schema` 输出全部请求、结果与通知的 JSON Schema。关闭默认 `local` feature、启用 `web` feature 编译的 `praxis-remote` 瘦客户端（支持 Windows、macOS 与 Linux）强制要求 `--remote` 或 `PRAXIS_REMOTE`，命令树只保留可经远端 Daemon 执行的入口：`exec`（不含 `--foreground`）、`sessions`、`--list-sessions`、`--list-workspaces`、`daemon status|stop`、`logs`（不含 `--follow`）、`web`（完整支持 `--trust-proxy`、`--trust-proxies`、`--trust-clients`、`--no-auth`、`--unsafe-no-auth` 及对应 `PRAXIS_WEB_*` 环境变量）、`acp` 与远程 TUI。
+`--remote <HOST>` 启动 `ssh -T -- <HOST> praxis daemon proxy` 在标准输入输出上运行 JSON-RPC 协议，不与 `--foreground` 同时使用，也不加载本机配置或访问本机状态目录；远端模式下需要工作区的命令要求显式传 `--workspace`。`daemon proxy` 把标准输入输出与本机 `daemon.sock` 双向转发；`daemon schema` 输出全部请求、结果与通知的 JSON Schema。关闭默认 `local` feature、启用 `web` feature 编译的 `praxis-remote` 瘦客户端（支持 Windows、macOS 与 Linux）强制要求 `--remote` 或 `PRAXIS_REMOTE`，命令树只保留可经远端 Daemon 执行的入口：`exec`（不含 `--foreground`）、`sessions`、`--list-sessions`、`--list-workspaces`、`daemon status|stop`、`search`、`history around`、`handoff`、`agent`、`artifacts read`、`skill`、`logs`（不含 `--follow`）、`web`（完整支持 `--token`、`--trust-proxy`、`--trust-proxies`、`--trust-clients`/`--trust-client`、`--allowed-origin`、`--dev-origin`、`--allow-daemon-stop`、`--no-qr`、`--no-auth`、`--unsafe-no-auth` 及对应 `PRAXIS_WEB_*` 环境变量）、`acp`、`open` 与远程 TUI。
 
 `--session`、`--last`（二者互斥）、`--model`、`--effort` 和 `--base-url` 出现在根命令、`chat`、`grill` 和 `exec` 上，用来决定要打开或续接的会话以及新会话的模型配置。`--permissions <PRESET>` 是全局选项，取 `read-only`、`default`、`auto` 或 `full-access`，为这条命令新建的会话设置权限（创建后立即写入 `sandbox_changed`）。
 
 `praxis chat` 始终以紧凑 inline 快聊模式运行（强制 `fullscreen = false`、不恢复主 TUI 标签且 `tabs_dir = None`），保留首问、追问、图片附件、`--session`/`--last`、原生滚动复制及完整工具与权限体系，退出时保留终端回滚区中的最终答案。所有交互 TUI（全屏、inline 与 `praxis chat`，无论空闲还是忙碌）遵循统一的退出继续会话约定：正常退出并恢复终端后，只要存在有效 `session_id`，就在标准错误打印醒目的“继续会话”与独立一行严格 POSIX 单引号转义、可直接粘贴执行的续聊命令（按入口使用 `praxis`、`praxis chat` 或远端精简版 `praxis-remote`，保留 `--workspace`、`--remote` 以及显式传入的 `--config`、`--state-dir`、`--model`；绝不输出 `--base-url`、API key、token 或其他密钥）。没有有效会话时不打印无效命令；若退出时仍有后台回合运行，`turn continues in background` 仅打印一次（位于续聊命令前）。
 
-`--list-sessions` 与 `--list-workspaces` 不能与任何子命令、`--session`、`--last`、`PROMPT` 或彼此同时使用；`--list-sessions` 未传 `--workspace` 时列出全部工作区。`sessions` 列出当前 `project` 的顶层会话（按 Git 仓库主检出归并 worktree，非 Git 目录为其自身），`--all` 列出全部项目并将子会话缩进两空格列在其父会话下方。因为历史库不存储墙钟时间戳，所以不显示最近活动时间，只按最近事件的先后排序。每一项包括会话 ID（小写连字符 UUID）、工作区、`last_seq`、运行状态、活动回合、名称（若已设置）与待交付消息数；运行状态来自 Daemon，Daemon 没有运行时显示为空闲。
+`--list-sessions` 与 `--list-workspaces` 不能与任何子命令、`--session`、`--last`、`PROMPT` 或彼此同时使用；`--list-sessions` 未传 `--workspace` 时列出全部工作区。`sessions` 列出当前 `project` 的顶层会话（按 Git 仓库主检出归并 worktree，非 Git 目录为其自身），`--all` 列出全部项目并将子会话缩进两空格列在其父会话下方。事件表 `events.at` 存储 RFC 3339 本地时间（仅迁移前的历史旧事件为空串），`sessions` 列表本身仍按最近事件的写入序列（`last_seq` / 全局事件先后）排序。每一项包括会话 ID（小写连字符 UUID）、工作区、`last_seq`、运行状态、活动回合、名称（若已设置）与待交付消息数；运行状态来自 Daemon，Daemon 没有运行时显示为空闲。
 
 ### 会话的指定方式
 
@@ -167,4 +171,4 @@ praxis host <宿主操作>                       只供回合内的程序使用
 
 `praxis doctor` 逐项检查工作区、配置文件、项目信任、默认模型、凭据、Daemon 与外部工具依赖，每项状态记为 `ok`、`warn` 或 `FAIL`，只有包含 `FAIL` 时退出码才为 `1`。即使配置文件有语法或未知字段错误，`doctor` 也将其列为一项失败结果（指出文件和键名）并继续完成其余诊断。帮助、`--version`、`daemon` 的生命周期管理以及 `auth` 凭据管理都不依赖可用的模型配置，确保配置写坏时仍能查看文档、清理凭据或重启服务。`auth login`、`auth use` 与 `auth logout` 只在本机配置目录上执行，传入 `--remote` 时报用法错误；`models --refresh` 同时刷新内置缓存与 `models.json` 中的自定义 provider 列表。
 
-`trust status` 只读查询，`trust allow` 和 `trust deny` 显式记录用户的信任决定。`logs` 默认输出主日志末尾 100 行，可用 `-n/--lines` 调整行数、`--level` 按最低级别（`error`/`warn`/`info`/`debug`/`trace`）过滤、`--bridge <NAME>` 查看桥接日志、`--stderr` 查看 `daemon.stderr`（二者互斥）、`--path` 仅打印日志路径（与 `--follow`/`--level` 互斥）；本机支持 `-f/--follow` 持续跟随，`--remote` 通过 `daemon/logs` 读取且不支持 `--follow`。
+`trust status` 只读查询，`trust allow` 和 `trust deny` 显式记录用户的信任决定。`logs`（别名 `log`）默认输出主日志末尾 100 行，可用 `-n/--lines` 调整行数、`--level` 按最低级别（`error`/`warn`/`info`/`debug`/`trace`）过滤、`-g/--grep`（可重复，大小写不敏感全匹配）与 `-v/--exclude`（可重复）按内容筛选、`-t/--target` 按 tracing 目标模块子串筛选、`--since`/`--until` 按时间窗口（支持 `10m`/`2h`、RFC 3339、`YYYY-MM-DD HH:MM:SS`、`HH:MM`）筛选、`--bridge <NAME>` 查看桥接日志、`--stderr` 查看 `daemon.stderr`（二者互斥）、`--path` 仅打印日志路径（与 `--follow`、`--level`、`--grep`、`--exclude`、`--target`、`--since`、`--until` 互斥）；本机支持 `-f/--follow` 持续跟随，`--remote` 通过 `daemon/logs` 读取（`daemon/logs` 拒绝带 `origin` 的远程渠道调用，仅限本机及受信任客户端）且不支持 `--follow`。`praxis logs` 本身不初始化文件日志 appender，避免仅查看或查询 `--path` 时创建空文件；正常进程写入的日志目录与日志文件收紧为 `0700` / `0600` 权限，文件日志每行带 `[pid=...]` 进程标识，交互 TUI 与 `praxis open` 期间压制 `stderr` 日志输出。

@@ -42,16 +42,16 @@ allow = ["read", "message", "decide"]
 
 | 权限级别 | 允许调用的方法范围 |
 | --- | --- |
-| `read` | 会话与工作区只读查询（含 `session/diff`、`session/recap`、`session/compactions`、`session/worktree`、`session/search`、`session/handoffRead`、`session/callOutput`、`session/blob`、`inbox/delivery`、`workspace/git`、`workspace/diff`、`workspace/complete`、`workspace/fileRead`）、`jobs/list`、`jobs/get`、`jobs/read`、`artifacts/list`、`artifacts/get`、`artifacts/read`、`session/webSearches`、`ui/panels`、`daemon/status`、`daemon/logs`、`auth/status`、`workspace/list`、`sessions/list`、`session/subscribe`、`events/watch`、`session/watches`、`session/resolve`、`schedule/list`、`group/list`、`group/members`、`group/wait`、`session/peerHistory`（仅限 `calls=true` 且不含 `full`/`diff`/`view` 的预览） |
-| `message` | `turn/start`（仅消息回合）、`turn/cancel`、`session/create`、`session/fork`（传 `turn_id` 时同时需要 `read`）、`session/handoff`（同时需要 `read`）、`inbox/queue`、`inbox/steer`、`inbox/redirect`、`inbox/move`、`inbox/pause`、`inbox/resume`、`inbox/dismiss`、`session/btw`、`session/btwSubscribe` 与 `session/btwCancel`（三者同时需要 `read`） |
+| `read` | 会话与工作区只读查询（含 `session/diff`、`session/recap`、`session/compactions`、`session/worktree`、`session/search`、`session/historyAround`、`session/handoffRead`、`session/callOutput`、`session/blob`、`inbox/delivery`、`workspace/git`、`workspace/gitStatus`、`workspace/diff`、`workspace/complete`、`workspace/fileRead`）、`skills/read`、`agents/profiles`、`web/search`、`web/fetch`、`web/scrape`、`web/map`、`web/crawl`（传 `job_id`）、`jobs/list`、`jobs/get`、`jobs/read`、`artifacts/list`、`artifacts/get`、`artifacts/read`、`session/webSearches`、`ui/panels`、`daemon/status`、`auth/status`、`workspace/list`、`sessions/list`、`session/subscribe`、`events/watch`、`session/watches`、`session/resolve`、`schedule/list`、`group/list`、`group/members`、`group/wait`、`session/peerHistory`（仅限 `calls=true` 且不含 `full`/`diff`/`view` 的预览） |
+| `message` | `turn/start`（仅消息回合）、`turn/cancel`、`session/create`、`session/fork`（传 `turn_id` 时同时需要 `read`）、`session/handoff`（同时需要 `read`）、`inbox/queue`、`inbox/inject`、`inbox/steer`、`inbox/redirect`、`inbox/move`、`inbox/pause`、`inbox/resume`、`inbox/dismiss`、`web/crawl`（传 `url`）、`session/btw`、`session/btwSubscribe` 与 `session/btwCancel`（三者同时需要 `read`） |
 | `control` | `control/apply`、`turn/start`（`Compact`/`Refine`/`Distill`/`Execute`）、`session/revert`、`session/name`、`session/discard`、`session/unwatch`、`session/worktreeRemove`、`jobs/stop`、`schedule/add`、`schedule/remove`、`group/get`、`group/add`、`group/send`、`group/cancel` |
 | `decide` | `decision/answer`（回答写入确认、撤销预览、自主模式开启、越权执行确认或结构化提问与表单） |
 
 允许策略以项目信任作为唯一的硬边界。请求的工作区先规范化为 `project`（git 仓库主检出：git common dir 设了 `core.worktree` 时按它解析，否则取公共目录上级；非 git 目录为其自身），只有该 `project` 在 `trust.toml` 中处于受信任状态且目录仍存在时，请求才会被放行；这些项目即“已放行项目”，对每个 `[[remote]]` 都相同。信任状态只能由本机修改，带 `origin` 的 `workspace/trust` 传入 `set` 一律拒绝。Bridge 可调用 `workspace/list` 取得已放行项目的列表，让用户从中选择工作区。主检出与其下属 git worktree 共用同一个 `project` 与授权范围。远程组操作必须携带非空 `session_id`，调用方会话所属 `project` 须通过来源权限检查；对已存在组还要求组内**所有成员**所属 `project` 都通过检查。`group/list` 只返回全员可见的组（空组无成员隔离问题，可见；成员工作区已删除的组不列出）。
 
-带 `origin` 的请求只能使用 Daemon 启动时的配置：传入 `config`、`base_url`、`env` 或 `state_dir_cli` 一律返回 `denied`，否则只读来源就能让 Daemon 加载任意配置并执行其中的 `!cmd` 或 `[execution].shell`。需要加载配置的查询（`models/list`、`config/show`、`skills/list`、`mcp/list`、`doctor/run`）带 `origin` 时必须传入已放行的 `workspace`（省略返回 `invalid`，未放行返回 `denied`）。拒绝信息不含路径，路径不存在与未放行返回同一个 `denied`，`workspace/complete` 对不存在或越出工作区的目录都返回空列表，`artifacts/get` 与 `artifacts/read` 在远程遇到跨会话 ID 歧义时只返回 `invalid` 而不泄漏候选会话 ID。
+带 `origin` 的请求只能使用 Daemon 启动时的配置：传入 `config`、`base_url`、`env` 或 `state_dir_cli` 一律返回 `denied`，否则只读来源就能让 Daemon 加载任意配置并执行其中的 `!cmd` 或 `[execution].shell`。需要加载配置的查询（`models/list`、`config/show`、`skills/list`、`skills/read`、`mcp/list`、`doctor/run`、`agents/profiles`）带 `origin` 时必须传入已放行的 `workspace`（省略返回 `invalid`，未放行返回 `denied`）。拒绝信息不含路径，路径不存在与未放行返回同一个 `denied`，`workspace/complete` 对不存在或越出工作区的目录都返回空列表，`artifacts/get` 与 `artifacts/read` 在远程遇到跨会话 ID 歧义时只返回 `invalid` 而不泄漏候选会话 ID。
 
-下列操作对远程 `origin` 一律拒绝返回 `denied`：`daemon/stop`、`workspace/trust`（带 `set` 变更信任状态时）、`workspace/fileWrite`、`session/markRead`、`schedule/runs`、`session/export`、`session/importPreview`、`session/import`、`jobs/start`，以及 `workspace/complete` 中传入绝对路径。`schedule/{add,list,remove}`、`jobs/{list,get,read,stop}`、`artifacts/{list,get,read}` 与 `ui/panels` 同时拒绝远程 `origin` 传入 `caller`。`daemon/status` 带 `origin` 时返回的会话、计数与用量只覆盖该来源已放行的项目。所有携带 `origin` 的写操作均会在产生的历史事件（`turn_started`、收件箱事件（含 `group/send` 投递）、`user_message`、`decision_resolved`）中持久化 `origin` 字段，确保在任意终端回看都能追溯某句输入或某次审批究竟来自何处。
+下列操作对远程 `origin` 一律拒绝返回 `denied`：`daemon/stop`、`daemon/logs`、`workspace/trust`（带 `set` 变更信任状态时）、`workspace/fileWrite`、`workspace/gitAction`、`session/markRead`、`session/askUser`、`schedule/runs`、`session/export`、`session/importPreview`、`session/import`、`jobs/start`、`terminal/*`（`create`、`list`、`write`、`resize`、`close`、`subscribe`），以及 `workspace/complete` 中传入绝对路径。`schedule/{add,list,remove}`、`jobs/{list,get,read,stop}`、`artifacts/{list,get,read}`、`session/webSearches` 与 `ui/panels` 同时拒绝远程 `origin` 传入 `caller`。`daemon/status` 带 `origin` 时返回的会话、计数与用量只覆盖该来源已放行的项目。所有携带 `origin` 的写操作均会在产生的历史事件（`turn_started`、收件箱事件（含 `group/send` 投递）、`user_message`、`decision_resolved`）中持久化 `origin` 字段，确保在任意终端回看都能追溯某句输入或某次审批究竟来自何处。
 
 ## Daemon 侧支撑能力
 
@@ -59,13 +59,13 @@ Daemon 为跨终端及远程 bridge 提供四项基础设施，TUI 与其他长�
 
 ### 全局生命周期订阅 `events/watch`
 
-`session/subscribe` 只面向单个已知会话，而空闲状态的界面或独立 bridge 需要跨全部会话发现新工作与新审批，因此提供 `events/watch`。它只转发以下 33 种生命周期事件（`src/history.rs::LIFECYCLE`），不推送模型输出字符增量，需要实时打字流时再对具体会话调用 `session/subscribe`：
+`session/subscribe` 只面向单个已知会话，而空闲状态的界面或独立 bridge 需要跨全部会话发现新工作与新审批，因此提供 `events/watch`。它只转发以下 34 种生命周期事件（`src/history.rs::LIFECYCLE`），不推送模型输出字符增量，需要实时打字流时再对具体会话调用 `session/subscribe`：
 
 - 回合生命周期：`turn_started`、`turn_finished`、`turn_failed`、`turn_cancelled`
 - 收件箱流转：`inbox_order`、`inbox_pause`、`inbox_queued`、`inbox_steered`、`inbox_redirected`、`inbox_dismissed`
 - 审批与待决定：`decision_opened`、`decision_resolved`
 - 多会话与协作：`question_asked`、`question_answered`、`agent_spawned`、`group_changed`、`unattended_limit`、`agent_report`
-- 目标状态：`goal_set`、`goal_done`、`goal_cleared`
+- 目标状态：`goal_set`、`goal_done`、`goal_cleared`、`goal_blocked`
 - 模式、权限与自主运行：`mode_changed`、`sandbox_changed`、`auto_started`、`auto_stopped`、`quota_parked`
 - 进程、作业、产物与界面：`process_started`、`process_exited`、`job_started`、`job_exited`、`result_published`、`session_notice`、`ui_panel`
 
@@ -112,4 +112,4 @@ Daemon 为跨终端及远程 bridge 提供四项基础设施，TUI 与其他长�
 
 ## 不做的事
 
-不在 Daemon 内实现任何具体外部消息协议，不向远程 `origin` 开放 `jobs/start`、`session/export`、`session/importPreview`、`session/import`、`schedule/runs` 或共享未读水位（`session/markRead`），也不提供同一会话内多角色细粒度权限模型——`[[remote]]` 始终按配置来源与本机受信任项目的集合整体授权。
+不在 Daemon 内实现任何具体外部消息协议，不向远程 `origin` 开放 `daemon/logs`、`workspace/fileWrite`、`workspace/gitAction`、`session/askUser`、`terminal/*`、`jobs/start`、`session/export`、`session/importPreview`、`session/import`、`schedule/runs` 或共享未读水位（`session/markRead`），也不提供同一会话内多角色细粒度权限模型——`[[remote]]` 始终按配置来源与本机受信任项目的集合整体授权。

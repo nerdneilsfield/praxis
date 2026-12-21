@@ -13,13 +13,14 @@ praxis host history read [--after SEQ] [--limit N]
 praxis host history search QUERY [--session ID] [--project DIR] [--group NAME] [-k KIND] [-v EXCLUDE] [--since TIME] [--until TIME] [--sort recent|relevance] [--before CURSOR] [-n|--limit N]
 praxis host history around SEQ [--session ID] [--before N] [--after N]
 praxis host process start COMMAND | read ID [--offset BYTES] [--limit N] | stop ID
+praxis host jobs start [--name NAME] [--wake] COMMAND | list [--session ID] [--state STATE] | get ID [--session ID] | read ID [--offset BYTES] [--limit N] [--tail-bytes N] | stop ID
 praxis host skills [list | read NAME]
 praxis host mcp list | tools SERVER | call SERVER TOOL [ARGS or - for stdin]
 praxis host agent spawn [--name NAME] [--model ID] [--effort LEVEL] [--profile NAME] [--detach] [--worktree] [--group NAME] PROMPT
-praxis host agent list | status ID | wait [--any] [--timeout MS] [ID...] | events ID [--after SEQ] | cancel ID
-praxis host agent send (ID|parent) TEXT --how queue|steer|redirect
-praxis host session context | fold [--through SEQ] | unfold | compact [--instructions TEXT] | pin SEQ | unpin SEQ
-praxis host handoff create [--through SEQ] [--before N] [--after N] [--file PATH]... [--format prompt|bundle] [--note TEXT] | show ID [--session ID]   # optional in-turn supplement; recipients use standalone CLI without Python
+praxis host agent list | status ID | wait [--any] [--timeout MS] [ID...] | events ID [--after SEQ] | cancel ID [--turn ID]
+praxis host agent send (ID|parent) TEXT --how queue|steer|redirect|inject [--turn ID]
+praxis host session context | context-status | fold [--through SEQ] | unfold | compact [--instructions TEXT] | pin SEQ | unpin SEQ
+praxis host handoff create [--through-seq SEQ] [--before N] [--after N] [--file PATH]... [--format prompt|bundle] [--note TEXT] | show ID [--session ID]   # optional in-turn supplement; recipients use standalone CLI without Python
 praxis host schedule add (--at SPEC | --every DURATION | --cron EXPR) [--session ID] PROMPT | list | rm ID
 praxis host web fetch [--raw] URL
 praxis host web scrape [--format FMT]... [--full-page] [--include-tag TAG]... [--exclude-tag TAG]... [--max-length N] [--backend BACKEND] URL

@@ -46,15 +46,15 @@ if calls:
     print(await peer.summary("light", after=calls[-1].seq))
 ```
 
-`after` excludes that seq. The default turn is the active or latest one. Counts cover the selected range. Use `history(turn_id=..., before=..., limit=20)` for a page instead of printing a whole long turn. For a group, iterate `await group.members()` and use `praxis.session(member["session_id"])` for each peer.
+`after` excludes that seq. The default turn is the active or latest one. Counts cover the selected range. Use `history(turn_id=..., before=..., limit=20)` for a page instead of printing a whole long turn. Use `await peer.worktree()` for isolated worktree status and `await peer.diff(from_turn, to_turn=None, path=None)` for net snapshot diffs. For a group, iterate `await group.members()` and use `praxis.session(member["session_id"])` for each peer.
 
 In daemon sessions, `spawn`, `Session.send` and `Group.send` default to `notify="auto"`. A successful agent wait or reading the final answer with summary/history consumes your automatic reminder for that turn, including one still in the queue. Checking status, reading only calls, waiting for group IDs, or timing out leaves it armed. An already started turn cannot be withdrawn. Failed turns and pending decisions still notify. Use `notify=True` to always queue the full reply, or `False` for silence. An explicit watch is independent.
 
 ## Structured handoff
 
-Before finishing a delegated task, record the conclusion and actual checks once, for example `await praxis.submit_report("Fixed the parser", validation="12 tests passed", blockers=None)`. This writes a turn event without waking the sender. Leave unknown fields empty. The last submission in a turn wins. Return your final answer normally.
+Before finishing a delegated task, record the conclusion and actual checks once, for example `await praxis.submit_report("Fixed the parser", validation="12 tests passed", blockers=None, data=None)` (or `await praxis.report.submit(...)`). This writes a turn event without waking the sender. Leave unknown fields empty. The last submission in a turn wins. Return your final answer normally.
 
-Read `report = await peer.report()` or pass `turn_id=`. Use `report.task`, `report.summary`, `report.validation`, `report.blockers` and `report.files`. The final answer supplies a missing summary. File paths come from the workspace change event and can be None without a snapshot. Reading a completed report consumes the automatic reminder.
+Read `report = await peer.report()` or pass `turn_id=`. Use `report.task`, `report.summary`, `report.validation`, `report.blockers`, `report.files` and `report.data` (optional structured `data` is also exposed on `agent.data` after `agent.wait()` or `praxis.wait()`). The final answer supplies a missing summary. File paths come from the workspace change event and can be None without a snapshot. Reading a completed report consumes the automatic reminder.
 
 ## Timeouts and background subagents
 
@@ -71,14 +71,16 @@ Note the units: `wait(timeout=...)` and `ask(..., timeout=...)` take **seconds**
 ```python
 print(await praxis.agents())                 # my children
 agent = praxis.session("builder")            # any session by id, name or id prefix (6+ chars); also: await praxis.sessions()
-st = await agent.status()                    # Status(session_id, status, name, turn_id, usage); running | idle | failed | cancelled
-await agent.send("also run clippy", how="queue")   # queue (next turn), steer (into the running turn), redirect (replace the running turn)
+st = await agent.status()                    # Status(session_id, status, name, turn_id, usage, progress); running | idle | failed | cancelled
+await agent.send("also run clippy", how="queue")   # queue (next turn), steer (into the running turn), redirect (replace the running turn), inject (steer if busy, persist context if idle)
+d = await agent.send_message("check logs", how="queue", turn_id=None)   # returns Delivery(session_id, seq, duplicate, state, turn_id, replaced_by); d.status()/wait()/cancel()
+await agent.inbox.list()                     # also agent.inbox.edit(seq, text), move(seq, before=None), remove(seq) for your queued messages
 answer = await agent.ask("which branch are you on?", timeout=120)   # waits for the reply; the question stays valid after TimeoutError
 async for ev in agent.events(after=0): print(ev.seq, ev.kind, ev.text)
 await agent.cancel()
 # Stopping a job skips its owner's job_exited wake. Notify-only and other sessions' watches still fire.
-await agent.watch(on=["turn_finished", "turn_failed"], wake=True, once=True)   # legacy pair-scoped watch (also decision_opened); unwatch() removes it
-wid = await agent.watch(on=["job_exited", "agent_report", "result_published"], source_id=None, prompt="check result", wake=True, once=True)   # independent scoped watch; wake=False emits replayable session_notice without waking or steering; unwatch(wid) cancels only that watch without stopping jobs
+await agent.watch(on=["turn_finished", "turn_failed"], wake=True, once=True, inject=False)   # legacy pair-scoped watch (also decision_opened); unwatch() removes it
+wid = await agent.watch(on=["job_exited", "agent_report", "result_published"], source_id=None, prompt="check result", wake=True, once=True, inject=False)   # independent scoped watch; wake=False emits replayable session_notice (and inject=True queues context without waking); unwatch(wid) cancels only that watch without stopping jobs
 await praxis.watches()                               # list all active watches of the current session
 await agent.control("set_effort", effort="high")   # also set_model, fold, unfold, pin, unpin
 await praxis.reply(question_id, "yes")             # answer a question another session asked me

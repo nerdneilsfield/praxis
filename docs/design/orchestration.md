@@ -79,17 +79,21 @@ TUI 支持在同一窗口以多标签页并行开启多个会话，标签栏位�
 `review(folder, *, task=None, roles=None, goal=None, check=None, comparison=None, questions=())` 在原 Daemon 父会话中单写者执行，通过写入 `.tmp` 后 `replace` 的方式把进度原子落盘到 `<folder>/progress.json`（恢复时校验 `owner == praxis.self.id` 与 `task` 一致；解释器重启后需重新加载定义）：
 
 1. **派发**：创建唯一组 `review-<12 位 hex>`，对两个角色逐个先写入 `"session": None` 再调用 `praxis.spawn(..., group=group.name, detach=True, notify=False)` 并回填 `peer.id`。若派发中断留下 `None`，恢复时报错要求先核对 `await group.members()` 再继续，避免重复派生。
-2. **等待与取证**：确认每个子会话的原 `turn_id` 后通过 `group.wait(any=True)` 等待结束，拉取 `peer.report(turn_id=turn)` 与 `peer.calls(turn_id=turn, limit=5)`（若 `report.validation` 为空且有 `outputId`，补读 `(await call.output.tail(20)).lines`），保存为 `report-1.json` 与 `report-2.json`。
+2. **等待与取证**：确认每个子会话的原 `turn_id` 后通过 `group.wait(any=True)` 等待结束，拉取 `peer.report(turn_id=turn)` 与 `peer.calls(turn_id=turn, limit=5)`（若 `report.validation` 为空且有 `outputId`，补读 `(await call.output.tail(20)).lines`），保存为 `report-1.json` 与 `report-2.json`。子会话可在回合内通过 `praxis.report.submit(..., data=...)` 附带可选结构化 `data`（由 `agent/wait` 在 `finished[].data` 与 `report().data` 一并回传），或在遇到外部缺凭据、人工审批等硬阻塞时调用 `praxis.goal.block(reason, category=...)` 写入 `goal_blocked` 并停止 `/auto` 继续推进。
 3. **验证作业**：传入 `check` 时先写 `"job": None`，再调用 `praxis.jobs.start(check, name=group.name)` 并保存 `job.id`，通过 `job.wait()` 与 `job.read(tail_bytes=4096)` 收集输出写入 `verification.json`；若记录为 `None`，恢复时要求先用 `praxis.jobs.list()` 核对同名作业。
-4. **发布结果**：传入 `comparison` 时先写 `"result": None`，再调用 `praxis.publish(state["goal"], text=text, files=[report-1.json, report-2.json, verification.json])` 并保存回执 `{id, session, turn, artifacts}`。已完成时再次调用 `await review(folder)` 直接返回该回执；若中断在 `"result": None`，报错提示先检查父会话已发布结果，避免重复发布。
+4. **发布结果**：传入 `comparison` 时先写 `"result": None`，再调用 `praxis.publish(state["goal"], text=text, files=[report-1.json, report-2.json, verification.json], data=...)` 并保存回执 `{id, session, turn, artifacts, data}`（`data` 为可选结构化负载）。已完成时再次调用 `await review(folder)` 直接返回该回执；若中断在 `"result": None`，报错提示先检查父会话已发布结果，避免重复发布。
 
 ## 宿主请求与命令
 
 | 宿主请求 | 参数 | 说明 |
 | --- | --- | --- |
-| `agent.spawn` | `prompt`、`name?`、`model?`、`effort?`、`detach?`、`notify?`、`worktree?`、`group?` | 开启子会话，`worktree`/`group` 支持工作区隔离与入组 |
+| `agent.spawn` | `prompt`、`name?`、`model?`、`effort?`、`profile?`、`detach?`、`notify?`、`worktree?`、`group?` | 开启子会话，`profile` 支持外部 ACP profile，`worktree`/`group` 支持工作区隔离与入组 |
+| `session.send` | `session`、`turn_id?`、`text`、`how`、`notify?` | 向会话投递 `queue`/`steer`/`redirect`/`inject`（`inject` 对应 `inbox/inject`，空闲时不唤醒并持久化待注入上下文） |
+| `session.watch` | `session`、`on`、`wake?`、`once?`、`source_id?`、`prompt?`、`inject?` | 持久化事件订阅；W2 订阅支持 `wake=False, inject=True` 写入待注入上下文而不唤醒 |
 | `session.ask` | `session`、`text`、`timeout?` | 阻塞等待对方回答并流式推送直到终结 |
 | `session.reply` | `question_id`、`text` | 对应 RPC `session/questionReply` |
+| `report.submit`、`publish` | `summary`/`title`、`validation?`/`text?`、`blockers?`/`files?`、`data?` | 提交交接报告或发布成果，可选附带结构化 `data`（`agent/wait` 同步透传 `latest_report_data`） |
+| `goal.block` | `reason`、`category?` | 发出 `goal_blocked` 阻塞信号并停止 `/auto` 自动推进，直到收到人类消息或目标变更 |
 | `group.get`、`group.add`、`group.members` | `name`、`session?` | 获取/建组、加成员、查询成员 |
 | `group.send`、`group.wait`、`group.cancel` | `name`、`to?`、`text?`、`how?`、`notify?`、`any?`、`timeout?` | 组播消息、等待成员回合结束或整组取消 |
 

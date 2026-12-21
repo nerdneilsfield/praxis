@@ -6,12 +6,14 @@
 
 ## 架构边界
 
-- **Daemon 零侵入**：Praxis Daemon 保持 `0600` 本地 Unix socket，不内置 HTTP/WS 服务。`praxis web` 作为独立进程通过本机 `daemon.sock`（自动拉起）或 `--remote HOST`（经 `ssh -T -- HOST praxis daemon proxy`）连接 Daemon，也可配进 `[[bridge]]` 随服务代管。`praxis-remote web` 复用完全相同的网关与前端代码，登录后顶栏展示 `SSH · <host>` 标识；当 SSH 代理在首帧 JSON-RPC 之前异常退出时，网关捕获最多 4 KiB `stderr` 记入日志并向浏览器返回错误帧。
-- **1:1 WebSocket JSON-RPC 2.0 透传（`/ws`）**：每条已认证浏览器 WS 连接对应一条独立上游 Daemon 流，直接复用全部 RPC 方法与订阅（含 `events/watch`、`session/subscribe`、`session/btwSubscribe`、`workspace/gitStatus`、`terminal/subscribe` 与 Owner 专属的 `workspace/gitAction`）。浏览器断线或心跳超时（20s Ping / 60s 超时）后，网关立即关闭上游流，由 Daemon 自动回收全部订阅。
+- **Daemon 零侵入**：Praxis Daemon 保持 `0600` 本地 Unix socket，不内置 HTTP/WS 服务。`praxis web` 作为独立进程通过本机 `daemon.sock`（自动拉起）或 `--remote HOST`（经 `ssh -T -- HOST praxis daemon proxy`）连接 Daemon，也可配进 `[[bridge]]` 随服务代管。`praxis-remote --remote <host> web` 作为瘦客户端在本机启动 Web 网关并连接远端 Daemon，复用完全相同的网关与前端代码，登录后顶栏展示 `SSH · <host>` 标识；当 SSH 代理在首帧 JSON-RPC 之前异常退出时，网关捕获最多 4 KiB `stderr` 记入日志并向浏览器返回错误帧。
+- **1:1 WebSocket JSON-RPC 2.0 透传（`/ws`）**：每条已认证浏览器 WS 连接对应一条独立上游 Daemon 流，直接复用全部 RPC 方法与订阅（含 `events/watch`、`session/subscribe`、`session/btwSubscribe`、`workspace/gitStatus`、`terminal/subscribe` 与 Owner 专属的 `workspace/gitAction`）。单帧与单消息上限均为 `16 MiB`；网关仅接受单条 JSON-RPC 对象文本帧，拒绝 JSON-RPC 批量数组/非对象帧（`-32600` / `-32700`）及二进制 WS 帧（`-32600`）。转发 `initialize` 请求时，网关将 `params.client.name` 重写为 `"praxis-web"` 并注入 `params.surface`（本机模式附带 `local_url`，`--remote` 模式省略 `url`）。浏览器断线或心跳超时（20s Ping / 60s 超时）后，网关立即关闭上游流，由 Daemon 自动回收全部订阅。
 - **嵌入式静态资源与压缩**：对可压缩嵌入资源（`index.html`、`assets/*.{js,css,svg,json}`、`.webmanifest` 等 >= 512 B）按路径缓存 `gzip` 压缩结果，带 `Content-Encoding: gzip` 与 `Vary: Accept-Encoding`；缺失的静态文件路径（如 `/favicon.ico`）返回 `404` 而非回退 `index.html`。
-- **二进制媒体与大文件走 HTTP 流**：
+- **HTTP 控制、媒体与文件接口（16 MiB 请求体上限）**：
+  - `GET /healthz`：健康检查，返回 `200 OK`；
+  - `GET /api/auth/status`、`POST /api/auth/pair`、`POST /api/auth/login`、`POST /api/auth/logout`：查询认证与远端状态、用一次性配对码换取会话 Cookie、口令登录及登出；
   - `GET /api/blobs/{session_id}/{sha256}`：直接解码 `session/blob` 并附 `Cache-Control: private, max-age=31536000, immutable`；
-  - `POST /api/artifacts/token` + `GET /api/artifacts/download/{token}`：60s 单次消费下载令牌，循环拉取 64 KiB `artifacts/read` 分块流式下发，避免在 URL 中泄露凭据；
+  - `POST /api/artifacts/token` + `GET /api/artifacts/download/{token}?inline=true`：60s 单次消费下载令牌，循环拉取 64 KiB `artifacts/read` 分块流式下发，避免在 URL 中泄露凭据；传 `inline=true` 时返回 `Content-Disposition: inline` 以便浏览器内嵌预览，默认返回 `attachment`；
   - `GET /api/files/raw?workspace=...&path=...`：复用 `workspace/fileRead`、`ETag` / `304 Not Modified` 与 `Content-Security-Policy: sandbox` 隔离渲染工作区图片与原始文件。
 
 ## 安全、认证与代理信任（本机 / 局域网 / Tailscale）
@@ -22,10 +24,11 @@
   - `--trust-proxy`（bool，不带参数）与 `--trust-proxies`（逗号分隔/可重复，支持 IPv4、IPv6、CIDR、IPv4 映射 IPv6 及启动时 DNS 解析的域名）区分「信任任意代理」与「只信任指定代理来源」。只有直连 TCP `peer` 命中可信代理时，网关才采信 `X-Forwarded-Proto`、`X-Forwarded-Host` 与 `X-Forwarded-For`；非可信来源无法通过伪造 `X-Forwarded-For` 绕过认证或限流。
   - `--trust-clients`（别名 `--trust-client`，逗号分隔/可重复，支持 IP、CIDR、域名或 `any`）允许指定局域网网段或单个设备免登录直接访问，网段外仍需 token/cookie；若同时经由可信代理接入，按 `X-Forwarded-For` 中最右侧非可信代理 IP 判定真实客户端。
   - `--unsafe-no-auth` 允许在明确知情的情况下主动放弃认证，即使绑定 `0.0.0.0` 也不拦截，并在启动横幅打印醒目告警。
-- **防 CSWSH、CSRF 与诊断日志**：
+- **防 CSWSH、CSRF、限流与诊断日志**：
   - 所有 `/ws` 升级与非 GET `/api/*` 写接口均严格校验 `Origin` 匹配当前 `Host`（可信代理下匹配 `X-Forwarded-Host` 与 `X-Forwarded-Proto`）或 `--allowed-origin` / `--dev-origin` 白名单；
-  - 会话 Cookie 使用按端口命名的 `praxis_web_<port>`（`HttpOnly; SameSite=Lax; Path=/`，HMAC-SHA256 签名），在可信代理报告 `X-Forwarded-Proto: https` 时自动附加 `Secure`；
-  - 403 跨源/协议拒绝（含 `origin`、`host`、`peer`、`x-forwarded-*` 与漏加 `--trust-proxy` 提示）、401 未认证 WS 升级与 502 媒体上游错误均写入 `tracing::warn!`，可通过 `praxis logs` 直接排查。
+  - 认证同时支持按端口命名的会话 Cookie `praxis_web_<port>`（`HttpOnly; SameSite=Lax; Path=/`，HMAC-SHA256 签名，可信代理报告 `X-Forwarded-Proto: https` 时自动附加 `Secure`）与 `Authorization: Bearer <token>` 请求头；
+  - `POST /api/auth/login` 与 `POST /api/auth/pair` 按有效客户端 IP 实施失败限流，60 秒内累计失败 20 次后返回 `429 Too Many Requests`，登录成功后清空计数；
+  - 403 跨源/协议拒绝（含 `origin`、`host`、`peer`、`x-forwarded-*` 与漏加 `--trust-proxy` 提示）、401 未认证请求、429 限流与 502 媒体上游错误均写入 `tracing::warn!`，可通过 `praxis logs` 直接排查。
 
 ### CLI 选项与环境变量一览
 
@@ -46,9 +49,16 @@
 | `--open` | — | 启动后在默认浏览器打开配对链接 |
 | `--no-qr` | — | 启动时不打印终端配对二维码 |
 
+## 工作台能力
+
+- **设置与系统状态弹窗（`Modals`）**：整合 `Daemon`、`Doctor`、`MCP`、`Skills`、`配置`、`Provider & 账户` 与 `日志` 页签。其中 `Provider & 账户` 页签通过 `config/show` 展示当前会话或全局默认模型与 `model.fallback` / `failover_models` 容灾链，通过 `auth/status`、`auth/use` 与 `auth/logout` 管理各 Provider 命名账户，并依据 `auth/status.quotas` 绘制配额窗口进度条、重置时间及冷却倒计时（`cooled_until` / `reason`）。
+- **会话级 PTY 终端与 OSC 133（`TerminalPanel`）**：通过 `terminal/create`（传入 `workspace` 与当前 `session_id`）、`terminal/list`、`terminal/write`、`terminal/resize`、`terminal/close` 与 `terminal/subscribe` 驱动 xterm.js，实时同步 6 套和色主题与字号。终端解析 Shell 集成 OSC 133（`A`/`B`/`C`/`D`）序列记录最近命令、退出码与耗时，点击「引用选中到对话 / 引用最近输出」（`quoteOutputToChat`）可将选中文本或最近最多 30 行输出连同命令元信息包装为 ```` ```terminal ```` 代码块插入当前会话草稿。
+- **Worktree 管理与阻塞状态（`Sidebar` / `OverviewPanel`）**：`Sidebar` 新建会话菜单支持勾选创建 Git Worktree 并指定可选分支名（`session/create` 传 `worktree: true` 与 `branch`）；`OverviewPanel` 显示 `ahead` 提交数与未提交改动徽章、复制分支名，检测到 GitHub 远端且 `ahead > 0` 时提供「在 GitHub 开 PR」链接，否则降级为「在终端中合并」打开 PTY 提示执行 `git merge`，并支持普通删除与二次确认强制删除（`session/worktreeRemove`）。当会话存在 `goal_blocked` / `session.blocked` 状态时，侧栏状态圆点与概览面板顶部告警卡展示阻塞 `category` 与 `reason`，并在人类发送消息或设置/完成/清除目标后自动解除。
+- **图片上传与工作台面板总览**：`Composer` 支持 `image/png`、`image/jpeg`、`image/gif`、`image/webp` 文件选择、剪贴板粘贴与拖拽上传。右侧与全屏工作台涵盖：`BoardView`（全项目多会话树与分格对比）、`FileWorkbenchPanel` / `CsvTableWorkbench` / `JsonTreeViewer`（多标签文件树、CodeMirror 编辑、CSV/TSV 表格工作台、JSON 树与 Markdown/图片富预览）、`DiffPanel`（Git 与回合快照 diff 及 `workspace/gitAction` 暂存/提交/分支/拉取/推送/Stash/丢弃）、`JobsArtifactsPanel`（持久作业实时日志与停止、产物预览下载与定时任务）、`WebHandoffPanel`（网络搜索/抓取与跨 Agent Handoff）、`BtwDrawer`（旁路多轮快问抽屉）、ACP 会话创建弹窗及动态 `acp_config_options` 选择器，以及 `Cmd/Ctrl+K` 命令面板（`cmdk`）、FTS5 全局搜索（`TimelineSearchBar` 与搜索弹窗）、大纲（`/outline`）与回溯（`/rewind`）弹窗。
+
 ## 移动端与弱网支持
 
-- **视口、Safe Area 与 PWA**：使用 `100dvh`、`interactive-widget=resizes-content`、`env(safe-area-inset-*)`、`overscroll-behavior: none` 及 `manifest.webmanifest` / `icon.svg` / 动态 `theme-color`；粗指针或 `< 768px` 下表单控件统一 `16px` 防止 iOS 自动放大；非 HTTPS 局域网环境下的剪贴板操作自动降级至 `execCommand("copy")`。
+- **响应式布局、全屏编辑与 PWA**：使用 `100dvh`、`interactive-widget=resizes-content`、`env(safe-area-inset-*)`、`overscroll-behavior: none` 及 `manifest.webmanifest` / `icon.svg` / 动态 `theme-color`；移动端采用单行紧凑工具栏与横向可滚动操作条、全屏多行编辑弹窗（`Cmd/Ctrl+Shift+E`），粗指针或 `< 768px` 下表单控件统一 `16px` 防止 iOS 自动放大；非 HTTPS 局域网环境下的剪贴板操作自动降级至 `execCommand("copy")`。
 - **前后台切回与断线恢复**：监听 `visibilitychange`、`online` 与 `pageshow`，切回前台时对半开 WebSocket 发起 4 秒 `daemon/status` 探活，失联立即重连并按 `lastSeq` / `lastGlobalCursor` 补齐事件与刷新 Git/会话状态；PTY 终端短暂重连保留当前标签与滚屏历史。
 - **Termius 风格终端快捷键栏**：移动端（及桌面可切换）在终端底部提供不抢焦、不收起软键盘的快捷键栏，包含 `Esc`、`Tab`、三态粘滞 `Ctrl` / `Alt`（单击粘滞拦截后续软键盘输入、双击锁定）、长按连发方向键 `↑ ↓ ← →`、`^C ^D ^Z ^L ^R`、可展开的 Shell 常用符号与 `Home/End/PgUp/PgDn/Del` 行、`F1–F12` 与行编辑行、非 HTTPS 粘贴兜底以及 `visualViewport` 软键盘高度联动。
 

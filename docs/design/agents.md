@@ -24,7 +24,7 @@ Praxis 将子会话做成一等会话，只提供几项正交的原语：派生�
 
 `spawn` 在 Daemon 受理并落盘后立即返回子会话 ID，不阻塞等待模型推理完成。
 
-`wait` 阻塞等待一个或多个子会话的当前回合结束，`any=True` 时任一结束即返回。宿主返回 `{finished, timed_out}`，其中 `finished` 按结束项列出 `{session_id, status, text, reason}`（`status` 取 `finished`、`failed` 或 `cancelled`）。省略 `timeout` 时等待至条件满足；超时仍有会话未结束时，`timed_out` 设为 `true`，已结束项留在 `finished` 中且宿主请求不报错，由 Python 库依据 `timed_out` 抛出内置 `TimeoutError`。子会话失败或被取消时，Python `wait` 分别抛出 `AgentFailed` 与 `Cancelled`。
+`wait` 阻塞等待一个或多个子会话的当前回合结束，`any=True` 时任一结束即返回。宿主返回 `{finished, timed_out}`，其中 `finished` 按结束项列出 `{session_id, status, text, reason, data?}`（`status` 取 `finished`、`failed` 或 `cancelled`；若该回合调用 `report.submit` / `submit_report` 提交了结构化 `data`，Daemon 经 `latest_report_data` 一并附带，Python `Agent.wait` 同步将其写入 `agent.data`）。省略 `timeout` 时等待至条件满足；超时仍有会话未结束时，`timed_out` 设为 `true`，已结束项留在 `finished` 中且宿主请求不报错，由 Python 库依据 `timed_out` 抛出内置 `TimeoutError`。子会话失败或被取消时，Python `wait` 分别抛出 `AgentFailed` 与 `Cancelled`。
 
 答复直接取自子会话 `turn_finished` 事件的正文，不额外设立结果通道，因此等待被中断后仍能从事件历史或 `events()` 重新取回。`agent.status` 与 `agent.list` 单项结构一致（含 `session_id`、`name`、`status`、`turn_id`、`usage`，Daemon 运行中另含 `progress`），回合进行中时 `status` 为 `running`，否则依最近一次结束事件记为 `failed`、`cancelled` 或 `idle`。`events(after=seq)` 与 `session/subscribe` 一样先注册实时接收端再补读历史。
 
@@ -36,7 +36,7 @@ Python 中所有超时参数以秒为单位，库内四舍五入转换为毫秒�
 
 ## 消息与信封
 
-跨会话通信直接复用收件箱，不额外维护另一套邮箱。任意会话都可对其他会话（子会话对父会话、兄弟之间、顶层会话之间）发送 `queue`、`steer` 或 `redirect`，语义与用户终端操作相同：`queue` 在忙碌时排队、空闲时启动新回合；`steer` 插入活动回合下一次推理，目标空闲时转入 `retained`；`redirect` 取消活动回合并改向开启新回合（目标空闲时失败）。触及唤醒深度或无人值守上限时，`queue` 与 `redirect` 同样转为 `retained`，见 [防止循环](#防止循环)。
+跨会话通信直接复用收件箱，不额外维护另一套邮箱。任意会话都可对其他会话（子会话对父会话、兄弟之间、顶层会话之间）发送 `queue`、`steer`、`redirect` 或 `inject`，语义与用户终端及 Daemon 收件箱一致：`queue` 在忙碌时排队、空闲时启动新回合；`steer` 插入活动回合下一次推理，目标空闲时转入 `retained`；`redirect` 取消活动回合并改向开启新回合（目标空闲时失败）；`inject` 在目标回合活跃且可接收 `steer` 时内联插入，空闲或不可接收时持久化进待注入上下文（`Entry.injected`）而在下次任意回合启动时带入，不唤醒新回合。触及唤醒深度或无人值守上限时，`queue` 与 `redirect` 同样转为 `retained`，见 [防止循环](#防止循环)。
 
 `--foreground` 模式下没有 Daemon 跨会话调度，子会话向父会话发送的 `steer` 与 `queue` 仅写入父会话历史（`turn_id = "inbox"`，带 `from`），留待用户查看而不中断当前父回合，`redirect` 返回 `invalid`。
 
@@ -54,15 +54,15 @@ Python 中所有超时参数以秒为单位，库内四舍五入转换为毫秒�
 
 | 请求 | 参数 | 结果 |
 | --- | --- | --- |
-| `agent.spawn` | `prompt`、`name`、`model`、`effort`、`detach`、`notify`、`worktree`、`group` | `{session_id}`。`group` 省略时加入调用方所在组 |
+| `agent.spawn` | `prompt`、`name`、`model`、`effort`、`profile`、`detach`、`notify`、`worktree`、`group` | `{session_id}`。`profile` 指定外部 ACP profile；`group` 省略时加入调用方所在组 |
 | `agent.list` | 无 | `[{session_id, name, status, turn_id, usage}]` |
 | `agent.status` | `session_id` | `{session_id, name, status, turn_id, usage}` |
-| `agent.wait` | `session_ids`、`any`、`timeout`（毫秒，可选） | `{finished, timed_out}`，`finished` 含 `{session_id, status, text, reason}` |
+| `agent.wait` | `session_ids`、`any`、`timeout`（毫秒，可选） | `{finished, timed_out}`，`finished` 含 `{session_id, status, text, reason, data?}` |
 | `agent.events` | `session_id`、`after` | 流式推送 `{"event": ...}` 直至断开 |
 | `agent.send` | `session_id`、`turn_id?`、`text`、`how`、`notify` | `{session_id, seq, duplicate, state, turn_id, replaced_by}` |
 | `agent.cancel` | `session_id`、`turn_id?` | `{}` |
 
-省略 `notify` 使用自动提醒。成功等待或通过 `summary()`、`history()`、`report()` 读取 `turn_finished`，会取消该发送方对应回合尚未交付的自动提醒，但不推进用户的 `read_through`。未读时发送至多 240 字的答复预览（优先使用 `submit_report(summary, *, validation: str | None = None, blockers: str | None = None)` 记录的最后一次交接），失败和待决定事项照常提醒。显式 `true` 始终回传全文，`false` 静默。子会话通过 `session_id = "parent"` 向父会话发送消息。在 Daemon JSON-RPC 层，`agent/*`、`session/peers`、`session/peerStatus`、`session/send`、`session/ask`、`session/questionReply`、`session/events`、`session/peerCancel`、`session/peerControl` 与 `session/watch` 等宿主代理方法均启用 `deny_unknown_fields` 拒绝多余字段（包括禁止传入 `origin`）。
+省略 `notify` 使用自动提醒。成功等待或通过 `summary()`、`history()`、`report()` 读取 `turn_finished`，会取消该发送方对应回合尚未交付的自动提醒，但不推进用户的 `read_through`。未读时发送至多 240 字的答复预览（优先使用 `report.submit` / `submit_report(summary, *, validation: str | None = None, blockers: str | None = None, data: Any = None)` 记录的最后一次交接；结构化 `data` 一并保存于 `agent_report` 供 `report()`、`agent/wait` 读取，另有 `publish(..., data=...)` 支持在发布结果时附带结构化负载），失败和待决定事项照常提醒。显式 `true` 始终回传全文，`false` 静默。子会话通过 `session_id = "parent"` 向父会话发送消息。在 Daemon JSON-RPC 层，`agent/*`、`session/peers`、`session/peerStatus`、`session/peerHistory`、`session/callOutput`、`session/inbox`、`session/send`、`session/ask`、`session/questionReply`、`session/events`、`session/peerCancel`、`session/peerControl` 与 `session/watch` 等宿主代理方法均启用 `deny_unknown_fields` 拒绝多余字段（包括禁止传入 `origin`）。
 
 ## Daemon 职责与视图整合
 
@@ -74,7 +74,7 @@ Python 中所有超时参数以秒为单位，库内四舍五入转换为毫秒�
 
 ### 跨会话能力与一次回调
 
-任意会话均可对其他会话执行 `session.send`（`how` 取 `queue`、`steer`、`redirect`，默认 `queue`）、`session.cancel` 与 `session.control`（支持 `set_model`、`set_effort`、`fold`、`unfold`、`pin`、`unpin`；不支持 `redirect` 与 `revert`）。`session.send` 与 `agent.spawn` 的 自动通知和 `notify=true` 都会在 `notifies` 表中登记一次性回合绑定回调，不占用持续性 `watches` 配额；仅当本次投递开启或绑定目标回合时生效（进入 `retained` 未开启回合则不登记，排在当前忙碌回合后面也不会错绑到前一个正在跑的回合）。
+任意会话均可对其他会话执行 `session.send`（`how` 取 `queue`、`steer`、`redirect`、`inject`，默认 `queue`）、`session.cancel` 与 `session.control`（支持 `set_model`、`set_effort`、`fold`、`unfold`、`pin`、`unpin`；不支持 `redirect` 与 `revert`）。`session.send` 与 `agent.spawn` 的自动通知和 `notify=true` 都会在 `notifies` 表中登记一次性回合绑定回调，不占用持续性 `watches` 配额；仅当本次投递开启或绑定目标回合时生效（进入 `retained` 或空闲状态下以 `how="inject"` 缓存而未开启回合则不登记，排在当前忙碌回合后面也不会错绑到前一个正在跑的回合）。
 
 ### 防止循环
 
@@ -95,6 +95,7 @@ Python 中所有超时参数以秒为单位，库内四舍五入转换为毫秒�
 ```python
 await praxis.session("builder").watch(on=["turn_finished", "turn_failed"], wake=True, once=True)
 wid = await praxis.self.watch(on=["job_exited"], source_id=job.id, prompt="检查作业输出", wake=True, once=True)
+await praxis.session("worker").watch(on=["agent_report"], wake=False, inject=True)
 items = await praxis.watches()
 await praxis.self.unwatch(wid)  # 只取消该订阅，不停止原作业
 ```
@@ -104,12 +105,13 @@ await praxis.self.unwatch(wid)  # 只取消该订阅，不停止原作业
 - **旧版配对语义（`scoped=false`）**：仅包含 `turn_finished`/`turn_failed`/`decision_opened` 且未指定非空 `source_id`、`prompt` 时，新订阅替换同一对 `(holder, target)` 上既有的 `scoped=0` 回调。
 - **W2 作用域语义（`scoped=true`）**：包含 `job_exited`/`agent_report`/`result_published`，或传入非空 `source_id`/`prompt` 时，创建独立订阅行，不覆盖其他旧版或作用域订阅。`source_id` 分别匹配 `job_exited`/`result_published` 的 `payload.id`、`agent_report` 的 `payload.turn_id` 或 `event.turn`、`decision_opened` 的 `payload.decision_id` 以及 `turn_finished`/`turn_failed` 的 `event.turn`。
 
-投递由 Daemon 统一执行：旧版回调在目标回合释放写锁后投递摘要（`turn_finished` 附答复全文；`wake=False` 发 `steer`，`wake=True` 发 `queue` 并计入无人值守计数）。W2 作用域回调由 `dispatch_scoped_watches` 扫描已提交事件：
+投递由 Daemon 统一执行：旧版回调在目标回合释放写锁后投递摘要（`turn_finished` 附答复全文；`wake=False` 发 `steer`，`wake=True` 发 `queue` 并计入无人值守计数）。W2 作用域回调由 `dispatch_scoped_watches` 扫描已提交事件，分三条投递分支：
 
-- `wake=True` 时以原设置深度 `setter_depth` 排队 `how="queue"` 消息（`callback=true`、`notify=false`），正文带 `prompt`（若有）与事件摘要。
-- **J2+W2 共享 `job:<id>` 投递**：当 `event.kind == "job_exited"`、订阅者是作业所属会话（`holder == target`）且作业本身设了 `wake=True` 并以 `succeeded`/`failed` 自然退出时，W2 订阅与 J2 自动作业唤醒共用 `from="job:<id>"` 与 `wake_in_flight` 去重锁；`job_wake_text` 通过 `matching_w2_job_prompts` 把匹配的 W2 `prompt` 拼在唤醒消息前，避免同一作业退出唤醒两次并保留自定义 `prompt`。
-- **手动停止作业的唤醒抑制**：当 `event.kind == "job_exited"`、`holder == target` 且 `event.payload["state"] == "stopped"` 时，不再通过 `wake=True` 唤醒所属会话；若该订阅同时设了 `once=True` 且带 `source_id`，立即删除该订阅，否则只推进游标（使不带 `source_id` 的 `once=True` 订阅继续监听后续作业）。`wake=False` 的通知订阅与其他会话（`holder != target`）的订阅仍正常触发。
-- `wake=False` 的 W2 订阅只向持有者历史写入可回放的 `session_notice`（`turn_id="watch"`、`level="info"`、`from="watch:<watch_id>"`），不唤醒、不 `steer`、不请求模型。
+- **`wake=True`**：以原设置深度 `setter_depth` 排队 `how="queue"` 消息（`callback=true`、`notify=false`），正文带 `prompt`（若有）与事件摘要。
+  - **J2+W2 共享 `job:<id>` 投递**：当 `event.kind == "job_exited"`、订阅者是作业所属会话（`holder == target`）且作业本身设了 `wake=True` 并以 `succeeded`/`failed` 自然退出时，W2 订阅与 J2 自动作业唤醒共用 `from="job:<id>"` 与 `wake_in_flight` 去重锁；`job_wake_text` 通过 `matching_w2_job_prompts` 把匹配的 W2 `prompt` 拼在唤醒消息前，避免同一作业退出唤醒两次并保留自定义 `prompt`。
+  - **手动停止作业的唤醒抑制**：当 `event.kind == "job_exited"`、`holder == target` 且 `event.payload["state"] == "stopped"` 时，不再通过 `wake=True` 唤醒所属会话；若该订阅同时设了 `once=True` 且带 `source_id`，立即删除该订阅，否则只推进游标（使不带 `source_id` 的 `once=True` 订阅继续监听后续作业）。`wake=False` 的订阅与其他会话（`holder != target`）的订阅仍正常触发。
+- **`wake=False, inject=True`**：以 `from="watch:<watch_id>:<event_cursor>"` 通过 `how="inject"` 投递（按已落盘事件去重）；目标回合活跃且可接收时内联插入，目标空闲时写入待注入上下文而不唤醒新回合。
+- **`wake=False, inject=False`**：只向持有者历史写入可回放的 `session_notice`（`turn_id="watch"`、`level="info"`、`from="watch:<watch_id>"`），不唤醒、不 `steer`、不请求模型。
 
 持久回调保存在状态库 `watches` 表中并随会话删除一并清除；`once=True` 只在投递成功后移除（上述所属会话带 `source_id` 的手动停止作业分支除外），投递失败时保留而不影响目标回合结算。宿主 `Session.unwatch(watch_id)` 按 UUID 删除单个订阅且**不会停止原作业**；省略 `watch_id` 时只清理 `(holder, target)` 上 `scoped=0` 的旧版订阅（`history::clear_watch`）。`praxis.watches()` 调用 `session.watches`（RPC `session/watches`）返回当前会话已登记订阅的列表。
 
@@ -119,13 +121,17 @@ await praxis.self.unwatch(wid)  # 只取消该订阅，不停止原作业
 | --- | --- | --- |
 | `session.list` | 无 | `[{session_id, name, parent, status}]` |
 | `session.status`、`session.events` | `session`、`after?` | 查询实时状态或流式订阅已提交事件 |
+| `session.history` | `session`、`after?`、`before?`、`limit`、`calls`、`view?`、`failed?`、`turn_id?`、`full?`、`diff?` | 分页读取对端历史事件、调用列表或 `worktree`/`recap`/`compactions`/`diff` 视图 |
+| `session.callOutput` | `session_id`、`seq`、`offset?`、`contains?`、`limit?`、`tail?` | 按 `seq` 分页或定位读取对端历史执行输出 |
+| `session.inbox` | `session`、`operation`（`list`/`edit`/`move`/`remove`） | 管理自己发往目标会话的待交付排队消息 |
 | `session.send` | `session`、`turn_id?`、`text`、`how`、`notify` | `{session_id, seq, duplicate, state, turn_id, replaced_by}` |
 | `session.delivery` | `session`、`seq`、`cancel` | 查询或撤回自己发送的消息（`inbox/delivery` / `session/cancelDelivery`），见 `Delivery` |
 | `session.ask` | `session`、`text`、`timeout`（毫秒） | 流式等待对方回答或回合终止，见 [提问](orchestration.md#提问) |
 | `session.reply` | `question_id`、`text` | 对应 RPC `session/questionReply` |
 | `session.control` | `session`、`control` | 返回控制报告 |
 | `session.cancel` | `session`、`turn_id?` | 取消对方活动回合（指定 `turn_id` 时只取消该回合） |
-| `session.watch`、`session.unwatch`、`session.watches` | `session`、`on`、`wake`、`once`、`source_id?`、`prompt?`；`unwatch` 传 `watch` 或 `session` | 注册、按 ID 或旧版目标移除、列出持久化回调 |
+| `session.watch`、`session.unwatch`、`session.watches` | `session`、`on`、`wake`、`once`、`source_id?`、`prompt?`、`inject?`；`unwatch` 传 `watch` 或 `session` | 注册、按 ID 或旧版目标移除、列出持久化回调 |
+| `goal.block` | `reason`、`category?` | 写入 `goal_blocked` 标记当前目标受外部阻塞并停止 `/auto` 自动推进 |
 | `group.*` | `get`/`add`/`members`/`send`/`wait`/`cancel` | 组协作请求，见 [组](orchestration.md#组) |
 
 Python 库以 `praxis.session(ref)` 构造 `Session` 句柄（`Agent` 继承自 `Session` 并只多出 `wait()` 方法）；用户侧可通过 `/watches`、`praxis session <ID> watches`、`unwatch <WATCH_ID>` 管理回调。

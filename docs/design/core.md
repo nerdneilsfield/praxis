@@ -32,7 +32,7 @@ Core 不解析文本命令。斜杠命令属于 [TUI](tui.md) 输入框的语法
 | 类别 | 操作 | 由谁执行 |
 | --- | --- | --- |
 | 回合 (`TurnOp`) | `Message`、`Compact`、`Refine`、`Distill`、`Execute`（用户直接运行的程序，不调用模型） | 会话写入者，持锁执行并产生 `turn_id` |
-| 控制 (`ControlOp`) | `SetModel`、`SetEffort`、`SetGoal`、`ClearGoal`、`StartAuto`、`StopAuto`、`Fold`、`Unfold`、`Pin`、`Unpin`、`Reload`、`SetTodo`、`SetMode`、`SetPermissions` | 会话写入者，持锁修改状态或写事件，不产生 `turn_id` |
+| 控制 (`ControlOp`) | `SetModel`、`SetEffort`、`SetGoal`、`ClearGoal`、`StartAuto`、`StopAuto`、`Fold`、`Unfold`、`Pin`、`Unpin`、`Reload`、`SetTodo`、`SetMode`、`SetAcpConfig`、`SetPermissions` | 会话写入者，持锁修改状态或写事件，不产生 `turn_id` |
 | 查询 | `show`、`context`、`usage`、`reply`、`pending`、`diff`、`recap`、`compactions`、`search`、`worktree`、`artifacts`、`panels`、`schedule/runs` | 通过 SQLite WAL 只读连接直接返回，不等待写入者 |
 | 分叉 (`fork`) | 复制已提交事件流创建新会话（支持按 `turn_id` 与 `before`/`after` 边界分叉） | 独立写入新会话记录，排除未结束回合、收件箱待办、用量与运行态作业/进程事件 |
 
@@ -46,7 +46,7 @@ Core 不解析文本命令。斜杠命令属于 [TUI](tui.md) 输入框的语法
 | 非法函数名、缺参数或参数 JSON 无效 | 该次调用未进入执行 | 记录带 `error` 的 `execution_finished`；参数可序列化成对象时按原 `call_id` 返回错误输出，否则跳过并向模型追加改正提示，回合继续 |
 | 单次执行超时 | 当前解释器和它等待的子调用 | 模型收到 `timedOut`、`elapsedMs` 和 `outputId`，可以读取已有输出并继续 |
 | 输出达到上限或空响应 | 单次模型响应 | `output_limit` 时仍执行本响应中有效调用，再附续写提示继续回合；空响应附提示继续。`compact` 同样把截断、工具调用和空回复连同原因还给模型重写摘要 |
-| 模型请求遇到 HTTP 429、500、502、503、504、529、Anthropic 的 `overloaded_error` 或响应开始前的连接错误（连接被拒绝除外） | 单次模型请求 | 自动重试，最多 4 次；服务端给出 `Retry-After`（秒数或日期）或 `retry-after-ms` 时按其等待，否则指数退避加抖动。累计等待超过 60 秒、服务端要求等待更久、额度耗尽（`insufficient_quota`、`x-should-retry: false`）、已流出任何文本或思维链、或 400/401/403/404、其他状态码，连接被拒绝（地址上没有服务在监听），以及响应含 `context_length_exceeded`、`invalid_request_error` 时不重试，按原错误结束回合。每次重试写入 `model_retry` 事件，TUI 显示提示；等待期间取消立即生效 |
+| 模型请求遇到 HTTP 408、425、429、5xx（含 `overloaded_error` 等瞬态 SSE 错误）、OAuth 401 或非连接被拒绝的瞬态传输错误（响应超时 `RESPONSE_TIMEOUT = 120s`、流空闲超时 `STREAM_IDLE_TIMEOUT = 120s`） | 单次模型请求与候选调度 | 自动重试、流中途回滚、协议降级与多候选故障切换：无可用备用候选时最多重试 `RETRIES = 5` 次，存在多账户或 `[model].fallback` 候选时每候选最多 `RETRIES_WITH_FALLBACK = 3` 次；单候选累计等待上限 `RETRY_WAIT = 120s`（优先采信 `Retry-After`、`retry-after-ms`、`x-ratelimit-*` 重置头或响应体延迟，否则指数退避加抖动）。流中途断连或超时仍可重试；若已向订阅者流出文本或思维链，Daemon 在 `model_retry` 中附带 `rollback: true`、`text_bytes` 与 `reasoning_bytes` 供客户端回滚。检测到 HTTP/2 协议或流错误时降级为 HTTP/1.1（`http1: true`）；OAuth 路线遇到 401 时强制刷新凭据重试一次（非 OAuth 401 与 403 按账户认证失败冷却并切换候选）。`cooldown.rs` 按冷却时长与连续失败阶梯管理路由与账户冷却，切换时写入带 `failover` 的 `model_retry`；`quota.rs` 被动解析响应头中的配额与限流窗口写入内存缓存，所有候选均进入可停放限流或配额耗尽且重置等待 `<= 24h`（`MAX_PARK_WAIT = 86_400s`）时由 Daemon 登记一次性 `quota-park` 定时唤醒（`depth = 0`，连续最多 8 次 `MAX_CONSECUTIVE_PARKS = 8`）并写入 `quota_parked` 事件；超过 24h 则直接失败。上下文超长（`ContextOverflow` / HTTP 413）触发三阶段恢复（模型摘要 → 全量折叠后摘要 → 紧急本地摘要），全部失败才结束回合。连接被拒绝（`ConnectionRefused`）与 `invalid_request_error` 等永久错误不重试；`x-should-retry: false` 跳过快速重试（429 直接记冷却并切换，408/425/5xx 视为永久失败）。等待期间取消立即生效 |
 | 用户或父会话取消 | 当前回合、待执行调用及所属后台进程 | 接着上次现场发新消息，查看已经发生的变更，或撤销文件修改；原因记入下一回合输入 |
 | 终端断开或服务退出 | 客户端订阅或本地过程 | Daemon 继续托管回合；若服务进程异常退出，下次恢复把未完结调用记为 `unknown` |
 
@@ -89,7 +89,7 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 | `web scrape / map / crawl / search` | 结构化抓取、同源站点地图、MCP 多页爬取与统一搜索结果（`ok`/`error`） | 宿主 HTTP / MCP（CRW/Firecrawl/Magpie） |
 | `handoff create \| show <ID>` | 回合内可选补充接口，经 Daemon 创建或只读查询不可变交接快照（独立接手方无需 Python，优先使用 CLI `praxis handoff show`、`praxis history around`、`praxis search`、`praxis artifacts read` 与内置技能 `praxis-handoff`） | Daemon SQLite `handoffs`（v22）与产物目录 |
 
-内部请求枚举还包含用于跨会话协作与组编排的 `session.list`、`session.status`、`session.events`、`session.send`、`session.ask`、`session.reply`、`session.control`、`session.cancel`、`session.watch`（支持 `source_id`、`prompt` 及 `job_exited`、`agent_report`、`result_published`）、`session.unwatch`、`session.watches` 与 `group.get`、`group.add`、`group.members`、`group.send`、`group.wait`、`group.cancel`，目标的 `goal.get`、`goal.set`、`goal.done`，Todo 的 `todo.get`、`todo.set`、`todo.update`，模式与计划审批的 `mode.get`、`plan.propose`，定时任务 `schedule.add`、`schedule.list`、`schedule.runs`、`schedule.remove`，持久作业 `jobs.start`、`jobs.list`、`jobs.get`、`jobs.read`、`jobs.stop`，命名产物与结果发布的 `artifacts.add`、`artifacts.list`、`artifacts.get`、`artifacts.read`、`publish`，报告/进度/通知/面板/文件提示/图片展示的 `report.submit`、`progress`、`notify`、`ui.table`、`ui.panel`、`ui.open_file`、`image.show`，以及只读检索 `history.search`（仅检索已提交的用户可见字段，不触发对端完成确认），语义见 [Agents](agents.md)、[Orchestration](orchestration.md)、[Daemon](daemon.md) 与 [Python 库](python.md)。`user.ask {questions}` 向用户提结构化问题（含 `type="form"` 表单字段校验：`text`、`number`、`select`）：Daemon 托管时打开 `kind="question"` 的待决定事项，在独立线程上等待回答，不阻塞同一执行的其他宿主请求；本地 foreground 回合返回 `denied`。`plan.propose` 用同一套问题机制提交计划：只在 plan 模式可用，三个选项为“批准并执行”“继续修改”“留在 plan”；选“批准并执行”时立即写入切回 build 的 `mode_changed` 并返回“已批准，开始执行”，同一回合继续执行，下一次执行按新 sandbox 策略重建解释器，其他选择返回用户选择与自由文本。
+内部请求枚举还包含用于跨会话协作与组编排的 `session.list`、`session.status`、`session.history`、`session.callOutput`、`session.events`、`session.send`、`session.ask`、`session.reply`、`session.inbox`、`session.delivery`、`session.control`、`session.cancel`、`session.watch`（支持 `source_id`、`prompt`、`inject` 及 `job_exited`、`agent_report`、`result_published`）、`session.unwatch`、`session.watches` 与 `group.get`、`group.add`、`group.members`、`group.send`、`group.wait`、`group.cancel`，目标的 `goal.get`、`goal.set`、`goal.done`、`goal.block`，Todo 的 `todo.get`、`todo.set`、`todo.update`，模式与计划审批的 `mode.get`、`plan.propose`，定时任务 `schedule.add`、`schedule.list`、`schedule.runs`、`schedule.remove`，持久作业 `jobs.start`、`jobs.list`、`jobs.get`、`jobs.read`、`jobs.stop`，命名产物与结果发布的 `artifacts.add`、`artifacts.list`、`artifacts.get`、`artifacts.read`、`publish`，报告/进度/通知/面板/文件提示/图片展示的 `report.submit`、`progress`、`notify`、`ui.table`、`ui.panel`、`ui.open_file`、`image.show`，能力探测与模型列表的 `capabilities`、`models.list`，以及只读检索 `history.search`（仅检索已提交的用户可见字段，不触发对端完成确认）与 `history.around`，语义见 [Agents](agents.md)、[Orchestration](orchestration.md)、[Daemon](daemon.md) 与 [Python 库](python.md)。`user.ask {questions}` 向用户提结构化问题（含 `type="form"` 表单字段校验：`text`、`number`、`select`）：Daemon 托管时打开 `kind="question"` 的待决定事项，在独立线程上等待回答，不阻塞同一执行的其他宿主请求；本地 foreground 回合返回 `denied`。`plan.propose` 用同一套问题机制提交计划：只在 plan 模式可用，三个选项为“批准并执行”“继续修改”“留在 plan”；选“批准并执行”时立即写入切回 build 的 `mode_changed` 并返回“已批准，开始执行”，同一回合继续执行，下一次执行按新 sandbox 策略重建解释器，其他选择返回用户选择与自由文本。
 
 面向模型的会话命令复用上述宿主路径：`session.control` 以 `session="self"` 定向自己的会话时由当前回合写入者直接更新保存的模型或推理强度（与用户 `/model`、`/effort` 同一配置路径），下一次模型请求前重配模型客户端；`models.list` 返回带价格、可用账户与当前标记的模型目录；`mode.set {mode}` 只允许进入 `plan`（写 `mode_changed`），离开仍需 `plan.propose` 批准；`session.name {name}` 走 `history::rename_session`；`session.reload` 重新读取配置、信任、入口快照与技能并更新保存的 sandbox，下一次模型请求和执行即采用；当前回合不会加载新的项目级 `mcp.json` 与钩子，它们在会话下一次从空闲开始回合时按项目配置重新加载（同一批排队回合沿用已加载的钩子，用户 `/reload` 立即生效）。`session.fork {prompt?, name?}` 通过 Daemon 的 `session/fork` 复制已提交历史（与 `/fork` 相同），可选命名并把 `prompt` 作为分叉的第一条消息启动回合；分叉仍是顶层会话；只有模型发起的分叉才另记父子关系（`session_forks`），供调用方用 `agent.*` 等待和控制，用户 `/fork` 不记。模型发起的分叉一律检查子会话不可嵌套；带 `prompt` 时再应用与 `agent.spawn` 相同的 `max_running`（运行中的模型分叉也计入）与 `max_wake_depth`，再经跨会话投递路径排队，第一条消息保留发送者与深度。`session.refine {global}`、`session.distill {goal}` 把对应 `TurnOp` 排入 Daemon 会话写者队列，在当前回合正常结束后按顺序运行；`auto.start` 在检查目标、sandbox 与预算后打开 `kind="auto"` 决定（受 `[decisions.auto]` 约束），仅用户接受后写 `goal_set`（如有覆盖）与 `auto_started`（`started_at` 在批准之后取，并为活动回合挂上时间预算截止计时器），有效 sandbox 按最新会话模式、sandbox 覆盖与保存配置计算，`auto.stop` 无需批准直接写 `auto_stopped`；`session.revert` 在当前回合内经 `kind="undo"` 决定（受 `[decisions.undo]` 约束）调用现有 `undo::undo`。这些需要人工决定的命令在 `exec --foreground` 下返回 `denied`。
 
@@ -113,9 +113,9 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 
 常驻解释器、`praxis host process start` 启动的后台进程、用户的 `!sh`、`!py`、目标检查命令和钩子（命令钩子与 Python 钩子）都在 sandbox 里运行，策略来自全局配置的 `[sandbox]`（见 [配置参考](../configuration.md)）与会话级覆盖。默认 `workspace-write`：程序可以读任何文件，只能写工作区、`/tmp`、`$TMPDIR` 和 `writable_roots`；不能联网，也不能新建 Unix socket。工作区是主仓库登记过的链接 worktree 时，公共目录同样可写，这样子会话能直接 `git commit`：git 目录须位于公共目录的 `worktrees/` 之下，且那里的记录指回本工作区的 `.git`。只凭工作区里的 `.git` 文件不算，模型写得动它。`read-only` 只保留 `/tmp` 和 `$TMPDIR` 可写。两种模式下，会话输出归档目录 `<state_dir>/artifacts` 都可写，因为程序的输出经这里落盘；状态目录的其余部分（会话历史、项目信任）不可写。
 
-有效权限（sandbox 模式加 `approval`）按以下顺序计算：plan 模式强制 `read-only` 并禁用越权（`approval = "never"`）；否则会话若通过 `ControlOp::SetPermissions` 设置了 `sandbox_changed` 事件就用它的 `mode` 与 `approval`；否则用配置里的 `[sandbox]`。会话级覆盖不改 `network` 与 `writable_roots`。策略变化后（配置 reload、plan 模式切换或会话设置变化），下一次执行重建解释器，结果带 `stateReset`。fork 复制 `sandbox_changed`，派生子会话继承父会话的设置。用户设置 sandbox 后，下一次模型请求末尾追加一条说明当前有效模式的 note。allow 为 `control` 的带 `origin` 远程渠道请求一律拒绝 `SetPermissions`，本地 `--remote` 客户端与终端一样可以设置；模型自身通过 `session.control` / `session/peerControl` 也无法修改任何会话的 sandbox。自主模式检查的是会话的有效 sandbox，有效模式为 `off` 时拒绝开启。
+有效权限（sandbox 模式加 `approval`）按以下顺序计算：plan 模式强制 `read-only` 并禁用越权（`approval = "never"`）；否则会话若通过 `ControlOp::SetPermissions` 设置了 `sandbox_changed` 事件就用它的 `mode` 与 `approval`，以及可选覆盖的 `network`、`gpu` 与 `writable_roots`（未传则沿用配置里的 `[sandbox]`）；否则全部使用配置里的 `[sandbox]`。策略变化后（配置 reload、plan 模式切换或会话设置变化），下一次执行重建解释器，结果带 `stateReset`。fork 复制 `sandbox_changed`，派生子会话继承父会话的设置。用户设置 sandbox 后，下一次模型请求末尾追加一条说明当前有效模式的 note。allow 为 `control` 的带 `origin` 远程渠道请求一律拒绝 `SetPermissions`，本地 `--remote` 客户端与终端一样可以设置；模型自身通过 `session.control` / `session/peerControl` 也无法修改任何会话的 sandbox。自主模式在有效 `sandbox = off` 时同样允许开启。
 
-宿主不在自身进程里施加限制，而是经隐藏子命令 `praxis sandbox [--mode M] [--network] [--writable PATH]... -- 程序` 启动解释器：子命令先限制自己，再 `exec` 目标程序，此后程序派生的所有子进程都继承同一限制。Linux 用 Landlock 限制写入（读取不受限），用 seccomp 让 `socket` 对 Unix socket 一律失败、对其他协议族在禁网时失败，并禁止 io_uring；`socketpair` 不受影响，宿主通道依赖它。macOS 调用 `/usr/bin/sandbox-exec`，Seatbelt 规则改编自 OpenAI Codex（Apache-2.0，见 `src/sandbox/*.sbpl`）。内核不支持 Landlock 时，解释器拒绝启动并提示可以把 `mode` 设为 `"off"`，不静默降级。这个子命令也可以直接在终端里用来检查策略，例如 `praxis sandbox -- sh -c 'touch ~/x'` 会失败。
+宿主不在自身进程里施加限制，而是经隐藏子命令 `praxis sandbox [--mode M] [--network] [--gpu] [--writable PATH]... -- 程序` 启动解释器：子命令先限制自己，再 `exec` 目标程序，此后程序派生的所有子进程都继承同一限制。Linux 用 Landlock 限制写入（读取不受限），用 seccomp 让 `socket` 对 Unix socket 一律失败、对其他协议族在禁网时失败，并禁止 io_uring；`socketpair` 不受影响，宿主通道依赖它。macOS 调用 `/usr/bin/sandbox-exec`，Seatbelt 规则改编自 OpenAI Codex（Apache-2.0，见 `src/sandbox/*.sbpl`）。内核不支持 Landlock 时，解释器拒绝启动并提示可以把 `mode` 设为 `"off"`，不静默降级。这个子命令也可以直接在终端里用来检查策略，例如 `praxis sandbox -- sh -c 'touch ~/x'` 会失败。
 
 禁止 Unix socket 是为了守住审批边界：程序若能连上 `daemon.sock`，就能自己调用 `decision/answer` 批准越权；连上 D-Bus 或 docker.sock 也能在 sandbox 外启动进程。因此 sandbox 内运行 `praxis exec`、`praxis sessions` 等连接 Daemon 的命令会失败，这是预期行为；需要跨会话协作时使用 `praxis host` 或 `praxis` 库，它们经宿主通道完成。
 
@@ -140,7 +140,7 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 | 写法 | 进程 |
 | --- | --- |
 | 命令钩子（`[[hooks]]`） | `[execution].shell -c COMMAND`，事件 JSON 在标准输入 |
-| Python 钩子（与事件同名的函数） | `before_execution`、`after_execution` 在一个新的会话 Python 解释器里运行，与模型程序共用同一套宿主连接，可用 `praxis`；`turn_end` 在独立的 `python3` 里运行，没有宿主连接 |
+| Python 钩子（与事件同名的函数） | `before_execution`、`after_execution` 在会话常驻的 `hook_kernels` Python 解释器里复用运行（首次调用惰性启动，每次事件使用独立的 `_ns` 字典并在结束后关闭其事件循环与恢复工作目录；超时、非零退出、执行错误或策略变化时丢弃重建），与模型程序共用同一套宿主连接，可用 `praxis`；`turn_end` 每次在独立的 `python3` 进程里运行，没有宿主连接 |
 
 | 时机 | 钩子的结论 | 会话的做法 |
 | --- | --- | --- |
@@ -159,6 +159,7 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 | --- | --- | --- | --- |
 | “做好后再构建 ARM 包” | `queue` | 继续 | 当前回合正常结束后，作为下一回合 |
 | “保留调试符号” | `steer` | 继续 | 当前回合下一次推理 |
+| 后台监控或外部脚本补充事实（`how = "inject"`） | `inject` | 若忙且可接收则内联；否则不唤醒 | 当前回合忙且处于可接收 steer 窗口时作为内联 `steer` 在下次请求前交付；否则持久化并暂存至 `injected` 缓冲且不开启新回合，待下一次回合启动时排在主用户消息前一同交付 |
 | “先停下” | `cancel` | 停止 | 保留现场，原有的排队消息留在收件箱 |
 | “停，先查重复打包” | `redirect` | 停止 | 暂停原有排队任务，立即以新方向开启下一回合 |
 
@@ -190,7 +191,7 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 
 用户通过 TUI 的 `/fold [seq]` 或 CLI 的 `praxis session <ID> fold`、模型通过 `praxis host session fold --through SEQ` 将指定序号及之前的工具结果换成紧凑引用；展开使用 `/unfold`、`praxis session <ID> unfold` 或 `praxis host session unfold`。折叠替换工作视图中的工具输出，第一次替换的位置也可能成为下一次前缀缓存失效的位置。`session context` 分开列出稳定前缀、对话和工具输出占用，并列出占用较大的结果及 `seq`，方便用户与模型据此选择折叠范围。用量统计来自正常请求，折叠本身没有模型调用。
 
-模型调用 `praxis.context.compact(instructions=None)`（或 `praxis host session compact [--instructions TEXT]`）时，程序运行中不能改写上下文，Core 只写入 `context_compact_requested`，在同一回合下一次模型请求前执行压缩：回合之前已结算的回合换成摘要，当前回合原样保留，`instructions` 附在交接请求末尾；同一边界前多次调用以最后一次为准。模型也可调用只读 `praxis.context.status()`（或 `praxis host session context-status`）查询窗口、估算/实测输入、自动阈值、剩余空间、配置最大输出、当前动态输出预算与上次压缩。此外，`[context].auto_compact` 按总上下文窗口计算主动压缩阈值 `context_window - max(round(context_window * auto_compact), min(16384, context_window / 4))`（默认 `0.1`，如 400K 窗口约 360K）；设为 `0` 时关闭主动阈值压缩，但 ContextOverflow 恢复仍有效。`reserve_output_tokens` 兼容既有配置，语义是单次请求最大输出上限；支持 `max_tokens` 的 API 按 `min(configured_max_output, max(4096, context_window - input - headroom))` 动态收缩输出（compact 摘要请求独立封顶 32K），不支持 `max_tokens` 的 API（如 Codex Responses）保持原请求形状。空回复不再触发半预算自动压缩，仅按连续空回复上限重试。每次模型请求动态附加短 `context_status`（不写历史、不进 compact 输入、不伪造 `measured_input`）。压缩事件 `reason` 区分 `threshold`、`model_request`、`context_overflow`、`manual`，TUI 按原因显示不同文案。
+模型调用 `praxis.context.compact(instructions=None)`（或 `praxis host session compact [--instructions TEXT]`）时，程序运行中不能改写上下文，Core 只写入 `context_compact_requested`，在同一回合下一次模型请求前执行压缩：回合之前已结算的回合换成摘要，当前回合原样保留，`instructions` 附在交接请求末尾；同一边界前多次调用以最后一次为准。模型也可调用只读 `praxis.context.status()`（或 `praxis host session context-status`）查询窗口、估算/实测输入、自动阈值、剩余空间、配置最大输出、当前动态输出预算与上次压缩。此外，`[context].auto_compact` 按总上下文窗口计算主动压缩阈值 `context_window - max(round(context_window * auto_compact), min(16384, context_window / 4))`（默认 `0.1`，如 400K 窗口约 360K）；设为 `0` 时关闭主动阈值压缩，但 ContextOverflow 恢复仍有效。触发主动阈值前优先参考实测输入估算：同一模型且上下文 `epoch` 未变时，取 `measured_input + delta`（上次上游实测输入 tokens 加上新增估算差值），并与纯估算值取较大者；达到阈值后，Core 先调用 `fold_older_unfolded_outputs` 尝试折叠更早回合及当前回合最近一次模型输出之前的未折叠工具输出，仅当折叠后仍高于阈值时才执行摘要压缩。遇到上游上下文超长（`ContextOverflow` / HTTP 413）时执行三阶段恢复：第 1 阶段直接调用模型生成摘要；第 2 阶段先折叠全部未折叠工具输出再尝试模型摘要；第 3 阶段执行紧急本地摘要并关闭本回合后续主动压缩。`reserve_output_tokens` 兼容既有配置，语义是单次请求最大输出上限；支持 `max_tokens` 的 API 按 `min(configured_max_output, max(4096, context_window - input - headroom))` 动态收缩输出（其中使用估算输入或 `delta > 0` 时额外扣除 5% 输入估算安全余量 `input / 20`，compact 摘要请求独立封顶 32K），不支持 `max_tokens` 的 API（如 Codex Responses）保持原请求形状。模型返回空回复且未超主动阈值时按连续 3 次空回复上限追加提示重试；若此时已超过 `auto_compact_threshold`，仍先调用 `compact_or_fold_on_overflow` 压缩上下文后再重试。每次模型请求动态附加短 `context_status`（不写历史、不进 compact 输入、不伪造 `measured_input`）。压缩事件 `reason` 区分 `threshold`、`model_request`、`context_overflow`、`manual`，TUI 按原因显示不同文案。
 
 显式 `compact` 使用当时可见的工作视图，把交接请求附到历史末尾，保留最近完整回合，不会改写原始历史。若压缩响应因输出上限被截断、意外发出工具调用或仅返回空白内容，Core 把原因写回输入让模型继续重写，直到产出可用摘要。交接摘要保留已折叠部分的来源范围；新检查点生效后，摘要覆盖区内的旧折叠边界随旧窗口结束，最近保留的完整回合按原文恢复。例如折叠到 20，压缩覆盖 1–10、保留 11–20 时，新视图中 1–10 由摘要表示，11–20 恢复原始结果；后续展开只作用于新窗口，早期原文仍可按 `seq` 查询。
 
@@ -198,7 +199,7 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 
 ## 模型、凭据与成本
 
-Responses、Chat Completions、OpenAI Codex Responses 与 Anthropic Messages 四类协议共用同一套会话语义，适配器负责转换协议与用量统计。用户消息带图片时，请求时按 `sha256` 从 `<state_dir>/blobs` 读出字节，依次转成 `input_image`（Responses 与 Codex，data URL）、`image_url`（Chat Completions，data URL）和 `image`（Anthropic，base64 source）；重放历史时每次请求都会带上这些图片，上下文估算每张图片按固定 1500 token 计。压缩请求里的图片只留 `[image #n · 宽×高 · 文件名]` 文本引用，摘要不含图片字节。模型由 `<provider>/<id>` 唯一标识，选择结果随会话保存，切换模型后仍可继续同一份工作。更新 provider 模型目录与更新运行时是两件独立的事；`praxis auth login --custom` 接入的自定义 provider 将 API key 存入 `auth.json`、endpoint 与模型条目存入 `models.json`，后续 `praxis models --refresh` 会从其 `/models` 端点重拉模型列表并保留手工设置的名称、上下文窗口与单价。
+Responses（`openai-responses`）、Chat Completions（`openai-completions`）、OpenAI Codex Responses（`openai-codex-responses`）、Anthropic Messages（`anthropic-messages`）、Google Generative AI（`google-generative-ai`）与 Google Interactions（`google-interactions`）六类协议共用同一套会话语义，适配器负责转换协议与用量统计。用户消息带图片时，请求时按 `sha256` 从 `<state_dir>/blobs` 读出字节，按协议转成对应的图片内容块（Responses 与 Codex 使用 data URL、Chat Completions 使用 `image_url`、Anthropic 与 Google 使用 base64/binary source）；重放历史时每次请求都会带上这些图片，上下文估算每张图片按固定 1500 token 计。压缩请求里的图片只留 `[image #n · 宽×高 · 文件名]` 文本引用，摘要不含图片字节。模型由 `<provider>/<id>` 唯一标识，选择结果随会话保存，切换模型后仍可继续同一份工作。更新 provider 模型目录与更新运行时是两件独立的事；`praxis auth login --custom` 接入的自定义 provider 将 API key 存入 `auth.json`、endpoint 与模型条目存入 `models.json`，后续 `praxis models --refresh` 会从其 `/models` 端点重拉模型列表并保留手工设置的名称、上下文窗口与单价。
 
 `/models` 端点通常只返回模型 `id`，没有上下文窗口和价格，导致上下文预算按 `128000` 默认值估算、费用显示为未知。为此目录在合并完内置目录、`catalog.cache` 与 `models.json` 之后，用 models.dev 与 LiteLLM 两份公开数据补齐仍然缺失的字段，已配置的值一律不动。名称按小写、去路由前缀、版本号 `.` 与 `-` 等同、去日期与 `:free` 等后缀逐层匹配，同名候选优先取模型厂商的原价。provider 的 `/models` 自己报告了上下文窗口时直接采用。公开数据由 daemon 在后台下载，结果写入状态目录的 `model-metadata.json`，超过 24 小时才更新；同一个后台循环也按期刷新内置目录，并每天同步一次自定义 provider 的模型列表。加载配置只读这个文件，因此离线和首次启动都不会阻塞，只是暂时没有补齐的数据；TUI 接入自定义 provider 时会先补下载，手动刷新也会重新下载。
 
@@ -222,7 +223,7 @@ G2 变更对比与冲突预览（`src/undo.rs`，服务于 `session/diff` 与 `s
 
 ### 会话事件种类
 
-会话历史库持续追加以下事件。`inbox_queued`、`inbox_dismissed`、`inbox_order`、`inbox_pause`、`group_changed`、`unattended_limit` 以及未绑定具体回合的 `question_answered` 使用固定 `turn_id = "inbox"`；折叠与展开使用 `context-fold`；固定与解除固定使用 `context-pin`；用户在回合外设置或清除目标使用 `goal`；自主模式起停使用 `auto`；撤销待决与结算使用 `undo`；空闲时用户直接修改的 Todo 使用 `todo`；用户在回合外切换模式使用 `mode`；用户在回合外设置 sandbox 使用 `sandbox`；notify-only scoped watch 通知使用 `watch`。其中 `LIFECYCLE` 定义的 33 种生命周期事件同时通过 `events/watch` 向看板和远程 Bridge 广播。
+会话历史库持续追加以下事件。`inbox_queued`、`inbox_dismissed`、`inbox_order`、`inbox_pause`、`group_changed`、`unattended_limit` 以及未绑定具体回合的 `question_answered` 使用固定 `turn_id = "inbox"`；折叠与展开使用 `context-fold`；固定与解除固定使用 `context-pin`；用户在回合外设置或清除目标使用 `goal`；自主模式起停使用 `auto`；撤销待决与结算使用 `undo`；空闲时用户直接修改的 Todo 使用 `todo`；用户在回合外切换模式使用 `mode`；用户在回合外设置 sandbox 使用 `sandbox`；notify-only scoped watch 通知使用 `watch`。其中 `LIFECYCLE` 定义的 34 种生命周期事件同时通过 `events/watch` 向看板和远程 Bridge 广播。
 
 用户修改 Todo、切换模式或设置 sandbox 时，会话空闲则直接写 `todo_updated`、`mode_changed` 或 `sandbox_changed`；回合进行中则作为内建 steer 条目进入收件箱，由运行中的回合在下一次模型请求前写入对应事件，并在输入末尾追加当前完整 Todo 列表、模式切换提示或有效 sandbox 说明的 note（不改写历史前缀，用户空闲修改后也会在下一次请求末尾追加同样 note）。`plan` 模式下 sandbox 强制为只读并禁用越权，plan 规则同样作为请求末尾的 note 注入而不放进系统提示。
 
@@ -248,19 +249,20 @@ G2 变更对比与冲突预览（`src/undo.rs`，服务于 `session/diff` 与 `s
 | `goal_set` | 生命周期 | `text`，用户设置时可选 `check`（模型调用不写检查命令） |
 | `goal_done` | 生命周期 | `summary` |
 | `goal_cleared` | 生命周期 | 无 |
+| `goal_blocked` | 生命周期 | `reason`，可选 `category`（`goal.block` 写入，停止 `/auto` 续跑并保持待用户或目标重置解除） |
 | `auto_started` | 生命周期 | `budget`（`turns`、可选 `time_ms` 与 `cost_usd`）、`started_at`（分叉时不复制） |
 | `auto_stopped` | 生命周期 | `reason`（分叉时不复制） |
 | `quota_parked` | 生命周期 | `resume_at`、`reason`、`schedule_id`、`park_count`（限流停放并登记一次性 `quota-park` 定时唤醒） |
 | `mode_changed` | 生命周期 | `mode`（`build` 或 `plan`） |
-| `sandbox_changed` | 生命周期 | `mode`（`workspace-write`、`read-only` 或 `off`）与 `approval`（`on-request` 或 `never`）；会话覆盖不改 `network`、`gpu` 与 `writable_roots`，plan 模式强制 `read-only` 与 `approval = never` |
+| `sandbox_changed` | 生命周期 | `mode`（`workspace-write`、`read-only` 或 `off`）、`approval`（`on-request` 或 `never`），可选 `network`、`gpu`、`writable_roots`；plan 模式强制 `read-only` 与 `approval = never` |
 | `process_started` | 生命周期 | `id`（产物编号）、`command`、`started_at`（Unix 毫秒时间戳）；`process.start` 启动后台进程时写入（分叉时不复制） |
 | `process_exited` | 生命周期 | `id`、`exitCode`（整数或 `null`）、`ended_at`（Unix 毫秒时间戳），可选 `unknown`（崩溃恢复补写为 `true`）；后台进程退出、被停止或回合结束清理时写入（分叉时不复制） |
 | `job_started` | 生命周期 | `id`、`name`、`command`、`cwd`、`pid`、`outputId`、`wake`、`started_at`；`jobs.start` 启动跨回合持久作业时写入（分叉时不复制） |
 | `job_exited` | 生命周期 | `id`、`name`、`state`（`succeeded`、`failed`、`stopped` 或 `interrupted`）、`exitCode`、`reason`、`stoppedBy`、`wake`、`wakeStatus`、`ended_at`（分叉时不复制） |
 | `session_notice` | 生命周期 | `text`、`level`（`info`/`warn`/`error`），程序通知含 `execution_id`、`created_at`；notify-only scoped watch 通知另含 `from`（`watch:<id>`）、`source_session`、`source_kind`、`source_turn`、`source_cursor`、`source_id` |
-| `result_published` | 生命周期 | `id`、`session_id`、`turn_id`、`title`、`text`、`artifacts`、`created_at`（同步写入 `published_results` 表） |
+| `result_published` | 生命周期 | `id`、`session_id`、`turn_id`、`title`、`text`、`artifacts`、`created_at`，可选结构化 `data`（同步写入 `published_results` 表） |
 | `ui_panel` | 生命周期 | `id`、`session_id`、`turn_id`、`key`、`title`、`body`、`actions`、`revision`、`updated_at`（`ui/panels` 按 `id` 聚合最新状态） |
-| `agent_report` | 生命周期 | `summary`、`validation`、`blockers`（`report.submit` 写入，供 `recap`、`search` 与自动完成通知摘要使用） |
+| `agent_report` | 生命周期 | `summary`、`validation`、`blockers`，可选结构化 `data`（`report.submit` 写入，供 `recap`、`search`、`agent/wait` 与自动完成通知摘要使用） |
 | `user_message` | 对话内容 | `role`、`content`，可选 `source_seq`、`origin`、`from`、`from_name`、`depth`、`kind`、`question_id`、`images`（`[{sha256, mime, width, height, name?}]`，图片内容在 `<state_dir>/blobs/<sha256>.<扩展名>`，同一内容只存一份） |
 | `tool_images` | 对话内容 | `images`（`image.show` 写入，引用格式同 `user_message`） |
 | `model_output` | 对话内容 | 模型输出项 JSON 数组 |
@@ -278,15 +280,15 @@ G2 变更对比与冲突预览（`src/undo.rs`，服务于 `session/diff` 与 `s
 | `artifact_added` | 产物视图 | `id`、`session_id`、`turn_id`、`name`、`mime`、`size`、`sha256`、`created_at` |
 | `ui_table` | 展示 | `id`、`session_id`、`turn_id`、`title`、`columns`、`rows`、`execution_id`、`created_at` |
 | `progress_updated` | 展示 | `key`、`label`、`current`、`total`、`execution_id`、`updated_at`（分叉时不复制） |
-| `model_retry` | 通知 | `attempt`、`max_attempts`、`delay_ms`、`retry_at`（Unix 毫秒，有延迟时写入）、`error`，可选 `failover` |
+| `model_retry` | 通知 | `attempt`、`max_attempts`、`delay_ms`、`retry_at`（Unix 毫秒，有延迟时写入）、`error`，可选 `failover`、`http1`（HTTP/2 降级为 HTTP/1.1 时为 `true`）；若已向订阅流输出过部分内容，Daemon 转发时附加 `rollback: true`、`text_bytes` 与 `reasoning_bytes` |
 | `todo_updated` | 工作视图 | `items`（每项 `id`、`text`、`status`，`status` 为 `pending`、`in_progress` 或 `done`；每次替换整个列表） |
 | `workspace_changed` | 撤销异常 | `turn_id`、`files`（每项 `path`、`status`：`added`、`deleted`、`modified` 或 `mode`，`added`、`removed` 行数，`binary`，`diff` 为带 3 行上下文的统一 diff 或 `null`，`truncated`）；回合结束、工作区快照完成且有文件变化时写入一条，没有变化不写。一条事件的 diff 文本总计最多 256 KB，超出的文件只留行数并置 `truncated`；二进制或非 UTF-8 文件置 `binary` 且无 diff |
 | `workspace_snapshot_unavailable` | 撤销异常 | `error` |
 | `hook_output` | 钩子 | `event`、`text`；回合结束时钩子的输出，或没有模型读取的钩子输出，只展示给用户 |
 
-### 状态库结构（v19）
+### 状态库结构（v23）
 
-`history::connect` 将 `history.db` 迁移至 `PRAGMA user_version = 19`。`migrations/012.sql`–`017.sql` 对应的表与列变更如下：
+`history::connect` 将 `history.db` 经 `migrations/001.sql`–`021.sql` 迁移至 `PRAGMA user_version = 23`，并在连接期幂等补齐运行期扩展列（如 `watches.inject`）。近期迁移 `migrations/012.sql`–`021.sql` 对应的表与列变更如下：
 
 | 版本 | 迁移文件 | 变更 |
 | --- | --- | --- |
@@ -296,8 +298,12 @@ G2 变更对比与冲突预览（`src/undo.rs`，服务于 `session/diff` 与 `s
 | 17 | `015.sql` | 新增 `schedule_runs` 表及 `schedule_runs_plan`、`schedule_runs_target` 索引，并在 `events` 上新增 `schedule_delivery`、`schedule_turn` 索引 |
 | 18 | `016.sql` | `sessions` 增加 `read_through`（迁移时回填为各会话 `MAX(seq)`；分叉与导入时初始化为新会话 `MAX(seq)`），未读统计排除 `compact-*` 回合 |
 | 19 | `017.sql` | 移除 `watches_pair` 唯一索引，`watches` 增加 `source_id`、`prompt`、`last_cursor`、`created_at`、`scoped` 与 `watches_target` 索引；不建 `watch_deliveries` 表，投递去重复用 `events` 中的 `inbox_queued`（`payload.from`）与 `session_notice`（`payload.from` + `payload.source_cursor`） |
+| 20 | `018.sql` | 新增热路径局部与复合索引：`events_session_kind_seq`、`events_model_usage`、`jobs_pending_wake`、`watches_scoped`、`watches_holder`、`questions_unresolved`、`sessions_parent`、`sessions_group`、`sessions_project`、`artifacts_id` |
+| 21 | `019.sql` | 新增 FTS5 虚拟表 `events_fts`（`tokenize='unicode61 remove_diacritics 2'`）与删除触发器 `events_fts_ad`，迁移时回填历史可检索事件 |
+| 22 | `020.sql` | 新增 `handoffs` 表及 `idx_handoffs_session_created` 索引，保存不可变交接快照 |
+| 23 | `021.sql` | `sessions` 新增 `backend`（默认 `'native'`）、`backend_profile` 与 `acp_session_id` 列；`history::connect` 另经 `ensure_watches_inject_column` 在运行期按需为 `watches` 幂等补齐 `inject` 列（`INTEGER NOT NULL DEFAULT 0`） |
 
-`src/history/recap.rs` 提供只读视图 `recap`（目标、Todo、各关键事件最新一条与最近活动时间）与 `compactions`（按 `seq < before` 取最近 `limit` 条 `context_compact`、`compact_failed`、`compact_skipped` 并按正序返回，`limit` 限 `1..=100`）；`src/history/search.rs` 在 `user_message`（`question`）、`turn_finished`（`answer`）、`agent_report`（`report`）、`turn_failed` 与 `execution_finished` 错误前 512 字符（`error`）上做大小写不敏感子串检索，排除 `compact-*`，且不触发对端完成确认。
+`src/history/recap.rs` 提供只读视图 `recap`（目标、Todo、各关键事件最新一条与最近活动时间）与 `compactions`（按 `seq < before` 取最近 `limit` 条 `context_compact`、`compact_failed`、`compact_skipped` 并按正序返回，`limit` 限 `1..=100`）；`src/history/search.rs` 基于 `events_fts`（`unicode61 remove_diacritics 2` + `tokenize_for_fts`）在 `user_message`（`question`）、`turn_finished`（`answer`）、`agent_report`（`report`）、`turn_failed` 与 `execution_finished` 错误前 512 字符（`error`）上做全文检索，支持多词/短语/`-exclude`/行内过滤、BM25 相关性排序（`relevance`）与时间倒序（`recent`）及命中片段高亮，排除 `compact-*`，且不触发对端完成确认。
 
 ### 标识约定
 

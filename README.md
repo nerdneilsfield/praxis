@@ -9,9 +9,9 @@ Praxis 是一个面向编程智能体的通用运行环境。它让模型能把�
 
 Praxis 用 Rust 编写，支持 Linux 与 macOS 的 `x86_64`、`aarch64` 架构，采用 [MIT License](LICENSE)。交互式 TUI、终端内快速对话 `praxis chat`、单轮命令 `praxis exec`、常驻 Daemon、编辑器 ACP 服务与内嵌 `praxis` Python 库共用同一套会话历史和执行核心，可在本地多标签页、看板以及经 SSH `--remote` 连接的远端终端之间接续同一项工作。
 
-模型拿到的系统提示很短，只说明两个常驻解释器（Bash 与 Python），并建议优先使用 code mode：用一段异步 Python 程序完成整个多步任务，并发、循环和后处理都写在程序里，只打印下一步决策需要的内容。`praxis` 库的各项能力不放在提示里，而是写成随二进制发布的内置技能（`praxis-python`、`praxis-agents`、`praxis-host`、`praxis-interpreters`、`praxis-charts`），模型按需读取；同名的全局或项目技能会覆盖内置技能。
+模型拿到的系统提示很短，只说明两个常驻解释器（Bash 与 Python），并建议优先使用 code mode：用一段异步 Python 程序完成整个多步任务，并发、循环和后处理都写在程序里，只打印下一步决策需要的内容。`praxis` 库的各项能力不放在提示里，而是写成随二进制发布的内置技能（`praxis-python`、`praxis-agents`、`praxis-host`、`praxis-interpreters`、`praxis-charts`、`praxis-handoff`、`web-search`、`praxis-workflow`、`praxis-acp`），模型按需读取；同名的全局或项目技能会覆盖内置技能。
 
-用户可以在同一个会话里按任务需要调整协作方式：通过 `praxis grill` 或 `/grill` 让模型先调研代码再发起结构化提问澄清方案，通过 `/plan` 进入只读的 `plan` 模式拟定分阶段的 Todo 步骤并等待批准后再切换到 `build` 模式执行，也可以在设置目标与检查命令后开启自主模式 `/auto`（模型看得到时间预算的截止时间，等待 CI、部署等外部进度时用 `praxis.sleep` 休息而不消耗 Token，有新消息立即醒来；`openai-codex` 还可用 `persistent` 推理强度）或由 `praxis schedule` 按日程唤醒会话。模型执行的命令、钩子和后台进程运行在 `[sandbox]` 隔离环境中；用 `read-only`、`default`、`auto`、`full-access` 四个权限预设（`/permissions` 或 `--permissions`）可以按会话调整隔离与审批方式，模型本人和远程渠道都不能改动它们。需要越出隔离时，模型通过 `escalate` 向用户申请单次放行。会话还可以借助内置 `web.fetch`、`web.scrape`、`web.map`、经 CRW/Firecrawl MCP 透传的 `web.crawl` 与统一 `web.search`（默认请求头 `User-Agent` 可通过 `[web].user_agent` 覆盖）、历史查询与子会话编排完成调研和修改，回答里的 vega-lite 与 mermaid `pie` / `xychart` 代码块会在 TUI 中画成图表。
+用户可以在同一个会话里按任务需要调整协作方式：通过 `praxis grill` 或 `/grill` 让模型先调研代码再发起结构化提问澄清方案，通过 `/plan` 进入只读的 `plan` 模式拟定分阶段的 Todo 步骤并等待批准后再切换到 `build` 模式执行，也可以在设置目标与检查命令后开启自主模式 `/auto`（模型看得到时间预算的截止时间，等待 CI、部署等外部进度时用 `praxis.sleep` 休息而不消耗 Token，有新消息立即醒来；`openai-codex` 还可用 `persistent` 推理强度）或由 `praxis schedule` 按日程唤醒会话。模型执行的命令、钩子和后台进程运行在 `[sandbox]` 隔离环境中；用 `read-only`、`default`、`auto`、`full-access` 四个权限预设（`/permissions` 或 `--permissions`）可以按会话调整隔离与审批方式；模型自身跨会话调用不能改动它们，具备 `control` 权限的远程渠道可通过 `control/apply` 调整。需要越出隔离时，模型通过 `escalate` 向用户申请单次放行。会话还可以借助内置 `web.fetch`、`web.scrape`、`web.map`、经 CRW/Firecrawl MCP 透传的 `web.crawl` 与统一 `web.search`（默认请求头 `User-Agent` 可通过 `[web].user_agent` 覆盖）、历史查询与子会话编排完成调研和修改，回答里的 vega-lite 与 mermaid `pie` / `xychart` 代码块会在 TUI 中画成图表。
 
 离开电脑之后，会话仍由 Daemon 持有：编辑器通过 `praxis acp`（模型、模式与推理强度作为会话配置项暴露给编辑器）接入同一个会话，[Paseo](https://paseo.sh) 经 [paseo-praxis](https://github.com/nerdneilsfield/paseo-praxis) 插件走同一条 ACP 通道；飞书通过独立的 Bridge 进程 [praxis-feishu](https://github.com/nerdneilsfield/praxis-feishu) 接入，只能操作本机已信任的项目；[magpie-praxis](https://github.com/nerdneilsfield/magpie-praxis) 则把 magpie 的模型、指令、MCP 服务与技能写进 Praxis 的全局配置。
 
@@ -139,7 +139,7 @@ praxis groups                                  # 查看当前会话组
 
 工具调用 `praxis.progress("处理", current=3, total=10)` 时，TUI 在状态栏原位显示「处理 3/10」。重连后恢复当前进度，模型重试按服务端截止时间倒计时。`praxis.notify("报告已生成", level="info")` 会在会话历史中留下一条通知，不触发新回合。`praxis exec` 将这些提示写到 stderr，使用 `--json` 时输出 `progress_updated`、`model_retry` 和 `session_notice` 事件。
 
-在 TUI 内可输入 `/login` 管理多账户或接入自定义 provider，用 `/plan`、`/todo`、`/goal`、`/auto`、`/schedule` 与 `/grill` 控制规划、目标与定时任务，用 `/permissions` 切换权限预设，用 `/trust` 查看或变更项目信任，用 `/jobs` 查看后台程序及已运行时间，用 `/models refresh` 刷新模型列表、上下文窗口与价格，按 `F1`（或在输入框为空时按 `?`）打开帮助，按 `Ctrl+E` 切换编辑框高度，按 `Ctrl+O` 在折叠、轻度展开和完全展开之间切换执行、思维链与每回合文件改动 diff 的详情，所有选择列表支持模糊搜索与 `PgUp` / `PgDn` 翻页，按 `Ctrl+V` 或 `/image <path>` 附上图片，按 `Ctrl+T` 浏览完整记录，按 `Ctrl+G` 打开多会话看板，按 `Ctrl+X` 再按 `n`/`w`/`1..9`/`h`/`l` 新建、关闭、切换标签页（`Ctrl+X e` 在外部编辑器里改草稿）。配置全局或项目 `[[hooks]]` 与 Python 钩子后，Praxis 会在执行前后与回合结束前自动运行检查；模型也可在沙盒内通过 `web.fetch` 抓取网页并在工作区内继续分析。完整命令与快捷键见 [CLI 与 TUI 手册](docs/cli-and-tui.md)。
+在 TUI 内可输入 `/login` 管理多账户或接入自定义 provider，用 `/plan`、`/todo`、`/goal`、`/auto`、`/schedule` 与 `/grill` 控制规划、目标与定时任务，用 `/permissions` 切换权限预设，用 `/trust` 查看或变更项目信任，用 `/jobs` 查看后台程序及已运行时间，用 `/models refresh` 刷新模型列表、上下文窗口与价格，按 `F1`（或在输入框为空时按 `?`）打开帮助，按 `Alt+E`（或 `Ctrl+X z`）切换编辑框高度，按 `Ctrl+O` 在精简（默认）、折叠、轻度展开和完全展开之间切换执行、思维链与每回合文件改动 diff 的详情，所有选择列表支持模糊搜索与 `PgUp` / `PgDn` 翻页，按 `Ctrl+V` 或 `/image <path>` 附上图片，按 `Ctrl+T` 浏览完整记录，按 `Ctrl+G` 打开多会话看板，按 `Ctrl+X` 再按 `n`/`w`/`1..9`/`h`/`l` 新建、关闭、切换标签页（`Ctrl+X e` 在外部编辑器里改草稿）。配置全局或项目 `[[hooks]]` 与 Python 钩子后，Praxis 会在执行前后与回合结束前自动运行检查；模型也可在沙盒内通过 `web.fetch` 抓取网页并在工作区内继续分析。完整命令与快捷键见 [CLI 与 TUI 手册](docs/cli-and-tui.md)。
 
 ## 配置优先级
 
@@ -147,7 +147,7 @@ praxis groups                                  # 查看当前会话组
 
 ## 文档导航
 
-- [设计哲学](docs/design/SPEC.md)：Praxis 的理念与取舍标准，以及 Core、CLI、TUI、Daemon、RPC、ACP、Python 库、Agents、Orchestration、Bridge 各篇规范的分工。
+- [设计哲学](docs/design/SPEC.md)：Praxis 的理念与取舍标准，以及 Core、CLI、TUI、Web、Daemon、RPC、ACP、Python 库、Agents、Orchestration、Bridge 各篇规范的分工。
 - [CLI 与 TUI 手册](docs/cli-and-tui.md)：Daemon 与 `--remote` 机制、完整子命令（含 `chat`、`grill`、`plan`、`todo`、`goal`、`auto`、`schedule`、`permissions`）、文件撤销、TUI 多标签页、看板、图表与快捷键。
 - [配置参考](docs/configuration.md)：优先级规则、`auth.json` 多账户与自定义 provider、目录同步缓存、`config.toml`（含 `[sandbox]` 与权限预设、`[goal]`、`[decisions]`、`[[hooks]]`）、`models.json` 与 `.praxis/project.toml`。
 - [工作区与扩展](docs/workspace.md)：项目信任与配置摘要、`AGENTS.md` / `AGENTS.local.md` 与记忆整理、内置与自定义技能、钩子、MCP 服务与 `praxis acp`。

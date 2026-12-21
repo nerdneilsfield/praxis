@@ -100,10 +100,11 @@ Praxis 是一个面向编程智能体的通用运行环境。它让模型能把�
 | 规范 | 负责的决定 |
 | --- | --- |
 | [Core](core.md) | 如何行动、观察、调整上下文并留下经验 |
-| [CLI](cli.md) | 脚本怎样明确表达操作、取得结果和继续工作 |
+| [CLI](cli.md) | 脚本怎样明确表达操作、取得结果和继续工作；包含基于 SSH 的瘦客户端 `praxis-remote`（含 `web`）及 `praxis mcp serve` |
 | [TUI](tui.md) | 人如何了解进度、改变方向和分配注意力 |
-| [Daemon](daemon.md) | 谁持有任务，怎样跨终端交付指令和恢复进度 |
+| [Daemon](daemon.md) | 谁持有任务，怎样跨终端交付指令、管理会话级 PTY 终端和恢复进度 |
 | [RPC](rpc.md) | 客户端怎样经 JSON-RPC 在本机或经 SSH 使用 Daemon |
+| [Web](web.md) | 嵌入式 Web 工作台、HTTP/WS 网关、配对与代理信任认证，以及 `praxis web` / `praxis-remote web` |
 | [ACP](acp.md) | 编辑器怎样经 Agent Client Protocol 接入同一批会话 |
 | [Python 库](python.md) | 模型的程序怎样直接调用运行时能力 |
 | [Agents](agents.md) | 模型怎样派生、等待和控制子智能体 |
