@@ -1807,6 +1807,19 @@ async fn events_watch_receives_lifecycle_and_unwatches() -> Result<()> {
         }
     }
 
+    while tokio::time::Instant::now() < deadline {
+        if client
+            .daemon_status()
+            .await?
+            .sessions
+            .iter()
+            .all(|s| !s.busy)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
     // Second turn gives compaction enough history to ask the model for a handoff.
     let second: TurnStartResult = client
         .request(
@@ -1847,6 +1860,19 @@ async fn events_watch_receives_lifecycle_and_unwatches() -> Result<()> {
         {
             break;
         }
+    }
+
+    while tokio::time::Instant::now() < deadline {
+        if client
+            .daemon_status()
+            .await?
+            .sessions
+            .iter()
+            .all(|s| !s.busy)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
     // Verify compact turns also emit `turn_finished` with report text and reach watchers.

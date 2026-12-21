@@ -451,6 +451,7 @@ pub(crate) fn build_file_appender(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    #[cfg(unix)]
     let dir_missing = !dir.exists();
     fs::create_dir_all(dir)?;
     #[cfg(unix)]
