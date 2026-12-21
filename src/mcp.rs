@@ -25,6 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::runtime::Runtime;
+use tracing::Instrument as _;
 
 const CANCEL_TIMEOUT: Duration = Duration::from_millis(100);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -166,6 +167,7 @@ impl Mcp {
             ));
             let result = self.request(
                 server,
+                None,
                 &entry.client,
                 wire_request,
                 cancellation,
@@ -173,6 +175,10 @@ impl Mcp {
                 server_timeout,
             )?;
             let ServerResult::ListToolsResult(result) = result else {
+                tracing::warn!(
+                    server = %server,
+                    "MCP server returned an unexpected tools/list result"
+                );
                 return Err("MCP server returned an unexpected tools/list result".into());
             };
             tools.extend(result.tools);
@@ -199,13 +205,21 @@ impl Mcp {
         let arguments: Map<String, Value> = match arguments {
             Value::Null => Map::new(),
             Value::Object(arguments) => arguments.clone(),
-            _ => return Err(format!("MCP tool {tool:?} arguments must be an object").into()),
+            _ => {
+                tracing::warn!(
+                    server = %server,
+                    tool = %tool,
+                    "MCP tool call arguments must be an object"
+                );
+                return Err(format!("MCP tool {tool:?} arguments must be an object").into());
+            }
         };
         let wire_request = ClientRequest::CallToolRequest(CallToolRequest::new(
             CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments),
         ));
         let result = self.request(
             server,
+            Some(tool),
             &entry.client,
             wire_request,
             cancellation,
@@ -213,14 +227,21 @@ impl Mcp {
             server_timeout,
         )?;
         let ServerResult::CallToolResult(result) = result else {
+            tracing::warn!(
+                server = %server,
+                tool = %tool,
+                "MCP server returned an unexpected tools/call result"
+            );
             return Err("MCP server returned an unexpected tools/call result".into());
         };
         Ok(serde_json::to_value(result)?)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn request(
         &self,
         server: &str,
+        tool: Option<&str>,
         client: &Arc<RunningService<RoleClient, ()>>,
         wire_request: ClientRequest,
         cancellation: &Cancellation,
@@ -234,30 +255,56 @@ impl Mcp {
             ),
             (Some(McpTransport::Stdio), _) | (None, None)
         );
-        let result = RUNTIME.block_on(request(
-            client.peer(),
-            wire_request,
-            cancellation,
-            deadline,
-            server_timeout,
-            notify_cancel,
-        ));
+        let span = tracing::Span::current();
+        let result = RUNTIME.block_on(
+            request(
+                client.peer(),
+                wire_request,
+                cancellation,
+                deadline,
+                server_timeout,
+                notify_cancel,
+            )
+            .instrument(span),
+        );
         match result {
             Ok(result) => Ok(result),
             Err(RequestError::Service(error)) => {
-                if matches!(
+                let transport_closed = matches!(
                     &error,
                     ServiceError::TransportClosed | ServiceError::TransportSend(_)
-                ) {
+                );
+                let err_str = error.to_string();
+                tracing::warn!(
+                    server = %server,
+                    tool = tool.unwrap_or(""),
+                    transport_closed,
+                    error = %crate::logging::redact_secrets(&err_str),
+                    "MCP request failed"
+                );
+                if transport_closed {
                     self.drop_server(server, client);
                 }
                 Err(Box::new(error))
             }
             Err(RequestError::Timeout(timeout)) => {
+                tracing::warn!(
+                    server = %server,
+                    tool = tool.unwrap_or(""),
+                    execute_timeout = timeout.execute,
+                    error = %timeout,
+                    "MCP request timed out"
+                );
                 self.drop_server(server, client);
                 Err(Box::new(timeout))
             }
             Err(RequestError::Cancelled { notified }) => {
+                tracing::debug!(
+                    server = %server,
+                    tool = tool.unwrap_or(""),
+                    notified,
+                    "MCP request cancelled"
+                );
                 if !notified {
                     self.drop_server(server, client);
                 }
@@ -320,11 +367,9 @@ impl Mcp {
         let workspace = self.workspace.clone();
         let execution = self.execution.clone();
         let env_references = self.env_references.clone();
-        let result = RUNTIME.block_on(cancellable(
-            cancellation,
-            deadline,
-            server_timeout,
-            async move {
+        let span = tracing::Span::current();
+        let result = RUNTIME.block_on(
+            cancellable(cancellation, deadline, server_timeout, async move {
                 let _guard = init_lock.lock().await;
                 if let Some(entry) = self.live_server(name) {
                     return Ok::<_, Box<dyn std::error::Error>>(entry);
@@ -356,12 +401,20 @@ impl Mcp {
                 let mut servers = self.servers.lock().unwrap();
                 servers.insert(name.to_owned(), Arc::clone(&entry));
                 Ok(entry)
-            },
-        ));
+            })
+            .instrument(span),
+        );
         match result {
             Ok(entry) => Ok(entry),
             Err(error) => {
-                tracing::warn!(server = %name, "MCP server connection failed: {error}");
+                let err_str = error.to_string();
+                let timed_out = error.downcast_ref::<Timeout>().is_some();
+                tracing::warn!(
+                    server = %name,
+                    timed_out,
+                    error = %crate::logging::redact_secrets(&err_str),
+                    "MCP server connection failed"
+                );
                 Err(error)
             }
         }

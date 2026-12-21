@@ -273,9 +273,17 @@ impl AcpSessionHandle {
     ) -> std::result::Result<Self, String> {
         let agent = spec.build_agent().map_err(|e| e.to_string())?;
         let profile = spec.profile.clone();
-        let profile_for_task = profile.clone();
+        let profile_arc: Arc<str> = Arc::from(profile.as_str());
         let workspace = spec.workspace.clone();
         let acp_mcp_servers = build_acp_mcp_servers(&spec.mcp_servers);
+
+        tracing::info!(
+            profile = %profile,
+            resume_session_id = ?resume_session_id,
+            mcp_servers = acp_mcp_servers.len(),
+            workspace = %workspace.display(),
+            "spawning external ACP agent"
+        );
 
         let (init_tx, init_rx) = oneshot::channel::<std::result::Result<InitResult, String>>();
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<AcpCommand>();
@@ -289,6 +297,9 @@ impl AcpSessionHandle {
         let active_tools: Arc<Mutex<HashMap<String, AcpToolEvent>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let alive = Arc::new(AtomicBool::new(true));
+        let closing_requested = Arc::new(AtomicBool::new(false));
+        let session_id_slot: Arc<Mutex<Option<String>>> =
+            Arc::new(Mutex::new(resume_session_id.clone()));
 
         let notif_active = Arc::clone(&active_tx);
         let notif_configs = Arc::clone(&config_options);
@@ -296,15 +307,25 @@ impl AcpSessionHandle {
         let notif_usage = Arc::clone(&last_usage);
         let notif_pending_mode = Arc::clone(&pending_mode);
         let notif_tools = Arc::clone(&active_tools);
+        let notif_profile = Arc::clone(&profile_arc);
+        let notif_session = Arc::clone(&session_id_slot);
         let perm_active = Arc::clone(&active_tx);
         let perm_tools = Arc::clone(&active_tools);
+        let perm_profile = Arc::clone(&profile_arc);
+        let perm_session = Arc::clone(&session_id_slot);
         let task_alive = Arc::clone(&alive);
+        let task_closing = Arc::clone(&closing_requested);
         let task_configs = Arc::clone(&config_options);
         let task_config_version = Arc::clone(&config_version);
         let task_usage = Arc::clone(&last_usage);
         let task_pending_mode = Arc::clone(&pending_mode);
         let task_tools = Arc::clone(&active_tools);
         let task_active = Arc::clone(&active_tx);
+        let task_profile = Arc::clone(&profile_arc);
+        let task_session = Arc::clone(&session_id_slot);
+        let exit_profile = Arc::clone(&profile_arc);
+        let exit_closing = Arc::clone(&closing_requested);
+        let exit_session = Arc::clone(&session_id_slot);
 
         let join = tokio::spawn(async move {
             let init_slot = Arc::new(Mutex::new(Some(init_tx)));
@@ -372,9 +393,29 @@ impl AcpSessionHandle {
                             _ => {}
                         }
                         if let Some(ev) = ev {
+                            let is_state_meta = matches!(
+                                ev,
+                                AcpEvent::ConfigOptions(_)
+                                    | AcpEvent::ModeChanged(_)
+                                    | AcpEvent::Usage { .. }
+                            );
                             let tx = notif_active.lock().ok().and_then(|g| g.clone());
                             if let Some(tx) = tx {
-                                let _ = tx.send(ev);
+                                if tx.send(ev).is_err() {
+                                    let sid = notif_session.lock().ok().and_then(|g| g.clone());
+                                    tracing::warn!(
+                                        profile = &*notif_profile,
+                                        session_id = ?sid,
+                                        "dropped ACP notification: turn event receiver closed"
+                                    );
+                                }
+                            } else if !is_state_meta {
+                                let sid = notif_session.lock().ok().and_then(|g| g.clone());
+                                tracing::debug!(
+                                    profile = &*notif_profile,
+                                    session_id = ?sid,
+                                    "dropped ACP notification with no active turn listener"
+                                );
                             }
                         }
                         Ok(())
@@ -386,7 +427,15 @@ impl AcpSessionHandle {
                                 responder: Responder<RequestPermissionResponse>,
                                 _cx| {
                         let tx = perm_active.lock().ok().and_then(|g| g.clone());
+                        let tool_call_id = (*request.tool_call.tool_call_id.0).to_owned();
                         let Some(tx) = tx else {
+                            let sid = perm_session.lock().ok().and_then(|g| g.clone());
+                            tracing::warn!(
+                                profile = &*perm_profile,
+                                session_id = ?sid,
+                                tool_call_id = %tool_call_id,
+                                "cancelled ACP permission request: no active turn listener"
+                            );
                             // Never auto-approve when no turn listener is active.
                             let _ = responder.respond(RequestPermissionResponse::new(
                                 RequestPermissionOutcome::Cancelled,
@@ -396,15 +445,24 @@ impl AcpSessionHandle {
                         let cached = perm_tools
                             .lock()
                             .ok()
-                            .and_then(|g| g.get(&*request.tool_call.tool_call_id.0).cloned());
+                            .and_then(|g| g.get(&tool_call_id).cloned());
                         let (reply_tx, reply_rx) = oneshot::channel();
                         let perm = build_permission_request(&request, cached.as_ref(), reply_tx);
                         if tx.send(AcpEvent::Permission(perm)).is_err() {
+                            let sid = perm_session.lock().ok().and_then(|g| g.clone());
+                            tracing::warn!(
+                                profile = &*perm_profile,
+                                session_id = ?sid,
+                                tool_call_id = %tool_call_id,
+                                "cancelled ACP permission request: turn event receiver closed"
+                            );
                             let _ = responder.respond(RequestPermissionResponse::new(
                                 RequestPermissionOutcome::Cancelled,
                             ));
                             return Ok(());
                         }
+                        let reply_profile = Arc::clone(&perm_profile);
+                        let reply_session = Arc::clone(&perm_session);
                         // Await human/client decision asynchronously without blocking the event loop.
                         tokio::spawn(async move {
                             let outcome = match reply_rx.await {
@@ -413,7 +471,26 @@ impl AcpSessionHandle {
                                         SelectedPermissionOutcome::new(option_id),
                                     )
                                 }
-                                _ => RequestPermissionOutcome::Cancelled,
+                                Ok(AcpPermissionReply::Cancelled) => {
+                                    let sid = reply_session.lock().ok().and_then(|g| g.clone());
+                                    tracing::debug!(
+                                        profile = &*reply_profile,
+                                        session_id = ?sid,
+                                        tool_call_id = %tool_call_id,
+                                        "ACP permission request cancelled by user"
+                                    );
+                                    RequestPermissionOutcome::Cancelled
+                                }
+                                Err(_) => {
+                                    let sid = reply_session.lock().ok().and_then(|g| g.clone());
+                                    tracing::warn!(
+                                        profile = &*reply_profile,
+                                        session_id = ?sid,
+                                        tool_call_id = %tool_call_id,
+                                        "ACP permission reply channel dropped; cancelling request"
+                                    );
+                                    RequestPermissionOutcome::Cancelled
+                                }
                             };
                             let _ = responder.respond(RequestPermissionResponse::new(outcome));
                         });
@@ -433,6 +510,12 @@ impl AcpSessionHandle {
                     let (acp_session_id, initial_options) = match resume_session_id {
                         Some(existing_id) => {
                             if !load_session {
+                                tracing::warn!(
+                                    profile = &*task_profile,
+                                    session_id = %existing_id,
+                                    agent_name = ?agent_name,
+                                    "ACP agent does not support session/load"
+                                );
                                 if let Some(tx) = inner_init.lock().ok().and_then(|mut g| g.take())
                                 {
                                     let _ = tx.send(Err(format!(
@@ -456,7 +539,8 @@ impl AcpSessionHandle {
                                 Ok(loaded) => loaded,
                                 Err(err) if should_retry_without_mcp(&acp_mcp_servers, &err) => {
                                     tracing::warn!(
-                                        profile = %profile_for_task,
+                                        profile = &*task_profile,
+                                        session_id = %existing_id,
                                         error = %format_acp_error(&err),
                                         "ACP session/load with mcpServers failed; retrying without mcpServers"
                                     );
@@ -482,6 +566,12 @@ impl AcpSessionHandle {
                                     {
                                         Ok(loaded) => loaded,
                                         Err(retry_err) => {
+                                            tracing::warn!(
+                                                profile = &*task_profile,
+                                                session_id = %existing_id,
+                                                error = %format_acp_error(&retry_err),
+                                                "ACP session/load retry without mcpServers failed"
+                                            );
                                             return Err(attach_mcp_retry_context(err, &retry_err));
                                         }
                                     }
@@ -506,7 +596,7 @@ impl AcpSessionHandle {
                                 Ok(created) => created,
                                 Err(err) if should_retry_without_mcp(&acp_mcp_servers, &err) => {
                                     tracing::warn!(
-                                        profile = %profile_for_task,
+                                        profile = &*task_profile,
                                         error = %format_acp_error(&err),
                                         "ACP session/new with mcpServers failed; retrying without mcpServers"
                                     );
@@ -517,6 +607,11 @@ impl AcpSessionHandle {
                                     {
                                         Ok(created) => created,
                                         Err(retry_err) => {
+                                            tracing::warn!(
+                                                profile = &*task_profile,
+                                                error = %format_acp_error(&retry_err),
+                                                "ACP session/new retry without mcpServers failed"
+                                            );
                                             return Err(attach_mcp_retry_context(err, &retry_err));
                                         }
                                     }
@@ -530,6 +625,18 @@ impl AcpSessionHandle {
                             (created.session_id, opts)
                         }
                     };
+
+                    if let Ok(mut guard) = task_session.lock() {
+                        *guard = Some((*acp_session_id.0).to_owned());
+                    }
+                    tracing::info!(
+                        profile = &*task_profile,
+                        session_id = %acp_session_id.0,
+                        agent_name = ?agent_name,
+                        load_session,
+                        supports_close,
+                        "external ACP agent initialized"
+                    );
 
                     if let Ok(mut guard) = task_configs.lock() {
                         let mut changed = false;
@@ -600,7 +707,25 @@ impl AcpSessionHandle {
                                                 let usage = extract_prompt_usage(&r);
                                                 Ok((AcpStopReason::from(r.stop_reason), usage))
                                             }
-                                            Ok(Err(_)) | Err(_) => {
+                                            Ok(Err(err)) => {
+                                                tracing::warn!(
+                                                    profile = &*task_profile,
+                                                    session_id = %acp_session_id.0,
+                                                    error = %format_acp_error(&err),
+                                                    "ACP prompt failed after cancel; dropping connection"
+                                                );
+                                                // Prompt never settled after cancel; drop the connection so the
+                                                // next turn cannot overlap with late frames from this prompt.
+                                                desynced = true;
+                                                Ok((AcpStopReason::Cancelled, None))
+                                            }
+                                            Err(_) => {
+                                                tracing::warn!(
+                                                    profile = &*task_profile,
+                                                    session_id = %acp_session_id.0,
+                                                    timeout_secs = CANCEL_SETTLE_TIMEOUT.as_secs(),
+                                                    "ACP cancel settle timed out; dropping connection"
+                                                );
                                                 // Prompt never settled after cancel; drop the connection so the
                                                 // next turn cannot overlap with late frames from this prompt.
                                                 desynced = true;
@@ -615,6 +740,14 @@ impl AcpSessionHandle {
                                 }
                                 if let Ok(mut guard) = task_tools.lock() {
                                     guard.clear();
+                                }
+                                if let Err(ref err) = result {
+                                    tracing::warn!(
+                                        profile = &*task_profile,
+                                        session_id = %acp_session_id.0,
+                                        error = %err,
+                                        "ACP prompt failed"
+                                    );
                                 }
                                 let failed = result.is_err();
                                 if failed || desynced {
@@ -695,15 +828,35 @@ impl AcpSessionHandle {
                                 }
                             }
                             AcpCommand::Close { done_tx } => {
+                                task_closing.store(true, Ordering::Release);
                                 if supports_close {
-                                    let _ = tokio::time::timeout(
+                                    match tokio::time::timeout(
                                         Duration::from_secs(1),
                                         cx.send_request(CloseSessionRequest::new(
                                             acp_session_id.clone(),
                                         ))
                                         .block_task(),
                                     )
-                                    .await;
+                                    .await
+                                    {
+                                        Ok(Ok(_)) => {}
+                                        Ok(Err(err)) => {
+                                            tracing::warn!(
+                                                profile = &*task_profile,
+                                                session_id = %acp_session_id.0,
+                                                error = %format_acp_error(&err),
+                                                "ACP session/close request failed"
+                                            );
+                                        }
+                                        Err(_) => {
+                                            tracing::warn!(
+                                                profile = &*task_profile,
+                                                session_id = %acp_session_id.0,
+                                                timeout_secs = 1,
+                                                "ACP session/close request timed out"
+                                            );
+                                        }
+                                    }
                                 }
                                 let _ = done_tx.send(());
                                 break;
@@ -715,9 +868,35 @@ impl AcpSessionHandle {
                 .await;
 
             task_alive.store(false, Ordering::Release);
+            let exit_sid = exit_session.lock().ok().and_then(|g| g.clone());
+            let clean_close = exit_closing.load(Ordering::Acquire);
             let reason = match outcome {
-                Ok(()) => "ACP agent process exited".to_owned(),
-                Err(err) => format!("ACP agent connection failed: {}", format_acp_error(&err)),
+                Ok(()) => {
+                    if clean_close {
+                        tracing::info!(
+                            profile = &*exit_profile,
+                            session_id = ?exit_sid,
+                            "external ACP agent exited"
+                        );
+                    } else {
+                        tracing::warn!(
+                            profile = &*exit_profile,
+                            session_id = ?exit_sid,
+                            "external ACP agent exited unexpectedly"
+                        );
+                    }
+                    "ACP agent process exited".to_owned()
+                }
+                Err(err) => {
+                    let msg = format_acp_error(&err);
+                    tracing::warn!(
+                        profile = &*exit_profile,
+                        session_id = ?exit_sid,
+                        error = %msg,
+                        "external ACP agent crashed or disconnected"
+                    );
+                    format!("ACP agent connection failed: {msg}")
+                }
             };
             if let Some(tx) = init_slot.lock().ok().and_then(|mut g| g.take()) {
                 let _ = tx.send(Err(reason.clone()));
@@ -733,6 +912,11 @@ impl AcpSessionHandle {
         let init_outcome = tokio::select! {
             res = init_rx => res.map_err(|_| "ACP agent process exited during initialization".to_owned()),
             _ = tokio::time::sleep(CONNECT_TIMEOUT) => {
+                tracing::warn!(
+                    profile = %profile,
+                    timeout_secs = CONNECT_TIMEOUT.as_secs(),
+                    "external ACP agent initialization timed out"
+                );
                 Err(format!("ACP agent profile `{profile}` timed out during initialization"))
             }
             _ = async {
@@ -740,16 +924,15 @@ impl AcpSessionHandle {
                     Some(token) => token.cancelled().await,
                     None => std::future::pending().await,
                 }
-            } => Err("turn cancelled".to_owned()),
+            } => {
+                tracing::info!(profile = %profile, "external ACP agent initialization cancelled");
+                Err("turn cancelled".to_owned())
+            }
         };
         let init = match init_outcome {
             Ok(Ok(init)) => init,
-            Ok(Err(err)) => {
-                abort_handle.abort();
-                alive.store(false, Ordering::Release);
-                return Err(err);
-            }
-            Err(err) => {
+            Ok(Err(err)) | Err(err) => {
+                tracing::warn!(profile = %profile, error = %err, "external ACP agent initialization failed");
                 abort_handle.abort();
                 alive.store(false, Ordering::Release);
                 return Err(err);
@@ -911,8 +1094,17 @@ impl AcpSessionHandle {
 
     pub async fn close(&self) {
         let (done_tx, done_rx) = oneshot::channel();
-        if self.cmd_tx.send(AcpCommand::Close { done_tx }).is_ok() {
-            let _ = tokio::time::timeout(Duration::from_secs(2), done_rx).await;
+        if self.cmd_tx.send(AcpCommand::Close { done_tx }).is_ok()
+            && tokio::time::timeout(Duration::from_secs(2), done_rx)
+                .await
+                .is_err()
+        {
+            tracing::warn!(
+                profile = %self.profile,
+                session_id = %self.acp_session_id,
+                timeout_secs = 2,
+                "timed out waiting for external ACP agent close"
+            );
         }
         self.abort_handle.abort();
         self.alive.store(false, Ordering::Release);

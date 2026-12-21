@@ -66,7 +66,13 @@ pub(super) async fn login(
     )
     .await?;
     if !status.is_success() || text(&body, "error").is_some() {
-        return Err(oauth_error(status, &body).into());
+        let msg = oauth_error(status, &body);
+        tracing::warn!(
+            provider,
+            error = %crate::logging::redact_secrets(&msg),
+            "minimax oauth device authorization failed"
+        );
+        return Err(msg.into());
     }
     let device: DeviceAuthorization = serde_json::from_value(body)?;
     let flow = DeviceFlow::parse(device, verifier.secret().clone())?;
@@ -76,8 +82,19 @@ pub(super) async fn login(
         flow.verification_uri, flow.user_code
     ));
 
-    let grant = poll_device_token(http, site, &flow).await?;
-    credential(grant, None)
+    let grant = poll_device_token(http, site, &flow)
+        .await
+        .inspect_err(|error| {
+            let err_str = error.to_string();
+            tracing::warn!(
+                provider,
+                error = %crate::logging::redact_secrets(&err_str),
+                "minimax oauth device token polling failed"
+            );
+        })?;
+    let cred = credential(grant, None)?;
+    tracing::info!(provider, "minimax oauth login succeeded");
+    Ok(cred)
 }
 
 pub(super) async fn refresh(
@@ -85,6 +102,7 @@ pub(super) async fn refresh(
     provider: &str,
     refresh: &str,
 ) -> Result<StoredCredential> {
+    tracing::debug!(provider, "requesting minimax oauth token refresh");
     let site = site(provider)?;
     let (status, body) = post_form(
         http,
@@ -97,9 +115,23 @@ pub(super) async fn refresh(
             ("audience", AUDIENCE),
         ],
     )
-    .await?;
+    .await
+    .inspect_err(|error| {
+        let err_str = error.to_string();
+        tracing::warn!(
+            provider,
+            error = %crate::logging::redact_secrets(&err_str),
+            "minimax oauth token refresh request failed"
+        );
+    })?;
     if !status.is_success() || text(&body, "error").is_some() {
-        return Err(oauth_error(status, &body).into());
+        let msg = oauth_error(status, &body);
+        tracing::warn!(
+            provider,
+            error = %crate::logging::redact_secrets(&msg),
+            "minimax oauth token refresh failed"
+        );
+        return Err(msg.into());
     }
     let grant = serde_json::from_value(body)?;
     credential(grant, Some(refresh))

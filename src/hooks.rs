@@ -181,14 +181,22 @@ fn scan_python_dirs(dirs: &[PathBuf]) -> (Vec<DirStamp>, Vec<(PathBuf, String)>)
             });
             continue;
         };
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            stamps.push(DirStamp {
-                dir: dir.clone(),
-                exists: true,
-                modified: None,
-                files: Vec::new(),
-            });
-            continue;
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) => {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    error = %error,
+                    "failed to read Python hooks directory"
+                );
+                stamps.push(DirStamp {
+                    dir: dir.clone(),
+                    exists: true,
+                    modified: None,
+                    files: Vec::new(),
+                });
+                continue;
+            }
         };
         let mut dir_files = Vec::new();
         for entry in entries.flatten() {
@@ -200,8 +208,15 @@ fn scan_python_dirs(dirs: &[PathBuf]) -> (Vec<DirStamp>, Vec<(PathBuf, String)>)
                     len: meta.as_ref().map_or(0, std::fs::Metadata::len),
                     path: path.clone(),
                 });
-                if let Ok(text) = std::fs::read_to_string(&path) {
-                    files.push((path, text));
+                match std::fs::read_to_string(&path) {
+                    Ok(text) => files.push((path, text)),
+                    Err(error) => {
+                        tracing::warn!(
+                            hook = %path.display(),
+                            error = %error,
+                            "failed to read Python hook file"
+                        );
+                    }
                 }
             }
         }
@@ -359,21 +374,37 @@ impl Output {
                     Verdict::Block(reason)
                 })
             }
-            Some(code) => Some(match text(&self.stderr).or_else(|| text(&self.stdout)) {
-                Some(detail) => Verdict::Note(format!(
-                    "Hook `{hook}` ({}) failed with exit code {code}:\n{detail}",
-                    event.as_str()
-                )),
-                None => Verdict::Note(format!(
-                    "Hook `{hook}` ({}) failed with exit code {code}.",
-                    event.as_str()
-                )),
-            }),
-            None => Some(Verdict::Note(format!(
-                "Hook `{hook}` ({}) did not end within {} seconds and was stopped.",
-                event.as_str(),
-                TIMEOUT.as_secs()
-            ))),
+            Some(code) => {
+                tracing::warn!(
+                    event = %event.as_str(),
+                    hook = %hook,
+                    exit_code = code,
+                    "hook exited with non-zero status"
+                );
+                Some(match text(&self.stderr).or_else(|| text(&self.stdout)) {
+                    Some(detail) => Verdict::Note(format!(
+                        "Hook `{hook}` ({}) failed with exit code {code}:\n{detail}",
+                        event.as_str()
+                    )),
+                    None => Verdict::Note(format!(
+                        "Hook `{hook}` ({}) failed with exit code {code}.",
+                        event.as_str()
+                    )),
+                })
+            }
+            None => {
+                tracing::warn!(
+                    event = %event.as_str(),
+                    hook = %hook,
+                    timeout_secs = TIMEOUT.as_secs(),
+                    "hook timed out or was stopped"
+                );
+                Some(Verdict::Note(format!(
+                    "Hook `{hook}` ({}) did not end within {} seconds and was stopped.",
+                    event.as_str(),
+                    TIMEOUT.as_secs()
+                )))
+            }
         }
     }
 }
@@ -397,7 +428,15 @@ pub(crate) fn run_command(
         .and_then(|process| run(process, &payload.to_string(), cancellation, limit, TIMEOUT))
     {
         Ok(output) => output.verdict(event, hook),
-        Err(error) => failed(error.to_string()),
+        Err(error) => {
+            tracing::warn!(
+                event = %event.as_str(),
+                hook = %hook,
+                error = %error,
+                "command hook execution failed"
+            );
+            failed(error.to_string())
+        }
     }
 }
 
@@ -437,11 +476,24 @@ pub(crate) fn python_verdicts(
     result: &Path,
 ) -> Vec<Verdict> {
     let entries: std::result::Result<Vec<Entry>, String> = if stopped {
+        tracing::warn!(
+            event = %event.as_str(),
+            timeout_secs = TIMEOUT.as_secs(),
+            "Python hooks timed out or were stopped"
+        );
         Err("they did not end in time and were stopped".into())
     } else {
         std::fs::read_to_string(result)
             .map_err(|error| error.to_string())
             .and_then(|text| serde_json::from_str(&text).map_err(|error| error.to_string()))
+            .inspect_err(|error| {
+                tracing::warn!(
+                    event = %event.as_str(),
+                    result = %result.display(),
+                    error = %error,
+                    "failed to read or parse Python hook result"
+                );
+            })
     };
     let mut verdicts = Vec::new();
     match entries {
@@ -462,11 +514,19 @@ pub(crate) fn python_verdicts(
                 };
                 let Entry { value, error, .. } = entry;
                 match (error, value) {
-                    (Some(error), _) => verdicts.push(Verdict::Note(format!(
-                        "Hook `{file}` ({}) raised:\n{}",
-                        event.as_str(),
-                        error.trim_end()
-                    ))),
+                    (Some(error), _) => {
+                        tracing::warn!(
+                            event = %event.as_str(),
+                            hook = %file,
+                            error = %error.trim_end(),
+                            "Python hook raised error"
+                        );
+                        verdicts.push(Verdict::Note(format!(
+                            "Hook `{file}` ({}) raised:\n{}",
+                            event.as_str(),
+                            error.trim_end()
+                        )));
+                    }
                     (None, Value::String(text)) => verdicts.push(said(&text)),
                     // `{"block": reason}` stops what was about to happen. After
                     // an execution it is feedback.
@@ -481,10 +541,17 @@ pub(crate) fn python_verdicts(
                         }
                     }
                     (None, Value::Null) => {}
-                    (None, value) => verdicts.push(Verdict::Note(format!(
-                        "Hook `{file}` ({}) returned {value}, expected a string or {{\"block\": reason}}.",
-                        event.as_str()
-                    ))),
+                    (None, value) => {
+                        tracing::warn!(
+                            event = %event.as_str(),
+                            hook = %file,
+                            "Python hook returned unexpected value type"
+                        );
+                        verdicts.push(Verdict::Note(format!(
+                            "Hook `{file}` ({}) returned {value}, expected a string or {{\"block\": reason}}.",
+                            event.as_str()
+                        )));
+                    }
                 }
             }
         }

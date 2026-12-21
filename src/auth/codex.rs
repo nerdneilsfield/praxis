@@ -63,11 +63,28 @@ pub(super) async fn login(
         }
     })
     .await
-    .map_err(|_| "Callback error: timed out waiting for browser callback (120s)".to_owned())??;
+    .map_err(|_| {
+        tracing::warn!(provider = "openai-codex", "codex oauth login timed out");
+        "Callback error: timed out waiting for browser callback (120s)".to_owned()
+    })?
+    .inspect_err(|error| {
+        tracing::warn!(
+            provider = "openai-codex",
+            error = %crate::logging::redact_secrets(error),
+            "codex oauth callback failed"
+        );
+    })?;
     if state != csrf.secret().as_str() {
+        tracing::warn!(provider = "openai-codex", "codex oauth state mismatch");
         return Err("State mismatch (possible CSRF): received unexpected state value".into());
     }
-    exchange_code(http, TOKEN_URL, &redirect_uri, &code, verifier).await
+    let cred = exchange_code(http, TOKEN_URL, &redirect_uri, &code, verifier).await?;
+    tracing::info!(
+        provider = "openai-codex",
+        account_id = ?cred.account_id,
+        "codex oauth login succeeded"
+    );
+    Ok(cred)
 }
 
 pub(super) async fn refresh(
@@ -91,7 +108,15 @@ async fn exchange_code(
         .exchange_code(AuthorizationCode::new(code.to_owned()))
         .set_pkce_verifier(verifier)
         .request_async(http)
-        .await?;
+        .await
+        .inspect_err(|error| {
+            let err_str = error.to_string();
+            tracing::warn!(
+                provider = "openai-codex",
+                error = %crate::logging::redact_secrets(&err_str),
+                "codex oauth code exchange failed"
+            );
+        })?;
     credential(&token, None)
 }
 
@@ -100,12 +125,24 @@ async fn refresh_at(
     token_url: &str,
     refresh_token: &str,
 ) -> Result<StoredCredential> {
+    tracing::debug!(
+        provider = "openai-codex",
+        "requesting codex oauth token refresh"
+    );
     let client = BasicClient::new(ClientId::new(CLIENT_ID.to_owned()))
         .set_token_uri(TokenUrl::new(token_url.to_owned())?);
     let token = client
         .exchange_refresh_token(&oauth2::RefreshToken::new(refresh_token.to_owned()))
         .request_async(http)
-        .await?;
+        .await
+        .inspect_err(|error| {
+            let err_str = error.to_string();
+            tracing::warn!(
+                provider = "openai-codex",
+                error = %crate::logging::redact_secrets(&err_str),
+                "codex oauth token refresh request failed"
+            );
+        })?;
     credential(&token, Some(refresh_token))
 }
 

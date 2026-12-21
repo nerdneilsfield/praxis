@@ -217,6 +217,7 @@ impl Interrupt {
             for _ in signals.forever() {
                 let mut state = shared.0.lock().unwrap();
                 if state.0 {
+                    crate::logging::shutdown();
                     std::process::exit(130);
                 }
                 state.0 = true;
@@ -239,6 +240,7 @@ impl Interrupt {
             while rt.block_on(tokio::signal::ctrl_c()).is_ok() {
                 let mut state = shared.0.lock().unwrap();
                 if state.0 {
+                    crate::logging::shutdown();
                     std::process::exit(130);
                 }
                 state.0 = true;

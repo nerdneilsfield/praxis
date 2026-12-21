@@ -92,6 +92,10 @@ fn internal(error: impl Display) -> agent_client_protocol::Error {
 
 /// Serve one editor on stdin and stdout until it closes the connection.
 pub fn run(target: RpcTarget, opts: Options) -> Result<()> {
+    tracing::info!(
+        remote = target.is_remote(),
+        "starting praxis ACP stdio server"
+    );
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -118,6 +122,10 @@ pub fn run(target: RpcTarget, opts: Options) -> Result<()> {
                 async move |request: InitializeRequest,
                             responder: Responder<InitializeResponse>,
                             _cx| {
+                    tracing::info!(
+                        protocol_version = ?request.protocol_version,
+                        "ACP server initialized"
+                    );
                     responder.respond(
                         InitializeResponse::new(request.protocol_version)
                             .agent_capabilities(
@@ -144,7 +152,11 @@ pub fn run(target: RpcTarget, opts: Options) -> Result<()> {
                             _cx| {
                     let state = Arc::clone(&new);
                     tokio::spawn(async move {
-                        let _ = responder.respond_with_result(new_session(&state, request).await);
+                        let res = new_session(&state, request).await;
+                        if let Err(ref err) = res {
+                            tracing::warn!(error = %err, "ACP new_session failed");
+                        }
+                        let _ = responder.respond_with_result(res);
                     });
                     Ok(())
                 },
@@ -156,8 +168,12 @@ pub fn run(target: RpcTarget, opts: Options) -> Result<()> {
                             cx: ConnectionTo<Client>| {
                     let state = Arc::clone(&load);
                     tokio::spawn(async move {
-                        let _ =
-                            responder.respond_with_result(load_session(&state, &cx, request).await);
+                        let session_id = (*request.session_id.0).to_owned();
+                        let res = load_session(&state, &cx, request).await;
+                        if let Err(ref err) = res {
+                            tracing::warn!(session_id = %session_id, error = %err, "ACP load_session failed");
+                        }
+                        let _ = responder.respond_with_result(res);
                     });
                     Ok(())
                 },
@@ -169,11 +185,14 @@ pub fn run(target: RpcTarget, opts: Options) -> Result<()> {
                             cx: ConnectionTo<Client>| {
                     let state = Arc::clone(&prompt);
                     tokio::spawn(async move {
-                        let _ = responder.respond_with_result(
-                            prompt_turn(&state, &cx, request)
-                                .await
-                                .map(PromptResponse::new),
-                        );
+                        let session_id = (*request.session_id.0).to_owned();
+                        let res = prompt_turn(&state, &cx, request)
+                            .await
+                            .map(PromptResponse::new);
+                        if let Err(ref err) = res {
+                            tracing::warn!(session_id = %session_id, error = %err, "ACP prompt_turn failed");
+                        }
+                        let _ = responder.respond_with_result(res);
                     });
                     Ok(())
                 },
@@ -185,8 +204,18 @@ pub fn run(target: RpcTarget, opts: Options) -> Result<()> {
                             _cx| {
                     let state = Arc::clone(&set);
                     tokio::spawn(async move {
-                        let _ =
-                            responder.respond_with_result(set_config_option(&state, request).await);
+                        let session_id = (*request.session_id.0).to_owned();
+                        let config_id = (*request.config_id.0).to_owned();
+                        let res = set_config_option(&state, request).await;
+                        if let Err(ref err) = res {
+                            tracing::warn!(
+                                session_id = %session_id,
+                                config_id = %config_id,
+                                error = %err,
+                                "ACP set_config_option failed"
+                            );
+                        }
+                        let _ = responder.respond_with_result(res);
                     });
                     Ok(())
                 },
@@ -198,7 +227,12 @@ pub fn run(target: RpcTarget, opts: Options) -> Result<()> {
                             _cx| {
                     let state = Arc::clone(&close);
                     tokio::spawn(async move {
-                        let _ = responder.respond_with_result(close_session(&state, request).await);
+                        let session_id = (*request.session_id.0).to_owned();
+                        let res = close_session(&state, request).await;
+                        if let Err(ref err) = res {
+                            tracing::warn!(session_id = %session_id, error = %err, "ACP close_session failed");
+                        }
+                        let _ = responder.respond_with_result(res);
                     });
                     Ok(())
                 },
@@ -214,6 +248,10 @@ pub fn run(target: RpcTarget, opts: Options) -> Result<()> {
             .connect_to(Stdio::new()),
     );
     runtime.shutdown_timeout(Duration::from_millis(500));
+    match &outcome {
+        Ok(()) => tracing::info!("ACP stdio server stopped"),
+        Err(err) => tracing::warn!(error = %err, "ACP stdio server exited with error"),
+    }
     outcome?;
     Ok(())
 }
@@ -242,7 +280,10 @@ async fn rpc(state: &State) -> AcpResult<Arc<RpcClient>> {
             .target
             .connect_required(true, "praxis-acp")
             .await
-            .map_err(internal)?,
+            .map_err(|err| {
+                tracing::warn!(error = %err, "ACP failed to connect to daemon");
+                internal(err)
+            })?,
     );
     if state.target.is_remote() && !state.warned.swap(true, Ordering::Relaxed) {
         warn_remote_mismatch(&client);
@@ -285,6 +326,7 @@ async fn new_session(state: &State, request: NewSessionRequest) -> AcpResult<New
         .map_err(|e| internal(rpc_error(e)))?;
     let id = created.session_id;
     let options = config_options(state, &client, &id, &live.workspace).await?;
+    tracing::info!(session_id = %id, workspace = %live.workspace, "ACP session created");
     state.sessions.lock().unwrap().insert(id.clone(), live);
     Ok(NewSessionResponse::new(id).config_options(options))
 }
@@ -449,8 +491,12 @@ async fn load_session(
         .subscribe_session(&*id.0, 0)
         .await
         .map_err(|e| internal(rpc_error(e)))?;
+    let mut caught_up = false;
     while let Some(item) = sub.next().await {
-        match item.map_err(internal)? {
+        match item.map_err(|err| {
+            tracing::warn!(session_id = %id.0, error = %err, "ACP load_session subscription protocol error");
+            internal(err)
+        })? {
             SessionNotification::Event { kind, payload, .. } => {
                 for update in updates(&kind, &payload, &mut titles, true) {
                     notify(cx, &id, update)?;
@@ -458,11 +504,18 @@ async fn load_session(
             }
             SessionNotification::State {
                 caught_up: true, ..
-            } => break,
+            } => {
+                caught_up = true;
+                break;
+            }
             _ => {}
         }
     }
+    if !caught_up {
+        tracing::warn!(session_id = %id.0, "ACP load_session subscription stream ended before caught_up");
+    }
     let options = config_options(state, &client, &id.0, &live.workspace).await?;
+    tracing::info!(session_id = %id.0, workspace = %live.workspace, "ACP session loaded");
     state
         .sessions
         .lock()
@@ -510,16 +563,24 @@ async fn prompt_turn(
         .subscribe_session(&*id.0, show["last_seq"].as_i64().unwrap_or_default())
         .await
         .map_err(|e| internal(rpc_error(e)))?;
+    let mut caught_up = false;
     while let Some(item) = sub.next().await {
         if matches!(
-            item.map_err(internal)?,
+            item.map_err(|err| {
+                tracing::warn!(session_id = %id.0, error = %err, "ACP subscription protocol error before turn/start");
+                internal(err)
+            })?,
             SessionNotification::State {
                 caught_up: true,
                 ..
             }
         ) {
+            caught_up = true;
             break;
         }
+    }
+    if !caught_up {
+        tracing::warn!(session_id = %id.0, "ACP subscription stream dropped before caught_up");
     }
     let started: TurnStartResult = client
         .request(
@@ -563,7 +624,10 @@ async fn follow_turn(
     let mut titles = HashMap::new();
     let mut confirms = 0;
     while let Some(item) = sub.next().await {
-        let notif = item.map_err(internal)?;
+        let notif = item.map_err(|err| {
+            tracing::warn!(session_id = %id.0, turn_id = %turn_id, error = %err, "ACP daemon subscription protocol error");
+            internal(err)
+        })?;
         match notif {
             SessionNotification::Delta {
                 turn_id: Some(t),
@@ -673,6 +737,11 @@ async fn follow_turn(
             _ => {}
         }
     }
+    tracing::warn!(
+        session_id = %id.0,
+        turn_id = %turn_id,
+        "daemon subscription stream dropped before ACP turn ended"
+    );
     Err(internal(
         "the daemon closed the connection before the turn ended",
     ))
@@ -720,11 +789,29 @@ async fn confirm(
             PermissionOption::new("reject", "Reject", PermissionOptionKind::RejectOnce),
         ],
     );
-    let accepted = matches!(
-        cx.send_request(request).block_task().await,
-        Ok(reply) if matches!(&reply.outcome,
-            RequestPermissionOutcome::Selected(selected) if &*selected.option_id.0 == "allow")
-    );
+    let accepted = match cx.send_request(request).block_task().await {
+        Ok(reply) => match &reply.outcome {
+            RequestPermissionOutcome::Selected(selected) => {
+                let allowed = &*selected.option_id.0 == "allow";
+                if !allowed {
+                    tracing::debug!(session_id = %id.0, call_id = %call_id, option_id = %selected.option_id.0, "ACP permission request rejected by client");
+                }
+                allowed
+            }
+            RequestPermissionOutcome::Cancelled => {
+                tracing::warn!(session_id = %id.0, call_id = %call_id, "ACP permission request cancelled by client");
+                false
+            }
+            _ => {
+                tracing::warn!(session_id = %id.0, call_id = %call_id, "ACP permission request returned unhandled outcome; treating as rejected");
+                false
+            }
+        },
+        Err(err) => {
+            tracing::warn!(session_id = %id.0, call_id = %call_id, error = %err, "ACP permission request failed; treating as rejected");
+            false
+        }
+    };
     let status = if accepted {
         ToolCallStatus::Completed
     } else {
@@ -766,6 +853,7 @@ async fn close_session(
         )
         .await
         .map_err(|e| internal(rpc_error(e)))?;
+    tracing::info!(session_id = %request.session_id.0, "ACP session closed");
     Ok(CloseSessionResponse::new())
 }
 
@@ -782,8 +870,12 @@ fn cancel_in_background(state: &Arc<State>, id: &SessionId, turn: String) {
     let state = Arc::clone(state);
     let session = (*id.0).to_owned();
     tokio::spawn(async move {
-        let Ok(client) = rpc(&state).await else {
-            return;
+        let client = match rpc(&state).await {
+            Ok(client) => client,
+            Err(err) => {
+                tracing::warn!(session_id = %session, turn_id = %turn, error = %err, "ACP cancel failed to connect to daemon");
+                return;
+            }
         };
         if let Err(error) = client
             .request::<_, TurnCancelResult>(
@@ -803,6 +895,9 @@ fn cancel_in_background(state: &Arc<State>, id: &SessionId, turn: String) {
 
 fn notify(cx: &ConnectionTo<Client>, id: &SessionId, update: SessionUpdate) -> AcpResult<()> {
     cx.send_notification(AcpSessionNotification::new(id.clone(), update))
+        .inspect_err(|err| {
+            tracing::warn!(session_id = %id.0, error = %err, "failed to send ACP notification to client");
+        })
 }
 
 /// Text blocks are joined as they are. A link or an attached resource starts

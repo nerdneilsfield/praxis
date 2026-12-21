@@ -1541,8 +1541,9 @@ class plan:
 
 
 async def capabilities():
-    """只读查询当前工作区、有效权限、模型和上下文窗口，不启动作业或连接 MCP。
+    """查询当前工作区、有效权限、模型、上下文窗口与各项能力可用性。
 
+    回合内调用可能探测已启用的 MCP 服务；不会启动作业。
     info = await praxis.capabilities()
     for item in info["capabilities"]:
         print(item["name"], item["available"], item["reason"], item["help"])
@@ -1858,7 +1859,7 @@ class handoff:
     @staticmethod
     async def read(handoff_id: str, *, session: str | None = None) -> Handoff:
         """按 handoff_id 只读查询不可变交接快照，返回 Handoff。需要 Daemon。"""
-        row = await _call("handoff.read", handoff_id=handoff_id, session=session)
+        row = await _call("handoff.read", handoff_id=handoff_id, session_id=session)
         return _handoff_from(row)
 
 

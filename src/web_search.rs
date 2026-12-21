@@ -82,6 +82,27 @@ impl CapabilityCache {
     }
 
     pub fn set(&self, key: RouteKey, capability: SearchCapability) {
+        match &capability {
+            SearchCapability::Unsupported { reason } => {
+                tracing::warn!(
+                    provider = %key.provider,
+                    api = %key.api,
+                    endpoint = %crate::logging::redact_secrets(&key.endpoint),
+                    reason = %crate::logging::redact_secrets(reason),
+                    "web_search route marked unsupported"
+                );
+            }
+            SearchCapability::Unknown => {}
+            _ => {
+                tracing::debug!(
+                    provider = %key.provider,
+                    api = %key.api,
+                    endpoint = %crate::logging::redact_secrets(&key.endpoint),
+                    capability = ?capability,
+                    "web_search capability cached"
+                );
+            }
+        }
         self.entries.lock().unwrap().insert(key, capability);
     }
 
@@ -550,6 +571,9 @@ pub fn parse_search_results(
             citations: vec![citation],
         });
     }
+    if results.is_empty() {
+        tracing::debug!(backend = %backend, "web_search response parsed 0 valid http(s) results");
+    }
     (results, citations)
 }
 
@@ -572,45 +596,102 @@ pub fn select_backend(
         WebMode::Hosted => match cached {
             SearchCapability::Hosted { .. } => cached.clone(),
             SearchCapability::Unknown => SearchCapability::Unknown,
-            SearchCapability::Unsupported { .. } => cached.clone(),
-            _ => SearchCapability::Unsupported {
-                reason: "hosted web search is unavailable on this route".into(),
-            },
+            SearchCapability::Unsupported { reason } => {
+                tracing::warn!(mode = "hosted", reason = %reason, "web_search backend selection failed");
+                cached.clone()
+            }
+            _ => {
+                let reason = "hosted web search is unavailable on this route";
+                tracing::warn!(
+                    mode = "hosted",
+                    reason,
+                    "web_search backend selection failed"
+                );
+                SearchCapability::Unsupported {
+                    reason: reason.into(),
+                }
+            }
         },
         WebMode::Mcp => match mcp {
-            Some((server, tool)) => SearchCapability::Mcp {
-                server: server.to_owned(),
-                tool: tool.to_owned(),
-            },
-            None => SearchCapability::Unsupported {
-                reason: "no MCP web search tool configured".into(),
-            },
+            Some((server, tool)) => {
+                tracing::debug!(mode = "mcp", server = %server, tool = %tool, "web_search selected backend");
+                SearchCapability::Mcp {
+                    server: server.to_owned(),
+                    tool: tool.to_owned(),
+                }
+            }
+            None => {
+                let reason = "no MCP web search tool configured";
+                tracing::warn!(mode = "mcp", reason, "web_search backend selection failed");
+                SearchCapability::Unsupported {
+                    reason: reason.into(),
+                }
+            }
         },
         WebMode::Praxis => match praxis_backend {
-            Some(backend) if !backend.trim().is_empty() => SearchCapability::PraxisBackend {
-                backend: backend.to_owned(),
-            },
-            _ => SearchCapability::Unsupported {
-                reason: "no Praxis web search backend configured".into(),
-            },
+            Some(backend) if !backend.trim().is_empty() => {
+                tracing::debug!(mode = "praxis", backend = %backend, "web_search selected backend");
+                SearchCapability::PraxisBackend {
+                    backend: backend.to_owned(),
+                }
+            }
+            _ => {
+                let reason = "no Praxis web search backend configured";
+                tracing::warn!(
+                    mode = "praxis",
+                    reason,
+                    "web_search backend selection failed"
+                );
+                SearchCapability::Unsupported {
+                    reason: reason.into(),
+                }
+            }
         },
         WebMode::Auto => {
             if matches!(cached, SearchCapability::Hosted { .. }) {
+                tracing::debug!(mode = "auto", selected = ?cached, "web_search selected backend");
                 return cached.clone();
             }
             if let Some((server, tool)) = mcp {
+                if let SearchCapability::Unsupported { reason } = cached {
+                    tracing::debug!(
+                        mode = "auto",
+                        from = "hosted",
+                        fallback_reason = %reason,
+                        to = "mcp",
+                        server = %server,
+                        tool = %tool,
+                        "web_search falling back from hosted"
+                    );
+                } else {
+                    tracing::debug!(mode = "auto", server = %server, tool = %tool, "web_search selected backend");
+                }
                 return SearchCapability::Mcp {
                     server: server.to_owned(),
                     tool: tool.to_owned(),
                 };
             }
             if let Some(backend) = praxis_backend.filter(|b| !b.trim().is_empty()) {
+                if let SearchCapability::Unsupported { reason } = cached {
+                    tracing::debug!(
+                        mode = "auto",
+                        from = "hosted",
+                        fallback_reason = %reason,
+                        to = "praxis",
+                        backend = %backend,
+                        "web_search falling back from hosted"
+                    );
+                } else {
+                    tracing::debug!(mode = "auto", backend = %backend, "web_search selected backend");
+                }
                 return SearchCapability::PraxisBackend {
                     backend: backend.to_owned(),
                 };
             }
+            let reason = "no hosted, MCP, or Praxis web search backend available";
+            tracing::warn!(mode = "auto", reason, "web_search backend selection failed");
             SearchCapability::Unsupported {
-                reason: "no hosted, MCP, or Praxis web search backend available".into(),
+                reason: reason.into(),
             }
         }
     }

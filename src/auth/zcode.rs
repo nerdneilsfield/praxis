@@ -127,7 +127,21 @@ pub(super) async fn credentials(
             });
         }
     }
-    let token = project_token(http, &current.access).await?;
+    tracing::debug!(
+        provider = "zcode",
+        force_refresh,
+        "refreshing zcode project token"
+    );
+    let token = project_token(http, &current.access)
+        .await
+        .inspect_err(|error| {
+            let err_str = error.to_string();
+            tracing::warn!(
+                provider = "zcode",
+                error = %crate::logging::redact_secrets(&err_str),
+                "zcode project token exchange failed"
+            );
+        })?;
     if let Ok(mut cache) = PROJECT_TOKENS.lock() {
         let now = Instant::now();
         cache.retain(|_, entry| entry.expires_at > now);
@@ -139,6 +153,11 @@ pub(super) async fn credentials(
             },
         );
     }
+    tracing::info!(
+        provider = "zcode",
+        ttl_secs = PROJECT_TOKEN_TTL.as_secs(),
+        "refreshed zcode project token"
+    );
     Ok(Credentials {
         access_token: token,
         account_id: None,
@@ -318,15 +337,28 @@ fn default_project(customer: &CustomerInfo) -> Result<(&Organization, &Project)>
 }
 
 async fn send_json(request: RequestBuilder, label: &str) -> Result<(StatusCode, Value)> {
-    let response = request
-        .send()
-        .await
-        .map_err(|error| format!("{label} request failed: {error}"))?;
+    let response = request.send().await.map_err(|error| {
+        let msg = format!("{label} request failed: {error}");
+        tracing::warn!(
+            provider = "zcode",
+            step = label,
+            error = %crate::logging::redact_secrets(&msg),
+            "zcode token exchange step failed"
+        );
+        msg
+    })?;
     let status = response.status();
-    let value = response
-        .json()
-        .await
-        .map_err(|error| format!("{label} returned invalid JSON: {error}"))?;
+    let value = response.json().await.map_err(|error| {
+        let msg = format!("{label} returned invalid JSON: {error}");
+        tracing::warn!(
+            provider = "zcode",
+            step = label,
+            status = %status,
+            error = %crate::logging::redact_secrets(&msg),
+            "zcode token exchange step failed"
+        );
+        msg
+    })?;
     Ok((status, value))
 }
 
@@ -334,17 +366,24 @@ fn decode_envelope<T: DeserializeOwned>(
     (status, value): (StatusCode, Value),
     label: &str,
 ) -> Result<T> {
-    let envelope: Envelope<T> =
-        serde_json::from_value(value).map_err(|_| format!("{label} returned invalid JSON"))?;
+    let envelope: Envelope<T> = serde_json::from_value(value).map_err(|_| {
+        let msg = format!("{label} returned invalid JSON");
+        tracing::warn!(provider = "zcode", step = label, status = %status, error = %msg, "zcode token exchange step failed");
+        msg
+    })?;
     if !status.is_success() || envelope.success == Some(false) || !success_code(&envelope.code) {
         let code = business_code_value(&envelope.code)
             .map(|code| format!(", code {code}"))
             .unwrap_or_default();
-        return Err(format!("{label} failed (HTTP {status}{code})").into());
+        let msg = format!("{label} failed (HTTP {status}{code})");
+        tracing::warn!(provider = "zcode", step = label, status = %status, error = %msg, "zcode token exchange step failed");
+        return Err(msg.into());
     }
-    envelope
-        .data
-        .ok_or_else(|| format!("{label} returned no data").into())
+    envelope.data.ok_or_else(|| {
+        let msg = format!("{label} returned no data");
+        tracing::warn!(provider = "zcode", step = label, status = %status, error = %msg, "zcode token exchange step failed");
+        msg.into()
+    })
 }
 
 fn success_code(code: &Value) -> bool {

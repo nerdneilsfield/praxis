@@ -139,17 +139,24 @@ pub(crate) fn first_run(kind: ScheduleKind, spec: &str, now_ms: i64) -> Result<(
 /// Compute the next occurrence strictly after `now_ms` for a repeating schedule.
 #[cfg(any(feature = "local", test))]
 pub(crate) fn next_run(kind: ScheduleKind, spec: &str, now_ms: i64) -> Result<i64> {
-    match kind {
+    let res = match kind {
         ScheduleKind::At => Err("at schedule does not repeat".into()),
         ScheduleKind::Every => {
-            let delta = parse_duration_ms(spec, "every")?;
-            Ok(now_ms.saturating_add(delta))
+            parse_duration_ms(spec, "every").map(|delta| now_ms.saturating_add(delta))
         }
-        ScheduleKind::Cron => {
-            let cron = Cron::from_str(spec)?;
-            next_cron(&cron, now_ms)
-        }
+        ScheduleKind::Cron => Cron::from_str(spec)
+            .map_err(Into::into)
+            .and_then(|cron| next_cron(&cron, now_ms)),
+    };
+    if let Err(ref err) = res {
+        tracing::warn!(
+            kind = kind.as_str(),
+            spec = %spec,
+            error = %err,
+            "failed to compute next schedule run"
+        );
     }
+    res
 }
 
 /// Parse `/schedule <spec> <prompt>` arguments into `(kind, spec, prompt)`.

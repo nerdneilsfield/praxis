@@ -3939,11 +3939,15 @@ fn bridge_processes_start_and_stop_with_the_daemon() -> Result<()> {
     wait_for_exit(pid, Duration::from_secs(1))?;
     let stderr = fs::read_to_string(state.join("test-daemon.stderr"))?;
     assert!(
-        stderr.contains("bridge quick exited with exit status: 3"),
+        stderr.contains("bridge exited")
+            && stderr.contains("bridge=quick")
+            && stderr.contains("status=exit status: 3"),
         "{stderr}"
     );
     assert!(
-        stderr.contains("bridge probe exited with signal: 15 (SIGTERM)"),
+        stderr.contains("bridge exited")
+            && stderr.contains("bridge=probe")
+            && stderr.contains("status=signal: 15 (SIGTERM)"),
         "{stderr}"
     );
     // One that exited while the daemon ran was not restarted.

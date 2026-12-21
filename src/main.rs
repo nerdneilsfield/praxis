@@ -179,7 +179,16 @@ fn program_name() -> &'static str {
     }
 }
 
+struct LogShutdownGuard;
+
+impl Drop for LogShutdownGuard {
+    fn drop(&mut self) {
+        praxis::logging::shutdown();
+    }
+}
+
 fn main() -> ExitCode {
+    let _log_guard = LogShutdownGuard;
     match cli() {
         Ok(code) => code,
         Err(err)
@@ -1292,6 +1301,94 @@ fn usage_error(message: &str) -> ! {
         .exit()
 }
 
+fn load_log_config(path: Option<&Path>, quiet_stderr: bool) -> praxis::config::Log {
+    match praxis::config::Log::load(path) {
+        Ok(cfg) => cfg,
+        Err(error) => {
+            if !quiet_stderr {
+                eprintln!(
+                    "{} {} {error}",
+                    cli_style::Style::stderr().bold(&format!("{}:", program_name())),
+                    cli_style::Style::stderr().warn("warning:")
+                );
+            }
+            praxis::config::Log::default()
+        }
+    }
+}
+
+fn action_forbids_stdout_logs(action: Option<&Action>, is_tui: bool) -> bool {
+    if is_tui {
+        return true;
+    }
+    match action {
+        None => false,
+        Some(Action::Exec(args)) => args.json,
+        Some(Action::Sessions { json, .. }) => *json,
+        Some(Action::Skill { json, .. }) => *json,
+        Some(Action::Search { json, jsonl, .. }) => *json || *jsonl,
+        Some(Action::History {
+            op: HistoryOp::Around { json, .. },
+        }) => *json,
+        Some(Action::Handoff {
+            op: HandoffOp::Create { json, .. } | HandoffOp::Show { json, .. },
+        }) => *json,
+        Some(Action::Agent {
+            op: AgentOp::List { json } | AgentOp::Create { json, .. },
+        }) => *json,
+        Some(Action::Artifacts {
+            op: ArtifactsOp::Read { json, .. },
+        }) => *json,
+        Some(Action::Logs { .. } | Action::Acp | Action::Open { .. }) => true,
+        Some(Action::Daemon(DaemonAction::Status { json })) => *json,
+        #[cfg(feature = "local")]
+        Some(Action::Daemon(DaemonAction::Proxy | DaemonAction::Schema)) => true,
+        #[cfg(feature = "local")]
+        Some(Action::Mcp { json, command }) => {
+            *json || matches!(command, Some(McpAction::Serve { .. }))
+        }
+        #[cfg(feature = "local")]
+        Some(Action::Session { op, .. }) => matches!(
+            op,
+            SessionOp::Show { json: true }
+                | SessionOp::Context { json: true }
+                | SessionOp::Usage { json: true }
+                | SessionOp::Reply { json: true }
+                | SessionOp::Artifacts { json: true, .. }
+                | SessionOp::Export { json: true, .. }
+                | SessionOp::Jobs { json: true }
+                | SessionOp::Pending { json: true }
+                | SessionOp::Delivery { json: true, .. }
+                | SessionOp::Model { json: true, .. }
+                | SessionOp::Effort { json: true, .. }
+                | SessionOp::Goal { json: true, .. }
+                | SessionOp::Todo {
+                    action: TodoAction::Show { json: true },
+                }
+                | SessionOp::Worktree(WorktreeOp::Show)
+        ),
+        #[cfg(feature = "local")]
+        Some(
+            Action::ImportPreview { json, .. }
+            | Action::Import { json, .. }
+            | Action::Models { json, .. }
+            | Action::Doctor { json }
+            | Action::Auth(AuthAction::Status { json })
+            | Action::Config(ConfigAction::Show { json, .. })
+            | Action::Schedule(ScheduleAction::List { json, .. }),
+        ) => *json,
+        #[cfg(feature = "local")]
+        Some(Action::Skills { json, action }) => {
+            *json
+                || matches!(
+                    action,
+                    Some(SkillsAction::List { json: true } | SkillsAction::Read { json: true, .. })
+                )
+        }
+        _ => false,
+    }
+}
+
 fn cli() -> Result<ExitCode> {
     let Cli {
         global,
@@ -1357,17 +1454,16 @@ fn cli() -> Result<ExitCode> {
             ..
         })
     );
-    #[cfg(feature = "local")]
-    let forbid_stdout_logs = is_mcp_serve
-        || matches!(
-            action,
-            Some(Action::Acp) | Some(Action::Daemon(DaemonAction::Proxy))
-        );
-    #[cfg(not(feature = "local"))]
-    let forbid_stdout_logs = matches!(action, Some(Action::Acp));
-    if !is_host && std::env::var_os("PRAXIS_HOST").is_none() {
+    let is_logs = matches!(action, Some(Action::Logs { .. }));
+    let is_tui =
+        matches!(action, None | Some(Action::Open { .. })) && !list_sessions && !list_workspaces;
+    let forbid_stdout_logs = action_forbids_stdout_logs(action.as_ref(), is_tui);
+    if !is_host && !is_logs && std::env::var_os("PRAXIS_HOST").is_none() {
         let local_cfg = global.config.as_deref().filter(|_| !target.is_remote());
-        let log_cfg = praxis::config::Log::load(local_cfg).unwrap_or_default();
+        let mut log_cfg = load_log_config(local_cfg, is_tui);
+        if is_tui {
+            log_cfg.stderr_level = Some("off".to_owned());
+        }
         #[cfg(all(feature = "local", feature = "web"))]
         let default_stderr_level = if matches!(
             action,
@@ -1421,6 +1517,7 @@ fn cli() -> Result<ExitCode> {
         } else {
             praxis::logging::init(&log_cfg, default_file, default_stderr_level)?;
         }
+        praxis::logging::install_panic_hook();
     }
     // One local startup creates the global files. `--remote` leaves that to
     // the daemon on the other machine. A turn's `praxis host` inherits
@@ -3060,9 +3157,8 @@ fn logs_command(global: &Global, rpc_target: &RpcTarget, args: LogsArgs) -> Resu
     }
     #[cfg(feature = "local")]
     {
-        use std::io::{Seek, SeekFrom};
         let state_dir = praxis::config::resolve_state_dir(global.state_dir.as_deref())?;
-        let log_cfg = praxis::config::Log::load(global.config.as_deref()).unwrap_or_default();
+        let log_cfg = load_log_config(global.config.as_deref(), false);
         let (display_path, files) = praxis::logging::resolve_target_files(
             &state_dir,
             &log_cfg,
@@ -3088,7 +3184,7 @@ fn logs_command(global: &Global, rpc_target: &RpcTarget, args: LogsArgs) -> Resu
             return Ok(());
         }
         let mut current_path = files.last().cloned();
-        let mut pending = String::new();
+        let mut pending = Vec::new();
         loop {
             std::thread::sleep(std::time::Duration::from_millis(250));
             let (_, latest_files) = praxis::logging::resolve_target_files(
@@ -3099,6 +3195,23 @@ fn logs_command(global: &Global, rpc_target: &RpcTarget, args: LogsArgs) -> Resu
             )?;
             let next_path = latest_files.last().cloned();
             if next_path != current_path {
+                if let Some(ref prev_path) = current_path {
+                    drain_follow_file(
+                        prev_path,
+                        &mut offset,
+                        &mut pending,
+                        &filter,
+                        &mut filter_state,
+                        style,
+                        &args.grep,
+                    )?;
+                    if !pending.is_empty() {
+                        let tail = String::from_utf8_lossy(&pending).into_owned();
+                        pending.clear();
+                        let raw: Vec<String> = tail.lines().map(str::to_owned).collect();
+                        emit_follow_lines(&raw, &filter, &mut filter_state, style, &args.grep)?;
+                    }
+                }
                 current_path = next_path;
                 offset = 0;
                 filter_state = praxis::logging::FollowFilterState::default();
@@ -3107,35 +3220,15 @@ fn logs_command(global: &Global, rpc_target: &RpcTarget, args: LogsArgs) -> Resu
             let Some(ref path) = current_path else {
                 continue;
             };
-            let Ok(meta) = std::fs::metadata(path) else {
-                continue;
-            };
-            if meta.len() < offset {
-                offset = 0;
-                filter_state = praxis::logging::FollowFilterState::default();
-                pending.clear();
-            }
-            if meta.len() > offset {
-                let mut file = std::fs::File::open(path)?;
-                file.seek(SeekFrom::Start(offset))?;
-                let mut buf = Vec::new();
-                file.read_to_end(&mut buf)?;
-                offset += buf.len() as u64;
-                pending.push_str(&String::from_utf8_lossy(&buf));
-                if let Some(last_nl) = pending.rfind('\n') {
-                    let complete = pending[..last_nl].to_owned();
-                    pending.drain(..=last_nl);
-                    let raw: Vec<String> = complete.lines().map(str::to_owned).collect();
-                    let filtered =
-                        praxis::logging::filter_lines_stateful(&raw, &filter, &mut filter_state);
-                    for line in filtered {
-                        out(cli_style::style_log_line_with_highlights(
-                            &line, style, &args.grep,
-                        ))?;
-                    }
-                    io::stdout().flush()?;
-                }
-            }
+            drain_follow_file(
+                path,
+                &mut offset,
+                &mut pending,
+                &filter,
+                &mut filter_state,
+                style,
+                &args.grep,
+            )?;
         }
     }
     #[cfg(not(feature = "local"))]
@@ -3143,6 +3236,60 @@ fn logs_command(global: &Global, rpc_target: &RpcTarget, args: LogsArgs) -> Resu
         let _ = (global, filter, args);
         unreachable!("non-local build requires --remote");
     }
+}
+
+#[cfg(feature = "local")]
+fn emit_follow_lines(
+    raw: &[String],
+    filter: &praxis::logging::LogFilter,
+    filter_state: &mut praxis::logging::FollowFilterState,
+    style: cli_style::Style,
+    grep: &[String],
+) -> Result<()> {
+    let filtered = praxis::logging::filter_lines_stateful(raw, filter, filter_state);
+    if !filtered.is_empty() {
+        for line in filtered {
+            out(cli_style::style_log_line_with_highlights(
+                &line, style, grep,
+            ))?;
+        }
+        io::stdout().flush()?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "local")]
+fn drain_follow_file(
+    path: &Path,
+    offset: &mut u64,
+    pending: &mut Vec<u8>,
+    filter: &praxis::logging::LogFilter,
+    filter_state: &mut praxis::logging::FollowFilterState,
+    style: cli_style::Style,
+    grep: &[String],
+) -> Result<()> {
+    use std::io::{Seek, SeekFrom};
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Ok(());
+    };
+    if meta.len() < *offset {
+        *offset = 0;
+        *filter_state = praxis::logging::FollowFilterState::default();
+        pending.clear();
+    }
+    if meta.len() > *offset {
+        let mut file = std::fs::File::open(path)?;
+        file.seek(SeekFrom::Start(*offset))?;
+        let read = file.read_to_end(pending)? as u64;
+        *offset += read;
+        if let Some(last_nl) = pending.iter().rposition(|&b| b == b'\n') {
+            let complete = String::from_utf8_lossy(&pending[..last_nl]).into_owned();
+            pending.drain(..=last_nl);
+            let raw: Vec<String> = complete.lines().map(str::to_owned).collect();
+            emit_follow_lines(&raw, filter, filter_state, style, grep)?;
+        }
+    }
+    Ok(())
 }
 
 fn agent_command(global: &Global, target: &RpcTarget, op: AgentOp) -> Result<()> {

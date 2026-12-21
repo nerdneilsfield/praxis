@@ -2243,6 +2243,7 @@ impl App {
 
     /// Record a failed board peek so the preview stops showing "读取中…".
     pub fn peek_failed(&mut self, session: String, error: String) {
+        tracing::warn!(session_id = %session, error = %error, "tui session peek failed");
         let mut tab = self.make(Some(session), (None, None), None);
         tab.error(format!("预览加载失败 · {error}"));
         self.peeks.push(tab);
@@ -4458,6 +4459,9 @@ impl App {
     pub fn ready(&mut self, result: Result<(), String>) -> Effects {
         match result {
             Ok(()) => {
+                if matches!(self.link, Link::Offline(_)) {
+                    tracing::info!("tui daemon link ready");
+                }
                 self.link = Link::Ready;
                 self.tabs[self.active].hint = None;
                 match self
@@ -4473,6 +4477,10 @@ impl App {
                 }
             }
             Err(error) => {
+                let changed = !matches!(&self.link, Link::Offline(prev) if prev == &error);
+                if changed {
+                    tracing::warn!(error = %error, "tui daemon link offline");
+                }
                 self.link = Link::Offline(error);
                 Vec::new()
             }
@@ -4532,6 +4540,14 @@ impl App {
     ) {
         let active = self.tabs[self.active].id;
         if let Some(tab) = self.find(id).filter(|tab| tab.generation == generation) {
+            if let Some(err) = error.as_deref() {
+                tracing::warn!(
+                    tab_id = id,
+                    session_id = ?tab.session,
+                    error = %err,
+                    "tui session turn ended with error"
+                );
+            }
             tab.ended(error);
             if let Some((text, images)) = restore {
                 tab.editor.prepend(&text, images);

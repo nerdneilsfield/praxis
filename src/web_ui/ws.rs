@@ -35,35 +35,39 @@ pub async fn ws_handler(
     headers: HeaderMap,
 ) -> Response {
     if !state.auth.check_origin(&headers, peer.ip()) {
+        tracing::warn!(peer = %peer.ip(), reason = "cross_origin", "rejected web WebSocket handshake");
         return (StatusCode::FORBIDDEN, "cross-origin WebSocket rejected").into_response();
     }
     if !state.auth.is_authenticated(&headers, peer.ip()) {
-        tracing::warn!(peer = %peer.ip(), "rejected unauthenticated web WebSocket upgrade");
+        tracing::warn!(peer = %peer.ip(), reason = "unauthenticated", "rejected unauthenticated web WebSocket upgrade");
         return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
     }
     ws.max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_MESSAGE_BYTES)
-        .on_upgrade(move |socket| handle_socket(socket, state))
+        .on_upgrade(move |socket| handle_socket(socket, state, peer))
 }
 
-async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
+async fn handle_socket(socket: WebSocket, state: Arc<AppState>, peer: SocketAddr) {
     let upstream = match state.upstream.open_raw_stream().await {
         Ok(u) => u,
         Err(err) => {
-            tracing::warn!(error = %err, "web ws failed to open upstream daemon stream");
+            tracing::warn!(peer = %peer.ip(), error = %err, "web ws failed to open upstream daemon stream");
             let mut socket = socket;
             let _ = socket.send(failed_rpc_frame(&err)).await;
             let _ = socket.close().await;
             return;
         }
     };
+    tracing::debug!(peer = %peer.ip(), "web ws connected");
 
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(OUTBOUND_QUEUE_CAP);
 
+    let writer_peer = peer.ip();
     let writer_task = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
-            if ws_tx.send(msg).await.is_err() {
+            if let Err(err) = ws_tx.send(msg).await {
+                tracing::debug!(peer = %writer_peer, error = %err, "web ws outbound send failed");
                 break;
             }
         }
@@ -85,6 +89,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     let allow_stop = state.allow_daemon_stop;
     let surface_url = state.remote_host.is_none().then(|| state.local_url.clone());
     let out_tx_in = out_tx.clone();
+    let browser_peer = peer.ip();
     let mut from_browser = tokio::spawn(async move {
         let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -95,17 +100,28 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
             tokio::select! {
                 _ = heartbeat.tick() => {
                     if last_activity.elapsed() > HEARTBEAT_TIMEOUT {
-                        tracing::debug!("closing idle web ws after heartbeat timeout");
+                        tracing::debug!(peer = %browser_peer, "closing idle web ws after heartbeat timeout");
                         break;
                     }
                     match out_tx_in.try_send(Message::Ping(Vec::new().into())) {
                         Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
-                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            tracing::debug!(peer = %browser_peer, "web ws outbound channel closed during heartbeat");
+                            break;
+                        }
                     }
                 }
                 maybe_msg = ws_rx.next() => {
-                    let Some(Ok(msg)) = maybe_msg else {
-                        break;
+                    let msg = match maybe_msg {
+                        Some(Ok(msg)) => msg,
+                        Some(Err(err)) => {
+                            tracing::warn!(peer = %browser_peer, error = %err, "web ws receive error");
+                            break;
+                        }
+                        None => {
+                            tracing::debug!(peer = %browser_peer, "web ws client stream ended");
+                            break;
+                        }
                     };
                     last_activity = Instant::now();
                     match msg {
@@ -127,10 +143,12 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                             write_buf.clear();
                             write_buf.extend_from_slice(line.as_bytes());
                             write_buf.push(b'\n');
-                            if upstream_writer.write_all(&write_buf).await.is_err() {
+                            if let Err(err) = upstream_writer.write_all(&write_buf).await {
+                                tracing::warn!(peer = %browser_peer, error = %err, "web ws upstream write failed");
                                 break;
                             }
-                            if upstream_writer.flush().await.is_err() {
+                            if let Err(err) = upstream_writer.flush().await {
+                                tracing::warn!(peer = %browser_peer, error = %err, "web ws upstream flush failed");
                                 break;
                             }
                         }
@@ -138,8 +156,12 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                         Message::Ping(payload) => {
                             let _ = out_tx_in.try_send(Message::Pong(payload));
                         }
-                        Message::Close(_) => break,
+                        Message::Close(frame) => {
+                            tracing::debug!(peer = %browser_peer, close_code = ?frame.as_ref().map(|f| f.code), "web ws client closed connection");
+                            break;
+                        }
                         Message::Binary(_) => {
+                            tracing::debug!(peer = %browser_peer, "rejected binary web ws frame");
                             // JSON-RPC 2.0 frames must be UTF-8 text; binary uploads use HTTP.
                             let err = json!({
                                 "jsonrpc": "2.0",
@@ -162,11 +184,21 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     tokio::select! {
         res = &mut from_upstream => {
             from_browser.abort();
-            if let Ok((true, read_err)) = res {
-                premature_exit = Some(read_err);
+            match res {
+                Ok((true, read_err)) => premature_exit = Some(read_err),
+                Ok((false, Some(err))) => {
+                    tracing::warn!(peer = %peer.ip(), error = %err, "web ws upstream stream failed");
+                }
+                Ok((false, None)) => {
+                    tracing::debug!(peer = %peer.ip(), "web ws upstream stream closed");
+                }
+                Err(err) => {
+                    tracing::warn!(peer = %peer.ip(), error = %err, "web ws upstream forward task failed");
+                }
             }
         }
         _ = &mut from_browser => {
+            tracing::debug!(peer = %peer.ip(), "web ws browser task ended; closing upstream");
             from_upstream.abort();
         }
     }
@@ -240,6 +272,7 @@ async fn forward_upstream<R: AsyncRead + Unpin>(
             .await
             .is_err()
         {
+            tracing::debug!("web ws outbound queue closed while forwarding upstream frame");
             break;
         }
     }
@@ -309,7 +342,8 @@ fn sanitize_client_frame(
     }
     let mut value = match serde_json::from_str::<Value>(trimmed) {
         Ok(val) => val,
-        Err(_) => {
+        Err(err) => {
+            tracing::debug!(error = %err, "rejected non-JSON web ws frame");
             let err = json!({
                 "jsonrpc": "2.0",
                 "id": null,
@@ -322,6 +356,7 @@ fn sanitize_client_frame(
         }
     };
     let Some(obj) = value.as_object_mut() else {
+        tracing::debug!("rejected non-object web ws JSON-RPC frame");
         let err = json!({
             "jsonrpc": "2.0",
             "id": null,
@@ -340,6 +375,10 @@ fn sanitize_client_frame(
         .to_owned();
 
     if method == "daemon/stop" && !allow_daemon_stop {
+        tracing::warn!(
+            method = "daemon/stop",
+            "rejected disallowed RPC method on web ws"
+        );
         let id = obj.get("id").cloned().unwrap_or(Value::Null);
         let err = json!({
             "jsonrpc": "2.0",

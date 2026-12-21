@@ -12,6 +12,25 @@ fn normalize_account(account: Option<&str>) -> Option<&str> {
     account.map(str::trim).filter(|acct| !acct.is_empty())
 }
 
+fn format_windows(windows: &[QuotaWindow]) -> String {
+    if windows.is_empty() {
+        return "none".to_owned();
+    }
+    windows
+        .iter()
+        .map(|w| match (w.used_percent, w.remaining, w.limit) {
+            (Some(pct), Some(rem), Some(lim)) => format!("{}:{pct:.1}%({rem}/{lim})", w.label),
+            (Some(pct), _, _) => format!("{}:{pct:.1}%", w.label),
+            (None, Some(rem), _) => format!("{}:{rem}rem", w.label),
+            (None, None, _) => match w.resets_at {
+                Some(ts) => format!("{}:reset@{ts}", w.label),
+                None => w.label.clone(),
+            },
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn cache_key(provider: &str, account: Option<&str>) -> String {
     let provider = provider.trim();
     match normalize_account(account) {
@@ -217,27 +236,52 @@ pub fn record_headers(
     let provider = provider.trim();
     let account = normalize_account(account);
     let key = cache_key(provider, account);
-    let Ok(mut map) = QUOTA_CACHE.lock() else {
-        return;
+    let (window_summary, stored_reason) = {
+        let Ok(mut map) = QUOTA_CACHE.lock() else {
+            return;
+        };
+        let entry = map.entry(key).or_insert_with(|| QuotaSnapshot {
+            provider: provider.to_owned(),
+            account: account.map(str::to_owned),
+            windows: Vec::new(),
+            updated_at: now_ms,
+            cooled_until: None,
+            reason: None,
+        });
+        if !windows.is_empty() {
+            entry.windows = windows;
+        }
+        if cooled_until.is_some() {
+            entry.cooled_until = cooled_until;
+            entry.reason = reason;
+        } else if reason.is_some() && entry.cooled_until.is_none_or(|until| until <= now_ms) {
+            entry.reason = reason;
+        }
+        entry.updated_at = now_ms;
+        (format_windows(&entry.windows), entry.reason.clone())
     };
-    let entry = map.entry(key).or_insert_with(|| QuotaSnapshot {
-        provider: provider.to_owned(),
-        account: account.map(str::to_owned),
-        windows: Vec::new(),
-        updated_at: now_ms,
-        cooled_until: None,
-        reason: None,
-    });
-    if !windows.is_empty() {
-        entry.windows = windows;
+    let redacted_reason = stored_reason
+        .as_deref()
+        .map(crate::logging::redact_secrets)
+        .unwrap_or_default();
+    if let Some(until) = cooled_until {
+        tracing::warn!(
+            provider,
+            account = account.unwrap_or(""),
+            cooled_until = until,
+            reason = %redacted_reason,
+            windows = %window_summary,
+            "quota cache updated with cooldown"
+        );
+    } else {
+        tracing::debug!(
+            provider,
+            account = account.unwrap_or(""),
+            reason = %redacted_reason,
+            windows = %window_summary,
+            "updated quota cache from headers"
+        );
     }
-    if cooled_until.is_some() {
-        entry.cooled_until = cooled_until;
-        entry.reason = reason;
-    } else if reason.is_some() && entry.cooled_until.is_none_or(|until| until <= now_ms) {
-        entry.reason = reason;
-    }
-    entry.updated_at = now_ms;
 }
 
 pub fn record_cooldown(
@@ -250,30 +294,67 @@ pub fn record_cooldown(
     let provider = provider.trim();
     let account = normalize_account(account);
     let key = cache_key(provider, account);
-    let Ok(mut map) = QUOTA_CACHE.lock() else {
-        return;
-    };
-    if cooled_until.is_none() && reason.is_none() {
-        if let Some(entry) = map.get_mut(&key)
-            && (entry.cooled_until.is_some() || entry.reason.is_some())
-        {
-            entry.cooled_until = None;
-            entry.reason = None;
-            entry.updated_at = now_ms;
+    let mut cleared_windows = None;
+    let updated_windows;
+    {
+        let Ok(mut map) = QUOTA_CACHE.lock() else {
+            return;
+        };
+        if cooled_until.is_none() && reason.is_none() {
+            if let Some(entry) = map.get_mut(&key)
+                && (entry.cooled_until.is_some() || entry.reason.is_some())
+            {
+                entry.cooled_until = None;
+                entry.reason = None;
+                entry.updated_at = now_ms;
+                cleared_windows = Some(format_windows(&entry.windows));
+            }
+            drop(map);
+            if let Some(windows) = cleared_windows {
+                tracing::debug!(
+                    provider,
+                    account = account.unwrap_or(""),
+                    windows = %windows,
+                    "cleared quota cooldown"
+                );
+            }
+            return;
         }
-        return;
+        let entry = map.entry(key).or_insert_with(|| QuotaSnapshot {
+            provider: provider.to_owned(),
+            account: account.map(str::to_owned),
+            windows: Vec::new(),
+            updated_at: now_ms,
+            cooled_until: None,
+            reason: None,
+        });
+        entry.cooled_until = cooled_until;
+        entry.reason = reason.clone();
+        entry.updated_at = now_ms;
+        updated_windows = format_windows(&entry.windows);
     }
-    let entry = map.entry(key).or_insert_with(|| QuotaSnapshot {
-        provider: provider.to_owned(),
-        account: account.map(str::to_owned),
-        windows: Vec::new(),
-        updated_at: now_ms,
-        cooled_until: None,
-        reason: None,
-    });
-    entry.cooled_until = cooled_until;
-    entry.reason = reason;
-    entry.updated_at = now_ms;
+    let redacted_reason = reason
+        .as_deref()
+        .map(crate::logging::redact_secrets)
+        .unwrap_or_default();
+    if let Some(until) = cooled_until {
+        tracing::warn!(
+            provider,
+            account = account.unwrap_or(""),
+            cooled_until = until,
+            reason = %redacted_reason,
+            windows = %updated_windows,
+            "quota cooldown activated"
+        );
+    } else {
+        tracing::debug!(
+            provider,
+            account = account.unwrap_or(""),
+            reason = %redacted_reason,
+            windows = %updated_windows,
+            "updated quota cooldown state"
+        );
+    }
 }
 
 #[cfg(test)]

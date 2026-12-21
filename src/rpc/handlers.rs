@@ -275,7 +275,7 @@ pub(super) fn daemon_logs(
     svc: &Service,
     params: DaemonLogsParams,
 ) -> std::result::Result<DaemonLogsResult, ErrorObjectOwned> {
-    check_origin(svc, params.origin.as_ref(), Permission::Read, None)?;
+    reject_remote(params.origin.as_ref(), "daemon/logs")?;
     let filter = crate::logging::LogFilter::build(
         params.level.as_deref(),
         params.target.as_deref(),

@@ -39,6 +39,7 @@ use tokio::{
     sync::mpsc,
     task::JoinSet,
 };
+use tracing::Instrument;
 
 static NEXT_CONN_ID: AtomicUsize = AtomicUsize::new(1);
 const MAX_SUBSCRIPTIONS_PER_CONN: u32 = 64;
@@ -74,9 +75,11 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
 
     module
         .register_method("initialize", |params, _, ext| {
-            let conn = ext
-                .get::<Arc<ConnectionState>>()
-                .ok_or_else(|| rpc_error(RpcErrorCode::Failed, "missing connection state"))?;
+            let conn = ext.get::<Arc<ConnectionState>>().ok_or_else(|| {
+                let err = rpc_error(RpcErrorCode::Failed, "missing connection state");
+                log_rpc_error("initialize", "local", &err);
+                err
+            })?;
             if conn.initialized.load(Ordering::Acquire) {
                 return Err(ErrorObjectOwned::owned(
                     ErrorCode::InvalidRequest.code(),
@@ -113,18 +116,26 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
     module
         .register_async_method("daemon/status", |params, svc, ext| async move {
             let parsed: DaemonStatusParams = parse_default(params)?;
+            let origin_kind = origin_channel(parsed.origin.as_ref());
             let build_match = ext
                 .get::<Arc<ConnectionState>>()
                 .is_none_or(|conn| conn.build_match.load(Ordering::Acquire));
             let svc = Arc::clone(&svc);
-            tokio::task::spawn_blocking(move || {
-                handlers::check_origin(&svc, parsed.origin.as_ref(), Permission::Read, None)?;
-                let projects = parsed.origin.as_ref().map(|_| daemon::admitted(&svc));
-                daemon::status(&svc, build_match, projects.as_deref())
-                    .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))
+            let span = tracing::Span::current();
+            let res = tokio::task::spawn_blocking(move || {
+                span.in_scope(|| {
+                    handlers::check_origin(&svc, parsed.origin.as_ref(), Permission::Read, None)?;
+                    let projects = parsed.origin.as_ref().map(|_| daemon::admitted(&svc));
+                    daemon::status(&svc, build_match, projects.as_deref())
+                        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))
+                })
             })
             .await
-            .map_err(|e| rpc_error(RpcErrorCode::Failed, format!("task failed: {e}")))?
+            .map_err(|e| join_task_error("daemon/status", e))?;
+            if let Err(ref err) = res {
+                log_rpc_error("daemon/status", &origin_kind, err);
+            }
+            res
         })
         .expect("register daemon/status");
 
@@ -277,16 +288,22 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
     module
         .register_async_method("session/askUser", |params, svc, ext| async move {
             let parsed: SessionAskUserParams = params.parse()?;
+            let origin_kind = origin_channel(parsed.origin.as_ref());
             let disconnected = ext
                 .get::<Arc<ConnectionState>>()
                 .map(|conn| Arc::clone(&conn.disconnected))
                 .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
             let svc = Arc::clone(&svc);
-            tokio::task::spawn_blocking(move || {
-                handlers::session_ask_user(&svc, parsed, disconnected)
+            let span = tracing::Span::current();
+            let res = tokio::task::spawn_blocking(move || {
+                span.in_scope(|| handlers::session_ask_user(&svc, parsed, disconnected))
             })
             .await
-            .map_err(|e| rpc_error(RpcErrorCode::Failed, format!("task failed: {e}")))?
+            .map_err(|e| join_task_error("session/askUser", e))?;
+            if let Err(ref err) = res {
+                log_rpc_error("session/askUser", &origin_kind, err);
+            }
+            res
         })
         .expect("register session/askUser");
     register_blocking(&mut module, "group/list", handlers::group_list);
@@ -366,20 +383,31 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                     return;
                 }
                 let after = params.after;
+                let origin_kind = origin_channel(params.origin.as_ref());
+                let span = tracing::Span::current();
                 let setup = tokio::task::spawn_blocking({
                     let svc = Arc::clone(&svc);
                     move || {
-                        prepare_subscribe(
-                            &svc,
-                            &params.session_id,
-                            after,
-                            params.snapshot_only,
-                            params.origin.as_ref(),
-                        )
+                        span.in_scope(|| {
+                            prepare_subscribe(
+                                &svc,
+                                &params.session_id,
+                                after,
+                                params.snapshot_only,
+                                params.origin.as_ref(),
+                            )
+                        })
                     }
                 })
                 .await;
-                accept_session_subscription(pending, setup, conn).await;
+                accept_session_subscription(
+                    "session/subscribe",
+                    &origin_kind,
+                    pending,
+                    setup,
+                    conn,
+                )
+                .await;
             },
         )
         .expect("register session/subscribe");
@@ -398,34 +426,37 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                     }
                 };
                 let request_id = params.request_id.clone();
+                let origin_kind = origin_channel(params.origin.as_ref());
                 let question = params.question;
                 let history = params.history;
+                let span = tracing::Span::current();
                 let setup = tokio::task::spawn_blocking({
                     let svc = Arc::clone(&svc);
+                    let span = span.clone();
                     move || {
-                        handlers::prepare_btw(
-                            &svc,
-                            &params.session_id,
-                            params.request_id,
-                            params.workspace.as_deref(),
-                            params.config.as_deref(),
-                            params.origin.as_ref(),
-                        )
+                        span.in_scope(|| {
+                            handlers::prepare_btw(
+                                &svc,
+                                &params.session_id,
+                                params.request_id,
+                                params.workspace.as_deref(),
+                                params.config.as_deref(),
+                                params.origin.as_ref(),
+                            )
+                        })
                     }
                 })
                 .await;
                 let mut prepared = match setup {
                     Ok(Ok(prepared)) => prepared,
                     Ok(Err(err)) => {
+                        log_rpc_error("session/btwSubscribe", &origin_kind, &err);
                         pending.reject(err).await;
                         return;
                     }
                     Err(err) => {
                         pending
-                            .reject(rpc_error(
-                                RpcErrorCode::Failed,
-                                format!("task failed: {err}"),
-                            ))
+                            .reject(join_task_error("session/btwSubscribe", err))
                             .await;
                         return;
                     }
@@ -472,28 +503,30 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                 }
                 let task_cancel = cancel.clone();
                 tokio::task::spawn_blocking(move || {
-                    let _guard = prepared._guard;
-                    let outcome =
-                        prepared
-                            .view
-                            .side_question(&mut prepared.model, &question, &history);
-                    let notif = match outcome {
-                        Ok(_) if task_cancel.is_cancelled() => {
-                            SessionBtwNotification::Cancelled { request_id }
-                        }
-                        Ok(text) => SessionBtwNotification::Done { request_id, text },
-                        Err(_) if task_cancel.is_cancelled() => {
-                            SessionBtwNotification::Cancelled { request_id }
-                        }
-                        Err(err) if err.to_string() == "turn cancelled" => {
-                            SessionBtwNotification::Cancelled { request_id }
-                        }
-                        Err(err) => SessionBtwNotification::Error {
-                            request_id,
-                            message: err.to_string(),
-                        },
-                    };
-                    let _ = tx.send(notif);
+                    span.in_scope(|| {
+                        let _guard = prepared._guard;
+                        let outcome =
+                            prepared
+                                .view
+                                .side_question(&mut prepared.model, &question, &history);
+                        let notif = match outcome {
+                            Ok(_) if task_cancel.is_cancelled() => {
+                                SessionBtwNotification::Cancelled { request_id }
+                            }
+                            Ok(text) => SessionBtwNotification::Done { request_id, text },
+                            Err(_) if task_cancel.is_cancelled() => {
+                                SessionBtwNotification::Cancelled { request_id }
+                            }
+                            Err(err) if err.to_string() == "turn cancelled" => {
+                                SessionBtwNotification::Cancelled { request_id }
+                            }
+                            Err(err) => SessionBtwNotification::Error {
+                                request_id,
+                                message: err.to_string(),
+                            },
+                        };
+                        let _ = tx.send(notif);
+                    });
                 });
                 loop {
                     tokio::select! {
@@ -541,16 +574,19 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                         .await;
                     return;
                 }
+                let span = tracing::Span::current();
                 let setup = tokio::task::spawn_blocking({
                     let svc = Arc::clone(&svc);
                     move || {
-                        daemon::require_child_op(&svc, &params.session_id, &params.target)
-                            .map_err(|e| rpc_error(e.code, e.message))?;
-                        prepare_subscribe(&svc, &params.target, after, false, None)
+                        span.in_scope(|| {
+                            daemon::require_child_op(&svc, &params.session_id, &params.target)
+                                .map_err(|e| rpc_error(e.code, e.message))?;
+                            prepare_subscribe(&svc, &params.target, after, false, None)
+                        })
                     }
                 })
                 .await;
-                accept_session_subscription(pending, setup, conn).await;
+                accept_session_subscription("agent/events", "local", pending, setup, conn).await;
             },
         )
         .expect("register agent/events");
@@ -580,17 +616,20 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                         .await;
                     return;
                 }
+                let span = tracing::Span::current();
                 let setup = tokio::task::spawn_blocking({
                     let svc = Arc::clone(&svc);
                     move || {
-                        let target =
-                            daemon::caller_target_op(&svc, &params.session_id, &params.target)
-                                .map_err(|e| rpc_error(e.code, e.message))?;
-                        prepare_subscribe(&svc, &target, after, false, None)
+                        span.in_scope(|| {
+                            let target =
+                                daemon::caller_target_op(&svc, &params.session_id, &params.target)
+                                    .map_err(|e| rpc_error(e.code, e.message))?;
+                            prepare_subscribe(&svc, &target, after, false, None)
+                        })
                     }
                 })
                 .await;
-                accept_session_subscription(pending, setup, conn).await;
+                accept_session_subscription("session/events", "local", pending, setup, conn).await;
             },
         )
         .expect("register session/events");
@@ -617,32 +656,31 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                         .await;
                     return;
                 }
+                let span = tracing::Span::current();
                 let check = tokio::task::spawn_blocking({
                     let svc = Arc::clone(&svc);
                     let caller = params.session_id.clone();
                     let ids = params.session_ids.clone();
                     move || {
-                        for id in &ids {
-                            daemon::require_child_op(&svc, &caller, id)
-                                .map_err(|e| rpc_error(e.code, e.message))?;
-                        }
-                        Ok::<_, ErrorObjectOwned>(())
+                        span.in_scope(|| {
+                            for id in &ids {
+                                daemon::require_child_op(&svc, &caller, id)
+                                    .map_err(|e| rpc_error(e.code, e.message))?;
+                            }
+                            Ok::<_, ErrorObjectOwned>(())
+                        })
                     }
                 })
                 .await;
                 match check {
                     Ok(Ok(())) => {}
                     Ok(Err(err)) => {
+                        log_rpc_error("agent/wait", "local", &err);
                         pending.reject(err).await;
                         return;
                     }
                     Err(err) => {
-                        pending
-                            .reject(rpc_error(
-                                RpcErrorCode::Failed,
-                                format!("task failed: {err}"),
-                            ))
-                            .await;
+                        pending.reject(join_task_error("agent/wait", err)).await;
                         return;
                     }
                 }
@@ -688,7 +726,14 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
 
                     let (newly_finished, finished) = match poll {
                         Ok(Ok(data)) => data,
-                        _ => break,
+                        Ok(Err(err)) => {
+                            log_rpc_error("agent/wait", "local", &err);
+                            break;
+                        }
+                        Err(err) => {
+                            let _ = join_task_error("agent/wait", err);
+                            break;
+                        }
                     };
                     for (id, event) in &newly_finished {
                         if reported.insert(id.clone())
@@ -764,30 +809,29 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                         return;
                     }
                 };
+                let span = tracing::Span::current();
                 let started = tokio::task::spawn_blocking({
                     let svc = Arc::clone(&svc);
                     let caller = params.session_id.clone();
                     let target = params.target.clone();
                     let text = params.text.clone();
                     move || {
-                        daemon::session_ask_op(&svc, &caller, &target, &text)
-                            .map_err(|e| rpc_error(e.code, e.message))
+                        span.in_scope(|| {
+                            daemon::session_ask_op(&svc, &caller, &target, &text)
+                                .map_err(|e| rpc_error(e.code, e.message))
+                        })
                     }
                 })
                 .await;
                 let question_id = match started {
                     Ok(Ok(id)) => id,
                     Ok(Err(err)) => {
+                        log_rpc_error("session/ask", "local", &err);
                         pending.reject(err).await;
                         return;
                     }
                     Err(err) => {
-                        pending
-                            .reject(rpc_error(
-                                RpcErrorCode::Failed,
-                                format!("task failed: {err}"),
-                            ))
-                            .await;
+                        pending.reject(join_task_error("session/ask", err)).await;
                         return;
                     }
                 };
@@ -813,7 +857,18 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                     .await;
                     let answered = match poll {
                         Ok(Ok(answered)) => answered,
-                        _ => {
+                        Ok(Err(err)) => {
+                            log_rpc_error("session/ask", "local", &err);
+                            let release_svc = Arc::clone(&svc);
+                            let id = question_id.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                daemon::release_asker(&release_svc, &id)
+                            })
+                            .await;
+                            return;
+                        }
+                        Err(err) => {
+                            let _ = join_task_error("session/ask", err);
                             let release_svc = Arc::clone(&svc);
                             let id = question_id.clone();
                             let _ = tokio::task::spawn_blocking(move || {
@@ -895,31 +950,31 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                     }
                 };
                 let any = params.any.unwrap_or(false);
+                let origin_kind = origin_channel(params.origin.as_ref());
+                let span = tracing::Span::current();
                 let opened = tokio::task::spawn_blocking({
                     let svc = Arc::clone(&svc);
                     let caller = params.session_id.clone();
                     let name = params.name.clone();
                     let origin = params.origin.clone();
                     move || {
-                        handlers::prepare_group_wait(&svc, origin.as_ref(), &caller, &name)?;
-                        daemon::group_wait_view(&svc, &caller, &name)
-                            .map_err(|e| rpc_error(e.code, e.message))
+                        span.in_scope(|| {
+                            handlers::prepare_group_wait(&svc, origin.as_ref(), &caller, &name)?;
+                            daemon::group_wait_view(&svc, &caller, &name)
+                                .map_err(|e| rpc_error(e.code, e.message))
+                        })
                     }
                 })
                 .await;
                 match opened {
                     Ok(Ok(_)) => {}
                     Ok(Err(err)) => {
+                        log_rpc_error("group/wait", &origin_kind, &err);
                         pending.reject(err).await;
                         return;
                     }
                     Err(err) => {
-                        pending
-                            .reject(rpc_error(
-                                RpcErrorCode::Failed,
-                                format!("task failed: {err}"),
-                            ))
-                            .await;
+                        pending.reject(join_task_error("group/wait", err)).await;
                         return;
                     }
                 };
@@ -945,7 +1000,14 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                     .await;
                     let (idle, working) = match poll {
                         Ok(Ok(view)) => (view.idle, view.working),
-                        _ => return,
+                        Ok(Err(err)) => {
+                            log_rpc_error("group/wait", &origin_kind, &err);
+                            return;
+                        }
+                        Err(err) => {
+                            let _ = join_task_error("group/wait", err);
+                            return;
+                        }
                     };
                     let base = baseline.get_or_insert_with(|| working.iter().cloned().collect());
                     let stopped = base.iter().any(|id| !working.iter().any(|live| live == id));
@@ -1016,25 +1078,23 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                         .await;
                     return;
                 }
+                let origin_kind = origin_channel(params.origin.as_ref());
+                let span = tracing::Span::current();
                 let setup = tokio::task::spawn_blocking({
                     let svc = Arc::clone(&svc);
-                    move || prepare_watch(&svc, &params, after)
+                    move || span.in_scope(|| prepare_watch(&svc, &params, after))
                 })
                 .await;
 
                 let (watching, mut rx, events, drained) = match setup {
                     Ok(Ok(data)) => data,
                     Ok(Err(err)) => {
+                        log_rpc_error("events/watch", &origin_kind, &err);
                         pending.reject(err).await;
                         return;
                     }
                     Err(err) => {
-                        pending
-                            .reject(rpc_error(
-                                RpcErrorCode::Failed,
-                                format!("task failed: {err}"),
-                            ))
-                            .await;
+                        pending.reject(join_task_error("events/watch", err)).await;
                         return;
                     }
                 };
@@ -1092,6 +1152,12 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                                 }
                             }
                             None => {
+                                if !sink.is_closed() {
+                                    tracing::warn!(
+                                        lagged = true,
+                                        "evicted lagged events/watch subscription; closing connection"
+                                    );
+                                }
                                 if let Some(conn) = &conn {
                                     conn.lagged.notify_one();
                                 }
@@ -1122,23 +1188,23 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                     }
                 };
                 let terminal_id = params.terminal_id.clone();
+                let origin_kind = origin_channel(params.origin.as_ref());
+                let span = tracing::Span::current();
                 let setup = tokio::task::spawn_blocking({
                     let svc = Arc::clone(&svc);
-                    move || handlers::prepare_terminal_subscribe(&svc, &params)
+                    move || span.in_scope(|| handlers::prepare_terminal_subscribe(&svc, &params))
                 })
                 .await;
                 let (replay, alive, exit_code, mut rx) = match setup {
                     Ok(Ok(data)) => data,
                     Ok(Err(err)) => {
+                        log_rpc_error("terminal/subscribe", &origin_kind, &err);
                         pending.reject(err).await;
                         return;
                     }
                     Err(err) => {
                         pending
-                            .reject(rpc_error(
-                                RpcErrorCode::Failed,
-                                format!("task failed: {err}"),
-                            ))
+                            .reject(join_task_error("terminal/subscribe", err))
                             .await;
                         return;
                     }
@@ -1184,7 +1250,12 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                                 let _ = send_notif(&sink, &notif).await;
                                 break;
                             }
-                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(lagged)) => {
+                                tracing::warn!(
+                                    terminal_id = %terminal_id,
+                                    lagged,
+                                    "terminal subscriber lagged; replaying scrollback snapshot"
+                                );
                                 if let Some((snap, alive, exit_code)) =
                                     svc.pty.snapshot_state(&terminal_id)
                                 {
@@ -1199,6 +1270,13 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                                     if send_notif(&sink, &notif).await.is_err() || !alive {
                                         break;
                                     }
+                                } else {
+                                    tracing::warn!(
+                                        terminal_id = %terminal_id,
+                                        lagged,
+                                        "terminal closed during lagged scrollback replay"
+                                    );
+                                    break;
                                 }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -1210,6 +1288,81 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
         .expect("register terminal/subscribe");
 
     module
+}
+
+fn origin_channel(origin: Option<&Origin>) -> String {
+    origin
+        .map(|o| o.channel.as_str())
+        .filter(|c| !c.is_empty())
+        .unwrap_or("local")
+        .to_owned()
+}
+
+fn extract_origin_kind(params: &Params<'_>) -> String {
+    #[derive(serde::Deserialize)]
+    struct PeekOrigin {
+        origin: Option<PeekChannel>,
+    }
+    #[derive(serde::Deserialize)]
+    struct PeekChannel {
+        channel: Option<String>,
+    }
+    params
+        .parse::<PeekOrigin>()
+        .ok()
+        .and_then(|p| p.origin)
+        .and_then(|o| o.channel)
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| "local".to_owned())
+}
+
+fn join_task_error(method: &str, err: tokio::task::JoinError) -> ErrorObjectOwned {
+    if err.is_panic() {
+        tracing::error!(method = %method, error = %err, "rpc blocking worker panicked");
+    } else {
+        tracing::warn!(method = %method, error = %err, "rpc blocking worker failed");
+    }
+    rpc_error(RpcErrorCode::Failed, format!("task failed: {err}"))
+}
+
+fn log_rpc_error(method: &str, origin_kind: &str, err: &ErrorObjectOwned) {
+    let biz_code = err
+        .data()
+        .and_then(|raw| serde_json::from_str::<super::types::RpcErrorData>(raw.get()).ok())
+        .map(|data| data.code);
+    match biz_code {
+        Some(RpcErrorCode::Denied) => {
+            let msg = crate::logging::redact_secrets(err.message());
+            tracing::warn!(
+                method = %method,
+                code = "Denied",
+                origin = %origin_kind,
+                message = %msg,
+                "rpc request denied"
+            );
+        }
+        Some(RpcErrorCode::Failed) => {
+            let msg = crate::logging::redact_secrets(err.message());
+            tracing::warn!(
+                method = %method,
+                code = "Failed",
+                origin = %origin_kind,
+                message = %msg,
+                "rpc request failed"
+            );
+        }
+        _ if err.code() == ErrorCode::InternalError.code() => {
+            let msg = crate::logging::redact_secrets(err.message());
+            tracing::warn!(
+                method = %method,
+                code = err.code(),
+                origin = %origin_kind,
+                message = %msg,
+                "rpc internal error"
+            );
+        }
+        _ => {}
+    }
 }
 
 fn parse_default<P: serde::de::DeserializeOwned + Default>(
@@ -1231,10 +1384,16 @@ fn register_blocking<P, R>(
 {
     module
         .register_async_method(name, move |params, svc, _| async move {
+            let origin_kind = extract_origin_kind(&params);
             let parsed: P = params.parse()?;
-            tokio::task::spawn_blocking(move || handler(&svc, parsed))
+            let span = tracing::Span::current();
+            let res = tokio::task::spawn_blocking(move || span.in_scope(|| handler(&svc, parsed)))
                 .await
-                .map_err(|err| rpc_error(RpcErrorCode::Failed, format!("task failed: {err}")))?
+                .map_err(|err| join_task_error(name, err))?;
+            if let Err(ref err) = res {
+                log_rpc_error(name, &origin_kind, err);
+            }
+            res
         })
         .unwrap_or_else(|err| panic!("register {name}: {err}"));
 }
@@ -1258,11 +1417,19 @@ fn register_blocking_with_surface<P, R>(
 {
     module
         .register_async_method(name, move |params, svc, ext| async move {
+            let origin_kind = extract_origin_kind(&params);
             let parsed: P = params.parse()?;
             let surface = conn_surface(&ext);
-            tokio::task::spawn_blocking(move || handler(&svc, parsed, surface))
-                .await
-                .map_err(|err| rpc_error(RpcErrorCode::Failed, format!("task failed: {err}")))?
+            let span = tracing::Span::current();
+            let res = tokio::task::spawn_blocking(move || {
+                span.in_scope(|| handler(&svc, parsed, surface))
+            })
+            .await
+            .map_err(|err| join_task_error(name, err))?;
+            if let Err(ref err) = res {
+                log_rpc_error(name, &origin_kind, err);
+            }
+            res
         })
         .unwrap_or_else(|err| panic!("register {name}: {err}"));
 }
@@ -1277,10 +1444,16 @@ fn register_blocking_default<P, R>(
 {
     module
         .register_async_method(name, move |params, svc, _| async move {
+            let origin_kind = extract_origin_kind(&params);
             let parsed: P = parse_default(params)?;
-            tokio::task::spawn_blocking(move || handler(&svc, parsed))
+            let span = tracing::Span::current();
+            let res = tokio::task::spawn_blocking(move || span.in_scope(|| handler(&svc, parsed)))
                 .await
-                .map_err(|err| rpc_error(RpcErrorCode::Failed, format!("task failed: {err}")))?
+                .map_err(|err| join_task_error(name, err))?;
+            if let Err(ref err) = res {
+                log_rpc_error(name, &origin_kind, err);
+            }
+            res
         })
         .unwrap_or_else(|err| panic!("register {name}: {err}"));
 }
@@ -1297,6 +1470,8 @@ type SubscribeSetup = (
 );
 
 async fn accept_session_subscription(
+    method: &str,
+    origin_kind: &str,
     pending: PendingSubscriptionSink,
     setup: std::result::Result<
         std::result::Result<SubscribeSetup, ErrorObjectOwned>,
@@ -1307,16 +1482,12 @@ async fn accept_session_subscription(
     let (subscription, mut rx, events, progress, busy, turn_id, model, effort) = match setup {
         Ok(Ok(data)) => data,
         Ok(Err(err)) => {
+            log_rpc_error(method, origin_kind, &err);
             pending.reject(err).await;
             return;
         }
         Err(err) => {
-            pending
-                .reject(rpc_error(
-                    RpcErrorCode::Failed,
-                    format!("task failed: {err}"),
-                ))
-                .await;
+            pending.reject(join_task_error(method, err)).await;
             return;
         }
     };
@@ -1367,6 +1538,12 @@ async fn accept_session_subscription(
                     }
                 }
                 None => {
+                    if !sink.is_closed() {
+                        tracing::warn!(
+                            lagged = true,
+                            "evicted lagged session subscription; closing connection"
+                        );
+                    }
                     if let Some(conn) = &conn {
                         conn.lagged.notify_one();
                     }
@@ -1528,7 +1705,7 @@ fn prepare_subscribe(
         // Both live deltas and committed events acquire entry before sending.
         // Register while the snapshot is still protected by the same lock.
         let progress = guard.progress().map(Box::new);
-        let subscription = daemon::Subscription::push(&slot.entry, &mut guard, tx);
+        let subscription = daemon::Subscription::push(&slot.entry, &mut guard, session_id, tx);
         (subscription, tail, busy, turn_id, progress)
     };
     events.extend(tail);
@@ -1620,11 +1797,21 @@ where
     loop {
         buf.clear();
         let read = tokio::select! {
-            _ = conn_state.lagged.notified() => break,
+            _ = conn_state.lagged.notified() => {
+                tracing::warn!(conn_id = conn_id.0, "forced disconnect of lagged RPC connection");
+                break;
+            }
             res = lines.read_line(&mut buf) => res,
         };
         match read {
-            Ok(0) | Err(_) => break,
+            Ok(0) => {
+                tracing::debug!(conn_id = conn_id.0, "rpc connection EOF");
+                break;
+            }
+            Err(err) => {
+                tracing::warn!(conn_id = conn_id.0, error = %err, "rpc connection read error");
+                break;
+            }
             Ok(_) => {}
         }
 
@@ -1689,15 +1876,18 @@ where
             continue;
         };
 
+        let rpc_span = tracing::debug_span!("rpc", method = %method_name, conn_id = conn_id.0);
         match callback {
             MethodCallback::Sync(cb) => {
-                let resp = (cb)(req.id(), req.params(), max_resp, ext.clone());
+                let resp =
+                    rpc_span.in_scope(|| (cb)(req.id(), req.params(), max_resp, ext.clone()));
                 if !resp.is_notification() && sink_tx.send(resp.into_json()).await.is_err() {
                     break;
                 }
             }
             MethodCallback::Unsubscription(cb) => {
-                let resp = (cb)(req.id(), req.params(), conn_id, max_resp, ext.clone());
+                let resp = rpc_span
+                    .in_scope(|| (cb)(req.id(), req.params(), conn_id, max_resp, ext.clone()));
                 if sink_tx.send(resp.into_json()).await.is_err() {
                     break;
                 }
@@ -1711,15 +1901,24 @@ where
                     ext.clone(),
                 );
                 let tx = sink_tx.clone();
-                in_flight.spawn(async move {
-                    let resp = fut.await;
-                    if !resp.is_notification() {
-                        let _ = tx.send(resp.into_json()).await;
+                in_flight.spawn(
+                    async move {
+                        let resp = fut.await;
+                        if !resp.is_notification() {
+                            let _ = tx.send(resp.into_json()).await;
+                        }
                     }
-                });
+                    .instrument(rpc_span),
+                );
             }
             MethodCallback::Subscription(cb) => {
                 let Some(permit) = bounded_subs.acquire() else {
+                    tracing::warn!(
+                        method = %method_name,
+                        conn_id = conn_id.0,
+                        code = "Limit",
+                        "too many active subscriptions"
+                    );
                     let err = MethodResponse::error(
                         req.id(),
                         rpc_error(RpcErrorCode::Limit, "too many active subscriptions"),
@@ -1741,12 +1940,17 @@ where
                     sub_state,
                     ext.clone(),
                 );
-                sub_tasks.spawn(async move {
-                    let _ = fut.await;
-                });
+                sub_tasks.spawn(
+                    async move {
+                        let _ = fut.await;
+                    }
+                    .instrument(rpc_span),
+                );
             }
         }
     }
+
+    tracing::debug!(conn_id = conn_id.0, "rpc connection closed");
 
     conn_state.disconnected.store(true, Ordering::Release);
     sub_tasks.abort_all();

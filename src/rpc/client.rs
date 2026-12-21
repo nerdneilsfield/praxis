@@ -27,7 +27,12 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, value::RawValue};
 #[cfg(feature = "local")]
 use std::path::{Path, PathBuf};
-use std::{io, time::Duration};
+use std::{
+    collections::VecDeque,
+    io,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 #[cfg(feature = "local")]
 use tokio::net::UnixStream;
 use tokio::{
@@ -224,11 +229,40 @@ impl RpcClient {
         command
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
         let mut child = command.spawn()?;
         let stdin = child.stdin.take().ok_or("child stdin unavailable")?;
         let stdout = child.stdout.take().ok_or("child stdout unavailable")?;
-        Self::connect_streams(
+        let stderr_ring: Arc<Mutex<VecDeque<String>>> =
+            Arc::new(Mutex::new(VecDeque::with_capacity(16)));
+        let stderr_handle = child.stderr.take().map(|stderr| {
+            let ring = Arc::clone(&stderr_ring);
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(stderr);
+                let mut buf = Vec::new();
+                loop {
+                    buf.clear();
+                    match reader.read_until(b'\n', &mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let text = String::from_utf8_lossy(&buf);
+                            let line = text.trim_end_matches(['\r', '\n']);
+                            if line.is_empty() {
+                                continue;
+                            }
+                            tracing::warn!(target: "praxis::rpc::ssh", line = %line, "remote stderr");
+                            let mut guard = ring.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard.len() == 16 {
+                                guard.pop_front();
+                            }
+                            guard.push_back(line.to_owned());
+                        }
+                    }
+                }
+            })
+        });
+        match Self::connect_streams(
             stdout,
             stdin,
             Some(child),
@@ -237,6 +271,24 @@ impl RpcClient {
             build,
         )
         .await
+        {
+            Ok(client) => Ok(client),
+            Err(mut err) => {
+                if let Some(handle) = stderr_handle {
+                    let _ = tokio::time::timeout(Duration::from_millis(100), handle).await;
+                }
+                let lines: Vec<String> = stderr_ring
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .cloned()
+                    .collect();
+                if !lines.is_empty() {
+                    err.message = format!("{}\nremote stderr:\n{}", err.message, lines.join("\n"));
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Build a client over an arbitrary async reader/writer pair and perform `initialize`.

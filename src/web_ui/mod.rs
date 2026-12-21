@@ -118,6 +118,7 @@ pub async fn prepare(
     let unsafe_no_auth = args.unsafe_no_auth || env_flag("PRAXIS_WEB_UNSAFE_NO_AUTH");
 
     if no_auth && !unsafe_no_auth && !args.bind.ip().is_loopback() {
+        tracing::warn!(bind = %args.bind, "refused --no-auth on non-loopback address");
         return Err(format!(
             "--no-auth is only allowed on loopback addresses (127.0.0.1 / ::1), refusing to bind {} (use --trust-client 192.168.x.0/24 for a LAN subnet, or --unsafe-no-auth to disable auth on all interfaces)",
             args.bind
@@ -150,9 +151,10 @@ pub async fn prepare(
     let effective_no_auth =
         no_auth || unsafe_no_auth || trusted_clients.iter().any(|r| matches!(r, IpRule::Any));
 
-    let listener = TcpListener::bind(args.bind)
-        .await
-        .map_err(|err| format!("failed to bind {}: {err}", args.bind))?;
+    let listener = TcpListener::bind(args.bind).await.map_err(|err| {
+        tracing::error!(bind = %args.bind, error = %err, "failed to bind web server");
+        format!("failed to bind {}: {err}", args.bind)
+    })?;
     let local_addr = listener.local_addr()?;
 
     let mut allowed_origins = args.allowed_origin.clone();
@@ -220,11 +222,21 @@ pub async fn run(
     default_workspace: Option<String>,
 ) -> Result<()> {
     let (listener, router, info) = prepare(&args, target, default_workspace).await?;
+    let auth_mode = if info.no_auth {
+        "none"
+    } else if info.generated_token.is_some() {
+        "generated_token"
+    } else {
+        "configured_token"
+    };
     tracing::info!(
         addr = %info.local_addr,
+        auth_mode,
+        has_pair_code = info.pair_code.is_some(),
         trusted_proxies = ?info.trusted_proxies.iter().map(ToString::to_string).collect::<Vec<_>>(),
         trusted_clients = ?info.trusted_clients.iter().map(ToString::to_string).collect::<Vec<_>>(),
         no_auth = info.no_auth,
+        allow_daemon_stop = args.allow_daemon_stop,
         remote = ?info.remote_host,
         "praxis web listening"
     );
@@ -234,13 +246,17 @@ pub async fn run(
         let _ = webbrowser::open(&open_url);
     }
 
-    axum::serve(
+    if let Err(err) = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown_signal())
     .await
-    .map_err(|err| format!("web server error: {err}"))?;
+    {
+        tracing::error!(addr = %info.local_addr, error = %err, "web server error");
+        return Err(format!("web server error: {err}").into());
+    }
+    tracing::info!(addr = %info.local_addr, "praxis web stopped");
     Ok(())
 }
 

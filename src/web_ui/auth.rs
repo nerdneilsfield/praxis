@@ -349,9 +349,11 @@ impl AuthManager {
 
         let trust_proxy = self.is_trusted_proxy(peer_ip);
         let Some(request_host) = self.request_host(headers, trust_proxy) else {
+            tracing::warn!(origin = %normalized, peer = %peer_ip, reason = "missing_host", "rejected web request origin");
             return false;
         };
         let Ok(origin_url) = Url::parse(normalized) else {
+            tracing::warn!(origin = %normalized, peer = %peer_ip, reason = "invalid_origin_url", "rejected web request origin");
             return false;
         };
         let expected_scheme = if self.is_https(headers, trust_proxy) {
@@ -383,6 +385,7 @@ impl AuthManager {
             return false;
         }
         let Some(origin_host) = origin_url.host_str() else {
+            tracing::warn!(origin = %normalized, peer = %peer_ip, reason = "missing_origin_host", "rejected web request origin");
             return false;
         };
         let origin_host_port = match origin_url.port() {
@@ -433,15 +436,17 @@ impl AuthManager {
                 return true;
             }
         }
-        if let Some(cookie) = self.extract_session_cookie(headers)
-            && self.verify_session_cookie(&cookie)
-        {
-            return true;
+        if let Some(cookie) = self.extract_session_cookie(headers) {
+            if self.verify_session_cookie(&cookie) {
+                return true;
+            }
+            tracing::debug!(peer = %peer_ip, reason = "invalid_or_expired_cookie", "web session cookie rejected");
         }
-        if let Some(bearer) = extract_bearer(headers)
-            && self.verify_token(bearer)
-        {
-            return true;
+        if let Some(bearer) = extract_bearer(headers) {
+            if self.verify_token(bearer) {
+                return true;
+            }
+            tracing::debug!(peer = %peer_ip, reason = "invalid_bearer_token", "web bearer token rejected");
         }
         false
     }
@@ -659,13 +664,16 @@ pub async fn pair_handler(
     }
     let client_ip = state.auth.effective_client_ip(&headers, peer.ip());
     if !state.auth.check_rate_limit(client_ip) {
+        tracing::warn!(%client_ip, reason = "rate_limit_exceeded", endpoint = "pair", "web auth rate-limited (429)");
         return (StatusCode::TOO_MANY_REQUESTS, "too many attempts").into_response();
     }
     if !state.auth.consume_pair_code(&body.code) {
         state.auth.record_failure(client_ip);
+        tracing::warn!(%client_ip, reason = "invalid_or_expired_pair_code", endpoint = "pair", "web pair authentication failed");
         return (StatusCode::UNAUTHORIZED, "invalid or expired pairing code").into_response();
     }
     state.auth.clear_failures(client_ip);
+    tracing::info!(%client_ip, method = "pair", "web client authenticated");
     let mut resp = Json(serde_json::json!({ "authenticated": true })).into_response();
     resp.headers_mut().insert(
         header::SET_COOKIE,
@@ -690,13 +698,16 @@ pub async fn login_handler(
     }
     let client_ip = state.auth.effective_client_ip(&headers, peer.ip());
     if !state.auth.check_rate_limit(client_ip) {
+        tracing::warn!(%client_ip, reason = "rate_limit_exceeded", endpoint = "login", "web auth rate-limited (429)");
         return (StatusCode::TOO_MANY_REQUESTS, "too many attempts").into_response();
     }
     if !state.auth.verify_token(&body.token) {
         state.auth.record_failure(client_ip);
+        tracing::warn!(%client_ip, reason = "invalid_token", endpoint = "login", "web login authentication failed");
         return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
     }
     state.auth.clear_failures(client_ip);
+    tracing::info!(%client_ip, method = "token", "web client authenticated");
     let mut resp = Json(serde_json::json!({ "authenticated": true })).into_response();
     resp.headers_mut().insert(
         header::SET_COOKIE,

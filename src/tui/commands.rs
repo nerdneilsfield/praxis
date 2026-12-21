@@ -913,7 +913,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "/edit",
         "打开文件编辑标签 · <路径[:行]>",
-        "在文件标签页中打开工作区 UTF-8 文本文件（编辑保存由后续版本接入）。",
+        "在文件标签页中打开工作区 UTF-8 文本文件并直接进入编辑态（Markdown 宽屏下带实时预览）。\n支持 `Ctrl+S` 保存、`Ctrl+Z` 撤销、`Ctrl+Y` 重做、`Alt+R` 替换，`Esc` 退出编辑态。",
     ),
     (
         "/todo",
@@ -1109,7 +1109,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "/auto",
         "开启或关闭自主模式，无检查命令时 Todo 全部完成即停 · [turns=20] [time=1h] [cost=<美元>] | off",
-        "`/auto [turns=20] [time=1h] [cost=<美元>]` 开启，`/auto off` 关闭。\n要求已有未完成目标且有效 sandbox 不为 off；有检查命令时按命令判定完成，没有时 Todo 全部完成即结束，仍受轮数、时间与费用预算限制。",
+        "`/auto [turns=20] [time=1h] [cost=<美元>]` 开启，`/auto off` 关闭。\n要求已有未完成目标；有检查命令时按命令判定完成，没有时 Todo 全部完成即结束，仍受轮数、时间与费用预算限制。",
     ),
     (
         "/reload",

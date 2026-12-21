@@ -2283,5 +2283,17 @@ mod tests {
             published,
             super::Request::Publish { data: Some(_), .. }
         ));
+
+        let handoff_read: super::Request = serde_json::from_value(serde_json::json!({
+            "op": "handoff.read",
+            "handoff_id": "h1",
+            "session_id": "s1"
+        }))
+        .unwrap();
+        assert!(matches!(
+            handoff_read,
+            super::Request::HandoffRead { handoff_id, session_id: Some(sid) }
+            if handoff_id == "h1" && sid == "s1"
+        ));
     }
 }

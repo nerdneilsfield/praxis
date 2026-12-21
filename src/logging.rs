@@ -4,12 +4,14 @@ use crate::{
 };
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use std::{
+    borrow::Cow,
+    collections::BTreeMap,
     env,
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
-        Mutex, OnceLock,
+        Mutex, Once, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -39,7 +41,10 @@ pub struct LogFileEntry {
 
 static ACTIVE_CONFIG: OnceLock<ActiveLogConfig> = OnceLock::new();
 static FILE_GUARD: Mutex<Option<WorkerGuard>> = Mutex::new(None);
+static PANIC_HOOK_ONCE: Once = Once::new();
 const TAIL_CHUNK_BYTES: usize = 64 * 1024;
+const MAX_PENDING_CONT_LINES: usize = 256;
+const MAX_PENDING_CONT_BYTES: usize = 256 * 1024;
 static LOG_COUNTS: [AtomicU64; 5] = [
     AtomicU64::new(0),
     AtomicU64::new(0),
@@ -86,6 +91,130 @@ impl<S: tracing::Subscriber> Layer<S> for CounterLayer {
     }
 }
 
+/// Flush and drop the background log writer guard before process exit.
+pub fn shutdown() {
+    let guard = FILE_GUARD.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(guard);
+}
+
+/// Install an idempotent panic hook that records panics via `tracing::error!` before chaining.
+pub fn install_panic_hook() {
+    PANIC_HOOK_ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                *s
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.as_str()
+            } else {
+                "non-string panic payload"
+            };
+            let location = info
+                .location()
+                .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+                .unwrap_or_else(|| "unknown".to_owned());
+            tracing::error!(location = %location, payload = %payload, "panic");
+            prev(info);
+        }));
+    });
+}
+
+const SENSITIVE_QUERY_KEYS: &[&str] = &[
+    "key",
+    "api_key",
+    "apikey",
+    "token",
+    "access_token",
+    "secret",
+    "password",
+    "auth",
+];
+
+fn is_secret_delim(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || matches!(
+            b,
+            b'&' | b'#' | b'"' | b'\'' | b')' | b']' | b'}' | b'>' | b'`' | b',' | b';'
+        )
+}
+
+fn match_sensitive_query_param(rest: &[u8]) -> Option<usize> {
+    for &name in SENSITIVE_QUERY_KEYS {
+        let len = name.len();
+        if rest.len() > len
+            && rest[..len].eq_ignore_ascii_case(name.as_bytes())
+            && rest[len] == b'='
+        {
+            return Some(len + 1);
+        }
+    }
+    None
+}
+
+/// Redact sensitive URL query values and `Bearer` tokens from log text.
+pub fn redact_secrets(input: &str) -> Cow<'_, str> {
+    if !input.contains('=') && !contains_icase(input, "bearer") {
+        return Cow::Borrowed(input);
+    }
+    let bytes = input.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if (b == b'?' || b == b'&')
+            && let Some(key_eq_len) = match_sensitive_query_param(&bytes[i + 1..])
+        {
+            let val_start = i + 1 + key_eq_len;
+            let mut val_end = val_start;
+            while val_end < bytes.len() && !is_secret_delim(bytes[val_end]) {
+                val_end += 1;
+            }
+            if val_end > val_start {
+                let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                buf.push_str(&input[last..val_start]);
+                buf.push_str("[REDACTED]");
+                last = val_end;
+            }
+            i = val_end;
+            continue;
+        }
+        if (b == b'b' || b == b'B')
+            && (i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_'))
+            && bytes.len().saturating_sub(i) > 7
+            && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
+            && matches!(bytes[i + 6], b' ' | b'\t')
+        {
+            let mut tok_start = i + 7;
+            while tok_start < bytes.len() && matches!(bytes[tok_start], b' ' | b'\t') {
+                tok_start += 1;
+            }
+            let mut tok_end = tok_start;
+            while tok_end < bytes.len() && !is_secret_delim(bytes[tok_end]) {
+                tok_end += 1;
+            }
+            if tok_end > tok_start {
+                let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                buf.push_str(&input[last..tok_start]);
+                buf.push_str("[REDACTED]");
+                last = tok_end;
+            }
+            i = tok_end;
+            continue;
+        }
+        i += 1;
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[last..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(input),
+    }
+}
+
 pub fn default_log_file(state_dir: &Path) -> PathBuf {
     state_dir.join("logs").join("praxis.log")
 }
@@ -128,34 +257,100 @@ fn parse_optional_filter(spec: &str) -> Result<Option<EnvFilter>> {
     }
 }
 
-fn counter_filter_for(levels: [&str; 3]) -> Option<EnvFilter> {
-    let mut max_rank: Option<u8> = None;
+fn parse_level_rank(level: &str) -> Option<u8> {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "off" => None,
+        "error" => Some(0),
+        "warn" => Some(1),
+        "info" => Some(2),
+        "debug" => Some(3),
+        "trace" => Some(4),
+        _ => Some(1),
+    }
+}
+
+fn rank_to_str(rank: u8) -> &'static str {
+    match rank {
+        0 => "error",
+        1 => "warn",
+        2 => "info",
+        3 => "debug",
+        _ => "trace",
+    }
+}
+
+fn record_target_rank(targets: &mut BTreeMap<String, u8>, target: &str, rank: u8) {
+    targets
+        .entry(target.to_owned())
+        .and_modify(|prev| *prev = (*prev).max(rank))
+        .or_insert(rank);
+}
+
+fn counter_directive_for(levels: [&str; 3]) -> Option<String> {
+    let mut targets: BTreeMap<String, u8> = BTreeMap::new();
     for raw in levels {
-        let trimmed = raw.trim();
-        if trimmed.eq_ignore_ascii_case("off") {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("off") {
+                continue;
+            }
+            if let Some((lhs, rhs)) = trimmed.split_once('=') {
+                let target = lhs.split('[').next().unwrap_or("").trim();
+                let level_part = rhs.split('[').next().unwrap_or(rhs).trim();
+                if let Some(rank) = parse_level_rank(level_part) {
+                    if target.is_empty() || target == "praxis" {
+                        record_target_rank(&mut targets, "praxis", rank);
+                    } else if target.starts_with("praxis::") {
+                        record_target_rank(&mut targets, target, rank);
+                    }
+                }
+            } else {
+                let word = trimmed.split('[').next().unwrap_or(trimmed).trim();
+                match word.to_ascii_lowercase().as_str() {
+                    "off" => {}
+                    "error" | "warn" | "info" | "debug" | "trace" => {
+                        if let Some(rank) = parse_level_rank(word) {
+                            record_target_rank(&mut targets, "praxis", rank);
+                        }
+                    }
+                    _ => {
+                        if word == "praxis" || word.starts_with("praxis::") {
+                            record_target_rank(&mut targets, word, 4);
+                        } else if trimmed.starts_with('[') {
+                            record_target_rank(&mut targets, "praxis", 1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if targets.is_empty() {
+        return None;
+    }
+    let base_rank = targets.get("praxis").copied();
+    let mut directive = String::from("off");
+    if let Some(rank) = base_rank {
+        directive.push_str(",praxis=");
+        directive.push_str(rank_to_str(rank));
+    }
+    for (target, rank) in &targets {
+        if target == "praxis" {
             continue;
         }
-        let rank = if trimmed.contains('=') || trimmed.contains(',') {
-            4
-        } else {
-            match trimmed.to_ascii_lowercase().as_str() {
-                "error" => 0,
-                "warn" => 1,
-                "info" => 2,
-                "debug" => 3,
-                _ => 4,
-            }
-        };
-        max_rank = Some(max_rank.map_or(rank, |prev| prev.max(rank)));
+        if base_rank.is_some_and(|base| *rank <= base) {
+            continue;
+        }
+        directive.push(',');
+        directive.push_str(target);
+        directive.push('=');
+        directive.push_str(rank_to_str(*rank));
     }
-    let directive = match max_rank? {
-        0 => "off,praxis=error",
-        1 => "off,praxis=warn",
-        2 => "off,praxis=info",
-        3 => "off,praxis=debug",
-        _ => "off,praxis=trace",
-    };
-    EnvFilter::try_new(directive).ok()
+    Some(directive)
+}
+
+fn counter_filter_for(levels: [&str; 3]) -> Option<EnvFilter> {
+    let directive = counter_directive_for(levels)?;
+    EnvFilter::try_new(&directive).ok()
 }
 
 pub fn expand_log_path(raw: &str) -> Result<PathBuf> {
@@ -241,6 +436,12 @@ fn log_name_parts(base_path: &Path) -> Option<(&str, &str, Option<&str>)> {
     Some((file_name, prefix, suffix))
 }
 
+#[cfg(unix)]
+fn set_unix_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+}
+
 pub(crate) fn build_file_appender(
     path: &Path,
     rotation: LogRotation,
@@ -250,7 +451,12 @@ pub(crate) fn build_file_appender(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    let dir_missing = !dir.exists();
     fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    if dir_missing {
+        set_unix_mode(dir, 0o700);
+    }
     let (file_name, prefix, suffix) =
         log_name_parts(path).ok_or_else(|| format!("invalid log file name {}", path.display()))?;
     let mut builder = RollingFileAppender::builder();
@@ -273,7 +479,21 @@ pub(crate) fn build_file_appender(
             }
         }
     }
-    Ok(builder.build(dir)?)
+    let appender = builder.build(dir)?;
+    #[cfg(unix)]
+    for entry in list_log_files(path, rotation) {
+        set_unix_mode(&entry.path, 0o600);
+    }
+    Ok(appender)
+}
+
+struct PidTimer(u32);
+
+impl fmt::time::FormatTime for PidTimer {
+    fn format_time(&self, w: &mut fmt::format::Writer<'_>) -> std::fmt::Result {
+        fmt::time::SystemTime.format_time(w)?;
+        write!(w, " [pid={}]", self.0)
+    }
 }
 
 pub fn init(log: &Log, default_file: Option<PathBuf>, default_stderr_level: &str) -> Result<()> {
@@ -334,43 +554,43 @@ fn init_inner(
     let praxis_log_file = non_empty_env("PRAXIS_LOG_FILE");
     let (explicit_file, _) =
         resolve_file_from(praxis_log_file.as_deref(), log.file.as_deref(), "config")?;
-    let active_file = explicit_file.clone().or_else(|| default_file.clone());
+    let pid = std::process::id();
 
-    let (file_layer, pending_guard) = match (file_filter, explicit_file, default_file) {
-        (Some(filter), Some(path), _) => {
+    let (appender_and_path, active_file) = match (&file_filter, explicit_file, default_file) {
+        (Some(_), Some(path), _) => {
             let appender = build_file_appender(&path, log.rotation, log.max_files)
                 .map_err(|error| format!("log file {}: {error}", path.display()))?;
+            (Some(appender), Some(path))
+        }
+        (Some(_), None, Some(path)) => {
+            match build_file_appender(&path, log.rotation, log.max_files) {
+                Ok(appender) => (Some(appender), Some(path)),
+                Err(err) => {
+                    if stderr_filter.is_some() {
+                        eprintln!("praxis: failed to open log file {}: {err}", path.display());
+                    }
+                    (None, None)
+                }
+            }
+        }
+        (None, explicit, default) => (None, explicit.or(default)),
+        (Some(_), None, None) => (None, None),
+    };
+    let (file_layer, pending_guard) = match (file_filter, appender_and_path) {
+        (Some(filter), Some(appender)) => {
             let (writer, guard) = tracing_appender::non_blocking(appender);
             (
                 Some(
                     fmt::layer()
                         .with_ansi(false)
                         .with_target(true)
+                        .with_timer(PidTimer(pid))
                         .compact()
                         .with_writer(writer)
                         .with_filter(filter),
                 ),
                 Some(guard),
             )
-        }
-        (Some(filter), None, Some(path)) => {
-            match build_file_appender(&path, log.rotation, log.max_files) {
-                Ok(appender) => {
-                    let (writer, guard) = tracing_appender::non_blocking(appender);
-                    (
-                        Some(
-                            fmt::layer()
-                                .with_ansi(false)
-                                .with_target(true)
-                                .compact()
-                                .with_writer(writer)
-                                .with_filter(filter),
-                        ),
-                        Some(guard),
-                    )
-                }
-                Err(_) => (None, None),
-            }
         }
         _ => (None, None),
     };
@@ -419,6 +639,39 @@ fn init_inner(
     Ok(())
 }
 
+fn extract_log_stamp<'a>(name: &'a str, prefix: &str, suffix: Option<&str>) -> Option<&'a str> {
+    let rest = name.strip_prefix(prefix)?;
+    let middle = match suffix {
+        Some(ext) => rest.strip_suffix(ext).and_then(|s| s.strip_suffix('.')),
+        None => Some(rest),
+    };
+    let stamp = middle.and_then(|s| s.strip_prefix('.'))?;
+    if !stamp.is_empty()
+        && stamp.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+        && stamp.bytes().any(|b| b.is_ascii_digit())
+    {
+        Some(stamp)
+    } else {
+        None
+    }
+}
+
+fn parse_log_stamp_time(stamp: &str) -> Option<SystemTime> {
+    let mut parts = stamp.split('-');
+    let year: i32 = parts.next()?.parse().ok()?;
+    let month: u32 = parts.next()?.parse().ok()?;
+    let day: u32 = parts.next()?.parse().ok()?;
+    let hour: u32 = match parts.next() {
+        Some(h) => h.parse().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    let dt = NaiveDate::from_ymd_opt(year, month, day)?.and_hms_opt(hour, 0, 0)?;
+    Some(DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc).into())
+}
+
 pub fn list_log_files(base_path: &Path, rotation: LogRotation) -> Vec<LogFileEntry> {
     if rotation == LogRotation::Never {
         return match fs::metadata(base_path) {
@@ -440,44 +693,40 @@ pub fn list_log_files(base_path: &Path, rotation: LogRotation) -> Vec<LogFileEnt
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut matched = Vec::new();
+    let mut matched: Vec<(SystemTime, LogFileEntry)> = Vec::new();
     for entry in entries.flatten() {
         let name_os = entry.file_name();
         let Some(name) = name_os.to_str() else {
             continue;
         };
-        let matches = if name == file_name {
-            true
-        } else if let Some(rest) = name.strip_prefix(prefix) {
-            let middle = match suffix {
-                Some(ext) => rest.strip_suffix(ext).and_then(|s| s.strip_suffix('.')),
-                None => Some(rest),
-            };
-            middle
-                .and_then(|s| s.strip_prefix('.'))
-                .is_some_and(|stamp| {
-                    !stamp.is_empty()
-                        && stamp.bytes().all(|b| b.is_ascii_digit() || b == b'-')
-                        && stamp.bytes().any(|b| b.is_ascii_digit())
-                })
+        let stamp_time = if name == file_name {
+            None
+        } else if let Some(stamp) = extract_log_stamp(name, prefix, suffix) {
+            Some(parse_log_stamp_time(stamp))
         } else {
-            false
-        };
-        if !matches {
             continue;
-        }
+        };
         if let Ok(meta) = entry.metadata()
             && meta.is_file()
         {
-            matched.push(LogFileEntry {
-                path: entry.path(),
-                bytes: meta.len(),
-                modified: meta.modified().unwrap_or(UNIX_EPOCH),
-            });
+            let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+            let sort_time = stamp_time.flatten().unwrap_or(modified);
+            matched.push((
+                sort_time,
+                LogFileEntry {
+                    path: entry.path(),
+                    bytes: meta.len(),
+                    modified,
+                },
+            ));
         }
     }
-    matched.sort_by(|a, b| a.path.file_name().cmp(&b.path.file_name()));
-    matched
+    matched.sort_by(|(ta, a), (tb, b)| {
+        ta.cmp(tb)
+            .then_with(|| a.modified.cmp(&b.modified))
+            .then_with(|| a.path.file_name().cmp(&b.path.file_name()))
+    });
+    matched.into_iter().map(|(_, entry)| entry).collect()
 }
 
 pub fn parse_min_level(spec: &str) -> Result<u8> {
@@ -501,13 +750,77 @@ struct LineHeader<'a> {
     target: Option<&'a str>,
 }
 
+fn strip_pid_tag(s: &str) -> &str {
+    if let Some(after_pid) = s.strip_prefix("[pid=")
+        && let Some(end) = after_pid.find(']')
+        && !after_pid[..end].is_empty()
+        && after_pid[..end].bytes().all(|b| b.is_ascii_digit())
+    {
+        after_pid[end + 1..].trim_start()
+    } else {
+        s
+    }
+}
+
+fn skip_spans(mut s: &str) -> &str {
+    loop {
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        let mut depth = 0usize;
+        let mut in_quote = false;
+        let mut escaped = false;
+        let mut saw_brace = false;
+        let mut consumed = None;
+
+        while i < bytes.len() {
+            let b = bytes[i];
+            if depth == 0 {
+                if b.is_ascii_whitespace() {
+                    break;
+                }
+                if b == b'{' {
+                    depth = 1;
+                    saw_brace = true;
+                } else if b == b':'
+                    && saw_brace
+                    && bytes.get(i + 1).is_some_and(|n| n.is_ascii_whitespace())
+                {
+                    consumed = Some(i + 1);
+                    break;
+                }
+            } else if in_quote {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_quote = false;
+                }
+            } else {
+                match b {
+                    b'"' => in_quote = true,
+                    b'{' => depth += 1,
+                    b'}' => depth -= 1,
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+
+        match consumed {
+            Some(end) => s = s[end..].trim_start(),
+            None => return s,
+        }
+    }
+}
+
 fn parse_line_header(line: &str) -> Option<LineHeader<'_>> {
     let ts_end = line.find(|c: char| c.is_ascii_whitespace())?;
     let ts = &line[..ts_end];
     if ts.len() < 10 || !ts.bytes().take(4).all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let after_ts = line[ts_end..].trim_start();
+    let after_ts = strip_pid_tag(line[ts_end..].trim_start());
     let lvl_end = after_ts
         .find(|c: char| c.is_ascii_whitespace())
         .unwrap_or(after_ts.len());
@@ -519,7 +832,7 @@ fn parse_line_header(line: &str) -> Option<LineHeader<'_>> {
         "TRACE" => 4,
         _ => return None,
     };
-    let rest = after_ts[lvl_end..].trim_start();
+    let rest = skip_spans(strip_pid_tag(after_ts[lvl_end..].trim_start()));
     let target = rest
         .find(": ")
         .filter(|&colon| !rest[..colon].contains(char::is_whitespace))
@@ -824,6 +1137,27 @@ struct TailReadChunk {
     lines: Vec<String>,
 }
 
+fn flush_pending_cont(
+    pending_cont: &mut Vec<String>,
+    pending_bytes: &mut usize,
+    rev_lines: &mut Vec<String>,
+    filter: &LogFilter,
+    max_lines: usize,
+) {
+    if !pending_cont.is_empty() && !filter.requires_header() && max_lines > 0 {
+        for line in pending_cont.drain(..) {
+            if rev_lines.len() >= max_lines {
+                break;
+            }
+            if filter.matches_text_single(&line) {
+                rev_lines.push(line);
+            }
+        }
+    }
+    pending_cont.clear();
+    *pending_bytes = 0;
+}
+
 fn read_file_tail_reverse(
     path: &Path,
     max_lines: usize,
@@ -856,6 +1190,7 @@ fn read_file_tail_reverse(
     let mut carry = Vec::new();
     let mut rev_lines = Vec::new();
     let mut pending_cont: Vec<String> = Vec::new();
+    let mut pending_bytes: usize = 0;
     let mut latest_state: Option<FollowFilterState> = None;
     let mut before_since = false;
 
@@ -879,21 +1214,40 @@ fn read_file_tail_reverse(
                 && h.ts_ms.is_some_and(|ts| ts < since)
             {
                 pending_cont.clear();
+                pending_bytes = 0;
                 before_since = true;
                 return true;
             }
             if max_lines > 0 {
                 if record_keep {
                     rev_lines.append(&mut pending_cont);
+                    pending_bytes = 0;
                     rev_lines.push(text.into_owned());
                 } else {
                     pending_cont.clear();
+                    pending_bytes = 0;
                 }
             } else {
                 pending_cont.clear();
+                pending_bytes = 0;
             }
         } else if max_lines > 0 {
-            pending_cont.push(text.into_owned());
+            let owned = text.into_owned();
+            pending_bytes += owned.len();
+            pending_cont.push(owned);
+            if pending_cont.len() > MAX_PENDING_CONT_LINES || pending_bytes > MAX_PENDING_CONT_BYTES
+            {
+                flush_pending_cont(
+                    &mut pending_cont,
+                    &mut pending_bytes,
+                    &mut rev_lines,
+                    filter,
+                    max_lines,
+                );
+                if latest_state.is_none() {
+                    latest_state = Some(FollowFilterState::default());
+                }
+            }
         }
         let lines_done = max_lines == 0 || rev_lines.len() >= max_lines;
         let state_done = !need_state || latest_state.is_some();
@@ -932,23 +1286,21 @@ fn read_file_tail_reverse(
         }
         if start == 0 {
             let _ = process_line(&chunk[..end], cur_has_nl);
-            // Leading lines without any tracing header (e.g. daemon.stderr or bridge logs):
-            // if only text filters (`grep`/`exclude`) are active, evaluate each line directly.
-            if !pending_cont.is_empty() && !filter.requires_header() && max_lines > 0 {
-                for line in pending_cont.drain(..) {
-                    if filter.matches_text_single(&line) {
-                        rev_lines.push(line);
-                        if rev_lines.len() >= max_lines {
-                            break;
-                        }
-                    }
-                }
-            }
             break;
         }
         carry.extend_from_slice(&chunk[..end]);
         pos = start;
     }
+
+    // Leading lines without any tracing header (e.g. daemon.stderr or bridge logs):
+    // if only text filters (`grep`/`exclude`) are active, evaluate each line directly.
+    flush_pending_cont(
+        &mut pending_cont,
+        &mut pending_bytes,
+        &mut rev_lines,
+        filter,
+        max_lines,
+    );
 
     rev_lines.reverse();
     Ok(Some(TailReadChunk {
@@ -1075,14 +1427,16 @@ pub fn resolve_target_files(
 #[cfg(test)]
 mod tests {
     use super::{
-        FollowFilterState, LogFilter, build_file_appender, filter_lines_by_level,
+        FollowFilterState, LogFilter, MAX_PENDING_CONT_LINES, build_file_appender,
+        counter_directive_for, counter_filter_for, filter_lines_by_level,
         filter_lines_by_level_stateful, filter_lines_stateful, list_log_files, parse_filter,
-        parse_time_bound_at, read_tail_lines, read_tail_lines_filtered, read_tail_lines_with_state,
-        resolve_file_level_from, resolve_stream_level_from,
+        parse_line_header, parse_time_bound_at, read_tail_lines, read_tail_lines_filtered,
+        read_tail_lines_with_state, redact_secrets, resolve_file_level_from,
+        resolve_stream_level_from,
     };
     use crate::config::LogRotation;
     use chrono::DateTime;
-    use std::{fs, io::Write};
+    use std::{borrow::Cow, fs, io::Write, time::SystemTime};
 
     #[test]
     fn parse_filter_accepts_levels_and_directives() {
@@ -1372,5 +1726,133 @@ mod tests {
             filter_lines_stateful(&["  continued detail".into()], &flt, &mut st),
             vec!["  continued detail"]
         );
+    }
+
+    #[test]
+    fn read_file_tail_reverse_caps_headerless_pending_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bridge-test.log");
+        let mut content = String::new();
+        let total_lines = MAX_PENDING_CONT_LINES * 2 + 20;
+        for i in 0..total_lines {
+            if i % 100 == 0 {
+                content.push_str(&format!("ERR match line {i}\n"));
+            } else {
+                content.push_str(&format!("noise line {i}\n"));
+            }
+        }
+        fs::write(&path, content).unwrap();
+
+        let filter = LogFilter::build(None, None, &["err match".into()], &[], None, None).unwrap();
+        let matched = read_tail_lines_filtered(&[path], 3, &filter).unwrap();
+        assert_eq!(
+            matched,
+            vec![
+                "ERR match line 300",
+                "ERR match line 400",
+                "ERR match line 500"
+            ]
+        );
+    }
+
+    #[test]
+    fn list_log_files_sorts_chronologically() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("logs");
+        fs::create_dir_all(&logs).unwrap();
+
+        let plain = logs.join("praxis.log");
+        let daily = logs.join("praxis.2026-12-21.log");
+        let hourly = logs.join("praxis.2026-12-21-14.log");
+        let next_day = logs.join("praxis.2026-12-22.log");
+
+        fs::write(&plain, "old\n").unwrap();
+        let old_time: SystemTime = DateTime::parse_from_rfc3339("2026-12-20T00:00:00Z")
+            .unwrap()
+            .into();
+        fs::File::options()
+            .write(true)
+            .open(&plain)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        fs::write(&hourly, "hourly\n").unwrap();
+        fs::write(&daily, "daily\n").unwrap();
+        fs::write(&next_day, "next\n").unwrap();
+
+        let found = list_log_files(&plain, LogRotation::Daily);
+        let names: Vec<_> = found
+            .iter()
+            .map(|e| e.path.file_name().unwrap().to_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "praxis.log",
+                "praxis.2026-12-21.log",
+                "praxis.2026-12-21-14.log",
+                "praxis.2026-12-22.log",
+            ]
+        );
+    }
+
+    #[test]
+    fn counter_filter_for_avoids_trace_escalation() {
+        assert_eq!(counter_directive_for(["off", "off", "off"]), None);
+        assert!(counter_filter_for(["off", "off", "off"]).is_none());
+
+        for (levels, expected) in [
+            (["praxis=error", "off", "off"], "off,praxis=error"),
+            (["praxis=error", "warn", "off"], "off,praxis=warn"),
+            (["tokio=trace,praxis=warn", "off", "off"], "off,praxis=warn"),
+            (
+                ["praxis=warn,praxis::rpc=debug", "off", "off"],
+                "off,praxis=warn,praxis::rpc=debug",
+            ),
+        ] {
+            assert_eq!(counter_directive_for(levels).as_deref(), Some(expected));
+            assert!(counter_filter_for(levels).is_some());
+        }
+    }
+
+    #[test]
+    fn redact_secrets_redacts_query_params_and_bearer_with_fast_path() {
+        let clean = "normal log line sess=s1 status=200";
+        assert!(matches!(redact_secrets(clean), Cow::Borrowed(_)));
+
+        assert_eq!(
+            redact_secrets("GET https://api.example.com/v1?key=abc123&x=1&API_KEY=xyz#frag"),
+            "GET https://api.example.com/v1?key=[REDACTED]&x=1&API_KEY=[REDACTED]#frag"
+        );
+        assert_eq!(
+            redact_secrets("Authorization: Bearer sk-secret-tok, bearer other_tok"),
+            "Authorization: Bearer [REDACTED], bearer [REDACTED]"
+        );
+        assert_eq!(
+            redact_secrets("?access_token=t1&password=p1&secret=s1&auth=a1&token=t2&apikey=k1"),
+            "?access_token=[REDACTED]&password=[REDACTED]&secret=[REDACTED]&auth=[REDACTED]&token=[REDACTED]&apikey=[REDACTED]"
+        );
+    }
+
+    #[test]
+    fn parse_line_header_handles_spans_and_pid() {
+        let h1 = parse_line_header(
+            r#"2026-12-21T10:00:00Z [pid=4242]  WARN rpc{method="session: list"}: praxis::rpc: slow"#,
+        )
+        .unwrap();
+        assert_eq!(h1.level, 1);
+        assert_eq!(h1.target, Some("praxis::rpc"));
+
+        let h2 = parse_line_header(
+            r#"2026-12-21T10:00:00Z ERROR outer{a=1}:inner{b="x: y"}: praxis::daemon: boom"#,
+        )
+        .unwrap();
+        assert_eq!(h2.level, 0);
+        assert_eq!(h2.target, Some("praxis::daemon"));
+
+        let h3 =
+            parse_line_header("2026-12-21T10:00:00Z  INFO [pid=99] praxis::agent: ready").unwrap();
+        assert_eq!(h3.level, 2);
+        assert_eq!(h3.target, Some("praxis::agent"));
     }
 }

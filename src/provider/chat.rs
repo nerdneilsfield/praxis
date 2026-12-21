@@ -25,6 +25,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::runtime::Runtime;
+use tracing::Instrument as _;
 
 const CANCEL_POLL: Duration = Duration::from_millis(25);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -285,11 +286,27 @@ fn expand_candidates(routes: &[Route]) -> Vec<Candidate> {
     for (route_idx, route) in routes.iter().enumerate() {
         let route_cd_key = route.cooldown_key();
         let accounts = match &route.auth {
-            Some((store, provider, _)) => store
-                .ordered_accounts(provider)
-                .ok()
-                .filter(|items| !items.is_empty())
-                .unwrap_or_else(|| vec![None]),
+            Some((store, provider, _)) => match store.ordered_accounts(provider) {
+                Ok(items) if !items.is_empty() => items,
+                Ok(_) => {
+                    tracing::debug!(
+                        provider = %provider,
+                        model = %route.key,
+                        "ordered_accounts returned empty; using default account slot"
+                    );
+                    vec![None]
+                }
+                Err(error) => {
+                    let err_str = error.to_string();
+                    tracing::warn!(
+                        provider = %provider,
+                        model = %route.key,
+                        error = %crate::logging::redact_secrets(&err_str),
+                        "failed to load ordered_accounts; falling back to default account slot"
+                    );
+                    vec![None]
+                }
+            },
             None => vec![None],
         };
         for account in accounts {
@@ -372,18 +389,41 @@ fn emit_retry_event(
     if delay_ms > 0 && payload.get("retry_at").is_none() {
         payload["retry_at"] = json!(crate::schedule::now_millis().saturating_add(delay_ms as i64));
     }
+    let raw_error = payload["error"].as_str().unwrap_or("");
+    let redacted_error = crate::logging::redact_secrets(raw_error);
     tracing::warn!(
         turn_id = turn_id.unwrap_or(""),
         attempt = payload["attempt"].as_u64().unwrap_or(0),
         delay_ms,
         failover = payload["failover"].as_str().unwrap_or(""),
-        error = payload["error"].as_str().unwrap_or(""),
+        error = %redacted_error,
         "model request retry"
     );
     if let Some(sink) = retry.as_mut() {
         sink(turn_id.unwrap_or_default(), &payload)?;
     }
     Ok(())
+}
+
+fn log_terminal_failure(
+    classification: &str,
+    route: &Route,
+    account: Option<&str>,
+    attempt: usize,
+    elapsed_ms: u64,
+    reason: &str,
+) {
+    let redacted = crate::logging::redact_secrets(reason);
+    tracing::warn!(
+        provider = route.provider.as_deref().unwrap_or(""),
+        model = %route.key,
+        account = account.unwrap_or(""),
+        attempt,
+        elapsed_ms,
+        classification,
+        reason = %redacted,
+        "model request failed"
+    );
 }
 
 fn record_earliest_park(
@@ -434,10 +474,33 @@ impl Provider for Chat {
     }
 
     fn set_fallbacks(&mut self, fallbacks: Vec<RuntimeModel>) {
+        let requested = fallbacks.len();
         self.fallbacks = fallbacks
             .into_iter()
-            .filter_map(|model| Route::from_runtime(model).ok())
+            .filter_map(|model| {
+                let key = model.key.clone();
+                match Route::from_runtime(model) {
+                    Ok(route) => Some(route),
+                    Err(error) => {
+                        let err_str = error.to_string();
+                        tracing::warn!(
+                            model = %key,
+                            error = %crate::logging::redact_secrets(&err_str),
+                            "skipping invalid fallback model route"
+                        );
+                        None
+                    }
+                }
+            })
             .collect();
+        if requested > 0 || !self.fallbacks.is_empty() {
+            tracing::debug!(
+                primary = %self.primary.key,
+                fallback_count = self.fallbacks.len(),
+                fallbacks = ?self.fallbacks.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
+                "configured fallback models"
+            );
+        }
     }
 
     fn respond(&mut self, request: Value) -> Result<ProviderResponse> {
@@ -497,7 +560,16 @@ impl Provider for Chat {
                 if cd.remaining <= RETRY_WAIT {
                     cooled_wait = Some((cand.clone(), cd));
                     healthy.push(cand);
-                } else if let Some((_, park_cd)) = best_parkable {
+                } else if let Some((park_cand, park_cd)) = best_parkable {
+                    let park_route = &routes[park_cand.route_idx];
+                    log_terminal_failure(
+                        "QuotaParked",
+                        park_route,
+                        park_cand.account.as_deref(),
+                        0,
+                        0,
+                        &park_cd.reason,
+                    );
                     return Err(park_or_error(
                         Some((
                             Instant::now() + park_cd.remaining.min(MAX_PARK_WAIT),
@@ -507,13 +579,29 @@ impl Provider for Chat {
                         None,
                     ));
                 } else {
+                    let cand_route = &routes[cand.route_idx];
+                    tracing::debug!(
+                        provider = cand_route.provider.as_deref().unwrap_or(""),
+                        model = %cand_route.key,
+                        account = cand.account.as_deref().unwrap_or(""),
+                        remaining_secs = cd.remaining.as_secs(),
+                        "all candidates cooled without parkable quota; trying shortest cooldown"
+                    );
                     healthy.push(cand);
                 }
             } else if let Some(first) = candidates.drain(..).next() {
                 healthy.push(first);
             }
+        } else if healthy.len() < candidates.len() {
+            tracing::debug!(
+                primary = %routes[0].key,
+                skipped = candidates.len() - healthy.len(),
+                remaining = healthy.len(),
+                "skipped cooled model candidates"
+            );
         }
         let total_candidates = healthy.len();
+        let call_started = Instant::now();
         let mut exchange_fut = Box::pin(async {
             let mut waited_cand_id = None;
             if let Some((cand, cd)) = cooled_wait {
@@ -552,6 +640,13 @@ impl Provider for Chat {
             for idx in 0..healthy.len() {
                 let cand = &healthy[idx];
                 if idx > 0 && cand.is_cooled() {
+                    let cooled_route = &routes[cand.route_idx];
+                    tracing::debug!(
+                        provider = cooled_route.provider.as_deref().unwrap_or(""),
+                        model = %cooled_route.key,
+                        account = cand.account.as_deref().unwrap_or(""),
+                        "skipping newly cooled fallback candidate"
+                    );
                     if let Some(cd) = cand.cooldown_info()
                         && cd.parkable
                     {
@@ -560,6 +655,17 @@ impl Provider for Chat {
                     continue;
                 }
                 let route = &routes[cand.route_idx];
+                if idx > 0 {
+                    tracing::info!(
+                        from_model = %routes[0].key,
+                        provider = route.provider.as_deref().unwrap_or(""),
+                        model = %route.key,
+                        account = cand.account.as_deref().unwrap_or(""),
+                        candidate_index = idx + 1,
+                        total_candidates,
+                        "switched to fallback candidate"
+                    );
+                }
                 let search_key = route.search_key();
                 let hosted_tool = requested_hosted
                     .as_deref()
@@ -612,6 +718,7 @@ impl Provider for Chat {
                 let mut force_refresh = false;
                 loop {
                     cancellation.check()?;
+                    let attempt_num = attempt + 1;
                     let retry_client = if attempt > 0 || force_refresh {
                         build_client(false, *force_http1).ok()
                     } else {
@@ -627,7 +734,7 @@ impl Provider for Chat {
                     tracing::debug!(
                         model = %route.key,
                         api = route.api.as_str(),
-                        attempt,
+                        attempt = attempt_num,
                         "sending model request"
                     );
                     let result = exchange(
@@ -637,6 +744,7 @@ impl Provider for Chat {
                         options.clone(),
                         headers.clone(),
                         route.provider.as_deref(),
+                        &route.key,
                         route.auth.as_ref(),
                         cand.account.as_deref(),
                         refresh_now,
@@ -644,6 +752,7 @@ impl Provider for Chat {
                         delta.as_mut().filter(|_| !quiet),
                     )
                     .await;
+                    let elapsed_ms = call_started.elapsed().as_millis() as u64;
                     let error = match result {
                         Ok(mut response) => {
                             if let Some(tool_name) = hosted_tool {
@@ -670,13 +779,15 @@ impl Provider for Chat {
                                 response.model = Some(route.key.clone());
                                 response.pricing = route.pricing;
                             }
-                            let (in_tok, out_tok) = response
-                                .usage
-                                .map_or((0, 0), |u| (u.input_tokens, u.output_tokens));
+                            let input_tokens = response.usage.map(|u| u.input_tokens);
+                            let output_tokens = response.usage.map(|u| u.output_tokens);
                             tracing::debug!(
                                 model = %route.key,
-                                input_tokens = in_tok,
-                                output_tokens = out_tok,
+                                attempt = attempt_num,
+                                elapsed_ms,
+                                first_token_ms = ?response.first_token_ms,
+                                input_tokens = ?input_tokens,
+                                output_tokens = ?output_tokens,
                                 "model request succeeded"
                             );
                             return Ok(response);
@@ -684,6 +795,14 @@ impl Provider for Chat {
                         Err(error) => error,
                     };
                     let Some(failure) = error.downcast_ref::<Failure>() else {
+                        log_terminal_failure(
+                            "Error",
+                            route,
+                            cand.account.as_deref(),
+                            attempt_num,
+                            elapsed_ms,
+                            &error.to_string(),
+                        );
                         let cd_key = cand.acct_cd_key.as_deref().unwrap_or(&cand.route_cd_key);
                         if has_uncooled_excluding(&healthy, idx + 1, cd_key) {
                             mark_cooldown(
@@ -724,6 +843,13 @@ impl Provider for Chat {
                                 )
                                 && is_hosted_tool_unsupported(msg)
                             {
+                                tracing::warn!(
+                                    provider = route.provider.as_deref().unwrap_or(""),
+                                    model = %route.key,
+                                    tool = hosted_tool.unwrap_or("web_search"),
+                                    reason = %crate::logging::redact_secrets(msg),
+                                    "hosted web_search unsupported; caching unsupported state"
+                                );
                                 crate::web_search::global_cache().set(
                                     search_key.clone(),
                                     crate::web_search::SearchCapability::Unsupported {
@@ -731,6 +857,14 @@ impl Provider for Chat {
                                     },
                                 );
                             }
+                            log_terminal_failure(
+                                "Permanent",
+                                route,
+                                cand.account.as_deref(),
+                                attempt_num,
+                                elapsed_ms,
+                                msg,
+                            );
                             if let Some(next) = next_healthy_candidate(&healthy, idx + 1) {
                                 emit_retry_event(
                                     retry,
@@ -747,7 +881,7 @@ impl Provider for Chat {
                             last_error = Some(error);
                             break;
                         }
-                        Failure::AuthRefresh { reason, .. } => {
+                        Failure::AuthRefresh { reason, message } => {
                             if route.is_oauth() && !auth_refreshed {
                                 auth_refreshed = true;
                                 force_refresh = true;
@@ -763,6 +897,14 @@ impl Provider for Chat {
                                 )?;
                                 continue;
                             }
+                            log_terminal_failure(
+                                "AccountAuth",
+                                route,
+                                cand.account.as_deref(),
+                                attempt_num,
+                                elapsed_ms,
+                                message,
+                            );
                             let cd_key = cand.acct_cd_key.as_deref().unwrap_or(&cand.route_cd_key);
                             if has_uncooled_excluding(&healthy, idx + 1, cd_key) {
                                 mark_cooldown(
@@ -790,7 +932,15 @@ impl Provider for Chat {
                             last_error = Some(error);
                             break;
                         }
-                        Failure::AccountAuth { reason, .. } => {
+                        Failure::AccountAuth { reason, message } => {
+                            log_terminal_failure(
+                                "AccountAuth",
+                                route,
+                                cand.account.as_deref(),
+                                attempt_num,
+                                elapsed_ms,
+                                message,
+                            );
                             let cd_key = cand.acct_cd_key.as_deref().unwrap_or(&cand.route_cd_key);
                             if has_uncooled_excluding(&healthy, idx + 1, cd_key) {
                                 mark_cooldown(
@@ -822,7 +972,7 @@ impl Provider for Chat {
                             reason,
                             delay,
                             parkable,
-                            ..
+                            message,
                         } => {
                             let cd_key = cand.acct_cd_key.as_deref().unwrap_or(&cand.route_cd_key);
                             let effective_delay = delay.filter(|d| !d.is_zero());
@@ -861,13 +1011,26 @@ impl Provider for Chat {
                                 last_error = Some(error);
                                 break;
                             }
+                            let classification = if earliest_park.is_some() {
+                                "QuotaParked"
+                            } else {
+                                "QuotaLimit"
+                            };
+                            log_terminal_failure(
+                                classification,
+                                route,
+                                cand.account.as_deref(),
+                                attempt_num,
+                                elapsed_ms,
+                                message,
+                            );
                             return Err(park_or_error(earliest_park.take(), Some(error)));
                         }
                         Failure::RateLimit {
                             reason,
                             delay,
                             no_quick_retry,
-                            ..
+                            message,
                         } => {
                             let effective_delay = delay.filter(|d| !d.is_zero());
                             let has_same_route_other_account =
@@ -912,6 +1075,19 @@ impl Provider for Chat {
                                     last_error = Some(error);
                                     break;
                                 }
+                                let classification = if earliest_park.is_some() {
+                                    "QuotaParked"
+                                } else {
+                                    "RateLimit"
+                                };
+                                log_terminal_failure(
+                                    classification,
+                                    route,
+                                    cand.account.as_deref(),
+                                    attempt_num,
+                                    elapsed_ms,
+                                    message,
+                                );
                                 return Err(park_or_error(earliest_park.take(), Some(error)));
                             }
                             if has_uncooled_excluding(&healthy, idx + 1, short_cd_key) {
@@ -954,6 +1130,14 @@ impl Provider for Chat {
                                     );
                                     record_earliest_park(&mut earliest_park, wait, reason);
                                 }
+                                log_terminal_failure(
+                                    "RateLimit",
+                                    route,
+                                    cand.account.as_deref(),
+                                    attempt_num,
+                                    elapsed_ms,
+                                    message,
+                                );
                                 last_error = Some(error);
                                 break;
                             }
@@ -970,6 +1154,14 @@ impl Provider for Chat {
                                 if let Some(wait) = effective_delay {
                                     record_earliest_park(&mut earliest_park, wait, reason);
                                 }
+                                log_terminal_failure(
+                                    "RateLimit",
+                                    route,
+                                    cand.account.as_deref(),
+                                    attempt_num,
+                                    elapsed_ms,
+                                    message,
+                                );
                                 last_error = Some(error);
                                 break;
                             };
@@ -991,7 +1183,7 @@ impl Provider for Chat {
                             reason,
                             delay,
                             http2,
-                            ..
+                            message,
                         } => {
                             let downgraded = *http2 && !*force_http1;
                             if *http2 {
@@ -1010,6 +1202,14 @@ impl Provider for Chat {
                                             Some(reason.clone()),
                                         );
                                     }
+                                    log_terminal_failure(
+                                        "RetryExhausted",
+                                        route,
+                                        cand.account.as_deref(),
+                                        attempt_num,
+                                        elapsed_ms,
+                                        message,
+                                    );
                                     emit_retry_event(
                                         retry,
                                         turn_id.as_deref(),
@@ -1024,6 +1224,19 @@ impl Provider for Chat {
                                     last_error = Some(error);
                                     break;
                                 }
+                                let classification = if earliest_park.is_some() {
+                                    "QuotaParked"
+                                } else {
+                                    "RetryExhausted"
+                                };
+                                log_terminal_failure(
+                                    classification,
+                                    route,
+                                    cand.account.as_deref(),
+                                    attempt_num,
+                                    elapsed_ms,
+                                    message,
+                                );
                                 cooldown::clear(&cand.route_cd_key);
                                 return Err(park_or_error(earliest_park.take(), Some(error)));
                             };
@@ -1044,19 +1257,33 @@ impl Provider for Chat {
                     }
                 }
             }
+            if let Some((_, _, ref reason)) = earliest_park {
+                log_terminal_failure(
+                    "QuotaParked",
+                    &routes[0],
+                    None,
+                    0,
+                    call_started.elapsed().as_millis() as u64,
+                    reason,
+                );
+            }
             Err(park_or_error(earliest_park, last_error))
         });
-        RUNTIME.block_on(async {
-            loop {
-                match tokio::time::timeout(CANCEL_POLL, &mut exchange_fut).await {
-                    Ok(result) => return result,
-                    Err(_) if cancellation.is_cancelled() => {
-                        return Err("turn cancelled".into());
+        let span = tracing::Span::current();
+        RUNTIME.block_on(
+            async {
+                loop {
+                    match tokio::time::timeout(CANCEL_POLL, &mut exchange_fut).await {
+                        Ok(result) => return result,
+                        Err(_) if cancellation.is_cancelled() => {
+                            return Err("turn cancelled".into());
+                        }
+                        Err(_) => {}
                     }
-                    Err(_) => {}
                 }
             }
-        })
+            .instrument(span),
+        )
     }
 }
 
@@ -1139,6 +1366,7 @@ async fn exchange(
     mut options: ChatOptions,
     mut headers: BTreeMap<String, String>,
     provider: Option<&str>,
+    model: &str,
     auth: Option<&(AuthStore, String, AuthMethod)>,
     account: Option<&str>,
     force_refresh: bool,
@@ -1220,11 +1448,24 @@ async fn exchange(
         client.exec_chat_stream(target, request, Some(&options)),
     )
     .await
-    .map_err(|_| Failure::Transient {
-        reason: "response timeout".into(),
-        delay: None,
-        message: "model endpoint timed out before responding".into(),
-        http2: false,
+    .map_err(|_| {
+        tracing::warn!(
+            provider = provider.unwrap_or(""),
+            model = %model,
+            account = account.unwrap_or(""),
+            timeout_secs = RESPONSE_TIMEOUT.as_secs(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            streamed_bytes = 0usize,
+            streamed_chunks = 0usize,
+            rollback = false,
+            "model response timeout before stream started"
+        );
+        Failure::Transient {
+            reason: "response timeout".into(),
+            delay: None,
+            message: "model endpoint timed out before responding".into(),
+            http2: false,
+        }
     })?
     .map_err(|error| {
         let failure = classify(&error, is_oauth);
@@ -1233,9 +1474,24 @@ async fn exchange(
     })?;
     let mut first_token_ms = None;
     let mut calling = false;
+    let mut streamed_bytes = 0usize;
+    let mut streamed_chunks = 0usize;
     let mut last_activity = Instant::now();
     loop {
         let Some(remaining) = remaining_stream_idle(last_activity, Instant::now()) else {
+            tracing::warn!(
+                provider = provider.unwrap_or(""),
+                model = %model,
+                account = account.unwrap_or(""),
+                timeout_secs = STREAM_IDLE_TIMEOUT.as_secs(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                idle_ms = last_activity.elapsed().as_millis() as u64,
+                streamed_bytes,
+                streamed_chunks,
+                first_token_ms = ?first_token_ms,
+                rollback = delta.is_some() && streamed_chunks > 0,
+                "model stream idle timeout"
+            );
             return Err(Box::new(Failure::Transient {
                 reason: "stream idle timeout".into(),
                 delay: None,
@@ -1245,11 +1501,26 @@ async fn exchange(
         };
         let next = tokio::time::timeout(remaining, response.stream.next())
             .await
-            .map_err(|_| Failure::Transient {
-                reason: "stream idle timeout".into(),
-                delay: None,
-                message: "model stream timed out waiting for data".into(),
-                http2: false,
+            .map_err(|_| {
+                tracing::warn!(
+                    provider = provider.unwrap_or(""),
+                    model = %model,
+                    account = account.unwrap_or(""),
+                    timeout_secs = STREAM_IDLE_TIMEOUT.as_secs(),
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    idle_ms = last_activity.elapsed().as_millis() as u64,
+                    streamed_bytes,
+                    streamed_chunks,
+                    first_token_ms = ?first_token_ms,
+                    rollback = delta.is_some() && streamed_chunks > 0,
+                    "model stream idle timeout"
+                );
+                Failure::Transient {
+                    reason: "stream idle timeout".into(),
+                    delay: None,
+                    message: "model stream timed out waiting for data".into(),
+                    http2: false,
+                }
             })?;
         let Some(event) = next else {
             break;
@@ -1261,6 +1532,8 @@ async fn exchange(
         })? {
             ChatStreamEvent::Chunk(chunk) => {
                 last_activity = Instant::now();
+                streamed_bytes += chunk.content.len();
+                streamed_chunks += 1;
                 if let Some(sink) = delta.as_deref_mut() {
                     sink(Delta::Text(&chunk.content));
                 }
@@ -1268,6 +1541,8 @@ async fn exchange(
             }
             ChatStreamEvent::ReasoningChunk(chunk) => {
                 last_activity = Instant::now();
+                streamed_bytes += chunk.content.len();
+                streamed_chunks += 1;
                 if let Some(sink) = delta.as_deref_mut() {
                     sink(Delta::Reasoning(&chunk.content));
                 }
@@ -1288,6 +1563,7 @@ async fn exchange(
             }
             ChatStreamEvent::ToolCallChunk(_) => {
                 last_activity = Instant::now();
+                streamed_chunks += 1;
                 if !calling && let Some(sink) = delta.as_deref_mut() {
                     sink(Delta::ToolCall);
                 }
@@ -1296,6 +1572,7 @@ async fn exchange(
             }
             ChatStreamEvent::ThoughtSignatureChunk(_) => {
                 last_activity = Instant::now();
+                streamed_chunks += 1;
                 first_token_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
             }
             // Start/Heartbeat frames are keepalives and must not reset the idle timeout.

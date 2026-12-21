@@ -249,6 +249,7 @@ impl Turn {
 
 struct Subscriber {
     id: u64,
+    session_id: String,
     tx: Sender<Frame>,
 }
 
@@ -612,9 +613,18 @@ pub(crate) struct Subscription {
 }
 
 impl Subscription {
-    pub(crate) fn push(entry: &Shared, guard: &mut Entry, tx: Sender<Frame>) -> Self {
+    pub(crate) fn push(
+        entry: &Shared,
+        guard: &mut Entry,
+        session_id: &str,
+        tx: Sender<Frame>,
+    ) -> Self {
         let id = NEXT_SUBSCRIBER.fetch_add(1, Ordering::Relaxed);
-        guard.subscribers.push(Subscriber { id, tx });
+        guard.subscribers.push(Subscriber {
+            id,
+            session_id: session_id.to_owned(),
+            tx,
+        });
         Self {
             entry: Arc::clone(entry),
             id,
@@ -868,7 +878,16 @@ fn format_manage_status(
 pub(crate) fn spawn_background(state: &Path, config: Option<&Path>) -> Result<Child> {
     fs::create_dir_all(state)?;
     let stderr_path = state.join("daemon.stderr");
-    let stderr = fs::File::create(&stderr_path)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let stderr = opts.open(&stderr_path)?;
+    #[cfg(unix)]
+    fs::set_permissions(&stderr_path, fs::Permissions::from_mode(0o600))?;
     let mut command = ProcessCommand::new(std::env::current_exe()?);
     command
         .arg("--state-dir")
@@ -921,6 +940,13 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     fs::create_dir_all(state)?;
     let state = state.canonicalize()?;
+    tracing::info!(
+        pid = std::process::id(),
+        version = env!("CARGO_PKG_VERSION"),
+        build = crate::rpc::build_id(),
+        state = %state.display(),
+        "daemon starting"
+    );
     let settings = Arc::new(Settings::load(config)?);
     crate::config::refresh_model_metadata_background(
         state.clone(),
@@ -930,14 +956,21 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
     let replaced = prepare_socket(&state, &path)?;
     // Recovery runs before the socket exists, so a client that sees the
     // socket sees a history that is already closed.
-    for id in history::recover(&state)? {
-        tracing::warn!("session {id} has an execution whose result is unknown");
+    for recovered in history::recover_detailed(&state)? {
+        tracing::warn!(
+            session_id = %recovered.session_id,
+            executions = recovered.executions,
+            processes = recovered.processes,
+            decisions = recovered.decisions,
+            turns = recovered.turns,
+            "recovered interrupted session state after daemon restart"
+        );
     }
     for job in history::recover_jobs(&state)? {
         tracing::warn!(
-            "job {} on session {} interrupted after daemon restart",
-            job.id,
-            job.session_id
+            job_id = %job.id,
+            session_id = %job.session_id,
+            "job interrupted after daemon restart"
         );
         let _ = history::publish(
             &state,
@@ -954,7 +987,7 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
     let bound_id = fs::symlink_metadata(&path)
         .ok()
         .map(|meta| (meta.dev(), meta.ino()));
-    tracing::info!("listening on {}", path.display());
+    tracing::info!(socket = %path.display(), "daemon listening");
     let stale_exec_dir = state.join("exec");
     thread::spawn(move || {
         crate::runtime::remove_stale_dirs(Path::new("/tmp"));
@@ -992,7 +1025,9 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
     thread::spawn(move || {
         // The first signal ends the service. The handler goes with it, so a
         // second signal kills the daemon.
-        signals.forever().next();
+        if let Some(signal) = signals.forever().next() {
+            tracing::info!(signal, "daemon received shutdown signal");
+        }
         halt(&signalled);
     });
     let rpc_rt = tokio::runtime::Builder::new_multi_thread()
@@ -1006,6 +1041,7 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
         Arc::clone(&svc.bridges),
     );
     let scheduler = start_scheduler(svc.clone());
+    tracing::info!(bridges = svc.settings.bridge.len(), "daemon ready");
     if io::IsTerminal::is_terminal(&io::stderr()) {
         let s = crate::cli_style::Style::stderr();
         let mut lines = vec![format!(
@@ -1070,6 +1106,10 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
         eprintln!("{}", crate::cli_style::Style::stderr().ok("daemon stopped"));
     }
     rpc_rt.shutdown_timeout(Duration::from_millis(500));
+    tracing::info!(
+        elapsed_ms = svc.started.elapsed().as_millis() as u64,
+        "daemon stopped"
+    );
     outcome
 }
 
@@ -2047,7 +2087,7 @@ fn listen(
         let rpc_ctx = rpc_ctx.clone();
         rpc_rt.spawn(async move {
             if let Err(error) = crate::rpc::server::serve_unix(stream, rpc_ctx).await {
-                tracing::warn!("rpc: {error}");
+                tracing::warn!(error = %error, "rpc connection failed");
             }
         });
     }
@@ -2101,60 +2141,90 @@ fn supervise(
         backoff: Duration,
     }
     const INITIAL_BACKOFF: Duration = Duration::from_secs(2);
+    const MAX_BRIDGE_LOG_BYTES: u64 = 16 * 1024 * 1024;
+    fn rotate_bridge_log(log_path: &Path) {
+        let Ok(meta) = fs::metadata(log_path) else {
+            return;
+        };
+        if meta.len() < MAX_BRIDGE_LOG_BYTES {
+            return;
+        }
+        let mut backup = log_path.as_os_str().to_os_string();
+        backup.push(".1");
+        if let Err(error) = fs::rename(log_path, &backup) {
+            tracing::warn!(
+                path = %log_path.display(),
+                error = %error,
+                "failed to rotate oversized bridge log"
+            );
+        } else {
+            tracing::info!(
+                path = %log_path.display(),
+                bytes = meta.len(),
+                "rotated oversized bridge log"
+            );
+        }
+    }
     fn spawn_bridge(bridge: &Bridge, log_path: &Path) -> io::Result<Child> {
-        fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_path)
-            .and_then(|log| {
-                let mut command = if bridge.login_shell.unwrap_or(true) {
-                    let shell = std::env::var_os("SHELL")
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "/bin/sh".into());
-                    let mut login = ProcessCommand::new(&shell);
-                    // Pass argv unchanged. exec keeps the supervised PID and signal handling.
-                    if Path::new(&shell).ends_with("fish") {
-                        login.args(["-l", "-c", "exec $argv"]);
-                    } else {
-                        login.args(["-l", "-c", r#"exec "$@""#, "praxis-bridge"]);
-                    }
-                    login.arg(&bridge.command);
-                    login
+        rotate_bridge_log(log_path);
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(log_path).and_then(|log| {
+            #[cfg(unix)]
+            fs::set_permissions(log_path, fs::Permissions::from_mode(0o600))?;
+            let mut command = if bridge.login_shell.unwrap_or(true) {
+                let shell = std::env::var_os("SHELL")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "/bin/sh".into());
+                let mut login = ProcessCommand::new(&shell);
+                // Pass argv unchanged. exec keeps the supervised PID and signal handling.
+                if Path::new(&shell).ends_with("fish") {
+                    login.args(["-l", "-c", "exec $argv"]);
                 } else {
-                    ProcessCommand::new(&bridge.command)
-                };
-                command.stdin(Stdio::null());
-                // macOS has no PDEATHSIG. Keep the write end in Child.stdin.
-                // The monitor inherits only the read end. exec preserves the
-                // supervised PID and the bridge itself still sees /dev/null.
-                #[cfg(target_os = "macos")]
-                let mut command = {
-                    let mut wrapper = ProcessCommand::new("/bin/sh");
-                    wrapper
-                        .args([
-                            "-c",
-                            r#"
+                    login.args(["-l", "-c", r#"exec "$@""#, "praxis-bridge"]);
+                }
+                login.arg(&bridge.command);
+                login
+            } else {
+                ProcessCommand::new(&bridge.command)
+            };
+            command.stdin(Stdio::null());
+            // macOS has no PDEATHSIG. Keep the write end in Child.stdin.
+            // The monitor inherits only the read end. exec preserves the
+            // supervised PID and the bridge itself still sees /dev/null.
+            #[cfg(target_os = "macos")]
+            let mut command = {
+                let mut wrapper = ProcessCommand::new("/bin/sh");
+                wrapper
+                    .args([
+                        "-c",
+                        r#"
                         bridge=$$
                         (read -r _; kill -TERM "$bridge" 2>/dev/null) <&0 &
                         exec "$@" </dev/null
                     "#,
-                            "praxis-bridge-watch",
-                        ])
-                        .arg(command.get_program())
-                        .args(command.get_args());
-                    wrapper.stdin(Stdio::piped());
-                    wrapper
-                };
-                command
-                    .envs(&bridge.env)
-                    .args(&bridge.args)
-                    .stdout(Stdio::from(log.try_clone()?))
-                    .stderr(Stdio::from(log));
-                // `serve()` runs `supervise` on the daemon's long-lived main thread,
-                // so `PR_SET_PDEATHSIG` tracks the daemon's lifetime across SIGKILL.
-                crate::cancel::set_pdeathsig(&mut command);
-                command.spawn()
-            })
+                        "praxis-bridge-watch",
+                    ])
+                    .arg(command.get_program())
+                    .args(command.get_args());
+                wrapper.stdin(Stdio::piped());
+                wrapper
+            };
+            command
+                .envs(&bridge.env)
+                .args(&bridge.args)
+                .stdout(Stdio::from(log.try_clone()?))
+                .stderr(Stdio::from(log));
+            // `serve()` runs `supervise` on the daemon's long-lived main thread,
+            // so `PR_SET_PDEATHSIG` tracks the daemon's lifetime across SIGKILL.
+            crate::cancel::set_pdeathsig(&mut command);
+            command.spawn()
+        })
     }
 
     let mut states = Vec::with_capacity(config.len());
@@ -2186,7 +2256,11 @@ fn supervise(
                 });
             }
             Err(error) => {
-                tracing::warn!("bridge {} did not start: {error}", bridge.name);
+                tracing::warn!(
+                    bridge = %bridge.name,
+                    error = %error,
+                    "bridge failed to start"
+                );
                 states.push(BridgeRuntime {
                     name: bridge.name.clone(),
                     command: bridge.command.clone(),
@@ -2228,7 +2302,11 @@ fn supervise(
                         if ran_long {
                             slot.backoff = INITIAL_BACKOFF;
                         }
-                        tracing::warn!("bridge {} exited with {status}", slot.config.name);
+                        tracing::warn!(
+                            bridge = %slot.config.name,
+                            status = %status,
+                            "bridge exited"
+                        );
                         let mut guard = bridge_states.lock().unwrap();
                         if let Some(entry) = guard.get_mut(slot.idx) {
                             entry.state = BridgeState::Exited;
@@ -2245,7 +2323,11 @@ fn supervise(
                     match spawn_bridge(&slot.config, &slot.log_path) {
                         Ok(child) => {
                             let pid = child.id();
-                            tracing::info!("bridge {} restarted (pid {pid})", slot.config.name);
+                            tracing::info!(
+                                bridge = %slot.config.name,
+                                pid,
+                                "bridge restarted"
+                            );
                             slot.child = Some(child);
                             slot.started = Some(Instant::now());
                             slot.next_restart = None;
@@ -2259,7 +2341,11 @@ fn supervise(
                             }
                         }
                         Err(error) => {
-                            tracing::warn!("bridge {} restart failed: {error}", slot.config.name);
+                            tracing::warn!(
+                                bridge = %slot.config.name,
+                                error = %error,
+                                "bridge restart failed"
+                            );
                             let mut guard = bridge_states.lock().unwrap();
                             if let Some(entry) = guard.get_mut(slot.idx) {
                                 entry.state = BridgeState::Failed;
@@ -2943,6 +3029,11 @@ fn start_auto_on_idle(svc: &Service, session: &str) -> Result<()> {
     }
     let until_todos = auto_until_todos(svc, session, &goal);
     if until_todos && todos_all_done(svc, session) {
+        tracing::info!(
+            session_id = %session,
+            reason = "all todos done",
+            "auto stopped"
+        );
         publish_on(
             svc,
             session,
@@ -3192,6 +3283,11 @@ fn stop_auto_while_working(svc: &Service, slot: &SessionSlot) -> Result<String> 
         return Err("auto mode is not active".into());
     }
     let _ = history::delete_quota_park_schedules(&svc.state, &slot.id);
+    tracing::info!(
+        session_id = %slot.id,
+        reason = "stopped by user",
+        "auto stopped"
+    );
     let event = history::publish(
         &svc.state,
         &slot.id,
@@ -5499,6 +5595,10 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
             return Err(format!("session {id} has an undo in progress").into());
         }
         if is_quota_park && guard.working {
+            tracing::debug!(
+                session_id = %id,
+                "quota_park wake skipped; session already working"
+            );
             if let Some(due) = send.claim_due_schedule {
                 let _ = history::delete_due_schedule(&svc.state, &due.id, due.next_at)?;
             }
@@ -5600,6 +5700,14 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
         injected,
         turn,
     };
+    if is_quota_park {
+        tracing::info!(
+            session_id = %id,
+            turn_id = %turn_id,
+            delivery_seq = event.seq,
+            "quota_park wake started turn"
+        );
+    }
     let svc = svc.clone();
     thread::spawn(move || drive(session, config, slot, work, svc));
     Ok(Posted {
@@ -6272,7 +6380,12 @@ fn deliver_job_wake(svc: &Service, row: &history::JobRow) -> bool {
         Err(err) if schedule_error_is_transient(&err) => false,
         Err(_) if svc.stopping.load(Ordering::Acquire) => true,
         Err(err) => {
-            tracing::warn!("job {} wake delivery failed: {err}", fresh.id);
+            tracing::warn!(
+                job_id = %fresh.id,
+                session_id = %fresh.session_id,
+                error = %err,
+                "job wake delivery failed"
+            );
             if schedule_error_is_permanent(&err) {
                 let _ = history::set_job_wake_skipped(&svc.state, &fresh.id);
                 true
@@ -7057,61 +7170,88 @@ fn start_scheduler(svc: Service) -> thread::JoinHandle<()> {
             }
             let mut had_deferred = false;
             let now = crate::schedule::now_millis();
-            if let Ok(due) = history::due_schedules(&svc.state, now) {
-                for job in due {
-                    if svc.stopping.load(Ordering::Acquire) {
-                        return;
+            let due = match history::due_schedules(&svc.state, now) {
+                Ok(due) => due,
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to query due schedules");
+                    Vec::new()
+                }
+            };
+            for job in due {
+                if svc.stopping.load(Ordering::Acquire) {
+                    return;
+                }
+                let from = format!("schedule:{}", job.id);
+                let origin = json!({"channel": &from});
+                let is_quota_park = job.created_by.as_deref() == Some(history::QUOTA_PARK_CREATOR);
+                let depth = if is_quota_park {
+                    0
+                } else {
+                    job.created_by
+                        .as_deref()
+                        .map_or(0, |creator| sender_depth(&svc, creator))
+                };
+                let callback = is_quota_park
+                    || job
+                        .created_by
+                        .as_deref()
+                        .is_none_or(|creator| creator == job.session_id);
+                match post_message(
+                    &svc,
+                    &job.session_id,
+                    AgentSend {
+                        text: &job.prompt,
+                        how: "queue",
+                        from: &from,
+                        from_name: None,
+                        sender_depth: depth,
+                        sender_turn: "",
+                        callback,
+                        retain_when_idle: false,
+                        notify: Some(false),
+                        question_id: None,
+                        origin: Some(&origin),
+                        claim_due_schedule: Some(&job),
+                    },
+                ) {
+                    Ok(posted) => {
+                        if posted.seq > 0 && !posted.duplicate {
+                            tracing::info!(
+                                schedule_id = %job.id,
+                                session_id = %job.session_id,
+                                kind = job.kind.as_str(),
+                                delivery_seq = posted.seq,
+                                is_quota_park,
+                                "schedule fired"
+                            );
+                        }
                     }
-                    let from = format!("schedule:{}", job.id);
-                    let origin = json!({"channel": &from});
-                    let is_quota_park =
-                        job.created_by.as_deref() == Some(history::QUOTA_PARK_CREATOR);
-                    let depth = if is_quota_park {
-                        0
-                    } else {
-                        job.created_by
-                            .as_deref()
-                            .map_or(0, |creator| sender_depth(&svc, creator))
-                    };
-                    let callback = is_quota_park
-                        || job
-                            .created_by
-                            .as_deref()
-                            .is_none_or(|creator| creator == job.session_id);
-                    match post_message(
-                        &svc,
-                        &job.session_id,
-                        AgentSend {
-                            text: &job.prompt,
-                            how: "queue",
-                            from: &from,
-                            from_name: None,
-                            sender_depth: depth,
-                            sender_turn: "",
-                            callback,
-                            retain_when_idle: false,
-                            notify: Some(false),
-                            question_id: None,
-                            origin: Some(&origin),
-                            claim_due_schedule: Some(&job),
-                        },
-                    ) {
-                        Ok(_) => {}
-                        Err(err) if schedule_error_is_transient(&err) => {
+                    Err(err) if schedule_error_is_transient(&err) => {
+                        tracing::debug!(
+                            schedule_id = %job.id,
+                            session_id = %job.session_id,
+                            is_quota_park,
+                            error = %err,
+                            "schedule delivery deferred"
+                        );
+                        had_deferred = true;
+                        continue;
+                    }
+                    Err(_) if svc.stopping.load(Ordering::Acquire) => return,
+                    Err(err) => {
+                        tracing::warn!(
+                            schedule_id = %job.id,
+                            session_id = %job.session_id,
+                            is_quota_park,
+                            error = %err,
+                            "schedule delivery failed"
+                        );
+                        if schedule_error_is_permanent(&err) {
+                            let _ = history::delete_due_schedule(&svc.state, &job.id, job.next_at);
+                        } else {
                             had_deferred = true;
-                            continue;
                         }
-                        Err(_) if svc.stopping.load(Ordering::Acquire) => return,
-                        Err(err) => {
-                            tracing::warn!("schedule {} delivery failed: {err}", job.id);
-                            if schedule_error_is_permanent(&err) {
-                                let _ =
-                                    history::delete_due_schedule(&svc.state, &job.id, job.next_at);
-                            } else {
-                                had_deferred = true;
-                            }
-                            continue;
-                        }
+                        continue;
                     }
                 }
             }
@@ -7818,7 +7958,12 @@ fn dispatch_scoped_watches(svc: &Service) -> bool {
                     }
                     Err(_) if svc.stopping.load(Ordering::Acquire) => return has_watches,
                     Err(err) => {
-                        tracing::warn!("watch {} delivery failed: {err}", watch.id);
+                        tracing::warn!(
+                            watch_id = %watch.id,
+                            session_id = %watch.holder,
+                            error = %err,
+                            "watch delivery failed"
+                        );
                         if schedule_error_is_permanent(&err) {
                             let _ = history::delete_watch(&svc.state, &watch.holder, &watch.id);
                         }
@@ -7864,7 +8009,12 @@ fn dispatch_scoped_watches(svc: &Service) -> bool {
                     Err(err) if schedule_error_is_transient(&err) => break,
                     Err(_) if svc.stopping.load(Ordering::Acquire) => return has_watches,
                     Err(err) => {
-                        tracing::warn!("watch {} inject delivery failed: {err}", watch.id);
+                        tracing::warn!(
+                            watch_id = %watch.id,
+                            session_id = %watch.holder,
+                            error = %err,
+                            "watch inject delivery failed"
+                        );
                         if schedule_error_is_permanent(&err) {
                             let _ = history::delete_watch(&svc.state, &watch.holder, &watch.id);
                         }
@@ -8903,6 +9053,14 @@ fn close(
             if reason.starts_with("budget exhausted") {
                 guard.ops.clear();
             }
+            if reason.starts_with("blocked:")
+                || reason.starts_with("turn failed:")
+                || reason == "unattended wake limit reached"
+            {
+                tracing::warn!(session_id = %slot.id, reason = %reason, "auto stopped");
+            } else {
+                tracing::info!(session_id = %slot.id, reason = %reason, "auto stopped");
+            }
             publish_on_locked(
                 svc,
                 slot,
@@ -8972,39 +9130,68 @@ fn close(
     guard.active = None;
     guard.working = false;
     guard.delivering.clear();
-    if let Some((wait, reason)) = quota_park
-        && will_park
-    {
-        const QUOTA_RESUME_PROMPT: &str = "<quota_resumed>\n模型额度或限流冷却已结束，这是自动恢复。请从中断处继续完成之前的任务。\n</quota_resumed>";
-        let now = crate::schedule::now_millis();
-        let resume_at = now.saturating_add(i64::try_from(wait.as_millis()).unwrap_or(i64::MAX));
-        let spec = chrono::DateTime::from_timestamp_millis(resume_at)
-            .map(|dt| dt.to_rfc3339())
-            .unwrap_or_else(|| format!("{}s", wait.as_secs().max(1)));
-        let _ = history::delete_quota_park_schedules(&svc.state, &slot.id);
-        if let Ok(row) = history::insert_schedule(
-            &svc.state,
-            &slot.id,
-            QUOTA_RESUME_PROMPT,
-            crate::schedule::ScheduleKind::At,
-            &spec,
-            resume_at,
-            Some(history::QUOTA_PARK_CREATOR),
-            now,
-        ) {
-            svc.wake_scheduler();
-            publish_on_locked(
-                svc,
-                slot,
-                &mut guard,
-                &turn.id,
-                "quota_parked",
-                &json!({
-                    "resume_at": resume_at,
-                    "reason": reason,
-                    "schedule_id": row.id,
-                    "park_count": parks_used + 1,
-                }),
+    if let Some((wait, reason)) = quota_park {
+        if will_park {
+            const QUOTA_RESUME_PROMPT: &str = "<quota_resumed>\n模型额度或限流冷却已结束，这是自动恢复。请从中断处继续完成之前的任务。\n</quota_resumed>";
+            let now = crate::schedule::now_millis();
+            let resume_at = now.saturating_add(i64::try_from(wait.as_millis()).unwrap_or(i64::MAX));
+            let spec = chrono::DateTime::from_timestamp_millis(resume_at)
+                .map(|dt| dt.to_rfc3339())
+                .unwrap_or_else(|| format!("{}s", wait.as_secs().max(1)));
+            let _ = history::delete_quota_park_schedules(&svc.state, &slot.id);
+            match history::insert_schedule(
+                &svc.state,
+                &slot.id,
+                QUOTA_RESUME_PROMPT,
+                crate::schedule::ScheduleKind::At,
+                &spec,
+                resume_at,
+                Some(history::QUOTA_PARK_CREATOR),
+                now,
+            ) {
+                Ok(row) => {
+                    svc.wake_scheduler();
+                    tracing::info!(
+                        session_id = %slot.id,
+                        turn_id = %turn.id,
+                        schedule_id = %row.id,
+                        park_count = parks_used + 1,
+                        wait_ms = wait.as_millis() as u64,
+                        resume_at,
+                        reason = %reason,
+                        "scheduled quota_park wake"
+                    );
+                    publish_on_locked(
+                        svc,
+                        slot,
+                        &mut guard,
+                        &turn.id,
+                        "quota_parked",
+                        &json!({
+                            "resume_at": resume_at,
+                            "reason": reason,
+                            "schedule_id": row.id,
+                            "park_count": parks_used + 1,
+                        }),
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        session_id = %slot.id,
+                        turn_id = %turn.id,
+                        error = %err,
+                        "failed to schedule quota_park wake"
+                    );
+                }
+            }
+        } else if !svc.stopping.load(Ordering::Acquire) {
+            tracing::warn!(
+                session_id = %slot.id,
+                turn_id = %turn.id,
+                parks_used,
+                auto_budget_exhausted,
+                reason = %reason,
+                "quota_park skipped"
             );
         }
     }
@@ -9074,6 +9261,12 @@ fn continue_auto(svc: &Service, session_id: &str, turn_id: &str, prompt: &str) {
         },
     ) {
         Ok(posted) if posted.retained => {
+            tracing::warn!(
+                session_id = %session_id,
+                turn_id = %turn_id,
+                reason = "paused or unattended wake limit reached",
+                "auto stopped"
+            );
             publish_on(
                 svc,
                 session_id,
@@ -9084,6 +9277,12 @@ fn continue_auto(svc: &Service, session_id: &str, turn_id: &str, prompt: &str) {
         }
         Ok(_) => {}
         Err(err) => {
+            tracing::warn!(
+                session_id = %session_id,
+                turn_id = %turn_id,
+                error = %err,
+                "auto stopped: failed to continue"
+            );
             publish_on(
                 svc,
                 session_id,
@@ -9250,7 +9449,27 @@ fn send_event(entry: &mut Entry, event: &Event) {
 fn send_all(entry: &mut Entry, frame: Frame) {
     entry
         .subscribers
-        .retain(|sub| sub.tx.try_send(frame.clone()).is_ok());
+        .retain(|sub| match sub.tx.try_send(frame.clone()) {
+            Ok(()) => true,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!(
+                    session_id = %sub.session_id,
+                    subscriber_id = sub.id,
+                    lagged = true,
+                    capacity = SUBSCRIBER_CHANNEL_CAP,
+                    "evicting lagged session subscriber"
+                );
+                false
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                tracing::debug!(
+                    session_id = %sub.session_id,
+                    subscriber_id = sub.id,
+                    "dropping closed session subscriber"
+                );
+                false
+            }
+        });
 }
 
 /// Give a lifecycle event to every watcher of its project, with the session,
@@ -9292,7 +9511,20 @@ fn notify_watchers(
                 payload: event.payload.clone(),
             }))
         });
-        watcher.tx.try_send(f.clone()).is_ok()
+        match watcher.tx.try_send(f.clone()) {
+            Ok(()) => true,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!(
+                    session_id = %id,
+                    watcher_id = watcher.id,
+                    lagged = true,
+                    capacity = SUBSCRIBER_CHANNEL_CAP,
+                    "evicting lagged event watcher"
+                );
+                false
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+        }
     });
 }
 
@@ -9691,7 +9923,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(SUBSCRIBER_CHANNEL_CAP);
         let _sub = {
             let mut guard = slot_entry.lock().unwrap();
-            Subscription::push(&slot_entry, &mut guard, tx)
+            Subscription::push(&slot_entry, &mut guard, &id, tx)
         };
         drop(UndoFlag {
             entry: Arc::clone(&slot_entry),

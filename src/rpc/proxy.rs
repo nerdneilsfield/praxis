@@ -15,8 +15,26 @@ pub fn run(state: &Path, config: Option<&Path>) -> Result<()> {
         .enable_all()
         .build()?;
     let result: Result<()> = runtime.block_on(async move {
-        client::ensure_local(state, config).await?;
-        let stream = UnixStream::connect(&sock_path).await?;
+        if let Err(err) = client::ensure_local(state, config).await {
+            tracing::warn!(
+                socket = %sock_path.display(),
+                error = %err,
+                "rpc proxy failed to ensure local daemon"
+            );
+            return Err(err.into());
+        }
+        let stream = match UnixStream::connect(&sock_path).await {
+            Ok(stream) => stream,
+            Err(err) => {
+                tracing::warn!(
+                    socket = %sock_path.display(),
+                    error = %err,
+                    "rpc proxy connect failed"
+                );
+                return Err(err.into());
+            }
+        };
+        tracing::debug!(socket = %sock_path.display(), "rpc proxy connected");
         let (mut sock_r, mut sock_w) = stream.into_split();
         let mut stdin = io::stdin();
         let mut stdout = io::stdout();
@@ -36,10 +54,16 @@ pub fn run(state: &Path, config: Option<&Path>) -> Result<()> {
         tokio::select! {
             res = &mut to_sock => {
                 match res.map_err(std::io::Error::other) {
-                    Ok(Ok(_)) => {
-                        to_stdout.await.map_err(std::io::Error::other)??;
+                    Ok(Ok(bytes)) => {
+                        tracing::debug!(bytes, "rpc proxy stdin EOF");
+                        if let Err(err) = to_stdout.await.map_err(std::io::Error::other).and_then(|r| r) {
+                            tracing::warn!(error = %err, "rpc proxy socket-to-stdout transport error");
+                            return Err(err.into());
+                        }
+                        tracing::debug!("rpc proxy disconnected");
                     }
                     Ok(Err(err)) | Err(err) => {
+                        tracing::warn!(error = %err, "rpc proxy stdin-to-socket transport error");
                         to_stdout.abort();
                         return Err(err.into());
                     }
@@ -47,7 +71,15 @@ pub fn run(state: &Path, config: Option<&Path>) -> Result<()> {
             }
             res = &mut to_stdout => {
                 to_sock.abort();
-                res.map_err(std::io::Error::other)??;
+                match res.map_err(std::io::Error::other) {
+                    Ok(Ok(bytes)) => {
+                        tracing::debug!(bytes, "rpc proxy daemon socket EOF");
+                    }
+                    Ok(Err(err)) | Err(err) => {
+                        tracing::warn!(error = %err, "rpc proxy socket-to-stdout transport error");
+                        return Err(err.into());
+                    }
+                }
             }
         }
         Ok(())

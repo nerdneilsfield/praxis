@@ -37,6 +37,12 @@ pub struct Args {
 /// Restrict this process as `args` says and replace it with the program.
 /// Returns only when that fails.
 pub fn run(args: Args) -> Result<()> {
+    tracing::debug!(
+        mode = %args.mode.as_str(),
+        network = args.network,
+        gpu = args.gpu,
+        "applying sandbox"
+    );
     let mut command = Command::new(&args.command[0]);
     command.args(&args.command[1..]);
     if args.mode != SandboxMode::Off {
@@ -49,11 +55,32 @@ pub fn run(args: Args) -> Result<()> {
         // Seatbelt matches resolved paths, and /tmp is a link on macOS.
         let roots: Vec<PathBuf> = roots
             .iter()
-            .filter_map(|root| root.canonicalize().ok())
+            .filter_map(|root| match root.canonicalize() {
+                Ok(canonical) => Some(canonical),
+                Err(error) => {
+                    tracing::warn!(
+                        path = %root.display(),
+                        error = %error,
+                        "skipping non-canonicalizable writable root"
+                    );
+                    None
+                }
+            })
             .collect();
-        command = restrict(command, &roots, args.network, args.gpu)?;
+        command = restrict(command, &roots, args.network, args.gpu).inspect_err(|error| {
+            tracing::error!(
+                mode = %args.mode.as_str(),
+                error = %error,
+                "sandbox setup failed"
+            );
+        })?;
     }
     let error = command.exec();
+    tracing::error!(
+        program = %args.command[0].to_string_lossy(),
+        error = %error,
+        "sandboxed exec failed"
+    );
     Err(format!("{}: {error}", args.command[0].to_string_lossy()).into())
 }
 
@@ -193,6 +220,12 @@ pub(crate) fn command(
     artifacts: &Path,
     program: impl AsRef<OsStr>,
 ) -> Result<Command> {
+    tracing::debug!(
+        mode = %policy.mode.as_str(),
+        network = policy.network,
+        gpu = policy.gpu,
+        "preparing sandboxed command"
+    );
     if policy.mode == SandboxMode::Off {
         return Ok(Command::new(program));
     }

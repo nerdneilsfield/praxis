@@ -554,6 +554,8 @@ pub struct Session {
     client_surface: Option<ClientSurface>,
     /// Pending `how = "inject"` messages to deliver before the next main user message.
     pending_injects: Vec<InboxMessage>,
+    /// Number of model requests issued in the currently open turn.
+    turn_steps: u32,
 }
 
 enum PlannedCall {
@@ -700,6 +702,7 @@ impl Session {
             measured: None,
             client_surface: None,
             pending_injects: Vec::new(),
+            turn_steps: 0,
         })
     }
 
@@ -1057,6 +1060,12 @@ impl Session {
         self.prepare_turn();
         self.history.begin_turn()?;
         let turn = self.history.turn_id().to_owned();
+        let span = tracing::info_span!(
+            "turn",
+            session_id = %self.history.session,
+            turn_id = %turn,
+        );
+        let _enter = span.enter();
         let source = from.map(|id| AgentSource {
             id,
             name: None,
@@ -1535,6 +1544,10 @@ impl Session {
         match self.compact_in_turn(Some(model), input, request, auto, reason) {
             Ok(false) => {
                 *auto_compact = false;
+                tracing::warn!(
+                    reason = reason.as_str(),
+                    "disabling auto_compact for turn: compaction did not reduce context"
+                );
                 Ok(())
             }
             Ok(true) => Ok(()),
@@ -1553,6 +1566,10 @@ impl Session {
                     ) {
                         Ok(false) => {
                             *auto_compact = false;
+                            tracing::warn!(
+                                reason = "context_overflow",
+                                "disabling auto_compact for turn: post-fold compaction did not reduce context"
+                            );
                             Ok(())
                         }
                         Ok(true) => Ok(()),
@@ -1563,12 +1580,20 @@ impl Session {
                                     .is_some() =>
                         {
                             *auto_compact = false;
+                            tracing::warn!(
+                                reason = "context_overflow",
+                                "disabling auto_compact for turn: post-fold compaction overflowed"
+                            );
                             Ok(())
                         }
                         Err(other) => Err(other),
                     }
                 } else if auto {
                     *auto_compact = false;
+                    tracing::warn!(
+                        reason = "context_overflow",
+                        "disabling auto_compact for turn: compaction overflowed with no outputs to fold"
+                    );
                     Ok(())
                 } else {
                     Err(err)
@@ -2086,22 +2111,36 @@ impl Session {
                 }))?;
                 self.record_response_usage(&response, "compact", Some(turn))?;
                 self.cancellation.check()?;
-                let note = if response.output_limit {
-                    "Your summary reached the output limit and was cut off. Write a shorter handoff summary."
+                let (reason, note) = if response.output_limit {
+                    (
+                        "output_limit",
+                        "Your summary reached the output limit and was cut off. Write a shorter handoff summary.",
+                    )
                 } else if response
                     .output
                     .iter()
                     .any(|item| item["type"] == "function_call")
                 {
-                    "Tools cannot run during compaction. Reply with the handoff summary as text."
+                    (
+                        "unexpected_tool_call",
+                        "Tools cannot run during compaction. Reply with the handoff summary as text.",
+                    )
                 } else {
                     let summary = final_text(&response.output).trim().to_owned();
                     if !summary.is_empty() {
                         break summary;
                     }
-                    "Your reply had no text. Reply with the handoff summary as text."
+                    (
+                        "empty_text",
+                        "Your reply had no text. Reply with the handoff summary as text.",
+                    )
                 };
                 attempts += 1;
+                tracing::warn!(
+                    attempt = attempts,
+                    reason,
+                    "compaction summary attempt unusable; retrying"
+                );
                 if attempts >= 3 {
                     return Err("compaction model failed to produce a text summary".into());
                 }
@@ -2393,6 +2432,12 @@ impl Session {
     ) -> Result<String> {
         self.prepare_turn();
         self.history.begin_turn()?;
+        let span = tracing::info_span!(
+            "turn",
+            session_id = %self.history.session,
+            turn_id = %self.history.turn_id(),
+        );
+        let _enter = span.enter();
         let result = self.turn_inner(
             prompt,
             images,
@@ -2636,16 +2681,51 @@ impl Session {
                     && let Some(at) = threshold
                     && effective_estimate >= at
                 {
+                    let before_tokens = effective_estimate;
+                    let prev_folded = self.folded_through()?;
                     drop(view);
                     let mut folded_view = None;
                     if self.fold_older_unfolded_outputs(input)? {
+                        let new_folded = self.folded_through()?;
+                        let folded_count = input
+                            .iter()
+                            .filter(|item| {
+                                item.seq > prev_folded
+                                    && item.seq <= new_folded
+                                    && item.value["type"] == "function_call_output"
+                            })
+                            .count();
                         let next_view = self.request_view(input)?;
                         last_estimate = context_budget::estimate(instructions, tools, &next_view);
                         let (_, next_budget_input, _) = self.input_for_budget(last_estimate)?;
                         effective_estimate = next_budget_input.max(last_estimate);
+                        let tokens_saved = before_tokens.saturating_sub(effective_estimate);
                         if effective_estimate < at {
+                            tracing::info!(
+                                threshold = at,
+                                folded_count,
+                                before_tokens,
+                                after_tokens = effective_estimate,
+                                tokens_saved,
+                                "auto-compact threshold hit: pre-fold avoided compaction"
+                            );
                             folded_view = Some(next_view);
+                        } else {
+                            tracing::info!(
+                                threshold = at,
+                                folded_count,
+                                before_tokens,
+                                after_tokens = effective_estimate,
+                                tokens_saved,
+                                "auto-compact threshold hit: pre-fold insufficient, triggering compaction"
+                            );
                         }
+                    } else {
+                        tracing::info!(
+                            threshold = at,
+                            before_tokens,
+                            "auto-compact threshold hit: no older outputs to fold, triggering compaction"
+                        );
                     }
                     if let Some(next_view) = folded_view {
                         view = next_view;
@@ -2719,6 +2799,7 @@ impl Session {
             if let Some(hosted) = hosted_web_search {
                 body["hosted_web_search"] = hosted;
             }
+            self.turn_steps += 1;
             let response = match model.respond(body) {
                 Ok(response) => {
                     overflow_stage = 0;
@@ -2730,6 +2811,7 @@ impl Session {
                         .is_some()
                         && overflow_stage < 3 =>
                 {
+                    let before_tokens = last_estimate;
                     overflow_stage += 1;
                     let mut recovered = false;
                     if overflow_stage == 1 {
@@ -2740,12 +2822,41 @@ impl Session {
                             true,
                             CompactReason::ContextOverflow,
                         ) {
-                            Ok(true) => recovered = true,
-                            Ok(false) => {}
+                            Ok(true) => {
+                                recovered = true;
+                                let after_tokens = context_budget::estimate(
+                                    instructions,
+                                    tools,
+                                    &self.request_view(input)?,
+                                );
+                                tracing::warn!(
+                                    stage = 1,
+                                    before_tokens,
+                                    after_tokens,
+                                    recovered = true,
+                                    "context overflow recovery: model summary succeeded"
+                                );
+                            }
+                            Ok(false) => {
+                                tracing::warn!(
+                                    stage = 1,
+                                    before_tokens,
+                                    recovered = false,
+                                    "context overflow recovery: model summary did not shrink context"
+                                );
+                            }
                             Err(compact_err)
                                 if compact_err
                                     .downcast_ref::<crate::provider::chat::ContextOverflow>()
-                                    .is_some() => {}
+                                    .is_some() =>
+                            {
+                                tracing::warn!(
+                                    stage = 1,
+                                    before_tokens,
+                                    recovered = false,
+                                    "context overflow recovery: model summary overflowed"
+                                );
+                            }
                             Err(other) => return Err(other),
                         }
                     }
@@ -2767,6 +2878,25 @@ impl Session {
                                         .is_some() => {}
                                 Err(other) => return Err(other),
                             }
+                            let after_tokens = context_budget::estimate(
+                                instructions,
+                                tools,
+                                &self.request_view(input)?,
+                            );
+                            tracing::warn!(
+                                stage = 2,
+                                before_tokens,
+                                after_tokens,
+                                recovered = true,
+                                "context overflow recovery: fold-all + summary completed"
+                            );
+                        } else {
+                            tracing::warn!(
+                                stage = 2,
+                                before_tokens,
+                                recovered = false,
+                                "context overflow recovery: no unfolded outputs to fold"
+                            );
                         }
                     }
                     if !recovered {
@@ -2779,10 +2909,27 @@ impl Session {
                             CompactReason::ContextOverflow,
                         )?;
                         auto_compact = false;
+                        let after_tokens = context_budget::estimate(
+                            instructions,
+                            tools,
+                            &self.request_view(input)?,
+                        );
+                        tracing::warn!(
+                            stage = 3,
+                            before_tokens,
+                            after_tokens,
+                            recovered,
+                            "context overflow recovery: emergency local summary; disabling auto_compact for turn"
+                        );
                     }
                     if recovered {
                         continue;
                     }
+                    tracing::error!(
+                        stage = overflow_stage,
+                        before_tokens,
+                        "context overflow recovery exhausted"
+                    );
                     return Err(error);
                 }
                 Err(error) => return Err(error),
@@ -2945,6 +3092,11 @@ impl Session {
             if had_calls || output_limit {
                 if !had_calls && !has_text {
                     empty_replies += 1;
+                    tracing::warn!(
+                        attempt = empty_replies,
+                        reason = "output_limit_without_text_or_calls",
+                        "model returned empty response; retrying"
+                    );
                     if empty_replies >= 3 {
                         return Err("model returned empty responses repeatedly".into());
                     }
@@ -2972,6 +3124,11 @@ impl Session {
             }
             if !has_text {
                 empty_replies += 1;
+                tracing::warn!(
+                    attempt = empty_replies,
+                    reason = "no_text_or_tool_calls",
+                    "model returned empty response; retrying"
+                );
                 if empty_replies >= 3 {
                     return Err("model returned empty responses repeatedly".into());
                 }
@@ -3288,6 +3445,7 @@ impl Session {
                     context_status: json!({}),
                     operations: Vec::new(),
                 };
+                let was_running = self.hook_kernels.is_some();
                 let web_url = self.web_url().map(str::to_owned);
                 let kernels = self
                     .hook_kernels
@@ -3308,10 +3466,32 @@ impl Session {
                 ) {
                     Ok(output) => {
                         let timed_out = output["timedOut"] == true;
+                        let exit_code = output["exitCode"].as_i64();
+                        let error_field = output.get("error").and_then(Value::as_str);
+                        let state_reset = output["stateReset"] == true;
                         let failed = timed_out
-                            || output["exitCode"].as_i64().is_some_and(|code| code != 0)
+                            || exit_code.is_some_and(|code| code != 0)
                             || output.get("error").is_some();
+                        if output.get("error").is_some() {
+                            tracing::warn!(
+                                event = %event.as_str(),
+                                error = %error_field.unwrap_or("unknown"),
+                                "Python hook kernel reported error"
+                            );
+                        }
+                        if was_running && state_reset {
+                            tracing::warn!(
+                                event = %event.as_str(),
+                                "Python hook kernel state reset during execution"
+                            );
+                        }
                         if failed {
+                            tracing::warn!(
+                                event = %event.as_str(),
+                                timed_out,
+                                exit_code = ?exit_code,
+                                "resetting Python hook kernel after hook failure"
+                            );
                             self.hook_kernels = None;
                         }
                         (
@@ -3320,6 +3500,11 @@ impl Session {
                         )
                     }
                     Err(error) => {
+                        tracing::warn!(
+                            event = %event.as_str(),
+                            error = %error,
+                            "Python hook kernel execute failed; resetting hook kernel"
+                        );
                         self.hook_kernels = None;
                         (false, error.to_string())
                     }
@@ -3341,11 +3526,27 @@ impl Session {
                     },
                 );
                 match run {
-                    Ok(output) => (
-                        output.code.is_none(),
-                        format!("{}\n{}", output.stdout, output.stderr),
-                    ),
-                    Err(error) => (false, error.to_string()),
+                    Ok(output) => {
+                        if output.code.is_none() || output.code.is_some_and(|c| c != 0) {
+                            tracing::warn!(
+                                event = %event.as_str(),
+                                exit_code = ?output.code,
+                                "TurnEnd Python hook exited abnormally"
+                            );
+                        }
+                        (
+                            output.code.is_none(),
+                            format!("{}\n{}", output.stdout, output.stderr),
+                        )
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            event = %event.as_str(),
+                            error = %error,
+                            "TurnEnd Python hook execution failed"
+                        );
+                        (false, error.to_string())
+                    }
                 }
             }
         }
@@ -3391,6 +3592,12 @@ impl Session {
     fn execute_turn(&mut self, python: bool, command: String) -> Result<String> {
         self.prepare_turn();
         self.history.begin_turn()?;
+        let span = tracing::info_span!(
+            "turn",
+            session_id = %self.history.session,
+            turn_id = %self.history.turn_id(),
+        );
+        let _enter = span.enter();
         let result = (|| {
             self.mark_unknown()?;
             self.cancellation.check()?;
@@ -3449,9 +3656,23 @@ impl Session {
         }
         self.prepare_turn();
         self.history.begin_turn()?;
+        let span = tracing::info_span!(
+            "turn",
+            session_id = %self.history.session,
+            turn_id = %self.history.turn_id(),
+        );
+        let _enter = span.enter();
         let before = self.history.last_seq();
         let result = self.refine_inner(config, model, global, approver);
         if self.history.last_seq() == before && !self.cancellation.is_cancelled() {
+            if let Err(error) = &result {
+                tracing::warn!(
+                    steps = self.turn_steps,
+                    stop_reason = "failed",
+                    error = %error,
+                    "turn failed"
+                );
+            }
             return result;
         }
         self.finish_turn(result)
@@ -3548,6 +3769,12 @@ impl Session {
     ) -> Result<String> {
         self.prepare_turn();
         self.history.begin_turn()?;
+        let span = tracing::info_span!(
+            "turn",
+            session_id = %self.history.session,
+            turn_id = %self.history.turn_id(),
+        );
+        let _enter = span.enter();
         let result = (|| {
             self.mark_unknown()?;
             self.cancellation.check()?;
@@ -3574,6 +3801,7 @@ impl Session {
     }
 
     fn prepare_turn(&mut self) {
+        self.turn_steps = 0;
         if self.cancellation.is_closed() {
             self.set_cancellation(Cancellation::new());
         }
@@ -3690,6 +3918,7 @@ impl Session {
     }
 
     fn finish_turn(&mut self, result: Result<String>) -> Result<String> {
+        let steps = self.turn_steps;
         self.local.reap();
         // What no model read dies with the failed turn.
         if result.is_err() {
@@ -3702,9 +3931,21 @@ impl Session {
             let cleanup = self.history.processes().cleanup();
             self.save_changes()?;
             if cancelled {
+                tracing::warn!(
+                    steps,
+                    stop_reason = "cancelled",
+                    reason = %reason,
+                    "turn cancelled"
+                );
                 self.history
                     .event("turn_cancelled", &json!({"reason": reason}))?;
             } else if let Err(error) = &result {
+                tracing::warn!(
+                    steps,
+                    stop_reason = "failed",
+                    error = %error,
+                    "turn failed"
+                );
                 self.history
                     .event("turn_failed", &json!({"reason":error.to_string()}))?;
             }
@@ -3712,6 +3953,8 @@ impl Session {
             if cancelled {
                 return Err("turn cancelled".into());
             }
+        } else {
+            tracing::info!(steps, stop_reason = "completed", "turn completed");
         }
         result
     }
@@ -4240,8 +4483,10 @@ impl LocalAgents {
             inbox: Arc::clone(&inbox),
             running: Arc::clone(&running),
         });
+        let parent_span = tracing::Span::current();
         let prompt = prompt.to_owned();
         thread::spawn(move || {
+            let _enter = parent_span.enter();
             drive_local(session, prompt, None, inbox, slot);
             running.store(false, Ordering::Release);
         });

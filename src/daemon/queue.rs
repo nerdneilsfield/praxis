@@ -40,18 +40,28 @@ pub(crate) fn queue_control(
             if guard.queue_paused != paused {
                 let start =
                     if !paused && !guard.working && !guard.user_paused && !guard.queue.is_empty() {
-                        let config = Config::load_for(
-                            Options {
-                                workspace: Some(PathBuf::from(&slot.workspace)),
-                                state_dir: Some(svc.state.clone()),
-                                config: history::stored_config(&svc.state, id)?.config_path,
-                                ..Default::default()
-                            },
-                            Some(CatalogUse::Turn),
-                        )?;
-                        let session = Session::resume(&config, id)?;
-                        let next = session.next_turn()?;
-                        Some((config, session, next))
+                        (|| -> Result<_> {
+                            let config = Config::load_for(
+                                Options {
+                                    workspace: Some(PathBuf::from(&slot.workspace)),
+                                    state_dir: Some(svc.state.clone()),
+                                    config: history::stored_config(&svc.state, id)?.config_path,
+                                    ..Default::default()
+                                },
+                                Some(CatalogUse::Turn),
+                            )?;
+                            let session = Session::resume(&config, id)?;
+                            let next = session.next_turn()?;
+                            Ok(Some((config, session, next)))
+                        })()
+                        .map_err(|err| {
+                            tracing::warn!(
+                                session_id = %id,
+                                error = %err,
+                                "failed to prepare queued delivery on queue resume"
+                            );
+                            err
+                        })?
                     } else {
                         None
                     };
@@ -66,21 +76,47 @@ pub(crate) fn queue_control(
                 guard.queue_paused = paused;
                 if let Some((config, mut session, next)) = start {
                     while let Some(message) = guard.take_queued() {
-                        if message.from.as_deref().is_some_and(|s| s != "auto")
-                            && !admit_unattended(svc, &slot, &mut guard)?
-                        {
-                            guard.delivering.remove(&message.seq);
-                            history::mark_retained(&svc.state, id, message.seq)?;
-                            resolve_dropped_question(
-                                svc,
-                                &slot,
-                                &mut guard,
-                                message.seq,
-                                "unattended wake limit reached",
-                            );
-                            continue;
+                        if message.from.as_deref().is_some_and(|s| s != "auto") {
+                            let admitted = match admit_unattended(svc, &slot, &mut guard) {
+                                Ok(admitted) => admitted,
+                                Err(err) => {
+                                    tracing::warn!(
+                                        session_id = %id,
+                                        delivery_seq = message.seq,
+                                        error = %err,
+                                        "failed to check unattended wake limit for queued delivery"
+                                    );
+                                    return Err(err);
+                                }
+                            };
+                            if !admitted {
+                                guard.delivering.remove(&message.seq);
+                                history::mark_retained(&svc.state, id, message.seq)?;
+                                resolve_dropped_question(
+                                    svc,
+                                    &slot,
+                                    &mut guard,
+                                    message.seq,
+                                    "unattended wake limit reached",
+                                );
+                                tracing::warn!(
+                                    session_id = %id,
+                                    delivery_seq = message.seq,
+                                    from = ?message.from,
+                                    reason = "unattended wake limit reached",
+                                    "retained queued delivery on queue resume"
+                                );
+                                continue;
+                            }
                         }
-                        let _ = history::bind_notify(&svc.state, id, message.seq, &next);
+                        if let Err(err) = history::bind_notify(&svc.state, id, message.seq, &next) {
+                            tracing::warn!(
+                                session_id = %id,
+                                delivery_seq = message.seq,
+                                error = %err,
+                                "failed to bind notify for queued delivery"
+                            );
+                        }
                         let turn = Turn::new(next, true, message.depth);
                         guard.active = Some(turn.clone());
                         guard.working = true;
@@ -88,6 +124,8 @@ pub(crate) fn queue_control(
                         observe(&mut session, &slot, svc);
                         let surface = guard.surfaces.remove(&message.seq);
                         let injected = guard.take_injected();
+                        let delivery_seq = message.seq;
+                        let turn_id = turn.id.clone();
                         let work = Work {
                             op: TurnOp::Message(message.text),
                             images: message.images,
@@ -101,6 +139,12 @@ pub(crate) fn queue_control(
                         };
                         let svc = svc.clone();
                         let slot = slot.clone();
+                        tracing::debug!(
+                            session_id = %id,
+                            delivery_seq,
+                            turn_id = %turn_id,
+                            "dispatched queued delivery on queue resume"
+                        );
                         thread::spawn(move || drive(session, config, slot, work, svc));
                         break;
                     }
@@ -108,7 +152,15 @@ pub(crate) fn queue_control(
             }
         }
         QueueAction::Move(seq, _) | QueueAction::Edit(seq, _) | QueueAction::Remove(seq) => {
-            guard.ensure_undelivered(id, seq)?;
+            if let Err(err) = guard.ensure_undelivered(id, seq) {
+                tracing::debug!(
+                    session_id = %id,
+                    delivery_seq = seq,
+                    error = %err,
+                    "queue control rejected; delivery already started or finished"
+                );
+                return Err(err);
+            }
             let pos = pending
                 .iter()
                 .position(|m| m.seq == seq)
@@ -190,6 +242,11 @@ pub(crate) fn queue_control(
                 QueueAction::Remove(_) => {
                     abandon(svc, &slot, &mut guard, seq, None, None)?;
                     pending.remove(pos);
+                    tracing::debug!(
+                        session_id = %id,
+                        delivery_seq = seq,
+                        "removed queued delivery"
+                    );
                 }
                 _ => unreachable!(),
             }

@@ -35,6 +35,13 @@ jobs:
       - name: Build Web UI
         run: bun --cwd web install --frozen-lockfile && bun --cwd web run build
 
+      - name: Web UI tests
+        working-directory: web
+        run: bun test
+
+      - name: Python SDK tests
+        run: python3 -m unittest discover -s tests/python
+
       - name: Format
         run: cargo fmt --all -- --check
 

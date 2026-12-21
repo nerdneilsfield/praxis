@@ -210,26 +210,35 @@ impl PtyManager {
                 pixel_width: 0,
                 pixel_height: 0,
             })
-            .map_err(|e| PtyError::Failed(format!("failed to open PTY: {e}")))?;
+            .map_err(|e| {
+                tracing::warn!(session_id = ?session_id, error = %e, "failed to open PTY");
+                PtyError::Failed(format!("failed to open PTY: {e}"))
+            })?;
 
-        let mut reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|e| PtyError::Failed(format!("failed to clone PTY reader: {e}")))?;
-        let writer = pair
-            .master
-            .take_writer()
-            .map_err(|e| PtyError::Failed(format!("failed to take PTY writer: {e}")))?;
+        let mut reader = pair.master.try_clone_reader().map_err(|e| {
+            tracing::warn!(session_id = ?session_id, error = %e, "failed to clone PTY reader");
+            PtyError::Failed(format!("failed to clone PTY reader: {e}"))
+        })?;
+        let writer = pair.master.take_writer().map_err(|e| {
+            tracing::warn!(session_id = ?session_id, error = %e, "failed to take PTY writer");
+            PtyError::Failed(format!("failed to take PTY writer: {e}"))
+        })?;
 
         let mut cmd = build_shell_command(&shell);
         cmd.cwd(&workspace);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
 
-        let mut child = pair
-            .slave
-            .spawn_command(cmd)
-            .map_err(|e| PtyError::Failed(format!("failed to spawn shell `{shell}`: {e}")))?;
+        let mut child = pair.slave.spawn_command(cmd).map_err(|e| {
+            tracing::warn!(
+                session_id = ?session_id,
+                shell = %shell,
+                workspace = %workspace.display(),
+                error = %e,
+                "failed to spawn PTY shell"
+            );
+            PtyError::Failed(format!("failed to spawn shell `{shell}`: {e}"))
+        })?;
         drop(pair.slave);
 
         let child_pid = child.process_id();
@@ -303,6 +312,12 @@ impl PtyManager {
                 if state.alive {
                     state.alive = false;
                     state.exit_code = exit_code;
+                    tracing::info!(
+                        terminal_id = %flush_session.id,
+                        session_id = ?flush_session.session_id,
+                        exit_code = ?exit_code,
+                        "PTY terminal exited"
+                    );
                     let _ = flush_session.tx.send(PtyChunk::Exit(exit_code));
                 }
             })
@@ -323,6 +338,7 @@ impl PtyManager {
                 PtyError::Failed(format!("failed to spawn PTY flusher thread: {e}"))
             })?;
 
+        let read_id = id.clone();
         let thread_name = format!("pty-read-{}", &id[..id.len().min(16)]);
         thread::Builder::new()
             .name(thread_name)
@@ -337,7 +353,19 @@ impl PtyManager {
                             }
                         }
                         Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
+                        Err(err) => {
+                            #[cfg(unix)]
+                            if err.raw_os_error() == Some(libc::EIO) {
+                                tracing::debug!(
+                                    terminal_id = %read_id,
+                                    error = %err,
+                                    "PTY reader hangup"
+                                );
+                                break;
+                            }
+                            tracing::warn!(terminal_id = %read_id, error = %err, "PTY read failed");
+                            break;
+                        }
                     }
                 }
                 drop(chunk_tx);
@@ -359,6 +387,16 @@ impl PtyManager {
                 PtyError::Failed(format!("failed to spawn PTY reader thread: {e}"))
             })?;
 
+        tracing::info!(
+            terminal_id = %id,
+            session_id = ?session.session_id,
+            pid = ?child_pid,
+            shell = %session.shell,
+            cols,
+            rows,
+            workspace = %session.workspace.display(),
+            "spawned PTY terminal"
+        );
         Ok(session.info())
     }
 
@@ -390,7 +428,15 @@ impl PtyManager {
         writer
             .write_all(bytes)
             .and_then(|()| writer.flush())
-            .map_err(|e| PtyError::Failed(format!("PTY write failed: {e}")))
+            .map_err(|e| {
+                tracing::warn!(
+                    terminal_id = %terminal_id,
+                    bytes = bytes.len(),
+                    error = %e,
+                    "PTY write failed"
+                );
+                PtyError::Failed(format!("PTY write failed: {e}"))
+            })
     }
 
     pub fn resize(&self, terminal_id: &str, cols: u16, rows: u16) -> PtyResult<()> {
@@ -409,7 +455,16 @@ impl PtyManager {
                     pixel_width: 0,
                     pixel_height: 0,
                 })
-                .map_err(|e| PtyError::Failed(format!("PTY resize failed: {e}")))?;
+                .map_err(|e| {
+                    tracing::warn!(
+                        terminal_id = %terminal_id,
+                        cols,
+                        rows,
+                        error = %e,
+                        "PTY resize failed"
+                    );
+                    PtyError::Failed(format!("PTY resize failed: {e}"))
+                })?;
         }
         let mut state = session.state.lock().unwrap_or_else(|e| e.into_inner());
         state.cols = cols;
@@ -423,6 +478,11 @@ impl PtyManager {
             map.remove(terminal_id)
         }
         .ok_or_else(|| PtyError::NotFound(format!("unknown terminal {terminal_id}")))?;
+        tracing::debug!(
+            terminal_id = %terminal_id,
+            session_id = ?session.session_id,
+            "closing PTY terminal"
+        );
         session.terminate();
         Ok(())
     }
@@ -461,6 +521,9 @@ impl PtyManager {
             let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             map.drain().map(|(_, s)| s).collect()
         };
+        if !sessions.is_empty() {
+            tracing::info!(count = sessions.len(), "shutting down PTY terminals");
+        }
         for session in sessions {
             session.terminate();
         }

@@ -439,6 +439,12 @@ pub fn parse_mcp_scrape_result(
     if let Some(error) =
         crate::web_search::mcp_error_message(raw, "MCP web scrape returned isError=true")
     {
+        tracing::warn!(
+            backend = %backend,
+            url = %crate::logging::redact_secrets(requested_url),
+            error = %crate::logging::redact_secrets(&error),
+            "web.scrape MCP backend returned error"
+        );
         return WebScrapeResult {
             ok: false,
             backend: backend.to_owned(),
@@ -451,6 +457,12 @@ pub fn parse_mcp_scrape_result(
     let formats = match parse_formats(&options.formats) {
         Ok(f) => f,
         Err(error) => {
+            tracing::warn!(
+                backend = %backend,
+                url = %crate::logging::redact_secrets(requested_url),
+                error = %error,
+                "web.scrape invalid formats"
+            );
             return WebScrapeResult {
                 ok: false,
                 backend: backend.to_owned(),
@@ -489,6 +501,12 @@ pub fn parse_mcp_scrape_result(
         let error = non_empty_str(&obj["error"])
             .or_else(|| non_empty_str(&root["error"]))
             .unwrap_or_else(|| "MCP web scrape reported success=false".into());
+        tracing::warn!(
+            backend = %backend,
+            url = %crate::logging::redact_secrets(requested_url),
+            error = %crate::logging::redact_secrets(&error),
+            "web.scrape MCP backend reported failure"
+        );
         return WebScrapeResult {
             ok: false,
             backend: backend.to_owned(),
@@ -591,6 +609,12 @@ pub fn parse_mcp_map_result(
     if let Some(error) =
         crate::web_search::mcp_error_message(raw, "MCP web map returned isError=true")
     {
+        tracing::warn!(
+            backend = %backend,
+            url = %crate::logging::redact_secrets(requested_url),
+            error = %crate::logging::redact_secrets(&error),
+            "web.map MCP backend returned error"
+        );
         return WebMapResult {
             ok: false,
             backend: backend.to_owned(),
@@ -604,6 +628,12 @@ pub fn parse_mcp_map_result(
     if root["success"] == false {
         let error = non_empty_str(&root["error"])
             .unwrap_or_else(|| "MCP web map reported success=false".into());
+        tracing::warn!(
+            backend = %backend,
+            url = %crate::logging::redact_secrets(requested_url),
+            error = %crate::logging::redact_secrets(&error),
+            "web.map MCP backend reported failure"
+        );
         return WebMapResult {
             ok: false,
             backend: backend.to_owned(),
@@ -713,6 +743,13 @@ pub fn parse_mcp_crawl_result(
     if let Some(error) =
         crate::web_search::mcp_error_message(raw, "MCP web crawl returned isError=true")
     {
+        tracing::warn!(
+            backend = %backend,
+            url = ?requested_url.map(crate::logging::redact_secrets),
+            job_id = ?requested_job_id,
+            error = %crate::logging::redact_secrets(&error),
+            "web.crawl MCP backend returned error"
+        );
         return WebCrawlResult {
             ok: false,
             backend: backend.to_owned(),
@@ -765,6 +802,13 @@ pub fn parse_mcp_crawl_result(
         let error = non_empty_str(&obj["error"])
             .or_else(|| non_empty_str(&root["error"]))
             .unwrap_or_else(|| "MCP web crawl reported success=false".into());
+        tracing::warn!(
+            backend = %backend,
+            url = ?url.as_deref().map(crate::logging::redact_secrets),
+            job_id = ?job_id,
+            error = %crate::logging::redact_secrets(&error),
+            "web.crawl MCP backend reported failure"
+        );
         return WebCrawlResult {
             ok: false,
             backend: backend.to_owned(),
@@ -1605,6 +1649,12 @@ mod local {
                 match html_to_markdown(src, options.only_main_content, &exclude_tags) {
                     Ok(md) => Some(md),
                     Err(error) => {
+                        tracing::warn!(
+                            backend = "local",
+                            url = %crate::logging::redact_secrets(&page.url),
+                            error = %error,
+                            "web.scrape markdown conversion failed"
+                        );
                         return ScrapedPage {
                             result: WebScrapeResult {
                                 ok: false,
@@ -1688,6 +1738,11 @@ mod local {
         if let Some(name) = backend.as_deref()
             && !matches!(name, "auto" | "local")
         {
+            tracing::warn!(
+                backend = %name,
+                url = %crate::logging::redact_secrets(url),
+                "web.scrape backend selection failed"
+            );
             return ScrapedPage::failed(
                 url,
                 format!("web.scrape backend `{name}` is not available yet"),
@@ -1696,14 +1751,36 @@ mod local {
 
         let formats = match parse_formats(&options.formats) {
             Ok(f) => f,
-            Err(error) => return ScrapedPage::failed(url, error),
+            Err(error) => {
+                tracing::warn!(
+                    backend = "local",
+                    url = %crate::logging::redact_secrets(url),
+                    error = %error,
+                    "web.scrape invalid formats"
+                );
+                return ScrapedPage::failed(url, error);
+            }
         };
 
         let target = match url::Url::parse(url) {
             Ok(parsed) => parsed,
-            Err(error) => return ScrapedPage::failed(url, format!("web.scrape url: {error}")),
+            Err(error) => {
+                tracing::warn!(
+                    backend = "local",
+                    url = %crate::logging::redact_secrets(url),
+                    error = %error,
+                    "web.scrape invalid URL"
+                );
+                return ScrapedPage::failed(url, format!("web.scrape url: {error}"));
+            }
         };
         if !matches!(target.scheme(), "http" | "https") {
+            tracing::warn!(
+                backend = "local",
+                url = %crate::logging::redact_secrets(url),
+                scheme = %target.scheme(),
+                "web.scrape rejected non-http(s) URL"
+            );
             return ScrapedPage::failed(
                 url,
                 format!(
@@ -1758,6 +1835,12 @@ mod local {
         let Some(base) = normalize_map_url(&scraped.result.final_url)
             .or_else(|| normalize_map_url(&scraped.result.url))
         else {
+            tracing::warn!(
+                backend = "local",
+                url = %crate::logging::redact_secrets(&scraped.result.url),
+                final_url = %crate::logging::redact_secrets(&scraped.result.final_url),
+                "web.map could not parse final URL as http/https"
+            );
             return WebMapResult::failed(
                 scraped.result.url,
                 "web.map could not parse final URL as http/https",
@@ -1847,6 +1930,11 @@ mod local {
         if let Some(name) = backend.as_deref()
             && !matches!(name, "auto" | "local")
         {
+            tracing::warn!(
+                backend = %name,
+                url = %crate::logging::redact_secrets(url),
+                "web.map backend selection failed"
+            );
             return WebMapResult::failed(
                 url,
                 format!("web.map backend `{name}` is not available yet"),
@@ -1905,25 +1993,67 @@ mod local {
         limit: usize,
         cancellation: &Cancellation,
     ) -> Result<FetchedPage> {
-        let target = url::Url::parse(url).map_err(|error| format!("web.fetch url: {error}"))?;
+        let target = url::Url::parse(url).map_err(|error| {
+            tracing::warn!(
+                url = %crate::logging::redact_secrets(url),
+                error = %error,
+                "web.fetch invalid URL"
+            );
+            format!("web.fetch url: {error}")
+        })?;
         if !matches!(target.scheme(), "http" | "https") {
+            tracing::warn!(
+                url = %crate::logging::redact_secrets(url),
+                scheme = %target.scheme(),
+                "web.fetch rejected non-http(s) URL"
+            );
             return Err(format!(
                 "web.fetch accepts http and https urls, not {}",
                 target.scheme()
             )
             .into());
         }
+        let redacted_url = crate::logging::redact_secrets(url);
         runtime.block_on(async {
             let request = async {
-                let mut response = apply_profile(client.get(target), web, PAGE_ACCEPT)
+                let mut response = match apply_profile(client.get(target), web, PAGE_ACCEPT)
                     .send()
-                    .await?;
+                    .await
+                {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        let err_str = err.to_string();
+                        let redacted_err = crate::logging::redact_secrets(&err_str);
+                        if err.is_timeout() {
+                            tracing::warn!(
+                                url = %redacted_url,
+                                error = %redacted_err,
+                                "web.fetch HTTP request timed out"
+                            );
+                        } else {
+                            tracing::warn!(
+                                url = %redacted_url,
+                                error = %redacted_err,
+                                "web.fetch HTTP request failed"
+                            );
+                        }
+                        return Err(err.into());
+                    }
+                };
+                let status = response.status().as_u16();
+                let final_url = response.url().to_string();
                 let content_type = response
                     .headers()
                     .get(reqwest::header::CONTENT_TYPE)
                     .and_then(|value| value.to_str().ok())
                     .map(str::to_owned);
                 if !content_type.as_deref().is_some_and(textual) {
+                    tracing::debug!(
+                        url = %redacted_url,
+                        status,
+                        content_type = ?content_type,
+                        "web.fetch rejected non-text content-type"
+                    );
                     return Err(format!(
                         "web.fetch reads text, not {}",
                         content_type
@@ -1935,17 +2065,45 @@ mod local {
                 let content_type = content_type.unwrap_or_default();
                 let mut bytes = Vec::new();
                 while bytes.len() <= limit {
-                    let Some(chunk) = response.chunk().await? else {
-                        break;
-                    };
-                    bytes.extend_from_slice(&chunk);
+                    match response.chunk().await {
+                        Ok(Some(chunk)) => bytes.extend_from_slice(&chunk),
+                        Ok(None) => break,
+                        Err(err) => {
+                            let err_str = err.to_string();
+                            let redacted_err = crate::logging::redact_secrets(&err_str);
+                            tracing::warn!(
+                                url = %redacted_url,
+                                status,
+                                is_timeout = err.is_timeout(),
+                                error = %redacted_err,
+                                "web.fetch response body read failed"
+                            );
+                            return Err(err.into());
+                        }
+                    }
                 }
                 let cut = bytes.len() > limit;
                 bytes.truncate(limit);
+                if status >= 400 {
+                    tracing::warn!(
+                        url = %redacted_url,
+                        final_url = %crate::logging::redact_secrets(&final_url),
+                        status,
+                        "web.fetch returned HTTP error status"
+                    );
+                } else {
+                    tracing::debug!(
+                        url = %redacted_url,
+                        final_url = %crate::logging::redact_secrets(&final_url),
+                        status,
+                        cut,
+                        "web.fetch completed"
+                    );
+                }
                 Ok::<_, Box<dyn std::error::Error>>(FetchedPage {
                     url: url.to_owned(),
-                    final_url: response.url().to_string(),
-                    status: response.status().as_u16(),
+                    final_url,
+                    status,
                     cut,
                     body: decode(&bytes, &content_type),
                     content_type,
@@ -1953,7 +2111,10 @@ mod local {
             };
             tokio::select! {
                 fetched = request => Ok(fetched?),
-                () = cancellation.cancelled() => Err("turn cancelled".into()),
+                () = cancellation.cancelled() => {
+                    tracing::debug!(url = %redacted_url, "web.fetch cancelled");
+                    Err("turn cancelled".into())
+                }
             }
         })
     }

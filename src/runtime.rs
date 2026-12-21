@@ -228,6 +228,50 @@ fn read_stderr_from(file: &mut File, offset: u64) -> String {
     }
 }
 
+fn snippet_bytes(text: &str, max_bytes: usize) -> &str {
+    let trimmed = text.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed;
+    }
+    let mut start = trimmed.len() - max_bytes;
+    while !trimmed.is_char_boundary(start) {
+        start += 1;
+    }
+    &trimmed[start..]
+}
+
+fn format_exit_cause(status: i32) -> String {
+    if status > 128 {
+        format!("signal({})", status - 128)
+    } else if status == 0 {
+        "eof (exit 0)".to_owned()
+    } else {
+        format!("exit({status})")
+    }
+}
+
+fn spawn_scoped<'scope, 'env, F>(scope: &'scope thread::Scope<'scope, 'env>, f: F)
+where
+    F: FnOnce() + Send + 'scope,
+{
+    let span = tracing::Span::current();
+    scope.spawn(move || {
+        let _enter = span.enter();
+        f();
+    });
+}
+
+fn spawn_with_span<F>(f: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    let span = tracing::Span::current();
+    thread::spawn(move || {
+        let _enter = span.enter();
+        f();
+    });
+}
+
 impl Drop for Kernel {
     fn drop(&mut self) {
         if let (Some(group), Some(child)) = (self.group.take(), self.child.take()) {
@@ -553,6 +597,7 @@ impl Kernels {
         } else {
             &config.sandbox
         };
+        let interpreter = if program.python { "python" } else { "bash" };
         let mut kernel = if program.escalate {
             Kernel::start(program.python, history, options, env_references, sandbox)?
         } else {
@@ -568,7 +613,27 @@ impl Kernels {
                 {
                     kernel
                 }
-                _ => Kernel::start(program.python, history, options, env_references, sandbox)?,
+                Some(mut old) => {
+                    if !program.reset
+                        && let Some(code) = old
+                            .group
+                            .as_ref()
+                            .unwrap()
+                            .observe_exit(old.child.as_ref().unwrap())?
+                    {
+                        let cause = format_exit_cause(code as i32);
+                        let stderr = old.read_stderr(0);
+                        let stderr_snippet = snippet_bytes(&stderr, 512);
+                        tracing::warn!(
+                            interpreter,
+                            cause = %cause,
+                            stderr = %stderr_snippet,
+                            "previous kernel exited before execution; restarting"
+                        );
+                    }
+                    Kernel::start(program.python, history, options, env_references, sandbox)?
+                }
+                None => Kernel::start(program.python, history, options, env_references, sandbox)?,
             }
         };
         let stderr_offset = kernel.stderr_pos();
@@ -580,6 +645,13 @@ impl Kernels {
             token
         ) {
             let stderr = kernel.read_stderr(stderr_offset);
+            tracing::warn!(
+                interpreter,
+                cause = "stdin write failed (EOF/broken pipe)",
+                error = %err,
+                stderr = %snippet_bytes(&stderr, 512),
+                "kernel stdin write failed"
+            );
             return Err(if stderr.is_empty() {
                 err.into()
             } else {
@@ -669,7 +741,13 @@ impl Kernels {
                             );
                         }
                         Err(mpsc::TryRecvError::Empty) => fetches.push((stream, fetched)),
-                        Err(mpsc::TryRecvError::Disconnected) => activity = true,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            activity = true;
+                            tracing::error!(
+                                channel = "web_fetch",
+                                "worker thread disconnected before sending result"
+                            );
+                        }
                     }
                 }
                 for (stream, scraped, max_length) in std::mem::take(&mut scrapes) {
@@ -682,7 +760,13 @@ impl Kernels {
                         Err(mpsc::TryRecvError::Empty) => {
                             scrapes.push((stream, scraped, max_length))
                         }
-                        Err(mpsc::TryRecvError::Disconnected) => activity = true,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            activity = true;
+                            tracing::error!(
+                                channel = "web_scrape",
+                                "worker thread disconnected before sending result"
+                            );
+                        }
                     }
                 }
                 for (stream, mapped) in std::mem::take(&mut maps) {
@@ -692,7 +776,13 @@ impl Kernels {
                             host::respond(stream, serde_json::to_value(result).map_err(Into::into));
                         }
                         Err(mpsc::TryRecvError::Empty) => maps.push((stream, mapped)),
-                        Err(mpsc::TryRecvError::Disconnected) => activity = true,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            activity = true;
+                            tracing::error!(
+                                channel = "web_map",
+                                "worker thread disconnected before sending result"
+                            );
+                        }
                     }
                 }
                 for (stream, crawled) in std::mem::take(&mut crawls) {
@@ -705,7 +795,13 @@ impl Kernels {
                             );
                         }
                         Err(mpsc::TryRecvError::Empty) => crawls.push((stream, crawled)),
-                        Err(mpsc::TryRecvError::Disconnected) => activity = true,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            activity = true;
+                            tracing::error!(
+                                channel = "web_crawl",
+                                "worker thread disconnected before sending result"
+                            );
+                        }
                     }
                 }
                 for (stream, rx) in std::mem::take(&mut searches) {
@@ -734,7 +830,13 @@ impl Kernels {
                                 host::respond(stream, reply);
                             }
                             Err(mpsc::TryRecvError::Empty) => searches.push((stream, rx)),
-                            Err(mpsc::TryRecvError::Disconnected) => activity = true,
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                activity = true;
+                                tracing::error!(
+                                    channel = "web_search",
+                                    "worker thread disconnected before sending result"
+                                );
+                            }
                         }
                     }
                 }
@@ -759,7 +861,13 @@ impl Kernels {
                             host::respond(stream, reply);
                         }
                         Err(mpsc::TryRecvError::Empty) => proposals.push(rx),
-                        Err(mpsc::TryRecvError::Disconnected) => activity = true,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            activity = true;
+                            tracing::error!(
+                                channel = "plan_propose",
+                                "worker thread disconnected before sending result"
+                            );
+                        }
                     }
                 }
                 for (stream, req) in ready {
@@ -987,7 +1095,7 @@ impl Kernels {
                             serve_handoff(stream, req, history, hosted)?;
                         }
                         Request::McpTools { server } => {
-                            scope.spawn(move || {
+                            spawn_scoped(scope, move || {
                                 let result = mcp
                                     .tools(&server, &cancellation, deadline)
                                     .map_err(host::mcp_failure);
@@ -999,7 +1107,7 @@ impl Kernels {
                             tool,
                             arguments,
                         } => {
-                            scope.spawn(move || {
+                            spawn_scoped(scope, move || {
                                 let result = mcp
                                     .call(&server, &tool, &arguments, &cancellation, deadline)
                                     .map_err(host::mcp_failure);
@@ -1014,7 +1122,7 @@ impl Kernels {
                         } => {
                             let path = history.artifact(&id).map_err(|e| e.to_string());
                             let writing = id == output_id || history.processes().writing(&id);
-                            scope.spawn(move || {
+                            spawn_scoped(scope, move || {
                                 host::respond(
                                     stream,
                                     path.map_err(Into::into).and_then(|path| {
@@ -1033,7 +1141,7 @@ impl Kernels {
                         Request::WebFetch { url, raw } => {
                             let web = config.web.clone();
                             let (tx, rx) = mpsc::channel();
-                            scope.spawn(move || {
+                            spawn_scoped(scope, move || {
                                 let _ = tx.send(
                                     fetch(
                                         &web,
@@ -1066,7 +1174,7 @@ impl Kernels {
                                 backend,
                             };
                             let (tx, rx) = mpsc::channel();
-                            scope.spawn(move || {
+                            spawn_scoped(scope, move || {
                                 let _ = tx.send(execute_web_scrape(
                                     &web,
                                     mcp,
@@ -1096,7 +1204,7 @@ impl Kernels {
                                 backend,
                             };
                             let (tx, rx) = mpsc::channel();
-                            scope.spawn(move || {
+                            spawn_scoped(scope, move || {
                                 let _ = tx.send(execute_web_map(
                                     &web,
                                     mcp,
@@ -1129,7 +1237,7 @@ impl Kernels {
                                 backend,
                             };
                             let (tx, rx) = mpsc::channel();
-                            scope.spawn(move || {
+                            spawn_scoped(scope, move || {
                                 let _ = tx.send(execute_web_crawl(
                                     &web,
                                     mcp,
@@ -1163,7 +1271,7 @@ impl Kernels {
                             Ok(prepared) => {
                                 let web = config.web.clone();
                                 let (tx, rx) = mpsc::channel();
-                                scope.spawn(move || {
+                                spawn_scoped(scope, move || {
                                     let _ = execute_web_search(
                                         prepared,
                                         &web,
@@ -1677,20 +1785,62 @@ impl Kernels {
             }
         });
         let (status, timed_out, reset, cwd) = outcome?;
-        let kernel_stderr = if !timed_out && !history.cancellation().is_cancelled() && cwd.is_none()
-        {
+        let cancelled = history.cancellation().is_cancelled();
+        let kernel_stderr = if timed_out || cancelled || cwd.is_none() {
             kernel.read_stderr(stderr_offset)
         } else {
             String::new()
         };
+        if cancelled || timed_out {
+            let cause = if cancelled { "cancelled" } else { "timeout" };
+            let snippet = snippet_bytes(&kernel_stderr, 512);
+            if snippet.is_empty() {
+                tracing::warn!(
+                    interpreter,
+                    cause,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "kernel execution interrupted"
+                );
+            } else {
+                tracing::warn!(
+                    interpreter,
+                    cause,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    stderr = %snippet,
+                    "kernel execution interrupted"
+                );
+            }
+        }
         if !reset && !program.escalate {
             *slot = Some(kernel);
         }
         let reset = (reset && !program.escalate) || rebuilt;
+        if reset {
+            let cause = if rebuilt {
+                "config_changed".to_owned()
+            } else if cancelled {
+                "cancelled".to_owned()
+            } else if timed_out {
+                "timeout".to_owned()
+            } else {
+                format_exit_cause(status)
+            };
+            let snippet = snippet_bytes(&kernel_stderr, 512);
+            if snippet.is_empty() {
+                tracing::warn!(interpreter, cause = %cause, "kernel stateReset");
+            } else {
+                tracing::warn!(
+                    interpreter,
+                    cause = %cause,
+                    stderr = %snippet,
+                    "kernel stateReset"
+                );
+            }
+        }
         let file = File::open(path)?;
         let size = file.metadata()?.len();
         history.update_artifact_size(&output_id, size)?;
-        if history.cancellation().is_cancelled() {
+        if cancelled {
             return Ok(json!({"error":"turn cancelled","stateReset":reset,"outputId":output_id}));
         }
         if timed_out {
@@ -3391,14 +3541,14 @@ fn serve_agent(
                 let state = history.state.clone();
                 let caller = history.session.clone();
                 let cancel = history.cancellation().clone();
-                thread::spawn(move || {
+                spawn_with_span(move || {
                     stream_daemon_wait(&state, &caller, &session_ids, any, timeout, cancel, stream);
                 });
             } else {
                 let state = history.state.clone();
                 let agents = Arc::clone(agents);
                 let cancel = history.cancellation().clone();
-                thread::spawn(move || {
+                spawn_with_span(move || {
                     stream_local_wait(&agents, &state, &session_ids, any, timeout, cancel, stream);
                 });
             }
@@ -3408,7 +3558,7 @@ fn serve_agent(
                 let state = history.state.clone();
                 let caller = history.session.clone();
                 let cancel = history.cancellation().clone();
-                thread::spawn(move || {
+                spawn_with_span(move || {
                     stream_daemon_events(
                         &state,
                         &caller,
@@ -3424,7 +3574,7 @@ fn serve_agent(
                 let state = history.state.clone();
                 let agents = Arc::clone(agents);
                 let cancel = history.cancellation().clone();
-                thread::spawn(move || {
+                spawn_with_span(move || {
                     stream_local_events(&agents, &state, &session_id, after, cancel, stream);
                 });
             }
@@ -4387,7 +4537,7 @@ fn serve_session(
             let state = history.state.clone();
             let caller = history.session.clone();
             let cancel = history.cancellation().clone();
-            thread::spawn(move || {
+            spawn_with_span(move || {
                 stream_daemon_events(
                     &state,
                     &caller,
@@ -4408,7 +4558,7 @@ fn serve_session(
             let state = history.state.clone();
             let caller = history.session.clone();
             let cancel = history.cancellation().clone();
-            thread::spawn(move || {
+            spawn_with_span(move || {
                 stream_daemon_ask(&state, &caller, &session, &text, timeout, cancel, stream);
             });
         }
@@ -4502,7 +4652,7 @@ fn serve_session(
             let state = history.state.clone();
             let caller = history.session.clone();
             let cancel = history.cancellation().clone();
-            thread::spawn(move || {
+            spawn_with_span(move || {
                 stream_daemon_group_wait(&state, &caller, &name, any, timeout, cancel, stream);
             });
         }
@@ -4516,7 +4666,7 @@ fn serve_session(
             // Messages since the last model request are still undelivered and wake it at once.
             let after = history.seen();
             let cancel = history.cancellation().clone();
-            thread::spawn(move || {
+            spawn_with_span(move || {
                 stream_daemon_sleep(&state, &caller, after, duration, cancel, stream);
             });
         }
@@ -4702,7 +4852,7 @@ fn serve_local_session(
             let state = history.state.clone();
             let agents = Arc::clone(agents);
             let cancel = history.cancellation().clone();
-            thread::spawn(move || {
+            spawn_with_span(move || {
                 stream_local_events(&agents, &state, &session, after, cancel, stream);
             });
         }
@@ -4866,7 +5016,7 @@ fn spawn_ask(
     };
     let ask = Arc::clone(ask);
     let ended = Arc::clone(ended);
-    thread::spawn(move || {
+    spawn_with_span(move || {
         let gone =
             || ended.load(Ordering::Acquire) || cancellation.is_cancelled() || peer_closed(&stream);
         let result = ask(questions, &gone).map_err(|error| error.to_string());
@@ -5326,20 +5476,25 @@ fn take_requests(
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => pending.push((stream, bytes)),
             Ok(_) => {
                 let Ok((key, raw)) = serde_json::from_slice::<(String, Value)>(&bytes) else {
+                    tracing::warn!(bytes = bytes.len(), "dropping malformed host IPC frame");
                     continue;
                 };
                 if key != token {
+                    tracing::warn!("dropping host IPC frame with mismatched call token");
                     continue;
                 }
                 stream.set_nonblocking(false)?;
                 match serde_json::from_value::<Request>(raw) {
                     Ok(req) => ready.push((stream, req)),
                     Err(error) => {
+                        tracing::warn!(error = %error, "invalid host IPC request");
                         host::respond(stream, Err(format!("invalid host request: {error}").into()));
                     }
                 }
             }
-            Err(_) => {}
+            Err(error) => {
+                tracing::warn!(error = %error, "host IPC stream read failed");
+            }
         }
     }
     Ok(ready)

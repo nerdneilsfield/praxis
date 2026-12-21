@@ -1716,56 +1716,110 @@ fn tool_definitions() -> Vec<Value> {
                 },
             },
         }),
-        json!({
-            "name": "praxis_ask_user",
-            "description": "Ask the user one or more structured questions in the Praxis UI and wait for their answers.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "questions": {
-                        "type": "array",
-                        "description": "Structured questions to present to the user.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "question": {
-                                    "type": "string",
-                                    "description": "Question text shown to the user."
-                                },
-                                "header": {
-                                    "type": "string",
-                                    "description": "Optional short header label."
-                                },
-                                "options": {
-                                    "type": "array",
-                                    "items": {
+        {
+            let form_fields_schema = json!({
+                "type": "array",
+                "description": "Form fields (required and non-empty when type is \"form\").",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {
+                            "type": "string",
+                            "description": "Field key in returned form values."
+                        },
+                        "label": {
+                            "type": "string",
+                            "description": "Optional display label (defaults to name)."
+                        },
+                        "type": {
+                            "type": "string",
+                            "enum": ["text", "number", "select"],
+                            "description": "Field input type (default \"text\")."
+                        },
+                        "required": {
+                            "type": "boolean",
+                            "description": "Whether a non-empty value is required."
+                        },
+                        "options": {
+                            "type": "array",
+                            "description": "Selectable options when field type is \"select\" (strings or {label, value} objects).",
+                            "items": {
+                                "oneOf": [
+                                    { "type": "string" },
+                                    {
                                         "type": "object",
                                         "properties": {
-                                            "label": {
-                                                "type": "string",
-                                                "description": "Option label."
-                                            },
-                                            "description": {
-                                                "type": "string",
-                                                "description": "Optional explanation of this option."
-                                            }
-                                        },
-                                        "required": ["label"]
-                                    },
-                                    "description": "Optional selectable choices."
-                                },
-                                "multi": {
-                                    "type": "boolean",
-                                    "description": "Allow selecting multiple options."
-                                }
-                            },
-                            "required": ["question"]
+                                            "label": { "type": "string" },
+                                            "value": { "type": "string" }
+                                        }
+                                    }
+                                ]
+                            }
+                        },
+                        "default": {
+                            "description": "Optional default value (string, number, or boolean)."
                         }
-                    }
+                    },
+                    "required": ["name"]
+                }
+            });
+            json!({
+                "name": "praxis_ask_user",
+                "description": "Ask the user one or more structured questions in the Praxis UI and wait for their answers.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "questions": {
+                            "type": "array",
+                            "description": "Structured questions to present to the user.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "type": {
+                                        "type": "string",
+                                        "enum": ["choice", "form"],
+                                        "description": "Optional question kind: \"choice\" (default) or \"form\" (requires non-empty fields)."
+                                    },
+                                    "question": {
+                                        "type": "string",
+                                        "description": "Question text shown to the user."
+                                    },
+                                    "header": {
+                                        "type": "string",
+                                        "description": "Optional short header label."
+                                    },
+                                    "options": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "label": {
+                                                    "type": "string",
+                                                    "description": "Option label."
+                                                },
+                                                "description": {
+                                                    "type": "string",
+                                                    "description": "Optional explanation of this option."
+                                                }
+                                            },
+                                            "required": ["label"]
+                                        },
+                                        "description": "Optional selectable choices."
+                                    },
+                                    "multi": {
+                                        "type": "boolean",
+                                        "description": "Allow selecting multiple options."
+                                    },
+                                    "fields": form_fields_schema
+                                },
+                                "required": ["question"]
+                            }
+                        }
+                    },
+                    "required": ["questions"],
                 },
-                "required": ["questions"],
-            },
-        }),
+            })
+        },
     ]
 }
 
@@ -1834,6 +1888,13 @@ mod tests {
             if name == "praxis_artifacts_read" {
                 assert!(props.contains_key("offset"));
                 assert!(props.contains_key("limit"));
+            }
+            if name == "praxis_ask_user" {
+                let q_props = props["questions"]["items"]["properties"]
+                    .as_object()
+                    .expect("praxis_ask_user question item properties");
+                assert!(q_props.contains_key("type"));
+                assert!(q_props.contains_key("fields"));
             }
         }
         assert_eq!(seen, expected);

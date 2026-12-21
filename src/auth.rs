@@ -29,6 +29,8 @@ use std::{
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+#[cfg(feature = "local")]
+use tracing::Instrument as _;
 
 pub const CUSTOM_PROVIDER_ID: &str = "__custom__";
 pub const ADD_ACCOUNT_ID: &str = "__add_account__";
@@ -368,11 +370,9 @@ impl AuthStore {
             return zcode::credentials(&account_http()?, &current, force_refresh)
                 .await
                 .map_err(|error| {
-                    into_refresh_error(classify_refresh_error(
-                        &info.label,
-                        provider,
-                        error.as_ref(),
-                    ))
+                    let classified = classify_refresh_error(&info.label, provider, error.as_ref());
+                    log_refresh_failure(provider, &key, &classified);
+                    into_refresh_error(classified)
                 });
         }
         if force_refresh || current.expires <= now_ms() + REFRESH_MARGIN_MS {
@@ -1173,6 +1173,7 @@ async fn exchange_copilot_token(
     github_token: &str,
     label: &str,
 ) -> Result<StoredCredential> {
+    tracing::debug!(provider = GITHUB_COPILOT, "exchanging github copilot token");
     let mut request = http
         .client
         .get(token_url)
@@ -1181,7 +1182,18 @@ async fn exchange_copilot_token(
     for (name, value) in COPILOT_HEADERS {
         request = request.header(*name, *value);
     }
-    let response = request.send().await?.error_for_status()?;
+    let response = request
+        .send()
+        .await
+        .and_then(|resp| resp.error_for_status())
+        .inspect_err(|error| {
+            let err_str = error.to_string();
+            tracing::warn!(
+                provider = GITHUB_COPILOT,
+                error = %crate::logging::redact_secrets(&err_str),
+                "github copilot token exchange failed"
+            );
+        })?;
     let value: Value = serde_json::from_str(&response.text().await?)?;
     let access = value["token"]
         .as_str()
@@ -1208,12 +1220,24 @@ async fn refresh_kimi(
     refresh_token: &str,
     label: &str,
 ) -> Result<StoredCredential> {
+    tracing::debug!(
+        provider = KIMI_CODING,
+        "requesting kimi oauth token refresh"
+    );
     let client = BasicClient::new(ClientId::new(KIMI_CODING_CLIENT_ID.to_owned()))
         .set_token_uri(TokenUrl::new(token_url.to_owned())?);
     let token = client
         .exchange_refresh_token(&RefreshToken::new(refresh_token.to_owned()))
         .request_async(http)
-        .await?;
+        .await
+        .inspect_err(|error| {
+            let err_str = error.to_string();
+            tracing::warn!(
+                provider = KIMI_CODING,
+                error = %crate::logging::redact_secrets(&err_str),
+                "kimi oauth token refresh failed"
+            );
+        })?;
     kimi_credential(&token, Some(refresh_token))
         .map_err(|error| format!("{label} token refresh failed: {error}").into())
 }
@@ -1290,6 +1314,30 @@ fn account_id(access_token: &str) -> Result<String> {
 }
 
 #[cfg(feature = "local")]
+fn log_refresh_failure(provider: &str, account_key: &str, err: &RefreshErr) {
+    match err {
+        RefreshErr::Transient(msg) => {
+            tracing::warn!(
+                provider,
+                account_key,
+                kind = "transient",
+                error = %crate::logging::redact_secrets(msg),
+                "oauth token refresh failed"
+            );
+        }
+        RefreshErr::Permanent(msg) => {
+            tracing::warn!(
+                provider,
+                account_key,
+                kind = "permanent",
+                error = %crate::logging::redact_secrets(msg),
+                "oauth token refresh failed"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "local")]
 #[allow(clippy::too_many_arguments)]
 async fn refresh_locked<F, Fut>(
     store: AuthStore,
@@ -1307,32 +1355,80 @@ where
 {
     let lock = refresh_lock(&format!("{}:{key}", store.path_key()));
     let task_label = label.clone();
+    let task_provider = provider.clone();
+    let task_key = key.clone();
+    let span = tracing::Span::current();
     // Run refresh and persist in a detached task so cancelling the caller does not
     // drop a rotated refresh token before it is written back to auth.json.
-    let handle = tokio::spawn(async move {
-        let _guard = lock.lock().await;
-        let latest = store
-            .read_oauth(&key)
-            .map_err(|error| RefreshErr::Permanent(error.to_string()))?
-            .ok_or_else(|| {
-                RefreshErr::Permanent(format!(
-                    "{task_label} is not logged in; run `praxis auth login {provider}`"
-                ))
+    let handle = tokio::spawn(
+        async move {
+            let _guard = lock.lock().await;
+            let latest = store
+                .read_oauth(&task_key)
+                .map_err(|error| {
+                    let err = RefreshErr::Permanent(error.to_string());
+                    log_refresh_failure(&task_provider, &task_key, &err);
+                    err
+                })?
+                .ok_or_else(|| {
+                    let err = RefreshErr::Permanent(format!(
+                        "{task_label} is not logged in; run `praxis auth login {task_provider}`"
+                    ));
+                    log_refresh_failure(&task_provider, &task_key, &err);
+                    err
+                })?;
+            let updated_by_other =
+                latest.access != before_access || latest.expires > before_expires;
+            let fresh = latest.expires > now_ms() + REFRESH_MARGIN_MS;
+            if fresh && (!force_refresh || updated_by_other) {
+                tracing::debug!(
+                    provider = %task_provider,
+                    account_key = %task_key,
+                    updated_by_other,
+                    expires_in_ms = latest.expires.saturating_sub(now_ms()),
+                    "coalesced oauth token refresh"
+                );
+                return Ok(latest);
+            }
+            tracing::debug!(
+                provider = %task_provider,
+                account_key = %task_key,
+                force_refresh,
+                "starting oauth token refresh"
+            );
+            let refreshed = match refresh_fn(latest).await {
+                Ok(refreshed) => refreshed,
+                Err(err) => {
+                    log_refresh_failure(&task_provider, &task_key, &err);
+                    return Err(err);
+                }
+            };
+            store.write_oauth(&task_key, &refreshed).map_err(|error| {
+                let err = RefreshErr::Permanent(error.to_string());
+                log_refresh_failure(&task_provider, &task_key, &err);
+                err
             })?;
-        let updated_by_other = latest.access != before_access || latest.expires > before_expires;
-        let fresh = latest.expires > now_ms() + REFRESH_MARGIN_MS;
-        if fresh && (!force_refresh || updated_by_other) {
-            return Ok(latest);
+            tracing::info!(
+                provider = %task_provider,
+                account_key = %task_key,
+                expires_in_ms = refreshed.expires.saturating_sub(now_ms()),
+                "completed oauth token refresh"
+            );
+            Ok(refreshed)
         }
-        let refreshed = refresh_fn(latest).await?;
-        store
-            .write_oauth(&key, &refreshed)
-            .map_err(|error| RefreshErr::Permanent(error.to_string()))?;
-        Ok(refreshed)
-    });
+        .instrument(span),
+    );
     handle
         .await
-        .map_err(|error| format!("{label} credential refresh task failed: {error}"))?
+        .map_err(|error| {
+            tracing::error!(
+                provider = %provider,
+                account_key = %key,
+                error = %error,
+                "oauth credential refresh task failed"
+            );
+            format!("{label} credential refresh task failed: {error}")
+        })?
         .map_err(into_refresh_error)
 }
 

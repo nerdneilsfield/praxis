@@ -403,14 +403,35 @@ const MIGRATIONS: [&str; 21] = [
 ];
 
 fn open_configured(db_path: &Path) -> Result<Connection> {
-    let db = Connection::open(db_path)?;
-    db.busy_timeout(std::time::Duration::from_secs(5))?;
-    db.execute_batch(
+    let db = Connection::open(db_path).map_err(|err| {
+        tracing::error!(
+            path = %db_path.display(),
+            error = %err,
+            "failed to open sqlite history database"
+        );
+        err
+    })?;
+    if let Err(err) = db.busy_timeout(std::time::Duration::from_secs(5)) {
+        tracing::warn!(
+            path = %db_path.display(),
+            error = %err,
+            "failed to set sqlite busy_timeout"
+        );
+        return Err(err.into());
+    }
+    if let Err(err) = db.execute_batch(
         "PRAGMA synchronous = NORMAL;
          PRAGMA temp_store = MEMORY;
          PRAGMA cache_size = -16000;
          PRAGMA mmap_size = 268435456;",
-    )?;
+    ) {
+        tracing::warn!(
+            path = %db_path.display(),
+            error = %err,
+            "failed to apply sqlite connection pragmas"
+        );
+        return Err(err.into());
+    }
     Ok(db)
 }
 
@@ -431,6 +452,7 @@ fn ensure_watches_inject_column(db: &Connection) -> Result<()> {
             .any(|name| name == "inject");
         if !recheck {
             db.execute_batch("ALTER TABLE watches ADD COLUMN inject INTEGER NOT NULL DEFAULT 0;")?;
+            tracing::info!("migrated watches table: added inject column");
         }
     }
     Ok(())
@@ -445,17 +467,32 @@ fn ensure_migrated(db: &mut Connection) -> Result<()> {
         // the previous version intact.
         loop {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let step = match tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
+            let from_version = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
+            let step = match from_version {
                 0 => 0,
                 v @ 3..=22 => v - 2,
                 SCHEMA_VERSION => break,
-                v => return Err(format!("unsupported history schema {v}").into()),
+                v => {
+                    tracing::error!(
+                        version = v,
+                        expected = SCHEMA_VERSION,
+                        "unsupported history schema version"
+                    );
+                    return Err(format!("unsupported history schema {v}").into());
+                }
             };
             tx.execute_batch(MIGRATIONS[step as usize])?;
             if step == 18 {
                 search::backfill_fts(&tx)?;
             }
+            let to_version = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
             tx.commit()?;
+            tracing::info!(
+                from_version,
+                to_version,
+                migration_step = step + 1,
+                "migrated history database schema"
+            );
         }
     }
     ensure_watches_inject_column(db)?;
@@ -3109,7 +3146,20 @@ pub(crate) fn claim_schedule_and_publish(
             params![job.id, job.next_at],
         )?
     } else {
-        let next = crate::schedule::next_run(job.kind, &job.spec, now.max(job.next_at))?;
+        let next = match crate::schedule::next_run(job.kind, &job.spec, now.max(job.next_at)) {
+            Ok(next) => next,
+            Err(err) => {
+                tracing::warn!(
+                    schedule_id = %job.id,
+                    session_id = %job.session_id,
+                    kind = job.kind.as_str(),
+                    spec = %job.spec,
+                    error = %err,
+                    "failed to compute next schedule run"
+                );
+                return Err(err);
+            }
+        };
         tx.execute(
             "UPDATE schedules SET next_at=?3 WHERE id=?1 AND next_at=?2",
             params![job.id, job.next_at, next],
@@ -3566,10 +3616,28 @@ pub fn held(state: &Path, session: &str) -> Result<bool> {
     Ok(try_lock(state, session)?.is_none())
 }
 
-/// Close the records of executions that started and never finished, in every
-/// session that no other writer holds. Returns the sessions that were marked.
-/// Such an execution is never run again.
+/// Counts of interrupted records closed for a single session by [`recover_detailed`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecoveredSession {
+    pub session_id: String,
+    pub executions: usize,
+    pub processes: usize,
+    pub decisions: usize,
+    pub turns: usize,
+}
+
+/// Close the records of executions, processes, decisions, and turns that
+/// started and never finished, in every session that no other writer holds.
+/// Returns the sessions that were marked. Such an execution is never run again.
+#[cfg(test)]
 pub fn recover(state: &Path) -> Result<Vec<String>> {
+    Ok(recover_detailed(state)?
+        .into_iter()
+        .map(|item| item.session_id)
+        .collect())
+}
+
+pub(crate) fn recover_detailed(state: &Path) -> Result<Vec<RecoveredSession>> {
     if !state.join("history.db").exists() {
         return Ok(Vec::new());
     }
@@ -3644,6 +3712,10 @@ pub fn recover(state: &Path) -> Result<Vec<String>> {
     let mut pending = Vec::new();
     for id in ids {
         let Some(lock) = try_lock(&state, &id)? else {
+            tracing::warn!(
+                session_id = %id,
+                "skipping recovery for locked session held by another writer"
+            );
             continue;
         };
         let events = query_events(
@@ -3670,6 +3742,13 @@ pub fn recover(state: &Path) -> Result<Vec<String>> {
     let ts = now();
     let mut marked = Vec::with_capacity(pending.len());
     for (id, execs, procs, decisions, turns) in pending {
+        let summary = RecoveredSession {
+            session_id: id.clone(),
+            executions: execs.len(),
+            processes: procs.len(),
+            decisions: decisions.len(),
+            turns: turns.len(),
+        };
         let mut seq: i64 = tx.query_row(
             "SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id=?1",
             [&id],
@@ -3710,7 +3789,7 @@ pub fn recover(state: &Path) -> Result<Vec<String>> {
                 params![id, seq, turn, "turn_failed", payload.to_string(), ts],
             )?;
         }
-        marked.push(id);
+        marked.push(summary);
     }
     tx.commit()?;
     drop(locks);

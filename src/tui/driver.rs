@@ -379,16 +379,12 @@ pub fn pick_remote_target(
         instance: Default::default(),
         cache: Default::default(),
     };
-    struct PickerGuard;
-    impl Drop for PickerGuard {
-        fn drop(&mut self) {
-            let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
-            let _ = disable_raw_mode();
-        }
-    }
+    install_panic_restore_hook();
     enable_raw_mode()?;
-    let _guard = PickerGuard;
-    execute!(io::stdout(), EnterAlternateScreen)?;
+    TERMINAL_ACTIVE.store(true, Ordering::Relaxed);
+    let _guard = Guard;
+    ALT.store(true, Ordering::Relaxed);
+    execute!(io::stdout(), EnterAlternateScreen, Hide)?;
     let mut terminal = ratatui::Terminal::new(CrosstermBackend::new(io::stdout()))?;
     loop {
         terminal.draw(|frame| {
@@ -594,12 +590,9 @@ fn run_inner(
     if !standalone {
         app.sync_sessions(&initial_sessions, true);
     }
+    install_panic_restore_hook();
+    TERMINAL_ACTIVE.store(true, Ordering::Relaxed);
     let _guard = Guard;
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        restore();
-        hook(info);
-    }));
     theme::init(app.cfg.theme);
     let (width, height, top) = setup(!app.cfg.fullscreen)?;
     if app.cfg.fullscreen {
@@ -720,9 +713,23 @@ fn run_inner(
 
 /// Whether the keyboard protocol was pushed, and whether a full-screen view
 /// holds the alternate screen. `restore` undoes both, also from the panic hook.
+static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static KITTY: AtomicBool = AtomicBool::new(false);
 static ALT_KITTY: AtomicBool = AtomicBool::new(false);
 static ALT: AtomicBool = AtomicBool::new(false);
+
+fn install_panic_restore_hook() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if TERMINAL_ACTIVE.swap(false, Ordering::Relaxed) {
+                restore();
+            }
+            hook(info);
+        }));
+    });
+}
 
 /// Raw mode, bracketed paste and, where the terminal has it, the keyboard
 /// protocol that tells Shift+Enter from Enter. Returns the size and the row
@@ -793,6 +800,7 @@ struct Guard;
 
 impl Drop for Guard {
     fn drop(&mut self) {
+        TERMINAL_ACTIVE.store(false, Ordering::Relaxed);
         restore();
     }
 }
@@ -4015,22 +4023,49 @@ async fn subscribe_session_task(
     existing: Option<Arc<RpcClient>>,
     tx: UnboundedSender<Msg>,
 ) {
-    let Ok(client) = rpc_connect(&target, existing).await else {
-        let _ = tx.send(Msg::SubClosed(tab, session));
-        return;
+    let client = match rpc_connect(&target, existing).await {
+        Ok(client) => client,
+        Err(error) => {
+            tracing::warn!(
+                session_id = %session,
+                error = %error,
+                "session subscription connect failed"
+            );
+            let _ = tx.send(Msg::SubClosed(tab, session));
+            return;
+        }
     };
     let sub_res = if snapshot_only {
         client.subscribe_session_snapshot(&session).await
     } else {
         client.subscribe_session(&session, after).await
     };
-    let Ok(mut sub) = sub_res else {
-        let _ = tx.send(Msg::SubClosed(tab, session));
-        return;
+    let mut sub = match sub_res {
+        Ok(sub) => sub,
+        Err(error) => {
+            tracing::warn!(
+                session_id = %session,
+                error = %error,
+                "session subscribe failed"
+            );
+            let _ = tx.send(Msg::SubClosed(tab, session));
+            return;
+        }
     };
     let mut caught_up = false;
     let mut backfill = Vec::new();
-    while let Some(Ok(notif)) = sub.next().await {
+    while let Some(item) = sub.next().await {
+        let notif = match item {
+            Ok(notif) => notif,
+            Err(error) => {
+                tracing::warn!(
+                    session_id = %session,
+                    error = %error,
+                    "session subscription stream error"
+                );
+                break;
+            }
+        };
         match notif {
             SessionNotification::Event {
                 seq,
@@ -4132,6 +4167,7 @@ async fn subscribe_session_task(
             SessionNotification::State { .. } => {}
         }
     }
+    tracing::debug!(session_id = %session, "session subscription closed");
     let _ = tx.send(Msg::SubClosed(tab, session));
 }
 

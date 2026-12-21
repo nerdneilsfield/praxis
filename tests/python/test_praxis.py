@@ -198,7 +198,7 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(
             host.requests[1][1],
-            {"op": "handoff.read", "handoff_id": "h1", "session": "s1"},
+            {"op": "handoff.read", "handoff_id": "h1", "session_id": "s1"},
         )
         for item in (created, loaded):
             self.assertIsInstance(item, praxis.Handoff)

@@ -28,24 +28,27 @@ pub async fn blob_handler(
     Path((session_id, sha256)): Path<(String, String)>,
 ) -> Response {
     if !state.auth.is_authenticated(&headers, peer.ip()) {
+        tracing::warn!(peer = %peer.ip(), session_id = %session_id, "rejected unauthenticated web media blob request");
         return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
     }
+    let target = format!("{session_id}/{sha256}");
     let result: SessionBlobResult = match state
         .upstream
         .media_request(
             "session/blob",
             SessionBlobParams {
-                session_id,
-                sha256,
+                session_id: session_id.clone(),
+                sha256: sha256.clone(),
                 origin: None,
             },
         )
         .await
     {
         Ok(res) => res,
-        Err(err) => return rpc_err_response(&err.to_string()),
+        Err(err) => return media_rpc_err_response("blob", &target, &err),
     };
     let Ok(bytes) = STANDARD.decode(&result.data) else {
+        tracing::warn!(endpoint = "blob", session_id = %session_id, sha256 = %sha256, "invalid base64 blob from daemon");
         return (StatusCode::BAD_GATEWAY, "invalid base64 blob").into_response();
     };
     let content_type = HeaderValue::from_str(&result.mime)
@@ -90,9 +93,11 @@ pub async fn artifact_token_handler(
     Json(body): Json<ArtifactTokenRequest>,
 ) -> Response {
     if !state.auth.check_origin(&headers, peer.ip()) {
+        tracing::warn!(peer = %peer.ip(), "rejected cross-origin artifact token request");
         return (StatusCode::FORBIDDEN, "cross-origin request rejected").into_response();
     }
     if !state.auth.is_authenticated(&headers, peer.ip()) {
+        tracing::warn!(peer = %peer.ip(), "rejected unauthenticated artifact token request");
         return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
     }
     if body.reference.trim().is_empty() {
@@ -119,13 +124,20 @@ pub async fn artifact_download_handler(
     Path(token): Path<String>,
     Query(query): Query<DownloadQuery>,
 ) -> Response {
+    let tok_prefix = token_prefix(&token).to_owned();
     if !state.auth.is_authenticated(&headers, peer.ip()) {
+        tracing::warn!(peer = %peer.ip(), token_prefix = %tok_prefix, "rejected unauthenticated artifact download");
         return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
     }
     let Some(entry) = state.auth.consume_download_token(&token) else {
+        tracing::warn!(peer = %peer.ip(), token_prefix = %tok_prefix, "invalid or expired artifact download token");
         return (StatusCode::NOT_FOUND, "download token invalid or expired").into_response();
     };
 
+    let target = format!(
+        "token:{tok_prefix} ref:{}",
+        crate::logging::redact_secrets(&entry.reference)
+    );
     let first: ArtifactReadResult = match state
         .upstream
         .media_request(
@@ -142,10 +154,11 @@ pub async fn artifact_download_handler(
         .await
     {
         Ok(res) => res,
-        Err(err) => return rpc_err_response(&err.to_string()),
+        Err(err) => return media_rpc_err_response("artifact_download", &target, &err),
     };
 
     let Ok(first_bytes) = STANDARD.decode(&first.data) else {
+        tracing::warn!(endpoint = "artifact_download", artifact_id = %first.id, "invalid base64 in initial artifact chunk");
         return (StatusCode::BAD_GATEWAY, "invalid artifact base64 chunk").into_response();
     };
 
@@ -198,6 +211,14 @@ pub async fn artifact_download_handler(
             {
                 Ok(c) => c,
                 Err(err) => {
+                    tracing::warn!(
+                        endpoint = "artifact_download",
+                        artifact_id = %reference,
+                        offset = next_offset,
+                        timed_out = err.contains("timed out"),
+                        error = %crate::logging::redact_secrets(&err),
+                        "artifact streaming chunk request failed"
+                    );
                     let _ = tx.send(Err(std::io::Error::other(err.to_string()))).await;
                     return;
                 }
@@ -205,10 +226,23 @@ pub async fn artifact_download_handler(
             match STANDARD.decode(&chunk.data) {
                 Ok(bytes) => {
                     if !bytes.is_empty() && tx.send(Ok(bytes)).await.is_err() {
+                        tracing::debug!(
+                            endpoint = "artifact_download",
+                            artifact_id = %reference,
+                            offset = next_offset,
+                            "artifact download stream closed by client"
+                        );
                         return;
                     }
                 }
                 Err(err) => {
+                    tracing::warn!(
+                        endpoint = "artifact_download",
+                        artifact_id = %reference,
+                        offset = next_offset,
+                        error = %err,
+                        "artifact streaming chunk base64 decode failed"
+                    );
                     let _ = tx.send(Err(std::io::Error::other(err.to_string()))).await;
                     return;
                 }
@@ -261,7 +295,9 @@ pub async fn file_raw_handler(
     headers: HeaderMap,
     Query(query): Query<RawFileQuery>,
 ) -> Response {
+    let redacted_path = crate::logging::redact_secrets(&query.path).into_owned();
     if !state.auth.is_authenticated(&headers, peer.ip()) {
+        tracing::warn!(peer = %peer.ip(), workspace = %query.workspace, path = %redacted_path, "rejected unauthenticated raw file request");
         return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
     }
     let if_revision = headers
@@ -270,12 +306,13 @@ pub async fn file_raw_handler(
         .map(|s| s.trim().trim_matches('"').to_owned())
         .filter(|s| !s.is_empty());
 
+    let target = format!("{}:{}", query.workspace, redacted_path);
     let res: WorkspaceFileReadResult = match state
         .upstream
         .media_request(
             "workspace/fileRead",
             WorkspaceFileReadParams {
-                workspace: query.workspace,
+                workspace: query.workspace.clone(),
                 path: query.path,
                 origin: None,
                 if_revision,
@@ -284,7 +321,7 @@ pub async fn file_raw_handler(
         .await
     {
         Ok(r) => r,
-        Err(err) => return rpc_err_response(&err.to_string()),
+        Err(err) => return media_rpc_err_response("file_raw", &target, &err),
     };
 
     let etag = HeaderValue::from_str(&format!("\"{}\"", res.revision))
@@ -295,9 +332,11 @@ pub async fn file_raw_handler(
     }
 
     let Some(b64) = res.bytes_base64 else {
+        tracing::warn!(endpoint = "file_raw", workspace = %query.workspace, path = %crate::logging::redact_secrets(&res.path), "missing workspace/fileRead payload from daemon");
         return (StatusCode::BAD_GATEWAY, "missing file payload").into_response();
     };
     let Ok(bytes) = STANDARD.decode(&b64) else {
+        tracing::warn!(endpoint = "file_raw", workspace = %query.workspace, path = %crate::logging::redact_secrets(&res.path), "invalid workspace/fileRead base64 from daemon");
         return (StatusCode::BAD_GATEWAY, "invalid file base64").into_response();
     };
 
@@ -330,7 +369,14 @@ pub async fn file_raw_handler(
         .into_response()
 }
 
-fn rpc_err_response(msg: &str) -> Response {
+fn token_prefix(token: &str) -> &str {
+    match token.char_indices().nth(6) {
+        Some((idx, _)) => &token[..idx],
+        None => token,
+    }
+}
+
+fn media_rpc_err_response(endpoint: &str, target: &str, msg: &str) -> Response {
     let lower = msg.to_ascii_lowercase();
     let status = if lower.contains("not found") || lower.contains("unknown") {
         StatusCode::NOT_FOUND
@@ -343,8 +389,31 @@ fn rpc_err_response(msg: &str) -> Response {
     } else {
         StatusCode::BAD_GATEWAY
     };
-    if status == StatusCode::BAD_GATEWAY {
-        tracing::warn!(error = %msg, "web media endpoint returned 502 bad gateway");
+    let redacted_target = crate::logging::redact_secrets(target);
+    let redacted_err = crate::logging::redact_secrets(msg);
+    if lower.contains("timed out") {
+        tracing::warn!(
+            endpoint,
+            target = %redacted_target,
+            timeout_secs = 30,
+            error = %redacted_err,
+            "web media RPC request timed out"
+        );
+    } else if status == StatusCode::BAD_GATEWAY {
+        tracing::warn!(
+            endpoint,
+            target = %redacted_target,
+            error = %redacted_err,
+            "web media endpoint returned 502 bad gateway"
+        );
+    } else {
+        tracing::debug!(
+            endpoint,
+            target = %redacted_target,
+            status = status.as_u16(),
+            error = %redacted_err,
+            "web media request rejected"
+        );
     }
     (status, msg.to_owned()).into_response()
 }
