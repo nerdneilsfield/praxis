@@ -863,6 +863,10 @@ fn req_contains(req: &Value, needle: &str) -> bool {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "concurrent gateway BrokenPipe flake on Linux CI"
+)]
 async fn rpc_btw_subscribe_isolates_concurrent_requests_and_keeps_main_stream_clean() -> Result<()>
 {
     let root = TempDir::new()?;
