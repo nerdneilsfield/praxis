@@ -1936,6 +1936,8 @@ async fn single_connection_multiple_subscriptions_and_concurrent_requests() -> R
                 effort: None,
                 base_url: Some(gateway.base_url()),
                 config: Some(cfg_str.clone()),
+                backend: None,
+                profile: None,
                 origin: None,
             },
         )
@@ -1949,6 +1951,8 @@ async fn single_connection_multiple_subscriptions_and_concurrent_requests() -> R
                 effort: None,
                 base_url: Some(gateway.base_url()),
                 config: Some(cfg_str.clone()),
+                backend: None,
+                profile: None,
                 origin: None,
             },
         )
@@ -2063,6 +2067,8 @@ async fn subscribe_reconnect_with_after_delivers_remaining_events() -> Result<()
                 effort: None,
                 base_url: Some(gateway.base_url()),
                 config: Some(cfg_str.clone()),
+                backend: None,
+                profile: None,
                 origin: None,
             },
         )
@@ -2800,6 +2806,8 @@ async fn cancelled_turn_preserves_cancellation_without_firing_failed_watch() -> 
                 effort: None,
                 base_url: Some(gateway.base_url()),
                 config: Some(cfg_str.clone()),
+                backend: None,
+                profile: None,
                 origin: None,
             },
         )
@@ -3075,6 +3083,8 @@ async fn schedule_at_delivers_prompt_and_supports_cli_python_and_foreground_deni
                 effort: None,
                 base_url: Some(gateway.base_url()),
                 config: Some(config_path.display().to_string()),
+                backend: None,
+                profile: None,
                 origin: None,
             },
         )
@@ -3605,6 +3615,8 @@ async fn auto_time_budget_does_not_cancel_a_turn_after_stop_or_restart() -> Resu
                 effort: None,
                 base_url: Some(gateway.base_url()),
                 config: Some(config_path.display().to_string()),
+                backend: None,
+                profile: None,
                 origin: None,
             },
         )
@@ -3711,6 +3723,8 @@ async fn auto_turns_do_not_consume_unattended_wakes() -> Result<()> {
                 effort: None,
                 base_url: Some(gateway.base_url()),
                 config: Some(config_path.display().to_string()),
+                backend: None,
+                profile: None,
                 origin: None,
             },
         )
@@ -3814,6 +3828,8 @@ async fn auto_mode_starts_a_turn_immediately_when_enabled_on_an_idle_session() -
                 effort: None,
                 base_url: Some(gateway.base_url()),
                 config: Some(config_path.display().to_string()),
+                backend: None,
+                profile: None,
                 origin: None,
             },
         )
@@ -3968,6 +3984,8 @@ async fn auto_mode_refuses_sandbox_off_stops_on_budget_and_goal_done_and_skips_f
         effort: None,
         base_url: Some(base_url.clone()),
         config: Some(config_path.display().to_string()),
+        backend: None,
+        profile: None,
         origin: None,
     };
     let s_budget: SessionCreateResult = client.request("session/create", create()).await?;
@@ -4502,6 +4520,8 @@ async fn jobs_persist_across_turns_and_enforce_tail_bytes_and_origin() -> Result
                 effort: None,
                 base_url: Some(gateway.base_url()),
                 config: Some(config_path.display().to_string()),
+                backend: None,
+                profile: None,
                 origin: None,
             },
         )
@@ -5275,6 +5295,8 @@ async fn progress_updates_reconnect_snapshot_and_notify_does_not_trigger_turn() 
                 effort: None,
                 base_url: Some(gateway.base_url()),
                 config: Some(config_path.display().to_string()),
+                backend: None,
+                profile: None,
                 origin: None,
             },
         )
@@ -6322,6 +6344,8 @@ async fn w2_scoped_watches_dedup_notify_cancel_and_restart() -> Result<()> {
                 effort: None,
                 base_url: Some(gateway.base_url()),
                 config: Some(cfg_str.clone()),
+                backend: None,
+                profile: None,
                 origin: None,
             },
         )
@@ -6768,6 +6792,8 @@ async fn w2_job_wake_and_watch_share_single_delivery() -> Result<()> {
                 effort: None,
                 base_url: Some(gateway.base_url()),
                 config: Some(cfg_str.clone()),
+                backend: None,
+                profile: None,
                 origin: None,
             },
         )
@@ -7004,6 +7030,8 @@ async fn w2_crash_recovery_and_cursor_advance() -> Result<()> {
                 effort: None,
                 base_url: Some(gateway.base_url()),
                 config: Some(cfg_str.clone()),
+                backend: None,
+                profile: None,
                 origin: None,
             },
         )
@@ -8770,6 +8798,8 @@ allow = ["read", "message"]
                 effort: None,
                 base_url: None,
                 config: None,
+                backend: None,
+                profile: None,
                 origin: None,
             },
         )
@@ -8783,6 +8813,8 @@ allow = ["read", "message"]
                 effort: None,
                 base_url: None,
                 config: None,
+                backend: None,
+                profile: None,
                 origin: None,
             },
         )
@@ -9302,6 +9334,8 @@ allow = ["read", "message"]
                 effort: None,
                 base_url: None,
                 config: None,
+                backend: None,
+                profile: None,
                 origin: None,
             },
         )
@@ -9722,5 +9756,748 @@ allow = ["read", "message"]
         .await?;
     assert_eq!(dedup.artifacts.len(), 1);
     assert_eq!(dedup.artifacts[0].name.as_deref(), Some("notes.md"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn rpc_acp_root_session_lifecycle_permissions_control_cancel_and_reconnect() -> Result<()> {
+    use praxis::ControlOp;
+    use praxis::mode::Mode;
+    use praxis::rpc::types::{
+        AgentsProfilesParams, AgentsProfilesResult, ControlApplyParams, ControlApplyResult,
+        HandoffFormat, HandoffResult, SessionHandoffParams, SessionsListResult, TurnCancelParams,
+        TurnCancelResult,
+    };
+
+    let tmp = TempDir::new()?;
+    let state = tmp.path.join("state");
+    let ws = tmp.path.join("ws");
+    fs::create_dir_all(&state)?;
+    fs::create_dir_all(&ws)?;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp_echo.py");
+    let cfg_path = tmp.path.join("config.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[agents.profiles.echo]
+name = "Echo ACP"
+command = "python3"
+args = [{fixture:?}]
+env = {{ ACP_SECRET = "top-secret-token" }}
+
+[agents.profiles.no_load]
+name = "NoLoad ACP"
+command = "python3"
+args = [{fixture:?}]
+env = {{ ACP_NO_LOAD = "1" }}
+"#
+        ),
+    )?;
+    let _daemon = spawn_daemon(&state, &cfg_path)?;
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "test",
+        "0.1",
+        Some(build_id().into()),
+    )
+    .await?;
+    let ws_str = ws.display().to_string();
+    let cfg_str = cfg_path.display().to_string();
+
+    // 1. agents/profiles lists configured profiles without leaking env secrets.
+    let profiles_res: AgentsProfilesResult = client
+        .request(
+            "agents/profiles",
+            AgentsProfilesParams {
+                workspace: Some(ws_str.clone()),
+                config: Some(cfg_str.clone()),
+                origin: None,
+            },
+        )
+        .await?;
+    let raw_profiles = serde_json::to_string(&profiles_res)?;
+    assert!(!raw_profiles.contains("top-secret-token"));
+    assert_eq!(profiles_res.profiles.len(), 2);
+    assert_eq!(profiles_res.profiles[0].id, "echo");
+    assert_eq!(profiles_res.profiles[0].name.as_deref(), Some("Echo ACP"));
+    assert_eq!(profiles_res.profiles[1].id, "no_load");
+
+    // 2. Unknown profile is rejected cleanly.
+    let missing_err = client
+        .request::<_, SessionCreateResult>(
+            "session/create",
+            SessionCreateParams {
+                workspace: ws_str.clone(),
+                model: None,
+                effort: None,
+                base_url: None,
+                config: Some(cfg_str.clone()),
+                backend: Some("acp".into()),
+                profile: Some("does-not-exist".into()),
+                origin: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        missing_err
+            .to_string()
+            .contains("unknown ACP agent profile"),
+        "unexpected error: {missing_err}"
+    );
+
+    // 3. Create root ACP session: normal Praxis session_id + nickname + backend metadata.
+    let created: SessionCreateResult = client
+        .request(
+            "session/create",
+            SessionCreateParams {
+                workspace: ws_str.clone(),
+                model: None,
+                effort: None,
+                base_url: None,
+                config: Some(cfg_str.clone()),
+                backend: Some("acp".into()),
+                profile: Some("echo".into()),
+                origin: None,
+            },
+        )
+        .await?;
+    let sid = created.session_id.clone();
+    assert!(created.name.is_some());
+    assert_eq!(created.backend.as_deref(), Some("acp"));
+    assert_eq!(created.backend_profile.as_deref(), Some("echo"));
+
+    let list: SessionsListResult = client
+        .request(
+            "sessions/list",
+            SessionsListParams {
+                workspace: Some(ws_str.clone()),
+                all: Some(true),
+                config: Some(cfg_str.clone()),
+                origin: None,
+            },
+        )
+        .await?;
+    let row = list
+        .sessions
+        .iter()
+        .find(|s| s.session_id == sid)
+        .expect("ACP session in sessions/list");
+    assert_eq!(row.backend.as_deref(), Some("acp"));
+    assert_eq!(row.backend_profile.as_deref(), Some("echo"));
+
+    let show: Value = client
+        .request(
+            "session/show",
+            SessionIdParams {
+                session_id: sid.clone(),
+                workspace: Some(ws_str.clone()),
+                config: Some(cfg_str.clone()),
+                origin: None,
+            },
+        )
+        .await?;
+    assert_eq!(show["backend"], "acp");
+    assert_eq!(show["backend_profile"], "echo");
+    assert!(
+        show["acp_config_options"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    );
+
+    let mut sub = client.subscribe_session(&sid, 0).await?;
+
+    // 4. Turn 1: streaming deltas, thought, tool, plan, usage, and final text.
+    let t1: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                session_id: Some(sid.clone()),
+                turn: TurnOp::Message("hello acp".into()),
+                images: Vec::new(),
+                workspace: ws_str.clone(),
+                model: None,
+                effort: None,
+                base_url: None,
+                config: Some(cfg_str.clone()),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    let mut saw_delta = false;
+    let mut saw_thought = false;
+    let mut saw_tool_start = false;
+    let mut saw_tool_done = false;
+    let mut saw_plan = false;
+    let mut saw_usage = false;
+    let mut t1_text = String::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let notif = tokio::time::timeout(Duration::from_secs(5), sub.next())
+            .await
+            .expect("t1 notification timeout")
+            .expect("sub open")?;
+        match notif {
+            SessionNotification::Delta { delta, .. } if !delta.is_empty() => saw_delta = true,
+            SessionNotification::ReasoningDelta { delta, .. } if !delta.is_empty() => {
+                saw_thought = true
+            }
+            SessionNotification::Event {
+                turn_id,
+                kind,
+                payload,
+                ..
+            } if turn_id == t1.turn_id => match kind.as_str() {
+                "execution_started" => saw_tool_start = true,
+                "execution_finished" => saw_tool_done = true,
+                "todo_updated" => saw_plan = true,
+                "model_usage" => saw_usage = true,
+                "turn_finished" => {
+                    t1_text = payload["text"].as_str().unwrap_or_default().to_owned();
+                    break;
+                }
+                "turn_failed" | "turn_cancelled" => {
+                    panic!("unexpected terminal event on t1: {kind} {payload}");
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    assert!(saw_delta && saw_thought && saw_tool_start && saw_tool_done && saw_plan && saw_usage);
+    assert!(t1_text.contains("echo[1|build]: hello acp"), "{t1_text}");
+
+    // 5. Control apply: SetMode maps to ACP config option; unsupported native control rejected.
+    let mode_res: ControlApplyResult = client
+        .request(
+            "control/apply",
+            ControlApplyParams {
+                session_id: sid.clone(),
+                control: ControlOp::SetMode(Mode::Plan),
+                workspace: Some(ws_str.clone()),
+                base_url: None,
+                config: Some(cfg_str.clone()),
+                origin: None,
+            },
+        )
+        .await?;
+    assert!(mode_res.report.contains("plan"), "{}", mode_res.report);
+
+    let unsupported = client
+        .request::<_, ControlApplyResult>(
+            "control/apply",
+            ControlApplyParams {
+                session_id: sid.clone(),
+                control: ControlOp::ClearGoal {},
+                workspace: Some(ws_str.clone()),
+                base_url: None,
+                config: Some(cfg_str.clone()),
+                origin: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        unsupported.to_string().contains("do not support"),
+        "unexpected error: {unsupported}"
+    );
+
+    // 6. Turn 2 runs on the SAME persistent ACP child process with mode=plan.
+    let t2: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                session_id: Some(sid.clone()),
+                turn: TurnOp::Message("second turn".into()),
+                images: Vec::new(),
+                workspace: ws_str.clone(),
+                model: None,
+                effort: None,
+                base_url: None,
+                config: Some(cfg_str.clone()),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    let mut t2_text = String::new();
+    while let Some(Ok(notif)) = tokio::time::timeout(Duration::from_secs(5), sub.next())
+        .await
+        .expect("t2 timeout")
+    {
+        if let SessionNotification::Event {
+            turn_id,
+            kind,
+            payload,
+            ..
+        } = notif
+            && turn_id == t2.turn_id
+            && kind == "turn_finished"
+        {
+            t2_text = payload["text"].as_str().unwrap_or_default().to_owned();
+            break;
+        }
+    }
+    assert!(t2_text.contains("echo[2|plan]: second turn"), "{t2_text}");
+
+    // 7. Permission flow: ASK_PERM opens decision_opened and waits for decision/answer (never auto-approves).
+    let t3: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                session_id: Some(sid.clone()),
+                turn: TurnOp::Message("ASK_PERM edit".into()),
+                images: Vec::new(),
+                workspace: ws_str.clone(),
+                model: None,
+                effort: None,
+                base_url: None,
+                config: Some(cfg_str.clone()),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    let mut decision_id = None;
+    let mut t3_text = String::new();
+    while let Some(Ok(notif)) = tokio::time::timeout(Duration::from_secs(5), sub.next())
+        .await
+        .expect("t3 timeout")
+    {
+        if let SessionNotification::Event {
+            turn_id,
+            kind,
+            payload,
+            ..
+        } = notif
+            && turn_id == t3.turn_id
+        {
+            if kind == "decision_opened" {
+                assert_eq!(payload["kind"], "acp_permission");
+                let did = payload["decision_id"]
+                    .as_str()
+                    .expect("decision_id")
+                    .to_owned();
+                decision_id = Some(did.clone());
+                let _: DecisionAnswerResult = client
+                    .request(
+                        "decision/answer",
+                        DecisionAnswerParams {
+                            session_id: sid.clone(),
+                            decision_id: did,
+                            accepted: true,
+                            answers: None,
+                            origin: None,
+                        },
+                    )
+                    .await?;
+            } else if kind == "turn_finished" {
+                t3_text = payload["text"].as_str().unwrap_or_default().to_owned();
+                break;
+            }
+        }
+    }
+    assert!(decision_id.is_some(), "expected decision_opened");
+    assert!(t3_text.contains("perm=allow_once"), "{t3_text}");
+
+    // 8. Cancel flow: SLOW_CANCEL ends cleanly once with turn_cancelled.
+    let t4: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                session_id: Some(sid.clone()),
+                turn: TurnOp::Message("SLOW_CANCEL wait".into()),
+                images: Vec::new(),
+                workspace: ws_str.clone(),
+                model: None,
+                effort: None,
+                base_url: None,
+                config: Some(cfg_str.clone()),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let _: TurnCancelResult = client
+        .request(
+            "turn/cancel",
+            TurnCancelParams {
+                session_id: sid.clone(),
+                turn_id: Some(t4.turn_id.clone()),
+                origin: None,
+            },
+        )
+        .await?;
+    let mut saw_cancelled = false;
+    while let Some(Ok(notif)) = tokio::time::timeout(Duration::from_secs(5), sub.next())
+        .await
+        .expect("t4 cancel timeout")
+    {
+        if let SessionNotification::Event { turn_id, kind, .. } = notif
+            && turn_id == t4.turn_id
+        {
+            if kind == "turn_cancelled" {
+                saw_cancelled = true;
+                break;
+            }
+            assert_ne!(kind, "turn_finished", "cancelled turn must not finish");
+        }
+    }
+    assert!(saw_cancelled, "expected turn_cancelled");
+
+    // 9. Crash & session/load reconnect: CRASH_EXIT fails turn cleanly; next turn resumes via session/load.
+    let t5: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                session_id: Some(sid.clone()),
+                turn: TurnOp::Message("CRASH_EXIT now".into()),
+                images: Vec::new(),
+                workspace: ws_str.clone(),
+                model: None,
+                effort: None,
+                base_url: None,
+                config: Some(cfg_str.clone()),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    let mut saw_failed = false;
+    while let Some(Ok(notif)) = tokio::time::timeout(Duration::from_secs(5), sub.next())
+        .await
+        .expect("t5 crash timeout")
+    {
+        if let SessionNotification::Event { turn_id, kind, .. } = notif
+            && turn_id == t5.turn_id
+            && kind == "turn_failed"
+        {
+            saw_failed = true;
+            break;
+        }
+    }
+    assert!(saw_failed, "expected turn_failed after ACP child crash");
+
+    let t6: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                session_id: Some(sid.clone()),
+                turn: TurnOp::Message("resumed check".into()),
+                images: Vec::new(),
+                workspace: ws_str.clone(),
+                model: None,
+                effort: None,
+                base_url: None,
+                config: Some(cfg_str.clone()),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    let mut t6_text = String::new();
+    while let Some(Ok(notif)) = tokio::time::timeout(Duration::from_secs(5), sub.next())
+        .await
+        .expect("t6 resume timeout")
+    {
+        if let SessionNotification::Event {
+            turn_id,
+            kind,
+            payload,
+            ..
+        } = notif
+            && turn_id == t6.turn_id
+            && kind == "turn_finished"
+        {
+            t6_text = payload["text"].as_str().unwrap_or_default().to_owned();
+            break;
+        }
+    }
+    assert!(
+        t6_text.contains("resumed check"),
+        "expected session/load resume, got: {t6_text}"
+    );
+
+    // 10. Handoff works on ACP sessions using the exact same RPC & CLI pointers.
+    let handoff: HandoffResult = client
+        .request(
+            "session/handoff",
+            SessionHandoffParams {
+                session_id: sid.clone(),
+                through_seq: None,
+                before: Some(5),
+                after: Some(5),
+                files: Vec::new(),
+                format: Some(HandoffFormat::Prompt),
+                note: Some("ACP handoff check".into()),
+                origin: None,
+            },
+        )
+        .await?;
+    assert_eq!(handoff.session_id, sid);
+    assert!(handoff.prompt.contains("praxis history around"));
+
+    // 11. Agent without loadSession fails explicitly after crash (never silently creates a blank session).
+    let no_load: SessionCreateResult = client
+        .request(
+            "session/create",
+            SessionCreateParams {
+                workspace: ws_str.clone(),
+                model: None,
+                effort: None,
+                base_url: None,
+                config: Some(cfg_str.clone()),
+                backend: Some("acp".into()),
+                profile: Some("no_load".into()),
+                origin: None,
+            },
+        )
+        .await?;
+    let mut nl_sub = client.subscribe_session(&no_load.session_id, 0).await?;
+    let nl_crash: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                session_id: Some(no_load.session_id.clone()),
+                turn: TurnOp::Message("CRASH_EXIT".into()),
+                images: Vec::new(),
+                workspace: ws_str.clone(),
+                model: None,
+                effort: None,
+                base_url: None,
+                config: Some(cfg_str.clone()),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    while let Some(Ok(notif)) = tokio::time::timeout(Duration::from_secs(5), nl_sub.next())
+        .await
+        .expect("nl crash timeout")
+    {
+        if let SessionNotification::Event { turn_id, kind, .. } = notif
+            && turn_id == nl_crash.turn_id
+            && kind == "turn_failed"
+        {
+            break;
+        }
+    }
+    let nl_retry: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                session_id: Some(no_load.session_id.clone()),
+                turn: TurnOp::Message("should fail without loadSession".into()),
+                images: Vec::new(),
+                workspace: ws_str.clone(),
+                model: None,
+                effort: None,
+                base_url: None,
+                config: Some(cfg_str.clone()),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    let mut nl_reason = String::new();
+    while let Some(Ok(notif)) = tokio::time::timeout(Duration::from_secs(5), nl_sub.next())
+        .await
+        .expect("nl retry timeout")
+    {
+        if let SessionNotification::Event {
+            turn_id,
+            kind,
+            payload,
+            ..
+        } = notif
+            && turn_id == nl_retry.turn_id
+        {
+            assert_ne!(
+                kind, "turn_finished",
+                "must NOT silently create a new session without loadSession"
+            );
+            if kind == "turn_failed" {
+                nl_reason = payload["reason"].as_str().unwrap_or_default().to_owned();
+                break;
+            }
+        }
+    }
+    assert!(
+        nl_reason.contains("session/load"),
+        "expected explicit session/load unavailable error, got: {nl_reason}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn rpc_acp_child_agent_spawn_and_queue_communication() -> Result<()> {
+    use praxis::rpc::types::{
+        AgentCallerParams, AgentListResult, AgentSpawnParams, AgentSpawnResult, SessionsListResult,
+    };
+
+    let tmp = TempDir::new()?;
+    let state = tmp.path.join("state");
+    let ws = tmp.path.join("ws");
+    fs::create_dir_all(&state)?;
+    fs::create_dir_all(&ws)?;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp_echo.py");
+    let cfg_path = tmp.path.join("config.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[agents.profiles.echo]
+name = "Echo ACP"
+command = "python3"
+args = [{fixture:?}]
+"#
+        ),
+    )?;
+    let _daemon = spawn_daemon(&state, &cfg_path)?;
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "test",
+        "0.1",
+        Some(build_id().into()),
+    )
+    .await?;
+    let ws_str = ws.display().to_string();
+    let cfg_str = cfg_path.display().to_string();
+
+    // Parent native session.
+    let parent: SessionCreateResult = client
+        .request(
+            "session/create",
+            SessionCreateParams {
+                workspace: ws_str.clone(),
+                model: None,
+                effort: None,
+                base_url: None,
+                config: Some(cfg_str.clone()),
+                backend: None,
+                profile: None,
+                origin: None,
+            },
+        )
+        .await?;
+
+    // Spawn an ACP child agent from the native parent session with a nickname.
+    let spawned: AgentSpawnResult = client
+        .request(
+            "agent/spawn",
+            AgentSpawnParams {
+                session_id: parent.session_id.clone(),
+                turn_id: "t-parent-1".into(),
+                prompt: "child task 1".into(),
+                name: Some("worker-acp".into()),
+                model: None,
+                effort: None,
+                profile: Some("echo".into()),
+                detach: Some(true),
+                notify: Some(false),
+                worktree: Some(false),
+                group: None,
+            },
+        )
+        .await?;
+    let child_id = spawned.session_id;
+
+    // Verify child appears in agent/list and sessions/list with parent, nickname, and backend=acp.
+    let children: AgentListResult = client
+        .request(
+            "agent/list",
+            AgentCallerParams {
+                session_id: parent.session_id.clone(),
+            },
+        )
+        .await?;
+    assert_eq!(children.agents.len(), 1);
+    assert_eq!(children.agents[0]["session_id"], child_id);
+    assert_eq!(children.agents[0]["name"], "worker-acp");
+    assert_eq!(children.agents[0]["backend"], "acp");
+    assert_eq!(children.agents[0]["backend_profile"], "echo");
+
+    let list: SessionsListResult = client
+        .request(
+            "sessions/list",
+            SessionsListParams {
+                workspace: Some(ws_str.clone()),
+                all: Some(true),
+                config: Some(cfg_str.clone()),
+                origin: None,
+            },
+        )
+        .await?;
+    let child_row = list
+        .sessions
+        .iter()
+        .find(|s| s.session_id == child_id)
+        .expect("child in sessions/list");
+    assert_eq!(
+        child_row.parent.as_deref(),
+        Some(parent.session_id.as_str())
+    );
+    assert_eq!(child_row.name.as_deref(), Some("worker-acp"));
+    assert_eq!(child_row.backend.as_deref(), Some("acp"));
+    assert_eq!(child_row.backend_profile.as_deref(), Some("echo"));
+
+    // Wait for child turn 1 to finish.
+    let mut sub = client.subscribe_session(&child_id, 0).await?;
+    let mut turn1_text = String::new();
+    while let Some(Ok(notif)) = tokio::time::timeout(Duration::from_secs(5), sub.next())
+        .await
+        .expect("child t1 timeout")
+    {
+        if let SessionNotification::Event { kind, payload, .. } = notif
+            && kind == "turn_finished"
+        {
+            turn1_text = payload["text"].as_str().unwrap_or_default().to_owned();
+            break;
+        }
+    }
+    assert!(
+        turn1_text.contains("echo[1|build]: child task 1"),
+        "{turn1_text}"
+    );
+
+    // Queue a follow-up message via standard inbox/queue; verify turn 2 runs on the same child ACP session.
+    let _: InboxQueueResult = client
+        .request(
+            "inbox/queue",
+            InboxQueueParams {
+                session_id: child_id.clone(),
+                text: "child follow up".into(),
+                images: Vec::new(),
+                replaces: None,
+                preserve_paused: false,
+                replace_images: false,
+                workspace: Some(ws_str.clone()),
+                model: None,
+                base_url: None,
+                config: Some(cfg_str.clone()),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    let mut turn2_text = String::new();
+    while let Some(Ok(notif)) = tokio::time::timeout(Duration::from_secs(5), sub.next())
+        .await
+        .expect("child t2 timeout")
+    {
+        if let SessionNotification::Event { kind, payload, .. } = notif
+            && kind == "turn_finished"
+        {
+            turn2_text = payload["text"].as_str().unwrap_or_default().to_owned();
+            break;
+        }
+    }
+    assert!(
+        turn2_text.contains("echo[2|build]: child follow up"),
+        "{turn2_text}"
+    );
     Ok(())
 }

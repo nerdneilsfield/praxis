@@ -3097,6 +3097,7 @@ fn serve_agent(
             name,
             model,
             effort,
+            profile,
             detach,
             notify,
             worktree,
@@ -3113,6 +3114,7 @@ fn serve_agent(
                         name,
                         model,
                         effort,
+                        profile,
                         detach: Some(detach),
                         notify,
                         worktree: Some(worktree),
@@ -3121,6 +3123,14 @@ fn serve_agent(
                 )
                 .map(|res| json!({"session_id": res.session_id}));
                 host::respond(stream, result);
+            } else if profile.is_some() {
+                host::respond(
+                    stream,
+                    Err(host::failure(
+                        "denied",
+                        "ACP child agents require a running daemon",
+                    )),
+                );
             } else if let Some(parent) = delegation {
                 let cancel = cancellation.clone();
                 let result = agents.spawn(

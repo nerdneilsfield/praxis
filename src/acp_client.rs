@@ -384,7 +384,11 @@ impl AcpSessionHandle {
                                 if let Ok(mut guard) = task_active.lock() {
                                     *guard = None;
                                 }
+                                let failed = result.is_err();
                                 let _ = done_tx.send(result);
+                                if failed {
+                                    break;
+                                }
                             }
                             AcpCommand::SetConfigOption {
                                 config_id,

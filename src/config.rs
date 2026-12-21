@@ -587,6 +587,7 @@ impl Log {
         let (named, _) = resolve(options.config, "PRAXIS_CONFIG", None, "");
         let global: Global = read_typed(&path, named.is_none())?;
         validate_log(&global.log, &path)?;
+        validate_agents(&global.agents, &path)?;
         Ok(global.log)
     }
 }
@@ -935,8 +936,20 @@ impl Sandbox {
     }
 }
 
+/// Named external ACP agent launch configuration under `[agents.profiles.<name>]`.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct AcpProfileConfig {
+    pub name: Option<String>,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
 /// How many child agents may run at once, set by the user.
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Agents {
     #[serde(default = "default_max_running")]
@@ -947,6 +960,9 @@ pub struct Agents {
     /// Turns other sessions may start here since the user's last message.
     #[serde(default = "default_max_unattended_wakes")]
     pub max_unattended_wakes: u32,
+    /// Named external ACP agent profiles configured by the user.
+    #[serde(default)]
+    pub profiles: BTreeMap<String, AcpProfileConfig>,
 }
 
 fn default_max_running() -> u32 {
@@ -967,7 +983,91 @@ impl Default for Agents {
             max_running: default_max_running(),
             max_wake_depth: default_max_wake_depth(),
             max_unattended_wakes: default_max_unattended_wakes(),
+            profiles: BTreeMap::new(),
         }
+    }
+}
+
+fn validate_agents(agents: &Agents, path: &Path) -> Result<()> {
+    for (id, profile) in &agents.profiles {
+        if id.is_empty()
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err(format!(
+                "{}: invalid agents.profiles key `{id}` (use ASCII letters, digits, '-', '_', '.')",
+                path.display()
+            )
+            .into());
+        }
+        if profile.command.trim().is_empty() {
+            return Err(format!(
+                "{}: agents.profiles.{id}.command must not be empty",
+                path.display()
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+impl Agents {
+    /// Read the `[agents]` section of the user configuration on this machine.
+    pub fn load(config: Option<&Path>) -> Result<Self> {
+        let options = Options {
+            config: config.map(Path::to_path_buf),
+            ..Default::default()
+        };
+        let path = Config::path(&options)?;
+        let (named, _) = resolve(options.config, "PRAXIS_CONFIG", None, "");
+        let global: Global = read_typed(&path, named.is_none())?;
+        validate_agents(&global.agents, &path)?;
+        Ok(global.agents)
+    }
+
+    pub fn acp_profile_infos(&self) -> Vec<crate::rpc::types::AgentProfileInfo> {
+        self.profiles
+            .iter()
+            .map(|(id, cfg)| crate::rpc::types::AgentProfileInfo {
+                id: id.clone(),
+                name: Some(
+                    cfg.name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| id.clone()),
+                ),
+                command: cfg.command.clone(),
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "local")]
+    pub fn resolve_acp_launch(
+        &self,
+        profile: &str,
+        workspace: PathBuf,
+    ) -> Result<crate::acp_client::AcpLaunchSpec> {
+        let cfg = self
+            .profiles
+            .get(profile)
+            .ok_or_else(|| format!("unknown ACP agent profile: {profile}"))?;
+        let command = expand_config_value(&cfg.command)?;
+        let mut env = BTreeMap::new();
+        for (key, value) in &cfg.env {
+            env.insert(key.clone(), expand_config_value(value)?);
+        }
+        let spec = crate::acp_client::AcpLaunchSpec {
+            profile: profile.to_owned(),
+            command,
+            args: cfg.args.clone(),
+            env,
+            workspace,
+        };
+        spec.validate()?;
+        Ok(spec)
     }
 }
 
@@ -1109,6 +1209,7 @@ impl Daemon {
         let (named, _) = resolve(options.config, "PRAXIS_CONFIG", None, "");
         let global: Global = read_typed(&path, named.is_none())?;
         validate_log(&global.log, &path)?;
+        validate_agents(&global.agents, &path)?;
         for bridge in &global.bridge {
             if bridge.name.is_empty() || bridge.name.contains('/') {
                 return Err(format!("{}: bridge name must be a file name", path.display()).into());
@@ -3482,6 +3583,14 @@ impl Config {
         if let Some(key_env) = web.api_key_env.as_deref().filter(|k| !k.trim().is_empty()) {
             env_references.push(key_env.to_owned());
         }
+        validate_agents(&g.agents, &path)?;
+        let mut acp_env_refs = BTreeSet::new();
+        for profile in g.agents.profiles.values() {
+            for value in profile.env.values() {
+                collect_env_references(value, &mut acp_env_refs);
+            }
+        }
+        env_references.extend(acp_env_refs);
         add(
             "web.mode",
             match web.mode {

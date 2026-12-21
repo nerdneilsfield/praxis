@@ -2338,6 +2338,8 @@ impl Driver {
                                         effort: cfg.effort.clone(),
                                         base_url: cfg.base_url.clone(),
                                         config: cfg_path(&cfg),
+                                        backend: None,
+                                        profile: None,
                                         origin: None,
                                     },
                                 )
@@ -4183,6 +4185,8 @@ async fn apply_control(
                         effort: cfg.effort.clone(),
                         base_url: cfg.base_url.clone(),
                         config: cfg_path(cfg),
+                        backend: None,
+                        profile: None,
                         origin: None,
                     },
                 )

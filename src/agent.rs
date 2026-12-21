@@ -783,6 +783,10 @@ impl Session {
         &self.history.session
     }
 
+    pub fn workspace(&self) -> &std::path::Path {
+        &self.history.workspace
+    }
+
     pub fn name(&self) -> Result<Option<String>> {
         self.history.name()
     }
@@ -1074,6 +1078,53 @@ impl Session {
         })
     }
 
+    pub(crate) fn record_event_in(
+        &mut self,
+        turn: &str,
+        kind: &str,
+        payload: &Value,
+    ) -> Result<()> {
+        self.history.event_in(turn, kind, payload)
+    }
+
+    pub(crate) fn finish_acp_turn(
+        &mut self,
+        turn: &str,
+        text: &str,
+        reasoning: &str,
+    ) -> Result<()> {
+        if !text.is_empty() || !reasoning.is_empty() {
+            let mut item = json!({
+                "type": "message",
+                "role": "assistant",
+                "content": if text.is_empty() {
+                    json!([])
+                } else {
+                    json!([{"type": "output_text", "text": text}])
+                },
+            });
+            if !reasoning.is_empty() {
+                item["reasoning_content"] = json!([reasoning]);
+            }
+            self.history
+                .event_in(turn, "model_output", &json!([item]))?;
+        }
+        let cancellation = self.cancellation.clone();
+        cancellation.commit(|| {
+            self.history
+                .event_in(turn, "turn_finished", &json!({"text": text}))
+        })
+    }
+
+    pub(crate) fn load_acp_images(&self, images: &[ImageRef]) -> Result<Vec<(String, String)>> {
+        let mut out = Vec::with_capacity(images.len());
+        for image in images {
+            let data = images::load(&self.history.state, image)?;
+            out.push((image.mime.clone(), data));
+        }
+        Ok(out)
+    }
+
     /// Record that a turn was registered, before it writes anything else. A
     /// watcher learns from this that a session has work.
     pub(crate) fn turn_started(
@@ -1278,10 +1329,13 @@ impl Session {
         let name = self.name()?;
         let effective = self.effective_config()?;
         let web_caps = crate::host::web_capabilities(&effective.web, &self.mcp, None);
-        Ok(json!({
+        let (backend, backend_profile, _) =
+            crate::history::session_backend(&self.history.state, self.id())?;
+        let mut out = json!({
             "session_id": self.id(),
             "name": name,
             "workspace": self.history.workspace,
+            "backend": backend,
             "model": self.fixed.model.name,
             "effort": self.fixed.model.effort,
             "context_window": self.fixed.model.context_window,
@@ -1294,7 +1348,11 @@ impl Session {
             "pending": crate::history::pending_inbox(&self.history.state, self.id())?.len(),
             "goal": goal,
             "auto": auto,
-        }))
+        });
+        if let Some(profile) = backend_profile {
+            out["backend_profile"] = json!(profile);
+        }
+        Ok(out)
     }
 
     pub(crate) fn cancellation(&self) -> &Cancellation {

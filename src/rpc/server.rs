@@ -225,6 +225,7 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
     register_blocking(&mut module, "session/watches", handlers::session_watches);
     register_blocking(&mut module, "session/unwatch", handlers::session_unwatch);
     register_blocking(&mut module, "agent/spawn", handlers::agent_spawn);
+    register_blocking_default(&mut module, "agents/profiles", handlers::agents_profiles);
     register_blocking(
         &mut module,
         "session/worktreeRemove",

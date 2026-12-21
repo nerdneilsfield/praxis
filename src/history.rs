@@ -185,7 +185,7 @@ pub(crate) struct History {
 /// Serializes SQLite schema creation/migration inside this process.
 static MIGRATE: Mutex<()> = Mutex::new(());
 
-const SCHEMA_VERSION: i64 = 22;
+const SCHEMA_VERSION: i64 = 23;
 const MAX_POOLED_DBS: usize = 16;
 const MAX_IDLE_PER_DB: usize = 8;
 const MAX_MIGRATED_KEYS: usize = 128;
@@ -377,7 +377,7 @@ fn backfill_projects(db: &Connection) -> Result<()> {
 }
 
 /// Schema steps in order: the first creates version 3, each later one adds one.
-const MIGRATIONS: [&str; 20] = [
+const MIGRATIONS: [&str; 21] = [
     include_str!("../migrations/001.sql"),
     include_str!("../migrations/002.sql"),
     include_str!("../migrations/003.sql"),
@@ -398,6 +398,7 @@ const MIGRATIONS: [&str; 20] = [
     include_str!("../migrations/018.sql"),
     include_str!("../migrations/019.sql"),
     include_str!("../migrations/020.sql"),
+    include_str!("../migrations/021.sql"),
 ];
 
 fn open_configured(db_path: &Path) -> Result<Connection> {
@@ -423,7 +424,7 @@ fn ensure_migrated(db: &mut Connection) -> Result<()> {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let step = match tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
                 0 => 0,
-                v @ 3..=21 => v - 2,
+                v @ 3..=22 => v - 2,
                 SCHEMA_VERSION => break,
                 v => return Err(format!("unsupported history schema {v}").into()),
             };
@@ -1211,6 +1212,8 @@ pub struct Summary {
     pub name: Option<String>,
     pub group: Option<String>,
     pub unattended: u32,
+    pub backend: Option<String>,
+    pub backend_profile: Option<String>,
 }
 
 fn pending_inbox_count_on(db: &Connection, session: &str) -> Result<usize> {
@@ -1248,6 +1251,8 @@ type RawSummaryRow = (
     Option<String>,
     Option<String>,
     i64,
+    String,
+    Option<String>,
 );
 
 fn summary_rows(
@@ -1257,7 +1262,7 @@ fn summary_rows(
 ) -> Result<Vec<RawSummaryRow>> {
     let mut stmt = db.prepare(
         "SELECT id, workspace, project, COALESCE((SELECT MAX(seq) FROM events WHERE session_id=sessions.id),0),
-                parent_session, name, group_name, unattended_wakes
+                parent_session, name, group_name, unattended_wakes, backend, backend_profile
          FROM sessions WHERE (?2 OR parent_session IS NULL) AND (?1 IS NULL OR project=?1)
          ORDER BY COALESCE((SELECT MAX(rowid) FROM events WHERE session_id=sessions.id),0), rowid",
     )?;
@@ -1272,6 +1277,8 @@ fn summary_rows(
                 r.get::<_, Option<String>>(5)?,
                 r.get::<_, Option<String>>(6)?,
                 r.get::<_, i64>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, Option<String>>(9)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1294,7 +1301,18 @@ pub fn summaries(workspace: Option<&Path>, state: &Path, children: bool) -> Resu
     let rows = summary_rows(&db, project.as_deref(), children)?;
     rows.into_iter()
         .map(
-            |(id, workspace, project, last_seq, parent, name, group, unattended)| {
+            |(
+                id,
+                workspace,
+                project,
+                last_seq,
+                parent,
+                name,
+                group,
+                unattended,
+                backend,
+                backend_profile,
+            )| {
                 let pending = pending_inbox_count_on(&db, &id)?;
                 Ok(Summary {
                     id,
@@ -1306,6 +1324,8 @@ pub fn summaries(workspace: Option<&Path>, state: &Path, children: bool) -> Resu
                     name,
                     group,
                     unattended: unattended.max(0) as u32,
+                    backend: (backend != "native").then_some(backend),
+                    backend_profile,
                 })
             },
         )
@@ -1331,7 +1351,19 @@ pub(crate) fn list_summaries(
     let db = connect(&state)?;
     let rows = summary_rows(&db, project.as_deref(), children)?;
     let mut out = Vec::with_capacity(rows.len());
-    for (id, workspace, project, last_seq, parent, name, group, unattended) in rows {
+    for (
+        id,
+        workspace,
+        project,
+        last_seq,
+        parent,
+        name,
+        group,
+        unattended,
+        backend,
+        backend_profile,
+    ) in rows
+    {
         if let Some(allowed) = admitted
             && !allowed.iter().any(|p| p == &project)
         {
@@ -1353,6 +1385,8 @@ pub(crate) fn list_summaries(
                 name,
                 group,
                 unattended,
+                backend: (backend != "native").then_some(backend),
+                backend_profile,
             },
             brief,
             depth,
@@ -1360,6 +1394,51 @@ pub(crate) fn list_summaries(
         });
     }
     Ok(out)
+}
+
+pub(crate) fn set_session_backend(
+    state: &Path,
+    session_id: &str,
+    backend: &str,
+    profile: Option<&str>,
+) -> Result<()> {
+    let db = connect(&state.canonicalize()?)?;
+    db.execute(
+        "UPDATE sessions SET backend=?2, backend_profile=?3 WHERE id=?1",
+        params![session_id, backend, profile],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn session_backend(
+    state: &Path,
+    session_id: &str,
+) -> Result<(String, Option<String>, Option<String>)> {
+    if !state.join("history.db").exists() {
+        return Ok(("native".into(), None, None));
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let row: Option<(String, Option<String>, Option<String>)> = db
+        .query_row(
+            "SELECT backend, backend_profile, acp_session_id FROM sessions WHERE id=?1",
+            [session_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    Ok(row.unwrap_or_else(|| ("native".into(), None, None)))
+}
+
+pub(crate) fn set_acp_session_id(
+    state: &Path,
+    session_id: &str,
+    acp_session_id: &str,
+) -> Result<()> {
+    let db = connect(&state.canonicalize()?)?;
+    db.execute(
+        "UPDATE sessions SET acp_session_id=?2 WHERE id=?1",
+        params![session_id, acp_session_id],
+    )?;
+    Ok(())
 }
 
 /// The owner and name of a session, when the session exists.
@@ -3068,13 +3147,19 @@ pub fn describe_agent(
             _ => ("idle", outcome.as_ref().map(|event| event.turn.clone())),
         }
     };
-    Ok(json!({
+    let (backend, backend_profile, _) = session_backend(state, id)?;
+    let mut row = json!({
         "session_id": id,
         "name": name,
         "status": status,
         "turn_id": turn,
         "usage": usage_value(state, id)?,
-    }))
+        "backend": backend,
+    });
+    if let Some(profile) = backend_profile {
+        row["backend_profile"] = json!(profile);
+    }
+    Ok(row)
 }
 
 /// A turn that is still open, or the event that closed the latest one.

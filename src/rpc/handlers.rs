@@ -4,24 +4,24 @@ use super::{
     rpc_error,
     types::{
         AgentCallerParams, AgentListResult, AgentSendParams, AgentSendResult, AgentSpawnParams,
-        AgentSpawnResult, AgentStatusResult, AgentTargetParams, ArtifactInfo, ArtifactReadResult,
-        ArtifactsGetParams, ArtifactsListParams, ArtifactsListResult, ArtifactsReadParams,
-        AuthAccountStatus, AuthProviderStatus, AuthStatusParams, AuthStatusResult,
-        ConfigShowParams, ControlApplyParams, ControlApplyResult, DaemonLogsParams,
-        DaemonLogsResult, DaemonStopResult, DecisionAnswerParams, DecisionAnswerResult,
-        DoctorRunParams, EmptyResult, GroupAddParams, GroupCancelResult, GroupGetResult,
-        GroupListParams, GroupListResult, GroupMembersResult, GroupNameParams, GroupSendParams,
-        GroupSendResult, GroupSent, HandoffFormat, HandoffResult, InboxDismissParams,
-        InboxDismissResult, InboxQueueParams, InboxQueueResult, InboxRedirectParams,
-        InboxRedirectResult, InboxSteerParams, InboxSteerResult, JobInfo, JobsGetParams,
-        JobsListParams, JobsListResult, JobsReadParams, JobsReadResult, JobsStartParams,
-        JobsStopParams, MAX_FILE_RPC_BYTES, ModelsListParams, Origin, RpcErrorCode, RpcErrorData,
-        ScheduleAddParams, ScheduleInfo, ScheduleListParams, ScheduleListResult,
-        ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult, SessionBlobParams,
-        SessionBlobResult, SessionBtwCancelParams, SessionBtwParams, SessionBtwResult,
-        SessionCreateParams, SessionCreateResult, SessionDiscardResult, SessionEnqueueParams,
-        SessionEvent, SessionExportParams, SessionExportResult, SessionForkParams,
-        SessionForkResult, SessionHandoffParams, SessionHandoffReadParams,
+        AgentSpawnResult, AgentStatusResult, AgentTargetParams, AgentsProfilesParams,
+        AgentsProfilesResult, ArtifactInfo, ArtifactReadResult, ArtifactsGetParams,
+        ArtifactsListParams, ArtifactsListResult, ArtifactsReadParams, AuthAccountStatus,
+        AuthProviderStatus, AuthStatusParams, AuthStatusResult, ConfigShowParams,
+        ControlApplyParams, ControlApplyResult, DaemonLogsParams, DaemonLogsResult,
+        DaemonStopResult, DecisionAnswerParams, DecisionAnswerResult, DoctorRunParams, EmptyResult,
+        GroupAddParams, GroupCancelResult, GroupGetResult, GroupListParams, GroupListResult,
+        GroupMembersResult, GroupNameParams, GroupSendParams, GroupSendResult, GroupSent,
+        HandoffFormat, HandoffResult, InboxDismissParams, InboxDismissResult, InboxQueueParams,
+        InboxQueueResult, InboxRedirectParams, InboxRedirectResult, InboxSteerParams,
+        InboxSteerResult, JobInfo, JobsGetParams, JobsListParams, JobsListResult, JobsReadParams,
+        JobsReadResult, JobsStartParams, JobsStopParams, MAX_FILE_RPC_BYTES, ModelsListParams,
+        Origin, RpcErrorCode, RpcErrorData, ScheduleAddParams, ScheduleInfo, ScheduleListParams,
+        ScheduleListResult, ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult,
+        SessionBlobParams, SessionBlobResult, SessionBtwCancelParams, SessionBtwParams,
+        SessionBtwResult, SessionCreateParams, SessionCreateResult, SessionDiscardResult,
+        SessionEnqueueParams, SessionEvent, SessionExportParams, SessionExportResult,
+        SessionForkParams, SessionForkResult, SessionHandoffParams, SessionHandoffReadParams,
         SessionHistoryAroundParams, SessionHistoryAroundResult, SessionHistoryPageParams,
         SessionHistoryPageResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
         SessionImportParams, SessionImportPreviewParams, SessionImportPreviewResult,
@@ -676,17 +676,57 @@ pub(super) fn session_create(
     )?;
     let config = Config::load_for(options, Some(CatalogUse::Turn))
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
-    let session =
-        Session::create(&config).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
-    let name = session
-        .name()
-        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
-    Ok(SessionCreateResult {
-        session_id: session.id().to_owned(),
-        model: session.fixed().model.name.clone(),
-        effort: session.fixed().model.effort.clone(),
-        name,
-    })
+    let requested_backend = params
+        .backend
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let requested_profile = params
+        .profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (requested_backend, requested_profile) {
+        (None | Some("native"), None) => {
+            let session = Session::create(&config)
+                .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+            let name = session
+                .name()
+                .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+            Ok(SessionCreateResult {
+                session_id: session.id().to_owned(),
+                model: session.fixed().model.name.clone(),
+                effort: session.fixed().model.effort.clone(),
+                name,
+                backend: Some("native".to_owned()),
+                backend_profile: None,
+            })
+        }
+        (Some("native"), Some(_)) => Err(rpc_error(
+            RpcErrorCode::Invalid,
+            "native backend does not accept an ACP profile",
+        )),
+        (Some("acp"), None) => Err(rpc_error(
+            RpcErrorCode::Invalid,
+            "ACP backend requires a configured profile name",
+        )),
+        (None | Some("acp"), Some(profile)) => {
+            let (session, name) =
+                daemon::create_acp_session_op(svc, &config, profile).map_err(map_op_err)?;
+            Ok(SessionCreateResult {
+                session_id: session.id().to_owned(),
+                model: session.fixed().model.name.clone(),
+                effort: session.fixed().model.effort.clone(),
+                name,
+                backend: Some("acp".to_owned()),
+                backend_profile: Some(profile.to_owned()),
+            })
+        }
+        (Some(other), _) => Err(rpc_error(
+            RpcErrorCode::Invalid,
+            format!("unknown session backend `{other}` (expected `native` or `acp`)"),
+        )),
+    }
 }
 
 pub(super) fn session_revert(
@@ -1036,6 +1076,8 @@ pub(super) fn sessions_list(
             parent: summary.parent,
             name: summary.name,
             group: summary.group,
+            backend: summary.backend,
+            backend_profile: summary.backend_profile,
             title: brief.title,
             failed: brief.failed,
             children: brief.children,
@@ -1094,9 +1136,13 @@ pub(super) fn session_show(
         },
         None => crate::host::Access::Daemon,
     };
-    session
+    let mut value = session
         .show_for(access)
-        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    if let Some(options) = daemon::acp_config_options(svc, &params.session_id) {
+        value["acp_config_options"] = json!(options);
+    }
+    Ok(value)
 }
 
 pub(super) fn session_usage(
@@ -2551,6 +2597,7 @@ pub(super) fn agent_spawn(
         params.name.as_deref(),
         params.model,
         params.effort,
+        params.profile.as_deref(),
         params.detach.unwrap_or(false),
         params.notify,
         params.worktree.unwrap_or(false),
@@ -2558,6 +2605,27 @@ pub(super) fn agent_spawn(
     )
     .map_err(map_op_err)?;
     Ok(AgentSpawnResult { session_id })
+}
+
+pub(super) fn agents_profiles(
+    svc: &Service,
+    params: AgentsProfilesParams,
+) -> std::result::Result<AgentsProfilesResult, ErrorObjectOwned> {
+    check_origin(svc, params.origin.as_ref(), Permission::Read, None)?;
+    let opts = build_options(
+        svc,
+        params.origin.as_ref(),
+        None,
+        params.config.as_deref(),
+        None,
+        None,
+        None,
+    )?;
+    let agents = config::Agents::load(opts.config.as_deref())
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    Ok(AgentsProfilesResult {
+        profiles: agents.acp_profile_infos(),
+    })
 }
 
 /// A remote group call acts as a session: it must name one, and that

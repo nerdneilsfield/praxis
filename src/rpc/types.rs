@@ -314,6 +314,12 @@ pub struct SessionSummary {
     pub unattended: u32,
     /// The unattended cap was hit and has not been cleared.
     pub limited: bool,
+    /// Session execution backend (`acp` for external ACP agent sessions; omitted for native).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    /// Configured ACP profile name when `backend == "acp"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_profile: Option<String>,
 }
 
 /// Result for `sessions/list`.
@@ -719,6 +725,12 @@ pub struct SessionCreateParams {
     pub base_url: Option<String>,
     #[serde(default)]
     pub config: Option<String>,
+    /// Optional session backend (`"native"` or `"acp"`). Defaults to `"native"`.
+    #[serde(default)]
+    pub backend: Option<String>,
+    /// Named ACP agent profile from `[agents.profiles.<name>]`. Setting `profile` selects `backend="acp"`.
+    #[serde(default)]
+    pub profile: Option<String>,
     #[serde(default)]
     pub origin: Option<Origin>,
 }
@@ -732,6 +744,10 @@ pub struct SessionCreateResult {
     /// The nickname assigned at creation. Absent when every candidate was taken.
     #[serde(default)]
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_profile: Option<String>,
 }
 
 /// Parameters for session-scoped queries and actions.
@@ -1458,6 +1474,9 @@ pub struct AgentSpawnParams {
     /// Join this group. Omitted copies the caller's group, if it has one.
     #[serde(default)]
     pub group: Option<String>,
+    /// Optional named ACP agent profile from user configuration (`[agents.profiles.<name>]`).
+    #[serde(default)]
+    pub profile: Option<String>,
 }
 
 /// Parameters for `group/list`.
@@ -2511,4 +2530,31 @@ pub struct HandoffResult {
     #[serde(default)]
     pub artifacts: Vec<ArtifactInfo>,
     pub created_at: i64,
+}
+
+/// Parameters for `agents/profiles`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentsProfilesParams {
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub config: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Summary of one configured named ACP agent profile (never includes env/secrets).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AgentProfileInfo {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub command: String,
+}
+
+/// Result for `agents/profiles`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct AgentsProfilesResult {
+    pub profiles: Vec<AgentProfileInfo>,
 }

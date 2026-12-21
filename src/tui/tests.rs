@@ -2283,6 +2283,8 @@ fn at_mention_completes_files_and_history_sessions() {
         parent: None,
         name: name.map(str::to_owned),
         group: None,
+        backend: Some("native".into()),
+        backend_profile: None,
         title: title.into(),
         failed: false,
         children: 0,

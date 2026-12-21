@@ -756,6 +756,14 @@ pub fn document() -> Value {
         .to_value();
     add("ui/panels", p, r);
 
+    let p = generator
+        .subschema_for::<types::AgentsProfilesParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::AgentsProfilesResult>()
+        .to_value();
+    add("agents/profiles", p, r);
+
     let subscriptions = json!({
         "session/subscribe": {
             "unsubscribe": "session/unsubscribe",

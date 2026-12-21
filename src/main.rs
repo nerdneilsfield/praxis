@@ -2279,6 +2279,8 @@ fn exec_command(global: &Global, target: &RpcTarget, args: Exec) -> Result<ExitC
                             effort: args.start.effort.clone(),
                             base_url: args.start.base_url.clone(),
                             config: cfg_path.clone(),
+                            backend: None,
+                            profile: None,
                             origin: None,
                         },
                     )

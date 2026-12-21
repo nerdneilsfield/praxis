@@ -328,6 +328,8 @@ async fn hosted_search_persists_events_continues_and_enforces_rpc_auth() -> Resu
                 effort: None,
                 base_url: None,
                 config: Some(cfg_str.clone()),
+                backend: None,
+                profile: None,
                 origin: None,
             },
         )

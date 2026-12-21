@@ -331,6 +331,9 @@ pub(crate) enum Request {
         model: Option<String>,
         #[serde(default)]
         effort: Option<String>,
+        /// Optional named external ACP agent profile from user configuration.
+        #[serde(default)]
+        profile: Option<String>,
         #[serde(default)]
         detach: bool,
         /// Queue the sender when this child turn ends, fails, or opens a decision.
@@ -1029,6 +1032,9 @@ pub enum Agent {
         model: Option<String>,
         #[arg(long)]
         effort: Option<String>,
+        /// Named external ACP agent profile from user configuration
+        #[arg(long)]
+        profile: Option<String>,
         /// Keep the child running after this turn ends
         #[arg(long)]
         detach: bool,
@@ -1507,6 +1513,7 @@ fn to_request(action: Action) -> Result<Request> {
             name,
             model,
             effort,
+            profile,
             detach,
             worktree,
             group,
@@ -1515,6 +1522,7 @@ fn to_request(action: Action) -> Result<Request> {
             name,
             model,
             effort,
+            profile,
             detach,
             notify: None,
             worktree,
