@@ -17,6 +17,7 @@ export type FontScale = "sm" | "md" | "lg";
 export type StatusModalTab = "daemon" | "doctor" | "mcp" | "skills" | "config" | "auth" | "logs";
 export type DetailLevel = 0 | 1 | 2 | 3; // kept for backward compat
 export type DetailPresetId = "text-only" | "compact" | "folded" | "light" | "full" | "custom";
+export type ViewMode = "chat" | "files" | "git" | "board";
 export type RightDrawerTab = "overview" | "decisions" | "files" | "diff" | "jobs" | "web";
 export type ActiveModal = null | "palette" | "search" | "status" | "help" | "new-acp" | "outline";
 
@@ -539,7 +540,7 @@ interface AppStore {
   rightDrawerOpen: boolean;
   rightDrawerWidth: number;
   rightDrawerTab: RightDrawerTab;
-  viewMode: "chat" | "board";
+  viewMode: ViewMode;
   activeModal: ActiveModal;
   statusModalTab: StatusModalTab;
   detailLevel: DetailLevel;
@@ -582,7 +583,8 @@ interface AppStore {
   setRightDrawerWidth: (width: number) => void;
   setRightDrawerTab: (tab: RightDrawerTab) => void;
   openRightTab: (tab: RightDrawerTab) => void;
-  setViewMode: (mode: "chat" | "board") => void;
+  setViewMode: (mode: ViewMode) => void;
+  toggleStudioFullscreen: (target: "files" | "git") => void;
   setActiveModal: (modal: ActiveModal) => void;
   cycleDetailLevel: () => void;
   setDetailLevel: (level: DetailLevel) => void;
@@ -841,6 +843,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
     set({ rightDrawerOpen: true, rightDrawerTab });
   },
   setViewMode: (viewMode) => set({ viewMode }),
+  toggleStudioFullscreen: (target) =>
+    set((s) => ({
+      viewMode: s.viewMode === target ? "chat" : target,
+    })),
   setActiveModal: (activeModal) => set({ activeModal }),
   cycleDetailLevel: () =>
     set((s) => {
@@ -1486,11 +1492,15 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }),
 
   openWorkspaceFile: (target) =>
-    set({
-      rightDrawerOpen: true,
-      rightDrawerTab: "files",
-      openFileTarget: { ...target, nonce: Date.now() },
-    }),
+    set((s) =>
+      s.viewMode === "files"
+        ? { openFileTarget: { ...target, nonce: Date.now() } }
+        : {
+            rightDrawerOpen: true,
+            rightDrawerTab: "files",
+            openFileTarget: { ...target, nonce: Date.now() },
+          },
+    ),
 
   pushToast: (kind, text) => {
     const id = nextToastId++;

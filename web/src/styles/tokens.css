@@ -48,10 +48,14 @@
 [data-theme="dark"],
 [data-palette="sumi"] {
   color-scheme: dark;
+  --bg-shell: #0c0e11;         /* 外壳沉降底盘 */
   --bg-canvas: #131519;
   --bg-surface: #181b21;
   --bg-surface-glass: rgba(24, 27, 33, 0.84);
   --bg-elevated: #21252e;
+  --shadow-stage: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 12px 36px rgba(0, 0, 0, 0.36);
+  --shadow-composer: 0 8px 28px rgba(0, 0, 0, 0.38), 0 0 0 1px rgba(255, 255, 255, 0.04);
+  --dot-grid: rgba(242, 240, 234, 0.055);
   --bg-hover: #282d38;
   --bg-active: #2d3442;
   --bg-code: #14171c;
@@ -101,10 +105,14 @@
 [data-theme="light"],
 [data-palette="kinari"] {
   color-scheme: light;
+  --bg-shell: #eeebe2;         /* 和纸外框沉降底盘 */
   --bg-canvas: #fbfaf5;        /* 生成色 Kinari-iro */
   --bg-surface: #ffffff;       /* 白練 Shironeri */
   --bg-surface-glass: rgba(255, 255, 255, 0.86);
   --bg-elevated: #f2f0e8;      /* 鳥の子 Torinoko */
+  --shadow-stage: 0 1px 2px rgba(38, 38, 38, 0.05), 0 8px 24px rgba(38, 38, 38, 0.05);
+  --shadow-composer: 0 8px 26px rgba(38, 38, 38, 0.09), 0 1px 2px rgba(38, 38, 38, 0.04);
+  --dot-grid: rgba(22, 94, 131, 0.075);
   --bg-hover: #ebe8de;
   --bg-active: #e3ecf1;        /* 藍白淡 */
   --bg-code: #f5f3ec;
@@ -153,10 +161,14 @@
    ============================================================================ */
 [data-palette="seiji"] {
   color-scheme: light;
+  --bg-shell: #e4ece8;
   --bg-canvas: #f3f6f4;        /* 月白 Geppaku */
   --bg-surface: #fbfdfc;
   --bg-surface-glass: rgba(251, 253, 252, 0.86);
   --bg-elevated: #e7eeea;
+  --shadow-stage: 0 1px 2px rgba(28, 36, 33, 0.05), 0 8px 24px rgba(28, 36, 33, 0.05);
+  --shadow-composer: 0 8px 24px rgba(28, 36, 33, 0.09);
+  --dot-grid: rgba(29, 107, 98, 0.075);
   --bg-hover: #dde7e2;
   --bg-active: #d5e6df;
   --bg-code: #edf2ef;
@@ -205,10 +217,14 @@
    ============================================================================ */
 [data-palette="rikyu"] {
   color-scheme: light;
+  --bg-shell: #e8e1d3;
   --bg-canvas: #f5f1e8;        /* 砂色 Suna-iro */
   --bg-surface: #fdfbf6;
   --bg-surface-glass: rgba(253, 251, 246, 0.88);
   --bg-elevated: #ece6d9;
+  --shadow-stage: 0 1px 2px rgba(41, 37, 31, 0.06), 0 8px 24px rgba(41, 37, 31, 0.06);
+  --shadow-composer: 0 8px 24px rgba(41, 37, 31, 0.1);
+  --dot-grid: rgba(74, 98, 66, 0.08);
   --bg-hover: #e4ddcd;
   --bg-active: #e2e5d6;
   --bg-code: #efeae0;
@@ -257,10 +273,14 @@
    ============================================================================ */
 [data-palette="kachi"] {
   color-scheme: dark;
+  --bg-shell: #080b12;
   --bg-canvas: #0d121c;        /* 褐返 Kachikaeshi */
   --bg-surface: #131a27;
   --bg-surface-glass: rgba(19, 26, 39, 0.85);
   --bg-elevated: #1b2436;
+  --shadow-stage: 0 1px 0 rgba(124, 192, 235, 0.06) inset, 0 14px 40px rgba(2, 6, 15, 0.45);
+  --shadow-composer: 0 10px 30px rgba(2, 6, 15, 0.5);
+  --dot-grid: rgba(124, 192, 235, 0.065);
   --bg-hover: #222e44;
   --bg-active: #273752;
   --bg-code: #0f1521;
@@ -309,10 +329,14 @@
    ============================================================================ */
 [data-palette="kintsugi"] {
   color-scheme: dark;
+  --bg-shell: #0a0908;
   --bg-canvas: #11100f;        /* 黒漆 Kuro-urushi */
   --bg-surface: #181715;
   --bg-surface-glass: rgba(24, 23, 21, 0.86);
   --bg-elevated: #22201d;
+  --shadow-stage: 0 1px 0 rgba(223, 168, 76, 0.08) inset, 0 14px 40px rgba(0, 0, 0, 0.48);
+  --shadow-composer: 0 10px 30px rgba(0, 0, 0, 0.52);
+  --dot-grid: rgba(223, 168, 76, 0.065);
   --bg-hover: #2c2925;
   --bg-active: #342f26;
   --bg-code: #141311;

@@ -72,8 +72,40 @@ textarea:focus-visible,
 
 .glass-surface {
   background: var(--bg-surface-glass);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+/* Sculpted floating stage frame (opencode-v2 inspired architectural sheet) */
+.praxis-stage-frame {
+  background: var(--bg-canvas);
+  box-shadow: var(--shadow-stage);
+}
+
+/* Architectural drafting dot-grid backdrop for empty studio & hero areas */
+.praxis-studio-canvas {
+  background-image: radial-gradient(var(--dot-grid) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+/* Scroll fade mask below sticky floating session identity header */
+.praxis-scroll-fade {
+  background: linear-gradient(to bottom, var(--bg-canvas) 0%, transparent 100%);
+}
+
+/* Sculpted floating composer dock */
+.praxis-composer-dock {
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-composer);
+  transition:
+    border-color var(--dur-micro) var(--ease-out),
+    box-shadow var(--dur-short) var(--ease-out);
+}
+.praxis-composer-dock:focus-within {
+  border-color: var(--signal);
+  box-shadow:
+    var(--shadow-composer),
+    0 0 0 3px var(--signal-soft);
 }
 
 /* Hairline architectural active tab indicator (vermilion signal) */

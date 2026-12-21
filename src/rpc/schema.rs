@@ -364,6 +364,22 @@ pub fn document() -> Value {
     add("workspace/diff", p, r);
 
     let p = generator
+        .subschema_for::<types::WorkspaceGitStatusParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::WorkspaceGitStatusResult>()
+        .to_value();
+    add("workspace/gitStatus", p, r);
+
+    let p = generator
+        .subschema_for::<types::WorkspaceGitActionParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::WorkspaceGitActionResult>()
+        .to_value();
+    add("workspace/gitAction", p, r);
+
+    let p = generator
         .subschema_for::<types::WorkspaceCompleteParams>()
         .to_value();
     let r = generator

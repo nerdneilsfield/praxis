@@ -17,6 +17,7 @@ import {
 import { rpc } from "../../rpc/client";
 import type { SessionSummary } from "../../rpc/types.generated";
 import { useAppStore } from "../../stores/app";
+import { HankoMark } from "../../components/HankoMark";
 
 function shortDir(path: string): string {
   const parts = path.replace(/\/+$/, "").split("/");
@@ -367,22 +368,21 @@ export const Sidebar: React.FC = () => {
 
   return (
     <aside
-      className="flex h-full w-full flex-col border-r md:border-r-0"
+      className="flex h-full w-full flex-col"
       style={{
-        background: "var(--bg-surface)",
-        borderColor: "var(--border-subtle)",
+        background: "var(--bg-shell)",
       }}
     >
       {/* Top header */}
       <div
-        className="flex h-11 items-center justify-between border-b px-3"
-        style={{ borderColor: "var(--border-subtle)" }}
+        className="flex h-11 items-center justify-between px-3"
       >
         <div className="flex items-center gap-2">
+          <HankoMark size={20} />
           <span className="text-sm font-semibold tracking-tight">Praxis</span>
           <span
-            className="rounded px-1.5 py-0.5 text-[10px]"
-            style={{ background: "var(--bg-elevated)", color: "var(--text-secondary)" }}
+            className="mono rounded px-1.5 py-0.5 text-[10px]"
+            style={{ background: "var(--bg-surface)", color: "var(--text-muted)" }}
           >
             web
           </span>

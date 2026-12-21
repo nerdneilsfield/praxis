@@ -7,7 +7,7 @@
 ## 架构边界
 
 - **Daemon 零侵入**：Praxis Daemon 保持 `0600` 本地 Unix socket，不内置 HTTP/WS 服务。`praxis web` 作为独立进程通过本机 `daemon.sock`（自动拉起）或 `--remote HOST`（经 `ssh -T -- HOST praxis daemon proxy`）连接 Daemon，也可配进 `[[bridge]]` 随服务代管。
-- **1:1 WebSocket JSON-RPC 2.0 透传（`/ws`）**：每条已认证浏览器 WS 连接对应一条独立上游 Daemon 流，直接复用全部 105 个 RPC 方法与 8 个订阅（含 `events/watch`、`session/subscribe`、`session/btwSubscribe`）。浏览器断线或心跳超时（20s Ping / 60s 超时）后，网关立即关闭上游流，由 Daemon 自动回收全部订阅。
+- **1:1 WebSocket JSON-RPC 2.0 透传（`/ws`）**：每条已认证浏览器 WS 连接对应一条独立上游 Daemon 流，直接复用全部 107 个 RPC 方法与 8 个订阅（含 `events/watch`、`session/subscribe`、`session/btwSubscribe`、`workspace/gitStatus` 与 Owner 专属的 `workspace/gitAction`）。浏览器断线或心跳超时（20s Ping / 60s 超时）后，网关立即关闭上游流，由 Daemon 自动回收全部订阅。
 - **二进制媒体与大文件走 HTTP 流**：
   - `GET /api/blobs/{session_id}/{sha256}`：直接解码 `session/blob` 并附 `Cache-Control: private, max-age=31536000, immutable`；
   - `POST /api/artifacts/token` + `GET /api/artifacts/download/{token}`：60s 单次消费下载令牌，循环拉取 64 KiB `artifacts/read` 分块流式下发，避免在 URL 中泄露凭据；

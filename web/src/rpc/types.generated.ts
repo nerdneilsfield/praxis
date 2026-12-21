@@ -194,6 +194,49 @@ export type DiffScope = "head" | "staged" | "unstaged" | "untracked" | "commit";
  */
 export type WorkspaceDiffStatus = "changes" | "clean" | "empty_repository" | "not_repository";
 /**
+ * Parameters for `workspace/gitAction`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "WorkspaceGitActionParams".
+ */
+export type WorkspaceGitActionParams = {
+  workspace: string;
+  origin?: Origin | null;
+} & WorkspaceGitActionParams1;
+export type WorkspaceGitActionParams1 =
+  | {
+      action: "stage";
+      paths?: string[];
+      all?: boolean;
+    }
+  | {
+      action: "unstage";
+      paths?: string[];
+      all?: boolean;
+    }
+  | {
+      action: "commit";
+      message: string;
+      amend?: boolean;
+    }
+  | {
+      action: "pull";
+      rebase?: boolean;
+    }
+  | {
+      action: "push";
+      set_upstream?: boolean;
+    }
+  | {
+      action: "checkout";
+      branch: string;
+      create?: boolean;
+    }
+  | {
+      action: "discard";
+      path: string;
+    };
+/**
  * How a scheduled prompt repeats.
  *
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -1697,6 +1740,70 @@ export interface WorkspaceGitResult {
   subject?: string | null;
   added: number;
   removed: number;
+}
+/**
+ * Parameters for `workspace/gitStatus`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "WorkspaceGitStatusParams".
+ */
+export interface WorkspaceGitStatusParams {
+  workspace: string;
+  origin?: Origin | null;
+}
+/**
+ * Detailed repository status returned by `workspace/gitStatus`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "WorkspaceGitStatusResult".
+ */
+export interface WorkspaceGitStatusResult {
+  is_repo: boolean;
+  branch?: string | null;
+  upstream?: string | null;
+  ahead: number;
+  behind: number;
+  head?: string | null;
+  subject?: string | null;
+  staged: GitStatusEntry[];
+  unstaged: GitStatusEntry[];
+  untracked: string[];
+  branches: string[];
+  commits: GitLogCommit[];
+}
+/**
+ * One changed file entry reported by `workspace/gitStatus`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "GitStatusEntry".
+ */
+export interface GitStatusEntry {
+  path: string;
+  status: string;
+}
+/**
+ * One recent commit summary reported by `workspace/gitStatus`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "GitLogCommit".
+ */
+export interface GitLogCommit {
+  hash: string;
+  subject: string;
+  author: string;
+  relative_time: string;
+}
+/**
+ * Result for `workspace/gitAction`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "WorkspaceGitActionResult".
+ */
+export interface WorkspaceGitActionResult {
+  ok: boolean;
+  stdout: string;
+  stderr: string;
+  summary: string;
 }
 /**
  * Parameters for `workspace/complete`.
@@ -3244,6 +3351,8 @@ export interface RpcMethodMap {
   "workspace/trust": { params: WorkspaceTrustParams; result: WorkspaceTrustResult };
   "workspace/git": { params: WorkspaceDiffParams; result: WorkspaceGitResult };
   "workspace/diff": { params: WorkspaceDiffParams; result: WorkspaceDiffResult };
+  "workspace/gitStatus": { params: WorkspaceGitStatusParams; result: WorkspaceGitStatusResult };
+  "workspace/gitAction": { params: WorkspaceGitActionParams; result: WorkspaceGitActionResult };
   "workspace/complete": { params: WorkspaceCompleteParams; result: WorkspaceCompleteResult };
   "workspace/fileRead": { params: WorkspaceFileReadParams; result: WorkspaceFileReadResult };
   "workspace/fileWrite": { params: WorkspaceFileWriteParams; result: WorkspaceFileWriteResult };

@@ -32,6 +32,7 @@ import {
 } from "../../stores/app";
 import { RichMarkdown } from "../../components/RichMarkdown";
 import { DiffViewer } from "../../components/DiffViewer";
+import { HankoMark } from "../../components/HankoMark";
 import {
   dateDayKey,
   formatDaySeparator,
@@ -1405,16 +1406,88 @@ export const Timeline: React.FC<TimelineProps> = ({
               ))}
             </div>
           ) : items.length === 0 && !live.busy ? (
-            <div
-              className="my-12 rounded-lg border border-dashed p-8 text-center"
-              style={{ borderColor: "var(--border-default)" }}
-            >
-              <div className="text-sm font-medium">新会话已就绪</div>
-              <p className="mt-1.5 text-xs" style={{ color: "var(--text-secondary)" }}>
-                直接输入任务目标，或输入 <code className="mono">/</code> 调用命令、
-                <code className="mono">@</code> 引用工作区文件、<code className="mono">!sh</code> /{" "}
-                <code className="mono">!py</code> 直接执行解释器。
-              </p>
+            <div className="praxis-studio-canvas my-8 rounded-2xl border p-8 sm:p-10" style={{ borderColor: "var(--border-subtle)" }}>
+              <div className="flex flex-col gap-6 sm:flex-row sm:items-end sm:justify-between">
+                <div className="space-y-3">
+                  <div className="flex items-center gap-3">
+                    <HankoMark size={38} />
+                    <div>
+                      <div className="text-xl font-semibold tracking-tight">Praxis · 実践工作台</div>
+                      <div className="mono text-xs" style={{ color: "var(--text-muted)" }}>
+                        {workspace || "准备就绪"}
+                      </div>
+                    </div>
+                  </div>
+                  <p className="max-w-lg text-sm leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                    输入任务目标开始对话，或使用 <code className="mono">/</code> 触发全部命令、
+                    <code className="mono">@</code> 引用工作区文件、<code className="mono">!sh</code> /{" "}
+                    <code className="mono">!py</code> 直接执行解释器。
+                  </p>
+                </div>
+                <div className="flex shrink-0 flex-wrap gap-1.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => useAppStore.getState().setViewMode("files")}
+                    className="rounded-lg border px-3 py-1.5 font-medium hover:bg-[var(--bg-hover)]"
+                    style={{ borderColor: "var(--border-default)", background: "var(--bg-surface)" }}
+                  >
+                    全屏文件工作台
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => useAppStore.getState().setViewMode("git")}
+                    className="rounded-lg border px-3 py-1.5 font-medium hover:bg-[var(--bg-hover)]"
+                    style={{
+                      borderColor: "var(--signal-border)",
+                      background: "var(--signal-soft)",
+                      color: "var(--signal)",
+                    }}
+                  >
+                    Git & Diff 控制中心
+                  </button>
+                </div>
+              </div>
+
+              <div className="mt-6 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                {[
+                  {
+                    title: "架构与代码审阅",
+                    desc: "检查当前工作区改动、潜在回归与性能热点",
+                    prompt: "请审查当前工作区最近改动，列出潜在问题与最小修复建议。",
+                  },
+                  {
+                    title: "根因排查与修复",
+                    desc: "复现故障、定位根因并验证测试通过",
+                    prompt: "帮我排查一个问题，先不要改代码，请列出检查步骤：",
+                  },
+                  {
+                    title: "数据分析与图表",
+                    desc: "在持久 Python 环境中分析 CSV / 日志并输出可视化",
+                    prompt: "请检查工作区中的数据文件，用 Python 分析关键指标并生成摘要。",
+                  },
+                  {
+                    title: "整理 Git 提交",
+                    desc: "审查暂存与未暂存 Diff，拟定清晰的 Commit",
+                    prompt: "请查看当前 git status 和 git diff，总结改动并拟定提交信息。",
+                  },
+                ].map((card) => (
+                  <button
+                    key={card.title}
+                    type="button"
+                    onClick={() => setDraftText(sessionId, card.prompt)}
+                    className="group flex flex-col items-start rounded-xl border p-3.5 text-left hover:bg-[var(--bg-hover)]"
+                    style={{
+                      borderColor: "var(--border-subtle)",
+                      background: "var(--bg-surface)",
+                    }}
+                  >
+                    <div className="font-semibold group-hover:text-[var(--signal)]">{card.title}</div>
+                    <div className="mt-1 text-xs" style={{ color: "var(--text-secondary)" }}>
+                      {card.desc}
+                    </div>
+                  </button>
+                ))}
+              </div>
             </div>
           ) : (
             <div

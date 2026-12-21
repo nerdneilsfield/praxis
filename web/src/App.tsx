@@ -4,6 +4,8 @@ import { Toaster } from "sonner";
 import {
   Activity,
   AlertTriangle,
+  ArrowDownToLine,
+  ArrowUpFromLine,
   Command,
   FileCode2,
   FileDiff,
@@ -14,6 +16,7 @@ import {
   LayoutGrid,
   ListTree,
   LogOut,
+  MessageSquare,
   PanelLeft,
   PanelRight,
   PanelRightClose,
@@ -82,6 +85,7 @@ export const App: React.FC = () => {
   const openRightTab = useAppStore((s) => s.openRightTab);
   const viewMode = useAppStore((s) => s.viewMode);
   const setViewMode = useAppStore((s) => s.setViewMode);
+  const toggleStudioFullscreen = useAppStore((s) => s.toggleStudioFullscreen);
   const setActiveModal = useAppStore((s) => s.setActiveModal);
   const cycleDetailLevel = useAppStore((s) => s.cycleDetailLevel);
   const openTabs = useAppStore((s) => s.openTabs);
@@ -204,6 +208,14 @@ export const App: React.FC = () => {
         e.preventDefault();
         const st = useAppStore.getState();
         st.setRightDrawerOpen(!st.rightDrawerOpen);
+      } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "m") {
+        e.preventDefault();
+        const st = useAppStore.getState();
+        if (st.viewMode === "files" || st.viewMode === "git") {
+          st.setViewMode("chat");
+        } else {
+          st.setViewMode(st.rightDrawerTab === "diff" ? "git" : "files");
+        }
       } else if (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "o") {
         e.preventDefault();
         cycleDetailLevel();
@@ -242,6 +254,41 @@ export const App: React.FC = () => {
     queryFn: () => rpc.call("workspace/git", { workspace: activeWorkspace }),
     enabled: Boolean(auth?.authenticated) && connectionState === "connected" && Boolean(activeWorkspace),
   });
+  const { data: activeGitStatus, refetch: refetchActiveGitStatus } = useQuery({
+    queryKey: ["workspace-git-status", activeWorkspace],
+    queryFn: () => rpc.call("workspace/gitStatus", { workspace: activeWorkspace }),
+    enabled: Boolean(auth?.authenticated) && connectionState === "connected" && Boolean(activeWorkspace),
+  });
+  const [gitMenuBusy, setGitMenuBusy] = useState(false);
+
+  const quickGitOp = useCallback(
+    async (kind: "pull" | "push") => {
+      if (!activeWorkspace) return;
+      setGitMenuBusy(true);
+      try {
+        const res = await rpc.call(
+          "workspace/gitAction",
+          kind === "pull"
+            ? { workspace: activeWorkspace, action: "pull", rebase: false }
+            : {
+                workspace: activeWorkspace,
+                action: "push",
+                set_upstream: !activeGitStatus?.upstream,
+              },
+        );
+        useAppStore.getState().pushToast("ok", res.summary || `git ${kind} 成功`);
+        void refetchActiveGitStatus();
+        void queryClient.invalidateQueries({ queryKey: ["workspace-diff", activeWorkspace] });
+      } catch (err) {
+        useAppStore
+          .getState()
+          .pushToast("error", `git ${kind} 失败: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        setGitMenuBusy(false);
+      }
+    },
+    [activeWorkspace, activeGitStatus?.upstream, refetchActiveGitStatus, queryClient],
+  );
   const activeShow = (activeShowRaw ?? {}) as Record<string, unknown>;
   const activeUsage = (activeUsageRaw ?? {}) as Record<string, unknown>;
   const activeMode =
@@ -418,9 +465,17 @@ export const App: React.FC = () => {
     { id: "web", label: "交接", icon: <Globe size={13} /> },
   ];
 
+  const gitDirtyCount =
+    (activeGitStatus?.staged?.length ?? 0) +
+    (activeGitStatus?.unstaged?.length ?? 0) +
+    (activeGitStatus?.untracked?.length ?? 0);
+
   return (
-    <div className="flex h-full min-h-0 w-full flex-col overflow-hidden">
-      {/* Top Bar (translucent architectural hairline header) */}
+    <div
+      className="flex h-full min-h-0 w-full flex-col overflow-hidden"
+      style={{ background: "var(--bg-shell)" }}
+    >
+      {/* Top Bar (translucent architectural hairline header + OpenHands-style center mode switcher) */}
       <header
         className="glass-surface flex h-11 shrink-0 items-center justify-between gap-2 border-b px-2.5 text-xs"
         style={{
@@ -432,7 +487,7 @@ export const App: React.FC = () => {
             type="button"
             onClick={() => setSidebarOpen(!sidebarOpen)}
             className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
-            style={{ color: sidebarOpen ? "var(--accent)" : "var(--text-secondary)" }}
+            style={{ color: sidebarOpen ? "var(--signal)" : "var(--text-secondary)" }}
             title="收起/展开左侧栏 (Cmd/Ctrl+B)"
             aria-label="切换左侧栏"
           >
@@ -443,19 +498,22 @@ export const App: React.FC = () => {
           <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
             {openTabs.map((tid) => {
               const s = sessionsById.get(tid);
-              const active = tid === activeSessionId && viewMode === "chat";
+              const active = tid === activeSessionId;
               return (
                 <div
                   key={tid}
                   className={`group flex max-w-[196px] shrink-0 items-center gap-1 rounded-md border px-2 py-1 ${active ? "praxis-tab-active" : ""}`}
                   style={{
-                    background: active ? "var(--bg-active)" : "transparent",
-                    borderColor: active ? "var(--border-strong)" : "transparent",
+                    background: active ? "var(--bg-surface)" : "transparent",
+                    borderColor: active ? "var(--border-default)" : "transparent",
                   }}
                 >
                   <button
                     type="button"
-                    onClick={() => selectSession(tid)}
+                    onClick={() => {
+                      selectSession(tid);
+                      if (viewMode === "board") setViewMode("chat");
+                    }}
                     className="flex min-w-0 items-center gap-1.5 truncate text-left"
                   >
                     <span className="truncate font-medium">
@@ -486,6 +544,51 @@ export const App: React.FC = () => {
             })}
           </div>
         </div>
+
+        {/* Center Segmented Workspace Stage Switcher (Chat | Full-Screen Files | Full-Screen Git | Board) */}
+        <nav
+          aria-label="主工作台视图切换"
+          className="hidden shrink-0 items-center gap-0.5 rounded-lg border p-0.5 md:flex"
+          style={{
+            background: "var(--bg-shell)",
+            borderColor: "var(--border-default)",
+          }}
+        >
+          {(
+            [
+              ["chat", "对话", <MessageSquare key="c" size={12} />, 0],
+              ["files", "文件全屏", <FileCode2 key="f" size={12} />, 0],
+              ["git", "Git", <FileDiff key="g" size={12} />, gitDirtyCount],
+              ["board", "看板", <LayoutGrid key="b" size={12} />, 0],
+            ] as const
+          ).map(([id, label, icon, badge]) => {
+            const active = viewMode === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setViewMode(id)}
+                className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium"
+                style={{
+                  background: active ? "var(--bg-surface)" : "transparent",
+                  color: active ? "var(--text-primary)" : "var(--text-secondary)",
+                  boxShadow: active ? "0 1px 2px rgba(0,0,0,0.08)" : "none",
+                }}
+              >
+                <span style={{ color: active ? "var(--signal)" : "currentColor" }}>{icon}</span>
+                <span>{label}</span>
+                {badge > 0 && (
+                  <span
+                    className="tabular rounded-full px-1.5 text-[10px]"
+                    style={{ background: "var(--signal-soft)", color: "var(--signal)" }}
+                  >
+                    {badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </nav>
 
         {/* Right toolbar controls */}
         <div className="flex shrink-0 items-center gap-1">
@@ -586,9 +689,9 @@ export const App: React.FC = () => {
         </div>
       </header>
 
-      {/* Main Workspace Area */}
-      <div className="relative flex min-h-0 flex-1 overflow-hidden">
-        {/* Left Sidebar (overlay on narrow screens, collapsible + resizable on desktop) */}
+      {/* Main Workspace Area: Recessed Japanese Architectural Tray + Sculpted Floating Panels */}
+      <div className="relative flex min-h-0 flex-1 overflow-hidden md:p-2 md:gap-1.5">
+        {/* Left Sidebar (overlay on narrow screens, recessed tray column on desktop) */}
         {sidebarOpen && (
           <>
             <div
@@ -613,14 +716,111 @@ export const App: React.FC = () => {
           </>
         )}
 
-        {/* Center: Board OR Active Session Chat */}
-        <main className="flex min-h-0 min-w-0 flex-1 flex-col">
+        {/* Center Sculpted Floating Stage: Chat OR Full-Screen File Studio OR Full-Screen Git OR Board */}
+        <main
+          className="praxis-stage-frame flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:rounded-[14px] md:border"
+          style={{ borderColor: "var(--border-subtle)" }}
+        >
           {viewMode === "board" ? (
             <Suspense fallback={<PanelFallback />}>
               <BoardView />
             </Suspense>
+          ) : viewMode === "files" && activeSessionId ? (
+            <Suspense fallback={<PanelFallback />}>
+              <FileWorkbenchPanel
+                key={`fs-${activeWorkspace}`}
+                sessionId={activeSessionId}
+                workspace={activeWorkspace}
+                fullScreen
+                onToggleFullScreen={() => toggleStudioFullscreen("files")}
+              />
+            </Suspense>
+          ) : viewMode === "git" ? (
+            <Suspense fallback={<PanelFallback />}>
+              <DiffPanel
+                workspace={activeWorkspace}
+                sessionId={activeSessionId}
+                fullScreen
+                onToggleFullScreen={() => toggleStudioFullscreen("git")}
+              />
+            </Suspense>
           ) : activeSessionId && activeLive ? (
             <>
+              {/* Floating Session Identity Strip + Quick Git Pull/Push (opencode-v2 inspired) */}
+              <div className="relative z-10 shrink-0">
+                <div
+                  className="flex items-center justify-between gap-2 px-4 py-2 text-xs sm:px-6"
+                  style={{ background: "var(--bg-canvas)" }}
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span className="truncate font-semibold tracking-tight">
+                      {activeSummary?.name || activeSummary?.title || "新对话"}
+                    </span>
+                    {activeGitStatus?.is_repo && activeGitStatus.branch && (
+                      <button
+                        type="button"
+                        onClick={() => setViewMode("git")}
+                        className="mono inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                        style={{
+                          borderColor: gitDirtyCount > 0 ? "var(--signal-border)" : "var(--border-subtle)",
+                          background: gitDirtyCount > 0 ? "var(--signal-soft)" : "var(--bg-surface)",
+                          color: gitDirtyCount > 0 ? "var(--signal)" : "var(--text-secondary)",
+                        }}
+                        title="点击打开全屏 Git & Diff 控制中心"
+                      >
+                        <GitBranch size={11} />
+                        <span>{activeGitStatus.branch}</span>
+                        {gitDirtyCount > 0 && <span className="tabular">· {gitDirtyCount}</span>}
+                        {(activeGitStatus.ahead > 0 || activeGitStatus.behind > 0) && (
+                          <span className="tabular">
+                            ↑{activeGitStatus.ahead}↓{activeGitStatus.behind}
+                          </span>
+                        )}
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {activeGitStatus?.is_repo && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={gitMenuBusy}
+                          onClick={() => void quickGitOp("pull")}
+                          className="hidden items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)] disabled:opacity-40 sm:inline-flex"
+                          style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
+                          title="快速执行 git pull --ff-only"
+                        >
+                          <ArrowDownToLine size={11} />
+                          <span>Pull</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={gitMenuBusy}
+                          onClick={() => void quickGitOp("push")}
+                          className="hidden items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)] disabled:opacity-40 sm:inline-flex"
+                          style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
+                          title="快速执行 git push"
+                        >
+                          <ArrowUpFromLine size={11} />
+                          <span>Push</span>
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setViewMode("files")}
+                      className="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                      style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
+                      title="全屏打开文件工作台 (Cmd/Ctrl+Shift+M)"
+                    >
+                      <FileCode2 size={11} />
+                      <span className="hidden sm:inline">全屏文件</span>
+                    </button>
+                  </div>
+                </div>
+                <div className="praxis-scroll-fade pointer-events-none absolute inset-x-0 -bottom-3 h-3" />
+              </div>
+
               <Timeline
                 sessionId={activeSessionId}
                 workspace={activeWorkspace}
@@ -801,7 +1001,7 @@ export const App: React.FC = () => {
               />
             </div>
             <aside
-              className="fixed inset-y-0 right-0 z-30 flex w-full max-w-[440px] flex-col border-l lg:static lg:z-auto lg:w-[var(--right-w)] lg:max-w-none lg:shrink-0 lg:border-l-0"
+              className="praxis-stage-frame fixed inset-y-0 right-0 z-30 flex w-full max-w-[440px] flex-col overflow-hidden border-l lg:static lg:z-auto lg:w-[var(--right-w)] lg:max-w-none lg:shrink-0 lg:rounded-[14px] lg:border"
               style={{
                 ["--right-w" as string]: `${rightDrawerWidth}px`,
                 background: "var(--bg-surface)",
@@ -863,12 +1063,17 @@ export const App: React.FC = () => {
                     <OverviewPanel sessionId={activeSessionId} workspace={activeWorkspace} />
                   ) : rightDrawerTab === "files" ? (
                     <FileWorkbenchPanel
-                      key={activeWorkspace}
+                      key={`drawer-${activeWorkspace}`}
                       sessionId={activeSessionId}
                       workspace={activeWorkspace}
+                      onToggleFullScreen={() => toggleStudioFullscreen("files")}
                     />
                   ) : rightDrawerTab === "diff" ? (
-                    <DiffPanel workspace={activeWorkspace} sessionId={activeSessionId} />
+                    <DiffPanel
+                      workspace={activeWorkspace}
+                      sessionId={activeSessionId}
+                      onToggleFullScreen={() => toggleStudioFullscreen("git")}
+                    />
                   ) : rightDrawerTab === "jobs" ? (
                     <JobsArtifactsPanel sessionId={activeSessionId} />
                   ) : (

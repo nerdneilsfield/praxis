@@ -343,9 +343,8 @@ export const Composer: React.FC<ComposerProps> = ({
 
   return (
     <div
-      className="border-t px-3 pb-3 pt-2 sm:px-6"
+      className="px-3 pb-3 pt-1.5 sm:px-6"
       style={{
-        borderColor: "var(--border-subtle)",
         background: "var(--bg-canvas)",
       }}
       onDragOver={(e) => e.preventDefault()}
@@ -519,11 +518,10 @@ export const Composer: React.FC<ComposerProps> = ({
           </div>
         )}
 
-        {/* Composer Box */}
+        {/* Sculpted Floating Composer Dock (kimi-code & opencode-v2 inspired) */}
         <div
-          className="rounded-lg border p-2"
+          className="praxis-composer-dock rounded-2xl border p-2.5"
           style={{
-            background: "var(--bg-input)",
             borderColor: editingQueueSeq !== null ? "var(--warn)" : "var(--border-default)",
           }}
         >
@@ -627,7 +625,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 <button
                   type="button"
                   onClick={() => setBtwOpen(sessionId, !live.btw.open)}
-                  className="inline-flex h-7 items-center gap-1 rounded px-2 text-xs hover:bg-[var(--bg-hover)]"
+                  className="inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-xs hover:bg-[var(--bg-hover)]"
                   style={{
                     color: live.btw.open ? "var(--accent)" : "var(--text-secondary)",
                     background: live.btw.open ? "var(--accent-soft)" : "transparent",
@@ -638,8 +636,37 @@ export const Composer: React.FC<ComposerProps> = ({
                   <span>BTW</span>
                 </button>
               )}
-              <span className="hidden text-[11px] sm:inline" style={{ color: "var(--text-muted)" }}>
-                Shift+Enter 换行
+              {currentMode && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void rpc
+                      .call("control/apply", {
+                        session_id: sessionId,
+                        workspace,
+                        control: { set_mode: currentMode === "plan" ? "build" : "plan" },
+                      })
+                      .then(() => {
+                        onRefreshSession();
+                        pushToast("ok", `已切换至 ${currentMode === "plan" ? "Build" : "Plan"} 模式`);
+                      })
+                      .catch((err) =>
+                        pushToast("error", err instanceof Error ? err.message : String(err)),
+                      )
+                  }
+                  className="inline-flex h-6 items-center gap-1 rounded-full border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)]"
+                  style={{
+                    borderColor: currentMode === "plan" ? "var(--signal)" : "var(--border-subtle)",
+                    background: currentMode === "plan" ? "var(--signal-soft)" : "var(--bg-elevated)",
+                    color: currentMode === "plan" ? "var(--signal)" : "var(--text-secondary)",
+                  }}
+                  title="点击切换 Build / Plan 工作模式 (/plan)"
+                >
+                  <span>{currentMode === "plan" ? "Plan" : "Build"}</span>
+                </button>
+              )}
+              <span className="hidden text-[11px] lg:inline" style={{ color: "var(--text-muted)" }}>
+                Shift+Enter 换行 · ↑ 历史
               </span>
             </div>
 

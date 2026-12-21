@@ -21,6 +21,8 @@ import {
   FileText,
   FolderOpen,
   List,
+  Maximize2,
+  Minimize2,
   Radio,
   RefreshCw,
   Save,
@@ -154,10 +156,15 @@ function extractMarkdownHeadings(content: string): Array<{ level: number; text: 
   return headings;
 }
 
+// Preserve open file tabs & dirty buffers per workspace when toggling Drawer <-> Full-Screen Studio
+const workspaceTabCache = new Map<string, { tabs: OpenFileTab[]; activePath: string | null }>();
+
 export const FileWorkbenchPanel: React.FC<{
   sessionId: string;
   workspace: string;
-}> = ({ sessionId, workspace }) => {
+  fullScreen?: boolean;
+  onToggleFullScreen?: () => void;
+}> = ({ sessionId, workspace, fullScreen = false, onToggleFullScreen }) => {
   const theme = useAppStore((s) => s.theme);
   const openFileTarget = useAppStore((s) => s.openFileTarget);
   const appendToDraft = useAppStore((s) => s.appendToDraft);
@@ -167,17 +174,26 @@ export const FileWorkbenchPanel: React.FC<{
   const openRightTab = useAppStore((s) => s.openRightTab);
   const pushToast = useAppStore((s) => s.pushToast);
 
+  const cached = workspaceTabCache.get(workspace);
   const [prefix, setPrefix] = useState("");
   const [entries, setEntries] = useState<string[]>([]);
-  const [showBrowser, setShowBrowser] = useState(true);
-  const [tabs, setTabs] = useState<OpenFileTab[]>([]);
-  const [activePath, setActivePath] = useState<string | null>(null);
+  const [showBrowser, setShowBrowser] = useState(!cached?.activePath);
+  const [treePinned, setTreePinned] = useState(true);
+  const [tabs, setTabs] = useState<OpenFileTab[]>(() => cached?.tabs ?? []);
+  const [activePath, setActivePath] = useState<string | null>(() => cached?.activePath ?? null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [showToc, setShowToc] = useState(false);
   const [handoffMenuOpen, setHandoffMenuOpen] = useState(false);
   const [saveAsOpen, setSaveAsOpen] = useState(false);
   const [saveAsPath, setSaveAsPath] = useState("");
+
+  // Sync open tabs to workspace cache so drawer <-> full-screen preserves all tabs and dirty edits
+  useEffect(() => {
+    if (workspace) {
+      workspaceTabCache.set(workspace, { tabs, activePath });
+    }
+  }, [workspace, tabs, activePath]);
 
   const cmRef = useRef<ReactCodeMirrorRef | null>(null);
   const activeTab = useMemo(
@@ -492,21 +508,21 @@ export const FileWorkbenchPanel: React.FC<{
 
   return (
     <div className="flex h-full flex-col text-xs">
-      {/* Multi-file tab bar + finder toggle */}
+      {/* Multi-file tab bar + finder toggle + full-screen toggle */}
       <div
-        className="flex items-center gap-1 border-b px-2 py-1.5"
-        style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+        className="flex items-center gap-1.5 border-b px-2.5 py-1.5"
+        style={{ borderColor: "var(--border-subtle)", background: "var(--bg-surface)" }}
       >
         <button
           type="button"
-          onClick={() => setShowBrowser((v) => !v)}
+          onClick={() => (fullScreen ? setTreePinned((v) => !v) : setShowBrowser((v) => !v))}
           className="inline-flex shrink-0 items-center gap-1 rounded border px-2 py-1 hover:bg-[var(--bg-hover)]"
           style={{
-            borderColor: showBrowser ? "var(--accent)" : "var(--border-subtle)",
-            background: showBrowser ? "var(--accent-soft)" : "transparent",
-            color: showBrowser ? "var(--accent)" : "var(--text-secondary)",
+            borderColor: (fullScreen ? treePinned : showBrowser) ? "var(--accent)" : "var(--border-subtle)",
+            background: (fullScreen ? treePinned : showBrowser) ? "var(--accent-soft)" : "transparent",
+            color: (fullScreen ? treePinned : showBrowser) ? "var(--accent)" : "var(--text-secondary)",
           }}
-          title="切换工作区文件浏览"
+          title="切换工作区文件树"
         >
           <FolderOpen size={12} />
           <span>目录</span>
@@ -514,16 +530,16 @@ export const FileWorkbenchPanel: React.FC<{
 
         <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
           {tabs.map((t) => {
-            const isAct = t.path === activePath && !showBrowser;
+            const isAct = t.path === activePath && (fullScreen || !showBrowser);
             const isDirty = !t.isBinary && t.content !== t.savedContent;
             const shortName = t.path.split("/").pop() || t.path;
             return (
               <div
                 key={t.path}
-                className={`flex max-w-[160px] shrink-0 items-center gap-1 rounded border px-2 py-0.5 ${isAct ? "praxis-tab-active" : ""}`}
+                className={`flex max-w-[180px] shrink-0 items-center gap-1 rounded border px-2 py-0.5 ${isAct ? "praxis-tab-active" : ""}`}
                 style={{
                   borderColor: isAct ? "var(--border-strong)" : "transparent",
-                  background: isAct ? "var(--bg-surface)" : "transparent",
+                  background: isAct ? "var(--bg-canvas)" : "transparent",
                 }}
               >
                 <button
@@ -555,10 +571,75 @@ export const FileWorkbenchPanel: React.FC<{
             );
           })}
         </div>
+
+        {onToggleFullScreen && (
+          <button
+            type="button"
+            onClick={onToggleFullScreen}
+            className="inline-flex shrink-0 items-center gap-1 rounded border px-2 py-1 hover:bg-[var(--bg-hover)]"
+            style={{
+              borderColor: fullScreen ? "var(--signal)" : "var(--border-subtle)",
+              background: fullScreen ? "var(--signal-soft)" : "transparent",
+              color: fullScreen ? "var(--signal)" : "var(--text-secondary)",
+            }}
+            title={fullScreen ? "退出全屏，回到侧栏" : "全屏展开文件工作台 (Cmd/Ctrl+Shift+M)"}
+            aria-label={fullScreen ? "退出文件全屏" : "全屏打开文件"}
+          >
+            {fullScreen ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+            <span>{fullScreen ? "退出全屏" : "全屏"}</span>
+          </button>
+        )}
       </div>
 
-      {/* File browser overlay/panel */}
-      {showBrowser ? (
+      {/* Body wrapper: side-by-side persistent file tree in fullScreen mode */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        {fullScreen && treePinned && (
+          <div
+            className="flex w-64 shrink-0 flex-col border-r p-2.5"
+            style={{ borderColor: "var(--border-subtle)", background: "var(--bg-surface)" }}
+          >
+            <div className="relative mb-2">
+              <Search
+                size={13}
+                className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2"
+                style={{ color: "var(--text-muted)" }}
+              />
+              <input
+                value={prefix}
+                onChange={(e) => setPrefix(e.target.value)}
+                placeholder="搜索工作区文件..."
+                className="w-full rounded border py-1.5 pl-8 pr-2 text-xs"
+                style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
+              />
+            </div>
+            <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto">
+              {entries.map((entry) => {
+                const isSelected = entry === activePath;
+                return (
+                  <button
+                    key={entry}
+                    type="button"
+                    onClick={() => {
+                      if (entry.endsWith("/")) setPrefix(entry);
+                      else void loadFile(entry);
+                    }}
+                    className="mono flex w-full items-center gap-1.5 rounded px-2 py-1 text-left text-[11px] hover:bg-[var(--bg-hover)]"
+                    style={{
+                      background: isSelected ? "var(--bg-active)" : "transparent",
+                      color: isSelected ? "var(--text-primary)" : "var(--text-secondary)",
+                    }}
+                  >
+                    <FileText size={12} style={{ color: isSelected ? "var(--signal)" : "var(--text-muted)" }} />
+                    <span className="truncate">{entry}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+      {/* File browser overlay/panel (drawer mode only) */}
+      {!fullScreen && showBrowser ? (
         <div className="flex min-h-0 flex-1 flex-col p-2.5">
           <div className="relative mb-2">
             <Search
@@ -1056,11 +1137,17 @@ export const FileWorkbenchPanel: React.FC<{
           </div>
         </div>
       ) : (
-        <div className="flex flex-1 flex-col items-center justify-center p-6 text-center" style={{ color: "var(--text-muted)" }}>
-          <FolderOpen size={24} className="mb-2 opacity-60" />
-          <div>点击左上角「目录」打开工作区文件，支持多标签、Markdown 分屏、CSV 编辑/图表、JSON 树与冲突 Diff。</div>
+        <div className="praxis-studio-canvas flex flex-1 flex-col items-center justify-center p-6 text-center" style={{ color: "var(--text-muted)" }}>
+          <FolderOpen size={28} className="mb-2 opacity-60" style={{ color: "var(--accent)" }} />
+          <div className="text-sm font-medium" style={{ color: "var(--text-primary)" }}>
+            文件工作台 · File Studio
+          </div>
+          <div className="mt-1 max-w-md text-xs">
+            在左侧文件树选择文件，或输入 <code className="mono">/open &lt;路径&gt;</code> 打开；支持多标签、Markdown 左右分屏、CSV 可编辑表格与 Recharts 图表、JSON 树、SVG 矢量预览及冲突 Diff 对比。
+          </div>
         </div>
       )}
+      </div>
     </div>
   );
 };

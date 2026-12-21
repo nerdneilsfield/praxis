@@ -1164,6 +1164,108 @@ pub struct WorkspaceGitResult {
     pub removed: u64,
 }
 
+/// Parameters for `workspace/gitStatus`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceGitStatusParams {
+    pub workspace: String,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// One changed file entry reported by `workspace/gitStatus`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct GitStatusEntry {
+    pub path: String,
+    pub status: String,
+}
+
+/// One recent commit summary reported by `workspace/gitStatus`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct GitLogCommit {
+    pub hash: String,
+    pub subject: String,
+    pub author: String,
+    pub relative_time: String,
+}
+
+/// Detailed repository status returned by `workspace/gitStatus`.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceGitStatusResult {
+    pub is_repo: bool,
+    pub branch: Option<String>,
+    pub upstream: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    pub head: Option<String>,
+    pub subject: Option<String>,
+    pub staged: Vec<GitStatusEntry>,
+    pub unstaged: Vec<GitStatusEntry>,
+    pub untracked: Vec<String>,
+    pub branches: Vec<String>,
+    pub commits: Vec<GitLogCommit>,
+}
+
+/// Mutating Git operation requested through `workspace/gitAction`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GitAction {
+    Stage {
+        #[serde(default)]
+        paths: Vec<String>,
+        #[serde(default)]
+        all: bool,
+    },
+    Unstage {
+        #[serde(default)]
+        paths: Vec<String>,
+        #[serde(default)]
+        all: bool,
+    },
+    Commit {
+        message: String,
+        #[serde(default)]
+        amend: bool,
+    },
+    Pull {
+        #[serde(default)]
+        rebase: bool,
+    },
+    Push {
+        #[serde(default)]
+        set_upstream: bool,
+    },
+    Checkout {
+        branch: String,
+        #[serde(default)]
+        create: bool,
+    },
+    Discard {
+        path: String,
+    },
+}
+
+/// Parameters for `workspace/gitAction`.
+///
+/// Unknown fields are rejected by the flattened `GitAction` enum (`deny_unknown_fields`).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceGitActionParams {
+    pub workspace: String,
+    #[serde(flatten)]
+    pub action: GitAction,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `workspace/gitAction`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceGitActionResult {
+    pub ok: bool,
+    pub stdout: String,
+    pub stderr: String,
+    pub summary: String,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DiffScope {
