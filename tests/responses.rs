@@ -74,6 +74,16 @@ fn chunked(mut stream: TcpStream, data: &str) {
     stream.write_all(b"0\r\n\r\n").unwrap();
 }
 
+fn bad_request(mut stream: TcpStream, message: &str) {
+    let body = json!({"error": {"message": message}}).to_string();
+    write!(
+        stream,
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+}
+
 fn usage() -> Value {
     json!({
         "input_tokens": 1000,
@@ -236,6 +246,18 @@ fn tool_continuation_and_interrupted_stream() {
             stream,
             &format!("{partial}data: {{\"type\":\"response.completed\""),
         );
+        let (stream, retry_body) = request(&listener);
+        assert_eq!(
+            retry_body["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| item["type"] == "function_call_output")
+                .count(),
+            1,
+            "partial stream must not execute its tool call before retry"
+        );
+        bad_request(stream, "stream cut");
         let (stream, _) = request(&listener);
         let invalid =
             json!({"type":"function_call","name":"shell","call_id":"bad","arguments":"{"});
@@ -266,6 +288,12 @@ fn tool_continuation_and_interrupted_stream() {
             stream,
             &format!("event: response.completed\r\ndata: {data}"),
         );
+        let (stream, retry_body) = request(&listener);
+        assert!(
+            !retry_body["input"].to_string().contains("unterminated"),
+            "unterminated SSE frame must not execute its tool call before retry"
+        );
+        bad_request(stream, "unterminated stream");
     });
     let run = || {
         Command::new(env!("CARGO_BIN_EXE_praxis"))
@@ -328,6 +356,7 @@ fn tool_continuation_and_interrupted_stream() {
     assert_eq!(secrets, 0);
     assert_eq!(count("execution_started"), 2);
     assert_eq!(count("turn_finished"), 2);
+    assert_eq!(count("model_retry"), 2);
     assert_eq!(count("model_usage"), 4);
     let duration: Option<i64> = db
         .query_row(

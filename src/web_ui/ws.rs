@@ -263,9 +263,7 @@ async fn read_stderr_capped<R: AsyncRead + Unpin>(mut stderr: R) -> String {
     String::from_utf8_lossy(&captured).trim().to_owned()
 }
 
-async fn collect_stderr_summary(
-    stderr_task: Option<tokio::task::JoinHandle<String>>,
-) -> String {
+async fn collect_stderr_summary(stderr_task: Option<tokio::task::JoinHandle<String>>) -> String {
     let Some(mut task) = stderr_task else {
         return String::new();
     };

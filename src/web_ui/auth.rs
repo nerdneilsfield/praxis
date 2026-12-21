@@ -302,7 +302,9 @@ impl AuthManager {
     }
 
     pub fn is_trusted_proxy(&self, peer_ip: IpAddr) -> bool {
-        self.trusted_proxies.iter().any(|rule| rule.matches(peer_ip))
+        self.trusted_proxies
+            .iter()
+            .any(|rule| rule.matches(peer_ip))
     }
 
     /// Resolve effective client IP. Only honors `X-Forwarded-For` when the direct TCP
@@ -878,11 +880,16 @@ mod tests {
         assert!(IpRule::parse("not-an-ip").is_err());
 
         let rules = parse_ip_rules(&["192.168.14.0/24,localhost".to_owned()]).unwrap();
-        assert!(rules.iter().any(|r| r.matches("192.168.14.5".parse().unwrap())));
         assert!(
             rules
                 .iter()
-                .any(|r| r.matches("127.0.0.1".parse().unwrap()) || r.matches("::1".parse().unwrap()))
+                .any(|r| r.matches("192.168.14.5".parse().unwrap()))
+        );
+        assert!(
+            rules
+                .iter()
+                .any(|r| r.matches("127.0.0.1".parse().unwrap())
+                    || r.matches("::1".parse().unwrap()))
         );
     }
 

@@ -2026,8 +2026,10 @@ impl Session {
             }
             let cancellation = self.cancellation.clone();
             payload["duration_ms"] = json!(started.elapsed().as_millis());
-            cancellation
-                .while_running(|| self.record_compact(&tail.turn, &compacted, payload.clone()))?;
+            let preserve_fold = in_turn.is_some();
+            cancellation.while_running(|| {
+                self.record_compact(&tail.turn, &compacted, payload.clone(), preserve_fold)
+            })?;
             Ok(Some((compacted, pinned)))
         })();
         if !matches!(result, Ok(Some(_))) {
@@ -2140,18 +2142,18 @@ impl Session {
         turn: &str,
         compacted: &context_budget::CompactedSummary,
         mut payload: Value,
+        preserve_fold: bool,
     ) -> Result<()> {
-        let folded = self.folded_through()?;
-        let through = if folded >= compacted.tail_start_seq {
-            folded
-        } else {
-            0
-        };
+        if preserve_fold {
+            let folded = self.folded_through()?;
+            if folded >= compacted.tail_start_seq {
+                payload["through"] = folded.into();
+            }
+        }
         payload["from_seq"] = compacted.source_from_seq.into();
         payload["to_seq"] = compacted.source_to_seq.into();
         payload["summary"] = compacted.summary.clone().into();
         payload["tail_start_seq"] = compacted.tail_start_seq.into();
-        payload["through"] = through.into();
         self.history.event_in(turn, "context_compact", &payload)
     }
 
@@ -5251,11 +5253,21 @@ mod tests {
             estimated_before: 100,
             estimated_after: 40,
         };
-        session.record_compact("t2", &compacted, json!({})).unwrap();
+        session
+            .record_compact("t2", &compacted, json!({}), true)
+            .unwrap();
         assert_eq!(session.folded_through().unwrap(), tail_seq);
 
+        session
+            .record_compact("t2", &compacted, json!({}), false)
+            .unwrap();
+        assert_eq!(session.folded_through().unwrap(), 0);
+
+        session.set_fold(tail_seq, true).unwrap();
         compacted.tail_start_seq = tail_seq + 10;
-        session.record_compact("t3", &compacted, json!({})).unwrap();
+        session
+            .record_compact("t3", &compacted, json!({}), true)
+            .unwrap();
         assert_eq!(session.folded_through().unwrap(), 0);
     }
 

@@ -57,7 +57,11 @@ pub struct WebArgs {
     pub trust_proxies: Vec<String>,
     /// Comma-separated or repeatable list of client IPs, CIDRs, or hostnames allowed without login
     /// (e.g. `192.168.14.0/24,192.168.14.5` or `any`; also `PRAXIS_WEB_TRUST_CLIENTS`)
-    #[arg(long, visible_alias = "trust-client", value_name = "IP_CIDR_OR_HOST_LIST")]
+    #[arg(
+        long,
+        visible_alias = "trust-client",
+        value_name = "IP_CIDR_OR_HOST_LIST"
+    )]
     pub trust_clients: Vec<String>,
     /// Extra allowed browser `Origin` headers (repeatable)
     #[arg(long, value_name = "ORIGIN")]
@@ -429,8 +433,16 @@ mod tests {
         .unwrap();
         assert!(!multi.web.trust_proxy);
         let parsed_proxies = parse_ip_rules(&multi.web.trust_proxies).unwrap();
-        assert!(parsed_proxies.iter().any(|r| r.matches("192.168.14.99".parse().unwrap())));
-        assert!(parsed_proxies.iter().any(|r| r.matches("10.1.2.3".parse().unwrap())));
+        assert!(
+            parsed_proxies
+                .iter()
+                .any(|r| r.matches("192.168.14.99".parse().unwrap()))
+        );
+        assert!(
+            parsed_proxies
+                .iter()
+                .any(|r| r.matches("10.1.2.3".parse().unwrap()))
+        );
         let parsed_clients = parse_ip_rules(&multi.web.trust_clients).unwrap();
         assert_eq!(parsed_clients.len(), 3);
         assert!(multi.web.unsafe_no_auth);

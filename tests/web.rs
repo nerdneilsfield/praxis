@@ -2,8 +2,8 @@
 
 mod common;
 
-use futures_util::{SinkExt, StreamExt};
 use flate2::read::GzDecoder;
+use futures_util::{SinkExt, StreamExt};
 use praxis::{
     Result,
     rpc::client::RpcTarget,
@@ -188,12 +188,13 @@ async fn web_gateway_auth_origin_ws_relay_and_media_endpoints() -> Result<()> {
     }
 
     // Missing static assets must return 404 rather than falling back to index.html.
-    for missing in ["/favicon.ico", "/apple-touch-icon.png", "/assets/missing-1234.js"] {
+    for missing in [
+        "/favicon.ico",
+        "/apple-touch-icon.png",
+        "/assets/missing-1234.js",
+    ] {
         assert_eq!(
-            http.get(format!("{base}{missing}"))
-                .send()
-                .await?
-                .status(),
+            http.get(format!("{base}{missing}")).send().await?.status(),
             404,
             "expected 404 for {missing}"
         );

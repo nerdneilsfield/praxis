@@ -11060,14 +11060,17 @@ fn f5b_ui_open_file_event_notice_and_no_focus_steal() {
     assert_eq!(hit.as_deref(), Some("docs/plan.md:12"));
 
     // Host Request deserializes `ui.open_file` cleanly.
-    let req: crate::host::Request = serde_json::from_value(json!({
-        "op": "ui.open_file",
-        "path": "data.csv",
-        "mode": "table",
-        "line": 3
-    }))
-    .unwrap();
-    assert!(matches!(req, crate::host::Request::UiOpenFile { .. }));
+    #[cfg(feature = "local")]
+    {
+        let req: crate::host::Request = serde_json::from_value(json!({
+            "op": "ui.open_file",
+            "path": "data.csv",
+            "mode": "table",
+            "line": 3
+        }))
+        .unwrap();
+        assert!(matches!(req, crate::host::Request::UiOpenFile { .. }));
+    }
 }
 
 #[test]

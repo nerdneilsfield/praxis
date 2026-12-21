@@ -251,10 +251,12 @@ mod tests {
     async fn asset_response_applies_gzip_and_vary_headers() {
         let payload = vec![b'a'; 1024];
         let mut gzip_headers = HeaderMap::new();
-        gzip_headers.insert(header::ACCEPT_ENCODING, HeaderValue::from_static("br, gzip"));
+        gzip_headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("br, gzip"),
+        );
 
-        let gz_resp =
-            asset_response("assets/unit-test-gzip.js", payload.clone(), &gzip_headers);
+        let gz_resp = asset_response("assets/unit-test-gzip.js", payload.clone(), &gzip_headers);
         assert_eq!(gz_resp.status(), StatusCode::OK);
         assert_eq!(
             gz_resp.headers().get(header::CONTENT_ENCODING).unwrap(),
@@ -271,8 +273,11 @@ mod tests {
         assert_eq!(decoded, payload);
 
         // Uncompressed response for a compressible path still carries Vary: Accept-Encoding.
-        let plain_resp =
-            asset_response("assets/unit-test-gzip.js", payload.clone(), &HeaderMap::new());
+        let plain_resp = asset_response(
+            "assets/unit-test-gzip.js",
+            payload.clone(),
+            &HeaderMap::new(),
+        );
         assert!(plain_resp.headers().get(header::CONTENT_ENCODING).is_none());
         assert_eq!(
             plain_resp.headers().get(header::VARY).unwrap(),
@@ -280,7 +285,8 @@ mod tests {
         );
 
         // Payloads below 512 bytes are not gzip-compressed.
-        let small_resp = asset_response("assets/unit-test-small.js", vec![b'a'; 128], &gzip_headers);
+        let small_resp =
+            asset_response("assets/unit-test-small.js", vec![b'a'; 128], &gzip_headers);
         assert!(small_resp.headers().get(header::CONTENT_ENCODING).is_none());
         assert_eq!(
             small_resp.headers().get(header::VARY).unwrap(),
@@ -288,8 +294,7 @@ mod tests {
         );
 
         // Already-compressed binary formats (e.g. woff2) are not gzip-compressed.
-        let font_resp =
-            asset_response("assets/unit-test-font.woff2", payload, &gzip_headers);
+        let font_resp = asset_response("assets/unit-test-font.woff2", payload, &gzip_headers);
         assert!(font_resp.headers().get(header::CONTENT_ENCODING).is_none());
         assert!(font_resp.headers().get(header::VARY).is_none());
     }
