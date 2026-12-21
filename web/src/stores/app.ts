@@ -67,6 +67,13 @@ export interface SessionDraft {
   images: Array<ImageInput & { previewUrl: string }>;
 }
 
+export interface TodoEntryState {
+  id?: number | string;
+  text: string;
+  status: string;
+  phase?: string | null;
+}
+
 export interface LiveSessionState {
   sessionId: string;
   loaded: boolean;
@@ -90,6 +97,7 @@ export interface LiveSessionState {
   pending: InboxEntry[];
   paused: boolean;
   panels: UiPanelInfo[];
+  todos: TodoEntryState[];
   expandedCalls: Record<string, boolean>;
   unreadNewWhileScrolled: number;
   highlightSeq: number | null;
@@ -144,6 +152,7 @@ export function createEmptyLiveSession(sessionId: string): LiveSessionState {
     pending: [],
     paused: false,
     panels: [],
+    todos: [],
     expandedCalls: {},
     unreadNewWhileScrolled: 0,
     highlightSeq: null,
@@ -210,6 +219,37 @@ function truncateUtf8Bytes(input: string, maxBytes: number): string {
     cut -= 1;
   }
   return new TextDecoder().decode(bytes.subarray(0, cut));
+}
+
+function parseTodoPayload(payload: Record<string, unknown>): TodoEntryState[] {
+  const raw = payload.items;
+  if (!Array.isArray(raw)) return [];
+  const out: TodoEntryState[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const o = item as Record<string, unknown>;
+    const text = String(o.text ?? o.content ?? "");
+    if (!text) continue;
+    out.push({
+      id: typeof o.id === "number" || typeof o.id === "string" ? o.id : undefined,
+      text,
+      status: String(o.status ?? "pending"),
+      phase: typeof o.phase === "string" && o.phase ? o.phase : null,
+    });
+  }
+  return out;
+}
+
+function deriveTodosFromEvents(events: SessionEvent[]): TodoEntryState[] {
+  let todos: TodoEntryState[] = [];
+  for (const ev of events) {
+    if (ev.kind === "goal_set") {
+      todos = [];
+    } else if (ev.kind === "todo_updated" && ev.payload && typeof ev.payload === "object") {
+      todos = parseTodoPayload(ev.payload as Record<string, unknown>);
+    }
+  }
+  return todos;
 }
 
 function mergeEvents(existing: SessionEvent[], incoming: SessionEvent[]): SessionEvent[] {
@@ -441,6 +481,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
             loadingMore: false,
             hasMore,
             events: merged,
+            todos: deriveTodosFromEvents(merged),
             lastSeq: Math.max(cur.lastSeq, maxSeq),
           },
         },
@@ -533,6 +574,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       let turnId = cur.turnId;
       let progress = cur.progress;
       let panels = cur.panels;
+      let todos = cur.todos;
       const decisions = { ...s.decisions };
 
       const payload = (event.payload ?? {}) as Record<string, unknown>;
@@ -596,6 +638,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
       } else if (event.kind === "decision_resolved") {
         const id = String(payload.decision_id ?? "");
         if (id) delete decisions[id];
+      } else if (event.kind === "goal_set") {
+        todos = [];
+      } else if (event.kind === "todo_updated") {
+        todos = parseTodoPayload(payload);
       } else if (event.kind === "ui_panel") {
         const id = String(payload.id ?? "");
         const rev = Number(payload.revision ?? 0);
@@ -643,6 +689,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
             streamReasoning: sliceUtf8FromBytes(turnReasoning, committedReasoningBytes),
             streamToolStarted,
             panels,
+            todos,
           },
         },
       };

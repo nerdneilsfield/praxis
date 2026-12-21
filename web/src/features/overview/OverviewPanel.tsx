@@ -19,10 +19,17 @@ import { useAppStore } from "../../stores/app";
 import { permissionsPresetControl } from "../chat/slashCommands";
 
 interface TodoEntry {
-  id?: string;
-  content: string;
+  id?: number | string;
+  text: string;
   status: string;
   phase?: string | null;
+}
+
+interface CatalogModel {
+  key?: string;
+  id?: string;
+  provider?: string;
+  context_window?: number;
 }
 
 export const OverviewPanel: React.FC<{
@@ -31,8 +38,10 @@ export const OverviewPanel: React.FC<{
 }> = ({ sessionId, workspace }) => {
   const queryClient = useQueryClient();
   const pushToast = useAppStore((s) => s.pushToast);
+  const liveTodos = useAppStore((s) => s.sessions[sessionId]?.todos);
 
   const [goalInput, setGoalInput] = useState("");
+  const [modelFilter, setModelFilter] = useState("");
   const [newTodoText, setNewTodoText] = useState("");
   const [newTodoPhase, setNewTodoPhase] = useState("");
   const [collapsedPhases, setCollapsedPhases] = useState<Record<string, boolean>>({});
@@ -84,18 +93,21 @@ export const OverviewPanel: React.FC<{
   const ctxPct = ctxWindow > 0 ? Math.min(100, Math.round((ctxUsed / ctxWindow) * 100)) : 0;
 
   const todos: TodoEntry[] = useMemo(() => {
-    const raw = show.todos ?? show.todo;
-    if (!Array.isArray(raw)) return [];
-    return raw.map((t) => {
-      const o = (t ?? {}) as Record<string, unknown>;
-      return {
-        id: typeof o.id === "string" ? o.id : undefined,
-        content: String(o.content ?? o.text ?? ""),
-        status: String(o.status ?? "pending"),
-        phase: typeof o.phase === "string" && o.phase ? o.phase : null,
-      };
-    });
-  }, [show.todos, show.todo]);
+    if (liveTodos && liveTodos.length > 0) return liveTodos;
+    return liveTodos ?? [];
+  }, [liveTodos]);
+
+  const catalogModels = useMemo(() => {
+    const raw = (modelsData as { models?: CatalogModel[] } | undefined)?.models ?? [];
+    const q = modelFilter.trim().toLowerCase();
+    const list = raw
+      .map((m) => ({
+        key: m.key || m.id || "",
+        context_window: m.context_window,
+      }))
+      .filter((m) => m.key && m.key !== currentModel && (!q || m.key.toLowerCase().includes(q)));
+    return list.slice(0, 120);
+  }, [modelsData, modelFilter, currentModel]);
 
   const todoByPhase = useMemo(() => {
     const map = new Map<string, Array<{ item: TodoEntry; index: number }>>();
@@ -129,7 +141,7 @@ export const OverviewPanel: React.FC<{
   const saveTodos = async (next: TodoEntry[]) => {
     await applyControl({
       set_todo: next.map((t) => ({
-        text: t.content,
+        text: t.text,
         status: t.status,
         phase: t.phase ?? null,
       })),
@@ -150,7 +162,7 @@ export const OverviewPanel: React.FC<{
     const next: TodoEntry[] = [
       ...todos,
       {
-        content: newTodoText.trim(),
+        text: newTodoText.trim(),
         status: "pending",
         phase: newTodoPhase.trim() || null,
       },
@@ -232,6 +244,14 @@ export const OverviewPanel: React.FC<{
             <label className="mb-1 block text-[11px]" style={{ color: "var(--text-secondary)" }}>
               模型
             </label>
+            <input
+              value={modelFilter}
+              onChange={(e) => setModelFilter(e.target.value)}
+              disabled={busyOp || backend === "acp"}
+              placeholder="筛选模型（如 claude / gpt / deepseek）..."
+              className="mb-1 w-full rounded border px-2 py-1 text-[11px]"
+              style={{ background: "var(--bg-input)", borderColor: "var(--border-subtle)" }}
+            />
             <select
               disabled={busyOp || backend === "acp"}
               value={currentModel}
@@ -240,14 +260,12 @@ export const OverviewPanel: React.FC<{
               style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
             >
               {currentModel && <option value={currentModel}>{currentModel}</option>}
-              {(((modelsData as { models?: Array<{ name: string; context_window?: number }> } | undefined)?.models) ?? [])
-                .filter((m) => m.name !== currentModel)
-                .map((m) => (
-                  <option key={m.name} value={m.name}>
-                    {m.name}
-                    {m.context_window ? ` (${Math.round(m.context_window / 1000)}K)` : ""}
-                  </option>
-                ))}
+              {catalogModels.map((m) => (
+                <option key={m.key} value={m.key}>
+                  {m.key}
+                  {m.context_window ? ` (${Math.round(m.context_window / 1000)}K)` : ""}
+                </option>
+              ))}
             </select>
           </div>
 
@@ -547,7 +565,7 @@ export const OverviewPanel: React.FC<{
                     <span
                       className={`flex-1 break-words ${item.status === "completed" ? "line-through opacity-60" : ""}`}
                     >
-                      {item.content}
+                      {item.text}
                     </span>
                     <button
                       type="button"

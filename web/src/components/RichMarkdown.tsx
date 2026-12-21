@@ -312,21 +312,21 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
                 </a>
               );
             },
-            input({ type, checked, ...props }) {
+            input({ type, checked, disabled: _disabled, ...props }) {
               if (type === "checkbox") {
                 const idx = checkboxCounter++;
                 return (
                   <input
+                    {...props}
                     type="checkbox"
                     checked={Boolean(checked)}
                     disabled={!onToggleCheckbox}
                     onChange={() => onToggleCheckbox?.(idx)}
-                    className="mr-1.5 align-middle"
-                    {...props}
+                    className="mr-1.5 cursor-pointer align-middle disabled:cursor-default"
                   />
                 );
               }
-              return <input type={type} {...props} />;
+              return <input type={type} disabled={_disabled} {...props} />;
             },
           }}
         >

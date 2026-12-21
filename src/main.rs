@@ -2231,13 +2231,22 @@ fn cli() -> Result<ExitCode> {
             let default_workspace = global
                 .workspace
                 .as_ref()
-                .map(|p| p.display().to_string())
+                .map(|p| {
+                    if target.is_remote() {
+                        p.display().to_string()
+                    } else {
+                        std::fs::canonicalize(p)
+                            .unwrap_or_else(|_| p.clone())
+                            .display()
+                            .to_string()
+                    }
+                })
                 .or_else(|| {
                     (!target.is_remote())
                         .then(|| {
-                            std::env::current_dir()
-                                .ok()
-                                .map(|p| p.display().to_string())
+                            std::env::current_dir().ok().map(|p| {
+                                std::fs::canonicalize(&p).unwrap_or(p).display().to_string()
+                            })
                         })
                         .flatten()
                 });
