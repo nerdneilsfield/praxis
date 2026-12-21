@@ -309,6 +309,7 @@ impl StubGateway {
                         if stream.set_nonblocking(false).is_err() {
                             continue;
                         }
+                        let _ = stream.set_nodelay(true);
                         if let Err(err) = serve_stub_gateway(stream, &req_tx, &resp_rx) {
                             eprintln!("stub gateway: {err}");
                         }
@@ -761,6 +762,7 @@ impl ConcurrentGateway {
                         if stream.set_nonblocking(false).is_err() {
                             continue;
                         }
+                        let _ = stream.set_nodelay(true);
                         let req_tx = req_tx.clone();
                         thread::spawn(move || {
                             let Ok(cloned) = stream.try_clone() else {
@@ -994,6 +996,10 @@ async fn rpc_btw_subscribe_isolates_concurrent_requests_and_keeps_main_stream_cl
             "{done:?}"
         );
     }
+    drop(stream1);
+    drop(stream2);
+    drop(sub1);
+    drop(sub2);
 
     // Phase 2: cancelling btw-3 sends only Cancelled and does not affect btw-4.
     let mut sub3 = subscribe_btw("btw-3", "q-cancel").await?;
@@ -1044,6 +1050,7 @@ async fn rpc_btw_subscribe_isolates_concurrent_requests_and_keeps_main_stream_cl
         matches!(&cancelled, SessionBtwNotification::Cancelled { request_id } if request_id.as_deref() == Some("btw-3")),
         "{cancelled:?}"
     );
+    drop(stream3);
     write_sse_chunk(&mut stream4, &common::text_delta("going"))?;
     finish_sse(&mut stream4, "keep-going")?;
     let delta4 = tokio::time::timeout(Duration::from_secs(5), sub4.next())
@@ -1060,7 +1067,8 @@ async fn rpc_btw_subscribe_isolates_concurrent_requests_and_keeps_main_stream_cl
         matches!(&done4, SessionBtwNotification::Done { request_id, text } if request_id.as_deref() == Some("btw-4") && text == "keep-going"),
         "{done4:?}"
     );
-    drop(stream3);
+    drop(stream4);
+    drop(sub4);
 
     // Main session/subscribe sees only model_usage (purpose == "btw"), never btw text or deltas.
     let mut main_notifs = Vec::new();
