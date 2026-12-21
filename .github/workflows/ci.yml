@@ -32,6 +32,9 @@ jobs:
       - name: Install Linux dependencies
         run: sudo apt-get update && sudo apt-get install -y git pkg-config ripgrep sqlite3
 
+      - name: Build Web UI
+        run: bun --cwd web install --frozen-lockfile && bun --cwd web run build
+
       - name: Format
         run: cargo fmt --all -- --check
 
@@ -55,11 +58,15 @@ jobs:
         with:
           key: ${{ matrix.variant }}
           save-if: ${{ github.ref == 'refs/heads/master' }}
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Build Web UI
+        run: bun --cwd web install --frozen-lockfile && bun --cwd web run build
 
       - name: Build and package
         run: |
           if [ "${{ matrix.variant }}" = remote ]; then
-            cargo build --release --locked --no-default-features
+            cargo build --release --locked --no-default-features --features web
             ./scripts/package-release.sh --remote
           else
             cargo build --release --locked
@@ -84,12 +91,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Build Web UI
+        shell: bash
+        run: bun --cwd web install --frozen-lockfile && bun --cwd web run build
 
       - name: Clippy thin remote client
-        run: cargo clippy --locked --no-default-features -- -D warnings
+        run: cargo clippy --locked --no-default-features --features web -- -D warnings
 
       - name: Build thin remote client
-        run: cargo build --release --locked --no-default-features
+        run: cargo build --release --locked --no-default-features --features web
 
       - name: Package thin remote client
         shell: bash

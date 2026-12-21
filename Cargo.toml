@@ -11,6 +11,7 @@ web = [
     "dep:mime_guess",
     "dep:qrcode",
     "dep:rand",
+    "dep:webbrowser",
 ]
 local = [
     "dep:rusqlite",

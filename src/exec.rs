@@ -98,6 +98,7 @@ impl Confirmer {
             .await
     }
 
+    #[cfg(feature = "local")]
     pub(crate) fn undo(&mut self, preview: &str) -> Result<bool> {
         self.answer("revert", preview.trim_end(), "undo these changes?")
     }

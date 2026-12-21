@@ -27,11 +27,13 @@ export PATH="$HOME/.bun/bin:$PATH"
 SQLite 由 `rusqlite` 的 `bundled` 特性静态编入二进制，无需系统 `libsqlite3`；HTTP 与 TLS 使用 `rustls`，不链接 OpenSSL。编译与本地安装：
 
 ```bash
+# 构建嵌入静态资源的 Web UI（完整版与 praxis-remote 均需提前构建 web/dist/）
+bun --cwd web install --frozen-lockfile && bun --cwd web run build
 cargo build --release --locked
 cargo install --path . --locked
 
-# 只编译连接远端 Daemon 的瘦客户端 praxis-remote（不编入本机执行引擎、SQLite 与 Daemon）
-cargo build --release --no-default-features --locked
+# 只编译连接远端 Daemon 的瘦客户端 praxis-remote（含本地 Web UI 网关，不编入本机执行引擎、SQLite 与 Daemon）
+cargo build --release --no-default-features --features web --locked
 ```
 
 ## 测试、基准与静态检查
@@ -113,4 +115,4 @@ cargo zigbuild --release --locked \
 ./scripts/package-release.sh aarch64-apple-darwin
 ```
 
-[`scripts/package-release.sh`](../scripts/package-release.sh) 将 `target/<triple>/release/praxis`（省略参数时取 `target/release/praxis`）、`LICENSE` 与 `README.md` 打包为 `praxis-<version>-<os>-<arch>.tar.gz`；传入 `--remote` 时将 `--no-default-features` 构建的二进制打包为 `praxis-remote-<version>-<os>-<arch>.tar.gz`（Windows 下生成含 `praxis-remote.exe` 的 `.zip`）。标签格式 `v*` 推送或工作流手动触发时，由 `.github/workflows/release.yml` 统一构建四种 Unix 架构的完整版与瘦客户端归档以及 `x86_64-pc-windows-msvc` 的 `praxis-remote` 归档并生成 `SHA256SUMS` 发布到 GitHub Releases。每个架构的完整版与瘦客户端分在并行的 job 中构建，并用 `Swatinem/rust-cache` 缓存依赖；标签运行读不到其他标签保存的缓存，只能读默认分支的缓存，所以 `master` 推送时同一套构建也会运行（只构建、不发布）来保存缓存。随后 `homebrew` 任务用 [`scripts/homebrew-cask.sh`](../scripts/homebrew-cask.sh) 与 [`scripts/scoop-manifest.sh`](../scripts/scoop-manifest.sh) 按 `SHA256SUMS` 生成 `Casks/praxis.rb`、`Casks/praxis-remote.rb` 与 `bucket/praxis-remote.json`，推送到 [nerdneilsfield/homebrew-apps](https://github.com/nerdneilsfield/homebrew-apps)；推送使用仓库 secret `TAP_GITHUB_TOKEN`。
+[`scripts/package-release.sh`](../scripts/package-release.sh) 将 `target/<triple>/release/praxis`（省略参数时取 `target/release/praxis`）、`LICENSE` 与 `README.md` 打包为 `praxis-<version>-<os>-<arch>.tar.gz`；传入 `--remote` 时将 `--no-default-features --features web` 构建的二进制打包为 `praxis-remote-<version>-<os>-<arch>.tar.gz`（Windows 下生成含 `praxis-remote.exe` 的 `.zip`）。标签格式 `v*` 推送或工作流手动触发时，由 `.github/workflows/release.yml` 统一构建四种 Unix 架构的完整版与瘦客户端归档以及 `x86_64-pc-windows-msvc` 的 `praxis-remote` 归档并生成 `SHA256SUMS` 发布到 GitHub Releases。每个架构的完整版与瘦客户端分在并行的 job 中构建，并用 `Swatinem/rust-cache` 缓存依赖；标签运行读不到其他标签保存的缓存，只能读默认分支的缓存，所以 `master` 推送时同一套构建也会运行（只构建、不发布）来保存缓存。随后 `homebrew` 任务用 [`scripts/homebrew-cask.sh`](../scripts/homebrew-cask.sh) 与 [`scripts/scoop-manifest.sh`](../scripts/scoop-manifest.sh) 按 `SHA256SUMS` 生成 `Casks/praxis.rb`、`Casks/praxis-remote.rb` 与 `bucket/praxis-remote.json`，推送到 [nerdneilsfield/homebrew-apps](https://github.com/nerdneilsfield/homebrew-apps)；推送使用仓库 secret `TAP_GITHUB_TOKEN`。

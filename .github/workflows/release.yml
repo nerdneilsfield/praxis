@@ -14,8 +14,25 @@ permissions:
   contents: read
 
 jobs:
+  web-dist:
+    if: github.ref_type == 'tag' || github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - name: Build Web UI
+        run: bun --cwd web install --frozen-lockfile && bun --cwd web run build
+      - uses: actions/upload-artifact@v7
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+
   build:
     if: github.ref_type == 'tag' || github.ref == 'refs/heads/master'
+    needs: web-dist
     strategy:
       matrix:
         target:
@@ -64,10 +81,15 @@ jobs:
         with:
           tool: cargo-zigbuild@0.25.0
 
+      - uses: actions/download-artifact@v8
+        with:
+          name: web-dist
+          path: web/dist
+
       - name: Build and package
         run: |
           if [ "${{ matrix.variant }}" = remote ]; then
-            cargo zigbuild --release --locked --no-default-features --target ${{ matrix.target }}
+            cargo zigbuild --release --locked --no-default-features --features web --target ${{ matrix.target }}
             ./scripts/package-release.sh --remote ${{ matrix.target }}
           else
             cargo zigbuild --release --locked --target ${{ matrix.target }}
@@ -83,6 +105,7 @@ jobs:
 
   build-remote-windows:
     if: github.ref_type == 'tag' || github.ref == 'refs/heads/master'
+    needs: web-dist
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -104,10 +127,15 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
+      - uses: actions/download-artifact@v8
+        with:
+          name: web-dist
+          path: web/dist
+
       - name: Build and package
         shell: bash
         run: |
-          cargo build --release --locked --no-default-features --target x86_64-pc-windows-msvc
+          cargo build --release --locked --no-default-features --features web --target x86_64-pc-windows-msvc
           ./scripts/package-release.sh --remote x86_64-pc-windows-msvc
 
       - uses: actions/upload-artifact@v7
