@@ -18,7 +18,7 @@
 - 传给命令的 `--workspace` 是远端主机上的路径，支持以 `~` 开头由远端展开；需要工作区的操作在远端模式下必须显式提供 `--workspace`。
 - 远端构建标识与本机不一致时，命令行标准错误输出警告并继续运行，客户端不替远端重启 Daemon。
 - 远端模式下，`daemon` 仅允许 `status` 与 `stop`；`auth login`、`auth use`、`auth logout` 与 `exec --foreground` 不可在远端模式下执行。
-- 单独发行的瘦客户端 `praxis-remote`（支持 Windows、macOS 与 Linux，关闭 `local` feature 构建）只包含 TUI、ACP 与上述远端可用的 CLI 命令，不包含本机 Daemon 与执行核心，必须传入 `--remote <HOST>` 或设置 `PRAXIS_REMOTE`。
+- 单独发行的瘦客户端 `praxis-remote`（支持 Windows、macOS 与 Linux，关闭 `local` feature、启用 `web` feature 构建）包含 TUI、嵌入式 `web` 工作台、ACP 与上述远端可用的 CLI 命令，不包含本机 Daemon 与执行核心，必须传入 `--remote <HOST>` 或设置 `PRAXIS_REMOTE`。
 
 ## 命令行选项
 
@@ -113,6 +113,7 @@
 | `praxis doctor [--json]` | 检查工作区、配置、项目信任、Daemon 与依赖工具，存在 `FAIL` 时退出码为 `1` |
 | `praxis init [--global]` | 创建当前项目还没有的 `.praxis/project.toml` 与根目录 `AGENTS.md`；`--global` 改为创建全局 `config.toml`、`AGENTS.md` 与空的 `skills/`。已有文件不覆盖，并逐个打印“已创建”或“已存在，未改动” |
 | `praxis acp` | 通过 stdio 启动 Agent Client Protocol 服务端。`session/new` 与 `session/load` 返回 `model`、`mode`、`effort` 配置项，编辑器用 `session/set_config_option` 修改，等同 TUI 的 `/model`、`/plan`、`/effort`；计划获批使会话切回 build 时，服务端发出配置项更新通知 |
+| `praxis web [--bind <ADDR>] [--open]` | 启动嵌入式 Web UI 网关（`praxis-remote --remote <HOST> web` 同样支持）；支持 `--token`（`PRAXIS_WEB_TOKEN`）、`--no-auth`（`PRAXIS_WEB_NO_AUTH`）、`--unsafe-no-auth`（`PRAXIS_WEB_UNSAFE_NO_AUTH`）、`--trust-proxy`（`PRAXIS_WEB_TRUST_PROXY`）、`--trust-proxies <LIST>`（`PRAXIS_WEB_TRUST_PROXIES`，支持 IP/CIDR/域名）与 `--trust-clients <LIST>`（`PRAXIS_WEB_TRUST_CLIENTS`，局域网免密白名单）。详见 [Web 工作台文档](design/web.md) |
 | `praxis host <COMMAND>` | 在运行中的模型代码内访问宿主（`output`、`history`、`process`、`skills`、`mcp`、`agent`、`session`、`schedule`、`web`）；在回合外调用会报错 |
 
 ### 退出码

@@ -44,6 +44,7 @@ praxis logs [-n|--lines N] [-f|--follow] [--level LEVEL] [--bridge NAME | --stde
 praxis schedule add (--at SPEC | --every DURATION | --cron EXPR) [--session ID] <PROMPT | -> | list [--session ID] [--json] | rm <ID>
 praxis doctor [--json]
 praxis init [--global]                      创建还没有的项目配置；--global 创建全局配置
+praxis web [--bind <ADDR>] [--open]         启动嵌入式 Web 工作台（支持 --trust-proxy/--trust-proxies/--trust-clients/--no-auth/--unsafe-no-auth）
 praxis acp
 praxis host <宿主操作>                       只供回合内的程序使用
 ```
@@ -52,7 +53,7 @@ praxis host <宿主操作>                       只供回合内的程序使用
 
 `--workspace`、`--config`、`--state-dir` 和 `--remote`（也读自 `PRAXIS_REMOTE`）是全局选项，用来选择工作区、配置、状态目录或远程主机，另有 `-h`/`--help` 与 `-V`/`--version`（没有 `version` 子命令）。全局选项不与任何子命令的选项同名，避免位置不同带来歧义。
 
-`--remote <HOST>` 启动 `ssh -T -- <HOST> praxis daemon proxy` 在标准输入输出上运行 JSON-RPC 协议，不与 `--foreground` 同时使用，也不加载本机配置或访问本机状态目录；远端模式下需要工作区的命令要求显式传 `--workspace`。`daemon proxy` 把标准输入输出与本机 `daemon.sock` 双向转发；`daemon schema` 输出全部请求、结果与通知的 JSON Schema。关闭默认 `local` feature 编译的 `praxis-remote` 瘦客户端（支持 Windows、macOS 与 Linux）强制要求 `--remote` 或 `PRAXIS_REMOTE`，命令树只保留可经远端 Daemon 执行的入口：`exec`（不含 `--foreground`）、`sessions`、`--list-sessions`、`--list-workspaces`、`daemon status|stop`、`logs`（不含 `--follow`）、`acp` 与远程 TUI。
+`--remote <HOST>` 启动 `ssh -T -- <HOST> praxis daemon proxy` 在标准输入输出上运行 JSON-RPC 协议，不与 `--foreground` 同时使用，也不加载本机配置或访问本机状态目录；远端模式下需要工作区的命令要求显式传 `--workspace`。`daemon proxy` 把标准输入输出与本机 `daemon.sock` 双向转发；`daemon schema` 输出全部请求、结果与通知的 JSON Schema。关闭默认 `local` feature、启用 `web` feature 编译的 `praxis-remote` 瘦客户端（支持 Windows、macOS 与 Linux）强制要求 `--remote` 或 `PRAXIS_REMOTE`，命令树只保留可经远端 Daemon 执行的入口：`exec`（不含 `--foreground`）、`sessions`、`--list-sessions`、`--list-workspaces`、`daemon status|stop`、`logs`（不含 `--follow`）、`web`（完整支持 `--trust-proxy`、`--trust-proxies`、`--trust-clients`、`--no-auth`、`--unsafe-no-auth` 及对应 `PRAXIS_WEB_*` 环境变量）、`acp` 与远程 TUI。
 
 `--session`、`--last`（二者互斥）、`--model`、`--effort` 和 `--base-url` 出现在根命令、`chat`、`grill` 和 `exec` 上，用来决定要打开或续接的会话以及新会话的模型配置。`--permissions <PRESET>` 是全局选项，取 `read-only`、`default`、`auto` 或 `full-access`，为这条命令新建的会话设置权限（创建后立即写入 `sandbox_changed`）。
 

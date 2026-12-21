@@ -120,7 +120,8 @@ praxis                                         # 打开当前工作区 TUI
 praxis chat "解释 auth 模块的多账户切换"       # 在终端回滚区开启快速对话
 praxis grill "重构发布打包流程"                # 先调研再逐轮结构化提问确认方案
 praxis --remote devbox --workspace /srv/repo   # 经 SSH 接入远端 Daemon
-praxis-remote --remote devbox web --open       # 在本机启动 Web UI 连接远端 Daemon
+praxis web --bind 0.0.0.0:3847 --trust-clients "192.168.14.0/24"  # 启动 Web 工作台并允许局域网免密访问
+praxis-remote --remote devbox web --open       # 在本机启动 Web UI 连接远端 Daemon（支持全部 --trust-proxies / --trust-clients / PRAXIS_WEB_*）
 praxis auth login --custom gateway             # 接入自定义 provider 并拉取模型列表
 praxis auth login openai-codex --account work  # 为同一 provider 登录命名账户并启用
 praxis models --refresh                        # 刷新远端目录缓存与自定义 provider 列表
