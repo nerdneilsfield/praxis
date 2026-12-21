@@ -21,6 +21,7 @@ import {
   PanelLeft,
   PanelRight,
   PanelRightClose,
+  Search,
   Settings,
   SlidersHorizontal,
   Terminal,
@@ -101,6 +102,13 @@ const TerminalDockHandle: React.FC<{
     e.preventDefault();
     cleanupRef.current?.();
     draggingRef.current = true;
+    const target = e.currentTarget;
+    const pointerId = e.pointerId;
+    try {
+      target.setPointerCapture(pointerId);
+    } catch {
+      // ignore
+    }
     const startY = e.clientY;
     const startHeight = height;
     document.body.style.cursor = "row-resize";
@@ -116,6 +124,13 @@ const TerminalDockHandle: React.FC<{
       draggingRef.current = false;
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
+      try {
+        if (target.hasPointerCapture(pointerId)) {
+          target.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // ignore
+      }
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", cleanup);
       window.removeEventListener("pointercancel", cleanup);
@@ -151,9 +166,10 @@ const TerminalDockHandle: React.FC<{
           onResize(Math.max(min, Math.min(max, height - 20)));
         }
       }}
-      className="group relative h-1.5 shrink-0 cursor-row-resize select-none"
+      className="group relative z-10 h-2 shrink-0 cursor-row-resize select-none touch-none"
       style={{ background: "transparent" }}
     >
+      <div className="absolute inset-x-0 -inset-y-1.5" aria-hidden="true" />
       <div
         className="absolute inset-x-0 top-0 h-px transition-colors group-hover:h-[2px] group-hover:bg-[var(--signal)]"
         style={{ background: "var(--border-subtle)" }}
@@ -176,6 +192,17 @@ export const App: React.FC = () => {
   const queryClient = useQueryClient();
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
+  const [isMobile, setIsMobile] = useState(() =>
+    typeof window !== "undefined" ? window.matchMedia("(max-width: 767px)").matches : false,
+  );
+
+  useEffect(() => {
+    const mq = window.matchMedia("(max-width: 767px)");
+    const onChange = (e: MediaQueryListEvent) => setIsMobile(e.matches);
+    setIsMobile(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
 
   const theme = useAppStore((s) => s.theme);
   const connectionState = useAppStore((s) => s.connectionState);
@@ -605,6 +632,11 @@ export const App: React.FC = () => {
     [activeSessionId, activeLive, activeWorkspace, activeMode, startBtw, queryClient],
   );
 
+  const handleLogout = useCallback(async () => {
+    await logout();
+    setAuth((prev) => (prev ? { ...prev, authenticated: false } : prev));
+  }, []);
+
   if (authLoading) {
     return (
       <div className="flex h-full items-center justify-center text-xs" style={{ color: "var(--text-muted)" }}>
@@ -664,7 +696,7 @@ export const App: React.FC = () => {
     >
       {/* Top Bar (translucent architectural hairline header + OpenHands-style center mode switcher) */}
       <header
-        className="glass-surface flex h-11 shrink-0 items-center justify-between gap-2 border-b px-2.5 text-xs"
+        className="glass-surface flex min-h-11 shrink-0 items-center justify-between gap-1.5 border-b px-2 pt-[env(safe-area-inset-top)] pb-1 text-xs sm:gap-2 sm:px-2.5 sm:pb-0"
         style={{
           borderColor: "var(--border-subtle)",
         }}
@@ -673,7 +705,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             onClick={() => setSidebarOpen(!sidebarOpen)}
-            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
+            className="inline-flex h-9 min-w-9 shrink-0 items-center justify-center rounded hover:bg-[var(--bg-hover)] sm:h-7 sm:w-7 sm:min-w-0"
             style={{ color: sidebarOpen ? "var(--signal)" : "var(--text-secondary)" }}
             title="收起/展开左侧栏 (Cmd/Ctrl+B)"
             aria-label="切换左侧栏"
@@ -689,7 +721,7 @@ export const App: React.FC = () => {
               return (
                 <div
                   key={tid}
-                  className={`group flex max-w-[196px] shrink-0 items-center gap-1 rounded-md border px-2 py-1 ${active ? "praxis-tab-active" : ""}`}
+                  className={`group flex min-h-9 max-w-full shrink-0 items-center gap-1 rounded-md border px-2 py-1 sm:min-h-0 sm:max-w-[196px] ${active ? "praxis-tab-active" : ""}`}
                   style={{
                     background: active ? "var(--bg-surface)" : "transparent",
                     borderColor: active ? "var(--border-default)" : "transparent",
@@ -721,7 +753,7 @@ export const App: React.FC = () => {
                       e.stopPropagation();
                       closeTab(tid);
                     }}
-                    className="rounded p-0.5 opacity-60 hover:bg-[var(--bg-hover)] hover:opacity-100"
+                    className="-mr-1 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded opacity-70 hover:bg-[var(--bg-hover)] hover:opacity-100 sm:mr-0 sm:h-5 sm:w-5 sm:opacity-60"
                     aria-label="关闭标签页"
                   >
                     <X size={11} />
@@ -735,7 +767,7 @@ export const App: React.FC = () => {
         {/* Center Segmented Workspace Stage Switcher (Chat | Files | Git | Board) */}
         <nav
           aria-label="主工作台视图切换"
-          className="hidden shrink-0 items-center gap-0.5 rounded-lg border p-0.5 md:flex"
+          className="hidden shrink-0 items-center gap-0.5 rounded-lg border p-0.5 lg:flex"
           style={{
             background: "var(--bg-shell)",
             borderColor: "var(--border-default)",
@@ -772,10 +804,10 @@ export const App: React.FC = () => {
         </nav>
 
         {/* Right toolbar controls */}
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
           {remoteHost && (
             <span
-              className="mono inline-flex max-w-[140px] items-center truncate rounded-md border px-2 py-0.5 text-[11px]"
+              className="mono hidden max-w-[140px] items-center truncate rounded-md border px-2 py-0.5 text-[11px] sm:inline-flex"
               style={{
                 background: "var(--accent-soft)",
                 borderColor: "var(--accent-border)",
@@ -791,15 +823,18 @@ export const App: React.FC = () => {
             <button
               type="button"
               onClick={() => openRightTab("decisions")}
-              className="inline-flex h-7 items-center gap-1 rounded-md border px-2 font-medium"
+              className="inline-flex h-9 min-w-9 items-center justify-center gap-1 rounded-md border px-1.5 font-medium sm:h-7 sm:min-w-0 sm:px-2"
               style={{
                 background: "var(--warn-soft)",
                 borderColor: "var(--warn)",
                 color: "var(--warn)",
               }}
+              title={`${decisionCount} 项待决定审批`}
+              aria-label={`${decisionCount} 项待决定审批`}
             >
               <AlertTriangle size={12} />
-              <span className="tabular">{decisionCount} 待决定</span>
+              <span className="tabular">{decisionCount}</span>
+              <span className="hidden sm:inline">待决定</span>
             </button>
           )}
 
@@ -820,7 +855,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             onClick={() => setActiveModal("palette")}
-            className="inline-flex h-7 items-center gap-1 rounded border px-2 hover:bg-[var(--bg-hover)]"
+            className="inline-flex h-9 min-w-9 items-center justify-center gap-1 rounded border px-2 hover:bg-[var(--bg-hover)] sm:h-7 sm:min-w-0"
             style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
             title="命令面板 (Cmd+K)"
             aria-label="命令面板"
@@ -832,7 +867,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             onClick={() => openStatusTab("auth")}
-            className="inline-flex h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
+            className="hidden h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)] sm:inline-flex"
             title="Provider、账户与配额设置 (/auth)"
             aria-label="Provider 与账户设置"
           >
@@ -842,14 +877,14 @@ export const App: React.FC = () => {
           <button
             type="button"
             onClick={() => setActiveModal("status")}
-            className="inline-flex h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
+            className="inline-flex h-9 min-w-9 items-center justify-center rounded hover:bg-[var(--bg-hover)] sm:h-7 sm:w-7 sm:min-w-0"
             title="系统状态与日志 (/status)"
             aria-label="系统状态与日志"
           >
             <Activity size={14} style={{ color: connColor }} />
           </button>
 
-          <ThemeMenu />
+          <ThemeMenu onLogout={!auth.no_auth ? handleLogout : undefined} />
 
           <button
             type="button"
@@ -864,7 +899,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             onClick={() => setRightDrawerOpen(!rightDrawerOpen)}
-            className="inline-flex h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
+            className="inline-flex h-9 min-w-9 items-center justify-center rounded hover:bg-[var(--bg-hover)] sm:h-7 sm:w-7 sm:min-w-0"
             style={{ color: rightDrawerOpen ? "var(--accent)" : "var(--text-secondary)" }}
             title="收起/展开右侧工作台 (Cmd/Ctrl+\)"
             aria-label="切换右侧工作台"
@@ -875,11 +910,8 @@ export const App: React.FC = () => {
           {!auth.no_auth && (
             <button
               type="button"
-              onClick={async () => {
-                await logout();
-                setAuth((prev) => (prev ? { ...prev, authenticated: false } : prev));
-              }}
-              className="inline-flex h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
+              onClick={() => void handleLogout()}
+              className="hidden h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)] sm:inline-flex"
               title="退出登录"
               aria-label="退出登录"
             >
@@ -889,10 +921,10 @@ export const App: React.FC = () => {
         </div>
       </header>
 
-      {/* Mobile Workspace Stage Switcher (< 768px) */}
+      {/* Mobile & Tablet Workspace Stage Switcher (< 1024px) */}
       <nav
         aria-label="移动端视图切换"
-        className="glass-surface flex shrink-0 items-center border-b px-2 py-1.5 text-xs md:hidden"
+        className="glass-surface flex shrink-0 items-center border-b px-2 py-1.5 text-xs lg:hidden"
         style={{ borderColor: "var(--border-subtle)" }}
       >
         <div
@@ -909,7 +941,7 @@ export const App: React.FC = () => {
                 key={id}
                 type="button"
                 onClick={() => setViewMode(id)}
-                className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs font-medium"
+                className="inline-flex min-h-9 items-center justify-center gap-1 rounded-md px-1 py-1 text-xs font-medium sm:px-2"
                 style={{
                   background: active ? "var(--bg-surface)" : "transparent",
                   color: active ? "var(--text-primary)" : "var(--text-secondary)",
@@ -938,12 +970,15 @@ export const App: React.FC = () => {
         {sidebarOpen && (
           <>
             <div
-              className="fixed inset-0 z-20 bg-black/45 md:hidden"
+              className="fixed inset-0 z-20 touch-none bg-black/45 md:hidden"
               onClick={() => setSidebarOpen(false)}
             />
             <div
-              className="praxis-sidebar-shell fixed inset-y-0 left-0 z-30 w-[272px] shrink-0 md:static md:z-auto md:w-[var(--sidebar-w)]"
-              style={{ ["--sidebar-w" as string]: `${sidebarWidth}px` }}
+              className="praxis-sidebar-shell fixed inset-y-0 left-0 z-30 flex w-[272px] shrink-0 flex-col pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] md:static md:z-auto md:w-[var(--sidebar-w)] md:pt-0 md:pb-0"
+              style={{
+                ["--sidebar-w" as string]: `${sidebarWidth}px`,
+                background: "var(--bg-shell)",
+              }}
             >
               <Sidebar />
             </div>
@@ -1005,7 +1040,7 @@ export const App: React.FC = () => {
               {/* Floating Session Identity Strip + Quick Git Pull/Push (opencode-v2 inspired) */}
               <div className="relative z-10 shrink-0">
                 <div
-                  className="flex items-center justify-between gap-2 px-4 py-2 text-xs sm:px-6"
+                  className="flex items-center justify-between gap-2 px-3 py-1.5 text-xs sm:px-6 sm:py-2"
                   style={{ background: "var(--bg-canvas)" }}
                 >
                   <div className="flex min-w-0 items-center gap-2">
@@ -1016,7 +1051,7 @@ export const App: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => setViewMode("git")}
-                        className="mono inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                        className="mono inline-flex min-w-0 shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
                         style={{
                           borderColor: gitDirtyCount > 0 ? "var(--signal-border)" : "var(--border-subtle)",
                           background: gitDirtyCount > 0 ? "var(--signal-soft)" : "var(--bg-surface)",
@@ -1024,8 +1059,10 @@ export const App: React.FC = () => {
                         }}
                         title="点击打开全屏 Git & Diff 控制中心"
                       >
-                        <GitBranch size={11} />
-                        <span>{activeGitStatus.branch}</span>
+                        <GitBranch size={11} className="shrink-0" />
+                        <span className="max-w-[110px] truncate sm:max-w-[200px]">
+                          {activeGitStatus.branch}
+                        </span>
                         {gitDirtyCount > 0 && <span className="tabular">· {gitDirtyCount}</span>}
                         {(activeGitStatus.ahead > 0 || activeGitStatus.behind > 0) && (
                           <span className="tabular">
@@ -1064,12 +1101,34 @@ export const App: React.FC = () => {
                     )}
                     <button
                       type="button"
+                      onClick={() => window.dispatchEvent(new CustomEvent("praxis:open-timeline-search"))}
+                      className="inline-flex min-h-9 min-w-9 items-center justify-center gap-1 rounded-md border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)] sm:min-h-0 sm:min-w-0"
+                      style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
+                      title="搜本会话 (Cmd/Ctrl+F)"
+                      aria-label="搜本会话"
+                    >
+                      <Search size={12} />
+                      <span className="hidden sm:inline">搜本会话</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveModal("outline")}
+                      className="inline-flex min-h-9 min-w-9 items-center justify-center gap-1 rounded-md border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)] md:hidden"
+                      style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
+                      title="回复大纲 (/outline)"
+                      aria-label="回复大纲"
+                    >
+                      <ListTree size={12} />
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => setViewMode("files")}
-                      className="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                      className="inline-flex min-h-9 min-w-9 items-center justify-center gap-1 rounded-md border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)] sm:min-h-0 sm:min-w-0"
                       style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
                       title="全屏打开文件工作台 (Cmd/Ctrl+Shift+M)"
+                      aria-label="全屏打开文件工作台"
                     >
-                      <FileCode2 size={11} />
+                      <FileCode2 size={12} />
                       <span className="hidden sm:inline">全屏文件</span>
                     </button>
                   </div>
@@ -1123,7 +1182,7 @@ export const App: React.FC = () => {
                     onResize={setTerminalDockHeight}
                   />
                   <div
-                    className="shrink-0 overflow-hidden"
+                    className="max-h-[45dvh] shrink-0 overflow-hidden"
                     style={{ height: `${terminalDockHeight}px` }}
                   >
                     <Suspense fallback={<PanelFallback />}>
@@ -1143,7 +1202,7 @@ export const App: React.FC = () => {
               )}
               {/* Compact bottom status bar (remains visible when both panels are collapsed) */}
               <footer
-                className="flex h-7 shrink-0 items-center justify-between gap-3 border-t px-3 text-[11px]"
+                className="flex min-h-7 shrink-0 items-center justify-between gap-3 border-t px-3 py-1 pb-[max(0.25rem,env(safe-area-inset-bottom))] text-[11px] sm:py-0 sm:pb-[env(safe-area-inset-bottom)]"
                 style={{
                   background: "var(--bg-surface)",
                   borderColor: "var(--border-subtle)",
@@ -1166,11 +1225,13 @@ export const App: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => setViewMode("git")}
-                      className="mono inline-flex shrink-0 items-center gap-1 hover:text-[var(--text-primary)]"
+                      className="mono inline-flex min-w-0 shrink-0 items-center gap-1 hover:text-[var(--text-primary)]"
                       title="点击打开全屏 Git & Diff 控制中心"
                     >
-                      <GitBranch size={11} />
-                      <span>{activeGitStatus?.branch || activeGitInfo?.branch}</span>
+                      <GitBranch size={11} className="shrink-0" />
+                      <span className="max-w-[110px] truncate sm:max-w-[200px]">
+                        {activeGitStatus?.branch || activeGitInfo?.branch}
+                      </span>
                     </button>
                   )}
                   {activeModel && (
@@ -1188,7 +1249,14 @@ export const App: React.FC = () => {
                 <div className="flex shrink-0 items-center gap-2.5">
                   <button
                     type="button"
-                    onClick={toggleTerminalDock}
+                    onClick={() => {
+                      if (window.innerWidth < 768) {
+                        setTerminalDockOpen(false);
+                        setViewMode("terminal");
+                      } else {
+                        toggleTerminalDock();
+                      }
+                    }}
                     className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                     style={{
                       color: terminalDockOpen ? "var(--signal)" : "var(--text-secondary)",
@@ -1262,13 +1330,41 @@ export const App: React.FC = () => {
             </>
           ) : (
             <>
-              <div className="flex flex-1 flex-col items-center justify-center p-6 text-center text-sm">
+              <div className="flex flex-1 flex-col items-center justify-center p-6 pb-[max(1.5rem,env(safe-area-inset-bottom))] text-center text-sm">
                 <div className="font-semibold">选择一个会话，或在左侧新建会话</div>
                 <p className="mt-1 text-xs" style={{ color: "var(--text-secondary)" }}>
                   按 <kbd className="mono rounded border px-1 py-0.5">Cmd+K</kbd> 打开命令面板，按{" "}
                   <kbd className="mono rounded border px-1 py-0.5">Ctrl+G</kbd> 进入多会话看板，或按{" "}
                   <kbd className="mono rounded border px-1 py-0.5">Ctrl+`</kbd> 打开终端。
                 </p>
+                <div className="mt-4 flex flex-wrap items-center justify-center gap-2 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setSidebarOpen(true)}
+                    className="inline-flex min-h-9 items-center gap-1.5 rounded-md border px-3.5 py-2 font-medium hover:bg-[var(--bg-hover)]"
+                    style={{
+                      background: "var(--bg-surface)",
+                      borderColor: "var(--border-default)",
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    <PanelLeft size={14} />
+                    <span>打开会话列表</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveModal("palette")}
+                    className="inline-flex min-h-9 items-center gap-1.5 rounded-md border px-3.5 py-2 font-medium hover:bg-[var(--bg-hover)]"
+                    style={{
+                      background: "var(--accent-soft)",
+                      borderColor: "var(--accent-border)",
+                      color: "var(--accent)",
+                    }}
+                  >
+                    <Command size={14} />
+                    <span>打开命令面板</span>
+                  </button>
+                </div>
               </div>
               {terminalDockOpen && (
                 <>
@@ -1280,7 +1376,7 @@ export const App: React.FC = () => {
                     onResize={setTerminalDockHeight}
                   />
                   <div
-                    className="shrink-0 overflow-hidden"
+                    className="max-h-[45dvh] shrink-0 overflow-hidden"
                     style={{ height: `${terminalDockHeight}px` }}
                   >
                     <Suspense fallback={<PanelFallback />}>
@@ -1308,8 +1404,8 @@ export const App: React.FC = () => {
             <div
               className={
                 viewMode === "chat"
-                  ? "fixed inset-0 z-20 bg-black/35 lg:hidden"
-                  : "fixed inset-0 z-20 bg-black/35"
+                  ? "fixed inset-0 z-20 touch-none bg-black/35 lg:hidden"
+                  : "fixed inset-0 z-20 touch-none bg-black/35"
               }
               onClick={() => setRightDrawerOpen(false)}
             />
@@ -1329,8 +1425,8 @@ export const App: React.FC = () => {
             <aside
               className={
                 viewMode === "chat"
-                  ? "praxis-stage-frame fixed inset-y-0 right-0 z-30 flex w-full max-w-[440px] flex-col overflow-hidden border-l lg:static lg:z-auto lg:w-[var(--right-w)] lg:max-w-none lg:shrink-0 lg:rounded-[14px] lg:border"
-                  : "praxis-stage-frame fixed inset-y-0 right-0 z-30 flex w-full max-w-[440px] flex-col overflow-hidden border-l shadow-2xl lg:w-[var(--right-w)] lg:max-w-[90vw]"
+                  ? "praxis-stage-frame fixed inset-y-0 right-0 z-30 flex w-full max-w-[440px] flex-col overflow-hidden border-l pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] lg:static lg:z-auto lg:w-[var(--right-w)] lg:max-w-none lg:shrink-0 lg:rounded-[14px] lg:border lg:pt-0 lg:pb-0"
+                  : "praxis-stage-frame fixed inset-y-0 right-0 z-30 flex w-full max-w-[440px] flex-col overflow-hidden border-l pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] shadow-2xl lg:w-[var(--right-w)] lg:max-w-[90vw]"
               }
               style={{
                 ["--right-w" as string]: `${rightDrawerWidth}px`,
@@ -1350,7 +1446,7 @@ export const App: React.FC = () => {
                         key={tab.id}
                         type="button"
                         onClick={() => setRightDrawerTab(tab.id)}
-                        className="inline-flex shrink-0 items-center gap-1 rounded px-2 py-1"
+                        className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded px-2 py-1 sm:min-h-0"
                         style={{
                           background: active ? "var(--bg-active)" : "transparent",
                           color: active ? "var(--text-primary)" : "var(--text-secondary)",
@@ -1373,7 +1469,7 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setRightDrawerOpen(false)}
-                  className="rounded p-1 hover:bg-[var(--bg-hover)]"
+                  className="inline-flex min-h-9 min-w-9 shrink-0 items-center justify-center rounded p-1.5 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:min-w-0 sm:p-1"
                   title="收起右侧工作台 (Cmd/Ctrl+\)"
                   aria-label="收起工作台"
                 >
@@ -1381,7 +1477,7 @@ export const App: React.FC = () => {
                 </button>
               </div>
 
-              <div className="praxis-right-drawer-body min-h-0 flex-1 overflow-y-auto">
+              <div className="praxis-right-drawer-body overscroll-contain min-h-0 flex-1 overflow-y-auto">
                 <Suspense fallback={<PanelFallback />}>
                   {rightDrawerTab === "decisions" ? (
                     <DecisionPanel />
@@ -1437,7 +1533,7 @@ export const App: React.FC = () => {
       {/* Sonner stacked toast notifications */}
       <Toaster
         theme={theme}
-        position="bottom-right"
+        position={isMobile ? "top-center" : "bottom-right"}
         toastOptions={{
           style: {
             background: "var(--bg-elevated)",

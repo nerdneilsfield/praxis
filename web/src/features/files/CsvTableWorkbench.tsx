@@ -20,6 +20,7 @@ import {
   BarChart3,
   Download,
   Heading,
+  Pencil,
   Plus,
   Redo2,
   Sigma,
@@ -58,6 +59,11 @@ export const CsvTableWorkbench: React.FC<{
   const [filterCol, setFilterCol] = useState<number | "all">("all");
   const [sortCol, setSortCol] = useState<number | null>(null);
   const [sortAsc, setSortAsc] = useState(true);
+  const [selectedCell, setSelectedCell] = useState<{
+    rowIdx: number;
+    colIdx: number;
+  } | null>(null);
+  const [confirmDeleteRowIdx, setConfirmDeleteRowIdx] = useState<number | null>(null);
   const [editingCell, setEditingCell] = useState<{
     rowIdx: number;
     colIdx: number;
@@ -356,6 +362,32 @@ export const CsvTableWorkbench: React.FC<{
               </button>
               <button
                 type="button"
+                disabled={
+                  subView !== "table" ||
+                  !selectedCell ||
+                  Boolean(editingCell) ||
+                  selectedCell.rowIdx + parsed.rawOffset >= parsed.normalized.length
+                }
+                onClick={() => {
+                  if (!selectedCell) return;
+                  const rawIdx = selectedCell.rowIdx + parsed.rawOffset;
+                  const rawVal = String(parsed.normalized[rawIdx]?.[selectedCell.colIdx] ?? "");
+                  setEditingCell({
+                    rowIdx: selectedCell.rowIdx,
+                    colIdx: selectedCell.colIdx,
+                    val: rawVal,
+                    original: rawVal,
+                  });
+                }}
+                className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                style={{ borderColor: "var(--border-default)" }}
+                title="编辑当前选中单元格"
+              >
+                <Pencil size={11} />
+                <span>编辑单元格</span>
+              </button>
+              <button
+                type="button"
                 onClick={addRow}
                 className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
                 style={{ borderColor: "var(--border-default)" }}
@@ -380,11 +412,11 @@ export const CsvTableWorkbench: React.FC<{
       </div>
 
       {/* Filter row */}
-      <div className="flex items-center gap-1.5">
+      <div className="flex flex-wrap items-center gap-1.5">
         <select
           value={filterCol}
           onChange={(e) => setFilterCol(e.target.value === "all" ? "all" : Number(e.target.value))}
-          className="rounded border px-1.5 py-1 text-[11px]"
+          className="max-w-[120px] rounded border px-1.5 py-1 text-[11px]"
           style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
         >
           <option value="all">全部列</option>
@@ -398,7 +430,7 @@ export const CsvTableWorkbench: React.FC<{
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
           placeholder="筛选内容..."
-          className="flex-1 rounded border px-2 py-1 text-xs"
+          className="min-w-[120px] flex-1 rounded border px-2 py-1 text-xs"
           style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
         />
         <span className="tabular shrink-0 text-[11px]" style={{ color: "var(--text-muted)" }}>
@@ -413,7 +445,7 @@ export const CsvTableWorkbench: React.FC<{
           className="min-h-0 flex-1 overflow-auto rounded border"
           style={{ borderColor: "var(--border-subtle)" }}
         >
-          <div style={{ minWidth: `${Math.max(420, parsed.colCount * 120 + 68)}px` }}>
+          <div style={{ minWidth: `${Math.max(420, parsed.colCount * 120 + 88)}px` }}>
             {/* Sticky header */}
             <div
               className="sticky top-0 z-10 flex border-b font-medium"
@@ -443,7 +475,7 @@ export const CsvTableWorkbench: React.FC<{
                   {sortCol === idx ? (sortAsc ? " ↑" : " ↓") : ""}
                 </button>
               ))}
-              {!readOnly && <div className="w-7 shrink-0" />}
+              {!readOnly && <div className="w-12 shrink-0" />}
             </div>
 
             {/* Virtualized rows */}
@@ -478,13 +510,34 @@ export const CsvTableWorkbench: React.FC<{
                     {parsed.header.map((_, cIdx) => {
                       const isEditing =
                         editingCell?.rowIdx === bodyIdx && editingCell?.colIdx === cIdx;
+                      const isSelected =
+                        selectedCell?.rowIdx === bodyIdx && selectedCell?.colIdx === cIdx;
                       const rawCellVal = String(cells[cIdx] ?? "");
                       const hasNewline = rawCellVal.includes("\n") || rawCellVal.includes("\r");
                       return (
                         <div
                           key={cIdx}
+                          onClick={() => {
+                            if (isEditing) return;
+                            setConfirmDeleteRowIdx(null);
+                            if (readOnly) {
+                              setSelectedCell({ rowIdx: bodyIdx, colIdx: cIdx });
+                              return;
+                            }
+                            if (isSelected) {
+                              setEditingCell({
+                                rowIdx: bodyIdx,
+                                colIdx: cIdx,
+                                val: rawCellVal,
+                                original: rawCellVal,
+                              });
+                            } else {
+                              setSelectedCell({ rowIdx: bodyIdx, colIdx: cIdx });
+                            }
+                          }}
                           onDoubleClick={() => {
                             if (!readOnly) {
+                              setSelectedCell({ rowIdx: bodyIdx, colIdx: cIdx });
                               setEditingCell({
                                 rowIdx: bodyIdx,
                                 colIdx: cIdx,
@@ -496,13 +549,17 @@ export const CsvTableWorkbench: React.FC<{
                           className={`relative flex min-w-[110px] flex-1 items-center border-r px-2 ${
                             isEditing ? "z-20 overflow-visible" : "truncate"
                           }`}
-                          style={{ borderColor: "var(--border-subtle)" }}
+                          style={{
+                            borderColor: "var(--border-subtle)",
+                            background: isSelected && !isEditing ? "var(--accent-soft)" : undefined,
+                            boxShadow: isSelected && !isEditing ? "inset 0 0 0 1px var(--accent)" : undefined,
+                          }}
                           title={
                             readOnly
                               ? rawCellVal
                               : rawCellVal
-                                ? `${rawCellVal}\n（双击编辑，Shift+Enter 换行）`
-                                : "双击编辑单元格"
+                                ? `${rawCellVal}\n（单击选中，再次点击或按工具栏「编辑单元格」编辑，Shift+Enter 换行）`
+                                : "单击选中，再次点击编辑单元格"
                           }
                         >
                           {isEditing ? (
@@ -544,16 +601,32 @@ export const CsvTableWorkbench: React.FC<{
                       );
                     })}
                     {!readOnly && (
-                      <div className="flex w-7 shrink-0 items-center justify-center">
-                        <button
-                          type="button"
-                          onClick={() => deleteRow(bodyIdx)}
-                          className="rounded p-0.5 opacity-0 hover:bg-[var(--danger-soft)] group-hover:opacity-100"
-                          style={{ color: "var(--danger)" }}
-                          title="删除该行"
-                        >
-                          <Trash2 size={11} />
-                        </button>
+                      <div className="flex w-12 shrink-0 items-center justify-center pl-1">
+                        {confirmDeleteRowIdx === bodyIdx ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConfirmDeleteRowIdx(null);
+                              deleteRow(bodyIdx);
+                            }}
+                            onBlur={() => setConfirmDeleteRowIdx(null)}
+                            className="rounded px-1.5 py-0.5 text-[10px] font-medium"
+                            style={{ background: "var(--danger)", color: "var(--text-inverse)" }}
+                            title="确认删除该行"
+                          >
+                            删除?
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteRowIdx(bodyIdx)}
+                            className="rounded p-1.5 opacity-0 hover:bg-[var(--danger-soft)] group-hover:opacity-100 [@media(hover:none)]:opacity-75 sm:p-1"
+                            style={{ color: "var(--danger)" }}
+                            title="删除该行"
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>

@@ -307,6 +307,10 @@ export const DiffPanel: React.FC<{
   const untracked = gitStatus?.untracked ?? [];
   const commits = gitStatus?.commits ?? [];
   const branches = gitStatus?.branches ?? [];
+  const defaultDiffView: "unified" | "split" =
+    fullScreen && (typeof window === "undefined" || window.innerWidth >= 1024)
+      ? "split"
+      : "unified";
 
   return (
     <div className="flex h-full flex-col text-xs">
@@ -331,7 +335,7 @@ export const DiffPanel: React.FC<{
                     });
                   }
                 }}
-                className="mono rounded border px-1.5 py-0.5 text-xs font-medium"
+                className="mono max-w-[150px] truncate rounded border px-1.5 py-0.5 text-xs font-medium sm:max-w-[220px]"
                 style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
                 title="切换本地分支"
               >
@@ -520,7 +524,7 @@ export const DiffPanel: React.FC<{
       {/* Inline create new branch row */}
       {creatingBranch && (
         <div
-          className="flex items-center gap-1.5 border-b px-3 py-1.5"
+          className="flex flex-wrap items-center gap-1.5 border-b px-3 py-1.5"
           style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
         >
           <span style={{ color: "var(--text-muted)" }}>新分支名:</span>
@@ -544,7 +548,7 @@ export const DiffPanel: React.FC<{
               if (e.key === "Escape") setCreatingBranch(false);
             }}
             placeholder="feat/my-change"
-            className="mono flex-1 rounded border px-2 py-0.5 text-xs"
+            className="mono min-w-0 flex-1 rounded border px-2 py-0.5 text-xs"
             style={{ background: "var(--bg-input)", borderColor: "var(--accent)" }}
           />
           <button
@@ -572,11 +576,11 @@ export const DiffPanel: React.FC<{
 
       {mode === "git" ? (
         <div
-          className={`min-h-0 flex-1 overflow-hidden ${fullScreen ? "grid grid-cols-1 lg:grid-cols-[340px_minmax(0,1fr)]" : "flex flex-col"}`}
+          className={`min-h-0 flex-1 overflow-hidden ${fullScreen ? "flex flex-col lg:grid lg:grid-cols-[340px_minmax(0,1fr)]" : "flex flex-col"}`}
         >
           {/* Left column: Stage / Unstage / Commit / Log */}
           <div
-            className={`space-y-3 overflow-y-auto p-3 ${fullScreen ? "border-r" : "max-h-[46%] border-b"}`}
+            className={`min-h-0 space-y-3 overflow-y-auto p-3 ${fullScreen ? "max-h-[42%] border-b lg:max-h-none lg:border-b-0 lg:border-r" : "max-h-[46%] border-b"}`}
             style={{ borderColor: "var(--border-subtle)", background: "var(--bg-surface)" }}
           >
             {/* Commit composer */}
@@ -706,7 +710,7 @@ export const DiffPanel: React.FC<{
                           all: false,
                         })
                       }
-                      className="rounded p-0.5 hover:bg-[var(--bg-elevated)]"
+                      className="rounded p-1.5 hover:bg-[var(--bg-elevated)] sm:p-0.5"
                       title="取消暂存 (Unstage)"
                     >
                       <Minus size={11} />
@@ -768,7 +772,7 @@ export const DiffPanel: React.FC<{
                           all: false,
                         })
                       }
-                      className="rounded p-0.5 hover:bg-[var(--bg-elevated)]"
+                      className="rounded p-1.5 hover:bg-[var(--bg-elevated)] sm:p-0.5"
                       title="暂存此文件 (Stage)"
                     >
                       <Plus size={11} />
@@ -785,7 +789,7 @@ export const DiffPanel: React.FC<{
                               path: entry.path,
                             });
                           }}
-                          className="rounded px-1.5 py-0.5 text-[10px] font-medium"
+                          className="rounded px-2 py-1 text-[10px] font-medium sm:px-1.5 sm:py-0.5"
                           style={{ background: "var(--danger)", color: "var(--text-inverse)" }}
                         >
                           确认丢弃?
@@ -793,7 +797,7 @@ export const DiffPanel: React.FC<{
                         <button
                           type="button"
                           onClick={() => setConfirmDiscardPath(null)}
-                          className="rounded px-1 py-0.5 text-[10px] hover:bg-[var(--bg-elevated)]"
+                          className="rounded px-1.5 py-1 text-[10px] hover:bg-[var(--bg-elevated)] sm:px-1 sm:py-0.5"
                           style={{ color: "var(--text-muted)" }}
                         >
                           取消
@@ -804,7 +808,7 @@ export const DiffPanel: React.FC<{
                         type="button"
                         disabled={Boolean(gitBusy)}
                         onClick={() => setConfirmDiscardPath(entry.path)}
-                        className="rounded p-0.5 hover:bg-[var(--danger-soft)]"
+                        className="rounded p-1.5 hover:bg-[var(--danger-soft)] sm:p-0.5"
                         style={{ color: "var(--danger)" }}
                         title="放弃未暂存更改 (git checkout --)"
                       >
@@ -847,7 +851,7 @@ export const DiffPanel: React.FC<{
                       onClick={() =>
                         void runGit(`暂存 ${path}`, { action: "stage", paths: [path], all: false })
                       }
-                      className="rounded p-0.5 hover:bg-[var(--bg-elevated)]"
+                      className="rounded p-1.5 hover:bg-[var(--bg-elevated)] sm:p-0.5"
                       title="暂存此新文件"
                     >
                       <Plus size={11} />
@@ -1030,7 +1034,7 @@ export const DiffPanel: React.FC<{
               </div>
             ) : (
               <>
-                <div className="flex flex-wrap gap-1">
+                <div className="flex max-h-24 flex-wrap gap-1 overflow-y-auto">
                   {files.map((f) => {
                     const act = f.path === activePath;
                     return (
@@ -1069,11 +1073,11 @@ export const DiffPanel: React.FC<{
                 <div className="min-h-0 flex-1 overflow-hidden">
                   {fileDiffRes?.diff ? (
                     <DiffViewer
-                      key={`${activePath}-${fullScreen}`}
+                      key={`${activePath}-${defaultDiffView}`}
                       diff={fileDiffRes.diff}
                       title={activePath ?? undefined}
                       maxHeight="100%"
-                      defaultView={fullScreen ? "split" : "unified"}
+                      defaultView={defaultDiffView}
                     />
                   ) : (
                     <div className="p-4 text-center" style={{ color: "var(--text-muted)" }}>
@@ -1164,7 +1168,7 @@ export const DiffPanel: React.FC<{
           </div>
 
           {turnFiles.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1">
+            <div className="flex max-h-24 flex-wrap items-center gap-1 overflow-y-auto">
               <button
                 type="button"
                 onClick={() => setSelectedTurnFile(null)}
@@ -1226,14 +1230,14 @@ export const DiffPanel: React.FC<{
               </div>
             ) : turnDiff && turnFiles.length > 0 ? (
               <DiffViewer
-                key={`turn-${fromTurn}-${toTurn}-${selectedTurnFile ?? "all"}-${fullScreen}`}
+                key={`turn-${fromTurn}-${toTurn}-${selectedTurnFile ?? "all"}-${defaultDiffView}`}
                 diff={renderedTurnDiff}
                 title={
                   selectedTurnFile ??
                   `turn ${fromTurn.slice(0, 8)}${toTurn ? `..${toTurn.slice(0, 8)}` : ""} (${turnFiles.length} 文件)`
                 }
                 maxHeight="100%"
-                defaultView={fullScreen ? "split" : "unified"}
+                defaultView={defaultDiffView}
               />
             ) : turnDiff ? (
               <div className="p-6 text-center" style={{ color: "var(--text-muted)" }}>

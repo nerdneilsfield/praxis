@@ -138,7 +138,7 @@ export const WebHandoffPanel: React.FC<{
 
   return (
     <div className="flex h-full flex-col text-xs">
-      <div className="flex gap-1 border-b px-3 py-2" style={{ borderColor: "var(--border-subtle)" }}>
+      <div className="flex gap-1 overflow-x-auto border-b px-3 py-2" style={{ borderColor: "var(--border-subtle)" }}>
         {(
           [
             ["handoff", "交接 (Handoff)", <Share2 key="h" size={12} />],
@@ -150,7 +150,7 @@ export const WebHandoffPanel: React.FC<{
             key={id}
             type="button"
             onClick={() => setSubTab(id)}
-            className="inline-flex items-center gap-1 rounded px-2 py-1"
+            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded px-2 py-1"
             style={{
               background: subTab === id ? "var(--accent-soft)" : "transparent",
               color: subTab === id ? "var(--accent)" : "var(--text-secondary)",
@@ -177,14 +177,14 @@ export const WebHandoffPanel: React.FC<{
                 value={note}
                 onChange={(e) => setNote(e.target.value)}
                 placeholder="交接重点说明（可选）..."
-                className="w-full rounded border px-2 py-1 text-xs"
+                className="w-full min-w-0 rounded border px-2 py-1 text-xs"
                 style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
               />
               <input
                 value={filesCsv}
                 onChange={(e) => setFilesCsv(e.target.value)}
                 placeholder="附带工作区文件快照，逗号分隔（如 src/main.rs, README.md）"
-                className="mono w-full rounded border px-2 py-1 text-xs"
+                className="mono w-full min-w-0 rounded border px-2 py-1 text-xs"
                 style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
               />
               <button
@@ -208,14 +208,14 @@ export const WebHandoffPanel: React.FC<{
                   if (e.key === "Enter") void readHandoffById();
                 }}
                 placeholder="按 handoff_id 读取历史交接..."
-                className="mono flex-1 rounded border px-2 py-1 text-xs"
+                className="mono min-w-0 flex-1 rounded border px-2 py-1 text-xs"
                 style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
               />
               <button
                 type="button"
                 disabled={creatingHandoff || !lookupId.trim()}
                 onClick={() => void readHandoffById()}
-                className="rounded border px-2.5 py-1 hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                className="shrink-0 rounded border px-2.5 py-1 hover:bg-[var(--bg-hover)] disabled:opacity-40"
                 style={{ borderColor: "var(--border-default)" }}
               >
                 读取
@@ -227,8 +227,8 @@ export const WebHandoffPanel: React.FC<{
                 className="space-y-2 rounded-md border p-2.5"
                 style={{ borderColor: "var(--accent-border)", background: "var(--bg-canvas)" }}
               >
-                <div className="flex items-center justify-between">
-                  <span className="mono font-medium" style={{ color: "var(--accent)" }}>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="mono min-w-0 break-all font-medium" style={{ color: "var(--accent)" }}>
                     {handoff.handoff_id.slice(0, 12)} · through #{handoff.through_seq}
                   </span>
                   <button
@@ -241,7 +241,7 @@ export const WebHandoffPanel: React.FC<{
                         pushToast("warn", "无法写入剪贴板");
                       }
                     }}
-                    className="inline-flex items-center gap-1 rounded border px-2 py-0.5 hover:bg-[var(--bg-hover)]"
+                    className="inline-flex shrink-0 items-center gap-1 rounded border px-2 py-0.5 hover:bg-[var(--bg-hover)]"
                     style={{ borderColor: "var(--border-default)" }}
                   >
                     {copiedPrompt ? <Check size={12} /> : <Copy size={12} />}
@@ -302,14 +302,14 @@ export const WebHandoffPanel: React.FC<{
                       ? "输入 URL 启动爬取，或输入 job_id 查询状态..."
                       : "输入 https://... 网页地址..."
                 }
-                className="flex-1 rounded border px-2 py-1 text-xs"
+                className="min-w-0 flex-1 rounded border px-2 py-1 text-xs"
                 style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
               />
               <button
                 type="button"
                 disabled={runningWeb || !webInput.trim()}
                 onClick={() => void runWebTool()}
-                className="inline-flex items-center gap-1 rounded px-2.5 py-1 font-medium disabled:opacity-40"
+                className="inline-flex shrink-0 items-center gap-1 rounded px-2.5 py-1 font-medium disabled:opacity-40"
                 style={{ background: "var(--accent)", color: "var(--text-inverse)" }}
               >
                 {runningWeb && <Loader2 size={12} className="animate-spin" />}
@@ -338,7 +338,7 @@ export const WebHandoffPanel: React.FC<{
                         href={r.url}
                         target="_blank"
                         rel="noreferrer"
-                        className="truncate font-medium hover:underline"
+                        className="min-w-0 flex-1 truncate font-medium hover:underline"
                         style={{ color: "var(--accent)" }}
                       >
                         {r.title || r.url}
@@ -367,7 +367,7 @@ export const WebHandoffPanel: React.FC<{
             {webTool === "scrape" && scrapeRes && (
               <div className="space-y-2 rounded border p-2.5" style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}>
                 <div className="flex items-center justify-between gap-2">
-                  <span className="truncate font-semibold">{scrapeRes.title || scrapeRes.final_url}</span>
+                  <span className="min-w-0 flex-1 truncate font-semibold">{scrapeRes.title || scrapeRes.final_url}</span>
                   <button
                     type="button"
                     onClick={() => clipToDraft(scrapeRes.title || scrapeRes.final_url, scrapeRes.final_url, scrapeRes.markdown)}
@@ -416,7 +416,7 @@ export const WebHandoffPanel: React.FC<{
                       href={l.url}
                       target="_blank"
                       rel="noreferrer"
-                      className="mono truncate hover:underline"
+                      className="mono min-w-0 flex-1 truncate hover:underline"
                       style={{ color: "var(--accent)" }}
                     >
                       {l.url}
@@ -439,13 +439,13 @@ export const WebHandoffPanel: React.FC<{
 
             {webTool === "crawl" && crawlRes && (
               <div className="space-y-2 rounded border p-2.5" style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}>
-                <div className="mono text-[11px]">
+                <div className="mono break-all text-[11px]">
                   job_id: {crawlRes.job_id || "-"} · 状态: {crawlRes.status || "-"} ({crawlRes.completed ?? 0}/{crawlRes.total ?? 0})
                 </div>
                 {crawlRes.error && <div style={{ color: "var(--danger)" }}>{crawlRes.error}</div>}
                 {(crawlRes.pages ?? []).map((p, idx) => (
                   <div key={idx} className="rounded border p-2" style={{ borderColor: "var(--border-subtle)" }}>
-                    <div className="font-medium">{p.title || p.final_url}</div>
+                    <div className="break-all font-medium">{p.title || p.final_url}</div>
                     <div className="mt-0.5 line-clamp-3 text-[11px]" style={{ color: "var(--text-secondary)" }}>
                       {p.markdown?.slice(0, 260)}
                     </div>
@@ -469,9 +469,9 @@ export const WebHandoffPanel: React.FC<{
                   className="rounded-md border p-2.5"
                   style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
                 >
-                  <div className="mb-1.5 flex items-center justify-between text-[11px]">
-                    <span className="font-semibold">{item.event.query}</span>
-                    <span className="mono" style={{ color: "var(--text-muted)" }}>
+                  <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px]">
+                    <span className="min-w-0 break-all font-semibold">{item.event.query}</span>
+                    <span className="mono shrink-0" style={{ color: "var(--text-muted)" }}>
                       {item.event.backend}
                     </span>
                   </div>

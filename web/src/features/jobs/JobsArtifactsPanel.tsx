@@ -36,6 +36,7 @@ export const JobsArtifactsPanel: React.FC<{ sessionId: string }> = ({ sessionId 
   const [schedKind, setSchedKind] = useState<ScheduleKind>("every");
   const [schedSpec, setSchedSpec] = useState("30m");
   const [schedPrompt, setSchedPrompt] = useState("");
+  const [confirmRemoveScheduleId, setConfirmRemoveScheduleId] = useState<string | null>(null);
 
   const { data: jobsData, refetch: refetchJobs } = useQuery({
     queryKey: ["jobs", sessionId],
@@ -178,10 +179,10 @@ export const JobsArtifactsPanel: React.FC<{ sessionId: string }> = ({ sessionId 
   return (
     <div className="flex h-full flex-col text-xs">
       <div
-        className="flex items-center justify-between border-b px-3 py-2"
+        className="flex items-center justify-between gap-2 border-b px-3 py-2"
         style={{ borderColor: "var(--border-subtle)" }}
       >
-        <div className="flex gap-1">
+        <div className="flex min-w-0 flex-1 gap-1 overflow-x-auto">
           {(
             [
               ["jobs", `作业 (${jobs.length})`],
@@ -193,7 +194,7 @@ export const JobsArtifactsPanel: React.FC<{ sessionId: string }> = ({ sessionId 
               key={id}
               type="button"
               onClick={() => setSubTab(id)}
-              className="rounded px-2 py-1"
+              className="shrink-0 whitespace-nowrap rounded px-2 py-1"
               style={{
                 background: subTab === id ? "var(--accent-soft)" : "transparent",
                 color: subTab === id ? "var(--accent)" : "var(--text-secondary)",
@@ -210,7 +211,7 @@ export const JobsArtifactsPanel: React.FC<{ sessionId: string }> = ({ sessionId 
             void refetchArtifacts();
             void refetchSchedules();
           }}
-          className="rounded p-1 hover:bg-[var(--bg-hover)]"
+          className="shrink-0 rounded p-1 hover:bg-[var(--bg-hover)]"
         >
           <RefreshCw size={12} />
         </button>
@@ -302,7 +303,7 @@ export const JobsArtifactsPanel: React.FC<{ sessionId: string }> = ({ sessionId 
                         <FileBox size={13} style={{ color: "var(--accent)" }} />
                         <span className="truncate">{art.name || art.id.slice(0, 12)}</span>
                       </div>
-                      <div className="mono tabular text-[11px]" style={{ color: "var(--text-muted)" }}>
+                      <div className="mono tabular truncate text-[11px]" style={{ color: "var(--text-muted)" }}>
                         {art.mime || "application/octet-stream"} · {(art.size / 1024).toFixed(1)} KiB
                       </div>
                     </div>
@@ -362,7 +363,7 @@ export const JobsArtifactsPanel: React.FC<{ sessionId: string }> = ({ sessionId 
                 <select
                   value={schedKind}
                   onChange={(e) => setSchedKind(e.target.value as ScheduleKind)}
-                  className="rounded border px-2 py-1 text-xs"
+                  className="min-w-0 rounded border px-2 py-1 text-xs"
                   style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
                 >
                   <option value="every">every (间隔)</option>
@@ -373,7 +374,7 @@ export const JobsArtifactsPanel: React.FC<{ sessionId: string }> = ({ sessionId 
                   value={schedSpec}
                   onChange={(e) => setSchedSpec(e.target.value)}
                   placeholder="30m / 0 9 * * *"
-                  className="mono rounded border px-2 py-1 text-xs"
+                  className="mono min-w-0 rounded border px-2 py-1 text-xs"
                   style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
                 />
               </div>
@@ -382,14 +383,14 @@ export const JobsArtifactsPanel: React.FC<{ sessionId: string }> = ({ sessionId 
                   value={schedPrompt}
                   onChange={(e) => setSchedPrompt(e.target.value)}
                   placeholder="到期发送给会话的指令..."
-                  className="flex-1 rounded border px-2 py-1 text-xs"
+                  className="min-w-0 flex-1 rounded border px-2 py-1 text-xs"
                   style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
                 />
                 <button
                   type="button"
                   disabled={!schedPrompt.trim()}
                   onClick={() => void addSchedule()}
-                  className="inline-flex items-center gap-1 rounded px-2.5 py-1 font-medium disabled:opacity-40"
+                  className="inline-flex shrink-0 items-center gap-1 rounded px-2.5 py-1 font-medium disabled:opacity-40"
                   style={{ background: "var(--accent)", color: "var(--text-inverse)" }}
                 >
                   <Plus size={12} />
@@ -426,14 +427,39 @@ export const JobsArtifactsPanel: React.FC<{ sessionId: string }> = ({ sessionId 
                     >
                       <History size={12} />
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => void removeSchedule(sc.id)}
-                      className="rounded p-1 hover:bg-[var(--danger-soft)]"
-                      style={{ color: "var(--danger)" }}
-                    >
-                      <Trash2 size={12} />
-                    </button>
+                    {confirmRemoveScheduleId === sc.id ? (
+                      <span className="inline-flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setConfirmRemoveScheduleId(null);
+                            void removeSchedule(sc.id);
+                          }}
+                          className="rounded px-1.5 py-0.5 text-[10px] font-medium"
+                          style={{ background: "var(--danger)", color: "var(--text-inverse)" }}
+                        >
+                          确认删除
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmRemoveScheduleId(null)}
+                          className="rounded border px-1.5 py-0.5 text-[10px] hover:bg-[var(--bg-hover)]"
+                          style={{ borderColor: "var(--border-subtle)", color: "var(--text-muted)" }}
+                        >
+                          取消
+                        </button>
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmRemoveScheduleId(sc.id)}
+                        className="rounded p-1.5 hover:bg-[var(--danger-soft)] sm:p-1"
+                        style={{ color: "var(--danger)" }}
+                        title="删除定时任务"
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    )}
                   </div>
                 </div>
                 {scheduleRunsMap[sc.id] && (

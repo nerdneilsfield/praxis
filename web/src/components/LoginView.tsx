@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { KeyRound, Loader2, Terminal } from "lucide-react";
 import { loginWithToken, pairWithCode } from "../rpc/auth";
 
@@ -10,6 +10,13 @@ export const LoginView: React.FC<{
   const [token, setToken] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (window.matchMedia("(pointer: fine)").matches && window.innerWidth >= 768) {
+      inputRef.current?.focus();
+    }
+  }, []);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -50,7 +57,7 @@ export const LoginView: React.FC<{
 
   return (
     <div
-      className="flex min-h-full items-center justify-center p-4"
+      className="flex min-h-full items-center justify-center p-4 pt-[max(1rem,env(safe-area-inset-top))] pr-[max(1rem,env(safe-area-inset-right))] pb-[max(1rem,env(safe-area-inset-bottom))] pl-[max(1rem,env(safe-area-inset-left))]"
       style={{ background: "var(--bg-canvas)" }}
     >
       <div
@@ -80,8 +87,11 @@ export const LoginView: React.FC<{
           </div>
         </div>
 
-        <p className="mb-4 text-sm" style={{ color: "var(--text-secondary)" }}>
+        <p className="mb-2 text-sm" style={{ color: "var(--text-secondary)" }}>
           输入启动终端中显示的访问口令，或直接点击终端打印的一次性配对链接登录。
+        </p>
+        <p className="mb-4 text-xs" style={{ color: "var(--text-muted)" }}>
+          若在 iOS 主屏幕 PWA 打开，可直接输入终端打印的访问 token 登录。
         </p>
 
         <form onSubmit={(e) => void submit(e)} className="space-y-3">
@@ -100,9 +110,9 @@ export const LoginView: React.FC<{
                 style={{ color: "var(--text-muted)" }}
               />
               <input
+                ref={inputRef}
                 id="praxis-token"
                 type="password"
-                autoFocus
                 autoComplete="current-password"
                 value={token}
                 onChange={(e) => setToken(e.target.value)}
@@ -132,7 +142,7 @@ export const LoginView: React.FC<{
           <button
             type="submit"
             disabled={busy || !token.trim()}
-            className="flex w-full items-center justify-center gap-2 rounded-md px-4 py-2 text-sm font-medium disabled:opacity-50"
+            className="flex min-h-10 w-full items-center justify-center gap-2 rounded-md px-4 py-2 text-sm font-medium disabled:opacity-50"
             style={{
               background: "var(--accent)",
               color: "var(--text-inverse)",

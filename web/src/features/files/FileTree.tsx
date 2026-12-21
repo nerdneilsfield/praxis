@@ -398,7 +398,7 @@ export const FileTree: React.FC<FileTreeProps> = ({
                     else onSelectFile(node.path);
                   }}
                   title={node.path}
-                  className="group relative flex w-full items-center gap-1 rounded px-1.5 py-1 text-left text-[11px] hover:bg-[var(--bg-hover)]"
+                  className="group relative flex w-full items-center gap-1 rounded px-1.5 py-2 text-left text-[11px] hover:bg-[var(--bg-hover)] sm:py-1"
                   style={{
                     paddingLeft: `${depth * 13 + 6}px`,
                     background: isActive ? "var(--bg-active)" : "transparent",

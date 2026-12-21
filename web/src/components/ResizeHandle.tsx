@@ -22,6 +22,13 @@ export const ResizeHandle: React.FC<{
     e.preventDefault();
     cleanupRef.current?.();
     draggingRef.current = true;
+    const target = e.currentTarget;
+    const pointerId = e.pointerId;
+    try {
+      target.setPointerCapture(pointerId);
+    } catch {
+      // ignore
+    }
     const startX = e.clientX;
     const startWidth = width;
     document.body.style.cursor = "col-resize";
@@ -38,6 +45,13 @@ export const ResizeHandle: React.FC<{
       draggingRef.current = false;
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
+      try {
+        if (target.hasPointerCapture(pointerId)) {
+          target.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // ignore
+      }
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", cleanup);
       window.removeEventListener("pointercancel", cleanup);
@@ -73,9 +87,10 @@ export const ResizeHandle: React.FC<{
           onResize(Math.max(min, Math.min(max, side === "left" ? width + 20 : width - 20)));
         }
       }}
-      className="group relative hidden w-1 shrink-0 cursor-col-resize select-none md:block"
+      className="group relative z-10 hidden w-1.5 shrink-0 cursor-col-resize select-none touch-none md:block"
       style={{ background: "transparent" }}
     >
+      <div className="absolute inset-y-0 -inset-x-1.5" aria-hidden="true" />
       <div
         className="absolute inset-y-0 left-0 w-px transition-colors group-hover:w-[2px] group-hover:bg-[var(--accent)]"
         style={{ background: "var(--border-subtle)" }}

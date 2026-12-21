@@ -91,6 +91,19 @@ export const PALETTE_MODE_MAP: Record<JapanesePaletteId, ThemeMode> = {
   kintsugi: "dark",
 };
 
+export const PALETTE_THEME_COLOR: Record<JapanesePaletteId, string> = {
+  kinari: "#fbfaf5",
+  seiji: "#f3f6f4",
+  rikyu: "#f5f1e8",
+  sumi: "#131519",
+  kachi: "#0d121c",
+  kintsugi: "#11100f",
+};
+
+function isMobileViewport(): boolean {
+  return typeof window !== "undefined" && window.innerWidth < 768;
+}
+
 export interface TimelineDetailConfig {
   preset: DetailPresetId;
   showThinking: boolean;
@@ -711,15 +724,19 @@ export const useAppStore = create<AppStore>((set, get) => ({
   remoteHost: null,
   allowDaemonStop: false,
 
-  sidebarOpen: loadBoolPref(
-    "praxis-sidebar-open",
-    typeof window === "undefined" ? true : window.innerWidth >= 960,
-  ),
+  sidebarOpen: isMobileViewport()
+    ? false
+    : loadBoolPref(
+        "praxis-sidebar-open",
+        typeof window === "undefined" ? true : window.innerWidth >= 960,
+      ),
   sidebarWidth: loadNumberPref("praxis-sidebar-width", 272, 210, 440),
-  rightDrawerOpen: loadBoolPref(
-    "praxis-right-open",
-    typeof window === "undefined" ? true : window.innerWidth >= 1320,
-  ),
+  rightDrawerOpen: isMobileViewport()
+    ? false
+    : loadBoolPref(
+        "praxis-right-open",
+        typeof window === "undefined" ? true : window.innerWidth >= 1320,
+      ),
   rightDrawerWidth: loadNumberPref("praxis-right-width", 420, 320, 760),
   rightDrawerTab: "overview",
   terminalDockOpen: loadBoolPref("praxis-terminal-dock-open", false),
@@ -764,6 +781,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
     if (typeof document !== "undefined") {
       document.documentElement.dataset.theme = theme;
       document.documentElement.dataset.palette = palette;
+      const metaTheme = document.querySelector('meta[name="theme-color"]');
+      if (metaTheme) {
+        metaTheme.setAttribute("content", PALETTE_THEME_COLOR[palette]);
+      }
     }
     try {
       localStorage.setItem("praxis-theme", theme);
@@ -851,7 +872,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
     } catch {
       // ignore
     }
-    set({ sidebarOpen });
+    if (sidebarOpen && isMobileViewport()) {
+      set({ sidebarOpen: true, rightDrawerOpen: false });
+    } else {
+      set({ sidebarOpen });
+    }
   },
   setSidebarWidth: (sidebarWidth) => {
     try {
@@ -867,7 +892,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
     } catch {
       // ignore
     }
-    set({ rightDrawerOpen });
+    if (rightDrawerOpen && isMobileViewport()) {
+      set({ rightDrawerOpen: true, sidebarOpen: false });
+    } else {
+      set({ rightDrawerOpen });
+    }
   },
   setRightDrawerWidth: (rightDrawerWidth) => {
     try {
@@ -884,7 +913,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
     } catch {
       // ignore
     }
-    set({ rightDrawerOpen: true, rightDrawerTab });
+    if (isMobileViewport()) {
+      set({ rightDrawerOpen: true, rightDrawerTab, sidebarOpen: false });
+    } else {
+      set({ rightDrawerOpen: true, rightDrawerTab });
+    }
   },
   setTerminalDockOpen: (terminalDockOpen) => {
     try {

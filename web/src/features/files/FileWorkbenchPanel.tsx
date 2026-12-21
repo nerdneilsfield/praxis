@@ -34,6 +34,7 @@ import {
   ShieldCheck,
   Table2,
   Volume2,
+  WrapText,
   X,
   ZoomIn,
   ZoomOut,
@@ -243,7 +244,12 @@ export const FileWorkbenchPanel: React.FC<{
   const [treeFilter, setTreeFilter] = useState("");
   const [revealFolder, setRevealFolder] = useState<{ path: string; nonce: number } | null>(null);
   const [showBrowser, setShowBrowser] = useState(!cached?.activePath);
-  const [treePinned, setTreePinned] = useState(true);
+  const [treePinned, setTreePinned] = useState(() =>
+    typeof window !== "undefined" && window.innerWidth < 768 ? !cached?.activePath : true,
+  );
+  const [lineWrap, setLineWrap] = useState(
+    () => typeof window !== "undefined" && window.innerWidth < 768,
+  );
   const [tabs, setTabs] = useState<OpenFileTab[]>(() => cached?.tabs ?? []);
   const [activePath, setActivePath] = useState<string | null>(() => cached?.activePath ?? null);
   const [loading, setLoading] = useState(false);
@@ -282,7 +288,7 @@ export const FileWorkbenchPanel: React.FC<{
   // Close Handoff menu on click-outside and Escape
   useEffect(() => {
     if (!handoffMenuOpen) return;
-    const onDown = (e: MouseEvent) => {
+    const onDown = (e: PointerEvent) => {
       if (handoffMenuRef.current && !handoffMenuRef.current.contains(e.target as Node)) {
         setHandoffMenuOpen(false);
       }
@@ -290,10 +296,10 @@ export const FileWorkbenchPanel: React.FC<{
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") setHandoffMenuOpen(false);
     };
-    document.addEventListener("mousedown", onDown);
+    document.addEventListener("pointerdown", onDown);
     document.addEventListener("keydown", onKey);
     return () => {
-      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("pointerdown", onDown);
       document.removeEventListener("keydown", onKey);
     };
   }, [handoffMenuOpen]);
@@ -462,6 +468,9 @@ export const FileWorkbenchPanel: React.FC<{
       });
       setActivePath(relPath);
       setShowBrowser(false);
+      if (typeof window !== "undefined" && window.innerWidth < 768) {
+        setTreePinned(false);
+      }
     } catch (err) {
       pushToast("error", `读取文件失败: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -585,6 +594,9 @@ export const FileWorkbenchPanel: React.FC<{
     if (existing && !existing.isBinary && existing.content !== existing.savedContent) {
       setActivePath(relPath);
       setShowBrowser(false);
+      if (typeof window !== "undefined" && window.innerWidth < 768) {
+        setTreePinned(false);
+      }
       if (requestedMode || line) {
         setTabs((prev) =>
           prev.map((t) =>
@@ -874,8 +886,12 @@ export const FileWorkbenchPanel: React.FC<{
 
   const cmTheme = useMemo(() => praxisCodeMirrorTheme(theme === "dark"), [theme]);
   const cmExtensions = useMemo(
-    () => [search(), ...langExtensions(activeTab?.path ?? "")],
-    [activeTab?.path],
+    () => [
+      search(),
+      ...(lineWrap ? [EditorView.lineWrapping] : []),
+      ...langExtensions(activeTab?.path ?? ""),
+    ],
+    [activeTab?.path, lineWrap],
   );
 
   // In-file search matches (computed against visible editor text)
@@ -1005,14 +1021,14 @@ export const FileWorkbenchPanel: React.FC<{
     if (!findOpen || !isCodeEditorVisible) return null;
     return (
       <div
-        className="praxis-animate-in absolute right-2 top-2 z-20 flex items-center gap-1 rounded-md border px-2 py-1 text-xs"
+        className="praxis-animate-in absolute left-2 right-2 top-2 z-20 flex items-center gap-1 rounded-md border px-2 py-1 text-xs sm:left-auto"
         style={{
           background: "var(--bg-surface)",
           borderColor: "var(--border-strong)",
           boxShadow: "var(--shadow-popover)",
         }}
       >
-        <Search size={12} style={{ color: "var(--text-muted)" }} />
+        <Search size={12} className="shrink-0" style={{ color: "var(--text-muted)" }} />
         <input
           ref={findInputRef}
           autoFocus
@@ -1029,7 +1045,7 @@ export const FileWorkbenchPanel: React.FC<{
             }
           }}
           placeholder="页内查找..."
-          className="mono w-40 bg-transparent px-1 py-0.5 text-xs outline-none"
+          className="mono min-w-0 flex-1 bg-transparent px-1 py-0.5 text-xs outline-none sm:w-40 sm:flex-none"
           style={{ color: "var(--text-primary)" }}
         />
         <button
@@ -1165,6 +1181,9 @@ export const FileWorkbenchPanel: React.FC<{
                   onClick={() => {
                     setActivePath(t.path);
                     setShowBrowser(false);
+                    if (typeof window !== "undefined" && window.innerWidth < 768) {
+                      setTreePinned(false);
+                    }
                   }}
                   className="mono flex min-w-0 items-center gap-1 truncate text-[11px]"
                   title={t.path}
@@ -1180,10 +1199,10 @@ export const FileWorkbenchPanel: React.FC<{
                 <button
                   type="button"
                   onClick={() => closeFileTab(t.path)}
-                  className="rounded p-0.5 opacity-60 hover:bg-[var(--bg-hover)] hover:opacity-100"
+                  className="inline-flex min-h-7 min-w-7 items-center justify-center rounded p-1.5 opacity-60 hover:bg-[var(--bg-hover)] hover:opacity-100 [@media(hover:none)]:opacity-85 sm:min-h-0 sm:min-w-0 sm:p-0.5"
                   aria-label={`关闭 ${shortName}`}
                 >
-                  <X size={10} />
+                  <X size={11} />
                 </button>
               </div>
             );
@@ -1248,10 +1267,10 @@ export const FileWorkbenchPanel: React.FC<{
       )}
 
       {/* Body wrapper: side-by-side persistent file tree in fullScreen mode */}
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
         {fullScreen && treePinned && (
           <div
-            className="flex w-64 shrink-0 flex-col border-r p-2.5"
+            className="absolute inset-0 z-20 flex flex-col border-r p-2.5 md:static md:w-64 md:shrink-0"
             style={{ borderColor: "var(--border-subtle)", background: "var(--bg-surface)" }}
           >
             <FileTree
@@ -1286,7 +1305,7 @@ export const FileWorkbenchPanel: React.FC<{
           />
         </div>
       ) : activeTab ? (
-        <div className="flex min-h-0 flex-1 flex-col">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           {/* Active file toolbar */}
           <div
             className="flex flex-wrap items-center justify-between gap-1.5 border-b px-2.5 py-1.5"
@@ -1461,31 +1480,48 @@ export const FileWorkbenchPanel: React.FC<{
               )}
 
               {isCodeEditorVisible && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setFindOpen((prev) => {
-                      const next = !prev;
-                      if (next) {
-                        requestAnimationFrame(() => {
-                          findInputRef.current?.focus();
-                          findInputRef.current?.select();
-                        });
-                      }
-                      return next;
-                    });
-                  }}
-                  className="rounded border p-1 hover:bg-[var(--bg-hover)]"
-                  style={{
-                    borderColor: findOpen ? "var(--accent)" : "var(--border-subtle)",
-                    background: findOpen ? "var(--accent-soft)" : "transparent",
-                    color: findOpen ? "var(--accent)" : "var(--text-secondary)",
-                  }}
-                  title="页内查找 (Cmd/Ctrl+F)"
-                  aria-label="页内查找"
-                >
-                  <Search size={11} />
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setLineWrap((v) => !v)}
+                    className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
+                    style={{
+                      borderColor: lineWrap ? "var(--accent)" : "var(--border-subtle)",
+                      background: lineWrap ? "var(--accent-soft)" : "transparent",
+                      color: lineWrap ? "var(--accent)" : "var(--text-secondary)",
+                    }}
+                    title={lineWrap ? "关闭自动换行" : "开启自动换行"}
+                    aria-label={lineWrap ? "关闭自动换行" : "开启自动换行"}
+                  >
+                    <WrapText size={11} />
+                    <span>换行</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFindOpen((prev) => {
+                        const next = !prev;
+                        if (next) {
+                          requestAnimationFrame(() => {
+                            findInputRef.current?.focus();
+                            findInputRef.current?.select();
+                          });
+                        }
+                        return next;
+                      });
+                    }}
+                    className="rounded border p-1 hover:bg-[var(--bg-hover)]"
+                    style={{
+                      borderColor: findOpen ? "var(--accent)" : "var(--border-subtle)",
+                      background: findOpen ? "var(--accent-soft)" : "transparent",
+                      color: findOpen ? "var(--accent)" : "var(--text-secondary)",
+                    }}
+                    title="页内查找 (Cmd/Ctrl+F)"
+                    aria-label="页内查找"
+                  >
+                    <Search size={11} />
+                  </button>
+                </>
               )}
 
               {/* 6-Target File Handoff dropdown */}
@@ -1503,7 +1539,7 @@ export const FileWorkbenchPanel: React.FC<{
                 </button>
                 {handoffMenuOpen && (
                   <div
-                    className="praxis-animate-in absolute right-0 top-full z-30 mt-1 w-52 rounded-md border p-1 text-xs"
+                    className="praxis-animate-in fixed inset-x-3 top-24 z-30 mt-1 w-auto rounded-md border p-1 text-xs sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:w-52"
                     style={{
                       background: "var(--bg-surface)",
                       borderColor: "var(--border-strong)",
@@ -1764,7 +1800,13 @@ export const FileWorkbenchPanel: React.FC<{
           )}
 
           {/* Main File Body */}
-          <div className="min-h-0 flex-1 overflow-auto p-2.5">
+          <div
+            className={`min-h-0 flex-1 p-2.5 ${
+              activeTab.mode === "preview" && isHtmlPath(activeTab.path)
+                ? "overflow-hidden"
+                : "overflow-auto"
+            }`}
+          >
             {loading ? (
               <div className="p-4 text-center" style={{ color: "var(--text-muted)" }}>
                 读取中...
@@ -1807,28 +1849,48 @@ export const FileWorkbenchPanel: React.FC<{
                 </div>
               </div>
             ) : isPdfPath(activeTab.path) ? (
-              <div className="flex h-full min-h-[420px] flex-col gap-2">
-                <div className="flex items-center justify-between text-[11px]" style={{ color: "var(--text-muted)" }}>
+              <div className="flex h-full flex-col gap-2 md:min-h-[420px]">
+                <div
+                  className="flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                  style={{ color: "var(--text-muted)" }}
+                >
                   <span>PDF 文档预览</span>
                   <a
                     href={rawWorkspaceFileUrl(workspace, activeTab.path)}
                     target="_blank"
                     rel="noreferrer"
-                    className="underline"
+                    className="hidden underline md:inline"
                     style={{ color: "var(--accent)" }}
                   >
                     在新标签页打开原始 PDF
+                  </a>
+                </div>
+                <div
+                  className="flex flex-col items-center justify-center gap-3 rounded-lg border p-6 text-center md:hidden"
+                  style={{ borderColor: "var(--border-subtle)", background: "var(--bg-surface)" }}
+                >
+                  <div className="mono break-all text-xs" style={{ color: "var(--text-secondary)" }}>
+                    {activeTab.path}
+                  </div>
+                  <a
+                    href={rawWorkspaceFileUrl(workspace, activeTab.path)}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1.5 rounded-md px-3.5 py-2 text-xs font-medium"
+                    style={{ background: "var(--accent)", color: "var(--text-inverse)" }}
+                  >
+                    在新标签页打开 PDF
                   </a>
                 </div>
                 {mediaBlobUrl ? (
                   <iframe
                     title={activeTab.path}
                     src={mediaBlobUrl}
-                    className="min-h-0 w-full flex-1 rounded border"
+                    className="hidden min-h-0 w-full flex-1 rounded border md:block"
                     style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
                   />
                 ) : (
-                  <div className="p-6 text-center" style={{ color: "var(--text-muted)" }}>
+                  <div className="hidden p-6 text-center md:block" style={{ color: "var(--text-muted)" }}>
                     无法解析 PDF 预览数据，请使用上方链接打开原始文件。
                   </div>
                 )}
@@ -1877,7 +1939,7 @@ export const FileWorkbenchPanel: React.FC<{
                 </div>
               </div>
             ) : activeTab.mode === "preview" && isHtmlPath(activeTab.path) ? (
-              <div className="flex h-full min-h-[360px] flex-col gap-2">
+              <div className="flex h-full min-h-0 flex-col gap-2">
                 <div
                   className="flex flex-wrap items-center justify-between gap-2 rounded border px-2.5 py-1.5 text-[11px]"
                   style={{
@@ -2024,7 +2086,10 @@ export const FileWorkbenchPanel: React.FC<{
           </div>
         </div>
       ) : (
-        <div className="praxis-studio-canvas flex flex-1 flex-col items-center justify-center p-6 text-center" style={{ color: "var(--text-muted)" }}>
+        <div
+          className="praxis-studio-canvas flex min-w-0 flex-1 flex-col items-center justify-center p-6 text-center"
+          style={{ color: "var(--text-muted)" }}
+        >
           <FolderOpen size={28} className="mb-2 opacity-60" style={{ color: "var(--accent)" }} />
           <div className="text-sm font-medium" style={{ color: "var(--text-primary)" }}>
             文件工作台 · File Studio

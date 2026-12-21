@@ -809,7 +809,9 @@ const ExecCard: React.FC<{
         <div className="flex shrink-0 items-center opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
           {item.command && <CopyBtn text={item.command} title="复制命令" />}
           {(fullOutput ?? item.output) && (
-            <CopyBtn text={fullOutput ?? item.output ?? ""} title="复制输出" label="输出" />
+            <span className={showDetails ? "inline-flex" : "hidden sm:inline-flex"}>
+              <CopyBtn text={fullOutput ?? item.output ?? ""} title="复制输出" label="输出" />
+            </span>
           )}
         </div>
       </div>
@@ -1083,22 +1085,22 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
           className="praxis-timeline-card group rounded-md border-l-2 bg-[var(--bg-surface)] px-3.5 py-2.5"
         >
           <div className="mb-1 flex items-center justify-between gap-2 text-xs">
-            <div className="flex items-center gap-2">
-              <span className="font-semibold" style={{ color: "var(--user-bar)" }}>
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              <span className="truncate font-semibold" style={{ color: "var(--user-bar)" }}>
                 你{item.origin ? ` · ${item.origin}` : ""}
               </span>
               {shortTime && (
                 <time
                   dateTime={item.at}
                   title={fullTime}
-                  className="tabular text-[11px]"
+                  className="tabular shrink-0 text-[11px]"
                   style={{ color: "var(--text-muted)" }}
                 >
                   {shortTime}
                 </time>
               )}
             </div>
-            <div className="flex items-center gap-0.5">
+            <div className="flex shrink-0 items-center gap-0.5">
               <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
                 <CopyBtn text={item.text} title="复制提问" />
                 <button
@@ -1184,22 +1186,22 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
           className="praxis-timeline-card group border-l-2 py-1 pl-3.5"
         >
           <div className="mb-1 flex items-center justify-between gap-2 text-xs">
-            <div className="flex items-center gap-2">
-              <span className="font-semibold" style={{ color: "var(--assistant-bar)" }}>
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              <span className="truncate font-semibold" style={{ color: "var(--assistant-bar)" }}>
                 Praxis
               </span>
               {shortTime && (
                 <time
                   dateTime={item.at}
                   title={fullTime}
-                  className="tabular text-[11px]"
+                  className="tabular shrink-0 text-[11px]"
                   style={{ color: "var(--text-muted)" }}
                 >
                   {shortTime}
                 </time>
               )}
             </div>
-            <div className="flex items-center gap-0.5">
+            <div className="flex shrink-0 items-center gap-0.5">
               <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
                 {item.text && <CopyBtn text={item.text} title="复制 Markdown 回复" label="复制" />}
                 {item.turnId && (
@@ -1244,7 +1246,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
               <summary className="cursor-pointer select-none">
                 思考 · {item.reasoning!.length} 字
               </summary>
-              <div className="mt-1.5 whitespace-pre-wrap leading-relaxed">{item.reasoning}</div>
+              <div className="mt-1.5 whitespace-pre-wrap break-words leading-relaxed">{item.reasoning}</div>
             </details>
           )}
           {item.text && (
@@ -1532,7 +1534,7 @@ const StreamingTurnTail: React.FC<{
           </span>
         )}
         {progress?.command && (
-          <span className="mono max-w-md truncate" style={{ color: "var(--text-muted)" }}>
+          <span className="mono min-w-0 max-w-full truncate" style={{ color: "var(--text-muted)" }}>
             {progress.command.split("\n")[0]}
           </span>
         )}
@@ -1594,7 +1596,7 @@ const StreamingTurnTail: React.FC<{
           <summary className="cursor-pointer select-none">
             实时思考 · {deferredStreamReasoning.length} 字
           </summary>
-          <div className="mt-1.5 whitespace-pre-wrap leading-relaxed">
+          <div className="mt-1.5 whitespace-pre-wrap break-words leading-relaxed">
             {deferredStreamReasoning}
           </div>
         </details>
@@ -1796,9 +1798,17 @@ export const Timeline: React.FC<TimelineProps> = ({
     [],
   );
 
+  const updateShowNavTools = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const next = el.scrollHeight > el.clientHeight + 240;
+    setShowNavTools((prev) => (prev === next ? prev : next));
+  }, []);
+
   // Coalesce content resize auto-scroll into a single rAF per frame to avoid layout thrashing.
   useEffect(() => {
     const contentEl = contentRef.current;
+    const scrollEl = scrollRef.current;
     if (!contentEl || typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(() => {
       if (pinnedToBottomRef.current) {
@@ -1806,10 +1816,12 @@ export const Timeline: React.FC<TimelineProps> = ({
       } else if (scrollRef.current) {
         prevScrollHeightRef.current = scrollRef.current.scrollHeight;
       }
+      updateShowNavTools();
     });
     ro.observe(contentEl);
+    if (scrollEl) ro.observe(scrollEl);
     return () => ro.disconnect();
-  }, [scheduleStickToBottom]);
+  }, [scheduleStickToBottom, updateShowNavTools]);
 
   const firstEventSeq = events.length > 0 ? events[0].seq : null;
   const lastEventSeq = events.length > 0 ? events[events.length - 1].seq : null;
@@ -1837,6 +1849,7 @@ export const Timeline: React.FC<TimelineProps> = ({
 
     prevFirstSeqRef.current = firstEventSeq;
     prevLastSeqRef.current = lastEventSeq;
+    updateShowNavTools();
   }, [
     items.length,
     firstEventSeq,
@@ -1844,7 +1857,18 @@ export const Timeline: React.FC<TimelineProps> = ({
     sessionId,
     bumpUnreadNew,
     scheduleStickToBottom,
+    updateShowNavTools,
   ]);
+
+  // Listen to header search trigger event from App.tsx
+  useEffect(() => {
+    const onOpenSearch = () => {
+      setSearchOpen(true);
+      setSearchFocusTrigger((n) => n + 1);
+    };
+    window.addEventListener("praxis:open-timeline-search", onOpenSearch);
+    return () => window.removeEventListener("praxis:open-timeline-search", onOpenSearch);
+  }, []);
 
   // Cmd/Ctrl+F opens in-conversation search when in chat view and not inside CodeMirror or another search input.
   useEffect(() => {
@@ -1963,7 +1987,7 @@ export const Timeline: React.FC<TimelineProps> = ({
     } else if (userInteractingRef.current || scrolledUp) {
       unpinBottom();
     }
-    setShowNavTools(el.scrollHeight > el.clientHeight + 240);
+    updateShowNavTools();
   };
 
   const scrollToBottom = () => {

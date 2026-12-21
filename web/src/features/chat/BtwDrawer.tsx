@@ -21,6 +21,9 @@ export const BtwDrawer: React.FC<{
 
   if (!btw.open) return null;
 
+  const isCoarse =
+    typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches;
+
   const forkToNewSession = async () => {
     const validTurns = btw.turns.filter((t) => t.question && t.answer);
     if (validTurns.length === 0) return;
@@ -45,19 +48,19 @@ export const BtwDrawer: React.FC<{
 
   return (
     <div
-      className="border-t px-4 py-3 sm:px-6"
+      className="flex max-h-[45dvh] flex-col border-t px-4 py-3 sm:px-6"
       style={{
         borderColor: "var(--accent-border)",
         background: "var(--bg-surface)",
       }}
     >
-      <div className="mx-auto max-w-4xl">
-        <div className="mb-2 flex items-center justify-between text-xs">
-          <div className="flex items-center gap-2">
-            <span className="font-semibold" style={{ color: "var(--accent)" }}>
+      <div className="mx-auto flex min-h-0 w-full max-w-4xl flex-1 flex-col">
+        <div className="mb-2 flex shrink-0 items-center justify-between gap-2 text-xs">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="shrink-0 font-semibold" style={{ color: "var(--accent)" }}>
               BTW 旁路对话
             </span>
-            <span style={{ color: "var(--text-muted)" }}>
+            <span className="hidden sm:inline" style={{ color: "var(--text-muted)" }}>
               继承当前上下文（不写入主历史、不阻塞主回合）
             </span>
           </div>
@@ -93,7 +96,7 @@ export const BtwDrawer: React.FC<{
           </div>
         </div>
 
-        <div className="mb-2 max-h-60 space-y-2 overflow-y-auto">
+        <div className="mb-2 min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain">
           {btw.turns.map((t, idx) => {
             const isLast = idx === btw.turns.length - 1;
             const body = isLast && btw.running ? btw.streamingAnswer : t.answer;
@@ -142,14 +145,15 @@ export const BtwDrawer: React.FC<{
           )}
         </div>
 
-        <div className="flex items-end gap-2">
+        <div className="flex shrink-0 items-end gap-2">
           <textarea
             ref={inputRef}
             rows={1}
+            enterKeyHint={isCoarse ? "enter" : "send"}
             value={btw.draft}
             onChange={(e) => setBtwDraft(sessionId, e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+              if (e.key === "Enter" && !e.shiftKey && !isCoarse && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 if (btw.draft.trim() && !btw.running) {
                   const q = btw.draft.trim();

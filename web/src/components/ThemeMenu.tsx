@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Bell, BellOff, Check, Moon, Palette, Sun } from "lucide-react";
+import { Bell, BellOff, Check, LogOut, Moon, Palette, Sun } from "lucide-react";
 import {
   JAPANESE_PALETTES,
   useAppStore,
@@ -7,7 +7,7 @@ import {
   type FontScale,
 } from "../stores/app";
 
-export const ThemeMenu: React.FC = () => {
+export const ThemeMenu: React.FC<{ onLogout?: () => Promise<void> | void }> = ({ onLogout }) => {
   const palette = useAppStore((s) => s.palette);
   const theme = useAppStore((s) => s.theme);
   const density = useAppStore((s) => s.density);
@@ -21,20 +21,24 @@ export const ThemeMenu: React.FC = () => {
   const pushToast = useAppStore((s) => s.pushToast);
 
   const [open, setOpen] = useState(false);
+  const [confirmLogout, setConfirmLogout] = useState(false);
   const ref = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
+    if (!open) {
+      setConfirmLogout(false);
+      return;
+    }
+    const onDown = (e: PointerEvent) => {
       if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") setOpen(false);
     };
-    document.addEventListener("mousedown", onDown);
+    document.addEventListener("pointerdown", onDown);
     document.addEventListener("keydown", onKey);
     return () => {
-      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("pointerdown", onDown);
       document.removeEventListener("keydown", onKey);
     };
   }, [open]);
@@ -81,19 +85,20 @@ export const ThemeMenu: React.FC = () => {
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="inline-flex h-7 items-center gap-1.5 rounded border px-2 text-xs hover:bg-[var(--bg-hover)]"
+        className="inline-flex h-9 min-w-9 items-center justify-center gap-1.5 rounded border px-1.5 text-xs hover:bg-[var(--bg-hover)] sm:h-7 sm:min-w-0 sm:px-2"
         style={{
           borderColor: open ? "var(--signal)" : "var(--border-subtle)",
           color: "var(--text-secondary)",
         }}
         title={`日本传统色主题 · 当前：${currentMeta.name}`}
         aria-label="外观与日本配色"
+        aria-expanded={open}
       >
         <span className="inline-flex items-center gap-0.5">
           {currentMeta.swatches.map((hex, i) => (
             <span
               key={i}
-              className="inline-block h-2.5 w-2.5 rounded-full border"
+              className="inline-block h-2 w-2 rounded-full border sm:h-2.5 sm:w-2.5"
               style={{ background: hex, borderColor: "var(--border-strong)" }}
             />
           ))}
@@ -103,7 +108,7 @@ export const ThemeMenu: React.FC = () => {
 
       {open && (
         <div
-          className="praxis-animate-in absolute right-0 top-full z-40 mt-1.5 w-80 rounded-lg border p-3 text-xs"
+          className="praxis-animate-in fixed inset-x-3 top-[calc(3rem+env(safe-area-inset-top))] z-40 mt-1.5 max-h-[calc(100dvh-64px-env(safe-area-inset-top))] w-auto overflow-y-auto overscroll-contain rounded-lg border p-3 text-xs sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:max-h-[calc(100dvh-64px)] sm:w-80"
           style={{
             background: "var(--bg-surface)",
             borderColor: "var(--border-strong)",
@@ -246,6 +251,35 @@ export const ThemeMenu: React.FC = () => {
               {notificationsEnabled ? "已开启" : "开启"}
             </button>
           </div>
+
+          {onLogout && (
+            <div
+              className="mt-2.5 flex items-center justify-between border-t pt-2.5 sm:hidden"
+              style={{ borderColor: "var(--border-subtle)" }}
+            >
+              <span style={{ color: "var(--text-secondary)" }}>会话认证</span>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!confirmLogout) {
+                    setConfirmLogout(true);
+                    return;
+                  }
+                  setOpen(false);
+                  void onLogout();
+                }}
+                className="inline-flex min-h-8 items-center gap-1 rounded border px-2.5 py-1 text-[11px] font-medium"
+                style={{
+                  borderColor: confirmLogout ? "var(--danger)" : "var(--border-default)",
+                  background: confirmLogout ? "var(--danger-soft)" : "transparent",
+                  color: confirmLogout ? "var(--danger)" : "var(--text-secondary)",
+                }}
+              >
+                <LogOut size={11} />
+                <span>{confirmLogout ? "确认退出登录" : "退出登录"}</span>
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>

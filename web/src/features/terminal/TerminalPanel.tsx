@@ -5,6 +5,7 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import "@xterm/xterm/css/xterm.css";
 import {
   Eraser,
+  Keyboard,
   Maximize2,
   Minimize2,
   Plus,
@@ -13,6 +14,10 @@ import {
   Terminal as TerminalIcon,
   X,
 } from "lucide-react";
+import TerminalKeybar, {
+  applyTerminalModifiers,
+  type ModifierState,
+} from "./TerminalKeybar";
 import { rpc, type ActiveSubscription } from "../../rpc/client";
 import {
   useAppStore,
@@ -160,10 +165,40 @@ function readCssVar(styles: CSSStyleDeclaration, name: string, fallback: string)
   return v || fallback;
 }
 
-function fontSizeForScale(scale: FontScale): number {
-  if (scale === "sm") return 12;
-  if (scale === "lg") return 14;
-  return 13;
+function fontSizeForScale(scale: FontScale, compactMobile = false): number {
+  const base = scale === "sm" ? 12 : scale === "lg" ? 14 : 13;
+  return compactMobile ? base - 2 : base;
+}
+
+function isCoarseOrNarrowViewport(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  return (
+    window.matchMedia("(pointer: coarse)").matches ||
+    window.matchMedia("(max-width: 767.98px)").matches
+  );
+}
+
+function isNarrowMobileViewport(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  return window.matchMedia("(max-width: 639.98px)").matches;
+}
+
+function extractRecentTerminalOutput(term: XTerm, maxLines = 30): string {
+  const buf = term.buffer.active;
+  const lines: string[] = [];
+  for (let y = buf.length - 1; y >= 0 && lines.length < maxLines; y -= 1) {
+    const line = buf.getLine(y);
+    if (!line) continue;
+    const text = line.translateToString(true);
+    if (text.trim().length === 0) continue;
+    lines.push(text);
+  }
+  lines.reverse();
+  return lines.join("\n");
 }
 
 function resolveMonoFontFamily(): string {
@@ -324,6 +359,14 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
   const [spawning, setSpawning] = useState(false);
   const [hasSelection, setHasSelection] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [autoShowKeybar, setAutoShowKeybar] = useState<boolean>(isCoarseOrNarrowViewport);
+  const [keybarOverride, setKeybarOverride] = useState<boolean | null>(null);
+  const [isNarrowPhone, setIsNarrowPhone] = useState<boolean>(isNarrowMobileViewport);
+  const [keyboardInset, setKeyboardInset] = useState(0);
+  const [ctrlState, setCtrlState] = useState<ModifierState>("off");
+  const [altState, setAltState] = useState<ModifierState>("off");
+
+  const showKeybar = keybarOverride ?? autoShowKeybar;
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<XTerm | null>(null);
@@ -333,6 +376,20 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
   const lastCmdByTerminalRef = useRef<Record<string, TerminalLastCommand>>({});
   const replayingRef = useRef(false);
   const refreshTerminalsRef = useRef<(allowAutoSpawn?: boolean) => Promise<void>>(async () => {});
+  const ctrlStateRef = useRef<ModifierState>("off");
+  const altStateRef = useRef<ModifierState>("off");
+  const writeToPtyRef = useRef<((data: string) => void) | null>(null);
+  const fitAndScheduleResizeRef = useRef<((immediate?: boolean) => void) | null>(null);
+
+  const updateCtrlState = useCallback((next: ModifierState) => {
+    ctrlStateRef.current = next;
+    setCtrlState(next);
+  }, []);
+
+  const updateAltState = useCallback((next: ModifierState) => {
+    altStateRef.current = next;
+    setAltState(next);
+  }, []);
 
   const activeTerminal = useMemo(
     () => terminals.find((t) => t.terminal_id === activeTerminalId) ?? null,
@@ -463,7 +520,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
       cursorBlink: true,
       cursorStyle: "bar",
       fontFamily: resolveMonoFontFamily(),
-      fontSize: fontSizeForScale(st.fontScale),
+      fontSize: fontSizeForScale(st.fontScale, isNarrowMobileViewport()),
       lineHeight: 1.28,
       scrollback: 5000,
       theme: buildTerminalTheme(st.palette, st.theme),
@@ -514,6 +571,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
         sendResize(term.cols, term.rows);
       }, 80);
     };
+    fitAndScheduleResizeRef.current = fitAndScheduleResize;
 
     // Initial fit on next animation frame so container layout is settled
     const rafId = requestAnimationFrame(() => {
@@ -600,7 +658,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
       useAppStore.getState().pushToast("error", `终端写入失败: ${msg}`);
     };
 
-    const dataDisposable = term.onData((data) => {
+    const enqueueWrite = (data: string) => {
       if (disposed || !data) return;
       if (useAppStore.getState().connectionState !== "connected") return;
       const bytes = utf8Encoder.encode(data);
@@ -622,6 +680,25 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
           }
         }
       });
+    };
+    writeToPtyRef.current = enqueueWrite;
+
+    const dataDisposable = term.onData((data) => {
+      if (disposed || !data) return;
+      const { out, consumeCtrl, consumeAlt } = applyTerminalModifiers(
+        data,
+        ctrlStateRef.current,
+        altStateRef.current,
+      );
+      if (consumeCtrl) {
+        ctrlStateRef.current = "off";
+        setCtrlState("off");
+      }
+      if (consumeAlt) {
+        altStateRef.current = "off";
+        setAltState("off");
+      }
+      enqueueWrite(out);
     });
 
     return () => {
@@ -633,6 +710,10 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
       osc133Disposable.dispose();
       dataDisposable.dispose();
       replayingRef.current = false;
+      if (writeToPtyRef.current === enqueueWrite) writeToPtyRef.current = null;
+      if (fitAndScheduleResizeRef.current === fitAndScheduleResize) {
+        fitAndScheduleResizeRef.current = null;
+      }
       term.dispose();
       if (termRef.current === term) termRef.current = null;
       if (fitAddonRef.current === fitAddon) fitAddonRef.current = null;
@@ -716,31 +797,85 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     };
   }, [activeTerminalId, connectionState]);
 
+  // Track responsive viewport & pointer coarse state for keybar visibility and font size
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const coarseMq = window.matchMedia("(pointer: coarse)");
+    const narrowKeybarMq = window.matchMedia("(max-width: 767.98px)");
+    const narrowPhoneMq = window.matchMedia("(max-width: 639.98px)");
+
+    const syncMedia = () => {
+      setAutoShowKeybar(coarseMq.matches || narrowKeybarMq.matches);
+      setIsNarrowPhone(narrowPhoneMq.matches);
+    };
+    syncMedia();
+
+    coarseMq.addEventListener("change", syncMedia);
+    narrowKeybarMq.addEventListener("change", syncMedia);
+    narrowPhoneMq.addEventListener("change", syncMedia);
+    return () => {
+      coarseMq.removeEventListener("change", syncMedia);
+      narrowKeybarMq.removeEventListener("change", syncMedia);
+      narrowPhoneMq.removeEventListener("change", syncMedia);
+    };
+  }, []);
+
+  // Sync visualViewport height when mobile soft keyboard opens/closes
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.visualViewport) return;
+    const vv = window.visualViewport;
+    const update = () => {
+      const next = Math.max(
+        0,
+        Math.round(window.innerHeight - vv.height - vv.offsetTop),
+      );
+      setKeyboardInset((prev) => (prev === next ? prev : next));
+      fitAndScheduleResizeRef.current?.(true);
+    };
+    update();
+    vv.addEventListener("resize", update);
+    vv.addEventListener("scroll", update);
+    return () => {
+      vv.removeEventListener("resize", update);
+      vv.removeEventListener("scroll", update);
+    };
+  }, []);
+
+  // Re-fit terminal after keyboard inset or keybar layout changes settle
+  useEffect(() => {
+    const id = requestAnimationFrame(() => {
+      fitAndScheduleResizeRef.current?.(true);
+    });
+    return () => cancelAnimationFrame(id);
+  }, [keyboardInset, showKeybar]);
+
   // Live theme & font-scale sync without recreating PTY session
   useEffect(() => {
     const term = termRef.current;
     if (!term) return;
     term.options.theme = buildTerminalTheme(palette, theme);
-    term.options.fontSize = fontSizeForScale(fontScale);
-    try {
-      fitAddonRef.current?.fit();
-    } catch {
-      // ignore if hidden
-    }
-  }, [palette, theme, fontScale]);
+    term.options.fontSize = fontSizeForScale(fontScale, isNarrowPhone);
+    fitAndScheduleResizeRef.current?.(false);
+  }, [palette, theme, fontScale, isNarrowPhone]);
 
-  const quoteSelectionToChat = useCallback(() => {
+  const quoteOutputToChat = useCallback(() => {
     const term = termRef.current;
-    if (!term || !term.hasSelection()) return;
+    if (!term || !activeTerminalId) return;
     if (!sessionId) {
       pushToast("warn", "请先选择一个对话会话");
       return;
     }
-    const raw = term.getSelection().replace(/\s+$/, "");
-    if (!raw.trim()) return;
-    const lastCmd = activeTerminalId
-      ? lastCmdByTerminalRef.current[activeTerminalId]
-      : undefined;
+    const selecting = term.hasSelection();
+    const raw = selecting
+      ? term.getSelection().replace(/\s+$/, "")
+      : extractRecentTerminalOutput(term, 30);
+    if (!raw.trim()) {
+      pushToast("warn", "终端暂无可引用的输出内容");
+      return;
+    }
+    const lastCmd = lastCmdByTerminalRef.current[activeTerminalId];
     const meta = formatTerminalCommandMeta(lastCmd);
     const body = meta ? `${meta}\n${raw}` : raw;
     const snippet = `\`\`\`terminal\n${body}\n\`\`\``;
@@ -748,7 +883,10 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     const prevText = store.drafts[sessionId]?.text ?? "";
     const nextText = prevText.trim().length > 0 ? `${prevText}\n${snippet}` : snippet;
     store.setDraftText(sessionId, nextText);
-    pushToast("ok", "已引用终端选中内容到对话输入框");
+    pushToast(
+      "ok",
+      selecting ? "已引用终端选中内容到对话输入框" : "已引用最近终端输出到对话输入框",
+    );
   }, [sessionId, activeTerminalId, pushToast]);
 
   const handleClear = useCallback(() => {
@@ -760,11 +898,17 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     <section
       aria-label="集成终端"
       className="flex h-full min-h-0 w-full flex-col overflow-hidden"
-      style={{ background: "var(--bg-code)" }}
+      style={{
+        background: "var(--bg-code)",
+        paddingBottom:
+          keyboardInset > 0
+            ? `${keyboardInset}px`
+            : "env(safe-area-inset-bottom, 0px)",
+      }}
     >
       {/* Architectural Hairline Terminal Tab Bar */}
       <div
-        className="flex h-9 shrink-0 items-center justify-between gap-2 border-b px-2 text-xs"
+        className="flex h-10 sm:h-9 shrink-0 items-center justify-between gap-2 border-b px-2 text-xs"
         style={{
           background: "var(--bg-surface)",
           borderColor: "var(--border-subtle)",
@@ -803,7 +947,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
                     e.stopPropagation();
                     void closeTerminal(t.terminal_id);
                   }}
-                  className="rounded p-0.5 opacity-60 hover:bg-[var(--bg-hover)] hover:opacity-100"
+                  className="inline-flex h-8 w-8 sm:h-4 sm:w-4 items-center justify-center rounded opacity-60 hover:bg-[var(--bg-hover)] hover:opacity-100"
                   title="关闭此终端"
                   aria-label="关闭终端"
                 >
@@ -817,7 +961,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
             type="button"
             disabled={spawning || (!workspace && !sessionId)}
             onClick={() => void createTerminal()}
-            className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40"
+            className="inline-flex h-8 min-w-8 sm:h-6 sm:min-w-0 shrink-0 items-center justify-center gap-1 rounded-md px-2 sm:px-1.5 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40"
             style={{ color: "var(--accent)" }}
             title="新建终端标签"
             aria-label="新建终端"
@@ -852,9 +996,9 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
 
           <button
             type="button"
-            disabled={!hasSelection || !sessionId}
-            onClick={quoteSelectionToChat}
-            className="inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-40"
+            disabled={!activeTerminal || !sessionId}
+            onClick={quoteOutputToChat}
+            className="inline-flex h-8 min-w-8 sm:h-6 sm:min-w-0 items-center justify-center gap-1 rounded-md border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-40"
             style={{
               borderColor: hasSelection && sessionId ? "var(--signal-border)" : "var(--border-subtle)",
               background: hasSelection && sessionId ? "var(--signal-soft)" : "transparent",
@@ -863,49 +1007,69 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
             title={
               !sessionId
                 ? "请先选择一个对话会话"
-                : hasSelection
-                  ? "将终端选中文本插入对话草稿"
-                  : "先在终端中拖选输出内容"
+                : !activeTerminal
+                  ? "当前没有激活终端"
+                  : hasSelection
+                    ? "将终端选中文本插入对话草稿"
+                    : "引用最近终端输出（最多 30 行）到对话草稿"
             }
+            aria-label={hasSelection ? "引用选中到对话" : "引用最近输出"}
           >
-            <Quote size={11} />
-            <span className="hidden sm:inline">引用选中到对话</span>
+            <Quote size={12} />
+            <span className="hidden sm:inline">
+              {hasSelection ? "引用选中到对话" : "引用最近输出"}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setKeybarOverride((prev) => !(prev ?? autoShowKeybar))}
+            className="inline-flex h-8 w-8 sm:h-6 sm:w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
+            style={{
+              background: showKeybar ? "var(--accent-soft)" : "transparent",
+              color: showKeybar ? "var(--accent)" : "var(--text-secondary)",
+            }}
+            title={showKeybar ? "隐藏终端快捷键栏" : "显示终端快捷键栏"}
+            aria-label={showKeybar ? "隐藏终端快捷键栏" : "显示终端快捷键栏"}
+            aria-pressed={showKeybar}
+          >
+            <Keyboard size={13} />
           </button>
 
           <button
             type="button"
             disabled={!activeTerminal}
             onClick={handleClear}
-            className="inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)] disabled:opacity-35"
+            className="inline-flex h-8 w-8 sm:h-6 sm:w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)] disabled:opacity-35"
             style={{ color: "var(--text-secondary)" }}
             title="清屏"
             aria-label="清屏"
           >
-            <Eraser size={12} />
+            <Eraser size={13} />
           </button>
 
           <button
             type="button"
             disabled={loading}
             onClick={() => void refreshTerminals(false)}
-            className="inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)] disabled:opacity-35"
+            className="inline-flex h-8 w-8 sm:h-6 sm:w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)] disabled:opacity-35"
             style={{ color: "var(--text-secondary)" }}
             title="刷新终端列表"
             aria-label="刷新终端列表"
           >
-            <RefreshCw size={12} className={loading ? "animate-spin" : ""} />
+            <RefreshCw size={13} className={loading ? "animate-spin" : ""} />
           </button>
 
           {onToggleFullScreen && (
             <button
               type="button"
               onClick={onToggleFullScreen}
-              className="inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
+              className="inline-flex h-8 w-8 sm:h-6 sm:w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
               style={{ color: "var(--text-secondary)" }}
               title={fullScreen ? "切换到底部停靠终端" : "展开全屏终端"}
               aria-label={fullScreen ? "切换到底部停靠终端" : "展开全屏终端"}
             >
-              {fullScreen ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+              {fullScreen ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
             </button>
           )}
 
@@ -913,12 +1077,12 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
             <button
               type="button"
               onClick={onCloseDock}
-              className="inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
+              className="inline-flex h-8 w-8 sm:h-6 sm:w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
               style={{ color: "var(--text-secondary)" }}
               title="收起底部终端 (Ctrl+` / ⌘J)"
               aria-label="收起底部终端"
             >
-              <X size={13} />
+              <X size={14} />
             </button>
           )}
         </div>
@@ -980,6 +1144,18 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
           </div>
         )}
       </div>
+
+      {/* Termius-style Mobile Terminal Keybar */}
+      {activeTerminal && showKeybar && (
+        <TerminalKeybar
+          ctrlState={ctrlState}
+          altState={altState}
+          onCtrlStateChange={updateCtrlState}
+          onAltStateChange={updateAltState}
+          onSendData={(data) => writeToPtyRef.current?.(data)}
+          onRestoreFocus={() => termRef.current?.focus()}
+        />
+      )}
     </section>
   );
 };

@@ -84,7 +84,7 @@ const SessionPreviewPane: React.FC<{
 
   return (
     <div
-      className="flex min-h-0 flex-col rounded-md border"
+      className="flex min-h-[280px] flex-col rounded-md border lg:min-h-0"
       style={{ borderColor: "var(--border-default)", background: "var(--bg-surface)" }}
     >
       <div
@@ -279,7 +279,7 @@ export const BoardView: React.FC = () => {
         className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-xs"
         style={{ borderColor: "var(--border-subtle)", background: "var(--bg-surface)" }}
       >
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => setViewMode("chat")}
@@ -294,7 +294,7 @@ export const BoardView: React.FC = () => {
             共 {sessions.length} 个 · 分格 {compared.length}/4 · 合计 ${totalCost.toFixed(3)}
           </span>
         </div>
-        <div className="relative w-64">
+        <div className="relative w-full sm:w-64">
           <Search
             size={13}
             className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2"
@@ -310,10 +310,10 @@ export const BoardView: React.FC = () => {
         </div>
       </div>
 
-      <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-hidden p-3 lg:grid-cols-[320px_minmax(0,1fr)]">
+      <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3 lg:grid lg:grid-cols-[320px_minmax(0,1fr)] lg:overflow-hidden">
         {/* Session selection list */}
         <div
-          className="overflow-y-auto rounded-md border p-2"
+          className="max-h-[38dvh] shrink-0 overflow-y-auto rounded-md border p-2 lg:max-h-none"
           style={{ borderColor: "var(--border-subtle)", background: "var(--bg-surface)" }}
         >
           <div className="mb-1.5 flex items-center justify-between px-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
@@ -368,121 +368,125 @@ export const BoardView: React.FC = () => {
                     paddingLeft: `${8 + Math.min(3, s.depth) * 12}px`,
                     background: checked ? "var(--bg-active)" : "transparent",
                   }}
-                  className="group flex items-center gap-1.5 rounded px-2 py-1.5 text-xs hover:bg-[var(--bg-hover)]"
+                  className="group rounded px-2 py-1.5 text-xs hover:bg-[var(--bg-hover)]"
                 >
-                  <input
-                    type="checkbox"
-                    checked={checked}
-                    onChange={() => toggleSelect(s.session_id)}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => toggleSelect(s.session_id)}
-                    className="min-w-0 flex-1 text-left"
-                  >
-                    <div className="flex items-center gap-1">
-                      {pinned && <Pin size={10} style={{ color: "var(--signal)" }} className="shrink-0" />}
-                      <span className="truncate font-medium">
-                        {s.name || s.title || s.session_id.slice(0, 8)}
-                      </span>
-                      {waiting && (
-                        <span
-                          className="inline-flex items-center gap-0.5 rounded px-1 text-[10px]"
-                          style={{ background: "var(--warn-soft)", color: "var(--warn)" }}
-                        >
-                          <AlertTriangle size={9} />
-                          审批
-                        </span>
-                      )}
-                    </div>
-                    <div className="tabular flex flex-wrap items-center gap-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
-                      <span>
-                        {s.state} · Q{s.pending}
-                        {s.own_cost_usd ? ` · $${s.own_cost_usd.toFixed(3)}` : ""}
-                      </span>
-                      {tags.map((t) => (
-                        <span
-                          key={t}
-                          className="rounded px-1 text-[10px]"
-                          style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-                        >
-                          #{t}
-                        </span>
-                      ))}
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => togglePinnedSession(s.session_id)}
-                    className="rounded p-1 opacity-0 hover:bg-[var(--bg-elevated)] group-hover:opacity-100"
-                    style={{ color: pinned ? "var(--signal)" : "var(--text-muted)" }}
-                    title={pinned ? "取消置顶" : "置顶会话"}
-                  >
-                    <Pin size={11} />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (editingTagsId === s.session_id) {
-                        setEditingTagsId(null);
-                      } else {
-                        setEditingTagsId(s.session_id);
-                        setEditingTagsText(tags.join(", "));
-                      }
-                    }}
-                    className="rounded p-1 opacity-0 hover:bg-[var(--bg-elevated)] group-hover:opacity-100 [@media(hover:none)]:opacity-100"
-                    title="编辑标签"
-                  >
-                    <Tag size={11} />
-                  </button>
-                  {editingTagsId === s.session_id && (
+                  <div className="flex items-center gap-1.5">
                     <input
-                      autoFocus
-                      value={editingTagsText}
-                      onChange={(e) => setEditingTagsText(e.target.value)}
-                      onBlur={() => {
-                        setSessionTagsFor(s.session_id, editingTagsText.split(","));
-                        setEditingTagsId(null);
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                          setSessionTagsFor(s.session_id, editingTagsText.split(","));
-                          setEditingTagsId(null);
-                        } else if (e.key === "Escape") {
-                          setEditingTagsId(null);
-                        }
-                      }}
-                      placeholder="逗号分隔标签"
-                      className="w-28 rounded border px-1.5 py-0.5 text-[11px] outline-none"
-                      style={{
-                        borderColor: "var(--accent)",
-                        background: "var(--bg-canvas)",
-                        color: "var(--text-primary)",
-                      }}
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleSelect(s.session_id)}
                     />
-                  )}
-                  {waiting && (
+                    <button
+                      type="button"
+                      onClick={() => toggleSelect(s.session_id)}
+                      className="min-w-0 flex-1 text-left"
+                    >
+                      <div className="flex items-center gap-1">
+                        {pinned && <Pin size={10} style={{ color: "var(--signal)" }} className="shrink-0" />}
+                        <span className="truncate font-medium">
+                          {s.name || s.title || s.session_id.slice(0, 8)}
+                        </span>
+                        {waiting && (
+                          <span
+                            className="inline-flex items-center gap-0.5 rounded px-1 text-[10px]"
+                            style={{ background: "var(--warn-soft)", color: "var(--warn)" }}
+                          >
+                            <AlertTriangle size={9} />
+                            审批
+                          </span>
+                        )}
+                      </div>
+                      <div className="tabular flex flex-wrap items-center gap-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                        <span>
+                          {s.state} · Q{s.pending}
+                          {s.own_cost_usd ? ` · $${s.own_cost_usd.toFixed(3)}` : ""}
+                        </span>
+                        {tags.map((t) => (
+                          <span
+                            key={t}
+                            className="rounded px-1 text-[10px]"
+                            style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                          >
+                            #{t}
+                          </span>
+                        ))}
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => togglePinnedSession(s.session_id)}
+                      className="rounded p-1 opacity-0 hover:bg-[var(--bg-elevated)] group-hover:opacity-100 [@media(hover:none)]:opacity-100"
+                      style={{ color: pinned ? "var(--signal)" : "var(--text-muted)" }}
+                      title={pinned ? "取消置顶" : "置顶会话"}
+                    >
+                      <Pin size={11} />
+                    </button>
                     <button
                       type="button"
                       onClick={() => {
-                        selectSession(s.session_id);
-                        openRightTab("decisions");
+                        if (editingTagsId === s.session_id) {
+                          setEditingTagsId(null);
+                        } else {
+                          setEditingTagsId(s.session_id);
+                          setEditingTagsText(tags.join(", "));
+                        }
                       }}
-                      className="rounded p-1 hover:bg-[var(--warn-soft)]"
-                      style={{ color: "var(--warn)" }}
-                      title="处理此会话审批"
+                      className="rounded p-1 opacity-0 hover:bg-[var(--bg-elevated)] group-hover:opacity-100 [@media(hover:none)]:opacity-100"
+                      title="编辑标签"
                     >
-                      <AlertTriangle size={12} />
+                      <Tag size={11} />
                     </button>
+                    {waiting && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          selectSession(s.session_id);
+                          openRightTab("decisions");
+                        }}
+                        className="rounded p-1 hover:bg-[var(--warn-soft)]"
+                        style={{ color: "var(--warn)" }}
+                        title="处理此会话审批"
+                      >
+                        <AlertTriangle size={12} />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => selectSession(s.session_id)}
+                      className="rounded p-1 hover:bg-[var(--bg-elevated)]"
+                      title="进入此会话"
+                    >
+                      <ExternalLink size={12} />
+                    </button>
+                  </div>
+                  {editingTagsId === s.session_id && (
+                    <div className="mt-1.5 pl-5">
+                      <input
+                        autoFocus
+                        value={editingTagsText}
+                        onChange={(e) => setEditingTagsText(e.target.value)}
+                        onBlur={() => {
+                          setSessionTagsFor(s.session_id, editingTagsText.split(","));
+                          setEditingTagsId(null);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                            setSessionTagsFor(s.session_id, editingTagsText.split(","));
+                            setEditingTagsId(null);
+                          } else if (e.key === "Escape") {
+                            setEditingTagsId(null);
+                          }
+                        }}
+                        placeholder="逗号分隔标签"
+                        className="w-full rounded border px-1.5 py-1 text-[11px] outline-none"
+                        style={{
+                          borderColor: "var(--accent)",
+                          background: "var(--bg-canvas)",
+                          color: "var(--text-primary)",
+                        }}
+                      />
+                    </div>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => selectSession(s.session_id)}
-                    className="rounded p-1 hover:bg-[var(--bg-elevated)]"
-                    title="进入此会话"
-                  >
-                    <ExternalLink size={12} />
-                  </button>
                 </div>
               );
             })}

@@ -147,7 +147,7 @@ const DecisionCard: React.FC<{ item: PendingDecisionItem }> = ({ item }) => {
           {item.paths.map((p) => (
             <span
               key={p}
-              className="mono rounded border px-1.5 py-0.5 text-[11px]"
+              className="mono max-w-full break-all rounded border px-1.5 py-0.5 text-[11px]"
               style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
             >
               {p}
@@ -344,7 +344,7 @@ const DecisionCard: React.FC<{ item: PendingDecisionItem }> = ({ item }) => {
           type="button"
           disabled={submitting}
           onClick={() => void submitAnswer(true)}
-          className="inline-flex items-center gap-1 rounded-md px-3 py-1.5 text-xs font-medium disabled:opacity-50"
+          className="inline-flex min-h-9 items-center gap-1 rounded-md px-3 py-1.5 text-xs font-medium disabled:opacity-50 sm:min-h-0"
           style={{ background: "var(--ok)", color: "var(--text-inverse)" }}
         >
           <Check size={13} />
@@ -354,7 +354,7 @@ const DecisionCard: React.FC<{ item: PendingDecisionItem }> = ({ item }) => {
           type="button"
           disabled={submitting}
           onClick={() => void submitAnswer(false, false)}
-          className="inline-flex items-center gap-1 rounded-md border px-3 py-1.5 text-xs font-medium hover:bg-[var(--danger-soft)] disabled:opacity-50"
+          className="inline-flex min-h-9 items-center gap-1 rounded-md border px-3 py-1.5 text-xs font-medium hover:bg-[var(--danger-soft)] disabled:opacity-50 sm:min-h-0"
           style={{ borderColor: "var(--danger)", color: "var(--danger)" }}
         >
           <X size={13} />
@@ -365,7 +365,7 @@ const DecisionCard: React.FC<{ item: PendingDecisionItem }> = ({ item }) => {
             type="button"
             disabled={submitting}
             onClick={() => void submitAnswer(false, true)}
-            className="rounded-md border px-2.5 py-1.5 text-xs hover:bg-[var(--bg-hover)] disabled:opacity-50"
+            className="min-h-9 rounded-md border px-2.5 py-1.5 text-xs hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:min-h-0"
             style={{ borderColor: "var(--border-default)", color: "var(--text-secondary)" }}
           >
             拒绝并取消回合

@@ -11,6 +11,7 @@ const JsonNode: React.FC<{
   filter: string;
 }> = ({ name, path, value, depth, filter }) => {
   const [open, setOpen] = useState(depth < 2);
+  const [expandedVal, setExpandedVal] = useState(false);
   const [copied, setCopied] = useState(false);
 
   const isArray = Array.isArray(value);
@@ -41,17 +42,28 @@ const JsonNode: React.FC<{
             : "var(--text-muted)";
     return (
       <div
-        className="group mono flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+        className={`group mono flex gap-1.5 rounded px-1.5 py-1.5 text-[11px] hover:bg-[var(--bg-hover)] sm:py-0.5 ${
+          expandedVal ? "items-start" : "items-center"
+        }`}
         style={{ paddingLeft: `${depth * 14 + 6}px` }}
       >
-        <span style={{ color: "var(--accent)" }}>{name}:</span>
-        <span className="truncate" style={{ color }}>
+        <span className="shrink-0" style={{ color: "var(--accent)" }}>{name}:</span>
+        <span
+          onClick={() => setExpandedVal((v) => !v)}
+          className={
+            expandedVal
+              ? "min-w-0 flex-1 cursor-pointer whitespace-pre-wrap break-all"
+              : "min-w-0 cursor-pointer truncate"
+          }
+          style={{ color }}
+          title={expandedVal ? "点击收起折行" : "点击展开完整值"}
+        >
           {str}
         </span>
         <button
           type="button"
           onClick={(e) => void copyPath(e)}
-          className="ml-auto rounded p-0.5 opacity-0 hover:bg-[var(--bg-elevated)] group-hover:opacity-100"
+          className="ml-auto shrink-0 rounded p-1 opacity-0 hover:bg-[var(--bg-elevated)] group-hover:opacity-100 [@media(hover:none)]:opacity-75 sm:p-0.5"
           title={`复制路径 ${path}`}
         >
           {copied ? <Check size={10} style={{ color: "var(--ok)" }} /> : <Copy size={10} />}
@@ -70,7 +82,7 @@ const JsonNode: React.FC<{
   return (
     <div>
       <div
-        className="group mono flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+        className="group mono flex cursor-pointer items-center gap-1 rounded px-1.5 py-1.5 text-[11px] hover:bg-[var(--bg-hover)] sm:py-0.5"
         style={{ paddingLeft: `${depth * 14 + 4}px` }}
         onClick={() => setOpen((o) => !o)}
       >
@@ -84,7 +96,7 @@ const JsonNode: React.FC<{
         <button
           type="button"
           onClick={(e) => void copyPath(e)}
-          className="ml-auto rounded p-0.5 opacity-0 hover:bg-[var(--bg-elevated)] group-hover:opacity-100"
+          className="ml-auto shrink-0 rounded p-1 opacity-0 hover:bg-[var(--bg-elevated)] group-hover:opacity-100 [@media(hover:none)]:opacity-75 sm:p-0.5"
           title={`复制路径 ${path}`}
         >
           {copied ? <Check size={10} style={{ color: "var(--ok)" }} /> : <Copy size={10} />}

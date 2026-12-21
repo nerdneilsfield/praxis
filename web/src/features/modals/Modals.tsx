@@ -177,12 +177,12 @@ const ModalShell: React.FC<{
   children: React.ReactNode;
 }> = ({ title, onClose, wide, children }) => (
   <div
-    className="fixed inset-0 z-40 flex items-start justify-center p-4 pt-12 sm:p-6 sm:pt-14"
+    className="fixed inset-0 z-40 flex items-start justify-center p-3 pt-3 sm:p-6 sm:pt-14"
     style={{ background: "rgba(10, 12, 16, 0.62)", backdropFilter: "blur(4px)" }}
     onClick={onClose}
   >
     <div
-      className={`praxis-animate-in flex max-h-[82vh] w-full flex-col overflow-hidden rounded-xl border ${wide ? "max-w-4xl" : "max-w-xl"}`}
+      className={`praxis-animate-in flex max-h-[85dvh] w-full flex-col overflow-hidden rounded-xl border ${wide ? "max-w-4xl" : "max-w-xl"}`}
       style={{
         background: "var(--bg-surface)",
         borderColor: "var(--border-strong)",
@@ -416,12 +416,12 @@ export const Modals: React.FC<{
     const sessions = sessionsData?.sessions ?? [];
     return (
       <div
-        className="fixed inset-0 z-40 flex items-start justify-center p-4 pt-16"
+        className="fixed inset-0 z-40 flex items-start justify-center p-3 pt-3 sm:p-4 sm:pt-16"
         style={{ background: "rgba(10, 12, 16, 0.62)", backdropFilter: "blur(4px)" }}
         onClick={close}
       >
         <div
-          className="praxis-animate-in w-full max-w-2xl overflow-hidden rounded-xl border"
+          className="praxis-animate-in flex max-h-[85dvh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border"
           style={{
             background: "var(--bg-surface)",
             borderColor: "var(--border-strong)",
@@ -429,25 +429,34 @@ export const Modals: React.FC<{
           }}
           onClick={(e) => e.stopPropagation()}
         >
-          <Cmdk label="Praxis 命令面板">
+          <Cmdk label="Praxis 命令面板" className="flex min-h-0 flex-1 flex-col overflow-hidden">
             <div
-              className="flex items-center gap-2 border-b px-3.5 py-2.5"
+              className="flex shrink-0 items-center gap-2 border-b px-3.5 py-2.5"
               style={{ borderColor: "var(--border-subtle)" }}
             >
-              <Command size={15} style={{ color: "var(--signal)" }} />
+              <Command size={15} className="shrink-0" style={{ color: "var(--signal)" }} />
               <Cmdk.Input
                 autoFocus
                 placeholder="输入命令、会话名、和色主题或详细层次..."
-                className="w-full border-0 bg-transparent text-sm outline-none"
+                className="min-w-0 flex-1 border-0 bg-transparent text-base outline-none sm:text-sm"
               />
               <kbd
-                className="mono rounded border px-1.5 py-0.5 text-[10px]"
+                className="mono hidden rounded border px-1.5 py-0.5 text-[10px] sm:inline-block"
                 style={{ borderColor: "var(--border-default)", color: "var(--text-muted)" }}
               >
                 ESC
               </kbd>
+              <button
+                type="button"
+                onClick={close}
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded hover:bg-[var(--bg-hover)] sm:hidden"
+                style={{ color: "var(--text-muted)" }}
+                aria-label="关闭命令面板"
+              >
+                <X size={16} />
+              </button>
             </div>
-            <Cmdk.List className="max-h-[60vh] overflow-y-auto p-2">
+            <Cmdk.List className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-2">
               <Cmdk.Empty>没有匹配项，试试输入 /help 或会话名</Cmdk.Empty>
 
               <Cmdk.Group heading="斜杠命令">
@@ -455,6 +464,7 @@ export const Modals: React.FC<{
                   <Cmdk.Item
                     key={c.name}
                     value={`${c.name} ${c.usage} ${c.desc}`}
+                    className="flex-col items-start gap-0.5 sm:flex-row sm:items-center sm:gap-2"
                     onSelect={() => {
                       close();
                       if (c.needsArg && activeSessionId) {
@@ -464,10 +474,10 @@ export const Modals: React.FC<{
                       }
                     }}
                   >
-                    <span className="mono font-medium" style={{ color: "var(--accent)" }}>
+                    <span className="mono max-w-full break-all font-medium" style={{ color: "var(--accent)" }}>
                       {c.usage}
                     </span>
-                    <span className="truncate text-right" style={{ color: "var(--text-secondary)" }}>
+                    <span className="w-full truncate text-left text-[11px] sm:w-auto sm:text-right sm:text-xs" style={{ color: "var(--text-secondary)" }}>
                       {c.desc}
                     </span>
                   </Cmdk.Item>
@@ -485,7 +495,7 @@ export const Modals: React.FC<{
                         close();
                       }}
                     >
-                      <span className="truncate font-medium">
+                      <span className="min-w-0 flex-1 truncate font-medium">
                         {s.name || s.title || s.session_id.slice(0, 8)}
                       </span>
                       <span className="mono shrink-0 text-[11px]" style={{ color: "var(--text-muted)" }}>
@@ -765,15 +775,15 @@ export const Modals: React.FC<{
                   }}
                   className="block w-full rounded p-2.5 text-left hover:bg-[var(--bg-hover)]"
                 >
-                  <div className="mb-1 flex items-center justify-between text-[11px]">
-                    <span className="font-semibold" style={{ color: "var(--accent)" }}>
+                  <div className="mb-1 flex items-center justify-between gap-2 text-[11px]">
+                    <span className="min-w-0 flex-1 truncate font-semibold" style={{ color: "var(--accent)" }}>
                       {hit.name || hit.session_id.slice(0, 8)} · {hit.kind}
                     </span>
-                    <span className="mono tabular" style={{ color: "var(--text-muted)" }}>
+                    <span className="mono tabular shrink-0 text-[10px] sm:text-[11px]" style={{ color: "var(--text-muted)" }}>
                       #{hit.seq} · {hit.at.slice(0, 19).replace("T", " ")}
                     </span>
                   </div>
-                  <div className="line-clamp-3 whitespace-pre-wrap leading-relaxed" style={{ color: "var(--text-primary)" }}>
+                  <div className="line-clamp-3 whitespace-pre-wrap break-words leading-relaxed" style={{ color: "var(--text-primary)" }}>
                     {renderHighlightedSnippet(hit.snippet, hit.match_ranges)}
                   </div>
                 </button>
@@ -828,8 +838,8 @@ export const Modals: React.FC<{
     return (
       <ModalShell title="新建外部 ACP Agent 会话" onClose={close}>
         <div className="space-y-2 p-3 text-xs">
-          <div style={{ color: "var(--text-secondary)" }}>
-            工作区: <span className="mono">{targetWs || "未指定"}</span>
+          <div className="break-all" style={{ color: "var(--text-secondary)" }}>
+            工作区: <span className="mono break-all">{targetWs || "未指定"}</span>
           </div>
           {profiles.length === 0 ? (
             <div className="rounded border p-4 text-center" style={{ borderColor: "var(--border-subtle)", color: "var(--text-muted)" }}>
@@ -842,19 +852,19 @@ export const Modals: React.FC<{
                 key={p.id}
                 type="button"
                 onClick={() => void createAcp(p.id)}
-                className="flex w-full items-center justify-between rounded-md border p-3 text-left hover:bg-[var(--bg-hover)]"
+                className="flex w-full items-center justify-between gap-2 rounded-md border p-3 text-left hover:bg-[var(--bg-hover)]"
                 style={{ borderColor: "var(--border-default)" }}
               >
-                <div className="flex items-center gap-2">
-                  <Bot size={16} style={{ color: "var(--accent)" }} />
-                  <div>
-                    <div className="font-semibold">{p.name || p.id}</div>
-                    <div className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
+                <div className="flex min-w-0 flex-1 items-center gap-2">
+                  <Bot size={16} className="shrink-0" style={{ color: "var(--accent)" }} />
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate font-semibold">{p.name || p.id}</div>
+                    <div className="mono truncate text-[11px]" style={{ color: "var(--text-muted)" }}>
                       {p.id} · {p.command}
                     </div>
                   </div>
                 </div>
-                <span className="rounded px-2 py-0.5 text-[11px]" style={{ background: "var(--accent-soft)", color: "var(--accent)" }}>
+                <span className="shrink-0 rounded px-2 py-0.5 text-[11px]" style={{ background: "var(--accent-soft)", color: "var(--accent)" }}>
                   启动
                 </span>
               </button>
@@ -1302,7 +1312,7 @@ export const Modals: React.FC<{
                 </div>
               ) : (
                 <pre
-                  className="mono max-h-[55vh] overflow-auto whitespace-pre-wrap rounded border p-3 text-[11px]"
+                  className="mono max-h-[55dvh] overflow-auto whitespace-pre-wrap rounded border p-3 text-[11px]"
                   style={{ background: "var(--bg-code)", borderColor: "var(--border-subtle)" }}
                 >
                   {JSON.stringify(doctorData, null, 2) ?? "运行诊断中..."}
@@ -1349,7 +1359,7 @@ export const Modals: React.FC<{
                 ))
               ) : (
                 <pre
-                  className="mono max-h-[55vh] overflow-auto whitespace-pre-wrap rounded border p-3 text-[11px]"
+                  className="mono max-h-[55dvh] overflow-auto whitespace-pre-wrap rounded border p-3 text-[11px]"
                   style={{ background: "var(--bg-code)", borderColor: "var(--border-subtle)" }}
                 >
                   {JSON.stringify(mcpData, null, 2) ?? "加载中..."}
@@ -1389,7 +1399,7 @@ export const Modals: React.FC<{
                 </div>
               ) : (
                 <pre
-                  className="mono max-h-[55vh] overflow-auto whitespace-pre-wrap rounded border p-3 text-[11px]"
+                  className="mono max-h-[55dvh] overflow-auto whitespace-pre-wrap rounded border p-3 text-[11px]"
                   style={{ background: "var(--bg-code)", borderColor: "var(--border-subtle)" }}
                 >
                   {JSON.stringify(skillsData, null, 2) ?? "加载中..."}
@@ -1400,7 +1410,7 @@ export const Modals: React.FC<{
 
           {statusTab === "config" && (
             <pre
-              className="mono m-0 max-h-[58vh] overflow-auto whitespace-pre-wrap rounded border p-3 text-[11px] leading-relaxed"
+              className="mono m-0 max-h-[58dvh] overflow-auto whitespace-pre-wrap rounded border p-3 text-[11px] leading-relaxed"
               style={{ background: "var(--bg-code)", borderColor: "var(--border-subtle)" }}
             >
               {JSON.stringify(configData, null, 2) ?? "加载配置中..."}
@@ -1821,7 +1831,7 @@ export const Modals: React.FC<{
                 </button>
               </div>
               <div
-                className="mono max-h-[54vh] overflow-auto rounded border p-2.5 text-[11px] leading-5"
+                className="mono max-h-[54dvh] overflow-auto rounded border p-2.5 text-[11px] leading-5"
                 style={{ background: "var(--bg-code)", borderColor: "var(--border-subtle)" }}
               >
                 {(logsData?.lines ?? []).length === 0 ? (
@@ -1893,13 +1903,17 @@ export const Modals: React.FC<{
             <Activity size={13} style={{ color: "var(--accent)" }} />
             <span>全部斜杠命令（与 TUI 对齐）</span>
           </div>
-          <div className="grid max-h-72 grid-cols-1 gap-x-4 gap-y-1 overflow-y-auto sm:grid-cols-2">
+          <div className="grid max-h-[45dvh] grid-cols-1 gap-x-4 gap-y-1 overflow-y-auto overscroll-contain sm:grid-cols-2">
             {SLASH_COMMANDS.map((c) => (
-              <div key={c.name} className="flex justify-between gap-2 border-b py-1" style={{ borderColor: "var(--border-subtle)" }}>
-                <span className="mono shrink-0" style={{ color: "var(--accent)" }}>
+              <div
+                key={c.name}
+                className="flex flex-col gap-0.5 border-b py-1.5 sm:flex-row sm:items-center sm:justify-between sm:gap-2 sm:py-1"
+                style={{ borderColor: "var(--border-subtle)" }}
+              >
+                <span className="mono break-all" style={{ color: "var(--accent)" }}>
                   {c.usage}
                 </span>
-                <span className="truncate text-right" style={{ color: "var(--text-secondary)" }}>
+                <span className="text-[11px] sm:truncate sm:text-right sm:text-xs" style={{ color: "var(--text-secondary)" }}>
                   {c.desc}
                 </span>
               </div>

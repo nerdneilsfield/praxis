@@ -15,7 +15,7 @@ export const DetailMenu: React.FC = () => {
 
   useEffect(() => {
     if (!open) return;
-    const onDown = (e: MouseEvent) => {
+    const onDown = (e: PointerEvent) => {
       if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
         setOpen(false);
       }
@@ -23,10 +23,10 @@ export const DetailMenu: React.FC = () => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") setOpen(false);
     };
-    document.addEventListener("mousedown", onDown);
+    document.addEventListener("pointerdown", onDown);
     document.addEventListener("keydown", onKey);
     return () => {
-      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("pointerdown", onDown);
       document.removeEventListener("keydown", onKey);
     };
   }, [open]);
@@ -41,21 +41,23 @@ export const DetailMenu: React.FC = () => {
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="inline-flex h-7 items-center gap-1 rounded border px-2 text-xs hover:bg-[var(--bg-hover)]"
+        className="inline-flex h-9 min-w-9 items-center justify-center gap-1 rounded border px-2 text-xs hover:bg-[var(--bg-hover)] sm:h-7 sm:min-w-0"
         style={{
           borderColor: open ? "var(--accent)" : "var(--border-subtle)",
           color: "var(--text-secondary)",
         }}
         title="调整时间线详细层次（Ctrl+O 快速切换）"
+        aria-label="显示详细层次"
+        aria-expanded={open}
       >
         <Eye size={13} />
-        <span>{currentLabel}</span>
-        <ChevronDown size={11} />
+        <span className="hidden sm:inline">{currentLabel}</span>
+        <ChevronDown size={11} className="hidden sm:inline" />
       </button>
 
       {open && (
         <div
-          className="absolute right-0 top-full z-40 mt-1.5 w-72 rounded-lg border p-2 text-xs"
+          className="fixed inset-x-3 top-[calc(3rem+env(safe-area-inset-top))] z-40 mt-1.5 max-h-[calc(100dvh-64px-env(safe-area-inset-top))] w-auto overflow-y-auto overscroll-contain rounded-lg border p-2 text-xs sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:max-h-[calc(100dvh-64px)] sm:w-72"
           style={{
             background: "var(--bg-surface)",
             borderColor: "var(--border-strong)",

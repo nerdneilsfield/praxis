@@ -169,7 +169,7 @@ const InlineDecisionItem: React.FC<{
           {item.paths.map((p) => (
             <span
               key={p}
-              className="mono rounded border px-1.5 py-0.5 text-[11px]"
+              className="mono max-w-full break-all rounded border px-1.5 py-0.5 text-[11px]"
               style={{
                 borderColor: "var(--border-subtle)",
                 background: "var(--bg-surface)",
@@ -385,12 +385,15 @@ const InlineDecisionItem: React.FC<{
         </div>
       )}
 
-      <div className="flex flex-wrap items-center gap-1.5">
+      <div
+        className="sticky bottom-0 -mx-3 -mb-2.5 mt-2 flex flex-wrap items-center gap-1.5 rounded-b-xl border-t px-3 py-2"
+        style={{ background: "var(--bg-elevated)", borderColor: "var(--border-subtle)" }}
+      >
         <button
           type="button"
           disabled={submitting}
           onClick={() => void submitAnswer(true)}
-          className="inline-flex h-7 items-center gap-1 rounded-md px-2.5 text-xs font-medium disabled:opacity-45"
+          className="inline-flex min-h-9 items-center gap-1 rounded-md px-3 text-xs font-medium disabled:opacity-45 sm:h-7 sm:min-h-0 sm:px-2.5"
           style={{ background: "var(--ok)", color: "var(--text-inverse)" }}
         >
           <Check size={12} />
@@ -400,7 +403,7 @@ const InlineDecisionItem: React.FC<{
           type="button"
           disabled={submitting}
           onClick={() => void submitAnswer(false, false)}
-          className="inline-flex h-7 items-center gap-1 rounded-md border px-2.5 text-xs font-medium hover:bg-[var(--danger-soft)] disabled:opacity-45"
+          className="inline-flex min-h-9 items-center gap-1 rounded-md border px-3 text-xs font-medium hover:bg-[var(--danger-soft)] disabled:opacity-45 sm:h-7 sm:min-h-0 sm:px-2.5"
           style={{ borderColor: "var(--danger)", color: "var(--danger)" }}
         >
           <X size={12} />
@@ -411,7 +414,7 @@ const InlineDecisionItem: React.FC<{
             type="button"
             disabled={submitting}
             onClick={() => void submitAnswer(false, true)}
-            className="inline-flex h-7 items-center rounded-md border px-2 text-xs hover:bg-[var(--bg-hover)] disabled:opacity-45"
+            className="inline-flex min-h-9 items-center rounded-md border px-2.5 text-xs hover:bg-[var(--bg-hover)] disabled:opacity-45 sm:h-7 sm:min-h-0 sm:px-2"
             style={{ borderColor: "var(--border-default)", color: "var(--text-secondary)" }}
           >
             拒绝并取消回合
@@ -493,7 +496,7 @@ export const InlineDecisionDock: React.FC<InlineDecisionDockProps> = ({
         )}
       </div>
 
-      <div className="space-y-2">
+      <div className="max-h-[40dvh] space-y-2 overflow-y-auto overscroll-contain">
         {visibleItems.map((item) => (
           <InlineDecisionItem
             key={item.decision_id}

@@ -75,7 +75,7 @@ export const ContextRing: React.FC<ContextRingProps> = ({
 
   useEffect(() => {
     if (!open) return;
-    const onMouseDown = (e: MouseEvent) => {
+    const onPointerDown = (e: PointerEvent) => {
       if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
         setOpen(false);
       }
@@ -87,10 +87,10 @@ export const ContextRing: React.FC<ContextRingProps> = ({
         setOpen(false);
       }
     };
-    document.addEventListener("mousedown", onMouseDown);
+    document.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("keydown", onKeyDown, true);
     return () => {
-      document.removeEventListener("mousedown", onMouseDown);
+      document.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown, true);
     };
   }, [open]);
@@ -158,7 +158,7 @@ export const ContextRing: React.FC<ContextRingProps> = ({
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="inline-flex h-6 items-center gap-1.5 rounded-full border px-2 text-[11px] hover:bg-[var(--bg-hover)]"
+        className="inline-flex min-h-8 items-center gap-1.5 rounded-full border px-2.5 text-[11px] hover:bg-[var(--bg-hover)] sm:h-6 sm:min-h-0 sm:px-2"
         style={{
           borderColor: open ? "var(--accent-border)" : "var(--border-subtle)",
           background: open ? "var(--accent-soft)" : "var(--bg-elevated)",
@@ -213,7 +213,7 @@ export const ContextRing: React.FC<ContextRingProps> = ({
 
       {open && (
         <div
-          className="praxis-animate-in absolute bottom-full left-0 z-40 mb-2 w-64 rounded-xl border p-3 text-xs"
+          className="praxis-animate-in fixed inset-x-3 bottom-20 z-40 mb-2 max-h-[45dvh] w-auto overflow-y-auto overscroll-contain rounded-xl border p-3 text-xs sm:absolute sm:inset-x-auto sm:bottom-full sm:left-0 sm:w-64"
           style={{
             background: "var(--bg-surface)",
             borderColor: "var(--border-default)",

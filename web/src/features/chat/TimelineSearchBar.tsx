@@ -49,7 +49,7 @@ export const TimelineSearchBar: React.FC<TimelineSearchBarProps> = ({
     <div
       role="search"
       aria-label="当前对话搜索"
-      className="glass-surface praxis-animate-in absolute right-4 top-3 z-30 flex w-[min(340px,calc(100%-2rem))] items-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs"
+      className="glass-surface praxis-animate-in sticky top-0 z-30 flex w-full shrink-0 items-center gap-1 border-b px-3 py-2 text-xs sm:absolute sm:right-4 sm:top-3 sm:w-[min(340px,calc(100%-2rem))] sm:rounded-xl sm:border sm:px-2.5 sm:py-1.5"
       style={{
         borderColor: "var(--border-default)",
         boxShadow: "var(--shadow-popover)",
@@ -74,7 +74,7 @@ export const TimelineSearchBar: React.FC<TimelineSearchBarProps> = ({
         }}
         placeholder="搜索当前对话..."
         aria-label="搜索当前对话"
-        className="min-w-0 flex-1 bg-transparent py-0.5 text-xs outline-none placeholder:text-[var(--text-muted)]"
+        className="min-w-0 flex-1 bg-transparent py-0.5 text-base outline-none placeholder:text-[var(--text-muted)] sm:text-xs"
       />
       {hasQuery && (
         <span
@@ -94,7 +94,7 @@ export const TimelineSearchBar: React.FC<TimelineSearchBarProps> = ({
         type="button"
         disabled={matchCount === 0}
         onClick={onPrev}
-        className="rounded p-1 hover:bg-[var(--bg-hover)] disabled:opacity-35"
+        className="inline-flex min-h-8 min-w-8 items-center justify-center rounded p-1 hover:bg-[var(--bg-hover)] disabled:opacity-35 sm:min-h-0 sm:min-w-0"
         style={{ color: "var(--text-secondary)" }}
         title="上一处匹配 (Shift+Enter)"
         aria-label="上一处匹配"
@@ -105,7 +105,7 @@ export const TimelineSearchBar: React.FC<TimelineSearchBarProps> = ({
         type="button"
         disabled={matchCount === 0}
         onClick={onNext}
-        className="rounded p-1 hover:bg-[var(--bg-hover)] disabled:opacity-35"
+        className="inline-flex min-h-8 min-w-8 items-center justify-center rounded p-1 hover:bg-[var(--bg-hover)] disabled:opacity-35 sm:min-h-0 sm:min-w-0"
         style={{ color: "var(--text-secondary)" }}
         title="下一处匹配 (Enter)"
         aria-label="下一处匹配"
@@ -115,7 +115,7 @@ export const TimelineSearchBar: React.FC<TimelineSearchBarProps> = ({
       <button
         type="button"
         onClick={onClose}
-        className="rounded p-1 hover:bg-[var(--bg-hover)]"
+        className="inline-flex min-h-8 min-w-8 items-center justify-center rounded p-1 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:min-w-0"
         style={{ color: "var(--text-muted)" }}
         title="关闭搜索 (Esc)"
         aria-label="关闭搜索"

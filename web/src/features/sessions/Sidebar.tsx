@@ -57,6 +57,13 @@ export const Sidebar: React.FC = () => {
   const [worktreeOpen, setWorktreeOpen] = useState(false);
   const [worktreeBranch, setWorktreeBranch] = useState("");
   const newMenuRef = useRef<HTMLDivElement | null>(null);
+  const worktreeInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!worktreeOpen) return;
+    if (typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches) return;
+    requestAnimationFrame(() => worktreeInputRef.current?.focus());
+  }, [worktreeOpen]);
 
   useEffect(() => {
     if (!newMenuOpen) return;
@@ -285,7 +292,7 @@ export const Sidebar: React.FC = () => {
                 e.stopPropagation();
                 setExpandedParents((m) => ({ ...m, [s.session_id]: !expanded }));
               }}
-              className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
+              className="inline-flex min-h-8 min-w-8 items-center justify-center rounded p-1 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:min-w-0 sm:p-0.5"
               aria-label="展开子会话"
             >
               {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
@@ -391,13 +398,23 @@ export const Sidebar: React.FC = () => {
             )}
             {cost && (
               <span
-                className="tabular hidden text-[10px] group-hover:hidden sm:inline"
+                className={`tabular text-[10px] ${
+                  isActive
+                    ? "hidden"
+                    : "hidden group-hover:hidden [@media(hover:none)]:hidden sm:inline"
+                }`}
                 style={{ color: "var(--text-muted)" }}
               >
                 {cost}
               </span>
             )}
-            <div className="hidden items-center gap-0.5 group-hover:flex group-focus-within:flex">
+            <div
+              className={`${
+                isActive
+                  ? "flex"
+                  : "hidden group-hover:flex group-focus-within:flex [@media(hover:none)]:flex"
+              } items-center gap-0.5`}
+            >
               {s.last_seq > 0 && (
                 <button
                   type="button"
@@ -405,7 +422,7 @@ export const Sidebar: React.FC = () => {
                     e.stopPropagation();
                     void forkSession(s.session_id);
                   }}
-                  className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
+                  className="inline-flex min-h-7 min-w-7 items-center justify-center rounded p-1 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:min-w-0 sm:p-0.5"
                   title="从该会话分叉新会话"
                   aria-label="从该会话分叉新会话"
                 >
@@ -419,7 +436,7 @@ export const Sidebar: React.FC = () => {
                   setRenamingId(s.session_id);
                   setRenameText(s.name || "");
                 }}
-                className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
+                className="inline-flex min-h-7 min-w-7 items-center justify-center rounded p-1 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:min-w-0 sm:p-0.5"
                 title="重命名"
                 aria-label="重命名会话"
               >
@@ -432,7 +449,7 @@ export const Sidebar: React.FC = () => {
                     e.stopPropagation();
                     void discardSession(s.session_id);
                   }}
-                  className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
+                  className="inline-flex min-h-7 min-w-7 items-center justify-center rounded p-1 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:min-w-0 sm:p-0.5"
                   title="清理空会话"
                   aria-label="清理空会话"
                 >
@@ -482,7 +499,7 @@ export const Sidebar: React.FC = () => {
           {/* Split New-Session Button + Worktree / ACP Popover */}
           <div ref={newMenuRef} className="relative flex items-center">
             <div
-              className="inline-flex h-7 items-stretch overflow-hidden rounded-md border"
+              className="inline-flex min-h-9 items-stretch overflow-hidden rounded-md border sm:h-7 sm:min-h-0"
               style={{
                 background: "var(--accent-soft)",
                 borderColor: "var(--accent-border)",
@@ -493,7 +510,7 @@ export const Sidebar: React.FC = () => {
                 type="button"
                 onClick={() => void createNewSession()}
                 disabled={creating}
-                className="inline-flex items-center gap-1 px-2 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                className="inline-flex items-center gap-1 px-2.5 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:px-2"
                 title="在本地目录快速新建会话"
               >
                 <Plus size={13} />
@@ -506,7 +523,7 @@ export const Sidebar: React.FC = () => {
                   if (newMenuOpen) setWorktreeOpen(false);
                 }}
                 disabled={creating}
-                className="inline-flex items-center justify-center border-l px-1 hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                className="inline-flex min-h-9 items-center justify-center border-l px-2.5 hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:min-h-0 sm:px-1.5"
                 style={{ borderColor: "var(--accent-border)" }}
                 title="更多新建选项（Git Worktree / ACP Agent）"
                 aria-label="展开新建会话选项"
@@ -586,7 +603,7 @@ export const Sidebar: React.FC = () => {
                       分支名（可选）
                     </label>
                     <input
-                      autoFocus
+                      ref={worktreeInputRef}
                       value={worktreeBranch}
                       onChange={(e) => setWorktreeBranch(e.target.value)}
                       placeholder="praxis/feat-xxx，留空自动生成"

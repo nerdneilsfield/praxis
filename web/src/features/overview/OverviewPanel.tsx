@@ -560,7 +560,7 @@ export const OverviewPanel: React.FC<{
                         }
                         disabled={busyOp}
                         placeholder={`筛选 ${opt.name || opt.id}...`}
-                        className="mb-1 w-full rounded border px-2 py-1 text-[11px]"
+                        className="mb-1 w-full min-w-0 rounded border px-2 py-1 text-[11px]"
                         style={{ background: "var(--bg-input)", borderColor: "var(--border-subtle)" }}
                       />
                     )}
@@ -626,7 +626,7 @@ export const OverviewPanel: React.FC<{
                 onChange={(e) => setModelFilter(e.target.value)}
                 disabled={busyOp}
                 placeholder="筛选模型（如 claude / gpt / deepseek）..."
-                className="mb-1 w-full rounded border px-2 py-1 text-[11px]"
+                className="mb-1 w-full min-w-0 rounded border px-2 py-1 text-[11px]"
                 style={{ background: "var(--bg-input)", borderColor: "var(--border-subtle)" }}
               />
               <select
@@ -967,14 +967,14 @@ export const OverviewPanel: React.FC<{
               value={autoTurns}
               onChange={(e) => setAutoTurns(e.target.value)}
               placeholder="自主轮次 (如 20)"
-              className="tabular rounded border px-2 py-0.5"
+              className="tabular min-w-0 rounded border px-2 py-0.5"
               style={{ background: "var(--bg-input)", borderColor: "var(--border-subtle)" }}
             />
             <input
               value={autoCost}
               onChange={(e) => setAutoCost(e.target.value)}
               placeholder="预算上限 USD（可选）"
-              className="tabular rounded border px-2 py-0.5"
+              className="tabular min-w-0 rounded border px-2 py-0.5"
               style={{ background: "var(--bg-input)", borderColor: "var(--border-subtle)" }}
             />
           </div>
@@ -1017,7 +1017,7 @@ export const OverviewPanel: React.FC<{
                   }
                 }}
                 placeholder="设定本会话目标..."
-                className="flex-1 rounded border px-2 py-1 text-xs"
+                className="min-w-0 flex-1 rounded border px-2 py-1 text-xs"
                 style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
               />
               <button
@@ -1034,7 +1034,7 @@ export const OverviewPanel: React.FC<{
                   setGoalInput("");
                   setGoalCheckInput("");
                 }}
-                className="rounded border px-2 py-1 text-xs hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                className="shrink-0 rounded border px-2 py-1 text-xs hover:bg-[var(--bg-hover)] disabled:opacity-40"
                 style={{ borderColor: "var(--border-default)" }}
               >
                 设定
@@ -1044,7 +1044,7 @@ export const OverviewPanel: React.FC<{
               value={goalCheckInput}
               onChange={(e) => setGoalCheckInput(e.target.value)}
               placeholder="可选 --check 验证命令（如 cargo test）"
-              className="mono w-full rounded border px-2 py-0.5 text-[11px]"
+              className="mono w-full min-w-0 rounded border px-2 py-0.5 text-[11px]"
               style={{ background: "var(--bg-input)", borderColor: "var(--border-subtle)" }}
             />
           </div>
@@ -1097,7 +1097,7 @@ export const OverviewPanel: React.FC<{
                     <button
                       type="button"
                       onClick={() => cycleTodoStatus(index)}
-                      className="mt-0.5 shrink-0 rounded border px-1 text-[10px]"
+                      className="mt-0.5 inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded border px-1.5 py-0.5 text-[11px] sm:min-h-0 sm:min-w-0 sm:px-1 sm:py-0 sm:text-[10px]"
                       style={{
                         borderColor: isDone
                           ? "var(--ok)"
@@ -1115,14 +1115,14 @@ export const OverviewPanel: React.FC<{
                       {isDone ? "✓" : item.status === "in_progress" ? "…" : "○"}
                     </button>
                     <span
-                      className={`flex-1 break-words ${isDone ? "line-through opacity-60" : ""}`}
+                      className={`min-w-0 flex-1 break-words ${isDone ? "line-through opacity-60" : ""}`}
                     >
                       {item.text}
                     </span>
                     <button
                       type="button"
                       onClick={() => deleteTodo(index)}
-                      className="hidden shrink-0 rounded p-0.5 hover:bg-[var(--bg-active)] group-hover:inline-flex"
+                      className="hidden shrink-0 rounded p-1 hover:bg-[var(--bg-active)] group-hover:inline-flex [@media(hover:none)]:inline-flex sm:p-0.5"
                       style={{ color: "var(--danger)" }}
                       title="删除"
                     >
@@ -1144,14 +1144,14 @@ export const OverviewPanel: React.FC<{
                 if (e.key === "Enter" && !e.nativeEvent.isComposing) addTodo();
               }}
               placeholder="新增待办..."
-              className="flex-1 rounded border px-2 py-1 text-xs"
+              className="min-w-0 flex-1 rounded border px-2 py-1 text-xs"
               style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
             />
             <button
               type="button"
               onClick={addTodo}
               disabled={!newTodoText.trim()}
-              className="inline-flex items-center rounded border px-2 py-1 hover:bg-[var(--bg-hover)] disabled:opacity-40"
+              className="inline-flex shrink-0 items-center rounded border px-2 py-1 hover:bg-[var(--bg-hover)] disabled:opacity-40"
               style={{ borderColor: "var(--border-default)" }}
               title="添加"
             >
@@ -1162,7 +1162,7 @@ export const OverviewPanel: React.FC<{
             value={newTodoPhase}
             onChange={(e) => setNewTodoPhase(e.target.value)}
             placeholder="阶段名（可选）"
-            className="w-full rounded border px-2 py-1 text-[11px]"
+            className="w-full min-w-0 rounded border px-2 py-1 text-[11px]"
             style={{ background: "var(--bg-input)", borderColor: "var(--border-subtle)" }}
           />
         </div>

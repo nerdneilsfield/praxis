@@ -2,8 +2,18 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content"
+    />
     <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" content="#F7F4EC" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="apple-touch-icon" href="/icon.svg" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="Praxis" />
     <title>Praxis · Workbench</title>
     <script>
       (function () {
@@ -27,8 +37,20 @@
                   : "dark";
             palette = theme === "light" ? "kinari" : "sumi";
           }
+          var paletteThemeColors = {
+            kinari: "#fbfaf5",
+            seiji: "#f3f6f4",
+            rikyu: "#f5f1e8",
+            sumi: "#131519",
+            kachi: "#0d121c",
+            kintsugi: "#11100f",
+          };
           document.documentElement.dataset.theme = theme;
           document.documentElement.dataset.palette = palette;
+          var metaTheme = document.querySelector('meta[name="theme-color"]');
+          if (metaTheme && paletteThemeColors[palette]) {
+            metaTheme.setAttribute("content", paletteThemeColors[palette]);
+          }
           var density = localStorage.getItem("praxis-density");
           if (density === "compact" || density === "comfortable" || density === "spacious") {
             document.documentElement.dataset.density = density;
@@ -40,6 +62,10 @@
         } catch (_) {
           document.documentElement.dataset.theme = "dark";
           document.documentElement.dataset.palette = "sumi";
+          var fallbackMeta = document.querySelector('meta[name="theme-color"]');
+          if (fallbackMeta) {
+            fallbackMeta.setAttribute("content", "#131519");
+          }
         }
       })();
     </script>

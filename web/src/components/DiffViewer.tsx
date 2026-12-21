@@ -217,7 +217,9 @@ export const DiffViewer: React.FC<{
 }> = ({ diff, maxHeight = "440px", title, defaultView = "unified" }) => {
   const [copied, setCopied] = useState(false);
   const [view, setView] = useState<"unified" | "split">(defaultView);
-  const [wrap, setWrap] = useState(false);
+  const [wrap, setWrap] = useState(
+    () => typeof window !== "undefined" && window.innerWidth < 640,
+  );
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
   const initialLang = useMemo(() => detectLanguageFromPath(title), [title]);
@@ -304,7 +306,7 @@ export const DiffViewer: React.FC<{
           <button
             type="button"
             onClick={() => setView((v) => (v === "unified" ? "split" : "unified"))}
-            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
+            className="hidden items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--bg-hover)] sm:inline-flex"
             title={view === "unified" ? "切换到并排对比 (Split)" : "切换到统一视图 (Unified)"}
           >
             {view === "unified" ? <Columns2 size={12} /> : <Rows3 size={12} />}
