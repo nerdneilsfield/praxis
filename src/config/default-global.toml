@@ -51,6 +51,33 @@ max_running = 4
 max_wake_depth = 3
 max_unattended_wakes = 20
 
+# 外部 ACP Agent 配置（供 TUI `/agent`、`Ctrl+X a`、Web 和 `agent.spawn(profile=...)` 使用）。
+# [agents.profiles.opencode]
+# name = "OpenCode"
+# command = "opencode"
+# args = ["acp"]
+#
+# [agents.profiles.kimi]
+# name = "Kimi Code"
+# command = "kimi"
+# args = ["acp"]
+#
+# [agents.profiles.command-code]
+# name = "Command Code"
+# command = "command-code"
+# args = ["acp"]
+#
+# [agents.profiles.agy]
+# name = "Antigravity"
+# command = "agy"
+# args = ["acp"]
+#
+# [agents.profiles.codex]
+# name = "Codex"
+# command = "npx"
+# args = ["-y", "@agentclientprotocol/codex-acp"]
+# env = { CODEX_PATH = "codex" }
+
 [decisions.write]
 on_timeout = "deny"
 
