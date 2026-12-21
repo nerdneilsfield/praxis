@@ -1,0 +1,988 @@
+import { create } from "zustand";
+import type {
+  ImageInput,
+  InboxEntry,
+  InitializeResult,
+  SessionEvent,
+  TurnProgress,
+  UiPanelInfo,
+} from "../rpc/types.generated";
+import type { ConnectionState } from "../rpc/client";
+
+export type ThemeMode = "dark" | "light";
+export type DetailLevel = 0 | 1 | 2 | 3; // 0: compact, 1: folded, 2: light, 3: full
+export type RightDrawerTab = "overview" | "decisions" | "files" | "diff" | "jobs" | "web";
+export type ActiveModal = null | "palette" | "search" | "status" | "help" | "new-acp" | "outline";
+
+export interface PendingDecisionItem {
+  decision_id: string;
+  session_id: string;
+  workspace?: string;
+  kind: string;
+  summary: string;
+  paths?: string[];
+  diff?: string | null;
+  program?: string | null;
+  questions?: Array<{
+    id?: string;
+    header?: string;
+    question: string;
+    type?: string;
+    multi_select?: boolean;
+    options?: Array<{ label: string; description?: string }>;
+    fields?: Array<{
+      name: string;
+      label?: string;
+      type: string;
+      required?: boolean;
+      default?: unknown;
+      placeholder?: string;
+      options?: string[];
+    }>;
+  }>;
+  expires_at?: number | null;
+  on_timeout?: string | null;
+  seq: number;
+  at?: string;
+  raw: Record<string, unknown>;
+}
+
+export interface BtwTurn {
+  question: string;
+  answer: string;
+}
+
+export interface BtwState {
+  open: boolean;
+  turns: BtwTurn[];
+  streamingAnswer: string;
+  running: boolean;
+  error: string | null;
+  requestId: string | null;
+  draft: string;
+}
+
+export interface SessionDraft {
+  text: string;
+  images: Array<ImageInput & { previewUrl: string }>;
+}
+
+export interface LiveSessionState {
+  sessionId: string;
+  loaded: boolean;
+  loadingMore: boolean;
+  hasMore: boolean;
+  events: SessionEvent[];
+  detachedWindow: boolean;
+  lastSeq: number;
+  busy: boolean;
+  turnId: string | null;
+  model: string | null;
+  effort: string | null;
+  progress: TurnProgress | null;
+  streamText: string;
+  streamReasoning: string;
+  turnText: string;
+  turnReasoning: string;
+  committedTextBytes: number;
+  committedReasoningBytes: number;
+  streamToolStarted: boolean;
+  pending: InboxEntry[];
+  paused: boolean;
+  panels: UiPanelInfo[];
+  expandedCalls: Record<string, boolean>;
+  unreadNewWhileScrolled: number;
+  highlightSeq: number | null;
+  btw: BtwState;
+}
+
+export interface OpenFileTarget {
+  workspace: string;
+  path: string;
+  mode?: "preview" | "source" | "table";
+  line?: number | null;
+  nonce: number;
+}
+
+export interface ToastNotice {
+  id: number;
+  kind: "info" | "ok" | "warn" | "error";
+  text: string;
+}
+
+const DEFAULT_BTW: BtwState = {
+  open: false,
+  turns: [],
+  streamingAnswer: "",
+  running: false,
+  error: null,
+  requestId: null,
+  draft: "",
+};
+
+export function createEmptyLiveSession(sessionId: string): LiveSessionState {
+  return {
+    sessionId,
+    loaded: false,
+    loadingMore: false,
+    hasMore: false,
+    events: [],
+    detachedWindow: false,
+    lastSeq: 0,
+    busy: false,
+    turnId: null,
+    model: null,
+    effort: null,
+    progress: null,
+    streamText: "",
+    streamReasoning: "",
+    turnText: "",
+    turnReasoning: "",
+    committedTextBytes: 0,
+    committedReasoningBytes: 0,
+    streamToolStarted: false,
+    pending: [],
+    paused: false,
+    panels: [],
+    expandedCalls: {},
+    unreadNewWhileScrolled: 0,
+    highlightSeq: null,
+    btw: { ...DEFAULT_BTW },
+  };
+}
+
+function loadInitialTheme(): ThemeMode {
+  try {
+    const saved = localStorage.getItem("praxis-theme");
+    if (saved === "light" || saved === "dark") return saved;
+  } catch {
+    // ignore
+  }
+  if (typeof document !== "undefined" && document.documentElement?.dataset?.theme === "light") {
+    return "light";
+  }
+  return "dark";
+}
+
+function loadSavedTabs(): string[] {
+  try {
+    const raw = localStorage.getItem("praxis-open-tabs");
+    if (raw) {
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr)) return arr.filter((x): x is string => typeof x === "string");
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+function saveTabs(tabs: string[]): void {
+  try {
+    localStorage.setItem("praxis-open-tabs", JSON.stringify(tabs.slice(0, 24)));
+  } catch {
+    // ignore
+  }
+}
+
+function utf8ByteLength(input: string): number {
+  return new TextEncoder().encode(input).length;
+}
+
+function sliceUtf8FromBytes(input: string, startBytes: number): string {
+  if (startBytes <= 0) return input;
+  const bytes = new TextEncoder().encode(input);
+  if (startBytes >= bytes.length) return "";
+  let pos = startBytes;
+  while (pos < bytes.length && (bytes[pos] & 0xc0) === 0x80) {
+    pos += 1;
+  }
+  return new TextDecoder().decode(bytes.subarray(pos));
+}
+
+function truncateUtf8Bytes(input: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  const encoder = new TextEncoder();
+  const bytes = encoder.encode(input);
+  if (bytes.length <= maxBytes) return input;
+  let cut = maxBytes;
+  while (cut > 0 && (bytes[cut] & 0xc0) === 0x80) {
+    cut -= 1;
+  }
+  return new TextDecoder().decode(bytes.subarray(0, cut));
+}
+
+function mergeEvents(existing: SessionEvent[], incoming: SessionEvent[]): SessionEvent[] {
+  if (incoming.length === 0) return existing;
+  const map = new Map<number, SessionEvent>();
+  for (const e of existing) map.set(e.seq, e);
+  for (const e of incoming) map.set(e.seq, e);
+  return Array.from(map.values()).sort((a, b) => a.seq - b.seq);
+}
+
+interface AppStore {
+  theme: ThemeMode;
+  connectionState: ConnectionState;
+  initInfo: InitializeResult | null;
+  defaultWorkspace: string | null;
+  remoteHost: string | null;
+  allowDaemonStop: boolean;
+
+  sidebarOpen: boolean;
+  rightDrawerOpen: boolean;
+  rightDrawerTab: RightDrawerTab;
+  viewMode: "chat" | "board";
+  activeModal: ActiveModal;
+  detailLevel: DetailLevel;
+
+  selectedWorkspace: string | null; // null means All workspaces
+  openTabs: string[];
+  activeSessionId: string | null;
+  lastGlobalCursor: number;
+
+  sessions: Record<string, LiveSessionState>;
+  drafts: Record<string, SessionDraft>;
+  decisions: Record<string, PendingDecisionItem>;
+  openFileTarget: OpenFileTarget | null;
+  toasts: ToastNotice[];
+
+  setTheme: (theme: ThemeMode) => void;
+  toggleTheme: () => void;
+  setConnection: (state: ConnectionState, info: InitializeResult | null) => void;
+  setGatewayMeta: (meta: {
+    defaultWorkspace: string | null;
+    remoteHost: string | null;
+    allowDaemonStop: boolean;
+  }) => void;
+  setSidebarOpen: (open: boolean) => void;
+  setRightDrawerOpen: (open: boolean) => void;
+  setRightDrawerTab: (tab: RightDrawerTab) => void;
+  openRightTab: (tab: RightDrawerTab) => void;
+  setViewMode: (mode: "chat" | "board") => void;
+  setActiveModal: (modal: ActiveModal) => void;
+  cycleDetailLevel: () => void;
+  setDetailLevel: (level: DetailLevel) => void;
+  setSelectedWorkspace: (ws: string | null) => void;
+
+  selectSession: (sessionId: string) => void;
+  closeTab: (sessionId: string) => void;
+  setLastGlobalCursor: (cursor: number) => void;
+
+  // Session state mutators
+  ensureSession: (sessionId: string) => void;
+  prependHistoryPage: (sessionId: string, events: SessionEvent[], hasMore: boolean) => void;
+  applyHistoryWindow: (
+    sessionId: string,
+    events: SessionEvent[],
+    hasBefore: boolean,
+    hasAfter: boolean,
+  ) => void;
+  replaceWithLatestPage: (sessionId: string, events: SessionEvent[], hasMore: boolean) => void;
+  setLoadingMore: (sessionId: string, loading: boolean) => void;
+  applySessionEvent: (sessionId: string, event: SessionEvent) => void;
+  applySessionState: (
+    sessionId: string,
+    st: {
+      busy: boolean;
+      turn_id?: string | null;
+      model?: string | null;
+      effort?: string | null;
+      progress?: TurnProgress | null;
+    },
+  ) => void;
+  appendStreamDelta: (sessionId: string, textDelta: string, reasoningDelta: string) => void;
+  markToolCallStarted: (sessionId: string) => void;
+  setPendingQueue: (sessionId: string, pending: InboxEntry[], paused: boolean) => void;
+  setPanels: (sessionId: string, panels: UiPanelInfo[]) => void;
+  toggleCallExpanded: (sessionId: string, key: string) => void;
+  setHighlightSeq: (sessionId: string, seq: number | null) => void;
+  clearUnreadNew: (sessionId: string) => void;
+  bumpUnreadNew: (sessionId: string) => void;
+
+  // BTW mutators
+  setBtwOpen: (sessionId: string, open: boolean) => void;
+  setBtwDraft: (sessionId: string, draft: string) => void;
+  startBtwRequest: (sessionId: string, question: string, requestId: string) => void;
+  appendBtwDelta: (sessionId: string, text: string) => void;
+  resetBtwStream: (sessionId: string) => void;
+  finishBtwRequest: (sessionId: string, answer: string) => void;
+  failBtwRequest: (sessionId: string, error: string | null) => void;
+  failAllRunningBtw: (error: string) => void;
+  clearBtw: (sessionId: string) => void;
+
+  // Drafts
+  setDraftText: (sessionId: string, text: string) => void;
+  appendToDraft: (sessionId: string, snippet: string) => void;
+  addDraftImage: (sessionId: string, img: ImageInput & { previewUrl: string }) => void;
+  removeDraftImage: (sessionId: string, index: number) => void;
+  clearDraft: (sessionId: string) => void;
+
+  // Decisions
+  upsertDecision: (item: PendingDecisionItem) => void;
+  removeDecision: (decisionId: string) => void;
+
+  // Files & Toasts
+  openWorkspaceFile: (target: Omit<OpenFileTarget, "nonce">) => void;
+  pushToast: (kind: ToastNotice["kind"], text: string) => void;
+  dismissToast: (id: number) => void;
+}
+
+let nextToastId = 1;
+
+export const useAppStore = create<AppStore>((set, get) => ({
+  theme: loadInitialTheme(),
+  connectionState: "disconnected",
+  initInfo: null,
+  defaultWorkspace: null,
+  remoteHost: null,
+  allowDaemonStop: false,
+
+  sidebarOpen: typeof window === "undefined" ? true : window.innerWidth >= 960,
+  rightDrawerOpen: typeof window === "undefined" ? true : window.innerWidth >= 1320,
+  rightDrawerTab: "overview",
+  viewMode: "chat",
+  activeModal: null,
+  detailLevel: 0,
+
+  selectedWorkspace: null,
+  openTabs: loadSavedTabs(),
+  activeSessionId: loadSavedTabs()[0] ?? null,
+  lastGlobalCursor: 0,
+
+  sessions: {},
+  drafts: {},
+  decisions: {},
+  openFileTarget: null,
+  toasts: [],
+
+  setTheme: (theme) => {
+    document.documentElement.dataset.theme = theme;
+    try {
+      localStorage.setItem("praxis-theme", theme);
+    } catch {
+      // ignore
+    }
+    set({ theme });
+  },
+  toggleTheme: () => {
+    const next: ThemeMode = get().theme === "dark" ? "light" : "dark";
+    get().setTheme(next);
+  },
+  setConnection: (connectionState, initInfo) => set({ connectionState, initInfo }),
+  setGatewayMeta: (meta) => set(meta),
+  setSidebarOpen: (sidebarOpen) => set({ sidebarOpen }),
+  setRightDrawerOpen: (rightDrawerOpen) => set({ rightDrawerOpen }),
+  setRightDrawerTab: (rightDrawerTab) => set({ rightDrawerTab }),
+  openRightTab: (rightDrawerTab) => set({ rightDrawerOpen: true, rightDrawerTab }),
+  setViewMode: (viewMode) => set({ viewMode }),
+  setActiveModal: (activeModal) => set({ activeModal }),
+  cycleDetailLevel: () =>
+    set((s) => {
+      const next = ((s.detailLevel + 1) % 4) as DetailLevel;
+      const sessions = { ...s.sessions };
+      if (s.activeSessionId && sessions[s.activeSessionId]) {
+        sessions[s.activeSessionId] = {
+          ...sessions[s.activeSessionId],
+          expandedCalls: {},
+        };
+      }
+      return { detailLevel: next, sessions };
+    }),
+  setDetailLevel: (detailLevel) => set({ detailLevel }),
+  setSelectedWorkspace: (selectedWorkspace) => set({ selectedWorkspace }),
+
+  selectSession: (sessionId) =>
+    set((s) => {
+      const openTabs = s.openTabs.includes(sessionId) ? s.openTabs : [...s.openTabs, sessionId];
+      saveTabs(openTabs);
+      const sessions = s.sessions[sessionId]
+        ? s.sessions
+        : { ...s.sessions, [sessionId]: createEmptyLiveSession(sessionId) };
+      return {
+        openTabs,
+        activeSessionId: sessionId,
+        viewMode: "chat",
+        sessions,
+      };
+    }),
+
+  closeTab: (sessionId) =>
+    set((s) => {
+      const openTabs = s.openTabs.filter((id) => id !== sessionId);
+      saveTabs(openTabs);
+      let activeSessionId = s.activeSessionId;
+      if (activeSessionId === sessionId) {
+        activeSessionId = openTabs[openTabs.length - 1] ?? null;
+      }
+      return { openTabs, activeSessionId };
+    }),
+
+  setLastGlobalCursor: (cursor) =>
+    set((s) => (cursor > s.lastGlobalCursor ? { lastGlobalCursor: cursor } : s)),
+
+  ensureSession: (sessionId) =>
+    set((s) =>
+      s.sessions[sessionId]
+        ? s
+        : { sessions: { ...s.sessions, [sessionId]: createEmptyLiveSession(sessionId) } },
+    ),
+
+  prependHistoryPage: (sessionId, events, hasMore) =>
+    set((s) => {
+      const cur = s.sessions[sessionId] ?? createEmptyLiveSession(sessionId);
+      const merged = mergeEvents(cur.events, events);
+      const maxSeq = merged.length > 0 ? merged[merged.length - 1].seq : cur.lastSeq;
+      return {
+        sessions: {
+          ...s.sessions,
+          [sessionId]: {
+            ...cur,
+            loaded: true,
+            loadingMore: false,
+            hasMore,
+            events: merged,
+            lastSeq: Math.max(cur.lastSeq, maxSeq),
+          },
+        },
+      };
+    }),
+
+  applyHistoryWindow: (sessionId, events, hasBefore, hasAfter) =>
+    set((s) => {
+      const cur = s.sessions[sessionId] ?? createEmptyLiveSession(sessionId);
+      if (events.length === 0) return s;
+      const winMin = events[0].seq;
+      const winMax = events[events.length - 1].seq;
+      const curMin = cur.events.length > 0 ? cur.events[0].seq : null;
+      const curMax = cur.events.length > 0 ? cur.events[cur.events.length - 1].seq : null;
+      const overlaps =
+        curMin !== null &&
+        curMax !== null &&
+        winMax >= curMin - 1 &&
+        winMin <= curMax + 1;
+      if (overlaps && !cur.detachedWindow) {
+        const merged = mergeEvents(cur.events, events);
+        return {
+          sessions: {
+            ...s.sessions,
+            [sessionId]: {
+              ...cur,
+              loaded: true,
+              loadingMore: false,
+              events: merged,
+              hasMore: winMin <= curMin ? hasBefore : cur.hasMore,
+              lastSeq: Math.max(cur.lastSeq, merged[merged.length - 1].seq),
+            },
+          },
+        };
+      }
+      // Disjoint window: replace view so we never leave an unreachable gap in the middle.
+      return {
+        sessions: {
+          ...s.sessions,
+          [sessionId]: {
+            ...cur,
+            loaded: true,
+            loadingMore: false,
+            events: events.slice().sort((a, b) => a.seq - b.seq),
+            hasMore: hasBefore,
+            detachedWindow: hasAfter,
+          },
+        },
+      };
+    }),
+
+  replaceWithLatestPage: (sessionId, events, hasMore) =>
+    set((s) => {
+      const cur = s.sessions[sessionId] ?? createEmptyLiveSession(sessionId);
+      const sorted = events.slice().sort((a, b) => a.seq - b.seq);
+      const maxSeq = sorted.length > 0 ? sorted[sorted.length - 1].seq : cur.lastSeq;
+      return {
+        sessions: {
+          ...s.sessions,
+          [sessionId]: {
+            ...cur,
+            loaded: true,
+            loadingMore: false,
+            hasMore,
+            detachedWindow: false,
+            events: sorted,
+            lastSeq: Math.max(cur.lastSeq, maxSeq),
+          },
+        },
+      };
+    }),
+
+  setLoadingMore: (sessionId, loadingMore) =>
+    set((s) => {
+      const cur = s.sessions[sessionId] ?? createEmptyLiveSession(sessionId);
+      return { sessions: { ...s.sessions, [sessionId]: { ...cur, loadingMore } } };
+    }),
+
+  applySessionEvent: (sessionId, event) =>
+    set((s) => {
+      const cur = s.sessions[sessionId] ?? createEmptyLiveSession(sessionId);
+      // Do not splice live tail events into a detached historical jump window (which would create a gap).
+      const events = cur.detachedWindow ? cur.events : mergeEvents(cur.events, [event]);
+      let turnText = cur.turnText;
+      let turnReasoning = cur.turnReasoning;
+      let committedTextBytes = cur.committedTextBytes;
+      let committedReasoningBytes = cur.committedReasoningBytes;
+      let streamToolStarted = cur.streamToolStarted;
+      let busy = cur.busy;
+      let turnId = cur.turnId;
+      let progress = cur.progress;
+      let panels = cur.panels;
+      const decisions = { ...s.decisions };
+
+      const payload = (event.payload ?? {}) as Record<string, unknown>;
+
+      if (event.kind === "turn_started") {
+        busy = true;
+        turnId = event.turn_id || turnId;
+        turnText = "";
+        turnReasoning = "";
+        committedTextBytes = 0;
+        committedReasoningBytes = 0;
+        streamToolStarted = false;
+      } else if (
+        event.kind === "turn_finished" ||
+        event.kind === "turn_failed" ||
+        event.kind === "turn_cancelled"
+      ) {
+        busy = false;
+        turnId = null;
+        progress = null;
+        turnText = "";
+        turnReasoning = "";
+        committedTextBytes = 0;
+        committedReasoningBytes = 0;
+        streamToolStarted = false;
+      } else if (event.kind === "model_output") {
+        // Advance cumulative committed byte offsets matching Daemon TurnStream semantics.
+        committedTextBytes = utf8ByteLength(turnText);
+        committedReasoningBytes = utf8ByteLength(turnReasoning);
+        streamToolStarted = false;
+      } else if (event.kind === "model_retry") {
+        if (payload.rollback === true) {
+          const tb = typeof payload.text_bytes === "number" ? payload.text_bytes : 0;
+          const rb = typeof payload.reasoning_bytes === "number" ? payload.reasoning_bytes : 0;
+          turnText = truncateUtf8Bytes(turnText, tb);
+          turnReasoning = truncateUtf8Bytes(turnReasoning, rb);
+          committedTextBytes = Math.min(committedTextBytes, tb);
+          committedReasoningBytes = Math.min(committedReasoningBytes, rb);
+        }
+      } else if (event.kind === "decision_opened") {
+        const id = String(payload.decision_id ?? "");
+        if (id) {
+          decisions[id] = {
+            decision_id: id,
+            session_id: sessionId,
+            kind: String(payload.kind ?? "write"),
+            summary: String(payload.summary ?? ""),
+            paths: Array.isArray(payload.paths) ? (payload.paths as string[]) : undefined,
+            diff: typeof payload.diff === "string" ? payload.diff : null,
+            program: typeof payload.program === "string" ? payload.program : null,
+            questions: Array.isArray(payload.questions)
+              ? (payload.questions as PendingDecisionItem["questions"])
+              : undefined,
+            expires_at: typeof payload.expires_at === "number" ? payload.expires_at : null,
+            on_timeout: typeof payload.on_timeout === "string" ? payload.on_timeout : null,
+            seq: event.seq,
+            at: event.at,
+            raw: payload,
+          };
+        }
+      } else if (event.kind === "decision_resolved") {
+        const id = String(payload.decision_id ?? "");
+        if (id) delete decisions[id];
+      } else if (event.kind === "ui_panel") {
+        const id = String(payload.id ?? "");
+        const rev = Number(payload.revision ?? 0);
+        if (id) {
+          const nextPanel: UiPanelInfo = {
+            id,
+            session_id: sessionId,
+            turn_id: event.turn_id,
+            key: typeof payload.key === "string" ? payload.key : null,
+            title: String(payload.title ?? ""),
+            body: String(payload.body ?? ""),
+            actions: Array.isArray(payload.actions) ? (payload.actions as UiPanelInfo["actions"]) : [],
+            revision: rev,
+            updated_at: typeof payload.updated_at === "number" ? payload.updated_at : Date.now(),
+          };
+          const idx = panels.findIndex((p) => p.id === id);
+          if (idx >= 0) {
+            if (rev >= panels[idx].revision) {
+              panels = panels.slice();
+              panels[idx] = nextPanel;
+            }
+          } else {
+            panels = [...panels, nextPanel];
+          }
+        }
+      }
+
+      return {
+        decisions,
+        sessions: {
+          ...s.sessions,
+          [sessionId]: {
+            ...cur,
+            loaded: true,
+            events,
+            lastSeq: Math.max(cur.lastSeq, event.seq),
+            busy,
+            turnId,
+            progress,
+            turnText,
+            turnReasoning,
+            committedTextBytes,
+            committedReasoningBytes,
+            streamText: sliceUtf8FromBytes(turnText, committedTextBytes),
+            streamReasoning: sliceUtf8FromBytes(turnReasoning, committedReasoningBytes),
+            streamToolStarted,
+            panels,
+          },
+        },
+      };
+    }),
+
+  applySessionState: (sessionId, st) =>
+    set((s) => {
+      const cur = s.sessions[sessionId] ?? createEmptyLiveSession(sessionId);
+      const sameTurn = Boolean(st.busy && st.turn_id && st.turn_id === cur.turnId);
+      const turnText = st.busy ? (st.progress?.text ?? cur.turnText) : "";
+      const turnReasoning = st.busy ? (st.progress?.reasoning ?? cur.turnReasoning) : "";
+      // Preserve committed offset on reconnect within the same turn so prior model_output steps do not duplicate.
+      const committedTextBytes = st.busy
+        ? Math.min(sameTurn ? cur.committedTextBytes : 0, utf8ByteLength(turnText))
+        : 0;
+      const committedReasoningBytes = st.busy
+        ? Math.min(sameTurn ? cur.committedReasoningBytes : 0, utf8ByteLength(turnReasoning))
+        : 0;
+      return {
+        sessions: {
+          ...s.sessions,
+          [sessionId]: {
+            ...cur,
+            loaded: true,
+            busy: st.busy,
+            turnId: st.turn_id ?? null,
+            model: st.model ?? cur.model,
+            effort: st.effort ?? cur.effort,
+            progress: st.progress ?? null,
+            turnText,
+            turnReasoning,
+            committedTextBytes,
+            committedReasoningBytes,
+            streamText: sliceUtf8FromBytes(turnText, committedTextBytes),
+            streamReasoning: sliceUtf8FromBytes(turnReasoning, committedReasoningBytes),
+          },
+        },
+      };
+    }),
+
+  appendStreamDelta: (sessionId, textDelta, reasoningDelta) =>
+    set((s) => {
+      const cur = s.sessions[sessionId] ?? createEmptyLiveSession(sessionId);
+      const turnText = textDelta ? cur.turnText + textDelta : cur.turnText;
+      const turnReasoning = reasoningDelta
+        ? cur.turnReasoning + reasoningDelta
+        : cur.turnReasoning;
+      return {
+        sessions: {
+          ...s.sessions,
+          [sessionId]: {
+            ...cur,
+            busy: true,
+            turnText,
+            turnReasoning,
+            streamText: sliceUtf8FromBytes(turnText, cur.committedTextBytes),
+            streamReasoning: sliceUtf8FromBytes(turnReasoning, cur.committedReasoningBytes),
+          },
+        },
+      };
+    }),
+
+  markToolCallStarted: (sessionId) =>
+    set((s) => {
+      const cur = s.sessions[sessionId];
+      if (!cur) return s;
+      return {
+        sessions: {
+          ...s.sessions,
+          [sessionId]: { ...cur, streamToolStarted: true },
+        },
+      };
+    }),
+
+  setPendingQueue: (sessionId, pending, paused) =>
+    set((s) => {
+      const cur = s.sessions[sessionId] ?? createEmptyLiveSession(sessionId);
+      return {
+        sessions: {
+          ...s.sessions,
+          [sessionId]: { ...cur, pending, paused },
+        },
+      };
+    }),
+
+  setPanels: (sessionId, panels) =>
+    set((s) => {
+      const cur = s.sessions[sessionId] ?? createEmptyLiveSession(sessionId);
+      return {
+        sessions: { ...s.sessions, [sessionId]: { ...cur, panels } },
+      };
+    }),
+
+  toggleCallExpanded: (sessionId, key) =>
+    set((s) => {
+      const cur = s.sessions[sessionId];
+      if (!cur) return s;
+      return {
+        sessions: {
+          ...s.sessions,
+          [sessionId]: {
+            ...cur,
+            expandedCalls: { ...cur.expandedCalls, [key]: !cur.expandedCalls[key] },
+          },
+        },
+      };
+    }),
+
+  setHighlightSeq: (sessionId, highlightSeq) =>
+    set((s) => {
+      const cur = s.sessions[sessionId] ?? createEmptyLiveSession(sessionId);
+      return {
+        sessions: { ...s.sessions, [sessionId]: { ...cur, highlightSeq } },
+      };
+    }),
+
+  clearUnreadNew: (sessionId) =>
+    set((s) => {
+      const cur = s.sessions[sessionId];
+      if (!cur || cur.unreadNewWhileScrolled === 0) return s;
+      return {
+        sessions: { ...s.sessions, [sessionId]: { ...cur, unreadNewWhileScrolled: 0 } },
+      };
+    }),
+
+  bumpUnreadNew: (sessionId) =>
+    set((s) => {
+      const cur = s.sessions[sessionId];
+      if (!cur) return s;
+      return {
+        sessions: {
+          ...s.sessions,
+          [sessionId]: { ...cur, unreadNewWhileScrolled: cur.unreadNewWhileScrolled + 1 },
+        },
+      };
+    }),
+
+  // BTW actions
+  setBtwOpen: (sessionId, open) =>
+    set((s) => {
+      const cur = s.sessions[sessionId] ?? createEmptyLiveSession(sessionId);
+      return {
+        sessions: { ...s.sessions, [sessionId]: { ...cur, btw: { ...cur.btw, open } } },
+      };
+    }),
+  setBtwDraft: (sessionId, draft) =>
+    set((s) => {
+      const cur = s.sessions[sessionId] ?? createEmptyLiveSession(sessionId);
+      return {
+        sessions: { ...s.sessions, [sessionId]: { ...cur, btw: { ...cur.btw, draft } } },
+      };
+    }),
+  startBtwRequest: (sessionId, question, requestId) =>
+    set((s) => {
+      const cur = s.sessions[sessionId] ?? createEmptyLiveSession(sessionId);
+      return {
+        sessions: {
+          ...s.sessions,
+          [sessionId]: {
+            ...cur,
+            btw: {
+              ...cur.btw,
+              open: true,
+              running: true,
+              error: null,
+              requestId,
+              streamingAnswer: "",
+              turns: [...cur.btw.turns, { question, answer: "" }],
+            },
+          },
+        },
+      };
+    }),
+  appendBtwDelta: (sessionId, text) =>
+    set((s) => {
+      const cur = s.sessions[sessionId];
+      if (!cur) return s;
+      return {
+        sessions: {
+          ...s.sessions,
+          [sessionId]: {
+            ...cur,
+            btw: { ...cur.btw, streamingAnswer: cur.btw.streamingAnswer + text },
+          },
+        },
+      };
+    }),
+  resetBtwStream: (sessionId) =>
+    set((s) => {
+      const cur = s.sessions[sessionId];
+      if (!cur) return s;
+      return {
+        sessions: {
+          ...s.sessions,
+          [sessionId]: { ...cur, btw: { ...cur.btw, streamingAnswer: "" } },
+        },
+      };
+    }),
+  finishBtwRequest: (sessionId, answer) =>
+    set((s) => {
+      const cur = s.sessions[sessionId];
+      if (!cur) return s;
+      const turns = cur.btw.turns.slice();
+      if (turns.length > 0) {
+        turns[turns.length - 1] = {
+          ...turns[turns.length - 1],
+          answer: answer || cur.btw.streamingAnswer,
+        };
+      }
+      return {
+        sessions: {
+          ...s.sessions,
+          [sessionId]: {
+            ...cur,
+            btw: {
+              ...cur.btw,
+              turns,
+              running: false,
+              streamingAnswer: "",
+              requestId: null,
+            },
+          },
+        },
+      };
+    }),
+  failBtwRequest: (sessionId, error) =>
+    set((s) => {
+      const cur = s.sessions[sessionId];
+      if (!cur) return s;
+      return {
+        sessions: {
+          ...s.sessions,
+          [sessionId]: {
+            ...cur,
+            btw: {
+              ...cur.btw,
+              running: false,
+              error,
+              requestId: null,
+            },
+          },
+        },
+      };
+    }),
+  failAllRunningBtw: (error) =>
+    set((s) => {
+      let changed = false;
+      const sessions = { ...s.sessions };
+      for (const [sid, cur] of Object.entries(sessions)) {
+        if (cur.btw.running) {
+          changed = true;
+          sessions[sid] = {
+            ...cur,
+            btw: { ...cur.btw, running: false, error, requestId: null },
+          };
+        }
+      }
+      return changed ? { sessions } : s;
+    }),
+  clearBtw: (sessionId) =>
+    set((s) => {
+      const cur = s.sessions[sessionId] ?? createEmptyLiveSession(sessionId);
+      return {
+        sessions: {
+          ...s.sessions,
+          [sessionId]: {
+            ...cur,
+            btw: { ...DEFAULT_BTW, open: cur.btw.open },
+          },
+        },
+      };
+    }),
+
+  // Drafts
+  setDraftText: (sessionId, text) =>
+    set((s) => {
+      const prev = s.drafts[sessionId] ?? { text: "", images: [] };
+      return { drafts: { ...s.drafts, [sessionId]: { ...prev, text } } };
+    }),
+  appendToDraft: (sessionId, snippet) =>
+    set((s) => {
+      const prev = s.drafts[sessionId] ?? { text: "", images: [] };
+      const sep = prev.text.trim().length > 0 ? "\n" : "";
+      return {
+        drafts: { ...s.drafts, [sessionId]: { ...prev, text: `${prev.text}${sep}${snippet}` } },
+      };
+    }),
+  addDraftImage: (sessionId, img) =>
+    set((s) => {
+      const prev = s.drafts[sessionId] ?? { text: "", images: [] };
+      return {
+        drafts: { ...s.drafts, [sessionId]: { ...prev, images: [...prev.images, img] } },
+      };
+    }),
+  removeDraftImage: (sessionId, index) =>
+    set((s) => {
+      const prev = s.drafts[sessionId];
+      if (!prev) return s;
+      const target = prev.images[index];
+      if (target) URL.revokeObjectURL(target.previewUrl);
+      return {
+        drafts: {
+          ...s.drafts,
+          [sessionId]: { ...prev, images: prev.images.filter((_, i) => i !== index) },
+        },
+      };
+    }),
+  clearDraft: (sessionId) =>
+    set((s) => {
+      const prev = s.drafts[sessionId];
+      if (prev) {
+        for (const img of prev.images) URL.revokeObjectURL(img.previewUrl);
+      }
+      return { drafts: { ...s.drafts, [sessionId]: { text: "", images: [] } } };
+    }),
+
+  upsertDecision: (item) =>
+    set((s) => ({ decisions: { ...s.decisions, [item.decision_id]: item } })),
+  removeDecision: (decisionId) =>
+    set((s) => {
+      if (!s.decisions[decisionId]) return s;
+      const decisions = { ...s.decisions };
+      delete decisions[decisionId];
+      return { decisions };
+    }),
+
+  openWorkspaceFile: (target) =>
+    set({
+      rightDrawerOpen: true,
+      rightDrawerTab: "files",
+      openFileTarget: { ...target, nonce: Date.now() },
+    }),
+
+  pushToast: (kind, text) => {
+    const id = nextToastId++;
+    set((s) => ({ toasts: [...s.toasts.slice(-4), { id, kind, text }] }));
+    setTimeout(() => {
+      get().dismissToast(id);
+    }, 4500);
+  },
+  dismissToast: (id) =>
+    set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
+}));

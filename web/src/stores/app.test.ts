@@ -1,0 +1,129 @@
+import { describe, expect, test } from "bun:test";
+import { useAppStore } from "./app";
+
+describe("app store session synchronization invariants", () => {
+  test("model_retry rollback truncates UTF-8 safely without splitting multibyte chars", () => {
+    const sid = "test-retry-utf8";
+    const store = useAppStore.getState();
+    store.ensureSession(sid);
+    store.appendStreamDelta(sid, "你好世界abc", "思考一二");
+
+    // "你好" = 6 UTF-8 bytes; requesting 7 bytes must safely round down to 6 ("你好").
+    store.applySessionEvent(sid, {
+      seq: 1,
+      cursor: 1,
+      at: "2026-12-21T16:00:00Z",
+      turn_id: "t1",
+      kind: "model_retry",
+      payload: { rollback: true, text_bytes: 7, reasoning_bytes: 3 },
+    });
+
+    const cur = useAppStore.getState().sessions[sid];
+    expect(cur.streamText).toBe("你好");
+    expect(cur.streamReasoning).toBe("思");
+  });
+
+  test("cumulative turn bytes handle multi-step model_output, retry rollback, and reconnect without duplication", () => {
+    const sid = "test-multistep-retry";
+    const store = useAppStore.getState();
+    store.ensureSession(sid);
+    store.applySessionEvent(sid, {
+      seq: 1,
+      cursor: 1,
+      at: "2026-12-21T16:00:00Z",
+      turn_id: "t1",
+      kind: "turn_started",
+      payload: {},
+    });
+    // Step 1 streams "step1-" (6 bytes) and commits via model_output
+    store.appendStreamDelta(sid, "step1-", "r1-");
+    store.applySessionEvent(sid, {
+      seq: 2,
+      cursor: 2,
+      at: "2026-12-21T16:00:01Z",
+      turn_id: "t1",
+      kind: "model_output",
+      payload: [{ type: "message", content: [{ type: "output_text", text: "step1-" }] }],
+    });
+    expect(useAppStore.getState().sessions[sid].streamText).toBe("");
+
+    // Step 2 streams "bad-draft" then retries back to committed_text=6
+    store.appendStreamDelta(sid, "bad-draft", "r2-bad");
+    expect(useAppStore.getState().sessions[sid].streamText).toBe("bad-draft");
+    store.applySessionEvent(sid, {
+      seq: 3,
+      cursor: 3,
+      at: "2026-12-21T16:00:02Z",
+      turn_id: "t1",
+      kind: "model_retry",
+      payload: { rollback: true, text_bytes: 6, reasoning_bytes: 3 },
+    });
+    expect(useAppStore.getState().sessions[sid].streamText).toBe("");
+
+    // Reconnect snapshot delivers cumulative progress.text = "step1-step2-ok"
+    store.applySessionState(sid, {
+      busy: true,
+      turn_id: "t1",
+      progress: {
+        turn_id: "t1",
+        started_at: 1,
+        phase: "generating",
+        calls: 1,
+        text: "step1-step2-ok",
+        reasoning: "r1-r2-ok",
+      },
+    });
+    // Only uncommitted step 2 slice should appear in live stream area.
+    expect(useAppStore.getState().sessions[sid].streamText).toBe("step2-ok");
+    expect(useAppStore.getState().sessions[sid].streamReasoning).toBe("r2-ok");
+  });
+
+  test("decisions open and resolve cleanly, and ui_panel keeps highest revision", () => {
+    const sid = "test-dec-panel";
+    const store = useAppStore.getState();
+    store.ensureSession(sid);
+
+    store.applySessionEvent(sid, {
+      seq: 10,
+      cursor: 10,
+      at: "2026-12-21T16:00:00Z",
+      turn_id: "t1",
+      kind: "decision_opened",
+      payload: { decision_id: "dec-1", kind: "acp_permission", summary: "Run ls" },
+    });
+    expect(useAppStore.getState().decisions["dec-1"]?.kind).toBe("acp_permission");
+
+    store.applySessionEvent(sid, {
+      seq: 11,
+      cursor: 11,
+      at: "2026-12-21T16:00:01Z",
+      turn_id: "t1",
+      kind: "decision_resolved",
+      payload: { decision_id: "dec-1", accepted: true },
+    });
+    expect(useAppStore.getState().decisions["dec-1"]).toBeUndefined();
+
+    store.applySessionEvent(sid, {
+      seq: 12,
+      cursor: 12,
+      at: "2026-12-21T16:00:02Z",
+      turn_id: "t1",
+      kind: "ui_panel",
+      payload: { id: "p1", title: "Build", body: "v2", revision: 2, actions: [] },
+    });
+    // Stale lower revision must not overwrite revision 2.
+    store.applySessionEvent(sid, {
+      seq: 13,
+      cursor: 13,
+      at: "2026-12-21T16:00:03Z",
+      turn_id: "t1",
+      kind: "ui_panel",
+      payload: { id: "p1", title: "Build", body: "v1-stale", revision: 1, actions: [] },
+    });
+
+    const panels = useAppStore.getState().sessions[sid].panels;
+    expect(panels).toHaveLength(1);
+    expect(panels[0].revision).toBe(2);
+    expect(panels[0].body).toBe("v2");
+  });
+});

@@ -1,0 +1,675 @@
+import React, { useMemo, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  CheckSquare,
+  ChevronDown,
+  ChevronRight,
+  GitBranch,
+  Play,
+  Plus,
+  RefreshCw,
+  Shield,
+  Square,
+  Target,
+  Trash2,
+} from "lucide-react";
+import { rpc, newClientMsgId } from "../../rpc/client";
+import type { ControlOp } from "../../rpc/types.generated";
+import { useAppStore } from "../../stores/app";
+import { permissionsPresetControl } from "../chat/slashCommands";
+
+interface TodoEntry {
+  id?: string;
+  content: string;
+  status: string;
+  phase?: string | null;
+}
+
+export const OverviewPanel: React.FC<{
+  sessionId: string;
+  workspace: string;
+}> = ({ sessionId, workspace }) => {
+  const queryClient = useQueryClient();
+  const pushToast = useAppStore((s) => s.pushToast);
+
+  const [goalInput, setGoalInput] = useState("");
+  const [newTodoText, setNewTodoText] = useState("");
+  const [newTodoPhase, setNewTodoPhase] = useState("");
+  const [collapsedPhases, setCollapsedPhases] = useState<Record<string, boolean>>({});
+  const [busyOp, setBusyOp] = useState(false);
+
+  const { data: showRaw, refetch: refetchShow } = useQuery({
+    queryKey: ["session-show", sessionId],
+    queryFn: () => rpc.call("session/show", { session_id: sessionId }),
+  });
+
+  const { data: usageRaw } = useQuery({
+    queryKey: ["session-usage", sessionId],
+    queryFn: () => rpc.call("session/usage", { session_id: sessionId }),
+  });
+
+  const { data: modelsData } = useQuery({
+    queryKey: ["models", workspace],
+    queryFn: () => rpc.call("models/list", { workspace }),
+  });
+
+  const { data: trustData, refetch: refetchTrust } = useQuery({
+    queryKey: ["trust", workspace],
+    queryFn: () => rpc.call("workspace/trust", { workspace }),
+  });
+
+  const { data: worktreeRaw, refetch: refetchWorktree } = useQuery({
+    queryKey: ["worktree", sessionId],
+    queryFn: () => rpc.call("session/worktree", { session_id: sessionId }),
+  });
+
+  const show = (showRaw ?? {}) as Record<string, unknown>;
+  const usage = (usageRaw ?? {}) as Record<string, unknown>;
+  const worktree = (worktreeRaw ?? null) as Record<string, unknown> | null;
+
+  const currentModel = String(show.model ?? "");
+  const currentEffort = String(show.effort ?? "medium");
+  const currentMode = String(show.mode ?? "build");
+  const backend = String(show.backend ?? "native");
+  const backendProfile = show.backend_profile ? String(show.backend_profile) : null;
+  const goalObj = show.goal as { text?: string; check?: string; done?: boolean } | null | undefined;
+  const autoObj = show.auto as { active?: boolean; turns_done?: number; max_turns?: number } | null | undefined;
+  const permObj = show.permissions as { preset?: string; network?: boolean; gpu?: boolean } | null | undefined;
+  const ctxWindow = Number(show.context_window ?? 0);
+  const ctxUsed = Number(
+    (show.context as Record<string, unknown> | undefined)?.tokens ??
+      usage.last_input_tokens ??
+      0,
+  );
+  const ctxPct = ctxWindow > 0 ? Math.min(100, Math.round((ctxUsed / ctxWindow) * 100)) : 0;
+
+  const todos: TodoEntry[] = useMemo(() => {
+    const raw = show.todos ?? show.todo;
+    if (!Array.isArray(raw)) return [];
+    return raw.map((t) => {
+      const o = (t ?? {}) as Record<string, unknown>;
+      return {
+        id: typeof o.id === "string" ? o.id : undefined,
+        content: String(o.content ?? o.text ?? ""),
+        status: String(o.status ?? "pending"),
+        phase: typeof o.phase === "string" && o.phase ? o.phase : null,
+      };
+    });
+  }, [show.todos, show.todo]);
+
+  const todoByPhase = useMemo(() => {
+    const map = new Map<string, Array<{ item: TodoEntry; index: number }>>();
+    todos.forEach((item, index) => {
+      const phase = item.phase || "默认阶段";
+      const list = map.get(phase) ?? [];
+      list.push({ item, index });
+      map.set(phase, list);
+    });
+    return Array.from(map.entries());
+  }, [todos]);
+
+  const applyControl = async (control: ControlOp) => {
+    setBusyOp(true);
+    try {
+      const res = await rpc.call("control/apply", {
+        session_id: sessionId,
+        workspace,
+        control,
+      });
+      if (res.report) pushToast("ok", res.report);
+      void refetchShow();
+      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyOp(false);
+    }
+  };
+
+  const saveTodos = async (next: TodoEntry[]) => {
+    await applyControl({
+      set_todo: next.map((t) => ({
+        text: t.content,
+        status: t.status,
+        phase: t.phase ?? null,
+      })),
+    });
+  };
+
+  const cycleTodoStatus = (index: number) => {
+    const order = ["pending", "in_progress", "completed"];
+    const next = todos.slice();
+    const cur = next[index].status;
+    const nextStatus = order[(order.indexOf(cur) + 1) % order.length];
+    next[index] = { ...next[index], status: nextStatus };
+    void saveTodos(next);
+  };
+
+  const addTodo = () => {
+    if (!newTodoText.trim()) return;
+    const next: TodoEntry[] = [
+      ...todos,
+      {
+        content: newTodoText.trim(),
+        status: "pending",
+        phase: newTodoPhase.trim() || null,
+      },
+    ];
+    setNewTodoText("");
+    void saveTodos(next);
+  };
+
+  const deleteTodo = (index: number) => {
+    const next = todos.filter((_, i) => i !== index);
+    void saveTodos(next);
+  };
+
+  const triggerCompact = async () => {
+    setBusyOp(true);
+    try {
+      await rpc.call("turn/start", {
+        workspace,
+        session_id: sessionId,
+        turn: { compact: {} },
+        client_msg_id: newClientMsgId(),
+      });
+      pushToast("ok", "已发起上下文压缩");
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyOp(false);
+    }
+  };
+
+  const toggleTrust = async (trusted: boolean) => {
+    try {
+      await rpc.call("workspace/trust", { workspace, set: trusted });
+      void refetchTrust();
+      void queryClient.invalidateQueries({ queryKey: ["workspaces"] });
+      pushToast("ok", trusted ? "已信任工作区" : "已取消工作区信任");
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const removeWorktree = async (force: boolean) => {
+    try {
+      await rpc.call("session/worktreeRemove", { session_id: sessionId, force });
+      void refetchWorktree();
+      pushToast("ok", "已清理 Worktree");
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const totalCost = Number(usage.cost_usd ?? show.own_cost_usd ?? 0);
+  const inputTokens = Number(usage.input_tokens ?? 0);
+  const outputTokens = Number(usage.output_tokens ?? 0);
+  const cachedTokens = Number(usage.cached_input_tokens ?? 0);
+  const cacheRate = inputTokens > 0 ? Math.round((cachedTokens / inputTokens) * 100) : 0;
+
+  return (
+    <div className="space-y-4 p-3 text-xs">
+      {/* Backend / Model / Effort */}
+      <section
+        className="space-y-2.5 rounded-md border p-2.5"
+        style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+      >
+        <div className="flex items-center justify-between">
+          <span className="font-semibold">模型与运行参数</span>
+          {backend === "acp" && (
+            <span
+              className="mono rounded px-1.5 py-0.5 text-[10px]"
+              style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+            >
+              acp:{backendProfile || "agent"}
+            </span>
+          )}
+        </div>
+
+        <div className="space-y-2">
+          <div>
+            <label className="mb-1 block text-[11px]" style={{ color: "var(--text-secondary)" }}>
+              模型
+            </label>
+            <select
+              disabled={busyOp || backend === "acp"}
+              value={currentModel}
+              onChange={(e) => void applyControl({ set_model: e.target.value })}
+              className="w-full rounded border px-2 py-1 text-xs"
+              style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
+            >
+              {currentModel && <option value={currentModel}>{currentModel}</option>}
+              {(((modelsData as { models?: Array<{ name: string; context_window?: number }> } | undefined)?.models) ?? [])
+                .filter((m) => m.name !== currentModel)
+                .map((m) => (
+                  <option key={m.name} value={m.name}>
+                    {m.name}
+                    {m.context_window ? ` (${Math.round(m.context_window / 1000)}K)` : ""}
+                  </option>
+                ))}
+            </select>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="mb-1 block text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                推理强度
+              </label>
+              <select
+                disabled={busyOp || backend === "acp"}
+                value={currentEffort}
+                onChange={(e) => void applyControl({ set_effort: e.target.value })}
+                className="w-full rounded border px-2 py-1 text-xs"
+                style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
+              >
+                {["low", "medium", "high", "max"].map((lvl) => (
+                  <option key={lvl} value={lvl}>
+                    {lvl}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                工作模式
+              </label>
+              <button
+                type="button"
+                disabled={busyOp}
+                onClick={() =>
+                  void applyControl({ set_mode: currentMode === "plan" ? "build" : "plan" })
+                }
+                className="w-full rounded border px-2 py-1 text-xs font-medium hover:bg-[var(--bg-hover)]"
+                style={{
+                  borderColor: currentMode === "plan" ? "var(--accent)" : "var(--border-default)",
+                  color: currentMode === "plan" ? "var(--accent)" : "var(--text-primary)",
+                }}
+              >
+                {currentMode === "plan" ? "Plan 模式" : "Build 模式"}
+              </button>
+            </div>
+          </div>
+
+          {/* Permissions preset */}
+          <div>
+            <label className="mb-1 flex items-center gap-1 text-[11px]" style={{ color: "var(--text-secondary)" }}>
+              <Shield size={11} />
+              <span>权限预设</span>
+            </label>
+            <div className="grid grid-cols-4 gap-1">
+              {[
+                { id: "read-only", label: "只读" },
+                { id: "default", label: "默认" },
+                { id: "auto", label: "自动" },
+                { id: "full-access", label: "完全" },
+              ].map((p) => {
+                const active = (permObj?.preset ?? "default") === p.id;
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    disabled={busyOp}
+                    onClick={() => {
+                      const ctrl = permissionsPresetControl(p.id);
+                      if (ctrl) void applyControl(ctrl);
+                    }}
+                    className="rounded border py-1 text-[11px]"
+                    style={{
+                      borderColor: active ? "var(--accent)" : "var(--border-subtle)",
+                      background: active ? "var(--accent-soft)" : "transparent",
+                      color: active ? "var(--accent)" : "var(--text-secondary)",
+                    }}
+                  >
+                    {p.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Context & Usage */}
+      <section
+        className="space-y-2 rounded-md border p-2.5"
+        style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+      >
+        <div className="flex items-center justify-between">
+          <span className="font-semibold">上下文与用量</span>
+          <span className="tabular mono text-[11px]" style={{ color: "var(--text-secondary)" }}>
+            ${totalCost.toFixed(4)}
+          </span>
+        </div>
+        {ctxWindow > 0 && (
+          <div>
+            <div className="mb-1 flex justify-between text-[11px]" style={{ color: "var(--text-secondary)" }}>
+              <span className="tabular">{ctxUsed.toLocaleString()} / {ctxWindow.toLocaleString()}</span>
+              <span className="tabular">{ctxPct}%</span>
+            </div>
+            <div className="h-1.5 overflow-hidden rounded-full" style={{ background: "var(--bg-elevated)" }}>
+              <div
+                className="h-full"
+                style={{
+                  width: `${ctxPct}%`,
+                  background: ctxPct >= 85 ? "var(--danger)" : ctxPct >= 65 ? "var(--warn)" : "var(--accent)",
+                }}
+              />
+            </div>
+          </div>
+        )}
+        <div className="grid grid-cols-3 gap-1.5 text-[11px]">
+          <div className="rounded p-1.5" style={{ background: "var(--bg-surface)" }}>
+            <div style={{ color: "var(--text-muted)" }}>输入</div>
+            <div className="tabular font-medium">{inputTokens.toLocaleString()}</div>
+          </div>
+          <div className="rounded p-1.5" style={{ background: "var(--bg-surface)" }}>
+            <div style={{ color: "var(--text-muted)" }}>输出</div>
+            <div className="tabular font-medium">{outputTokens.toLocaleString()}</div>
+          </div>
+          <div className="rounded p-1.5" style={{ background: "var(--bg-surface)" }}>
+            <div style={{ color: "var(--text-muted)" }}>缓存命中</div>
+            <div className="tabular font-medium">{cacheRate}%</div>
+          </div>
+        </div>
+        <div className="flex flex-wrap gap-1.5 pt-1">
+          <button
+            type="button"
+            disabled={busyOp}
+            onClick={() => void triggerCompact()}
+            className="rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+            style={{ borderColor: "var(--border-default)" }}
+          >
+            压缩上下文
+          </button>
+          <button
+            type="button"
+            disabled={busyOp}
+            onClick={() => void applyControl({ unfold: {} })}
+            className="rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+            style={{ borderColor: "var(--border-default)" }}
+          >
+            展开折叠
+          </button>
+          <button
+            type="button"
+            disabled={busyOp}
+            onClick={() => void applyControl({ reload: {} })}
+            className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+            style={{ borderColor: "var(--border-default)" }}
+          >
+            <RefreshCw size={11} />
+            重载配置
+          </button>
+        </div>
+      </section>
+
+      {/* Goal & Autonomous mode */}
+      <section
+        className="space-y-2 rounded-md border p-2.5"
+        style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+      >
+        <div className="flex items-center justify-between">
+          <span className="inline-flex items-center gap-1 font-semibold">
+            <Target size={12} />
+            <span>目标与自主模式</span>
+          </span>
+          <button
+            type="button"
+            disabled={busyOp}
+            onClick={() =>
+              void applyControl(
+                autoObj?.active ? { stop_auto: {} } : { start_auto: { turns: 20 } },
+              )
+            }
+            className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px]"
+            style={{
+              background: autoObj?.active ? "var(--warn-soft)" : "var(--bg-elevated)",
+              color: autoObj?.active ? "var(--warn)" : "var(--text-secondary)",
+            }}
+          >
+            {autoObj?.active ? <Square size={10} /> : <Play size={10} />}
+            <span>
+              {autoObj?.active
+                ? `停止自主 (${autoObj.turns_done ?? 0}/${autoObj.max_turns ?? "∞"})`
+                : "开启自主"}
+            </span>
+          </button>
+        </div>
+        {goalObj?.text ? (
+          <div className="flex items-start justify-between gap-2 rounded p-2" style={{ background: "var(--bg-surface)" }}>
+            <div className="break-words">{goalObj.text}</div>
+            <button
+              type="button"
+              onClick={() => void applyControl({ clear_goal: {} })}
+              className="shrink-0 text-[11px] hover:underline"
+              style={{ color: "var(--danger)" }}
+            >
+              清除
+            </button>
+          </div>
+        ) : (
+          <div className="flex gap-1.5">
+            <input
+              value={goalInput}
+              onChange={(e) => setGoalInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && goalInput.trim()) {
+                  void applyControl({ set_goal: { text: goalInput.trim() } });
+                  setGoalInput("");
+                }
+              }}
+              placeholder="设定本会话目标..."
+              className="flex-1 rounded border px-2 py-1 text-xs"
+              style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
+            />
+            <button
+              type="button"
+              disabled={!goalInput.trim()}
+              onClick={() => {
+                if (!goalInput.trim()) return;
+                void applyControl({ set_goal: { text: goalInput.trim() } });
+                setGoalInput("");
+              }}
+              className="rounded border px-2 py-1 text-xs hover:bg-[var(--bg-hover)] disabled:opacity-40"
+              style={{ borderColor: "var(--border-default)" }}
+            >
+              设定
+            </button>
+          </div>
+        )}
+      </section>
+
+      {/* Phased Todo List */}
+      <section
+        className="space-y-2 rounded-md border p-2.5"
+        style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+      >
+        <div className="flex items-center justify-between">
+          <span className="inline-flex items-center gap-1 font-semibold">
+            <CheckSquare size={12} />
+            <span>待办清单</span>
+          </span>
+          <span className="tabular text-[11px]" style={{ color: "var(--text-muted)" }}>
+            {todos.filter((t) => t.status === "completed").length}/{todos.length}
+          </span>
+        </div>
+
+        {todoByPhase.map(([phase, list]) => {
+          const collapsed = Boolean(collapsedPhases[phase]);
+          const done = list.filter((x) => x.item.status === "completed").length;
+          return (
+            <div key={phase} className="space-y-1">
+              <button
+                type="button"
+                onClick={() => setCollapsedPhases((m) => ({ ...m, [phase]: !collapsed }))}
+                className="flex w-full items-center gap-1 text-left text-[11px] font-medium"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                {collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                <span className="truncate">{phase}</span>
+                <span className="tabular ml-auto" style={{ color: "var(--text-muted)" }}>
+                  {done}/{list.length}
+                </span>
+              </button>
+              {!collapsed &&
+                list.map(({ item, index }) => (
+                  <div
+                    key={index}
+                    className="group flex items-start gap-1.5 rounded px-1.5 py-1 hover:bg-[var(--bg-hover)]"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => cycleTodoStatus(index)}
+                      className="mt-0.5 shrink-0 rounded border px-1 text-[10px]"
+                      style={{
+                        borderColor:
+                          item.status === "completed"
+                            ? "var(--ok)"
+                            : item.status === "in_progress"
+                              ? "var(--accent)"
+                              : "var(--border-strong)",
+                        color:
+                          item.status === "completed"
+                            ? "var(--ok)"
+                            : item.status === "in_progress"
+                              ? "var(--accent)"
+                              : "var(--text-muted)",
+                      }}
+                      title="点击切换状态"
+                    >
+                      {item.status === "completed"
+                        ? "✓"
+                        : item.status === "in_progress"
+                          ? "…"
+                          : "○"}
+                    </button>
+                    <span
+                      className={`flex-1 break-words ${item.status === "completed" ? "line-through opacity-60" : ""}`}
+                    >
+                      {item.content}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => deleteTodo(index)}
+                      className="hidden shrink-0 rounded p-0.5 hover:bg-[var(--bg-active)] group-hover:inline-flex"
+                      style={{ color: "var(--danger)" }}
+                      title="删除"
+                    >
+                      <Trash2 size={11} />
+                    </button>
+                  </div>
+                ))}
+            </div>
+          );
+        })}
+
+        <div className="space-y-1 pt-1">
+          <div className="flex gap-1">
+            <input
+              value={newTodoText}
+              onChange={(e) => setNewTodoText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") addTodo();
+              }}
+              placeholder="新增待办..."
+              className="flex-1 rounded border px-2 py-1 text-xs"
+              style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
+            />
+            <button
+              type="button"
+              onClick={addTodo}
+              disabled={!newTodoText.trim()}
+              className="inline-flex items-center rounded border px-2 py-1 hover:bg-[var(--bg-hover)] disabled:opacity-40"
+              style={{ borderColor: "var(--border-default)" }}
+              title="添加"
+            >
+              <Plus size={12} />
+            </button>
+          </div>
+          <input
+            value={newTodoPhase}
+            onChange={(e) => setNewTodoPhase(e.target.value)}
+            placeholder="阶段名（可选）"
+            className="w-full rounded border px-2 py-1 text-[11px]"
+            style={{ background: "var(--bg-input)", borderColor: "var(--border-subtle)" }}
+          />
+        </div>
+      </section>
+
+      {/* Workspace Trust & Worktree */}
+      <section
+        className="space-y-2 rounded-md border p-2.5"
+        style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+      >
+        <div className="flex items-center justify-between">
+          <span className="font-semibold">工作区信任</span>
+          <span
+            className="rounded px-1.5 py-0.5 text-[10px]"
+            style={{
+              background:
+                trustData?.trust === "trusted" ? "var(--ok-soft)" : "var(--warn-soft)",
+              color: trustData?.trust === "trusted" ? "var(--ok)" : "var(--warn)",
+            }}
+          >
+            {trustData?.trust ?? "checking"}
+          </span>
+        </div>
+        <div className="mono break-all text-[11px]" style={{ color: "var(--text-secondary)" }}>
+          {workspace}
+        </div>
+        <div className="flex gap-1.5">
+          {trustData?.trust !== "trusted" ? (
+            <button
+              type="button"
+              onClick={() => void toggleTrust(true)}
+              className="rounded border px-2 py-1 text-[11px]"
+              style={{ borderColor: "var(--ok)", color: "var(--ok)" }}
+            >
+              信任此项目
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void toggleTrust(false)}
+              className="rounded border px-2 py-1 text-[11px]"
+              style={{ borderColor: "var(--border-default)", color: "var(--text-secondary)" }}
+            >
+              取消信任
+            </button>
+          )}
+        </div>
+
+        {worktree && Boolean(worktree.path) && (
+          <div className="mt-2 border-t pt-2" style={{ borderColor: "var(--border-subtle)" }}>
+            <div className="mb-1 flex items-center gap-1 font-semibold">
+              <GitBranch size={12} />
+              <span>隔离 Worktree</span>
+            </div>
+            <div className="mono break-all text-[11px]" style={{ color: "var(--text-secondary)" }}>
+              {String(worktree.branch ?? "")} · {String(worktree.path)}
+            </div>
+            <div className="mt-1.5 flex gap-1.5">
+              <button
+                type="button"
+                onClick={() => void removeWorktree(false)}
+                className="rounded border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                style={{ borderColor: "var(--border-default)" }}
+              >
+                删除 Worktree
+              </button>
+              <button
+                type="button"
+                onClick={() => void removeWorktree(true)}
+                className="rounded border px-2 py-0.5 text-[11px] hover:bg-[var(--danger-soft)]"
+                style={{ borderColor: "var(--danger)", color: "var(--danger)" }}
+              >
+                强制删除
+              </button>
+            </div>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+};

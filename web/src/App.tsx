@@ -1,0 +1,720 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  Activity,
+  AlertTriangle,
+  Command,
+  Eye,
+  FileCode2,
+  FileDiff,
+  Globe,
+  HelpCircle,
+  LayoutGrid,
+  ListTree,
+  LogOut,
+  Menu,
+  Moon,
+  PanelRight,
+  SlidersHorizontal,
+  Sun,
+  Terminal,
+  X,
+} from "lucide-react";
+import { fetchAuthStatus, logout, type AuthStatus } from "./rpc/auth";
+import type { SessionSummary } from "./rpc/types.generated";
+import { rpc, newClientMsgId, type ActiveSubscription } from "./rpc/client";
+import { SessionSyncManager } from "./rpc/sync";
+import { createEmptyLiveSession, useAppStore, type RightDrawerTab } from "./stores/app";
+import { LoginView } from "./components/LoginView";
+import { Sidebar } from "./features/sessions/Sidebar";
+import { Timeline } from "./features/chat/Timeline";
+import { Composer } from "./features/chat/Composer";
+import { BtwDrawer } from "./features/chat/BtwDrawer";
+import { executeSlashOrBang } from "./features/chat/slashCommands";
+import { DecisionPanel } from "./features/decisions/DecisionPanel";
+import { OverviewPanel } from "./features/overview/OverviewPanel";
+import { FileWorkbenchPanel } from "./features/files/FileWorkbenchPanel";
+import { DiffPanel } from "./features/diff/DiffPanel";
+import { JobsArtifactsPanel } from "./features/jobs/JobsArtifactsPanel";
+import { WebHandoffPanel } from "./features/webtools/WebHandoffPanel";
+import { BoardView } from "./features/board/BoardView";
+import { Modals } from "./features/modals/Modals";
+
+const DETAIL_LABELS = ["精简", "折叠", "轻度", "全量"] as const;
+
+export const App: React.FC = () => {
+  const queryClient = useQueryClient();
+  const [auth, setAuth] = useState<AuthStatus | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+
+  const theme = useAppStore((s) => s.theme);
+  const toggleTheme = useAppStore((s) => s.toggleTheme);
+  const connectionState = useAppStore((s) => s.connectionState);
+  const sidebarOpen = useAppStore((s) => s.sidebarOpen);
+  const setSidebarOpen = useAppStore((s) => s.setSidebarOpen);
+  const rightDrawerOpen = useAppStore((s) => s.rightDrawerOpen);
+  const setRightDrawerOpen = useAppStore((s) => s.setRightDrawerOpen);
+  const rightDrawerTab = useAppStore((s) => s.rightDrawerTab);
+  const setRightDrawerTab = useAppStore((s) => s.setRightDrawerTab);
+  const openRightTab = useAppStore((s) => s.openRightTab);
+  const viewMode = useAppStore((s) => s.viewMode);
+  const setViewMode = useAppStore((s) => s.setViewMode);
+  const setActiveModal = useAppStore((s) => s.setActiveModal);
+  const detailLevel = useAppStore((s) => s.detailLevel);
+  const cycleDetailLevel = useAppStore((s) => s.cycleDetailLevel);
+  const openTabs = useAppStore((s) => s.openTabs);
+  const activeSessionId = useAppStore((s) => s.activeSessionId);
+  const selectSession = useAppStore((s) => s.selectSession);
+  const closeTab = useAppStore((s) => s.closeTab);
+  const decisions = useAppStore((s) => s.decisions);
+  const toasts = useAppStore((s) => s.toasts);
+  const dismissToast = useAppStore((s) => s.dismissToast);
+  const live = useAppStore((s) =>
+    s.activeSessionId ? s.sessions[s.activeSessionId] : undefined,
+  );
+
+  const syncRef = useRef<SessionSyncManager | null>(null);
+  const btwSubsRef = useRef<Map<string, { sub: ActiveSubscription | null; gen: number }>>(
+    new Map(),
+  );
+
+  const checkAuth = useCallback(async () => {
+    setAuthLoading(true);
+    try {
+      const st = await fetchAuthStatus();
+      setAuth(st);
+      useAppStore.getState().setGatewayMeta({
+        defaultWorkspace: st.default_workspace,
+        remoteHost: st.remote,
+        allowDaemonStop: st.allow_daemon_stop,
+      });
+    } catch {
+      setAuth({
+        authenticated: false,
+        no_auth: false,
+        version: "",
+        remote: null,
+        default_workspace: null,
+        allow_daemon_stop: false,
+      });
+    } finally {
+      setAuthLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void checkAuth();
+  }, [checkAuth]);
+
+  // Connect WS & SessionSyncManager once authenticated
+  useEffect(() => {
+    if (!auth?.authenticated) {
+      rpc.stop();
+      return;
+    }
+    const unsubState = rpc.onStateChange((st, info) => {
+      useAppStore.getState().setConnection(st, info);
+      if (st !== "connected") {
+        // Clear stale in-flight BTW spinners when the underlying WS drops.
+        for (const entry of btwSubsRef.current.values()) {
+          entry.gen += 1;
+          entry.sub = null;
+        }
+        useAppStore.getState().failAllRunningBtw("连接已断开，请重试");
+      }
+    });
+    const unsubAuthLost = rpc.onAuthLost(() => {
+      setAuth((prev) => (prev ? { ...prev, authenticated: false } : prev));
+    });
+    const sync = new SessionSyncManager(queryClient);
+    syncRef.current = sync;
+    sync.start();
+    rpc.start();
+
+    return () => {
+      sync.stop();
+      syncRef.current = null;
+      unsubState();
+      unsubAuthLost();
+      rpc.stop();
+    };
+  }, [auth?.authenticated, queryClient]);
+
+  // Subscribe to active session whenever it changes
+  useEffect(() => {
+    if (!auth?.authenticated) return;
+    void syncRef.current?.setActiveSession(activeSessionId);
+  }, [auth?.authenticated, activeSessionId]);
+
+  const { data: sessionsData } = useQuery({
+    queryKey: ["sessions"],
+    queryFn: () => rpc.call("sessions/list", { all: true }),
+    enabled: Boolean(auth?.authenticated) && connectionState === "connected",
+  });
+
+  const sessionsById = useMemo(() => {
+    const map = new Map<string, SessionSummary>();
+    for (const s of sessionsData?.sessions ?? []) {
+      map.set(s.session_id, s);
+    }
+    return map;
+  }, [sessionsData]);
+
+  // Auto-select most recent session if none active
+  useEffect(() => {
+    if (!activeSessionId && sessionsData?.sessions?.length) {
+      selectSession(sessionsData.sessions[0].session_id);
+    }
+  }, [activeSessionId, sessionsData, selectSession]);
+
+  // Global keyboard shortcuts aligned with TUI
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setActiveModal("palette");
+      } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        setActiveModal("search");
+      } else if (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "o") {
+        e.preventDefault();
+        cycleDetailLevel();
+      } else if (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "g") {
+        e.preventDefault();
+        setViewMode(useAppStore.getState().viewMode === "board" ? "chat" : "board");
+      } else if (e.key === "Escape" && useAppStore.getState().activeModal) {
+        setActiveModal(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [cycleDetailLevel, setActiveModal, setViewMode]);
+
+  const activeSummary = activeSessionId ? sessionsById.get(activeSessionId) : undefined;
+  const activeWorkspace = activeSummary?.workspace || auth?.default_workspace || "";
+  const { data: activeShowRaw } = useQuery({
+    queryKey: ["session-show", activeSessionId],
+    queryFn: () => rpc.call("session/show", { session_id: activeSessionId! }),
+    enabled: Boolean(auth?.authenticated) && connectionState === "connected" && Boolean(activeSessionId),
+  });
+  const activeMode =
+    activeShowRaw && typeof (activeShowRaw as Record<string, unknown>).mode === "string"
+      ? String((activeShowRaw as Record<string, unknown>).mode)
+      : undefined;
+  const activeLive = useMemo(
+    () => live ?? (activeSessionId ? createEmptyLiveSession(activeSessionId) : null),
+    [live, activeSessionId],
+  );
+  const decisionCount = Object.keys(decisions).length;
+
+  const cancelBtwFor = useCallback(async (sessionId: string, clearTopic = false) => {
+    const entry = btwSubsRef.current.get(sessionId);
+    const nextGen = (entry?.gen ?? 0) + 1;
+    const oldSub = entry?.sub ?? null;
+    btwSubsRef.current.set(sessionId, { sub: null, gen: nextGen });
+    const reqId = useAppStore.getState().sessions[sessionId]?.btw.requestId;
+    if (oldSub) {
+      await oldSub.unsubscribe().catch(() => {});
+    }
+    if (reqId) {
+      await rpc
+        .call("session/btwCancel", { session_id: sessionId, request_id: reqId })
+        .catch(() => {});
+    }
+    if (clearTopic) {
+      useAppStore.getState().clearBtw(sessionId);
+    } else {
+      useAppStore.getState().failBtwRequest(sessionId, "已取消");
+    }
+  }, []);
+
+  const startBtw = useCallback(
+    async (question: string) => {
+      if (!activeSessionId) return;
+      const targetSid = activeSessionId;
+      const store = useAppStore.getState();
+      const prevTurns = (store.sessions[targetSid]?.btw.turns ?? []).filter(
+        (t) => t.question && t.answer,
+      );
+      const reqId = newClientMsgId();
+      const prevEntry = btwSubsRef.current.get(targetSid);
+      const gen = (prevEntry?.gen ?? 0) + 1;
+      btwSubsRef.current.set(targetSid, { sub: null, gen });
+      if (prevEntry?.sub) {
+        await prevEntry.sub.unsubscribe().catch(() => {});
+      }
+
+      store.startBtwRequest(targetSid, question, reqId);
+      let finishedEarly = false;
+      try {
+        const sub = await rpc.subscribe(
+          "session/btwSubscribe",
+          {
+            session_id: targetSid,
+            workspace: activeWorkspace || undefined,
+            question,
+            history: prevTurns,
+            request_id: reqId,
+          },
+          (notif) => {
+            const curEntry = btwSubsRef.current.get(targetSid);
+            if (!curEntry || curEntry.gen !== gen) return;
+            const st = useAppStore.getState();
+            const finishSub = () => {
+              finishedEarly = true;
+              const s = curEntry.sub;
+              curEntry.sub = null;
+              if (s) void s.unsubscribe().catch(() => {});
+            };
+            if (notif.type === "delta") st.appendBtwDelta(targetSid, notif.text);
+            else if (notif.type === "reset") st.resetBtwStream(targetSid);
+            else if (notif.type === "done") {
+              st.finishBtwRequest(targetSid, notif.text);
+              finishSub();
+            } else if (notif.type === "cancelled") {
+              st.failBtwRequest(targetSid, "已取消");
+              finishSub();
+            } else if (notif.type === "error") {
+              st.failBtwRequest(targetSid, notif.message);
+              finishSub();
+            }
+          },
+        );
+        const curEntry = btwSubsRef.current.get(targetSid);
+        if (finishedEarly || !curEntry || curEntry.gen !== gen) {
+          await sub.unsubscribe().catch(() => {});
+          return;
+        }
+        curEntry.sub = sub;
+      } catch (err) {
+        const curEntry = btwSubsRef.current.get(targetSid);
+        if (curEntry && curEntry.gen === gen) {
+          useAppStore
+            .getState()
+            .failBtwRequest(targetSid, err instanceof Error ? err.message : String(err));
+        }
+      }
+    },
+    [activeSessionId, activeWorkspace],
+  );
+
+  const runSlashFromPalette = useCallback(
+    (cmdText: string) => {
+      if (!activeSessionId || !activeLive) return;
+      void executeSlashOrBang(cmdText, {
+        sessionId: activeSessionId,
+        workspace: activeWorkspace,
+        busy: activeLive.busy,
+        turnId: activeLive.turnId,
+        currentMode: activeMode,
+        onStartBtw: (q) => void startBtw(q),
+        onRefreshSession: () => {
+          void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+          void queryClient.invalidateQueries({ queryKey: ["session-show", activeSessionId] });
+        },
+      });
+    },
+    [activeSessionId, activeLive, activeWorkspace, activeMode, startBtw, queryClient],
+  );
+
+  if (authLoading) {
+    return (
+      <div className="flex h-full items-center justify-center text-xs" style={{ color: "var(--text-muted)" }}>
+        正在连接 Praxis Web...
+      </div>
+    );
+  }
+
+  if (!auth?.authenticated) {
+    return (
+      <LoginView
+        version={auth?.version}
+        remote={auth?.remote}
+        onAuthenticated={() => void checkAuth()}
+      />
+    );
+  }
+
+  const connColor =
+    connectionState === "connected"
+      ? "var(--ok)"
+      : connectionState === "reconnecting" || connectionState === "connecting"
+        ? "var(--warn)"
+        : "var(--danger)";
+
+  const drawerTabs: Array<{ id: RightDrawerTab; label: string; icon: React.ReactNode; badge?: number }> = [
+    { id: "overview", label: "概览", icon: <SlidersHorizontal size={13} /> },
+    {
+      id: "decisions",
+      label: "审批",
+      icon: <AlertTriangle size={13} />,
+      badge: decisionCount || undefined,
+    },
+    { id: "files", label: "文件", icon: <FileCode2 size={13} /> },
+    { id: "diff", label: "Diff", icon: <FileDiff size={13} /> },
+    { id: "jobs", label: "作业", icon: <Terminal size={13} /> },
+    { id: "web", label: "交接", icon: <Globe size={13} /> },
+  ];
+
+  return (
+    <div className="flex h-full min-h-0 w-full flex-col overflow-hidden">
+      {/* Top Bar */}
+      <header
+        className="flex h-11 shrink-0 items-center justify-between gap-2 border-b px-2.5 text-xs"
+        style={{
+          background: "var(--bg-surface)",
+          borderColor: "var(--border-subtle)",
+        }}
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setSidebarOpen(!sidebarOpen)}
+            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
+            title="切换侧栏"
+          >
+            <Menu size={15} />
+          </button>
+
+          {/* Open session tabs */}
+          <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+            {openTabs.map((tid) => {
+              const s = sessionsById.get(tid);
+              const active = tid === activeSessionId && viewMode === "chat";
+              return (
+                <div
+                  key={tid}
+                  className="group flex max-w-[190px] shrink-0 items-center gap-1 rounded-md border px-2 py-1"
+                  style={{
+                    background: active ? "var(--bg-active)" : "transparent",
+                    borderColor: active ? "var(--border-strong)" : "transparent",
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => selectSession(tid)}
+                    className="flex min-w-0 items-center gap-1.5 truncate text-left"
+                  >
+                    <span className="truncate font-medium">
+                      {s?.name || s?.title || tid.slice(0, 8)}
+                    </span>
+                    {s?.backend === "acp" && (
+                      <span
+                        className="mono rounded px-1 text-[10px]"
+                        style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                      >
+                        {s.backend_profile || "acp"}
+                      </span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      closeTab(tid);
+                    }}
+                    className="rounded p-0.5 opacity-60 hover:bg-[var(--bg-hover)] hover:opacity-100"
+                    aria-label="关闭标签页"
+                  >
+                    <X size={11} />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Right toolbar controls */}
+        <div className="flex shrink-0 items-center gap-1">
+          {decisionCount > 0 && (
+            <button
+              type="button"
+              onClick={() => openRightTab("decisions")}
+              className="inline-flex h-7 items-center gap-1 rounded-md border px-2 font-medium"
+              style={{
+                background: "var(--warn-soft)",
+                borderColor: "var(--warn)",
+                color: "var(--warn)",
+              }}
+            >
+              <AlertTriangle size={12} />
+              <span className="tabular">{decisionCount} 待决定</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={cycleDetailLevel}
+            className="hidden h-7 items-center gap-1 rounded px-2 hover:bg-[var(--bg-hover)] sm:inline-flex"
+            style={{ color: "var(--text-secondary)" }}
+            title="循环切换详情档位 (Ctrl+O)"
+          >
+            <Eye size={13} />
+            <span>{DETAIL_LABELS[detailLevel]}</span>
+          </button>
+
+          {activeSessionId && (
+            <button
+              type="button"
+              onClick={() => setActiveModal("outline")}
+              className="hidden h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)] md:inline-flex"
+              title="回复大纲 (/outline)"
+            >
+              <ListTree size={14} />
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setViewMode(viewMode === "board" ? "chat" : "board")}
+            className="inline-flex h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
+            style={{ color: viewMode === "board" ? "var(--accent)" : "var(--text-secondary)" }}
+            title="多会话看板 (Ctrl+G)"
+          >
+            <LayoutGrid size={14} />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveModal("palette")}
+            className="inline-flex h-7 items-center gap-1 rounded border px-2 hover:bg-[var(--bg-hover)]"
+            style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
+            title="命令面板 (Cmd+K)"
+          >
+            <Command size={12} />
+            <span className="hidden sm:inline">K</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveModal("status")}
+            className="inline-flex h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
+            title="系统状态与日志 (/status)"
+          >
+            <Activity size={14} style={{ color: connColor }} />
+          </button>
+
+          <button
+            type="button"
+            onClick={toggleTheme}
+            className="inline-flex h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
+            title="切换深色 / 浅色主题"
+          >
+            {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveModal("help")}
+            className="hidden h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)] sm:inline-flex"
+            title="帮助"
+          >
+            <HelpCircle size={14} />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setRightDrawerOpen(!rightDrawerOpen)}
+            className="inline-flex h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
+            style={{ color: rightDrawerOpen ? "var(--accent)" : "var(--text-secondary)" }}
+            title="开关右侧工作台"
+          >
+            <PanelRight size={14} />
+          </button>
+
+          {!auth.no_auth && (
+            <button
+              type="button"
+              onClick={async () => {
+                await logout();
+                setAuth((prev) => (prev ? { ...prev, authenticated: false } : prev));
+              }}
+              className="inline-flex h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
+              title="退出登录"
+            >
+              <LogOut size={13} />
+            </button>
+          )}
+        </div>
+      </header>
+
+      {/* Main Workspace Area */}
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
+        {/* Left Sidebar (overlay on narrow screens) */}
+        {sidebarOpen && (
+          <>
+            <div
+              className="fixed inset-0 z-20 bg-black/45 md:hidden"
+              onClick={() => setSidebarOpen(false)}
+            />
+            <div className="fixed inset-y-0 left-0 z-30 md:static md:z-auto">
+              <Sidebar />
+            </div>
+          </>
+        )}
+
+        {/* Center: Board OR Active Session Chat */}
+        <main className="flex min-h-0 min-w-0 flex-1 flex-col">
+          {viewMode === "board" ? (
+            <BoardView />
+          ) : activeSessionId && activeLive ? (
+            <>
+              <Timeline
+                sessionId={activeSessionId}
+                workspace={activeWorkspace}
+                live={activeLive}
+                onLoadOlder={() => void syncRef.current?.loadOlderPage(activeSessionId)}
+                onReloadLatest={() => void syncRef.current?.reloadLatestPage(activeSessionId)}
+              />
+              <BtwDrawer
+                sessionId={activeSessionId}
+                workspace={activeWorkspace}
+                btw={activeLive.btw}
+                onAsk={(q) => void startBtw(q)}
+                onCancel={() => void cancelBtwFor(activeSessionId, false)}
+                onClear={() => void cancelBtwFor(activeSessionId, true)}
+              />
+              <Composer
+                sessionId={activeSessionId}
+                workspace={activeWorkspace}
+                isAcp={activeSummary?.backend === "acp"}
+                currentMode={activeMode}
+                live={activeLive}
+                onStartBtw={(q) => void startBtw(q)}
+                onRefreshSession={() => {
+                  void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+                  void queryClient.invalidateQueries({
+                    queryKey: ["session-show", activeSessionId],
+                  });
+                }}
+              />
+            </>
+          ) : (
+            <div className="flex flex-1 flex-col items-center justify-center p-6 text-center text-sm">
+              <div className="font-semibold">选择一个会话，或在左侧新建会话</div>
+              <p className="mt-1 text-xs" style={{ color: "var(--text-secondary)" }}>
+                按 <kbd className="mono rounded border px-1 py-0.5">Cmd+K</kbd> 打开命令面板，或按{" "}
+                <kbd className="mono rounded border px-1 py-0.5">Ctrl+G</kbd> 进入多会话看板。
+              </p>
+            </div>
+          )}
+        </main>
+
+        {/* Right Workbench Drawer */}
+        {rightDrawerOpen && viewMode === "chat" && (
+          <aside
+            className="fixed inset-y-0 right-0 z-30 flex w-full max-w-[440px] flex-col border-l xl:static xl:z-auto xl:w-[400px] xl:shrink-0"
+            style={{
+              background: "var(--bg-surface)",
+              borderColor: "var(--border-subtle)",
+            }}
+          >
+            <div
+              className="flex items-center justify-between border-b px-2 py-1.5 text-xs"
+              style={{ borderColor: "var(--border-subtle)" }}
+            >
+              <div className="flex items-center gap-0.5 overflow-x-auto">
+                {drawerTabs.map((tab) => {
+                  const active = rightDrawerTab === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setRightDrawerTab(tab.id)}
+                      className="inline-flex shrink-0 items-center gap-1 rounded px-2 py-1"
+                      style={{
+                        background: active ? "var(--bg-active)" : "transparent",
+                        color: active ? "var(--text-primary)" : "var(--text-secondary)",
+                      }}
+                    >
+                      {tab.icon}
+                      <span>{tab.label}</span>
+                      {tab.badge ? (
+                        <span
+                          className="tabular rounded-full px-1.5 text-[10px]"
+                          style={{ background: "var(--warn)", color: "var(--text-inverse)" }}
+                        >
+                          {tab.badge}
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                onClick={() => setRightDrawerOpen(false)}
+                className="rounded p-1 hover:bg-[var(--bg-hover)]"
+                aria-label="收起工作台"
+              >
+                <X size={14} />
+              </button>
+            </div>
+
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              {rightDrawerTab === "decisions" ? (
+                <DecisionPanel />
+              ) : !activeSessionId ? (
+                <div className="p-6 text-center text-xs" style={{ color: "var(--text-muted)" }}>
+                  请先选择一个会话。
+                </div>
+              ) : rightDrawerTab === "overview" ? (
+                <OverviewPanel sessionId={activeSessionId} workspace={activeWorkspace} />
+              ) : rightDrawerTab === "files" ? (
+                <FileWorkbenchPanel
+                  key={activeWorkspace}
+                  sessionId={activeSessionId}
+                  workspace={activeWorkspace}
+                />
+              ) : rightDrawerTab === "diff" ? (
+                <DiffPanel workspace={activeWorkspace} />
+              ) : rightDrawerTab === "jobs" ? (
+                <JobsArtifactsPanel sessionId={activeSessionId} />
+              ) : (
+                <WebHandoffPanel sessionId={activeSessionId} workspace={activeWorkspace} />
+              )}
+            </div>
+          </aside>
+        )}
+      </div>
+
+      {/* Modals */}
+      <Modals
+        onJumpToSeq={(sid, seq) => void syncRef.current?.jumpToSeq(sid, seq)}
+        onRunSlashCommand={runSlashFromPalette}
+      />
+
+      {/* Toast stack */}
+      {toasts.length > 0 && (
+        <div className="fixed bottom-4 right-4 z-50 flex max-w-sm flex-col gap-1.5">
+          {toasts.map((t) => (
+            <div
+              key={t.id}
+              className="flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs shadow-md"
+              style={{
+                background: "var(--bg-elevated)",
+                borderColor:
+                  t.kind === "error"
+                    ? "var(--danger)"
+                    : t.kind === "warn"
+                      ? "var(--warn)"
+                      : t.kind === "ok"
+                        ? "var(--ok)"
+                        : "var(--border-strong)",
+              }}
+            >
+              <span>{t.text}</span>
+              <button
+                type="button"
+                onClick={() => dismissToast(t.id)}
+                className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
+              >
+                <X size={12} />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
