@@ -134,7 +134,7 @@ pub enum Command {
     /// `/todo`: edit this session's todo list.
     Todo,
     /// `/plan`: switch between build and plan mode.
-    Plan,
+    Plan(Option<String>),
     /// `/permissions`: choose the session permissions.
     Permissions,
     /// `/trust [on|off]`: show the trust picker, or set the trust directly.
@@ -482,9 +482,10 @@ pub fn parse(input: &str) -> Result<Command> {
     if text.is_empty() {
         return Err("空消息".into());
     }
-    let (name, arg) = text
-        .split_once(char::is_whitespace)
-        .map_or((text, ""), |(name, arg)| (name, arg.trim()));
+    let (name, arg) = match text.split_once(char::is_whitespace) {
+        Some((name, arg)) => (name, arg.trim()),
+        None => split_non_ascii_command(text).unwrap_or((text, "")),
+    };
     if !text.starts_with('/') && name != "!sh" && name != "!py" {
         return Ok(Command::Message(input.to_owned()));
     }
@@ -568,7 +569,7 @@ pub fn parse(input: &str) -> Result<Command> {
         "/name" => Ok(Command::Name(text_arg("/name <名字>")?)),
         "/watches" => bare(Command::Watches),
         "/todo" => bare(Command::Todo),
-        "/plan" => bare(Command::Plan),
+        "/plan" => Ok(Command::Plan((!arg.is_empty()).then(|| arg.to_owned()))),
         "/permissions" | "/permission" => permissions_command(arg),
         "/schedule" if arg.is_empty() => Ok(Command::Schedules),
         "/schedule" => crate::schedule::parse_tui_add(arg)
@@ -745,7 +746,7 @@ impl Command {
                 | Command::Drop(_)
                 | Command::Revert
                 | Command::Todo
-                | Command::Plan
+                | Command::Plan(_)
                 | Command::Permissions
                 | Command::Trust(_)
                 | Command::OpenFile(_)
@@ -921,8 +922,8 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "/plan",
-        "切换 build / plan 模式",
-        "在 build 与 plan 模式之间切换。\nplan 模式下 sandbox 强制只读并禁用越权。",
+        "切换计划模式，或直接开始规划 · [任务]",
+        "无参时在 build 与 plan 模式之间切换；带任务时直接进入 plan 模式并提交规划请求。\nplan 模式下 sandbox 强制只读并禁用越权。",
     ),
     (
         "/permissions",
@@ -1338,7 +1339,6 @@ pub fn takes_argument(name: &str) -> bool {
     matches!(
         name,
         "/steer"
-            | "/images"
             | "/image"
             | "/redirect"
             | "/find"
@@ -1356,6 +1356,15 @@ pub fn takes_argument(name: &str) -> bool {
     )
 }
 
+/// Split a command name immediately followed by non-ASCII text (e.g. `/plan重构认证`).
+fn split_non_ascii_command(text: &str) -> Option<(&'static str, &str)> {
+    COMMANDS.iter().find_map(|(cmd, ..)| {
+        let rest = text.strip_prefix(cmd)?;
+        let first = rest.chars().next()?;
+        (!first.is_ascii()).then_some((*cmd, rest))
+    })
+}
+
 /// The commands the input names so far: those whose name starts with it come
 /// first, then the ones whose name and description match it fuzzily. Once a
 /// space follows, arguments are being typed and nothing matches.
@@ -1363,6 +1372,7 @@ pub fn matches(input: &str) -> Vec<(&'static str, &'static str)> {
     // Let the parser handle exact aliases before fuzzy descriptions can steal Enter.
     if input.contains(char::is_whitespace)
         || matches!(input, "/exit" | "/resume" | "/delete" | "/permission")
+        || split_non_ascii_command(input).is_some()
     {
         return Vec::new();
     }
@@ -1413,7 +1423,7 @@ mod tests {
             Command::Control(ControlOp::StartAuto { .. }) => "start-auto",
             Command::Control(ControlOp::StopAuto {}) => "stop-auto",
             Command::Query(Query::Goal) => "goal",
-            Command::Plan => "plan",
+            Command::Plan(_) => "plan",
             Command::Permissions => "permissions",
             Command::Trust(None) => "trust",
             Command::Trust(Some(true)) => "trust on",

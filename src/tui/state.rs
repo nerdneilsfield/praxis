@@ -5,7 +5,7 @@
 #[path = "fork.rs"]
 mod fork;
 use super::{
-    cell::{self, Cell, Exec, Running},
+    cell::{self, Cell, Detail, Exec, Running},
     commands::{
         self, BtwCommand, Command, DropTarget, HandoffCommand, InboxTarget, PaletteAction, Query,
     },
@@ -253,6 +253,8 @@ pub enum Effect {
         model: Option<String>,
         /// The images of a message.
         images: Vec<EditorImage>,
+        /// Switch the session to this mode before calling `turn/start`.
+        ensure_mode: Option<Mode>,
     },
     /// Ctrl+V: attach the image on the clipboard, if there is one.
     PasteImage,
@@ -574,8 +576,10 @@ pub struct Tab {
     /// The executions this tab shows expanded on their own, whatever the
     /// global level. Keyed by event seq and call_id, never by screen row.
     pub exec_open: HashSet<(i64, Option<String>)>,
-    /// Counts the changes of `exec_open`, so the layout is anchored again
-    /// after one.
+    /// Reasoning and changes cells opened individually by cell index.
+    pub cell_open: HashSet<usize>,
+    /// Counts the changes of `exec_open` and `cell_open`, so the layout is
+    /// anchored again after one.
     pub exec_open_rev: u64,
     /// Replies and calls that finished while the timeline was not following
     /// the end. Shown on the dynamic line until the view returns to the end.
@@ -716,6 +720,7 @@ impl Tab {
             todo: Vec::new(),
             todo_open: HashMap::new(),
             exec_open: HashSet::new(),
+            cell_open: HashSet::new(),
             exec_open_rev: 0,
             unread: 0,
             jobs: Vec::new(),
@@ -851,6 +856,8 @@ impl Tab {
         self.pending_read = 0;
         self.log.clear();
         self.calls.clear();
+        self.cell_open.clear();
+        self.running = None;
         self.last_answer = None;
         self.turn_answers.clear();
         self.turn_answer_order.clear();
@@ -1328,13 +1335,61 @@ impl Tab {
         open
     }
 
-    /// The cells the user can open: executions, by index.
-    pub fn expandable(&self) -> Vec<usize> {
-        self.cells
-            .iter()
-            .enumerate()
-            .filter_map(|(index, cell)| matches!(cell, Cell::Exec(_)).then_some(index))
-            .collect()
+    pub fn cell_is_open(&self, index: usize) -> bool {
+        self.cell_open.contains(&index)
+    }
+
+    pub fn toggle_cell_open(&mut self, index: usize) -> bool {
+        let open = !self.cell_open.remove(&index);
+        if open {
+            self.cell_open.insert(index);
+        }
+        self.exec_open_rev += 1;
+        open
+    }
+
+    /// The cells the user can open: executions, reasoning, and changes, by index.
+    /// In `Detail::Summary`, mixed activity groups expose only their `Exec` cells
+    /// (matching the `N 次调用` header); pure-reasoning groups expose their
+    /// `Reasoning` cells.
+    pub fn expandable(&self, detail: Detail) -> Vec<usize> {
+        if detail != Detail::Summary {
+            return self
+                .cells
+                .iter()
+                .enumerate()
+                .filter_map(|(index, cell)| {
+                    matches!(cell, Cell::Exec(_) | Cell::Reasoning(_) | Cell::Changes(_))
+                        .then_some(index)
+                })
+                .collect();
+        }
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < self.cells.len() {
+            let group = cell::activity_len(&self.cells[at..]);
+            if group > 0 {
+                let slice = &self.cells[at..at + group];
+                let has_exec = slice.iter().any(|c| matches!(c, Cell::Exec(_)));
+                for (offset, c) in slice.iter().enumerate() {
+                    if (has_exec && matches!(c, Cell::Exec(_)))
+                        || (!has_exec && matches!(c, Cell::Reasoning(_)))
+                    {
+                        out.push(at + offset);
+                    }
+                }
+                at += group;
+            } else {
+                if matches!(
+                    self.cells[at],
+                    Cell::Exec(_) | Cell::Reasoning(_) | Cell::Changes(_)
+                ) {
+                    out.push(at);
+                }
+                at += 1;
+            }
+        }
+        out
     }
 
     /// Apply one event of the shown session. Returns whether it was new.
@@ -1357,7 +1412,29 @@ impl Tab {
             if fresh {
                 match event.kind.as_str() {
                     "turn_finished" => self.unseen = Some(Unseen::Done),
-                    "turn_failed" => self.unseen = Some(Unseen::Failed),
+                    "turn_failed" => {
+                        self.unseen = Some(Unseen::Failed);
+                        if self.turn_id.as_deref().is_none_or(|cur| cur == event.turn) {
+                            self.woke = None;
+                            self.running = None;
+                            self.end = Some(End::Failed);
+                        }
+                        let reason = event.payload["reason"].as_str().unwrap_or("turn failed");
+                        let text = if reason == "output_limit" {
+                            "模型输出达到上限".to_owned()
+                        } else {
+                            reason.to_owned()
+                        };
+                        self.hint = Some(format!("回合失败 · {text}"));
+                    }
+                    "decision_opened" => {
+                        let question = Question::opened(&event.payload);
+                        if !self.questions.iter().any(|q| q.id == question.id) {
+                            self.questions.push(question.clone());
+                        }
+                        self.ask(question);
+                    }
+                    "decision_resolved" => self.resolved(&event.payload),
                     _ => {}
                 }
             }
@@ -2591,8 +2668,8 @@ impl Tab {
                     field.push_str(text.trim());
                 }
             }
-            Some(Popup::Picker(p)) if p.kind == PickerKind::Palette => {
-                p.filter.push_str(text.trim());
+            Some(Popup::Picker(p)) if p.kind != PickerKind::Schedules => {
+                p.filter.push_str(&text.replace(['\r', '\n'], ""));
                 p.selected = 0;
             }
             Some(Popup::Btw(btw)) => btw.editor.paste(text),
@@ -2843,10 +2920,7 @@ impl Tab {
         {
             return None;
         }
-        match self.editor.single_line()? {
-            "/model" => Some(""),
-            input => input.strip_prefix("/model "),
-        }
+        self.editor.single_line()?.strip_prefix("/model ")
     }
 
     pub fn sync_model_preview(&mut self) -> bool {
@@ -3119,8 +3193,10 @@ impl Tab {
                     self.menu_index = 0;
                     if commands::takes_argument(&name) {
                         self.editor.set(&format!("{name} "));
+                        self.menu_off = true;
                     } else {
                         self.editor.set(&name);
+                        self.menu_off = true;
                         if key.code == KeyCode::Enter {
                             return Some(self.submit(link));
                         }
@@ -3135,11 +3211,13 @@ impl Tab {
         }
         if let Some((back, prefix)) = self.skill_token_at_cursor() {
             let items = self.skill_matches(&prefix);
-            return self.complete_menu_token(key, back, &items);
+            let token = format!("${prefix}");
+            return self.complete_menu_token(key, back, &token, &items);
         }
         if let Some((back, query)) = self.mention_token_at_cursor() {
             let items = self.mention_matches(&query);
-            return self.complete_menu_token(key, back, &items);
+            let token = format!("@{query}");
+            return self.complete_menu_token(key, back, &token, &items);
         }
         None
     }
@@ -3148,6 +3226,7 @@ impl Tab {
         &mut self,
         key: KeyEvent,
         back: usize,
+        token: &str,
         items: &[(String, String)],
     ) -> Option<Vec<Effect>> {
         if items.is_empty() {
@@ -3164,6 +3243,10 @@ impl Tab {
                 if key.code == KeyCode::Tab || key.modifiers.is_empty() =>
             {
                 let picked = &items[index].0;
+                if key.code == KeyCode::Enter && token == picked {
+                    self.menu_index = 0;
+                    return None;
+                }
                 self.menu_index = 0;
                 self.editor
                     .replace_before_cursor(back, &format!("{picked} "));
@@ -5051,10 +5134,22 @@ impl Tab {
                 self.popups.push(Popup::Todo(TodoEdit::new(&self.todo)));
                 Vec::new()
             }
-            Command::Plan => vec![Effect::Control {
+            Command::Plan(None) => vec![Effect::Control {
                 op: ControlOp::SetMode(self.mode.toggled()),
                 session: self.session.clone(),
             }],
+            Command::Plan(Some(prompt)) => {
+                if self.busy {
+                    if self.mode != Mode::Plan {
+                        return Err("回合进行中，请等待结束后再切换计划模式".into());
+                    }
+                    self.queue(prompt, None, self.editor.attached())?
+                } else {
+                    let images = self.editor.attached();
+                    let ensure_mode = (self.mode != Mode::Plan).then_some(Mode::Plan);
+                    self.start_with_mode(TurnOp::Message(prompt), images, ensure_mode)
+                }
+            }
             Command::Permissions => {
                 let current = self.effective_permissions();
                 let rows = Permissions::PRESETS
@@ -5230,18 +5325,44 @@ impl Tab {
     }
 
     fn start_with(&mut self, op: TurnOp, images: Vec<EditorImage>) -> Vec<Effect> {
+        self.start_with_mode(op, images, None)
+    }
+
+    fn start_with_mode(
+        &mut self,
+        op: TurnOp,
+        images: Vec<EditorImage>,
+        ensure_mode: Option<Mode>,
+    ) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        if self.history_window.is_some_and(|w| w.after_truncated) {
+            self.history_window = None;
+            self.window_events.clear();
+            if let Some(session) = self.session.clone() {
+                self.reset_conversation();
+                self.state_loaded = false;
+                self.timeline.scroll = usize::MAX;
+                effects.push(Effect::Attach {
+                    session,
+                    after: 0,
+                    snapshot_only: false,
+                });
+            }
+        }
         self.busy = true;
         self.submitting = true;
         self.turn_started = Some(Instant::now());
         self.turn_id = None;
         self.end = None;
         let model = self.session.is_none().then(|| self.model.clone()).flatten();
-        vec![Effect::Turn {
+        effects.push(Effect::Turn {
             op,
             session: self.session.clone(),
             model,
             images,
-        }]
+            ensure_mode,
+        });
+        effects
     }
 
     fn message(&mut self, text: String) -> Result<Vec<Effect>, String> {

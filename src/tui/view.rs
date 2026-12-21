@@ -333,6 +333,64 @@ pub fn render(app: &mut App, plan: &Plan, area: Rect, buffer: &mut Buffer) {
     bottom(app, plan, area, y, buffer);
 }
 
+fn ask_placeholder(ask: &Ask) -> String {
+    if ask.item().is_form() {
+        ask.item()
+            .fields
+            .get(ask.pick().focus)
+            .map(|field| field.label.clone())
+            .unwrap_or_else(|| "输入值".to_owned())
+    } else if ask.item().text_only() {
+        "输入答案".to_owned()
+    } else {
+        "其他".to_owned()
+    }
+}
+
+/// Draw a non-fullscreen popup over the bottom of a file view or peek.
+fn draw_inline_overlay(app: &mut App, area: Rect, buffer: &mut Buffer) {
+    let (bx, bw) = row(area.width.max(1));
+    let room = area.height.saturating_sub(2);
+    let (lines, options, ask_box) = match app.popups.last() {
+        Some(Popup::Ask(ask)) => ask_lines(ask, bw, room, area.height),
+        _ => (inline_popup(app, bw, room, None), Vec::new(), 0),
+    };
+    let total = (lines.len() as u16 + ask_box).min(area.height);
+    if total == 0 {
+        return;
+    }
+    let y0 = area.bottom().saturating_sub(total);
+    app.layout.options = options
+        .iter()
+        .enumerate()
+        .filter_map(|(row, option)| option.map(|option| (y0 + row as u16, option)))
+        .collect();
+    Clear.render(Rect::new(area.x + bx, y0, bw, total), buffer);
+    let mut y = y0;
+    for line in lines
+        .iter()
+        .take(usize::from(total.saturating_sub(ask_box)))
+    {
+        line.render(Rect::new(area.x + bx, y, bw, 1), buffer);
+        y += 1;
+    }
+    if ask_box > 0
+        && let Some(Popup::Ask(ask)) = app.popups.last_mut()
+    {
+        let placeholder = ask_placeholder(ask);
+        ask.editor.render(
+            Rect::new(
+                area.x + bx,
+                y,
+                bw,
+                ask_box.min(area.bottom().saturating_sub(y)),
+            ),
+            buffer,
+            &placeholder,
+        );
+    }
+}
+
 /// Everything below the conversation, from row `y` on: the inline popup,
 /// optional dynamic bar, status/info bar, the input and the hints.
 fn bottom(app: &mut App, plan: &Plan, area: Rect, mut y: u16, buffer: &mut Buffer) {
@@ -349,17 +407,7 @@ fn bottom(app: &mut App, plan: &Plan, area: Rect, mut y: u16, buffer: &mut Buffe
     if plan.ask_box > 0
         && let Some(Popup::Ask(ask)) = app.popups.last_mut()
     {
-        let placeholder = if ask.item().is_form() {
-            ask.item()
-                .fields
-                .get(ask.pick().focus)
-                .map(|field| field.label.clone())
-                .unwrap_or_else(|| "输入值".to_owned())
-        } else if ask.item().text_only() {
-            "输入答案".to_owned()
-        } else {
-            "其他".to_owned()
-        };
+        let placeholder = ask_placeholder(ask);
         ask.editor.render(
             Rect::new(area.x + plan.bx, y, plan.bw, plan.ask_box),
             buffer,
@@ -897,6 +945,7 @@ fn dynamic_line(app: &App, width: u16) -> Option<Line<'static>> {
         }
         inbox_spans.push(Span::raw(preview));
         if total == 1 {
+            #[cfg(not(unix))]
             inbox_spans.push(Span::styled(" · ^Z编辑", theme::muted()));
         } else {
             inbox_spans.push(Span::styled(
@@ -1892,14 +1941,8 @@ fn picker_lines(
 
 pub fn fullscreen(app: &mut App, frame: &mut Frame) {
     let area = frame.area();
-    let file_popup_open = matches!(
-        app.popups.last(),
-        Some(Popup::Picker(p)) if matches!(p.kind, PickerKind::FileOutline | PickerKind::FileLinks | PickerKind::FileCheckboxes | PickerKind::TableActions | PickerKind::FileHandoff | PickerKind::Sources)
-    ) || matches!(
-        app.popups.last(),
-        Some(Popup::Pager(p)) if matches!(p.source, PagerSource::Diagrams { .. })
-    );
-    if app.file_peek.is_some() && !file_popup_open {
+    let fullscreen_popup = app.popups.last().is_some_and(Popup::fullscreen);
+    if app.file_peek.is_some() && !fullscreen_popup {
         let buffer = frame.buffer_mut();
         app.pictures.begin_frame();
         match &mut app.file_peek {
@@ -1913,6 +1956,9 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
             }
             None => {}
         }
+        if !app.popups.is_empty() {
+            draw_inline_overlay(app, area, buffer);
+        }
         app.pictures.frame_done();
         return;
     }
@@ -1924,11 +1970,11 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
         board(app, area, frame.buffer_mut());
         return;
     }
-    if app.active_file.is_some() && !file_popup_open {
+    if app.active_file.is_some() && !fullscreen_popup {
         screen(app, area, frame.buffer_mut());
         return;
     }
-    if !app.popups.last().is_some_and(Popup::fullscreen) {
+    if !fullscreen_popup {
         screen(app, area, frame.buffer_mut());
         return;
     }
@@ -2532,6 +2578,8 @@ fn todo_color(status: &str) -> ratatui::style::Style {
     }
 }
 
+pub(super) const TODO_POPUP_HEAD: &str = "\0todo";
+
 fn append_todo_items(
     tab: &Tab,
     width: u16,
@@ -2934,6 +2982,7 @@ fn sidebar_panel(app: &App, area: Rect, buffer: &mut Buffer) -> Vec<(Rect, Strin
     if !app.todo.is_empty() {
         let done = app.todo.iter().filter(|item| item.status == "done").count();
         lines.push(Line::raw(""));
+        let todo_head_row = lines.len();
         lines.push(Line::from(vec![
             Span::styled("Todo", theme::bold()),
             Span::styled(format!(" · {done}/{}", app.todo.len()), theme::muted()),
@@ -2951,6 +3000,7 @@ fn sidebar_panel(app: &App, area: Rect, buffer: &mut Buffer) -> Vec<(Rect, Strin
                 area.width,
             ));
         }
+        head_rows.push((todo_head_row, TODO_POPUP_HEAD.to_owned()));
     }
 
     lines.push(Line::raw(""));
@@ -3724,6 +3774,9 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
         }
         if let Some(text) = file_footer_override(app, fid) {
             footer(buffer, body, &text);
+        }
+        if app.popups.last().is_some_and(|p| !p.fullscreen()) {
+            draw_inline_overlay(app, body, buffer);
         }
         app.pictures.frame_done();
         return;
@@ -4781,7 +4834,7 @@ fn render_cached_cell(
             _ => false,
         };
     let (mut lines, rich_slots, rich_wanted_raw) = match cell {
-        Cell::Exec(_) => (
+        Cell::Exec(_) | Cell::Reasoning(_) | Cell::Changes(_) => (
             cell.lines(width, height, render_detail, open),
             Vec::new(),
             Vec::new(),
@@ -4944,6 +4997,11 @@ impl Timeline {
                     .zip(cells)
                     .rposition(|(&start, cell)| start == row && matches!(cell, Cell::Exec(_)))
             })
+            .or_else(|| {
+                self.starts.iter().zip(cells).rposition(|(&start, cell)| {
+                    start == row && matches!(cell, Cell::Reasoning(_) | Cell::Changes(_))
+                })
+            })
     }
 
     fn prepare(
@@ -5039,11 +5097,15 @@ impl Timeline {
                 continue;
             }
             let cell = &tab.cells[at];
-            let open = matches!(cell, Cell::Exec(exec) if tab.exec_is_open(exec));
-            let render_detail = if matches!(cell, Cell::Exec(_)) {
-                detail_of(detail, open)
-            } else {
-                detail
+            let open = match cell {
+                Cell::Exec(exec) => tab.exec_is_open(exec),
+                Cell::Reasoning(_) | Cell::Changes(_) => tab.cell_is_open(at),
+                _ => false,
+            };
+            let render_detail = match cell {
+                Cell::Exec(_) => detail_of(detail, open),
+                Cell::Reasoning(_) | Cell::Changes(_) if open => Detail::Full,
+                _ => detail,
             };
             let valid = self.cache[at].as_ref().is_some_and(|c| {
                 c.detail == render_detail
@@ -5139,20 +5201,24 @@ impl Timeline {
         self.spans.extend(std::iter::repeat_n((start, 0), count));
         let mut row = start + head_rows;
         for (index, cell) in cells.iter().enumerate() {
-            let Cell::Exec(exec) = cell else { continue };
-            if !ctx.tab.exec_is_open(exec) {
+            let cache_idx = from + index;
+            let (is_open, render_detail) = match cell {
+                Cell::Exec(exec) => (ctx.tab.exec_is_open(exec), Detail::Light),
+                Cell::Reasoning(_) => (ctx.tab.cell_is_open(cache_idx), Detail::Full),
+                _ => continue,
+            };
+            if !is_open {
                 continue;
             }
-            let cache_idx = from + index;
             let valid = self.cache[cache_idx]
                 .as_ref()
-                .is_some_and(|c| c.detail == Detail::Light && c.open);
+                .is_some_and(|c| c.detail == render_detail && c.open);
             if !valid {
                 self.cache[cache_idx] = Some(render_cached_cell(
                     cell,
                     ctx.width,
                     ctx.height,
-                    Detail::Light,
+                    render_detail,
                     true,
                     ctx.pics,
                     ctx.pic_rev,

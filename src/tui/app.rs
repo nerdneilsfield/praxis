@@ -580,6 +580,8 @@ impl App {
             && blank.cells.is_empty()
             && blank.editor.is_blank()
             && blank.initial.is_none()
+            && !blank.busy
+            && !blank.submitting
             && tab.session.is_some()
         {
             let old_id = blank.id;
@@ -2237,6 +2239,13 @@ impl App {
         tag(id, effects)
     }
 
+    /// Record a failed board peek so the preview stops showing "读取中…".
+    pub fn peek_failed(&mut self, session: String, error: String) {
+        let mut tab = self.make(Some(session), (None, None), None);
+        tab.error(format!("预览加载失败 · {error}"));
+        self.peeks.push(tab);
+    }
+
     // ---- keys -------------------------------------------------------------
 
     pub fn key(&mut self, key: KeyEvent) -> Effects {
@@ -2827,8 +2836,9 @@ impl App {
             // A new global level replaces the open records of this tab; the
             // revision change re-anchors the view.
             let tab = &mut self.tabs[self.active];
-            if !tab.exec_open.is_empty() {
+            if !tab.exec_open.is_empty() || !tab.cell_open.is_empty() {
                 tab.exec_open.clear();
+                tab.cell_open.clear();
                 tab.exec_open_rev += 1;
             }
             if !compact {
@@ -3564,7 +3574,7 @@ impl App {
     /// one when none is on screen. Without any, the input keeps the keys.
     fn enter_body(&mut self) {
         let tab = &self.tabs[self.active];
-        let candidates = tab.expandable();
+        let candidates = tab.expandable(self.detail);
         let Some(&last) = candidates.last() else {
             self.hint = Some("没有可展开的记录".into());
             return;
@@ -3592,7 +3602,7 @@ impl App {
     fn step_body(&mut self, forward: bool) {
         let Some(current) = self.body else { return };
         let tab = &self.tabs[self.active];
-        let candidates = tab.expandable();
+        let candidates = tab.expandable(self.detail);
         let next = if forward {
             candidates.iter().find(|&&i| i > current).copied()
         } else {
@@ -3604,17 +3614,18 @@ impl App {
         }
     }
 
-    /// Enter: open or close the selected execution and keep it in view.
+    /// Enter: open or close the selected record and keep it in view.
     fn toggle_body(&mut self) {
         let Some(index) = self.body else { return };
         let tab = &mut self.tabs[self.active];
-        let Some(key) = tab.cells.get(index).and_then(|cell| match cell {
-            Cell::Exec(exec) => Some(Tab::exec_key(exec)),
-            _ => None,
-        }) else {
-            return;
+        let open = match tab.cells.get(index) {
+            Some(Cell::Exec(exec)) => {
+                let key = Tab::exec_key(exec);
+                tab.toggle_exec_key(&key)
+            }
+            Some(Cell::Reasoning(_) | Cell::Changes(_)) => tab.toggle_cell_open(index),
+            _ => return,
         };
-        let open = tab.toggle_exec_key(&key);
         self.hint = Some(
             if open {
                 "已展开，Enter 收起"
@@ -3664,19 +3675,29 @@ impl App {
         let Some(index) = tab.rendered.cell_at(row, &tab.cells) else {
             return Vec::new();
         };
+        enum ClickAction {
+            Exec((i64, Option<String>)),
+            Cell(usize),
+            Sources(String),
+        }
         let action = tab.cells.get(index).and_then(|cell| match cell {
-            Cell::Exec(exec) => Some(Ok(Tab::exec_key(exec))),
+            Cell::Exec(exec) => Some(ClickAction::Exec(Tab::exec_key(exec))),
+            Cell::Reasoning(_) | Cell::Changes(_) => Some(ClickAction::Cell(index)),
             Cell::WebSearch(event) if !event.results.is_empty() || !event.citations.is_empty() => {
-                Some(Err(event.call_id.clone()))
+                Some(ClickAction::Sources(event.call_id.clone()))
             }
             _ => None,
         });
         match action {
-            Some(Ok(key)) => {
+            Some(ClickAction::Exec(key)) => {
                 tab.toggle_exec_key(&key);
                 self.body = Some(index);
             }
-            Some(Err(call_id)) => {
+            Some(ClickAction::Cell(idx)) => {
+                tab.toggle_cell_open(idx);
+                self.body = Some(index);
+            }
+            Some(ClickAction::Sources(call_id)) => {
                 tab.open_sources(Some(&call_id));
             }
             None => {}
@@ -3916,7 +3937,13 @@ impl App {
                     .find(|(rect, _)| rect.contains(at))
                 {
                     let name = name.clone();
-                    self.tabs[self.active].toggle_phase(&name);
+                    if name == super::view::TODO_POPUP_HEAD {
+                        let tab = &mut self.tabs[self.active];
+                        tab.popups
+                            .push(Popup::Todo(popup::TodoEdit::new(&tab.todo)));
+                    } else {
+                        self.tabs[self.active].toggle_phase(&name);
+                    }
                 } else if self.layout.help.contains(at) {
                     self.help();
                 } else if area.contains(at) {
@@ -4917,6 +4944,27 @@ impl App {
                     self.waiting.retain(|(id, _)| id != session);
                 }
             }
+        }
+    }
+
+    /// Re-open a pending decision popup after `decision/answer` fails.
+    pub fn reask(&mut self, decision: &str, error: &str) {
+        let hint = format!("回答失败: {error}");
+        let mut found = false;
+        for tab in self.tabs.iter_mut().chain(self.peeks.iter_mut()) {
+            if let Some(question) = tab
+                .questions
+                .iter()
+                .find(|question| question.id == decision)
+                .cloned()
+            {
+                tab.hint = Some(hint.clone());
+                tab.ask(question);
+                found = true;
+            }
+        }
+        if !found {
+            self.hint = Some(hint);
         }
     }
 

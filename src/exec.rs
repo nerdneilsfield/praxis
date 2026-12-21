@@ -61,12 +61,9 @@ impl Confirmer {
         }
     }
 
-    fn answer(&mut self, what: &str, detail: &str, question: &str) -> Result<bool> {
+    fn decide_non_interactive(&mut self, what: &str, detail: &str) -> bool {
         if self.yes {
-            return Ok(true);
-        }
-        if io::stdin().is_terminal() {
-            return ask(detail, question);
+            return true;
         }
         show(detail);
         let s = crate::cli_style::Style::stderr();
@@ -75,23 +72,48 @@ impl Confirmer {
             s.error("refused")
         );
         self.refused.push(what.to_owned());
-        Ok(false)
+        false
+    }
+
+    fn answer(&mut self, what: &str, detail: &str, question: &str) -> Result<bool> {
+        if !self.yes && io::stdin().is_terminal() {
+            return ask(detail, question);
+        }
+        Ok(self.decide_non_interactive(what, detail))
+    }
+
+    async fn answer_async(&mut self, what: &str, detail: &str, question: &str) -> Result<bool> {
+        if !self.yes && io::stdin().is_terminal() {
+            return ask_async(detail.to_owned(), question.to_owned()).await;
+        }
+        Ok(self.decide_non_interactive(what, detail))
     }
 
     fn path(&mut self, path: &str, diff: &str) -> Result<bool> {
         self.answer(path, &format!("{path}\n{diff}"), &format!("write {path}?"))
     }
 
+    async fn path_async(&mut self, path: &str, diff: &str) -> Result<bool> {
+        self.answer_async(path, &format!("{path}\n{diff}"), &format!("write {path}?"))
+            .await
+    }
+
     pub(crate) fn undo(&mut self, preview: &str) -> Result<bool> {
         self.answer("revert", preview.trim_end(), "undo these changes?")
     }
 
-    pub(crate) fn auto(&mut self, summary: &str, detail: &str) -> Result<bool> {
-        self.answer(
+    pub(crate) async fn undo_async(&mut self, preview: &str) -> Result<bool> {
+        self.answer_async("revert", preview.trim_end(), "undo these changes?")
+            .await
+    }
+
+    async fn auto_async(&mut self, summary: &str, detail: &str) -> Result<bool> {
+        self.answer_async(
             "auto start",
             &format!("{summary}\n{detail}"),
             "start autonomous mode?",
         )
+        .await
     }
 
     fn outside(&mut self, justification: &str, code: &str) -> Result<bool> {
@@ -107,6 +129,22 @@ impl Confirmer {
             &format!("{justification}\n{code}"),
             "run this once outside the sandbox?",
         )
+    }
+
+    async fn outside_async(&mut self, justification: &str, code: &str) -> Result<bool> {
+        if !io::stdin().is_terminal() {
+            let s = crate::cli_style::Style::stderr();
+            eprintln!(
+                "{} escalation: standard input is not a terminal",
+                s.error("refused")
+            );
+            return Ok(false);
+        }
+        ask_async(
+            format!("{justification}\n{code}"),
+            "run this once outside the sandbox?".to_owned(),
+        )
+        .await
     }
 
     /// Fail when a confirmation was refused for lack of a terminal.
@@ -127,13 +165,21 @@ fn show(detail: &str) {
 }
 
 /// Ask on the terminal and read a yes or a no.
-fn ask(detail: &str, question: &str) -> Result<bool> {
+fn ask_io(detail: &str, question: &str) -> io::Result<bool> {
     show(detail);
     let s = crate::cli_style::Style::stderr();
     eprint!("{} {} ", s.warn(question), s.dim("[y/N]"));
     io::stderr().flush()?;
     let mut answer = String::new();
     Ok(io::stdin().read_line(&mut answer)? != 0 && accept_answer(&answer))
+}
+
+fn ask(detail: &str, question: &str) -> Result<bool> {
+    Ok(ask_io(detail, question)?)
+}
+
+async fn ask_async(detail: String, question: String) -> Result<bool> {
+    Ok(tokio::task::spawn_blocking(move || ask_io(&detail, &question)).await??)
 }
 
 impl Approver for Confirmer {
@@ -671,12 +717,13 @@ impl Printer {
             "model_usage" => {
                 let keys = ["input_tokens", "cached_input_tokens", "output_tokens"];
                 for (total, key) in self.usage.iter_mut().zip(keys) {
-                    *total = total.zip(payload[key].as_u64()).map(|(sum, n)| sum + n);
+                    if let Some(n) = payload[key].as_u64() {
+                        *total = Some(total.unwrap_or(0) + n);
+                    }
                 }
-                self.cost = self
-                    .cost
-                    .zip(payload["cost_usd"].as_f64())
-                    .map(|(sum, n)| sum + n);
+                if let Some(n) = payload["cost_usd"].as_f64() {
+                    self.cost = Some(self.cost.unwrap_or(0.0) + n);
+                }
             }
             "turn_finished" => {
                 self.text = payload["text"].as_str().map(str::to_owned);
@@ -718,11 +765,21 @@ async fn answer_decision(
     let accepted = match payload["kind"].as_str() {
         Some("question") => false,
         Some("escalate") => {
-            confirm.outside(payload["summary"].as_str().unwrap_or_default(), diff)?
+            confirm
+                .outside_async(payload["summary"].as_str().unwrap_or_default(), diff)
+                .await?
         }
-        Some("undo") => confirm.undo(diff)?,
-        Some("auto") => confirm.auto(payload["summary"].as_str().unwrap_or_default(), diff)?,
-        _ => confirm.path(payload["paths"][0].as_str().unwrap_or_default(), diff)?,
+        Some("undo") => confirm.undo_async(diff).await?,
+        Some("auto") => {
+            confirm
+                .auto_async(payload["summary"].as_str().unwrap_or_default(), diff)
+                .await?
+        }
+        _ => {
+            confirm
+                .path_async(payload["paths"][0].as_str().unwrap_or_default(), diff)
+                .await?
+        }
     };
     send_decision_answer(
         client,
@@ -1059,21 +1116,20 @@ pub async fn revert_rpc(
     );
     tokio::pin!(revert_fut);
     let mut last_seq = last_seq;
-    let mut sub_open = true;
     loop {
         tokio::select! {
             result = &mut revert_fut => {
                 return Ok(result.map_err(rpc_error)?.text);
             }
-            notif = sub.next(), if sub_open => match notif {
+            notif = sub.next() => match notif {
                 Some(Ok(SessionNotification::Event {
                     seq, kind, payload, ..
                 })) if seq > last_seq => {
                     last_seq = seq;
                     if kind == "decision_opened" {
-                        let accepted = confirm.undo(
-                            payload["diff"].as_str().unwrap_or_default(),
-                        )?;
+                        let accepted = confirm
+                            .undo_async(payload["diff"].as_str().unwrap_or_default())
+                            .await?;
                         send_decision_answer(
                             client,
                             session_id,
@@ -1084,7 +1140,20 @@ pub async fn revert_rpc(
                     }
                 }
                 Some(Ok(_)) => {}
-                Some(Err(_)) | None => sub_open = false,
+                Some(Err(err)) => return Err(err.into()),
+                None => {
+                    return match tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        &mut revert_fut,
+                    )
+                    .await
+                    {
+                        Ok(result) => Ok(result.map_err(rpc_error)?.text),
+                        Err(_) => {
+                            Err("session subscription closed before revert finished".into())
+                        }
+                    };
+                }
             }
         }
     }
@@ -1202,5 +1271,21 @@ fn progress_replay_printer() -> Result<()> {
     );
     printer.apply_event(5, "t", "turn_cancelled", &json!({}))?;
     assert_eq!(printer.displayed, None);
+    Ok(())
+}
+
+#[test]
+fn model_usage_preserves_prior_totals_when_later_event_omits_fields() -> Result<()> {
+    let mut printer = Printer::new(false, true);
+    printer.accepted("s", "t", None, None, false)?;
+    printer.apply_event(
+        1,
+        "t",
+        "model_usage",
+        &json!({"input_tokens": 10, "cached_input_tokens": 4, "output_tokens": 6, "cost_usd": 0.25}),
+    )?;
+    printer.apply_event(2, "t", "model_usage", &json!({"input_tokens": 5}))?;
+    assert_eq!(printer.usage, [Some(15), Some(4), Some(6)]);
+    assert_eq!(printer.cost, Some(0.25));
     Ok(())
 }

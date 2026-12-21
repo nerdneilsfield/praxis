@@ -356,11 +356,26 @@ pub fn activity(cells: &[Cell], running: Option<&Running>, width: u16) -> Option
             format!(" {}s ", run.started.elapsed().as_secs()),
             theme::palette().warn,
         )
-    } else {
-        let exec = last?;
+    } else if let Some(exec) = last {
         (
             format!("▸ {count} 次调用 · 最近 {} ", language_name(exec.language)),
             format!(" {} ", duration(millis)),
+            theme::palette().accent,
+        )
+    } else {
+        let chars: usize = cells
+            .iter()
+            .filter_map(|cell| match cell {
+                Cell::Reasoning(text) => Some(text.trim().chars().count()),
+                _ => None,
+            })
+            .sum();
+        if chars == 0 {
+            return None;
+        }
+        (
+            format!("▸ 思考 · {chars} 字"),
+            String::new(),
             theme::palette().accent,
         )
     };
@@ -678,8 +693,8 @@ impl Cell {
                 separated(card(lines, theme::palette().violet))
             }
             Self::Assistant { text, head, at } => answer(text, width, height, *head, at),
-            Self::Reasoning(text) => reasoning(text, detail),
-            Self::Changes(files) => changes(files, width, detail),
+            Self::Reasoning(text) => reasoning(text, if open { Detail::Full } else { detail }),
+            Self::Changes(files) => changes(files, width, if open { Detail::Full } else { detail }),
             Self::Exec(exec) if open => exec.expanded(width, Detail::Light),
             Self::Exec(exec) if detail == Detail::Summary => exec.summary_lines(width),
             Self::Exec(exec) if detail == Detail::Folded => exec.folded(width),

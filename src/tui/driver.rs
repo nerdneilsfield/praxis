@@ -227,7 +227,10 @@ enum Msg {
         Arc<()>,
         std::result::Result<SessionHistoryPageResult, String>,
     ),
-    PeekDone(String, Selection, Vec<history::Event>, Option<String>),
+    PeekDone(
+        String,
+        std::result::Result<(Selection, Vec<history::Event>, Option<String>), String>,
+    ),
     BoardDone(std::result::Result<BoardData, String>),
     DiffDone(
         u64,
@@ -268,6 +271,7 @@ enum Msg {
     /// A login ended; the provider it was for, when there is one.
     #[cfg(feature = "local")]
     LoginDone(Option<String>, std::result::Result<String, String>),
+    AnswerFailed(String, String),
     Hint(String),
     /// The git branch of the workspace.
     Branch(WorkspaceGitResult),
@@ -997,58 +1001,60 @@ impl Driver {
             Event::Key(key) => self.app.key(key),
             Event::Paste(text) => {
                 self.app.leader = false;
-                if self.app.board.is_none() {
-                    if let Some(prompt) = &mut self.app.file_prompt {
-                        let clean = text.replace(['\r', '\n'], "");
-                        match prompt {
-                            super::app::FilePrompt::SaveAs { buf, .. }
-                            | super::app::FilePrompt::Search { buf, .. }
-                            | super::app::FilePrompt::TableFilter { buf, .. }
-                            | super::app::FilePrompt::TableExport { buf, .. }
-                            | super::app::FilePrompt::LogFilter { buf, .. } => buf.push_str(&clean),
-                            super::app::FilePrompt::ReplaceFind { find, .. } => {
-                                find.push_str(&clean)
+                if let Some(board) = &mut self.app.board {
+                    if let Some((_, _, editor)) = &mut board.input {
+                        editor.paste(&text);
+                    } else if let Some((_, buf)) = &mut board.edit {
+                        buf.push_str(&text.replace(['\r', '\n'], ""));
+                    }
+                } else if let Some(prompt) = &mut self.app.file_prompt {
+                    let clean = text.replace(['\r', '\n'], "");
+                    match prompt {
+                        super::app::FilePrompt::SaveAs { buf, .. }
+                        | super::app::FilePrompt::Search { buf, .. }
+                        | super::app::FilePrompt::TableFilter { buf, .. }
+                        | super::app::FilePrompt::TableExport { buf, .. }
+                        | super::app::FilePrompt::LogFilter { buf, .. } => buf.push_str(&clean),
+                        super::app::FilePrompt::ReplaceFind { find, .. } => find.push_str(&clean),
+                        super::app::FilePrompt::ReplaceWith { with, .. } => with.push_str(&clean),
+                    }
+                } else if self.app.active_file.is_some() && !self.app.popups.is_empty() {
+                    self.app.paste(&text);
+                } else if let Some(fid) = self.app.active_file
+                    && self.app.popups.is_empty()
+                    && let Some(doc) = self.app.file_mut(fid)
+                {
+                    if doc.editing {
+                        doc.paste_edit(&text);
+                    } else if doc.table_editing() {
+                        match doc.table_paste_cell(&text) {
+                            Ok(()) => {
+                                self.app.hint =
+                                    Some("已粘贴到当前单元格（Enter 提交，Esc 取消）".into());
                             }
-                            super::app::FilePrompt::ReplaceWith { with, .. } => {
-                                with.push_str(&clean)
-                            }
+                            Err(err) => self.app.hint = Some(err),
                         }
-                    } else if let Some(fid) = self.app.active_file
-                        && self.app.popups.is_empty()
-                        && let Some(doc) = self.app.file_mut(fid)
-                    {
-                        if doc.editing {
-                            doc.paste_edit(&text);
-                        } else if doc.table_editing() {
-                            match doc.table_paste_cell(&text) {
-                                Ok(()) => {
-                                    self.app.hint =
-                                        Some("已粘贴到当前单元格（Enter 提交，Esc 取消）".into());
-                                }
-                                Err(err) => self.app.hint = Some(err),
+                    } else if doc.mode == super::files::ViewMode::Table {
+                        match doc.table_paste_tsv(&text) {
+                            Ok(()) => {
+                                self.app.hint =
+                                    Some("已粘贴 TSV 区域（u/Ctrl+Z 可一步撤销）".into());
                             }
-                        } else if doc.mode == super::files::ViewMode::Table {
-                            match doc.table_paste_tsv(&text) {
-                                Ok(()) => {
-                                    self.app.hint =
-                                        Some("已粘贴 TSV 区域（u/Ctrl+Z 可一步撤销）".into());
-                                }
-                                Err(err) => self.app.hint = Some(err),
-                            }
+                            Err(err) => self.app.hint = Some(err),
                         }
-                    } else if self.app.active_file.is_none() {
-                        // After `/image ` or `/open ` the paste is the argument, not an attachment.
-                        let draft = self.app.editor.text();
-                        let trimmed = draft.trim_start();
-                        let wants_path = trimmed.starts_with("/image")
-                            || trimmed.starts_with("/open")
-                            || trimmed.starts_with("/edit");
-                        let path = images::pasted_path(&text)
-                            .filter(|_| self.app.popups.is_empty() && !wants_path);
-                        match path {
-                            Some(path) => self.attach_path(self.app.id, &path),
-                            None => self.app.paste(&text),
-                        }
+                    }
+                } else if self.app.active_file.is_none() {
+                    // After `/image ` or `/open ` the paste is the argument, not an attachment.
+                    let draft = self.app.editor.text();
+                    let trimmed = draft.trim_start();
+                    let wants_path = trimmed.starts_with("/image")
+                        || trimmed.starts_with("/open")
+                        || trimmed.starts_with("/edit");
+                    let path = images::pasted_path(&text)
+                        .filter(|_| self.app.popups.is_empty() && !wants_path);
+                    match path {
+                        Some(path) => self.attach_path(self.app.id, &path),
+                        None => self.app.paste(&text),
                     }
                 }
                 Vec::new()
@@ -1116,6 +1122,10 @@ impl Driver {
                 self.app.sync_sessions(&sessions, true);
                 if !self.tabs_restored {
                     self.tabs_restored = true;
+                    let keep_initial = !self.app.tabs().is_empty()
+                        && (self.app.tabs()[0].busy
+                            || self.app.tabs()[0].submitting
+                            || self.app.tabs()[0].initial.is_some());
                     let known: HashSet<String> =
                         sessions.iter().map(|s| s.session_id.clone()).collect();
                     let saved = load_tabs(self.tabs_path.as_deref());
@@ -1124,7 +1134,9 @@ impl Driver {
                             self.open(Some(id));
                         }
                     }
-                    if let Some(index) = saved.active.and_then(|id| self.app.tab_of(&id)) {
+                    if keep_initial {
+                        self.app.switch(0);
+                    } else if let Some(index) = saved.active.and_then(|id| self.app.tab_of(&id)) {
                         self.app.switch(index);
                     }
                 }
@@ -1889,9 +1901,13 @@ impl Driver {
                 }
                 Vec::new()
             }
-            Msg::PeekDone(session, selection, events, name) => {
+            Msg::PeekDone(session, Ok((selection, events, name))) => {
                 self.app.note_name(&session, name);
                 self.app.peek(session, selection, events)
+            }
+            Msg::PeekDone(session, Err(error)) => {
+                self.app.peek_failed(session, error);
+                Vec::new()
             }
             Msg::BoardDone(result) => match result {
                 Ok((rows, busy)) => {
@@ -2001,6 +2017,10 @@ impl Driver {
                 if let Some(tab) = self.app.find(tab_id) {
                     tab.apply_completion(&word, &names);
                 }
+                Vec::new()
+            }
+            Msg::AnswerFailed(decision, error) => {
+                self.app.reask(&decision, &error);
                 Vec::new()
             }
             Msg::Hint(error) => {
@@ -2351,6 +2371,7 @@ impl Driver {
                 session,
                 model,
                 images,
+                ensure_mode,
             } => {
                 let generation = self.follow(tab);
                 if let Some(sid) = &session {
@@ -2367,7 +2388,22 @@ impl Driver {
                         let ws = cfg.workspace.to_string_lossy().into_owned();
                         let turn_model = model.or_else(|| cfg.model.clone());
                         let mut session = session;
-                        if session.is_none()
+                        if let Some(mode) = ensure_mode {
+                            let mut turn_cfg = cfg.clone();
+                            turn_cfg.model = turn_model.clone();
+                            let (ctrl_op, report, created) = apply_control(
+                                &target,
+                                Some(client.clone()),
+                                &turn_cfg,
+                                session.clone(),
+                                ControlOp::SetMode(mode),
+                            )
+                            .await?;
+                            if let Some((ref id, _)) = created {
+                                session = Some(id.clone());
+                            }
+                            let _ = tx.send(Msg::Control(tab, Ok((ctrl_op, report, created))));
+                        } else if session.is_none()
                             && let Some(permissions) = cfg.new_permissions.clone()
                         {
                             let created: SessionCreateResult = client
@@ -2619,7 +2655,7 @@ impl Driver {
                             let _ = tx.send(Msg::Moot(decision));
                         }
                         Err(error) => {
-                            let _ = tx.send(Msg::Hint(format!("回答失败: {error}")));
+                            let _ = tx.send(Msg::AnswerFailed(decision, error));
                         }
                     }
                 });
@@ -2629,6 +2665,16 @@ impl Driver {
                 after,
                 snapshot_only,
             } => {
+                if after == 0
+                    && !snapshot_only
+                    && self
+                        .app
+                        .find(tab)
+                        .is_some_and(|t| !t.state_loaded && t.history_window.is_none())
+                    && let Some((_, prev)) = self.tab_subs.remove(&tab)
+                {
+                    prev.abort();
+                }
                 self.ensure_subscribed(tab, &session, after, snapshot_only);
             }
             Effect::Name { session, name } => {
@@ -3226,11 +3272,8 @@ impl Driver {
             Effect::JumpHit { .. } => {}
             Effect::Peek(session) => {
                 tokio::spawn(async move {
-                    if let Ok((selection, events, name)) =
-                        fetch_peek(&target, client, &cfg, &session).await
-                    {
-                        let _ = tx.send(Msg::PeekDone(session, selection, events, name));
-                    }
+                    let result = fetch_peek(&target, client, &cfg, &session).await;
+                    let _ = tx.send(Msg::PeekDone(session, result));
                 });
             }
             Effect::Refresh => {

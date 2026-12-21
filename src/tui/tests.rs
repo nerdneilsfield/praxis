@@ -4290,13 +4290,15 @@ fn narrow_labels_keep_filenames_and_versions() {
 fn inline_model_search_keeps_the_draft() {
     let mut app = app();
     app.editor.set("/model");
+    assert!(!app.sync_model_preview());
+    app.editor.set("/model ");
     assert!(app.sync_model_preview());
     app.model_preview = Some(vec![
         popup::model_row("p/fast", "p/fast", true, false),
         popup::model_row("p/deep", "p/deep", true, false),
     ]);
     assert_eq!(app.menu_items().0.len(), 2);
-    for c in " dee".chars() {
+    for c in "dee".chars() {
         app.key(key(KeyCode::Char(c)));
     }
     assert!(!app.sync_model_preview());
@@ -11652,4 +11654,362 @@ fn acp_agent_command_shortcut_tab_badge_and_permission_popup() {
         }
         _ => panic!("expected Popup::Confirm for acp_permission"),
     }
+}
+
+#[test]
+fn open_tab_does_not_replace_submitting_blank_tab() {
+    let mut app = app();
+    app.session = None;
+    app.busy = true;
+    app.submitting = true;
+    let _ = app.open_tab("s-restored".into(), (None, None), Vec::new());
+    assert_eq!(app.tabs().len(), 2);
+    assert!(app.tabs()[0].session.is_none());
+    assert!(app.tabs()[0].busy);
+    assert!(app.tabs()[0].submitting);
+    assert_eq!(app.tabs()[1].session.as_deref(), Some("s-restored"));
+}
+
+#[test]
+fn active_file_renders_confirm_popup_overlay() {
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    let _ = app.open_file("demo.md");
+    assert!(app.active_file.is_some());
+    app.apply(event(
+        1,
+        "t1",
+        "decision_opened",
+        json!({
+            "decision_id": "d-file-1",
+            "paths": ["demo.md"],
+            "diff": "+hello",
+        }),
+    ));
+    let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    term.draw(|frame| view::fullscreen(&mut app, frame))
+        .unwrap();
+    let buf = term.backend().buffer();
+    let screen = (0..24)
+        .map(|y| view::row_symbols(buf, y).concat())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        screen.contains("确认写入") && screen.contains("demo.md"),
+        "expected Confirm overlay over active file, got:\n{screen}"
+    );
+}
+
+#[test]
+fn after_truncated_window_handles_decisions_failures_and_resets_on_send() {
+    let mut app = app();
+    app.apply_history_window(
+        super::state::HistoryWindowMode::Replace,
+        vec![event(
+            1,
+            "t0",
+            "execution_started",
+            json!({"call_id": "c1", "command": "sleep 99"}),
+        )],
+        false,
+        true,
+    );
+    assert!(app.history_window.is_some_and(|w| w.after_truncated));
+    assert!(app.running.is_some());
+
+    app.apply(event(
+        5,
+        "t1",
+        "decision_opened",
+        json!({"decision_id": "d-win", "paths": ["a.rs"], "diff": "+x"}),
+    ));
+    assert!(matches!(
+        app.popups.last(),
+        Some(popup::Popup::Confirm(c)) if c.question.id == "d-win"
+    ));
+
+    app.apply(event(
+        6,
+        "t1",
+        "decision_resolved",
+        json!({"decision_id": "d-win", "accepted": true}),
+    ));
+    assert!(app.popups.is_empty());
+    assert!(app.questions.is_empty());
+
+    app.apply(event(7, "t1", "turn_failed", json!({"reason": "boom"})));
+    assert!(app.running.is_none());
+    assert_eq!(app.hint.as_deref(), Some("回合失败 · boom"));
+
+    // Simulate another truncated window with a ghost running bar, then send a new message.
+    app.apply_history_window(
+        super::state::HistoryWindowMode::Replace,
+        vec![event(
+            1,
+            "t0",
+            "execution_started",
+            json!({"call_id": "c2", "command": "sleep 99"}),
+        )],
+        false,
+        true,
+    );
+    assert!(app.running.is_some());
+    app.editor.set("new msg");
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(app.history_window.is_none());
+    assert!(app.running.is_none());
+    assert!(effects.iter().any(|(_, e)| matches!(
+        e,
+        Effect::Attach { session, after: 0, snapshot_only: false } if session == "s1"
+    )));
+    assert!(
+        effects
+            .iter()
+            .any(|(_, e)| matches!(e, Effect::Turn { .. }))
+    );
+}
+
+#[test]
+fn reask_reopens_pending_decision_after_answer_failure() {
+    let mut app = app();
+    app.apply(event(
+        1,
+        "t1",
+        "decision_opened",
+        json!({"decision_id": "d-retry", "paths": ["b.rs"], "diff": "+y"}),
+    ));
+    let _ = app.key(key(KeyCode::Char('y')));
+    assert!(app.popups.is_empty());
+    assert_eq!(app.questions.len(), 1);
+
+    app.reask("d-retry", "network down");
+    assert_eq!(app.popups.len(), 1);
+    assert!(matches!(
+        app.popups.last(),
+        Some(popup::Popup::Confirm(c)) if c.question.id == "d-retry"
+    ));
+    assert_eq!(app.hint.as_deref(), Some("回答失败: network down"));
+
+    // Does not duplicate when already open.
+    app.reask("d-retry", "again");
+    assert_eq!(app.popups.len(), 1);
+
+    // Does not reopen after resolution.
+    app.apply(event(
+        2,
+        "t1",
+        "decision_resolved",
+        json!({"decision_id": "d-retry", "accepted": true}),
+    ));
+    assert!(app.popups.is_empty());
+    app.reask("d-retry", "late");
+    assert!(app.popups.is_empty());
+}
+
+#[test]
+fn picker_paste_supports_filterable_pickers_and_skips_schedules() {
+    let mut app = app();
+    app.show_picker(PickerKind::Models, "模型", Vec::new(), 0);
+    app.paste("sonnet\n");
+    assert!(matches!(
+        app.popups.last(),
+        Some(popup::Popup::Picker(p)) if p.filter == "sonnet"
+    ));
+
+    app.popups.pop();
+    app.show_picker(PickerKind::Schedules, "定时", Vec::new(), 0);
+    app.paste("daily");
+    assert!(matches!(
+        app.popups.last(),
+        Some(popup::Popup::Picker(p)) if p.filter.is_empty()
+    ));
+}
+
+#[test]
+fn plan_command_supports_prompt_and_bare_toggle() {
+    let mut a = app();
+    a.editor.set("/plan");
+    let eff = a.key(key(KeyCode::Enter));
+    assert!(matches!(
+        eff.as_slice(),
+        [(
+            _,
+            Effect::Control {
+                op: crate::ControlOp::SetMode(crate::mode::Mode::Plan),
+                ..
+            }
+        )]
+    ));
+
+    let mut a = app();
+    a.editor.set("/plan refactor router");
+    let eff = a.key(key(KeyCode::Enter));
+    assert!(matches!(
+        eff.as_slice(),
+        [(
+            _,
+            Effect::Turn {
+                op: crate::TurnOp::Message(text),
+                ensure_mode: Some(crate::mode::Mode::Plan),
+                ..
+            }
+        )] if text == "refactor router"
+    ));
+
+    let mut a = app();
+    a.editor.set("/plan 重构认证");
+    let eff = a.key(key(KeyCode::Enter));
+    assert!(matches!(
+        eff.as_slice(),
+        [(
+            _,
+            Effect::Turn {
+                op: crate::TurnOp::Message(text),
+                ensure_mode: Some(crate::mode::Mode::Plan),
+                ..
+            }
+        )] if text == "重构认证"
+    ));
+
+    let mut a = app();
+    a.editor.set("/plan重构认证");
+    assert!(super::commands::matches("/plan重构认证").is_empty());
+    let eff = a.key(key(KeyCode::Enter));
+    assert!(matches!(
+        eff.as_slice(),
+        [(
+            _,
+            Effect::Turn {
+                op: crate::TurnOp::Message(text),
+                ensure_mode: Some(crate::mode::Mode::Plan),
+                ..
+            }
+        )] if text == "重构认证"
+    ));
+
+    let mut a = app();
+    a.mode = crate::mode::Mode::Plan;
+    a.editor.set("/plan more details");
+    let eff = a.key(key(KeyCode::Enter));
+    assert!(matches!(
+        eff.as_slice(),
+        [(
+            _,
+            Effect::Turn {
+                op: crate::TurnOp::Message(text),
+                ensure_mode: None,
+                ..
+            }
+        )] if text == "more details"
+    ));
+}
+
+#[test]
+fn tab_completion_closes_menu_and_bare_model_enter_opens_picker() {
+    let mut a = app();
+    a.editor.set("/st");
+    a.key(key(KeyCode::Tab));
+    assert_eq!(a.editor.text(), "/status");
+    assert!(a.menu_items().0.is_empty());
+    let eff = a.key(key(KeyCode::Enter));
+    assert!(matches!(
+        eff.as_slice(),
+        [(_, Effect::Query(super::commands::Query::Status))]
+    ));
+
+    let mut a = app();
+    a.editor.set("/images");
+    a.key(key(KeyCode::Tab));
+    assert_eq!(a.editor.text(), "/images");
+    assert!(a.menu_items().0.is_empty());
+
+    // Tab completing a required-arg command hides the help menu and submits on one Enter.
+    let mut a = app();
+    a.editor.set("/op");
+    a.key(key(KeyCode::Tab));
+    assert_eq!(a.editor.text(), "/open ");
+    assert!(a.menu_items().0.is_empty());
+    for ch in "demo.md".chars() {
+        a.key(key(KeyCode::Char(ch)));
+    }
+    let eff = a.key(key(KeyCode::Enter));
+    assert!(a.active_file.is_some());
+    assert!(matches!(
+        eff.as_slice(),
+        [(_, Effect::ReadFile(req))] if req.path == "demo.md"
+    ));
+
+    // Exact trailing @file mention submits directly on Enter without requiring Esc.
+    let mut a = app();
+    a.set_workspace_files(vec!["src/main.rs".into()]);
+    a.editor.set("check @src/main.rs");
+    let eff = a.key(key(KeyCode::Enter));
+    assert!(matches!(
+        eff.as_slice(),
+        [(_, Effect::Turn { op: crate::TurnOp::Message(text), .. })] if text == "check @src/main.rs"
+    ));
+
+    let mut a = app();
+    a.model_preview = Some(vec![popup::model_row("p/first", "p/first", true, false)]);
+    a.editor.set("/model");
+    let eff = a.key(key(KeyCode::Enter));
+    assert!(
+        matches!(eff.as_slice(), [(_, Effect::Models { .. })]),
+        "bare /model Enter should open picker, not pick inline model"
+    );
+}
+
+#[test]
+fn reasoning_expands_and_collapses_in_folded_and_summary_modes() {
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    app.detail = Detail::Folded;
+    app.cells.push(Cell::Reasoning(
+        "first line\nsecond line\nthird line".into(),
+    ));
+
+    let (text, _) = timeline_text(&mut app, 80, 20);
+    let joined = dense(&text);
+    assert!(joined.contains("▸思考"), "{joined}");
+    assert!(!joined.contains("secondline"), "{joined}");
+
+    app.key(ctrl('x'));
+    app.key(key(KeyCode::Char('v')));
+    assert_eq!(app.body, Some(0));
+    app.key(key(KeyCode::Enter));
+    let (text, _) = timeline_text(&mut app, 80, 20);
+    let joined = dense(&text);
+    assert!(joined.contains("▾思考"), "{joined}");
+    assert!(joined.contains("secondline"), "{joined}");
+
+    app.key(key(KeyCode::Enter));
+    app.key(key(KeyCode::Esc));
+    let (text, _) = timeline_text(&mut app, 80, 20);
+    let joined = dense(&text);
+    assert!(joined.contains("▸思考"), "{joined}");
+    assert!(!joined.contains("secondline"), "{joined}");
+
+    let mut summary = app_summary_reasoning();
+    let (text, _) = timeline_text(&mut summary, 80, 20);
+    let joined = dense(&text);
+    assert!(joined.contains("▸思考"), "{joined}");
+    assert!(!joined.contains("detailline"), "{joined}");
+
+    summary.key(ctrl('x'));
+    summary.key(key(KeyCode::Char('v')));
+    assert_eq!(summary.body, Some(0));
+    summary.key(key(KeyCode::Enter));
+    let (text, _) = timeline_text(&mut summary, 80, 20);
+    let joined = dense(&text);
+    assert!(joined.contains("▾思考"), "{joined}");
+    assert!(joined.contains("detailline"), "{joined}");
+}
+
+fn app_summary_reasoning() -> App {
+    let mut a = app();
+    a.cfg.fullscreen = true;
+    a.detail = Detail::Summary;
+    a.cells
+        .push(Cell::Reasoning("deep thought\ndetail line".into()));
+    a
 }
