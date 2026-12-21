@@ -1,0 +1,106 @@
+//! ACP v1 process client used by daemon session backends.
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::{
+    ConnectionTo,
+    schema::{
+        ContentBlock, InitializeRequest, NewSessionRequest, PromptRequest, SessionNotification,
+        TextContent,
+    },
+};
+use agent_client_protocol::{AcpAgent, Agent, Client};
+use std::{
+    path::{Path, PathBuf},
+    str::FromStr,
+    sync::{Arc, Mutex},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcpProfile {
+    pub name: String,
+    pub command: String,
+    pub workspace: PathBuf,
+}
+impl AcpProfile {
+    pub fn validate(&self) -> std::io::Result<()> {
+        if !self.workspace.is_absolute() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "ACP workspace must be absolute",
+            ));
+        }
+        if !self.workspace.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "ACP workspace does not exist",
+            ));
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AcpUpdate {
+    Notification(String),
+    Finished(String),
+    Failed(String),
+}
+
+pub async fn run_prompt(
+    profile: AcpProfile,
+    prompt: String,
+) -> Result<(String, Vec<AcpUpdate>), agent_client_protocol::Error> {
+    profile
+        .validate()
+        .map_err(|e| agent_client_protocol::Error::internal_error().data(e.to_string()))?;
+    let agent = AcpAgent::from_str(&profile.command)
+        .map_err(|e| agent_client_protocol::Error::internal_error().data(e.to_string()))?;
+    let updates: Arc<Mutex<Vec<AcpUpdate>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&updates);
+    let output = Client
+        .v1()
+        .on_receive_notification(
+            async move |n: SessionNotification, _| {
+                seen.lock()
+                    .unwrap()
+                    .push(AcpUpdate::Notification(format!("{:?}", n.update)));
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .connect_with(agent, move |cx: ConnectionTo<Agent>| async move {
+            let _ = cx
+                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let session = cx
+                .send_request(NewSessionRequest::new(profile.workspace))
+                .block_task()
+                .await?;
+            let response = cx
+                .send_request(PromptRequest::new(
+                    session.session_id,
+                    vec![ContentBlock::Text(TextContent::new(prompt))],
+                ))
+                .block_task()
+                .await?;
+            Ok::<_, agent_client_protocol::Error>(format!("{:?}", response.stop_reason))
+        })
+        .await?;
+    let result = output;
+    let mut events = updates.lock().unwrap().clone();
+    events.push(AcpUpdate::Finished(result.clone()));
+    Ok((result, events))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn profile_requires_absolute_workspace() {
+        let p = AcpProfile {
+            name: "x".into(),
+            command: "echo".into(),
+            workspace: Path::new("relative").into(),
+        };
+        assert!(p.validate().is_err());
+    }
+}
