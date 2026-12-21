@@ -46,6 +46,18 @@ pub enum AcpUpdate {
     Cancelled,
 }
 
+impl AcpUpdate {
+    pub fn text(value: impl Into<String>) -> Self {
+        Self::Notification(value.into())
+    }
+    pub fn thought(value: impl Into<String>) -> Self {
+        Self::Notification(value.into())
+    }
+    pub fn tool(id: impl Into<String>, title: impl Into<String>) -> Self {
+        Self::Notification(format!("tool:{}:{}", id.into(), title.into()))
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct AcpCancellation {
     requested: Arc<AtomicBool>,
@@ -155,6 +167,29 @@ mod tests {
             workspace: Path::new("relative").into(),
         };
         assert!(p.validate().is_err());
+    }
+    #[tokio::test]
+    async fn cancelled_client_does_not_start_prompt() {
+        let client = AcpClient::new(AcpProfile {
+            name: "x".into(),
+            command: "missing".into(),
+            workspace: std::env::current_dir().unwrap(),
+        });
+        client.cancellation().cancel();
+        let (_, events) = client.prompt("ignored".into()).await.unwrap();
+        assert!(matches!(events.as_slice(), [AcpUpdate::Cancelled]));
+    }
+    #[test]
+    fn typed_updates_are_stable() {
+        assert!(matches!(AcpUpdate::text("x"), AcpUpdate::Notification(_)));
+        assert!(matches!(
+            AcpUpdate::thought("x"),
+            AcpUpdate::Notification(_)
+        ));
+        assert!(matches!(
+            AcpUpdate::tool("id", "title"),
+            AcpUpdate::Notification(_)
+        ));
     }
 }
 
