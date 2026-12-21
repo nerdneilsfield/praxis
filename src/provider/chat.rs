@@ -38,8 +38,6 @@ const RETRIES: usize = 5;
 const RETRIES_WITH_FALLBACK: usize = 3;
 /// The longest the retries of one request wait in all before failing over or parking.
 const RETRY_WAIT: Duration = Duration::from_secs(120);
-/// Total wall-clock budget for retries of a single candidate (attempts + backoff).
-const MAX_RETRY_ELAPSED: Duration = Duration::from_secs(180);
 const PARK_GRACE: Duration = Duration::from_secs(10);
 const MAX_PARK_WAIT: Duration = Duration::from_secs(86_400);
 const MAX_RESET_WINDOW: Duration = Duration::from_secs(7 * 86_400);
@@ -329,6 +327,42 @@ fn next_healthy_candidate(candidates: &[Candidate], from: usize) -> Option<&Cand
         .find(|cand| !cand.is_cooled())
 }
 
+fn has_uncooled_excluding(candidates: &[Candidate], from: usize, cd_key: &str) -> bool {
+    candidates.get(from..).is_some_and(|rest| {
+        rest.iter().any(|c| {
+            !c.is_cooled() && c.route_cd_key != cd_key && c.acct_cd_key.as_deref() != Some(cd_key)
+        })
+    })
+}
+
+fn next_retry_delay(
+    backoff: &mut impl Iterator<Item = Duration>,
+    waited: Duration,
+    delay: Option<Duration>,
+) -> Option<Duration> {
+    let backoff_delay = backoff.next()?;
+    let d = delay.filter(|d| !d.is_zero()).unwrap_or(backoff_delay);
+    (waited + d <= RETRY_WAIT).then_some(d)
+}
+
+fn fallback_effort(route_idx: usize, api: ModelApi, effort: Option<&str>) -> Option<&str> {
+    if route_idx > 0 && effort == Some("persistent") && api != ModelApi::OpenaiCodexResponses {
+        None
+    } else {
+        effort
+    }
+}
+
+fn is_hosted_tool_unsupported(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("web_search")
+        || (lower.contains("tool")
+            && (lower.contains("unsupported")
+                || lower.contains("not supported")
+                || lower.contains("unknown")
+                || lower.contains("invalid")))
+}
+
 fn emit_retry_event(
     retry: &mut Option<RetrySink>,
     turn_id: Option<&str>,
@@ -549,10 +583,12 @@ impl Provider for Chat {
                 });
                 let max_tokens =
                     requested_max_output.map_or(route.max_tokens, |cap| cap.min(route.max_tokens));
-                let mut options = request_options(route.api, max_tokens, effort.as_deref())?;
+                let effective_effort =
+                    fallback_effort(cand.route_idx, route.api, effort.as_deref());
+                let mut options = request_options(route.api, max_tokens, effective_effort)?;
                 if let Some(tools) = merged_tools {
                     let mut extra = serde_json::Map::new();
-                    if effort.as_deref() == Some("persistent")
+                    if effective_effort == Some("persistent")
                         && route.api == ModelApi::OpenaiCodexResponses
                     {
                         extra.insert("reasoning".into(), json!({"effort": "disabled"}));
@@ -572,7 +608,6 @@ impl Provider for Chat {
                     .build();
                 let mut waited = Duration::ZERO;
                 let mut attempt = 0usize;
-                let candidate_started = Instant::now();
                 let mut auth_refreshed = false;
                 let mut force_refresh = false;
                 loop {
@@ -640,15 +675,16 @@ impl Provider for Chat {
                         Err(error) => error,
                     };
                     let Some(failure) = error.downcast_ref::<Failure>() else {
-                        if let Some(acct_key) = cand.acct_cd_key.as_deref()
-                            && let Some(next) = next_healthy_candidate(&healthy, idx + 1)
-                        {
+                        let cd_key = cand.acct_cd_key.as_deref().unwrap_or(&cand.route_cd_key);
+                        if has_uncooled_excluding(&healthy, idx + 1, cd_key) {
                             cooldown::mark(
-                                acct_key,
+                                cd_key,
                                 Some(Duration::from_secs(600)),
                                 false,
                                 error.to_string(),
                             );
+                        }
+                        if let Some(next) = next_healthy_candidate(&healthy, idx + 1) {
                             emit_retry_event(
                                 retry,
                                 turn_id.as_deref(),
@@ -660,8 +696,6 @@ impl Provider for Chat {
                                     "failover": failover_label(cand, next, &routes),
                                 }),
                             )?;
-                            last_error = Some(error);
-                            break;
                         }
                         last_error = Some(error);
                         break;
@@ -672,7 +706,13 @@ impl Provider for Chat {
                                 as Box<dyn std::error::Error>);
                         }
                         Failure::Permanent(msg) => {
-                            if hosted_tool.is_some() {
+                            if hosted_tool.is_some()
+                                && !matches!(
+                                    crate::web_search::global_cache().get(&search_key),
+                                    crate::web_search::SearchCapability::Hosted { .. }
+                                )
+                                && is_hosted_tool_unsupported(msg)
+                            {
                                 crate::web_search::global_cache().set(
                                     search_key.clone(),
                                     crate::web_search::SearchCapability::Unsupported {
@@ -680,18 +720,23 @@ impl Provider for Chat {
                                     },
                                 );
                             }
+                            if let Some(next) = next_healthy_candidate(&healthy, idx + 1) {
+                                emit_retry_event(
+                                    retry,
+                                    turn_id.as_deref(),
+                                    json!({
+                                        "attempt": 1,
+                                        "max_attempts": 0,
+                                        "delay_ms": 0,
+                                        "error": msg,
+                                        "failover": failover_label(cand, next, &routes),
+                                    }),
+                                )?;
+                            }
                             last_error = Some(error);
                             break;
                         }
                         Failure::AuthRefresh { reason, .. } => {
-                            if hosted_tool.is_some() {
-                                crate::web_search::global_cache().set(
-                                    search_key.clone(),
-                                    crate::web_search::SearchCapability::Unsupported {
-                                        reason: reason.clone(),
-                                    },
-                                );
-                            }
                             if route.is_oauth() && !auth_refreshed {
                                 auth_refreshed = true;
                                 force_refresh = true;
@@ -708,48 +753,52 @@ impl Provider for Chat {
                                 continue;
                             }
                             let cd_key = cand.acct_cd_key.as_deref().unwrap_or(&cand.route_cd_key);
-                            if let Some(next) = next_healthy_candidate(&healthy, idx + 1) {
+                            if has_uncooled_excluding(&healthy, idx + 1, cd_key) {
                                 cooldown::mark(
                                     cd_key,
                                     Some(Duration::from_secs(600)),
                                     false,
                                     reason.clone(),
                                 );
-                                emit_retry_event(
-                                    retry,
-                                    turn_id.as_deref(),
-                                    json!({
-                                        "attempt": 1,
-                                        "max_attempts": 0,
-                                        "delay_ms": 0,
-                                        "error": reason,
-                                        "failover": failover_label(cand, next, &routes),
-                                    }),
-                                )?;
+                                if let Some(next) = next_healthy_candidate(&healthy, idx + 1) {
+                                    emit_retry_event(
+                                        retry,
+                                        turn_id.as_deref(),
+                                        json!({
+                                            "attempt": 1,
+                                            "max_attempts": 0,
+                                            "delay_ms": 0,
+                                            "error": reason,
+                                            "failover": failover_label(cand, next, &routes),
+                                        }),
+                                    )?;
+                                }
                             }
                             last_error = Some(error);
                             break;
                         }
                         Failure::AccountAuth { reason, .. } => {
                             let cd_key = cand.acct_cd_key.as_deref().unwrap_or(&cand.route_cd_key);
-                            if let Some(next) = next_healthy_candidate(&healthy, idx + 1) {
+                            if has_uncooled_excluding(&healthy, idx + 1, cd_key) {
                                 cooldown::mark(
                                     cd_key,
                                     Some(Duration::from_secs(600)),
                                     false,
                                     reason.clone(),
                                 );
-                                emit_retry_event(
-                                    retry,
-                                    turn_id.as_deref(),
-                                    json!({
-                                        "attempt": 1,
-                                        "max_attempts": 0,
-                                        "delay_ms": 0,
-                                        "error": reason,
-                                        "failover": failover_label(cand, next, &routes),
-                                    }),
-                                )?;
+                                if let Some(next) = next_healthy_candidate(&healthy, idx + 1) {
+                                    emit_retry_event(
+                                        retry,
+                                        turn_id.as_deref(),
+                                        json!({
+                                            "attempt": 1,
+                                            "max_attempts": 0,
+                                            "delay_ms": 0,
+                                            "error": reason,
+                                            "failover": failover_label(cand, next, &routes),
+                                        }),
+                                    )?;
+                                }
                             }
                             last_error = Some(error);
                             break;
@@ -761,7 +810,8 @@ impl Provider for Chat {
                             ..
                         } => {
                             let cd_key = cand.acct_cd_key.as_deref().unwrap_or(&cand.route_cd_key);
-                            if *parkable && let Some(wait) = *delay {
+                            let effective_delay = delay.filter(|d| !d.is_zero());
+                            if *parkable && let Some(wait) = effective_delay {
                                 cooldown::mark(
                                     cd_key,
                                     Some(wait),
@@ -769,7 +819,7 @@ impl Provider for Chat {
                                     reason.clone(),
                                 );
                                 record_earliest_park(&mut earliest_park, wait, reason);
-                            } else if next_healthy_candidate(&healthy, idx + 1).is_some() {
+                            } else if has_uncooled_excluding(&healthy, idx + 1, cd_key) {
                                 cooldown::mark(
                                     cd_key,
                                     Some(Duration::from_secs(900)),
@@ -800,12 +850,27 @@ impl Provider for Chat {
                             no_quick_retry,
                             ..
                         } => {
-                            let cd_key = cand.acct_cd_key.as_deref().unwrap_or(&cand.route_cd_key);
-                            if let Some(wait) = *delay
+                            let effective_delay = delay.filter(|d| !d.is_zero());
+                            let has_same_route_other_account =
+                                healthy.get(idx + 1..).is_some_and(|rest| {
+                                    rest.iter().any(|c| {
+                                        !c.is_cooled()
+                                            && c.route_idx == cand.route_idx
+                                            && c.acct_cd_key != cand.acct_cd_key
+                                    })
+                                });
+                            let short_cd_key = if has_same_route_other_account {
+                                cand.acct_cd_key.as_deref().unwrap_or(&cand.route_cd_key)
+                            } else {
+                                &cand.route_cd_key
+                            };
+                            let long_cd_key =
+                                cand.acct_cd_key.as_deref().unwrap_or(&cand.route_cd_key);
+                            if let Some(wait) = effective_delay
                                 && wait > RETRY_WAIT
                             {
                                 cooldown::mark(
-                                    cd_key,
+                                    long_cd_key,
                                     Some(wait),
                                     wait <= MAX_PARK_WAIT,
                                     reason.clone(),
@@ -828,43 +893,56 @@ impl Provider for Chat {
                                 }
                                 return Err(park_or_error(earliest_park.take(), Some(error)));
                             }
-                            if let Some(next) = next_healthy_candidate(&healthy, idx + 1) {
+                            if has_uncooled_excluding(&healthy, idx + 1, short_cd_key) {
                                 cooldown::mark(
-                                    cd_key,
-                                    delay.or(Some(Duration::from_secs(60))),
-                                    delay.is_some(),
+                                    short_cd_key,
+                                    effective_delay.or(Some(Duration::from_secs(60))),
+                                    effective_delay.is_some(),
                                     reason.clone(),
                                 );
-                                if let Some(wait) = *delay {
+                                if let Some(wait) = effective_delay {
                                     record_earliest_park(&mut earliest_park, wait, reason);
                                 }
-                                emit_retry_event(
-                                    retry,
-                                    turn_id.as_deref(),
-                                    json!({
-                                        "attempt": 1,
-                                        "max_attempts": 0,
-                                        "delay_ms": 0,
-                                        "error": reason,
-                                        "failover": failover_label(cand, next, &routes),
-                                    }),
-                                )?;
-                                last_error = Some(error);
-                                break;
+                                if let Some(next) = next_healthy_candidate(&healthy, idx + 1) {
+                                    emit_retry_event(
+                                        retry,
+                                        turn_id.as_deref(),
+                                        json!({
+                                            "attempt": 1,
+                                            "max_attempts": 0,
+                                            "delay_ms": 0,
+                                            "error": reason,
+                                            "failover": failover_label(cand, next, &routes),
+                                        }),
+                                    )?;
+                                    last_error = Some(error);
+                                    break;
+                                }
                             }
                             if *no_quick_retry {
+                                if let Some(wait) = effective_delay {
+                                    cooldown::mark(
+                                        long_cd_key,
+                                        Some(wait),
+                                        wait <= MAX_PARK_WAIT,
+                                        reason.clone(),
+                                    );
+                                    record_earliest_park(&mut earliest_park, wait, reason);
+                                }
                                 last_error = Some(error);
                                 break;
                             }
-                            let sleep_for = (candidate_started.elapsed() < MAX_RETRY_ELAPSED)
-                                .then(|| {
-                                    let backoff_delay = backoff.next()?;
-                                    let d = delay.unwrap_or(backoff_delay);
-                                    (waited + d <= RETRY_WAIT).then_some(d)
-                                })
-                                .flatten();
-                            let Some(sleep_for) = sleep_for else {
-                                cooldown::mark(cd_key, *delay, delay.is_some(), reason.clone());
+                            let Some(sleep_for) = next_retry_delay(&mut backoff, waited, *delay)
+                            else {
+                                cooldown::mark(
+                                    long_cd_key,
+                                    effective_delay,
+                                    effective_delay.is_some(),
+                                    reason.clone(),
+                                );
+                                if let Some(wait) = effective_delay {
+                                    record_earliest_park(&mut earliest_park, wait, reason);
+                                }
                                 last_error = Some(error);
                                 break;
                             };
@@ -892,14 +970,8 @@ impl Provider for Chat {
                             if *http2 {
                                 *force_http1 = true;
                             }
-                            let sleep_for = (candidate_started.elapsed() < MAX_RETRY_ELAPSED)
-                                .then(|| {
-                                    let backoff_delay = backoff.next()?;
-                                    let d = delay.unwrap_or(backoff_delay);
-                                    (waited + d <= RETRY_WAIT).then_some(d)
-                                })
-                                .flatten();
-                            let Some(sleep_for) = sleep_for else {
+                            let Some(sleep_for) = next_retry_delay(&mut backoff, waited, *delay)
+                            else {
                                 cooldown::mark(&cand.route_cd_key, None, false, reason.clone());
                                 if let Some(next) = next_healthy_candidate(&healthy, idx + 1) {
                                     emit_retry_event(
@@ -988,7 +1060,21 @@ async fn exchange(
                 is_oauth = true;
                 let credentials = store
                     .credentials_for(provider, account, force_refresh)
-                    .await?;
+                    .await
+                    .map_err(|error| {
+                        if let Some(transient) =
+                            error.downcast_ref::<crate::auth::TransientRefreshError>()
+                        {
+                            Box::new(Failure::Transient {
+                                reason: "oauth refresh failed".into(),
+                                delay: None,
+                                message: transient.0.clone(),
+                                http2: false,
+                            }) as Box<dyn std::error::Error>
+                        } else {
+                            error
+                        }
+                    })?;
                 if matches!(provider.as_str(), "minimax-code" | "minimax-code-global") {
                     headers.insert(
                         "authorization".into(),
@@ -1628,10 +1714,14 @@ fn output(
     first_token_ms: Option<u64>,
     reported: ReportedCache,
 ) -> Result<ProviderResponse> {
-    let stop = end
-        .captured_stop_reason
-        .as_ref()
-        .ok_or("model stream ended before completion")?;
+    let stop = end.captured_stop_reason.as_ref().ok_or_else(|| {
+        Box::new(Failure::Transient {
+            reason: "stream ended before completion".into(),
+            delay: None,
+            message: "model stream ended before completion".into(),
+            http2: false,
+        }) as Box<dyn std::error::Error>
+    })?;
     let output_limit = matches!(stop.raw(), "max_tokens" | "length" | "max_output_tokens");
     let usage = end
         .captured_usage
@@ -2142,7 +2232,12 @@ fn classify(error: &genai::Error, is_oauth: bool) -> Failure {
         let headers = unwrapped.headers();
         let header = |name| headers?.get(name)?.to_str().ok();
         let body_delay = extract_json_retry_delay(&raw_message);
-        let delay = headers.and_then(|h| server_delay(h, code)).or(body_delay);
+        let delay = match (headers.and_then(|h| server_delay_info(h, code)), body_delay) {
+            (Some((d, true)), _) => Some(d),
+            (Some(_), Some(b)) => Some(b),
+            (Some((d, false)), None) => Some(d),
+            (None, b) => b,
+        };
         if code == 402
             || raw_lower.contains("usage_limit_reached")
             || QUOTA_EXHAUSTED_MARKERS
@@ -2219,28 +2314,42 @@ fn parse_reset_header_at(raw: &str, now: SystemTime) -> Option<Duration> {
     None
 }
 
-/// The wait asked by `retry-after-ms`, `retry-after`, or rate-limit reset headers.
-fn server_delay(headers: &HeaderMap, status: u16) -> Option<Duration> {
-    server_delay_at(headers, status, SystemTime::now())
+/// The wait asked by `retry-after-ms`, `retry-after`, or rate-limit reset headers,
+/// plus whether the header explicitly identifies the exhausted window/bucket.
+fn server_delay_info(headers: &HeaderMap, status: u16) -> Option<(Duration, bool)> {
+    server_delay_info_at(headers, status, SystemTime::now())
 }
 
+#[cfg(test)]
 fn server_delay_at(headers: &HeaderMap, status: u16, now: SystemTime) -> Option<Duration> {
+    server_delay_info_at(headers, status, now).map(|(dur, _)| dur)
+}
+
+fn server_delay_info_at(
+    headers: &HeaderMap,
+    status: u16,
+    now: SystemTime,
+) -> Option<(Duration, bool)> {
     let header = |name| headers.get(name)?.to_str().ok();
     if let Some(ms) = header("retry-after-ms").and_then(|ms| ms.trim().parse::<f64>().ok())
         && ms.is_finite()
         && ms >= 0.0
     {
-        return Duration::try_from_secs_f64(ms / 1000.0).ok();
+        return Duration::try_from_secs_f64(ms / 1000.0)
+            .ok()
+            .map(|dur| (dur, true));
     }
     if let Some(after) = header("retry-after").map(str::trim) {
         if let Ok(seconds) = after.parse::<f64>()
             && seconds.is_finite()
             && seconds >= 0.0
         {
-            return Duration::try_from_secs_f64(seconds).ok();
+            return Duration::try_from_secs_f64(seconds)
+                .ok()
+                .map(|dur| (dur, true));
         }
         if let Ok(at) = httpdate::parse_http_date(after) {
-            return Some(at.duration_since(now).unwrap_or_default());
+            return Some((at.duration_since(now).unwrap_or_default(), true));
         }
     }
     if status == 429 {
@@ -2265,20 +2374,43 @@ fn server_delay_at(headers: &HeaderMap, status: u16, now: SystemTime) -> Option<
                 }
             }
         }
-        if let Some(dur) = exhausted_max.or(any_max) {
-            return Some(dur);
+        if let Some(dur) = exhausted_max {
+            return Some((dur, true));
         }
-        let reset_at_max = [
-            "anthropic-ratelimit-unified-reset",
-            "x-codex-primary-reset-at",
-            "x-codex-secondary-reset-at",
-            "x-ratelimit-reset",
-        ]
-        .into_iter()
-        .filter_map(|name| header(name).and_then(|raw| parse_reset_header_at(raw, now)))
-        .max();
+        if let Some(dur) = any_max {
+            return Some((dur, false));
+        }
+        let mut codex_exhausted: Option<Duration> = None;
+        let mut codex_any: Option<Duration> = None;
+        for (used_name, reset_name) in [
+            ("x-codex-primary-used-percent", "x-codex-primary-reset-at"),
+            (
+                "x-codex-secondary-used-percent",
+                "x-codex-secondary-reset-at",
+            ),
+        ] {
+            if let Some(raw) = header(reset_name)
+                && let Some(dur) = parse_reset_header_at(raw, now)
+            {
+                codex_any = Some(codex_any.map_or(dur, |prev| prev.max(dur)));
+                let exhausted = header(used_name)
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .is_some_and(|pct| pct.is_finite() && pct >= 100.0);
+                if exhausted {
+                    codex_exhausted = Some(codex_exhausted.map_or(dur, |prev| prev.max(dur)));
+                }
+            }
+        }
+        if let Some(dur) = codex_exhausted {
+            return Some((dur, true));
+        }
+        let reset_at_max = ["anthropic-ratelimit-unified-reset", "x-ratelimit-reset"]
+            .into_iter()
+            .filter_map(|name| header(name).and_then(|raw| parse_reset_header_at(raw, now)))
+            .chain(codex_any)
+            .max();
         if let Some(dur) = reset_at_max {
-            return Some(dur);
+            return Some((dur, false));
         }
     }
     None
@@ -2927,5 +3059,215 @@ mod tests {
         assert!(opts.max_tokens.is_none());
         let openai = request_options(ModelApi::OpenaiCompletions, 85_000, None).unwrap();
         assert_eq!(openai.max_tokens, Some(85_000));
+    }
+
+    #[test]
+    fn next_retry_delay_respects_retries_and_skips_zero_server_delay() {
+        let mut backoff = ExponentialBuilder::default()
+            .with_min_delay(Duration::from_secs(1))
+            .with_max_delay(Duration::from_secs(16))
+            .with_max_times(RETRIES)
+            .build();
+        let mut waited = Duration::ZERO;
+        let mut delays = Vec::new();
+        while let Some(d) = next_retry_delay(&mut backoff, waited, Some(Duration::ZERO)) {
+            assert!(!d.is_zero(), "zero Retry-After must fall back to backoff");
+            waited += d;
+            delays.push(d);
+        }
+        assert_eq!(delays.len(), RETRIES);
+        assert!(waited <= RETRY_WAIT);
+        assert_eq!(next_retry_delay(&mut backoff, waited, None), None);
+    }
+
+    #[test]
+    fn codex_429_prefers_exhausted_window_over_unfilled_secondary() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-codex-primary-used-percent", "100".parse().unwrap());
+        headers.insert("x-codex-primary-reset-at", "1700000900".parse().unwrap());
+        headers.insert("x-codex-secondary-used-percent", "35".parse().unwrap());
+        headers.insert("x-codex-secondary-reset-at", "1700432000".parse().unwrap());
+        assert_eq!(
+            server_delay_info_at(&headers, 429, now),
+            Some((Duration::from_secs(900), true))
+        );
+
+        let mut unfilled = HeaderMap::new();
+        unfilled.insert("x-codex-primary-used-percent", "60".parse().unwrap());
+        unfilled.insert("x-codex-primary-reset-at", "1700000900".parse().unwrap());
+        unfilled.insert("x-codex-secondary-used-percent", "40".parse().unwrap());
+        unfilled.insert("x-codex-secondary-reset-at", "1700432000".parse().unwrap());
+        assert_eq!(
+            server_delay_info_at(&unfilled, 429, now),
+            Some((Duration::from_secs(432_000), false))
+        );
+    }
+
+    #[test]
+    fn same_provider_fallback_model_runs_when_primary_hits_429() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        let root = tempfile::tempdir().unwrap();
+        let store = AuthStore::new(root.path().join("config.toml"));
+        store
+            .save_api_key("same-prov-429-test", None, "sk-test")
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let seen_models = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = Arc::clone(&seen_models);
+        let server = thread::spawn(move || {
+            for (status, ctype, body) in [
+                (
+                    "429 Too Many Requests",
+                    "application/json",
+                    r#"{"error":{"type":"rate_limit_error","message":"busy"}}"#,
+                ),
+                (
+                    "200 OK",
+                    "text/event-stream",
+                    concat!(
+                        "event: response.completed\r\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"model\":\"sonnet\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\r\n\r\n",
+                    ),
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                        len = n.trim().parse().unwrap();
+                    }
+                }
+                let mut buf = vec![0; len];
+                reader.read_exact(&mut buf).unwrap();
+                let req: Value = serde_json::from_slice(&buf).unwrap();
+                seen_srv
+                    .lock()
+                    .unwrap()
+                    .push(req["model"].as_str().unwrap_or_default().to_owned());
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+
+        let make_model = |key: &str, id: &str| RuntimeModel {
+            key: key.into(),
+            id: id.into(),
+            api: ModelApi::OpenaiResponses,
+            base_url: Some(url.clone()),
+            api_key: Some("sk-test".into()),
+            max_tokens: 1024,
+            headers: BTreeMap::new(),
+            auth: Some((
+                store.clone(),
+                "same-prov-429-test".into(),
+                AuthMethod::ApiKey,
+            )),
+            pricing: None,
+        };
+        let mut chat = Chat::new(make_model("same-prov-429-test/opus", "opus"), None).unwrap();
+        chat.set_fallbacks(vec![make_model("same-prov-429-test/sonnet", "sonnet")]);
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let events_sink = Arc::clone(&events);
+        chat.set_retry_sink(Box::new(move |_, payload| {
+            events_sink.lock().unwrap().push(payload.clone());
+            Ok(())
+        }));
+
+        let res = chat
+            .respond(json!({
+                "instructions": "brief",
+                "input": [{"role": "user", "content": "hi"}],
+                "tools": []
+            }))
+            .unwrap();
+        server.join().unwrap();
+
+        let models = seen_models.lock().unwrap().clone();
+        assert_eq!(models, vec!["opus", "sonnet"]);
+        assert_eq!(res.model.as_deref(), Some("same-prov-429-test/sonnet"));
+        assert!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e["failover"].as_str().is_some_and(|s| s.contains("sonnet")))
+        );
+        cooldown::clear(&chat.primary.cooldown_key());
+        cooldown::clear(&chat.fallbacks[0].cooldown_key());
+    }
+
+    #[test]
+    fn hosted_search_cache_ignores_401_and_unrelated_400() {
+        assert!(is_hosted_tool_unsupported("unsupported tool: web_search"));
+        assert!(is_hosted_tool_unsupported("invalid tool definition"));
+        assert!(!is_hosted_tool_unsupported("content policy violation"));
+        assert!(!is_hosted_tool_unsupported("invalid image data"));
+        assert!(!is_hosted_tool_unsupported(
+            "HTTP 401 · refreshing credential"
+        ));
+
+        let key = crate::web_search::RouteKey::new(
+            Some("hosted-guard-test"),
+            Some("http://127.0.0.1/v1"),
+            ModelApi::OpenaiResponses,
+            "m-guard",
+            "oauth",
+        );
+        crate::web_search::global_cache().set(
+            key.clone(),
+            crate::web_search::SearchCapability::Hosted {
+                tool_name: "web_search".into(),
+            },
+        );
+        // Simulate the exact guard in Failure::Permanent.
+        if !matches!(
+            crate::web_search::global_cache().get(&key),
+            crate::web_search::SearchCapability::Hosted { .. }
+        ) && is_hosted_tool_unsupported("unsupported tool: web_search")
+        {
+            crate::web_search::global_cache().set(
+                key.clone(),
+                crate::web_search::SearchCapability::Unsupported {
+                    reason: "unsupported".into(),
+                },
+            );
+        }
+        assert!(matches!(
+            crate::web_search::global_cache().get(&key),
+            crate::web_search::SearchCapability::Hosted { .. }
+        ));
+    }
+
+    #[test]
+    fn fallback_effort_drops_persistent_only_for_non_codex_fallbacks() {
+        assert_eq!(
+            fallback_effort(0, ModelApi::OpenaiResponses, Some("persistent")),
+            Some("persistent")
+        );
+        assert_eq!(
+            fallback_effort(1, ModelApi::OpenaiResponses, Some("persistent")),
+            None
+        );
+        assert_eq!(
+            fallback_effort(1, ModelApi::OpenaiCodexResponses, Some("persistent")),
+            Some("persistent")
+        );
     }
 }

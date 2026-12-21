@@ -20,12 +20,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 #[cfg(feature = "local")]
 use std::{
+    collections::BTreeMap,
     fs,
     future::Future,
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     pin::Pin,
-    sync::LazyLock,
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -126,6 +127,42 @@ pub fn oauth_provider(provider: &str) -> Option<&'static AuthProvider> {
 pub struct Credentials {
     pub access_token: String,
     pub account_id: Option<String>,
+}
+
+/// Transient failure while refreshing an OAuth credential (network, timeout, 429, 5xx).
+#[cfg(feature = "local")]
+#[derive(Debug)]
+pub(crate) struct TransientRefreshError(pub String);
+
+#[cfg(feature = "local")]
+impl std::fmt::Display for TransientRefreshError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[cfg(feature = "local")]
+impl std::error::Error for TransientRefreshError {}
+
+#[cfg(feature = "local")]
+enum RefreshErr {
+    Transient(String),
+    Permanent(String),
+}
+
+#[cfg(feature = "local")]
+static REFRESH_LOCKS: LazyLock<Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+#[cfg(feature = "local")]
+static AUTH_FILE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+#[cfg(feature = "local")]
+fn refresh_lock(lock_key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = REFRESH_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(lock_key.to_owned())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
 }
 
 #[derive(Debug, PartialEq)]
@@ -328,17 +365,42 @@ impl AuthStore {
             )
         })?;
         if provider == "zcode" {
-            return zcode::credentials(&account_http()?, &current, force_refresh).await;
+            return zcode::credentials(&account_http()?, &current, force_refresh)
+                .await
+                .map_err(|error| {
+                    into_refresh_error(classify_refresh_error(
+                        &info.label,
+                        provider,
+                        error.as_ref(),
+                    ))
+                });
         }
         if force_refresh || current.expires <= now_ms() + REFRESH_MARGIN_MS {
-            current = self.refresh(provider, &current).await.map_err(|error| {
-                format!(
-                    "{} credential refresh failed; run `praxis auth login {provider}`: {error}",
-                    info.label
-                )
-            })?;
-            // Write refreshed tokens back to the exact entry we read from.
-            self.write_oauth(&key, &current)?;
+            let store_for_refresh = self.clone();
+            let provider_for_refresh = provider.to_owned();
+            let label_for_refresh = info.label.clone();
+            current = refresh_locked(
+                self.clone(),
+                key,
+                provider.to_owned(),
+                info.label.clone(),
+                force_refresh,
+                current.access,
+                current.expires,
+                move |latest| async move {
+                    store_for_refresh
+                        .refresh(&provider_for_refresh, &latest)
+                        .await
+                        .map_err(|error| {
+                            classify_refresh_error(
+                                &label_for_refresh,
+                                &provider_for_refresh,
+                                error.as_ref(),
+                            )
+                        })
+                },
+            )
+            .await?;
         }
         Ok(Credentials {
             access_token: current.access,
@@ -424,9 +486,12 @@ impl AuthStore {
             return Err("API key must not be empty".into());
         }
         let key_name = account_key(provider_id, account)?;
-        let mut data = self.read_map()?;
-        data.insert(key_name, serde_json::json!({"type": "api_key", "key": key}));
-        write_private_json(&self.path, &data)?;
+        {
+            let _guard = AUTH_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut data = self.read_map()?;
+            data.insert(key_name, serde_json::json!({"type": "api_key", "key": key}));
+            write_private_json(&self.path, &data)?;
+        }
         self.set_active(provider_id, account)
     }
 
@@ -446,10 +511,13 @@ impl AuthStore {
     pub fn logout(&self, provider: &str, account: Option<&str>) -> Result<()> {
         let account = account.map(validate_account_name).transpose()?;
         let key = account_key(provider, account)?;
-        let mut data = self.read_map()?;
-        let removed = data.remove(&key).is_some();
-        if removed {
-            remove_or_write_json(&self.path, &data)?;
+        {
+            let _guard = AUTH_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut data = self.read_map()?;
+            let removed = data.remove(&key).is_some();
+            if removed {
+                remove_or_write_json(&self.path, &data)?;
+            }
         }
         self.clear_active_if(provider, account)?;
         Ok(())
@@ -629,6 +697,7 @@ impl AuthStore {
     }
 
     fn write_oauth(&self, key: &str, credential: &StoredCredential) -> Result<()> {
+        let _guard = AUTH_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut data = self.read_map()?;
         data.insert(key.to_owned(), serde_json::to_value(credential)?);
         write_private_json(&self.path, &data)
@@ -643,9 +712,13 @@ impl AuthStore {
             .ok_or_else(|| format!("unknown OAuth provider {provider:?}"))?;
         match provider {
             "minimax-code" | "minimax-code-global" => {
-                minimax::refresh(&account_http()?, provider, &current.refresh).await
+                let http = account_http()?;
+                minimax::refresh(&http, provider, &current.refresh).await
             }
-            OPENAI_CODEX => codex::refresh(&oauth_http(OPENAI_CODEX)?, &current.refresh).await,
+            OPENAI_CODEX => {
+                let http = oauth_http(OPENAI_CODEX)?;
+                codex::refresh(&http, &current.refresh).await
+            }
             GITHUB_COPILOT => {
                 let http = oauth_http(GITHUB_COPILOT)?;
                 exchange_copilot_token(
@@ -1016,6 +1089,13 @@ impl<'c> AsyncHttpClient<'c> for OAuthHttpClient {
                 .execute(request.try_into().map_err(Box::new)?)
                 .await
                 .map_err(Box::new)?;
+            let response = if response.status().is_server_error()
+                || matches!(response.status().as_u16(), 408 | 425 | 429)
+            {
+                response.error_for_status().map_err(Box::new)?
+            } else {
+                response
+            };
             let mut builder = oauth2::http::Response::builder()
                 .status(response.status())
                 .version(response.version());
@@ -1207,6 +1287,154 @@ fn account_id(access_token: &str) -> Result<String> {
         return Err("access token has no chatgpt_account_id".into());
     }
     Ok(account_id)
+}
+
+#[cfg(feature = "local")]
+#[allow(clippy::too_many_arguments)]
+async fn refresh_locked<F, Fut>(
+    store: AuthStore,
+    key: String,
+    provider: String,
+    label: String,
+    force_refresh: bool,
+    before_access: String,
+    before_expires: u64,
+    refresh_fn: F,
+) -> Result<StoredCredential>
+where
+    F: FnOnce(StoredCredential) -> Fut + Send + 'static,
+    Fut: Future<Output = std::result::Result<StoredCredential, RefreshErr>> + Send + 'static,
+{
+    let lock = refresh_lock(&format!("{}:{key}", store.path_key()));
+    let task_label = label.clone();
+    // Run refresh and persist in a detached task so cancelling the caller does not
+    // drop a rotated refresh token before it is written back to auth.json.
+    let handle = tokio::spawn(async move {
+        let _guard = lock.lock().await;
+        let latest = store
+            .read_oauth(&key)
+            .map_err(|error| RefreshErr::Permanent(error.to_string()))?
+            .ok_or_else(|| {
+                RefreshErr::Permanent(format!(
+                    "{task_label} is not logged in; run `praxis auth login {provider}`"
+                ))
+            })?;
+        let updated_by_other = latest.access != before_access || latest.expires > before_expires;
+        let fresh = latest.expires > now_ms() + REFRESH_MARGIN_MS;
+        if fresh && (!force_refresh || updated_by_other) {
+            return Ok(latest);
+        }
+        let refreshed = refresh_fn(latest).await?;
+        store
+            .write_oauth(&key, &refreshed)
+            .map_err(|error| RefreshErr::Permanent(error.to_string()))?;
+        Ok(refreshed)
+    });
+    handle
+        .await
+        .map_err(|error| format!("{label} credential refresh task failed: {error}"))?
+        .map_err(into_refresh_error)
+}
+
+#[cfg(feature = "local")]
+fn into_refresh_error(err: RefreshErr) -> Box<dyn std::error::Error> {
+    match err {
+        RefreshErr::Transient(msg) => Box::new(TransientRefreshError(msg)),
+        RefreshErr::Permanent(msg) => msg.into(),
+    }
+}
+
+#[cfg(feature = "local")]
+fn is_transient_auth_error(error: &(dyn std::error::Error + 'static)) -> bool {
+    let lower = error.to_string().to_ascii_lowercase();
+    if [
+        "connection refused",
+        "invalid_grant",
+        "invalid_token",
+        "invalid_client",
+        "revoked",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        return false;
+    }
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(current) = source {
+        if let Some(req) = current.downcast_ref::<reqwest::Error>()
+            && (req.is_connect()
+                || req.is_timeout()
+                || req.is_request()
+                || req.is_body()
+                || req
+                    .status()
+                    .is_some_and(|s| matches!(s.as_u16(), 408 | 425 | 429 | 500..=599)))
+        {
+            return true;
+        }
+        if let Some(io) = current.downcast_ref::<io::Error>()
+            && matches!(
+                io.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::TimedOut
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::Interrupted
+            )
+        {
+            return true;
+        }
+        source = current.source();
+    }
+    [
+        "temporarily_unavailable",
+        "server_error",
+        "http 408",
+        "http 425",
+        "http 429",
+        "http 500",
+        "http 501",
+        "http 502",
+        "http 503",
+        "http 504",
+        "http 505",
+        "http 520",
+        "http 521",
+        "http 522",
+        "http 523",
+        "http 524",
+        "timed out",
+        "timeout",
+        "connection reset",
+        "connection closed",
+        "connection aborted",
+        "broken pipe",
+        "unexpected eof",
+        "dns error",
+        "temporary failure in name resolution",
+        "failed to lookup address information",
+        "error sending request",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+#[cfg(feature = "local")]
+fn classify_refresh_error(
+    label: &str,
+    provider: &str,
+    error: &(dyn std::error::Error + 'static),
+) -> RefreshErr {
+    if is_transient_auth_error(error) {
+        RefreshErr::Transient(format!(
+            "{label} credential refresh failed temporarily: {error}"
+        ))
+    } else {
+        RefreshErr::Permanent(format!(
+            "{label} credential refresh failed; run `praxis auth login {provider}`: {error}"
+        ))
+    }
 }
 
 #[cfg(feature = "local")]
@@ -1454,5 +1682,130 @@ mod tests {
         refresh.assert();
         assert_eq!(stored.access, "kimi-access-2");
         assert_eq!(stored.refresh, "kimi-refresh-1");
+    }
+
+    #[test]
+    fn refresh_locked_coalesces_concurrent_rotations_and_persists_after_cancel() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = tempfile::tempdir().unwrap();
+        let store = AuthStore::new(root.path().join("config.toml"));
+        let expired = StoredCredential {
+            kind: "oauth".to_owned(),
+            access: "old-access".to_owned(),
+            refresh: "old-refresh".to_owned(),
+            expires: now_ms().saturating_sub(1_000),
+            account_id: Some("acct-1".to_owned()),
+        };
+        store.write_oauth(OPENAI_CODEX, &expired).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let calls1 = Arc::clone(&calls);
+            let calls2 = Arc::clone(&calls);
+            let s1 = store.clone();
+            let s2 = store.clone();
+            let (r1, r2) = tokio::join!(
+                refresh_locked(
+                    s1,
+                    OPENAI_CODEX.to_owned(),
+                    OPENAI_CODEX.to_owned(),
+                    "OpenAI Codex".to_owned(),
+                    true,
+                    expired.access.clone(),
+                    expired.expires,
+                    move |_| async move {
+                        calls1.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        Ok(StoredCredential {
+                            kind: "oauth".to_owned(),
+                            access: "new-access".to_owned(),
+                            refresh: "new-refresh".to_owned(),
+                            expires: now_ms() + 3_600_000,
+                            account_id: Some("acct-1".to_owned()),
+                        })
+                    },
+                ),
+                refresh_locked(
+                    s2,
+                    OPENAI_CODEX.to_owned(),
+                    OPENAI_CODEX.to_owned(),
+                    "OpenAI Codex".to_owned(),
+                    true,
+                    expired.access.clone(),
+                    expired.expires,
+                    move |_| async move {
+                        calls2.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        Ok(StoredCredential {
+                            kind: "oauth".to_owned(),
+                            access: "other-access".to_owned(),
+                            refresh: "other-refresh".to_owned(),
+                            expires: now_ms() + 3_600_000,
+                            account_id: Some("acct-1".to_owned()),
+                        })
+                    },
+                ),
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            let c1 = r1.unwrap();
+            let c2 = r2.unwrap();
+            assert_eq!(c1.access, c2.access);
+
+            // Cancelling the caller future must still allow the detached refresh to persist.
+            let cancelled = tokio::time::timeout(
+                Duration::from_millis(10),
+                refresh_locked(
+                    store.clone(),
+                    OPENAI_CODEX.to_owned(),
+                    OPENAI_CODEX.to_owned(),
+                    "OpenAI Codex".to_owned(),
+                    true,
+                    c1.access.clone(),
+                    c1.expires,
+                    move |_| async move {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        Ok(StoredCredential {
+                            kind: "oauth".to_owned(),
+                            access: "rotated-after-cancel".to_owned(),
+                            refresh: "refresh-after-cancel".to_owned(),
+                            expires: now_ms() + 3_600_000,
+                            account_id: Some("acct-1".to_owned()),
+                        })
+                    },
+                ),
+            )
+            .await;
+            assert!(cancelled.is_err());
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            let persisted = store.read_oauth(OPENAI_CODEX).unwrap().unwrap();
+            assert_eq!(persisted.access, "rotated-after-cancel");
+            assert_eq!(persisted.refresh, "refresh-after-cancel");
+        });
+    }
+
+    #[test]
+    fn classifies_transient_and_permanent_refresh_errors() {
+        let transient_http: Box<dyn std::error::Error> =
+            "Z.AI customer lookup failed (HTTP 502 Bad Gateway)".into();
+        assert!(matches!(
+            classify_refresh_error("Z.AI", "zcode", transient_http.as_ref()),
+            RefreshErr::Transient(_)
+        ));
+        let transient_timeout: Box<dyn std::error::Error> =
+            "request error: operation timed out".into();
+        assert!(matches!(
+            classify_refresh_error("OpenAI Codex", OPENAI_CODEX, transient_timeout.as_ref()),
+            RefreshErr::Transient(_)
+        ));
+        let invalid_grant: Box<dyn std::error::Error> = "invalid_grant: token revoked".into();
+        assert!(matches!(
+            classify_refresh_error("OpenAI Codex", OPENAI_CODEX, invalid_grant.as_ref()),
+            RefreshErr::Permanent(_)
+        ));
     }
 }
