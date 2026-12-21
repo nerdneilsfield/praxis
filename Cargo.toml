@@ -29,6 +29,7 @@ local = [
     "dep:landlock",
     "dep:seccompiler",
     "jsonrpsee/server-core",
+    "agent-client-protocol/process",
 ]
 
 [dependencies]

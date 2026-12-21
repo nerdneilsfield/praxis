@@ -1,4 +1,5 @@
 pub mod acp;
+#[cfg(feature = "local")]
 pub mod acp_client;
 #[cfg(feature = "local")]
 mod agent;

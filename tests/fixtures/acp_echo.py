@@ -1,10 +1,247 @@
-import json,sys
-for line in sys.stdin:
- try:
-  q=json.loads(line); m=q.get('method'); i=q.get('id')
-  if m=='initialize': out={'protocolVersion':1,'agentCapabilities':{},'agentInfo':{'name':'fixture','version':'1'}}
-  elif m=='session/new': out={'sessionId':'fixture-session'}
-  elif m=='session/prompt': out={'stopReason':'end_turn'}
-  else: continue
-  print(json.dumps({'jsonrpc':'2.0','id':i,'result':out}),flush=True)
- except Exception: pass
+import json
+import os
+import select
+import sys
+import time
+
+NO_LOAD = os.environ.get("ACP_NO_LOAD") == "1"
+SESSION_ID = os.environ.get("ACP_SESSION_ID", "fixture-acp-sess-1")
+mode_value = "build"
+turn_count = 0
+req_seq = 0
+cancelled_sessions = set()
+
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+def notify(session_id, update):
+    send({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": session_id, "update": update},
+    })
+
+
+def config_options():
+    return [
+        {
+            "id": "mode",
+            "name": "Mode",
+            "category": "mode",
+            "type": "select",
+            "currentValue": mode_value,
+            "options": [
+                {"value": "build", "name": "Build"},
+                {"value": "plan", "name": "Plan"},
+            ],
+        }
+    ]
+
+
+def prompt_text(params):
+    parts = []
+    for block in params.get("prompt", []):
+        if isinstance(block, dict) and block.get("type") == "text":
+            parts.append(block.get("text", ""))
+    return "\n".join(parts)
+
+
+def request_permission(session_id, tool_call_id, title):
+    global req_seq
+    req_seq += 1
+    rid = f"perm-{req_seq}"
+    send({
+        "jsonrpc": "2.0",
+        "id": rid,
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": session_id,
+            "toolCall": {
+                "toolCallId": tool_call_id,
+                "title": title,
+                "kind": "edit",
+                "status": "pending",
+                "locations": [{"path": "demo.txt"}],
+            },
+            "options": [
+                {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "reject_once", "name": "Reject once", "kind": "reject_once"},
+            ],
+        },
+    })
+    # Wait for JSON-RPC response matching `rid`, while also honoring cancel notifications.
+    for raw in sys.stdin:
+        raw = raw.strip()
+        if not raw:
+            continue
+        msg = json.loads(raw)
+        if msg.get("id") == rid:
+            return msg.get("result", {}).get("outcome", {"outcome": "cancelled"})
+        if msg.get("method") == "session/cancel":
+            sid = msg.get("params", {}).get("sessionId")
+            if sid:
+                cancelled_sessions.add(sid)
+            return {"outcome": "cancelled"}
+    return {"outcome": "cancelled"}
+
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    try:
+        msg = json.loads(raw)
+    except Exception:
+        continue
+    method = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": not NO_LOAD},
+                "agentInfo": {"name": "fixture-acp", "version": "1.0.0"},
+            },
+        })
+    elif method == "session/new":
+        send({
+            "jsonrpc": "2.0",
+            "id": rid,
+            "result": {
+                "sessionId": SESSION_ID,
+                "configOptions": config_options(),
+            },
+        })
+    elif method == "session/load":
+        if NO_LOAD:
+            send({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "error": {"code": -32601, "message": "loadSession not supported"},
+            })
+        else:
+            sid = params.get("sessionId", SESSION_ID)
+            send({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {"configOptions": config_options()},
+            })
+    elif method == "session/set_config_option":
+        if params.get("configId") == "mode" and params.get("value") in ("build", "plan"):
+            mode_value = params["value"]
+            send({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {"configOptions": config_options()},
+            })
+        else:
+            send({
+                "jsonrpc": "2.0",
+                "id": rid,
+                "error": {"code": -32602, "message": "unsupported config option"},
+            })
+    elif method == "session/close":
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/cancel":
+        sid = params.get("sessionId")
+        if sid:
+            cancelled_sessions.add(sid)
+    elif method == "session/prompt":
+        sid = params.get("sessionId", SESSION_ID)
+        cancelled_sessions.discard(sid)
+        text = prompt_text(params)
+        turn_count += 1
+
+        if "CRASH_EXIT" in text:
+            notify(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "about to crash"}})
+            sys.exit(2)
+
+        if "SLOW_CANCEL" in text:
+            notify(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "working..."}})
+            deadline = time.time() + 10.0
+            got_cancel = False
+            while time.time() < deadline:
+                ready, _, _ = select.select([sys.stdin], [], [], 0.05)
+                if ready:
+                    line = sys.stdin.readline()
+                    if not line:
+                        break
+                    try:
+                        incoming = json.loads(line)
+                    except Exception:
+                        continue
+                    if incoming.get("method") == "session/cancel":
+                        got_cancel = True
+                        break
+            stop = "cancelled" if got_cancel else "end_turn"
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": stop}})
+            continue
+
+        if "ASK_PERM" in text:
+            call_id = f"perm-call-{turn_count}"
+            notify(sid, {
+                "sessionUpdate": "tool_call",
+                "toolCallId": call_id,
+                "title": "Write demo.txt",
+                "kind": "edit",
+                "status": "pending",
+            })
+            outcome = request_permission(sid, call_id, "Write demo.txt")
+            chosen = outcome.get("optionId") if outcome.get("outcome") == "selected" else "cancelled"
+            status = "completed" if chosen == "allow_once" else "failed"
+            notify(sid, {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": call_id,
+                "status": status,
+                "content": [{"type": "content", "content": {"type": "text", "text": f"permission:{chosen}"}}],
+            })
+            notify(sid, {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": f"perm={chosen} turn={turn_count}"},
+            })
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+            continue
+
+        # Standard rich turn: thought + plan + tool call + tool update + text + usage.
+        notify(sid, {
+            "sessionUpdate": "agent_thought_chunk",
+            "content": {"type": "text", "text": f"thinking turn {turn_count}"},
+        })
+        notify(sid, {
+            "sessionUpdate": "plan",
+            "entries": [
+                {"content": "Inspect request", "priority": "high", "status": "completed"},
+                {"content": "Reply to user", "priority": "medium", "status": "in_progress"},
+            ],
+        })
+        call_id = f"tool-{turn_count}"
+        notify(sid, {
+            "sessionUpdate": "tool_call",
+            "toolCallId": call_id,
+            "title": "Run check",
+            "kind": "execute",
+            "status": "in_progress",
+        })
+        notify(sid, {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": call_id,
+            "status": "completed",
+            "content": [{"type": "content", "content": {"type": "text", "text": "check ok"}}],
+        })
+        notify(sid, {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": f"echo[{turn_count}|{mode_value}]: {text}"},
+        })
+        notify(sid, {
+            "sessionUpdate": "usage_update",
+            "used": 100 * turn_count,
+            "size": 128000,
+        })
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
