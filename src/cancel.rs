@@ -289,16 +289,49 @@ impl Cancellation {
         }
     }
 
-    /// Wait briefly for cancellation without blocking the confirmation thread
-    /// when the daemon's control connection goes away.
+    /// Wait briefly for cancellation (including ancestors and deadline) without
+    /// blocking the confirmation thread when the daemon's control connection
+    /// goes away.
     pub(crate) fn wait(&self, timeout: Duration) -> bool {
-        let state = self.state();
-        let (state, _) = self
-            .inner
-            .wake
-            .wait_timeout_while(state, timeout, |state| state.phase == Phase::Running)
-            .unwrap();
-        state.phase == Phase::Cancelled
+        match self.cancel_state() {
+            Phase::Cancelled => return true,
+            Phase::Completed => return false,
+            Phase::Running => {}
+        }
+        let mut end = Instant::now() + timeout;
+        if let Some(deadline) = self.deadline {
+            end = end.min(deadline);
+        }
+        const ANCESTOR_POLL: Duration = Duration::from_millis(25);
+        loop {
+            let now = Instant::now();
+            if now >= end {
+                return self.is_cancelled();
+            }
+            let remaining = end - now;
+            let slice = if self.ancestors.is_empty() {
+                remaining
+            } else {
+                remaining.min(ANCESTOR_POLL)
+            };
+            let state = self.state();
+            if state.phase != Phase::Running {
+                return state.phase == Phase::Cancelled;
+            }
+            let (state, _) = self
+                .inner
+                .wake
+                .wait_timeout_while(state, slice, |state| state.phase == Phase::Running)
+                .unwrap();
+            let phase = state.phase;
+            drop(state);
+            if phase != Phase::Running {
+                return phase == Phase::Cancelled;
+            }
+            if self.is_cancelled() {
+                return true;
+            }
+        }
     }
 
     fn register(&self, group: i32) -> Result<()> {
@@ -546,5 +579,31 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(dead());
+    }
+
+    #[test]
+    fn waiting_returns_when_deadline_expires_or_ancestor_cancels() {
+        let turn = Cancellation::new();
+        let (execution, _) =
+            turn.follow_with_deadline(Some(Instant::now() + Duration::from_millis(30)));
+        let started = Instant::now();
+        assert!(execution.wait(Duration::from_secs(5)));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!turn.is_cancelled());
+
+        let child = turn.follow();
+        let canceller = turn.clone();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(canceller.cancel());
+        });
+        let started = Instant::now();
+        assert!(child.wait(Duration::from_secs(5)));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        thread.join().unwrap();
+
+        let done = Cancellation::new();
+        done.commit(|| Ok(())).unwrap();
+        assert!(!done.wait(Duration::from_secs(5)));
     }
 }

@@ -2002,10 +2002,17 @@ impl Session {
         compacted: &context_budget::CompactedSummary,
         mut payload: Value,
     ) -> Result<()> {
+        let folded = self.folded_through()?;
+        let through = if folded >= compacted.tail_start_seq {
+            folded
+        } else {
+            0
+        };
         payload["from_seq"] = compacted.source_from_seq.into();
         payload["to_seq"] = compacted.source_to_seq.into();
         payload["summary"] = compacted.summary.clone().into();
         payload["tail_start_seq"] = compacted.tail_start_seq.into();
+        payload["through"] = through.into();
         self.history.event_in(turn, "context_compact", &payload)
     }
 
@@ -2441,6 +2448,7 @@ impl Session {
         let mut auto_compact = self.fixed.context.auto_compact > 0.0;
         let mut overflow_stage: u8 = 0;
         let mut empty_replies: u8 = 0;
+        let mut continued_text = String::new();
         loop {
             self.cancellation.check()?;
             self.sync_session_config(model)?;
@@ -2777,6 +2785,11 @@ impl Session {
                 } else {
                     empty_replies = 0;
                 }
+                if had_calls {
+                    continued_text.clear();
+                } else if has_text {
+                    continued_text.push_str(&text);
+                }
                 self.cancellation.check()?;
                 if let Some(inbox) = &mut self.inbox {
                     let steers = inbox.drain_steers();
@@ -2860,7 +2873,11 @@ impl Session {
                     continue;
                 }
             }
-            return Ok(text);
+            if continued_text.is_empty() {
+                return Ok(text);
+            }
+            continued_text.push_str(&text);
+            return Ok(continued_text);
         }
     }
 
@@ -5035,5 +5052,70 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn record_compact_preserves_fold_through_in_current_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = session(root.path());
+        session
+            .history
+            .event_in("t1", "user_message", &json!({"content": "old"}))
+            .unwrap();
+        session
+            .history
+            .event_in("t2", "user_message", &json!({"content": "cur"}))
+            .unwrap();
+        let tail_seq = session.history.last_seq();
+        session.set_fold(tail_seq, true).unwrap();
+        assert_eq!(session.folded_through().unwrap(), tail_seq);
+
+        let mut compacted = context_budget::CompactedSummary {
+            summary: "summary".into(),
+            source_from_seq: 1,
+            source_to_seq: tail_seq - 1,
+            tail_start_seq: tail_seq,
+            estimated_before: 100,
+            estimated_after: 40,
+        };
+        session.record_compact("t2", &compacted, json!({})).unwrap();
+        assert_eq!(session.folded_through().unwrap(), tail_seq);
+
+        compacted.tail_start_seq = tail_seq + 10;
+        session.record_compact("t3", &compacted, json!({})).unwrap();
+        assert_eq!(session.folded_through().unwrap(), 0);
+    }
+
+    #[test]
+    fn output_limit_continuation_keeps_earlier_text() {
+        struct Responses(VecDeque<ProviderResponse>);
+        impl Provider for Responses {
+            fn respond(&mut self, _request: Value) -> Result<ProviderResponse> {
+                self.0
+                    .pop_front()
+                    .ok_or_else(|| "unexpected model request".into())
+            }
+        }
+        let limited = |s: &str| {
+            let mut r: ProviderResponse = vec![text(s)].into();
+            r.output_limit = true;
+            r
+        };
+        let done = |s: &str| -> ProviderResponse { vec![text(s)].into() };
+
+        let root = tempfile::tempdir().unwrap();
+        let mut session = session(root.path());
+        let mut model = Responses(VecDeque::from([limited("part 1 "), done("part 2")]));
+        assert_eq!(session.turn(&mut model, "go").unwrap(), "part 1 part 2");
+        assert_eq!(session.last_reply().unwrap(), "part 1 part 2");
+
+        let unknown_call =
+            json!({"type": "function_call", "name": "unknown", "call_id": "c1", "arguments": "{}"});
+        let mut model = Responses(VecDeque::from([
+            limited("dropped prefix"),
+            vec![unknown_call].into(),
+            done("after tool"),
+        ]));
+        assert_eq!(session.turn(&mut model, "go2").unwrap(), "after tool");
     }
 }

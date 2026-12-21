@@ -771,13 +771,18 @@ fn an_output_limit_keeps_output_and_continues() {
             let mut session = scripted::session(&g);
             let mut model = session.model().unwrap();
             let reply = session.turn(&mut model, "go").unwrap();
-            assert_eq!(reply, "continued");
+            let expected = if with_call {
+                "continued"
+            } else {
+                "partialcontinued"
+            };
+            assert_eq!(reply, expected);
             let case = format!("{api} with_call={with_call}");
             assert_eq!(g.root.join("marker.txt").exists(), with_call, "{case}");
             assert!(events_of(&g.root, "turn_failed").is_empty(), "{case}");
             let finished = events_of(&g.root, "turn_finished");
             assert_eq!(finished.len(), 1, "{case}");
-            assert_eq!(finished[0]["text"], "continued", "{case}");
+            assert_eq!(finished[0]["text"], expected, "{case}");
             let output = events_of(&g.root, "model_output");
             assert_eq!(output.len(), 2, "{case}");
             assert!(output[0].to_string().contains("partial"), "{case}");

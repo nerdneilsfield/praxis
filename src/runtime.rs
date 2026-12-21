@@ -189,6 +189,43 @@ struct Kernel {
     /// The host's end of the channel the interpreter's programs send their
     /// requests over.
     channel: UnixDatagram,
+    /// Captured stderr from the sandbox launcher and interpreter itself.
+    stderr: File,
+}
+
+impl Kernel {
+    fn stderr_pos(&mut self) -> u64 {
+        self.stderr.seek(SeekFrom::End(0)).unwrap_or(0)
+    }
+
+    fn read_stderr(&mut self, offset: u64) -> String {
+        read_stderr_from(&mut self.stderr, offset)
+    }
+}
+
+fn read_stderr_from(file: &mut File, offset: u64) -> String {
+    const LIMIT: u64 = 4096;
+    let Ok(end) = file.seek(SeekFrom::End(0)) else {
+        return String::new();
+    };
+    if end <= offset {
+        return String::new();
+    }
+    let start = offset.max(end.saturating_sub(LIMIT));
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut bytes = Vec::new();
+    let _ = Read::by_ref(file).take(LIMIT).read_to_end(&mut bytes);
+    let text = String::from_utf8_lossy(&bytes).trim().to_owned();
+    if text.is_empty() {
+        return String::new();
+    }
+    if start > offset {
+        format!("[truncated]\n{text}")
+    } else {
+        text
+    }
 }
 
 impl Drop for Kernel {
@@ -361,6 +398,7 @@ impl Kernel {
                 }
             }
         }
+        let stderr = tempfile::tempfile()?;
         command
             .process_group(0)
             .env("PATH", env::join_paths(paths)?)
@@ -368,7 +406,7 @@ impl Kernel {
             .current_dir(&history.workspace)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::from(stderr.try_clone()?));
         let child = spawn_daemon_child(command)?;
         drop(inherited);
         let group = ProcessGroup::new(&crate::cancel::Cancellation::new(), child.id() as i32)?;
@@ -376,6 +414,7 @@ impl Kernel {
             child: Some(child),
             group: Some(group),
             channel,
+            stderr,
         })
     }
 }
@@ -510,13 +549,21 @@ impl Kernels {
                 _ => Kernel::start(program.python, history, options, env_references, sandbox)?,
             }
         };
-        writeln!(
+        let stderr_offset = kernel.stderr_pos();
+        if let Err(err) = writeln!(
             kernel.child.as_mut().unwrap().stdin.as_mut().unwrap(),
             "{} fd:{} {}",
             files.status.path().display(),
             host::CHANNEL_FD,
             token
-        )?;
+        ) {
+            let stderr = kernel.read_stderr(stderr_offset);
+            return Err(if stderr.is_empty() {
+                err.into()
+            } else {
+                format!("{err}\n{stderr}").into()
+            });
+        }
         let status_path = files.status.path().join("status");
         mcp.set_env_references(env_references);
         let servers = mcp.servers();
@@ -539,7 +586,21 @@ impl Kernels {
         // Set when this execution ends: a `user.ask` it left waiting is over.
         let ended = Arc::new(AtomicBool::new(false));
         let mut idle_step = 0usize;
+        struct EndGuard<'a> {
+            ended: &'a AtomicBool,
+            cancel: &'a Cancellation,
+        }
+        impl Drop for EndGuard<'_> {
+            fn drop(&mut self) {
+                self.ended.store(true, Ordering::Release);
+                self.cancel.cancel();
+            }
+        }
         let outcome = thread::scope(|scope| -> Result<_> {
+            let _end = EndGuard {
+                ended: &ended,
+                cancel: &cancel,
+            };
             loop {
                 if cancel.is_cancelled() {
                     cancel.cancel();
@@ -1549,8 +1610,13 @@ impl Kernels {
                 }
             }
         });
-        ended.store(true, Ordering::Release);
         let (status, timed_out, reset, cwd) = outcome?;
+        let kernel_stderr = if !timed_out && !history.cancellation().is_cancelled() && cwd.is_none()
+        {
+            kernel.read_stderr(stderr_offset)
+        } else {
+            String::new()
+        };
         if !reset && !program.escalate {
             *slot = Some(kernel);
         }
@@ -1569,8 +1635,15 @@ impl Kernels {
         let mut bytes = Vec::new();
         file.take(options.result_bytes as u64)
             .read_to_end(&mut bytes)?;
+        let mut output = String::from_utf8_lossy(&bytes).into_owned();
+        if !kernel_stderr.is_empty() {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str(&kernel_stderr);
+        }
         Ok(
-            json!({"exitCode":status,"cwd":cwd,"stateReset":reset,"outputId":output_id,"output":String::from_utf8_lossy(&bytes),"truncated":size>bytes.len() as u64}),
+            json!({"exitCode":status,"cwd":cwd,"stateReset":reset,"outputId":output_id,"output":output,"truncated":size>bytes.len() as u64}),
         )
     }
 }
@@ -5331,7 +5404,12 @@ mod tests {
         assert!(live.exists());
     }
 
-    use std::{fs::File, io::Write, os::unix::process::ExitStatusExt, process::ExitStatus};
+    use std::{
+        fs::File,
+        io::{Seek, SeekFrom, Write},
+        os::unix::process::ExitStatusExt,
+        process::ExitStatus,
+    };
 
     fn lines(
         content: &str,
@@ -5444,5 +5522,24 @@ mod tests {
                 .next(),
             Some("0")
         );
+    }
+
+    #[test]
+    fn read_stderr_from_reads_only_new_tail_bytes() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"old error\n").unwrap();
+        let offset = file.seek(SeekFrom::End(0)).unwrap();
+        assert_eq!(super::read_stderr_from(&mut file, offset), "");
+
+        file.write_all(b"sandbox failed\n").unwrap();
+        assert_eq!(super::read_stderr_from(&mut file, offset), "sandbox failed");
+
+        let offset = file.seek(SeekFrom::End(0)).unwrap();
+        let long = format!("{}END", "x".repeat(5000));
+        file.write_all(long.as_bytes()).unwrap();
+        let got = super::read_stderr_from(&mut file, offset);
+        assert!(got.starts_with("[truncated]\n"));
+        assert!(got.ends_with("END"));
+        assert!(got.len() < 5000);
     }
 }
