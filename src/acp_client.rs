@@ -11,6 +11,7 @@ use agent_client_protocol::{AcpAgent, Agent, Client};
 use std::{
     path::{Path, PathBuf},
     str::FromStr,
+    sync::atomic::{AtomicBool, Ordering},
     sync::{Arc, Mutex},
 };
 
@@ -42,11 +43,58 @@ pub enum AcpUpdate {
     Notification(String),
     Finished(String),
     Failed(String),
+    Cancelled,
+}
+
+#[derive(Clone, Default)]
+pub struct AcpCancellation {
+    requested: Arc<AtomicBool>,
+}
+impl AcpCancellation {
+    pub fn cancel(&self) {
+        self.requested.store(true, Ordering::Release);
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.requested.load(Ordering::Acquire)
+    }
+}
+
+pub struct AcpClient {
+    profile: AcpProfile,
+    cancellation: AcpCancellation,
+}
+impl AcpClient {
+    pub fn new(profile: AcpProfile) -> Self {
+        Self {
+            profile,
+            cancellation: AcpCancellation::default(),
+        }
+    }
+    pub fn cancellation(&self) -> AcpCancellation {
+        self.cancellation.clone()
+    }
+    pub async fn prompt(
+        &self,
+        prompt: String,
+    ) -> Result<(String, Vec<AcpUpdate>), agent_client_protocol::Error> {
+        if self.cancellation.is_cancelled() {
+            return Ok((String::new(), vec![AcpUpdate::Cancelled]));
+        }
+        run_prompt_with_cancel(self.profile.clone(), prompt, self.cancellation.clone()).await
+    }
 }
 
 pub async fn run_prompt(
     profile: AcpProfile,
     prompt: String,
+) -> Result<(String, Vec<AcpUpdate>), agent_client_protocol::Error> {
+    run_prompt_with_cancel(profile, prompt, AcpCancellation::default()).await
+}
+
+async fn run_prompt_with_cancel(
+    profile: AcpProfile,
+    prompt: String,
+    cancellation: AcpCancellation,
 ) -> Result<(String, Vec<AcpUpdate>), agent_client_protocol::Error> {
     profile
         .validate()
@@ -75,6 +123,11 @@ pub async fn run_prompt(
                 .send_request(NewSessionRequest::new(profile.workspace))
                 .block_task()
                 .await?;
+            if cancellation.is_cancelled() {
+                return Err(
+                    agent_client_protocol::Error::internal_error().data("ACP prompt cancelled")
+                );
+            }
             let response = cx
                 .send_request(PromptRequest::new(
                     session.session_id,
