@@ -486,6 +486,13 @@ export const App: React.FC = () => {
     (activeGitStatus?.unstaged?.length ?? 0) +
     (activeGitStatus?.untracked?.length ?? 0);
 
+  const stageNavItems = [
+    ["chat", "对话", <MessageSquare key="c" size={12} />, 0],
+    ["files", "文件", <FileCode2 key="f" size={12} />, 0],
+    ["git", "Git", <FileDiff key="g" size={12} />, gitDirtyCount],
+    ["board", "看板", <LayoutGrid key="b" size={12} />, 0],
+  ] as const;
+
   return (
     <div
       className="flex h-full min-h-0 w-full flex-col overflow-hidden"
@@ -564,20 +571,13 @@ export const App: React.FC = () => {
         {/* Center Segmented Workspace Stage Switcher (Chat | Files | Git | Board) */}
         <nav
           aria-label="主工作台视图切换"
-          className="flex shrink-0 items-center gap-0.5 rounded-lg border p-0.5"
+          className="hidden shrink-0 items-center gap-0.5 rounded-lg border p-0.5 md:flex"
           style={{
             background: "var(--bg-shell)",
             borderColor: "var(--border-default)",
           }}
         >
-          {(
-            [
-              ["chat", "对话", <MessageSquare key="c" size={12} />, 0],
-              ["files", "文件", <FileCode2 key="f" size={12} />, 0],
-              ["git", "Git", <FileDiff key="g" size={12} />, gitDirtyCount],
-              ["board", "看板", <LayoutGrid key="b" size={12} />, 0],
-            ] as const
-          ).map(([id, label, icon, badge]) => {
+          {stageNavItems.map(([id, label, icon, badge]) => {
             const active = viewMode === id;
             return (
               <button
@@ -585,7 +585,7 @@ export const App: React.FC = () => {
                 type="button"
                 onClick={() => setViewMode(id)}
                 title={label}
-                className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium md:px-2.5"
+                className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium"
                 style={{
                   background: active ? "var(--bg-surface)" : "transparent",
                   color: active ? "var(--text-primary)" : "var(--text-secondary)",
@@ -593,7 +593,7 @@ export const App: React.FC = () => {
                 }}
               >
                 <span style={{ color: active ? "var(--signal)" : "currentColor" }}>{icon}</span>
-                <span className="hidden md:inline">{label}</span>
+                <span>{label}</span>
                 {badge > 0 && (
                   <span
                     className="tabular rounded-full px-1.5 text-[10px]"
@@ -695,6 +695,49 @@ export const App: React.FC = () => {
           )}
         </div>
       </header>
+
+      {/* Mobile Workspace Stage Switcher (< 768px) */}
+      <nav
+        aria-label="移动端视图切换"
+        className="glass-surface flex shrink-0 items-center border-b px-2 py-1.5 text-xs md:hidden"
+        style={{ borderColor: "var(--border-subtle)" }}
+      >
+        <div
+          className="grid w-full grid-cols-4 gap-0.5 rounded-lg border p-0.5"
+          style={{
+            background: "var(--bg-shell)",
+            borderColor: "var(--border-default)",
+          }}
+        >
+          {stageNavItems.map(([id, label, icon, badge]) => {
+            const active = viewMode === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setViewMode(id)}
+                className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-xs font-medium"
+                style={{
+                  background: active ? "var(--bg-surface)" : "transparent",
+                  color: active ? "var(--text-primary)" : "var(--text-secondary)",
+                  boxShadow: active ? "0 1px 2px rgba(0,0,0,0.08)" : "none",
+                }}
+              >
+                <span style={{ color: active ? "var(--signal)" : "currentColor" }}>{icon}</span>
+                <span className="truncate">{label}</span>
+                {badge > 0 && (
+                  <span
+                    className="tabular rounded-full px-1 text-[10px]"
+                    style={{ background: "var(--signal-soft)", color: "var(--signal)" }}
+                  >
+                    {badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </nav>
 
       {/* Main Workspace Area: Recessed Japanese Architectural Tray + Sculpted Floating Panels */}
       <div className="relative flex min-h-0 flex-1 overflow-hidden md:p-2 md:gap-1.5">
@@ -850,6 +893,8 @@ export const App: React.FC = () => {
                 isAcp={activeSummary?.backend === "acp"}
                 currentMode={activeMode}
                 live={activeLive}
+                activeShow={activeShow as Record<string, unknown> | null}
+                activeUsage={activeUsage as Record<string, unknown> | null}
                 onStartBtw={(q) => void startBtw(q)}
                 onJumpToSeq={(sid, seq) => void syncRef.current?.jumpToSeq(sid, seq)}
                 onRefreshSession={() => {

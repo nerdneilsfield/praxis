@@ -1,18 +1,25 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import {
   ArrowDown,
   ArrowUp,
+  Check,
+  ChevronDown,
   CornerDownLeft,
+  Cpu,
   FastForward,
+  Gauge,
   GripVertical,
   ImagePlus,
   MessageSquarePlus,
   Pause,
   Pencil,
   Play,
+  Search,
   Send,
   Square,
   Trash2,
+  Upload,
   X,
 } from "lucide-react";
 import { rpc, newClientMsgId } from "../../rpc/client";
@@ -21,6 +28,100 @@ import type { InboxEntry } from "../../rpc/types.generated";
 import type { LiveSessionState } from "../../stores/app";
 import { useAppStore } from "../../stores/app";
 import { SLASH_COMMANDS, executeSlashOrBang } from "./slashCommands";
+import { ContextRing } from "./ContextRing";
+import { InlineDecisionDock } from "./InlineDecisionDock";
+
+interface CatalogModel {
+  key?: string;
+  id?: string;
+  provider?: string;
+  context_window?: number;
+}
+
+const EFFORT_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: "low", label: "低" },
+  { value: "medium", label: "中" },
+  { value: "high", label: "高" },
+  { value: "xhigh", label: "极高" },
+  { value: "max", label: "最大" },
+];
+
+const TEXT_FILE_EXTS = new Set([
+  "ts",
+  "tsx",
+  "js",
+  "jsx",
+  "mjs",
+  "cjs",
+  "rs",
+  "py",
+  "md",
+  "markdown",
+  "json",
+  "jsonc",
+  "toml",
+  "yaml",
+  "yml",
+  "css",
+  "scss",
+  "html",
+  "htm",
+  "xml",
+  "svg",
+  "sh",
+  "bash",
+  "zsh",
+  "txt",
+  "csv",
+  "tsv",
+  "sql",
+  "go",
+  "java",
+  "kt",
+  "c",
+  "cc",
+  "cpp",
+  "h",
+  "hpp",
+  "rb",
+  "php",
+  "swift",
+  "zig",
+  "lua",
+  "r",
+  "env",
+  "ini",
+  "cfg",
+  "conf",
+  "log",
+  "lock",
+]);
+
+function shortModelName(model: string): string {
+  if (!model) return "选择模型";
+  const slashIdx = model.lastIndexOf("/");
+  return slashIdx >= 0 ? model.slice(slashIdx + 1) : model;
+}
+
+function isLikelyTextFile(file: File): boolean {
+  if (file.type.startsWith("text/")) return true;
+  if (
+    file.type === "application/json" ||
+    file.type === "application/xml" ||
+    file.type === "application/javascript" ||
+    file.type === "application/x-sh" ||
+    file.type === "application/toml"
+  ) {
+    return true;
+  }
+  const dot = file.name.lastIndexOf(".");
+  if (dot >= 0) {
+    const ext = file.name.slice(dot + 1).toLowerCase();
+    if (TEXT_FILE_EXTS.has(ext)) return true;
+  }
+  const lower = file.name.toLowerCase();
+  return lower === "makefile" || lower === "dockerfile" || lower === "readme";
+}
 
 function isCursorOnFirstLine(el: HTMLTextAreaElement): boolean {
   if (el.selectionStart !== el.selectionEnd) return false;
@@ -37,6 +138,8 @@ export interface ComposerProps {
   workspace: string;
   isAcp: boolean;
   currentMode?: string;
+  activeShow?: Record<string, unknown> | null;
+  activeUsage?: Record<string, unknown> | null;
   live: LiveSessionState;
   onStartBtw: (question: string) => void;
   onRefreshSession: () => void;
@@ -48,6 +151,8 @@ export const Composer: React.FC<ComposerProps> = ({
   workspace,
   isAcp,
   currentMode,
+  activeShow,
+  activeUsage,
   live,
   onStartBtw,
   onRefreshSession,
@@ -67,6 +172,10 @@ export const Composer: React.FC<ComposerProps> = ({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const cancelArmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const modelMenuRef = useRef<HTMLDivElement | null>(null);
+  const modelSearchRef = useRef<HTMLInputElement | null>(null);
+  const effortMenuRef = useRef<HTMLDivElement | null>(null);
+  const dragDepthRef = useRef(0);
   const [submitting, setSubmitting] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
   const [slashNavigated, setSlashNavigated] = useState(false);
@@ -78,6 +187,41 @@ export const Composer: React.FC<ComposerProps> = ({
   const [cancelArmed, setCancelArmed] = useState(false);
   const [dragSeq, setDragSeq] = useState<number | null>(null);
   const [dropTarget, setDropTarget] = useState<{ seq: number; pos: "before" | "after" } | null>(null);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [modelSearch, setModelSearch] = useState("");
+  const [modelBusy, setModelBusy] = useState(false);
+  const [effortMenuOpen, setEffortMenuOpen] = useState(false);
+  const [effortBusy, setEffortBusy] = useState(false);
+
+  const { data: modelsData } = useQuery({
+    queryKey: ["models", workspace],
+    queryFn: () => rpc.call("models/list", { workspace }),
+    enabled: !isAcp,
+    staleTime: 60_000,
+  });
+
+  const currentModel =
+    live.model || (typeof activeShow?.model === "string" ? activeShow.model : "");
+  const currentEffort =
+    live.effort || (typeof activeShow?.effort === "string" ? activeShow.effort : "");
+
+  const catalogModels = useMemo(() => {
+    const raw = (modelsData as { models?: CatalogModel[] } | undefined)?.models ?? [];
+    const q = modelSearch.trim().toLowerCase();
+    const list: Array<{ key: string; provider?: string; context_window?: number }> = [];
+    const seen = new Set<string>();
+    for (const m of raw) {
+      const key = m.key || m.id || "";
+      if (!key || seen.has(key)) continue;
+      if (q && !key.toLowerCase().includes(q) && !(m.provider || "").toLowerCase().includes(q)) {
+        continue;
+      }
+      seen.add(key);
+      list.push({ key, provider: m.provider, context_window: m.context_window });
+    }
+    return list.slice(0, 80);
+  }, [modelsData, modelSearch]);
 
   const clearCancelArm = useCallback(() => {
     if (cancelArmTimerRef.current) {
@@ -98,8 +242,44 @@ export const Composer: React.FC<ComposerProps> = ({
     setHistoryIdx(null);
     setDragSeq(null);
     setDropTarget(null);
+    setIsDraggingFiles(false);
+    dragDepthRef.current = 0;
+    setModelMenuOpen(false);
+    setModelSearch("");
+    setEffortMenuOpen(false);
     clearCancelArm();
   }, [sessionId, clearCancelArm]);
+
+  // Close inline Model / Effort popovers on outside click or Escape.
+  useEffect(() => {
+    if (!modelMenuOpen && !effortMenuOpen) return;
+    if (modelMenuOpen) {
+      requestAnimationFrame(() => modelSearchRef.current?.focus());
+    }
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (modelMenuOpen && modelMenuRef.current && !modelMenuRef.current.contains(target)) {
+        setModelMenuOpen(false);
+      }
+      if (effortMenuOpen && effortMenuRef.current && !effortMenuRef.current.contains(target)) {
+        setEffortMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setModelMenuOpen(false);
+        setEffortMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("mousedown", onMouseDown);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [modelMenuOpen, effortMenuOpen]);
 
   useEffect(() => {
     if (!live.busy) clearCancelArm();
@@ -172,6 +352,78 @@ export const Composer: React.FC<ComposerProps> = ({
       } catch (err) {
         pushToast("error", `处理图片失败: ${err instanceof Error ? err.message : String(err)}`);
       }
+    }
+  };
+
+  const handleDroppedFiles = async (fileList: FileList | File[]) => {
+    const all = Array.from(fileList);
+    if (all.length === 0) return;
+
+    const imageFiles: File[] = [];
+    const textFiles: File[] = [];
+    const unsupportedFiles: File[] = [];
+
+    for (const f of all) {
+      if (f.type.startsWith("image/")) imageFiles.push(f);
+      else if (isLikelyTextFile(f)) textFiles.push(f);
+      else unsupportedFiles.push(f);
+    }
+
+    if (imageFiles.length > 0) {
+      await handleFiles(imageFiles);
+    }
+
+    if (textFiles.length > 0) {
+      const refs = textFiles.map((f) => `@${f.name}`).join(" ");
+      const cur = useAppStore.getState().drafts[sessionId]?.text ?? "";
+      const sep = cur && !/\s$/.test(cur) ? " " : "";
+      setDraftText(sessionId, `${cur}${sep}${refs} `);
+      textareaRef.current?.focus();
+      pushToast("ok", `已插入文件引用 ${refs}`);
+    }
+
+    if (unsupportedFiles.length > 0) {
+      const names = unsupportedFiles.map((f) => f.name).join("、");
+      pushToast("warn", `暂不支持直接附带二进制文件 (${names})，请拖入图片或文本文件`);
+    }
+  };
+
+  const selectModel = async (modelKey: string) => {
+    if (!modelKey || modelBusy) return;
+    setModelBusy(true);
+    try {
+      const res = await rpc.call("control/apply", {
+        session_id: sessionId,
+        workspace,
+        control: { set_model: modelKey },
+      });
+      pushToast("ok", res.report || `已切换模型至 ${modelKey}`);
+      onRefreshSession();
+      setModelMenuOpen(false);
+      setModelSearch("");
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setModelBusy(false);
+    }
+  };
+
+  const selectEffort = async (effort: string) => {
+    if (!effort || effortBusy) return;
+    setEffortBusy(true);
+    try {
+      const res = await rpc.call("control/apply", {
+        session_id: sessionId,
+        workspace,
+        control: { set_effort: effort },
+      });
+      pushToast("ok", res.report || `已切换推理强度至 ${effort}`);
+      onRefreshSession();
+      setEffortMenuOpen(false);
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setEffortBusy(false);
     }
   };
 
@@ -528,19 +780,45 @@ export const Composer: React.FC<ComposerProps> = ({
     void moveQueueItem(dragged, beforeSeq);
   };
 
+  const isExternalFileDrag = (e: React.DragEvent) =>
+    dragSeq === null && Array.from(e.dataTransfer.types).includes("Files");
+
   return (
     <div
       className="px-3 pb-3 pt-1.5 sm:px-6"
       style={{
         background: "var(--bg-canvas)",
       }}
-      onDragOver={(e) => e.preventDefault()}
-      onDrop={(e) => {
+      onDragEnter={(e) => {
+        if (!isExternalFileDrag(e)) return;
         e.preventDefault();
-        if (e.dataTransfer.files?.length) void handleFiles(e.dataTransfer.files);
+        dragDepthRef.current += 1;
+        setIsDraggingFiles(true);
+      }}
+      onDragOver={(e) => {
+        if (!isExternalFileDrag(e)) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "copy";
+      }}
+      onDragLeave={(e) => {
+        if (!isExternalFileDrag(e)) return;
+        dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+        if (dragDepthRef.current === 0) setIsDraggingFiles(false);
+      }}
+      onDrop={(e) => {
+        dragDepthRef.current = 0;
+        setIsDraggingFiles(false);
+        if (dragSeq !== null) return;
+        if (e.dataTransfer.files?.length) {
+          e.preventDefault();
+          void handleDroppedFiles(e.dataTransfer.files);
+        }
       }}
     >
       <div className="relative mx-auto max-w-4xl">
+        {/* Inline Pending Approval & Question Dock */}
+        <InlineDecisionDock sessionId={sessionId} onRefreshSession={onRefreshSession} />
+
         {/* Pending Inbox Queue Bar */}
         {(live.pending.length > 0 || live.paused) && (
           <div
@@ -803,11 +1081,30 @@ export const Composer: React.FC<ComposerProps> = ({
 
         {/* Sculpted Floating Composer Dock (kimi-code & opencode-v2 inspired) */}
         <div
-          className="praxis-composer-dock rounded-2xl border p-2.5"
+          className="praxis-composer-dock relative rounded-2xl border p-2.5"
           style={{
-            borderColor: editingQueueSeq !== null ? "var(--warn)" : "var(--border-default)",
+            borderColor: isDraggingFiles
+              ? "var(--accent)"
+              : editingQueueSeq !== null
+                ? "var(--warn)"
+                : "var(--border-default)",
           }}
         >
+          {isDraggingFiles && (
+            <div
+              className="pointer-events-none absolute inset-0 z-30 flex flex-col items-center justify-center gap-1.5 rounded-2xl border-2 border-dashed"
+              style={{
+                borderColor: "var(--accent)",
+                background: "var(--bg-surface-glass)",
+                backdropFilter: "blur(6px)",
+              }}
+            >
+              <Upload size={18} style={{ color: "var(--accent)" }} />
+              <span className="text-xs font-medium" style={{ color: "var(--text-primary)" }}>
+                释放以添加图片附件，或插入文本文件 @引用
+              </span>
+            </div>
+          )}
           {editingQueueSeq !== null && (
             <div
               className="mb-1.5 flex items-center justify-between rounded px-2 py-1 text-xs"
@@ -885,7 +1182,7 @@ export const Composer: React.FC<ComposerProps> = ({
           />
 
           <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 border-t pt-1.5" style={{ borderColor: "var(--border-subtle)" }}>
-            <div className="flex items-center gap-1">
+            <div className="flex flex-wrap items-center gap-1">
               <input
                 ref={fileInputRef}
                 type="file"
@@ -922,6 +1219,177 @@ export const Composer: React.FC<ComposerProps> = ({
                   <span>BTW</span>
                 </button>
               )}
+
+              {/* Inline Model Picker */}
+              {!isAcp && (
+                <div ref={modelMenuRef} className="relative inline-flex items-center">
+                  <button
+                    type="button"
+                    disabled={modelBusy}
+                    onClick={() => {
+                      setEffortMenuOpen(false);
+                      setModelMenuOpen((v) => !v);
+                    }}
+                    className="inline-flex h-6 max-w-[170px] items-center gap-1 rounded-full border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                    style={{
+                      borderColor: modelMenuOpen ? "var(--accent-border)" : "var(--border-subtle)",
+                      background: modelMenuOpen ? "var(--accent-soft)" : "var(--bg-elevated)",
+                      color: modelMenuOpen ? "var(--accent)" : "var(--text-secondary)",
+                    }}
+                    title={currentModel ? `当前模型: ${currentModel}（点击切换）` : "点击切换模型"}
+                    aria-expanded={modelMenuOpen}
+                  >
+                    <Cpu size={11} className="shrink-0" style={{ color: "var(--accent)" }} />
+                    <span className="mono truncate">{shortModelName(currentModel)}</span>
+                    <ChevronDown size={11} className="shrink-0 opacity-70" />
+                  </button>
+
+                  {modelMenuOpen && (
+                    <div
+                      className="praxis-animate-in absolute bottom-full left-0 z-40 mb-2 w-72 overflow-hidden rounded-xl border text-xs"
+                      style={{
+                        background: "var(--bg-surface)",
+                        borderColor: "var(--border-default)",
+                        boxShadow: "var(--shadow-popover)",
+                      }}
+                    >
+                      <div
+                        className="flex items-center gap-1.5 border-b px-2.5 py-2"
+                        style={{ borderColor: "var(--border-subtle)" }}
+                      >
+                        <Search size={12} style={{ color: "var(--text-muted)" }} />
+                        <input
+                          ref={modelSearchRef}
+                          type="text"
+                          value={modelSearch}
+                          onChange={(e) => setModelSearch(e.target.value)}
+                          placeholder="搜索模型（claude / gpt / deepseek...）"
+                          className="w-full bg-transparent text-xs focus:outline-none"
+                          style={{ color: "var(--text-primary)" }}
+                        />
+                        {modelSearch && (
+                          <button
+                            type="button"
+                            onClick={() => setModelSearch("")}
+                            className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
+                            style={{ color: "var(--text-muted)" }}
+                          >
+                            <X size={11} />
+                          </button>
+                        )}
+                      </div>
+                      <div className="max-h-60 overflow-y-auto p-1">
+                        {catalogModels.length === 0 ? (
+                          <div
+                            className="px-3 py-4 text-center text-[11px]"
+                            style={{ color: "var(--text-muted)" }}
+                          >
+                            未找到匹配模型
+                          </div>
+                        ) : (
+                          catalogModels.map((m) => {
+                            const active = m.key === currentModel;
+                            return (
+                              <button
+                                key={m.key}
+                                type="button"
+                                disabled={modelBusy}
+                                onClick={() => void selectModel(m.key)}
+                                className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                                style={{
+                                  background: active ? "var(--accent-soft)" : "transparent",
+                                  color: active ? "var(--accent)" : "var(--text-primary)",
+                                }}
+                              >
+                                <span className="mono min-w-0 truncate text-[11px]">{m.key}</span>
+                                <span className="flex shrink-0 items-center gap-1">
+                                  {m.context_window && (
+                                    <span
+                                      className="mono tabular text-[10px]"
+                                      style={{ color: "var(--text-muted)" }}
+                                    >
+                                      {Math.round(m.context_window / 1000)}K
+                                    </span>
+                                  )}
+                                  {active && <Check size={12} />}
+                                </span>
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Inline Effort Picker */}
+              {!isAcp && (
+                <div ref={effortMenuRef} className="relative inline-flex items-center">
+                  <button
+                    type="button"
+                    disabled={effortBusy}
+                    onClick={() => {
+                      setModelMenuOpen(false);
+                      setEffortMenuOpen((v) => !v);
+                    }}
+                    className="inline-flex h-6 items-center gap-1 rounded-full border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                    style={{
+                      borderColor: effortMenuOpen ? "var(--accent-border)" : "var(--border-subtle)",
+                      background: effortMenuOpen ? "var(--accent-soft)" : "var(--bg-elevated)",
+                      color: effortMenuOpen ? "var(--accent)" : "var(--text-secondary)",
+                    }}
+                    title={`当前推理强度: ${currentEffort || "默认"}（点击切换）`}
+                    aria-expanded={effortMenuOpen}
+                  >
+                    <Gauge size={11} className="shrink-0" style={{ color: "var(--text-muted)" }} />
+                    <span className="mono">{currentEffort || "effort"}</span>
+                  </button>
+
+                  {effortMenuOpen && (
+                    <div
+                      className="praxis-animate-in absolute bottom-full left-0 z-40 mb-2 w-36 overflow-hidden rounded-xl border p-1 text-xs"
+                      style={{
+                        background: "var(--bg-surface)",
+                        borderColor: "var(--border-default)",
+                        boxShadow: "var(--shadow-popover)",
+                      }}
+                    >
+                      <div
+                        className="px-2 py-1 text-[10px] font-medium"
+                        style={{ color: "var(--text-muted)" }}
+                      >
+                        推理强度
+                      </div>
+                      {EFFORT_OPTIONS.map((opt) => {
+                        const active = currentEffort === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            disabled={effortBusy}
+                            onClick={() => void selectEffort(opt.value)}
+                            className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                            style={{
+                              background: active ? "var(--accent-soft)" : "transparent",
+                              color: active ? "var(--accent)" : "var(--text-primary)",
+                            }}
+                          >
+                            <span className="mono text-[11px]">{opt.value}</span>
+                            <span className="flex items-center gap-1">
+                              <span className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                                {opt.label}
+                              </span>
+                              {active && <Check size={11} />}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {currentMode && (
                 <button
                   type="button"
@@ -951,7 +1419,18 @@ export const Composer: React.FC<ComposerProps> = ({
                   <span>{currentMode === "plan" ? "Plan" : "Build"}</span>
                 </button>
               )}
-              <span className="hidden text-[11px] lg:inline" style={{ color: "var(--text-muted)" }}>
+
+              <ContextRing
+                sessionId={sessionId}
+                workspace={workspace}
+                activeShow={activeShow}
+                activeUsage={activeUsage}
+                busy={live.busy}
+                isAcp={isAcp}
+                onRefreshSession={onRefreshSession}
+              />
+
+              <span className="hidden text-[11px] xl:inline" style={{ color: "var(--text-muted)" }}>
                 Shift+Enter 换行 · ↑ 历史
               </span>
             </div>

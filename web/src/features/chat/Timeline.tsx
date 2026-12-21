@@ -18,6 +18,7 @@ import {
   MessageSquarePlus,
   Pencil,
   Pin,
+  Search,
   Sparkles,
   Terminal,
   X,
@@ -39,6 +40,8 @@ import {
   formatFullDateTime,
   formatShortTime,
 } from "../../utils/time";
+import { ConversationToc, type TocTurnEntry } from "./ConversationToc";
+import { TimelineSearchBar } from "./TimelineSearchBar";
 
 interface ExecPair {
   kind: "exec";
@@ -58,6 +61,13 @@ interface ExecPair {
   truncated?: boolean;
 }
 
+interface ChangedFileEntry {
+  path: string;
+  status?: string;
+  added?: number;
+  removed?: number;
+}
+
 type TimelineItem =
   | { kind: "day"; key: string; label: string }
   | {
@@ -75,8 +85,10 @@ type TimelineItem =
   | {
       kind: "workspace_changed";
       seq: number;
+      sourceSeqs?: number[];
+      turnId?: string;
       at?: string;
-      files: Array<{ path: string; added?: number; removed?: number }>;
+      files: ChangedFileEntry[];
       diff?: string;
     }
   | { kind: "ui_table"; seq: number; at?: string; title: string; markdown: string }
@@ -90,6 +102,116 @@ type TimelineItem =
       label: string;
       text: string;
     };
+
+const FILE_EDIT_TOOL_RE =
+  /^(?:edit|write|patch|file_write|write_file|edit_file|apply_patch|create_file|delete_file|multi_edit|str_replace|notebook_edit|replace_file_content|multi_replace_file_content)$/i;
+const FILE_EDIT_OP_RE = /(?:^|[_.:/-])(?:edit|write|patch|create_file|delete_file|str_replace)(?:$|[_.:/-])/i;
+
+function normalizeChangedPath(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim().replace(/^\.\//, "");
+  if (!trimmed || trimmed === "/dev/null" || trimmed.includes("\n") || trimmed.length > 320) {
+    return null;
+  }
+  return trimmed;
+}
+
+function extractFilePathsFromExecPayload(p: Record<string, unknown>): string[] {
+  const found = new Set<string>();
+  const add = (candidate: unknown) => {
+    const clean = normalizeChangedPath(candidate);
+    if (clean) found.add(clean);
+  };
+
+  const tool = String(p.tool ?? p.language ?? "");
+  const isEditTool = FILE_EDIT_TOOL_RE.test(tool) || FILE_EDIT_OP_RE.test(tool);
+
+  if (Array.isArray(p.operations)) {
+    for (const op of p.operations) {
+      if (!op || typeof op !== "object") continue;
+      const o = op as Record<string, unknown>;
+      const method = String(o.method ?? "");
+      if (FILE_EDIT_OP_RE.test(method)) {
+        add(o.target ?? o.path ?? o.file_path);
+      }
+    }
+  }
+
+  if (isEditTool) {
+    add(p.path);
+    add(p.file_path);
+    add(p.file);
+    add(p.target_file);
+    add(p.TargetFile);
+    if (Array.isArray(p.files)) {
+      for (const f of p.files) {
+        if (typeof f === "string") add(f);
+        else if (f && typeof f === "object") add((f as Record<string, unknown>).path);
+      }
+    }
+    if (Array.isArray(p.paths)) {
+      for (const f of p.paths) add(f);
+    }
+
+    const rawCmd = typeof p.command === "string" ? p.command : typeof p.arguments === "string" ? p.arguments : "";
+    const trimmed = rawCmd.trim();
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      try {
+        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+        add(parsed.path);
+        add(parsed.file_path);
+        add(parsed.file);
+        add(parsed.target_file);
+        add(parsed.TargetFile);
+        if (Array.isArray(parsed.files)) {
+          for (const f of parsed.files) {
+            if (typeof f === "string") add(f);
+            else if (f && typeof f === "object") add((f as Record<string, unknown>).path);
+          }
+        }
+      } catch {
+        // ignore non-JSON commands
+      }
+    }
+    if (trimmed) {
+      for (const m of trimmed.matchAll(/^\*\*\* (?:Update|Add|Delete) File:\s*(.+)$/gm)) {
+        add(m[1]);
+      }
+      for (const m of trimmed.matchAll(/^\+\+\+ b\/(.+)$/gm)) {
+        add(m[1]);
+      }
+    }
+  }
+
+  return Array.from(found);
+}
+
+function getItemSearchText(item: TimelineItem): string {
+  switch (item.kind) {
+    case "day":
+      return "";
+    case "user":
+      return item.origin ? `${item.origin}\n${item.text}` : item.text;
+    case "assistant":
+      return item.reasoning ? `${item.text}\n${item.reasoning}` : item.text;
+    case "exec":
+      return [item.tool, item.command, item.output ?? "", item.error ?? ""].join("\n");
+    case "exec_group":
+      return item.items
+        .map((sub) => [sub.tool, sub.command, sub.output ?? "", sub.error ?? ""].join("\n"))
+        .join("\n");
+    case "workspace_changed":
+      return [item.files.map((f) => f.path).join("\n"), item.diff ?? ""].join("\n");
+    case "ui_table":
+      return `${item.title}\n${item.markdown}`;
+    case "ui_panel":
+      return `${item.panel.title}\n${item.panel.body}`;
+    case "result_published":
+      return [item.title, item.body, ...item.artifacts].join("\n");
+    case "notice":
+      return `${item.label}\n${item.text}`;
+  }
+}
 
 function extractAssistantFromModelOutput(payload: unknown): {
   text: string;
@@ -194,8 +316,73 @@ function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailConfig): 
   const raw: TimelineItem[] = [];
   const startedMap = new Map<string, number>();
 
+  interface PendingTurnChanges {
+    turnKey: string;
+    turnId: string;
+    seq: number;
+    sourceSeqs: number[];
+    at?: string;
+    hasAuthoritative: boolean;
+    files: Map<string, ChangedFileEntry>;
+    diffs: string[];
+  }
+
+  let currentTurnKey = "";
+  const pendingRef: { current: PendingTurnChanges | null } = { current: null };
+
+  const ensurePendingChanges = (ev: SessionEvent, authoritative: boolean): PendingTurnChanges => {
+    const key = ev.turn_id || currentTurnKey || `seq:${ev.seq}`;
+    let cur = pendingRef.current;
+    if (!cur || cur.turnKey !== key) {
+      cur = {
+        turnKey: key,
+        turnId: ev.turn_id,
+        seq: ev.seq,
+        sourceSeqs: [],
+        at: ev.at,
+        hasAuthoritative: authoritative,
+        files: new Map(),
+        diffs: [],
+      };
+      pendingRef.current = cur;
+    } else if (authoritative && !cur.hasAuthoritative) {
+      cur.files.clear();
+      cur.diffs = [];
+      cur.hasAuthoritative = true;
+    }
+    return cur;
+  };
+
+  const flushPendingChanges = () => {
+    const cur = pendingRef.current;
+    if (!cur || cur.files.size === 0) {
+      pendingRef.current = null;
+      return;
+    }
+    raw.push({
+      kind: "workspace_changed",
+      seq: cur.seq,
+      sourceSeqs: cur.sourceSeqs,
+      turnId: cur.turnId || undefined,
+      at: cur.at,
+      files: Array.from(cur.files.values()),
+      diff: cur.diffs.length > 0 ? cur.diffs.join("\n") : undefined,
+    });
+    pendingRef.current = null;
+  };
+
   for (const ev of events) {
     const p = (ev.payload ?? {}) as Record<string, unknown>;
+    if (ev.kind === "user_message") {
+      flushPendingChanges();
+      currentTurnKey = ev.turn_id || `seq:${ev.seq}`;
+    } else if (ev.turn_id && pendingRef.current && pendingRef.current.turnKey !== ev.turn_id) {
+      flushPendingChanges();
+      currentTurnKey = ev.turn_id;
+    } else if (ev.turn_id && !currentTurnKey) {
+      currentTurnKey = ev.turn_id;
+    }
+
     switch (ev.kind) {
       case "user_message": {
         const text = String(p.content ?? p.text ?? "");
@@ -242,6 +429,7 @@ function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailConfig): 
         if (text && !(prev && prev.kind === "assistant" && prev.text === text)) {
           raw.push({ kind: "assistant", seq: ev.seq, turnId: ev.turn_id, text, at: ev.at });
         }
+        flushPendingChanges();
         break;
       }
       case "execution_started": {
@@ -274,6 +462,21 @@ function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailConfig): 
           (exitCode !== null && exitCode !== 0)
             ? false
             : true;
+        // Record heuristic file-edit targets as fallback when no workspace_changed arrives for this turn.
+        if (ok && (!pendingRef.current || !pendingRef.current.hasAuthoritative)) {
+          const editedPaths = extractFilePathsFromExecPayload(p);
+          if (editedPaths.length > 0) {
+            const bucket = ensurePendingChanges(ev, false);
+            bucket.seq = ev.seq;
+            bucket.at = ev.at ?? bucket.at;
+            bucket.sourceSeqs.push(ev.seq);
+            for (const filePath of editedPaths) {
+              if (!bucket.files.has(filePath)) {
+                bucket.files.set(filePath, { path: filePath });
+              }
+            }
+          }
+        }
         // Always surface failed executions even if tools are hidden.
         if (!cfg.showTools && ok) break;
         const finished: ExecPair = {
@@ -312,24 +515,46 @@ function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailConfig): 
         break;
       }
       case "workspace_changed": {
-        if (!cfg.showTools && !cfg.showInlineDiff) break;
         const filesRaw = Array.isArray(p.files) ? p.files : [];
-        const files = filesRaw.map((f) => {
-          if (typeof f === "string") return { path: f };
-          const obj = (f ?? {}) as Record<string, unknown>;
-          return {
-            path: String(obj.path ?? ""),
-            added: typeof obj.added === "number" ? obj.added : undefined,
-            removed: typeof obj.removed === "number" ? obj.removed : undefined,
-          };
-        });
-        raw.push({
-          kind: "workspace_changed",
-          seq: ev.seq,
-          at: ev.at,
-          files,
-          diff: typeof p.diff === "string" ? p.diff : undefined,
-        });
+        if (filesRaw.length === 0) break;
+        const bucket = ensurePendingChanges(ev, true);
+        bucket.seq = ev.seq;
+        bucket.at = ev.at ?? bucket.at;
+        bucket.sourceSeqs.push(ev.seq);
+        for (const f of filesRaw) {
+          if (typeof f === "string") {
+            const clean = normalizeChangedPath(f);
+            if (clean && !bucket.files.has(clean)) {
+              bucket.files.set(clean, { path: clean });
+            }
+          } else if (f && typeof f === "object") {
+            const obj = f as Record<string, unknown>;
+            const clean = normalizeChangedPath(obj.path);
+            if (!clean) continue;
+            const prev = bucket.files.get(clean);
+            const added = typeof obj.added === "number" ? obj.added : undefined;
+            const removed = typeof obj.removed === "number" ? obj.removed : undefined;
+            const status = typeof obj.status === "string" ? obj.status : prev?.status;
+            bucket.files.set(clean, {
+              path: clean,
+              status,
+              added:
+                added !== undefined || prev?.added !== undefined
+                  ? (prev?.added ?? 0) + (added ?? 0)
+                  : undefined,
+              removed:
+                removed !== undefined || prev?.removed !== undefined
+                  ? (prev?.removed ?? 0) + (removed ?? 0)
+                  : undefined,
+            });
+            if (typeof obj.diff === "string" && obj.diff.trim()) {
+              bucket.diffs.push(obj.diff);
+            }
+          }
+        }
+        if (typeof p.diff === "string" && p.diff.trim()) {
+          bucket.diffs.push(p.diff);
+        }
         break;
       }
       case "ui_table": {
@@ -415,24 +640,28 @@ function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailConfig): 
           label: "回合失败",
           text: String(p.reason ?? p.error ?? p.message ?? "未知错误"),
         });
+        flushPendingChanges();
         break;
       }
       case "turn_cancelled": {
-        if (!cfg.showNotices) break;
-        raw.push({
-          kind: "notice",
-          seq: ev.seq,
-          at: ev.at,
-          tone: "warn",
-          label: "回合已取消",
-          text: String(p.reason ?? "已停止当前回合，已完成的工作已保留"),
-        });
+        if (cfg.showNotices) {
+          raw.push({
+            kind: "notice",
+            seq: ev.seq,
+            at: ev.at,
+            tone: "warn",
+            label: "回合已取消",
+            text: String(p.reason ?? "已停止当前回合，已完成的工作已保留"),
+          });
+        }
+        flushPendingChanges();
         break;
       }
       default:
         break;
     }
   }
+  flushPendingChanges();
 
   // Coalesce consecutive successful executions when enabled.
   const grouped: TimelineItem[] = [];
@@ -624,6 +853,158 @@ const ExecCard: React.FC<{
 });
 ExecCard.displayName = "ExecCard";
 
+const TurnFilesSummaryCard: React.FC<{
+  id: string;
+  files: ChangedFileEntry[];
+  diff?: string;
+  showInlineDiffByDefault: boolean;
+  ringStyle?: React.CSSProperties;
+  onOpenFile: (relPath: string) => void;
+  onOpenDiff: () => void;
+}> = React.memo(
+  ({ id, files, diff, showInlineDiffByDefault, ringStyle, onOpenFile, onOpenDiff }) => {
+    const [showAllFiles, setShowAllFiles] = useState(false);
+    const [inlineDiffOpen, setInlineDiffOpen] = useState(false);
+
+    const added = files.reduce((a, f) => a + (f.added ?? 0), 0);
+    const removed = files.reduce((a, f) => a + (f.removed ?? 0), 0);
+
+    // Detect duplicate basenames so we display parent/basename only when needed.
+    const basenameCounts = useMemo(() => {
+      const counts = new Map<string, number>();
+      for (const f of files) {
+        const base = f.path.split("/").pop() || f.path;
+        counts.set(base, (counts.get(base) ?? 0) + 1);
+      }
+      return counts;
+    }, [files]);
+
+    const visibleFiles = showAllFiles ? files : files.slice(0, 12);
+    const hiddenCount = files.length - visibleFiles.length;
+    const showDiffBody = Boolean(diff) && (showInlineDiffByDefault || inlineDiffOpen);
+
+    return (
+      <div
+        id={id}
+        className="rounded-lg border px-3 py-2 text-xs"
+        style={{
+          ...ringStyle,
+          borderColor: "var(--border-subtle)",
+          background: "var(--bg-surface)",
+        }}
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <FileDiff size={13} style={{ color: "var(--signal)" }} />
+          <span className="font-medium" style={{ color: "var(--text-primary)" }}>
+            本次变更了 <span className="tabular">{files.length}</span> 个文件
+          </span>
+          {(added > 0 || removed > 0) && (
+            <span className="mono tabular text-[11px]">
+              <span style={{ color: "var(--ok)" }}>+{added}</span>{" "}
+              <span style={{ color: "var(--danger)" }}>-{removed}</span>
+            </span>
+          )}
+          <div className="ml-auto flex items-center gap-1">
+            {diff && !showInlineDiffByDefault && (
+              <button
+                type="button"
+                onClick={() => setInlineDiffOpen((v) => !v)}
+                className="rounded px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                {inlineDiffOpen ? "收起内联" : "内联预览"}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onOpenDiff}
+              className="rounded px-1.5 py-0.5 font-medium hover:bg-[var(--bg-hover)]"
+              style={{ color: "var(--accent)" }}
+            >
+              查看 Diff
+            </button>
+          </div>
+        </div>
+        {visibleFiles.length > 0 && (
+          <div className="mt-1.5 flex flex-wrap gap-1.5">
+            {visibleFiles.map((f) => {
+              const parts = f.path.split("/");
+              const base = parts[parts.length - 1] || f.path;
+              const chipLabel =
+                (basenameCounts.get(base) ?? 0) > 1 && parts.length > 1
+                  ? `${parts[parts.length - 2]}/${base}`
+                  : base;
+              const statusBadge =
+                f.status === "added"
+                  ? { ch: "A", color: "var(--ok)" }
+                  : f.status === "deleted"
+                    ? { ch: "D", color: "var(--danger)" }
+                    : f.status === "modified"
+                      ? { ch: "M", color: "var(--accent)" }
+                      : null;
+              return (
+                <button
+                  key={f.path}
+                  type="button"
+                  onClick={() => onOpenFile(f.path)}
+                  title={f.path}
+                  className="mono inline-flex max-w-[260px] items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                  style={{
+                    borderColor: "var(--border-subtle)",
+                    background: "var(--bg-canvas)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  {statusBadge && (
+                    <span
+                      className="shrink-0 text-[10px] font-semibold"
+                      style={{ color: statusBadge.color }}
+                    >
+                      {statusBadge.ch}
+                    </span>
+                  )}
+                  <span className="truncate">{chipLabel}</span>
+                  {((f.added ?? 0) > 0 || (f.removed ?? 0) > 0) && (
+                    <span className="tabular shrink-0 text-[10px]">
+                      {(f.added ?? 0) > 0 && (
+                        <span style={{ color: "var(--ok)" }}>+{f.added}</span>
+                      )}
+                      {(f.removed ?? 0) > 0 && (
+                        <span className="ml-0.5" style={{ color: "var(--danger)" }}>
+                          -{f.removed}
+                        </span>
+                      )}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+            {hiddenCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowAllFiles(true)}
+                className="tabular rounded-md border px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                style={{
+                  borderColor: "var(--border-subtle)",
+                  color: "var(--text-muted)",
+                }}
+              >
+                +{hiddenCount} 更多
+              </button>
+            )}
+          </div>
+        )}
+        {showDiffBody && diff && (
+          <div className="mt-2">
+            <DiffViewer diff={diff} maxHeight="280px" />
+          </div>
+        )}
+      </div>
+    );
+  },
+);
+TurnFilesSummaryCard.displayName = "TurnFilesSummaryCard";
+
 interface TimelineRowProps {
   item: TimelineItem;
   sessionId: string;
@@ -632,6 +1013,8 @@ interface TimelineRowProps {
   expandedCalls: Record<string, boolean>;
   expandedGroups: Record<number, boolean>;
   isHighlighted: boolean;
+  isSearchMatch: boolean;
+  isSearchActiveMatch: boolean;
   onToggleCall: (key: string) => void;
   onToggleGroup: (seq: number) => void;
   onOpenLightbox: (url: string) => void;
@@ -655,6 +1038,8 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
     expandedCalls,
     expandedGroups,
     isHighlighted,
+    isSearchMatch,
+    isSearchActiveMatch,
     onToggleCall,
     onToggleGroup,
     onOpenLightbox,
@@ -668,9 +1053,13 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
     onFoldSeq,
     onAskBtwAbout,
   }) => {
-    const ringStyle = isHighlighted
-      ? { boxShadow: "0 0 0 2px var(--accent)", borderRadius: "6px" }
-      : undefined;
+    const ringStyle = isSearchActiveMatch
+      ? { boxShadow: "0 0 0 2px var(--signal)", borderRadius: "6px" }
+      : isHighlighted
+        ? { boxShadow: "0 0 0 2px var(--accent)", borderRadius: "6px" }
+        : isSearchMatch
+          ? { boxShadow: "0 0 0 1px var(--signal-border)", borderRadius: "6px" }
+          : undefined;
 
     if (item.kind === "day") {
       return (
@@ -935,67 +1324,26 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
     }
 
     if (item.kind === "workspace_changed") {
-      const added = item.files.reduce((a, f) => a + (f.added ?? 0), 0);
-      const removed = item.files.reduce((a, f) => a + (f.removed ?? 0), 0);
       return (
-        <div
+        <TurnFilesSummaryCard
           id={`seq-${sessionId}-${item.seq}`}
-          className="rounded-md border px-3 py-2 text-xs"
-          style={{
-            borderColor: "var(--border-default)",
-            background: "var(--bg-surface)",
-          }}
-        >
-          <div className="flex flex-wrap items-center gap-2">
-            <FileDiff size={14} style={{ color: "var(--accent)" }} />
-            <span className="font-medium">改动 {item.files.length} 个文件</span>
-            {(added > 0 || removed > 0) && (
-              <span className="mono tabular">
-                <span style={{ color: "var(--ok)" }}>+{added}</span>{" "}
-                <span style={{ color: "var(--danger)" }}>-{removed}</span>
-              </span>
-            )}
-            <button
-              type="button"
-              onClick={onOpenDiff}
-              className="ml-auto rounded px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
-              style={{ color: "var(--accent)" }}
-            >
-              查看 Diff
-            </button>
-          </div>
-          {item.files.length > 0 && (
-            <div className="mt-1.5 flex flex-wrap gap-1.5">
-              {item.files.slice(0, 12).map((f) => (
-                <button
-                  key={f.path}
-                  type="button"
-                  onClick={() => onOpenFile(f.path)}
-                  className="mono rounded border px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
-                  style={{
-                    borderColor: "var(--border-subtle)",
-                    color: "var(--text-secondary)",
-                  }}
-                >
-                  {f.path}
-                </button>
-              ))}
-            </div>
-          )}
-          {item.diff && detailConfig.showInlineDiff && (
-            <div className="mt-2">
-              <DiffViewer diff={item.diff} maxHeight="280px" />
-            </div>
-          )}
-        </div>
+          files={item.files}
+          diff={item.diff}
+          showInlineDiffByDefault={detailConfig.showInlineDiff}
+          ringStyle={ringStyle}
+          onOpenFile={onOpenFile}
+          onOpenDiff={onOpenDiff}
+        />
       );
     }
 
     if (item.kind === "ui_table") {
       return (
         <div
+          id={`seq-${sessionId}-${item.seq}`}
           className="rounded-md border p-3"
           style={{
+            ...ringStyle,
             borderColor: "var(--border-default)",
             background: "var(--bg-surface)",
           }}
@@ -1010,8 +1358,10 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
       const p = item.panel;
       return (
         <div
+          id={`seq-${sessionId}-${item.seq}`}
           className="rounded-md border p-3"
           style={{
+            ...ringStyle,
             borderColor: "var(--accent-border)",
             background: "var(--bg-surface)",
           }}
@@ -1058,8 +1408,10 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
     if (item.kind === "result_published") {
       return (
         <div
+          id={`seq-${sessionId}-${item.seq}`}
           className="rounded-md border p-3"
           style={{
+            ...ringStyle,
             borderColor: "var(--ok)",
             background: "var(--ok-soft)",
           }}
@@ -1161,11 +1513,69 @@ export const Timeline: React.FC<TimelineProps> = ({
   const [expandedGroups, setExpandedGroups] = useState<Record<number, boolean>>({});
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [showNavTools, setShowNavTools] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchFocusTrigger, setSearchFocusTrigger] = useState(0);
+  const [searchQuery, setSearchQuery] = useState("");
+  const deferredSearchQuery = useDeferredValue(searchQuery);
+  const [activeMatchCursor, setActiveMatchCursor] = useState(0);
+  const lastSearchJumpKeyRef = useRef("");
+  const [tocHighlightSeq, setTocHighlightSeq] = useState<number | null>(null);
+  const tocHighlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const items = useMemo(
     () => buildTimelineItems(live.events, detailConfig),
     [live.events, detailConfig],
   );
+
+  // User turn entries for floating ConversationToc rail.
+  const tocTurns = useMemo<TocTurnEntry[]>(() => {
+    const out: TocTurnEntry[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (it.kind !== "user") continue;
+      const firstLine =
+        it.text
+          .split("\n")
+          .map((l) => l.trim())
+          .find((l) => l.length > 0) ?? "";
+      const snippet = firstLine
+        ? firstLine.slice(0, 80)
+        : it.images.length > 0
+          ? `[图片 ×${it.images.length}]`
+          : "(空消息)";
+      out.push({
+        turnNumber: out.length + 1,
+        itemIndex: i,
+        seq: it.seq,
+        snippet,
+        at: it.at,
+      });
+    }
+    return out;
+  }, [items]);
+
+  // In-conversation case-insensitive search matches.
+  const searchMatchIndices = useMemo<number[]>(() => {
+    if (!searchOpen) return [];
+    const needle = deferredSearchQuery.trim().toLowerCase();
+    if (!needle) return [];
+    const matches: number[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const text = getItemSearchText(items[i]);
+      if (text && text.toLowerCase().includes(needle)) {
+        matches.push(i);
+      }
+    }
+    return matches;
+  }, [items, searchOpen, deferredSearchQuery]);
+
+  const searchMatchSet = useMemo(() => new Set(searchMatchIndices), [searchMatchIndices]);
+  const safeMatchCursor =
+    searchMatchIndices.length === 0
+      ? -1
+      : Math.min(activeMatchCursor, searchMatchIndices.length - 1);
+  const activeMatchItemIndex =
+    safeMatchCursor >= 0 ? searchMatchIndices[safeMatchCursor] : -1;
 
   // Defer rapid streaming Markdown updates so input typing stays instant.
   const deferredStreamText = useDeferredValue(live.streamText);
@@ -1266,9 +1676,98 @@ export const Timeline: React.FC<TimelineProps> = ({
     bumpUnreadNew,
   ]);
 
+  // Cmd/Ctrl+F opens in-conversation search when in chat view and not inside CodeMirror or another search input.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey || e.key.toLowerCase() !== "f") {
+        return;
+      }
+      const st = useAppStore.getState();
+      if (st.viewMode !== "chat" || st.activeModal !== null) return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl) {
+        if (activeEl.closest(".cm-editor")) return;
+        const isOwnSearch = activeEl.dataset.timelineSearch === "true";
+        if (
+          !isOwnSearch &&
+          activeEl instanceof HTMLInputElement &&
+          (activeEl.type === "search" ||
+            activeEl.getAttribute("role") === "searchbox" ||
+            (activeEl.placeholder && /搜索|filter|search|查找/i.test(activeEl.placeholder)))
+        ) {
+          return;
+        }
+      }
+      e.preventDefault();
+      setSearchOpen(true);
+      setSearchFocusTrigger((n) => n + 1);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  // Jump straight to the first match only when search opens or the query actually changes.
+  useEffect(() => {
+    const normalized = deferredSearchQuery.trim().toLowerCase();
+    if (!searchOpen || !normalized) {
+      lastSearchJumpKeyRef.current = "";
+      return;
+    }
+    const jumpKey = `${sessionId}:${normalized}`;
+    if (lastSearchJumpKeyRef.current === jumpKey) return;
+    lastSearchJumpKeyRef.current = jumpKey;
+    setActiveMatchCursor(0);
+    if (searchMatchIndices.length > 0) {
+      pinnedToBottomRef.current = false;
+      virtualizer.scrollToIndex(searchMatchIndices[0], { align: "center" });
+    }
+  }, [searchOpen, deferredSearchQuery, searchMatchIndices, sessionId, virtualizer]);
+
+  useEffect(
+    () => () => {
+      if (tocHighlightTimerRef.current) clearTimeout(tocHighlightTimerRef.current);
+    },
+    [],
+  );
+
+  const jumpToSearchMatch = useCallback(
+    (delta: -1 | 1) => {
+      if (searchMatchIndices.length === 0) return;
+      const len = searchMatchIndices.length;
+      const next = ((safeMatchCursor < 0 ? 0 : safeMatchCursor) + delta + len) % len;
+      setActiveMatchCursor(next);
+      pinnedToBottomRef.current = false;
+      virtualizer.scrollToIndex(searchMatchIndices[next], { align: "center" });
+    },
+    [searchMatchIndices, safeMatchCursor, virtualizer],
+  );
+
+  const handleCloseSearch = useCallback(() => {
+    setSearchOpen(false);
+  }, []);
+
+  const handleJumpToTurn = useCallback(
+    (itemIndex: number, seq: number) => {
+      pinnedToBottomRef.current = false;
+      virtualizer.scrollToIndex(itemIndex, { align: "start", behavior: "smooth" });
+      setTocHighlightSeq(seq);
+      if (tocHighlightTimerRef.current) clearTimeout(tocHighlightTimerRef.current);
+      tocHighlightTimerRef.current = setTimeout(() => {
+        tocHighlightTimerRef.current = null;
+        setTocHighlightSeq(null);
+      }, 1800);
+    },
+    [virtualizer],
+  );
+
   useEffect(() => {
     if (!live.highlightSeq) return;
-    const idx = items.findIndex((it) => "seq" in it && it.seq === live.highlightSeq);
+    const idx = items.findIndex(
+      (it) =>
+        ("seq" in it && it.seq === live.highlightSeq) ||
+        (it.kind === "workspace_changed" &&
+          Boolean(it.sourceSeqs?.includes(live.highlightSeq!))),
+    );
     if (idx >= 0) {
       pinnedToBottomRef.current = false;
       virtualizer.scrollToIndex(idx, { align: "center" });
@@ -1448,8 +1947,41 @@ export const Timeline: React.FC<TimelineProps> = ({
 
   const virtualRows = virtualizer.getVirtualItems();
 
+  // Derive active TOC turn from the virtualizer's active viewport range.
+  const activeTocTurnIdx = useMemo(() => {
+    if (tocTurns.length === 0) return -1;
+    const visibleStart = virtualizer.range?.startIndex ?? virtualRows[0]?.index ?? 0;
+    let active = 0;
+    for (let i = 0; i < tocTurns.length; i++) {
+      if (tocTurns[i].itemIndex <= visibleStart) {
+        active = i;
+      } else {
+        break;
+      }
+    }
+    return active;
+  }, [tocTurns, virtualizer.range?.startIndex, virtualRows]);
+
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
+      <TimelineSearchBar
+        open={searchOpen}
+        focusTrigger={searchFocusTrigger}
+        query={searchQuery}
+        onQueryChange={setSearchQuery}
+        matchCount={searchMatchIndices.length}
+        activeMatchIndex={safeMatchCursor}
+        onNext={() => jumpToSearchMatch(1)}
+        onPrev={() => jumpToSearchMatch(-1)}
+        onClose={handleCloseSearch}
+      />
+
+      <ConversationToc
+        turns={tocTurns}
+        activeTurnIdx={activeTocTurnIdx}
+        onJumpToTurn={handleJumpToTurn}
+      />
+
       <div
         ref={scrollRef}
         onScroll={handleScroll}
@@ -1595,8 +2127,14 @@ export const Timeline: React.FC<TimelineProps> = ({
               {virtualRows.map((vRow) => {
                 const item = items[vRow.index];
                 const isHighlighted = Boolean(
-                  live.highlightSeq && "seq" in item && item.seq === live.highlightSeq,
+                  (live.highlightSeq &&
+                    (("seq" in item && item.seq === live.highlightSeq) ||
+                      (item.kind === "workspace_changed" &&
+                        item.sourceSeqs?.includes(live.highlightSeq)))) ||
+                    (tocHighlightSeq !== null && "seq" in item && item.seq === tocHighlightSeq),
                 );
+                const isSearchActiveMatch = searchOpen && vRow.index === activeMatchItemIndex;
+                const isSearchMatch = searchOpen && searchMatchSet.has(vRow.index);
                 return (
                   <div
                     key={vRow.key}
@@ -1619,6 +2157,8 @@ export const Timeline: React.FC<TimelineProps> = ({
                       expandedCalls={live.expandedCalls}
                       expandedGroups={expandedGroups}
                       isHighlighted={isHighlighted}
+                      isSearchMatch={isSearchMatch}
+                      isSearchActiveMatch={isSearchActiveMatch}
                       onToggleCall={handleToggleCall}
                       onToggleGroup={handleToggleGroup}
                       onOpenLightbox={setLightboxUrl}
@@ -1757,7 +2297,7 @@ export const Timeline: React.FC<TimelineProps> = ({
         </div>
       )}
 
-      {/* Compact navigation cluster (top / prev reply / next reply / bottom) */}
+      {/* Compact navigation cluster (search / top / prev reply / next reply / bottom) */}
       {(showNavTools || live.unreadNewWhileScrolled > 0) && (
         <div
           className="absolute bottom-3 right-4 flex items-center gap-1 rounded-full border p-1 shadow-md"
@@ -1766,6 +2306,19 @@ export const Timeline: React.FC<TimelineProps> = ({
             borderColor: "var(--border-default)",
           }}
         >
+          <button
+            type="button"
+            onClick={() => {
+              setSearchOpen((v) => !v);
+              setSearchFocusTrigger((n) => n + 1);
+            }}
+            className="rounded-full p-1 hover:bg-[var(--bg-hover)]"
+            style={{ color: searchOpen ? "var(--signal)" : "var(--text-primary)" }}
+            title="搜索当前对话 (Cmd/Ctrl+F)"
+            aria-label="搜索当前对话"
+          >
+            <Search size={13} />
+          </button>
           <button
             type="button"
             onClick={scrollToTop}
