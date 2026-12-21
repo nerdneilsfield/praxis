@@ -313,6 +313,8 @@ pub enum Effect {
     /// `d` in `/schedule` picker
     ScheduleRemove(String),
     Sessions,
+    AgentProfiles,
+    CreateAcpSession(String),
     /// Open the model picker; `refresh` fetches every catalog first.
     Models {
         preview: bool,
@@ -531,6 +533,9 @@ pub struct Tab {
     pub title: Option<String>,
     /// The session nickname, when it has one.
     pub name: Option<String>,
+    /// Session backend ("native" or "acp") and named ACP profile, when applicable.
+    pub backend: Option<String>,
+    pub backend_profile: Option<String>,
     pub editor: Editor,
     pub popups: Vec<Popup>,
     pub schedule_runs: Vec<crate::rpc::types::ScheduleRun>,
@@ -683,6 +688,8 @@ impl Tab {
             capabilities: Value::Null,
             title: None,
             name: None,
+            backend: None,
+            backend_profile: None,
             editor: Editor::bare(),
             popups: Vec::new(),
             schedule_runs: Vec::new(),
@@ -4014,6 +4021,7 @@ impl Tab {
                 Vec::new()
             }
             PickerKind::Sessions => vec![Effect::Open(Some(id))],
+            PickerKind::AgentProfiles => vec![Effect::CreateAcpSession(id)],
             PickerKind::Palette
             | PickerKind::Remote
             | PickerKind::Schedules
@@ -4837,6 +4845,7 @@ impl Tab {
                 | Command::Help
                 | Command::Version
                 | Command::Sessions
+                | Command::Agent(_)
                 | Command::Board
                 | Command::New
                 | Command::Close
@@ -5118,6 +5127,8 @@ impl Tab {
             Command::Close => vec![Effect::Close],
             Command::Board => vec![Effect::Board],
             Command::Sessions => vec![Effect::Sessions],
+            Command::Agent(None) => vec![Effect::AgentProfiles],
+            Command::Agent(Some(profile)) => vec![Effect::CreateAcpSession(profile)],
             Command::Fork(prompt) => vec![Effect::Fork {
                 target: None,
                 session: self.session.clone().ok_or("没有活动会话")?,

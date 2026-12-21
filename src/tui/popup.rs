@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConfirmKind {
     Write,
     Revert,
@@ -28,6 +28,8 @@ pub enum ConfirmKind {
     Question,
     /// Run one program outside the sandbox; `path` holds the reason.
     Escalate,
+    /// External ACP agent permission request; `path` holds the action title.
+    AcpPermission,
 }
 
 /// Field type of a `type: "form"` question inside `praxis.ui.form`.
@@ -180,6 +182,12 @@ impl Question {
         } else if payload["kind"] == "escalate" {
             let reason = payload["summary"].as_str().unwrap_or_default();
             (ConfirmKind::Escalate, reason.to_owned())
+        } else if payload["kind"] == "acp_permission" {
+            let title = payload["summary"]
+                .as_str()
+                .or(payload["paths"][0].as_str())
+                .unwrap_or("ACP 操作");
+            (ConfirmKind::AcpPermission, title.to_owned())
         } else {
             let path = payload["paths"][0]
                 .as_str()
@@ -223,6 +231,7 @@ impl Question {
             ConfirmKind::Auto => format!("确认启动自主模式 · {}", self.path),
             ConfirmKind::Question => format!("提问 · {}", self.path),
             ConfirmKind::Escalate => format!("允许在 sandbox 外运行一次 · {}", self.path),
+            ConfirmKind::AcpPermission => format!("ACP 权限确认 · {}", self.path),
         }
     }
 
@@ -760,6 +769,7 @@ pub enum PickerKind {
     Rewind,
     Fork(String, crate::rpc::types::ForkBoundary),
     Sessions,
+    AgentProfiles,
     Remote,
     Models,
     #[cfg_attr(not(feature = "local"), allow(dead_code))]
@@ -1717,6 +1727,27 @@ pub struct SessionInfo {
     pub failed: bool,
     pub pending: usize,
     pub children: usize,
+    pub backend: Option<String>,
+    pub backend_profile: Option<String>,
+}
+
+pub fn agent_profile_row(info: &crate::rpc::types::AgentProfileInfo) -> PickerRow {
+    let title = info
+        .name
+        .as_deref()
+        .filter(|s| !s.is_empty() && *s != info.id)
+        .map(|name| format!("{name} ({})", info.id))
+        .unwrap_or_else(|| info.id.clone());
+    PickerRow {
+        id: info.id.clone(),
+        search: format!("{} {} {}", info.id, title, info.command),
+        line: Line::from(vec![
+            Span::styled(title, theme::bold()),
+            Span::raw("  "),
+            Span::styled(format!("acp · {}", info.command), theme::muted()),
+        ]),
+        group: None,
+    }
 }
 
 /// A workspace as the info bar shows it: its directory name.
@@ -1768,6 +1799,15 @@ pub fn session_row(info: &SessionInfo) -> PickerRow {
         Span::raw("  "),
         Span::raw(shown.to_owned()),
     ];
+    if info.backend.as_deref() == Some("acp") {
+        let badge = info
+            .backend_profile
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|p| format!("  [acp:{p}]"))
+            .unwrap_or_else(|| "  [acp]".to_owned());
+        spans.push(Span::styled(badge, theme::accent()));
+    }
     if info.unread_count > 0 {
         spans.push(Span::styled(
             format!("  {} 未读", info.unread_count),

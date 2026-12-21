@@ -115,6 +115,8 @@ pub enum Command {
     Close,
     Board,
     Sessions,
+    /// `/agent [profile]`
+    Agent(Option<String>),
     /// `/fork [prompt]`
     Fork(Option<String>),
     /// `/btw [clear|new|<question>]`
@@ -562,6 +564,7 @@ pub fn parse(input: &str) -> Result<Command> {
         "/close" => bare(Command::Close),
         "/board" => bare(Command::Board),
         "/sessions" | "/resume" => bare(Command::Sessions),
+        "/agent" => Ok(Command::Agent((!arg.is_empty()).then(|| arg.to_owned()))),
         "/name" => Ok(Command::Name(text_arg("/name <名字>")?)),
         "/watches" => bare(Command::Watches),
         "/todo" => bare(Command::Todo),
@@ -865,6 +868,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "/sessions",
         "浏览会话 · /resume",
         "浏览本工作区的会话（别名 `/resume`），选中后在标签页中打开。",
+    ),
+    (
+        "/agent",
+        "新建 ACP Agent 会话 · Ctrl+X a · [<profile>]",
+        "打开已配置的外部 ACP Agent 会话并加入普通标签页。\n`/agent` 打开 profile 选择器（同 `Ctrl+X a`），`/agent <profile>` 直接启动对应配置。",
     ),
     (
         "/name",
@@ -1177,7 +1185,7 @@ const KEYS: &[(&str, &str)] = &[
     ("Ctrl+D（空输入）/ Ctrl+Q", "退出，后台回合继续运行"),
     (
         "Ctrl+X 前缀键",
-        "n新建 w关闭 1-9 h/l切换 e编辑 z高度 p会话 o大纲 q队列 v展开 b旁路",
+        "n新建 aAgent w关闭 1-9 h/l切换 e编辑 z高度 p会话 o大纲 q队列 v展开 b旁路",
     ),
     (
         "Ctrl+Tab / Ctrl+Shift+Tab",
@@ -1245,6 +1253,7 @@ pub fn palette_rows() -> Vec<popup::PickerRow> {
         .map(|&(name, text, _)| {
             let key = match name {
                 "/sessions" => "Ctrl+P · Ctrl+X p",
+                "/agent" => "Ctrl+X a",
                 "/queue" => "Ctrl+X q",
                 "/new" => "Ctrl+X n",
                 "/cancel" => "Ctrl+C",

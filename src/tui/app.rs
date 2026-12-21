@@ -550,6 +550,22 @@ impl App {
         tag(id, effects)
     }
 
+    /// Open a newly created ACP session in a normal session tab with backend metadata.
+    pub fn open_acp_tab(
+        &mut self,
+        session: String,
+        name: Option<String>,
+        profile: String,
+    ) -> Effects {
+        let mut tab = self.make(Some(session), (None, None), None);
+        tab.name = name;
+        tab.backend = Some("acp".to_owned());
+        tab.backend_profile = Some(profile);
+        let effects = tab.load(Vec::new());
+        let id = self.add(tab);
+        tag(id, effects)
+    }
+
     /// An empty tab nobody has typed in is replaced instead of kept next to
     /// the one that is opened.
     fn add(&mut self, tab: Tab) -> u64 {
@@ -3453,6 +3469,7 @@ impl App {
             KeyCode::Char('n') => {
                 self.new_tab(None);
             }
+            KeyCode::Char('a') => return vec![(id, Effect::AgentProfiles)],
             KeyCode::Char('k') => self.open_palette(),
             KeyCode::Char('w') => return self.close(),
             KeyCode::Char(digit @ '1'..='9') => self.switch_entry(digit as usize - '1' as usize),

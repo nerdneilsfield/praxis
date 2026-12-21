@@ -4365,6 +4365,8 @@ fn session_picker_groups_by_workspace_and_selection_skips_headings() {
         failed: false,
         pending: 0,
         children: 0,
+        backend: None,
+        backend_profile: None,
     };
     // The driver hands the rows over grouped: this workspace first.
     let rows = vec![
@@ -7259,6 +7261,8 @@ fn session_picker_preview_is_read_only_and_follows_selection() {
                     failed: false,
                     pending: 1,
                     children: 0,
+                    backend: None,
+                    backend_profile: None,
                 })
             })
             .to_vec()
@@ -11554,4 +11558,98 @@ fn handoff_command_parses_creates_preserves_draft_and_copies_from_pager() {
         [(_, Effect::Copy(text))] if text == &prompt_text
     ));
     assert_eq!(app.editor.text(), "my unsent chat draft");
+}
+
+#[test]
+fn acp_agent_command_shortcut_tab_badge_and_permission_popup() {
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    app.ready(Ok(()));
+
+    // 1. /agent emits Effect::AgentProfiles; /agent echo emits Effect::CreateAcpSession("echo").
+    app.editor.set("/agent");
+    let eff = app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(eff.as_slice(), [(_, Effect::AgentProfiles)]));
+
+    app.editor.set("/agent echo");
+    let eff = app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        eff.as_slice(),
+        [(_, Effect::CreateAcpSession(p))] if p == "echo"
+    ));
+
+    // 2. Ctrl+X a emits Effect::AgentProfiles.
+    let _ = app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+    let eff = app.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+    assert!(matches!(eff.as_slice(), [(_, Effect::AgentProfiles)]));
+
+    // 3. Picking a profile from PickerKind::AgentProfiles emits Effect::CreateAcpSession.
+    let rows = vec![super::popup::agent_profile_row(
+        &crate::rpc::types::AgentProfileInfo {
+            id: "codex".into(),
+            name: Some("Codex CLI".into()),
+            command: "codex-acp".into(),
+        },
+    )];
+    app.show_picker(PickerKind::AgentProfiles, "ACP Agent", rows, 0);
+    let eff = app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(
+        eff.as_slice(),
+        [(_, Effect::CreateAcpSession(p))] if p == "codex"
+    ));
+
+    // 4. Opening an ACP session uses normal TabEntry::Session alongside native tabs and renders nickname + [acp:codex].
+    let _ = app.open_acp_tab("sess-acp-1".into(), Some("amber".into()), "codex".into());
+    assert_eq!(app.tabs().len(), 2);
+    assert!(
+        app.entries()
+            .contains(&super::app::TabEntry::Session(app.id))
+    );
+    let mut term = Terminal::new(TestBackend::new(100, 20)).unwrap();
+    term.draw(|frame| view::fullscreen(&mut app, frame))
+        .unwrap();
+    let buf = term.backend().buffer();
+    let mut screen = String::new();
+    for y in 0..20 {
+        for x in 0..100 {
+            screen.push_str(buf[(x, y)].symbol());
+        }
+        screen.push('\n');
+    }
+    assert!(
+        screen.contains("amber [acp:codex]"),
+        "expected tab bar to show nickname + ACP badge, got:\n{screen}"
+    );
+    assert!(
+        screen.contains("acp:codex"),
+        "expected status bar to show acp:codex, got:\n{screen}"
+    );
+
+    // 5. ACP permission decision opens Confirm popup with AcpPermission kind.
+    app.sub_event(event(
+        1,
+        "t1",
+        "decision_opened",
+        json!({
+            "decision_id": "d-acp-1",
+            "kind": "acp_permission",
+            "summary": "Write demo.txt",
+            "paths": ["demo.txt"],
+            "diff": "",
+        }),
+    ));
+    match app.popups.last() {
+        Some(popup::Popup::Confirm(confirm)) => {
+            assert_eq!(
+                confirm.question.kind,
+                super::popup::ConfirmKind::AcpPermission
+            );
+            assert!(
+                confirm.question.title().contains("ACP 权限确认"),
+                "{}",
+                confirm.question.title()
+            );
+        }
+        _ => panic!("expected Popup::Confirm for acp_permission"),
+    }
 }

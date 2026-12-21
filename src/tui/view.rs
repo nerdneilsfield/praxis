@@ -416,13 +416,22 @@ fn tab_bar(app: &App, width: u16) -> (Line<'static>, Vec<(u16, u16)>) {
         match *entry {
             super::app::TabEntry::Session(id) => {
                 if let Some(tab) = app.tabs().iter().find(|t| t.id == id) {
-                    names.push(
-                        tab.name
-                            .clone()
-                            .filter(|name| !name.is_empty())
-                            .or_else(|| tab.title.clone())
-                            .unwrap_or_else(|| "新会话".to_owned()),
-                    );
+                    let mut label = tab
+                        .name
+                        .clone()
+                        .filter(|name| !name.is_empty())
+                        .or_else(|| tab.title.clone())
+                        .unwrap_or_else(|| "新会话".to_owned());
+                    if tab.backend.as_deref() == Some("acp") {
+                        let badge = tab
+                            .backend_profile
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .map(|p| format!(" [acp:{p}]"))
+                            .unwrap_or_else(|| " [acp]".to_owned());
+                        label.push_str(&badge);
+                    }
+                    names.push(label);
                     marks.push(App::mark(tab));
                 } else {
                     names.push("新会话".to_owned());
@@ -658,10 +667,18 @@ fn status_bar(app: &App, width: u16, sidebar: bool) -> Line<'static> {
         }
         return cut(Line::from(head), width);
     }
-    let model = match (&app.model, &app.effort) {
-        (Some(model), Some(effort)) => format!("{model}·{effort}"),
-        (Some(model), None) => model.clone(),
-        _ => "未选择模型".to_owned(),
+    let model = if app.backend.as_deref() == Some("acp") {
+        app.backend_profile
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|p| format!("acp:{p}"))
+            .unwrap_or_else(|| "acp".to_owned())
+    } else {
+        match (&app.model, &app.effort) {
+            (Some(model), Some(effort)) => format!("{model}·{effort}"),
+            (Some(model), None) => model.clone(),
+            _ => "未选择模型".to_owned(),
+        }
     };
     let permissions = app.effective_permissions();
     let (perm_sym, perm_style) = match permissions.preset() {

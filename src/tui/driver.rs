@@ -19,27 +19,27 @@ use crate::{
         client::{RpcClient, RpcClientError, RpcTarget, rpc_error, rpc_error_code, watch_to_event},
         format as rpc_format,
         types::{
-            ArtifactReadResult, ArtifactsReadParams, AuthStatusParams, AuthStatusResult,
-            ConfigShowParams, ControlApplyParams, ControlApplyResult, DaemonStatusResult,
-            DecisionAnswerParams, DecisionAnswerResult, DoctorRunParams, HandoffResult, ImageInput,
-            InboxDismissParams, InboxDismissResult, InboxQueueParams, InboxQueueResult,
-            InboxRedirectParams, InboxRedirectResult, InboxSteerParams, InboxSteerResult,
-            JobsGetParams, JobsListParams, JobsListResult, JobsStopParams, ModelsListParams,
-            ScheduleAddParams, ScheduleInfo, ScheduleListParams, ScheduleListResult,
-            ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult, SessionBlobParams,
-            SessionBlobResult, SessionBtwCancelParams, SessionBtwNotification, SessionBtwParams,
-            SessionCreateParams, SessionCreateResult, SessionForkParams, SessionForkResult,
-            SessionHandoffParams, SessionHandoffReadParams, SessionHistoryAroundParams,
-            SessionHistoryAroundResult, SessionHistoryPageParams, SessionHistoryPageResult,
-            SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionNameParams,
-            SessionNameResult, SessionNotification, SessionRevertResult, SessionRunState,
-            SessionSummary, SessionWatchesParams, SessionWatchesResult, SessionsListParams,
-            SessionsListResult, TrustStatusKind, TurnCancelParams, TurnCancelResult,
-            TurnStartParams, TurnStartResult, WatchNotification, WorkspaceCompleteParams,
-            WorkspaceCompleteResult, WorkspaceConfigParams, WorkspaceDiffParams,
-            WorkspaceDiffResult, WorkspaceFileReadParams, WorkspaceFileReadResult,
-            WorkspaceFileWriteParams, WorkspaceFileWriteResult, WorkspaceGitResult,
-            WorkspaceTrustParams, WorkspaceTrustResult,
+            AgentProfileInfo, AgentsProfilesParams, AgentsProfilesResult, ArtifactReadResult,
+            ArtifactsReadParams, AuthStatusParams, AuthStatusResult, ConfigShowParams,
+            ControlApplyParams, ControlApplyResult, DaemonStatusResult, DecisionAnswerParams,
+            DecisionAnswerResult, DoctorRunParams, HandoffResult, ImageInput, InboxDismissParams,
+            InboxDismissResult, InboxQueueParams, InboxQueueResult, InboxRedirectParams,
+            InboxRedirectResult, InboxSteerParams, InboxSteerResult, JobsGetParams, JobsListParams,
+            JobsListResult, JobsStopParams, ModelsListParams, ScheduleAddParams, ScheduleInfo,
+            ScheduleListParams, ScheduleListResult, ScheduleRemoveParams, ScheduleRunsParams,
+            ScheduleRunsResult, SessionBlobParams, SessionBlobResult, SessionBtwCancelParams,
+            SessionBtwNotification, SessionBtwParams, SessionCreateParams, SessionCreateResult,
+            SessionForkParams, SessionForkResult, SessionHandoffParams, SessionHandoffReadParams,
+            SessionHistoryAroundParams, SessionHistoryAroundResult, SessionHistoryPageParams,
+            SessionHistoryPageResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
+            SessionNameParams, SessionNameResult, SessionNotification, SessionRevertResult,
+            SessionRunState, SessionSummary, SessionWatchesParams, SessionWatchesResult,
+            SessionsListParams, SessionsListResult, TrustStatusKind, TurnCancelParams,
+            TurnCancelResult, TurnStartParams, TurnStartResult, WatchNotification,
+            WorkspaceCompleteParams, WorkspaceCompleteResult, WorkspaceConfigParams,
+            WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceFileReadParams,
+            WorkspaceFileReadResult, WorkspaceFileWriteParams, WorkspaceFileWriteResult,
+            WorkspaceGitResult, WorkspaceTrustParams, WorkspaceTrustResult,
         },
     },
     schedule::format_local,
@@ -186,6 +186,12 @@ enum Msg {
     StatusDone(u64, std::result::Result<Box<StatusOverview>, String>),
     /// The trust of the project, and whether it was just set.
     TrustDone(u64, bool, std::result::Result<WorkspaceTrustResult, String>),
+    AgentProfilesDone(u64, std::result::Result<Vec<AgentProfileInfo>, String>),
+    AcpSessionCreated(
+        u64,
+        String,
+        std::result::Result<SessionCreateResult, String>,
+    ),
     #[allow(clippy::type_complexity)]
     SessionsDone(
         u64,
@@ -347,6 +353,8 @@ pub fn pick_remote_target(
             unread_count: s.unread_count,
             pending: s.pending,
             children: s.children,
+            backend: s.backend.clone(),
+            backend_profile: s.backend_profile.clone(),
         }));
     }
     let base_rows = rows;
@@ -1227,6 +1235,8 @@ impl Driver {
                 {
                     tab.model = shown["model"].as_str().map(str::to_owned);
                     tab.effort = shown["effort"].as_str().map(str::to_owned);
+                    tab.backend = shown["backend"].as_str().map(str::to_owned);
+                    tab.backend_profile = shown["backend_profile"].as_str().map(str::to_owned);
                     tab.context_window = shown["context_window"].as_u64().map(|n| n as usize);
                     tab.context_threshold = shown["context"]["auto_compact_at"].as_u64();
                     tab.capabilities = shown["capabilities"].take();
@@ -1682,6 +1692,37 @@ impl Driver {
                 }
                 Vec::new()
             }
+            Msg::AgentProfilesDone(tab, result) => {
+                if let Some(tab) = self.app.find(tab) {
+                    match result {
+                        Ok(profiles) if profiles.is_empty() => {
+                            tab.hint = Some(
+                                "未配置 ACP Agent profile（请在 config.toml 中添加 [agents.profiles.<name>]）"
+                                    .into(),
+                            );
+                        }
+                        Ok(profiles) => {
+                            let rows = profiles.iter().map(popup::agent_profile_row).collect();
+                            tab.show_picker(PickerKind::AgentProfiles, "ACP Agent", rows, 0);
+                        }
+                        Err(error) => tab.hint = Some(format!("ACP Agent 不可用 · {error}")),
+                    }
+                }
+                Vec::new()
+            }
+            Msg::AcpSessionCreated(_tab, profile, result) => match result {
+                Ok(created) => {
+                    let effects = self
+                        .app
+                        .open_acp_tab(created.session_id, created.name, profile);
+                    self.app.hint = None;
+                    effects
+                }
+                Err(error) => {
+                    self.app.hint = Some(format!("启动 ACP Agent 失败 · {error}"));
+                    Vec::new()
+                }
+            },
             Msg::ModelsDone(tab, preview, result) => {
                 if let Some(tab) = self.app.find(tab) {
                     if preview && tab.model_query().is_none() {
@@ -2783,6 +2824,54 @@ impl Driver {
                     let result =
                         fetch_sessions(&target, client, &cfg, current, prefer, &waiting).await;
                     let _ = tx.send(Msg::SessionsDone(tab, instance, result));
+                });
+            }
+            Effect::AgentProfiles => {
+                tokio::spawn(async move {
+                    let result = async {
+                        let client = rpc_connect(&target, client).await?;
+                        let res: AgentsProfilesResult = client
+                            .request(
+                                "agents/profiles",
+                                AgentsProfilesParams {
+                                    workspace: Some(cfg.workspace.to_string_lossy().into_owned()),
+                                    config: cfg_path(&cfg),
+                                    origin: None,
+                                },
+                            )
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())?;
+                        Ok::<_, String>(res.profiles)
+                    }
+                    .await;
+                    let _ = tx.send(Msg::AgentProfilesDone(tab, result));
+                });
+            }
+            Effect::CreateAcpSession(profile) => {
+                self.app.hint = Some(format!("正在启动 ACP Agent ({profile})…"));
+                tokio::spawn(async move {
+                    let result = async {
+                        let client = rpc_connect(&target, client).await?;
+                        let created: SessionCreateResult = client
+                            .request(
+                                "session/create",
+                                SessionCreateParams {
+                                    workspace: cfg.workspace.to_string_lossy().into_owned(),
+                                    model: None,
+                                    effort: None,
+                                    base_url: None,
+                                    config: cfg_path(&cfg),
+                                    backend: Some("acp".into()),
+                                    profile: Some(profile.clone()),
+                                    origin: None,
+                                },
+                            )
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())?;
+                        Ok::<_, String>(created)
+                    }
+                    .await;
+                    let _ = tx.send(Msg::AcpSessionCreated(tab, profile, result));
                 });
             }
             Effect::Models { refresh, preview } => {
@@ -4627,6 +4716,8 @@ async fn fetch_sessions(
                 unread_count: s.unread_count,
                 pending: s.pending,
                 children: s.children,
+                backend: s.backend.clone(),
+                backend_profile: s.backend_profile.clone(),
             });
             if current.as_ref() == Some(&row.id) {
                 row.line.spans.insert(0, ratatui::text::Span::raw("当前 "));
