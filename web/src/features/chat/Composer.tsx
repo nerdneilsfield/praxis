@@ -1,12 +1,14 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
   CornerDownLeft,
   FastForward,
+  GripVertical,
   ImagePlus,
   MessageSquarePlus,
   Pause,
+  Pencil,
   Play,
   Send,
   Square,
@@ -15,9 +17,20 @@ import {
 } from "lucide-react";
 import { rpc, newClientMsgId } from "../../rpc/client";
 import { prepareImageAttachment } from "../../rpc/auth";
+import type { InboxEntry } from "../../rpc/types.generated";
 import type { LiveSessionState } from "../../stores/app";
 import { useAppStore } from "../../stores/app";
 import { SLASH_COMMANDS, executeSlashOrBang } from "./slashCommands";
+
+function isCursorOnFirstLine(el: HTMLTextAreaElement): boolean {
+  if (el.selectionStart !== el.selectionEnd) return false;
+  return !el.value.slice(0, el.selectionStart).includes("\n");
+}
+
+function isCursorOnLastLine(el: HTMLTextAreaElement): boolean {
+  if (el.selectionStart !== el.selectionEnd) return false;
+  return !el.value.slice(el.selectionEnd).includes("\n");
+}
 
 export interface ComposerProps {
   sessionId: string;
@@ -53,12 +66,26 @@ export const Composer: React.FC<ComposerProps> = ({
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const cancelArmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
+  const [slashNavigated, setSlashNavigated] = useState(false);
+  const [slashDismissed, setSlashDismissed] = useState(false);
   const [atFiles, setAtFiles] = useState<string[]>([]);
   const [atIndex, setAtIndex] = useState(0);
   const [editingQueueSeq, setEditingQueueSeq] = useState<number | null>(null);
   const [historyIdx, setHistoryIdx] = useState<number | null>(null);
+  const [cancelArmed, setCancelArmed] = useState(false);
+  const [dragSeq, setDragSeq] = useState<number | null>(null);
+  const [dropTarget, setDropTarget] = useState<{ seq: number; pos: "before" | "after" } | null>(null);
+
+  const clearCancelArm = useCallback(() => {
+    if (cancelArmTimerRef.current) {
+      clearTimeout(cancelArmTimerRef.current);
+      cancelArmTimerRef.current = null;
+    }
+    setCancelArmed(false);
+  }, []);
 
   // Reset per-session transient composer state when switching sessions.
   useEffect(() => {
@@ -66,7 +93,19 @@ export const Composer: React.FC<ComposerProps> = ({
     setAtFiles([]);
     setAtIndex(0);
     setSlashIndex(0);
-  }, [sessionId]);
+    setSlashNavigated(false);
+    setSlashDismissed(false);
+    setHistoryIdx(null);
+    setDragSeq(null);
+    setDropTarget(null);
+    clearCancelArm();
+  }, [sessionId, clearCancelArm]);
+
+  useEffect(() => {
+    if (!live.busy) clearCancelArm();
+  }, [live.busy, clearCancelArm]);
+
+  useEffect(() => () => clearCancelArm(), [clearCancelArm]);
 
   // Auto-resize textarea height (1..10 lines)
   useEffect(() => {
@@ -77,12 +116,20 @@ export const Composer: React.FC<ComposerProps> = ({
   }, [draft.text]);
 
   // Slash command completion
-  const slashMatches = useMemo(() => {
+  const slashInfo = useMemo(() => {
     const t = draft.text;
-    if (!t.startsWith("/") || t.includes("\n")) return [];
-    const token = t.split(/\s+/)[0].toLowerCase();
-    return SLASH_COMMANDS.filter((c) => c.name.startsWith(token)).slice(0, 8);
-  }, [draft.text]);
+    if (slashDismissed || !t.startsWith("/") || t.includes("\n")) return null;
+    const firstSpace = t.indexOf(" ");
+    const hasSpace = firstSpace >= 0;
+    const token = (hasSpace ? t.slice(0, firstSpace) : t).toLowerCase();
+    const exact = SLASH_COMMANDS.find((c) => c.name === token) ?? null;
+    if (hasSpace && exact) {
+      return { token, hasSpace, exact, matches: [] as typeof SLASH_COMMANDS };
+    }
+    const matches = SLASH_COMMANDS.filter((c) => c.name.startsWith(token)).slice(0, 8);
+    return { token, hasSpace, exact, matches };
+  }, [draft.text, slashDismissed]);
+  const slashMatches = slashInfo?.matches ?? [];
 
   // `@file` workspace completion
   const atToken = useMemo(() => {
@@ -220,25 +267,124 @@ export const Composer: React.FC<ComposerProps> = ({
     }
   };
 
+  const sendBtwFromDraft = () => {
+    const text = draft.text.trim();
+    if (!text || isAcp) return;
+    pushComposerHistory(text);
+    setHistoryIdx(null);
+    clearDraft(sessionId);
+    onStartBtw(text);
+  };
+
+  const cancelTurn = useCallback(async () => {
+    clearCancelArm();
+    try {
+      await rpc.call("turn/cancel", { session_id: sessionId, turn_id: live.turnId });
+      pushToast("info", "已请求取消回合");
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : String(err));
+    }
+  }, [clearCancelArm, sessionId, live.turnId, pushToast]);
+
+  const handleEscapeToCancel = useCallback(() => {
+    if (!live.busy) return false;
+    if (cancelArmed) {
+      void cancelTurn();
+      return true;
+    }
+    setCancelArmed(true);
+    if (cancelArmTimerRef.current) clearTimeout(cancelArmTimerRef.current);
+    cancelArmTimerRef.current = setTimeout(() => {
+      cancelArmTimerRef.current = null;
+      setCancelArmed(false);
+    }, 1500);
+    return true;
+  }, [live.busy, cancelArmed, cancelTurn]);
+
+  // Allow double-Esc to cancel running turn even when textarea isn't focused (when no modal/popup/input active)
+  useEffect(() => {
+    if (!live.busy) return;
+    const onWindowKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (e.target === textareaRef.current) return;
+      if (useAppStore.getState().activeModal) return;
+      if (slashMatches.length > 0 || atFiles.length > 0) return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (
+        activeEl &&
+        activeEl !== document.body &&
+        (activeEl.tagName === "INPUT" ||
+          activeEl.tagName === "TEXTAREA" ||
+          activeEl.tagName === "SELECT" ||
+          activeEl.isContentEditable ||
+          Boolean(activeEl.closest(".cm-editor")))
+      ) {
+        return;
+      }
+      e.preventDefault();
+      handleEscapeToCancel();
+    };
+    window.addEventListener("keydown", onWindowKey);
+    return () => window.removeEventListener("keydown", onWindowKey);
+  }, [live.busy, slashMatches.length, atFiles.length, handleEscapeToCancel]);
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing) return;
+
+    if (e.key === "Escape") {
+      if (slashMatches.length > 0) {
+        e.preventDefault();
+        setSlashDismissed(true);
+        return;
+      }
+      if (atFiles.length > 0) {
+        e.preventDefault();
+        setAtFiles([]);
+        return;
+      }
+      if (live.busy) {
+        e.preventDefault();
+        handleEscapeToCancel();
+        return;
+      }
+    }
+
     if (slashMatches.length > 0) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
         setSlashIndex((i) => (i + 1) % slashMatches.length);
+        setSlashNavigated(true);
         return;
       }
       if (e.key === "ArrowUp") {
         e.preventDefault();
         setSlashIndex((i) => (i - 1 + slashMatches.length) % slashMatches.length);
+        setSlashNavigated(true);
         return;
       }
-      if (e.key === "Tab") {
-        e.preventDefault();
+      const completeHighlighted = () => {
         const picked = slashMatches[slashIndex] ?? slashMatches[0];
         if (picked) {
           setDraftText(sessionId, picked.needsArg ? `${picked.name} ` : picked.name);
+          setSlashIndex(0);
+          setSlashNavigated(false);
         }
+      };
+      if (e.key === "Tab") {
+        e.preventDefault();
+        completeHighlighted();
         return;
+      }
+      if (e.key === "Enter" && !e.shiftKey) {
+        const shouldComplete =
+          !slashInfo?.exact ||
+          slashNavigated ||
+          (Boolean(slashInfo.exact.needsArg) && !slashInfo.hasSpace);
+        if (shouldComplete) {
+          e.preventDefault();
+          completeHighlighted();
+          return;
+        }
       }
     }
 
@@ -265,24 +411,28 @@ export const Composer: React.FC<ComposerProps> = ({
       }
     }
 
-    // Input history recall (ArrowUp / ArrowDown when empty or browsing history)
+    // Input history recall: ArrowUp on line 1 (or empty), ArrowDown only when browsing history on last line
+    const el = textareaRef.current;
     if (
       e.key === "ArrowUp" &&
       !e.shiftKey &&
       composerHistory.length > 0 &&
-      (draft.text === "" || historyIdx !== null)
+      (draft.text === "" || historyIdx !== null) &&
+      (!el || draft.text === "" || isCursorOnFirstLine(el))
     ) {
-      const el = textareaRef.current;
-      if (!el || el.selectionStart === 0) {
-        e.preventDefault();
-        const nextIdx =
-          historyIdx === null ? composerHistory.length - 1 : Math.max(0, historyIdx - 1);
-        setHistoryIdx(nextIdx);
-        setDraftText(sessionId, composerHistory[nextIdx]);
-        return;
-      }
+      e.preventDefault();
+      const nextIdx =
+        historyIdx === null ? composerHistory.length - 1 : Math.max(0, historyIdx - 1);
+      setHistoryIdx(nextIdx);
+      setDraftText(sessionId, composerHistory[nextIdx]);
+      return;
     }
-    if (e.key === "ArrowDown" && !e.shiftKey && historyIdx !== null) {
+    if (
+      e.key === "ArrowDown" &&
+      !e.shiftKey &&
+      historyIdx !== null &&
+      (!el || isCursorOnLastLine(el))
+    ) {
       e.preventDefault();
       if (historyIdx >= composerHistory.length - 1) {
         setHistoryIdx(null);
@@ -295,7 +445,7 @@ export const Composer: React.FC<ComposerProps> = ({
       return;
     }
 
-    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+    if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       void sendAction("auto");
     }
@@ -315,7 +465,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
   const moveQueueItem = async (seq: number, before: number | null) => {
     try {
-      const res = await rpc.call("inbox/move", { session_id: sessionId, seq, before });
+      const res = await rpc.call("inbox/move", { session_id: sessionId, workspace, seq, before });
       setPendingQueue(sessionId, res.pending, res.paused);
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : String(err));
@@ -332,13 +482,50 @@ export const Composer: React.FC<ComposerProps> = ({
     }
   };
 
-  const cancelTurn = async () => {
+  const promoteQueueItem = async (item: InboxEntry, mode: "steer" | "redirect") => {
     try {
-      await rpc.call("turn/cancel", { session_id: sessionId, turn_id: live.turnId });
-      pushToast("info", "已请求取消回合");
+      await rpc.call(mode === "steer" ? "inbox/steer" : "inbox/redirect", {
+        session_id: sessionId,
+        text: item.text,
+        turn_id: live.turnId,
+        replaces: item.seq,
+        client_msg_id: newClientMsgId(),
+      });
+      const res = await rpc.call("session/pending", { session_id: sessionId });
+      setPendingQueue(sessionId, res.pending, res.paused);
+      pushToast("ok", mode === "steer" ? `已将 #${item.seq} 提升为引导` : `已将 #${item.seq} 提升为改道`);
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : String(err));
     }
+  };
+
+  const promoteQueueItemToBtw = async (item: InboxEntry) => {
+    onStartBtw(item.text);
+    if (!item.from) {
+      try {
+        await rpc.call("inbox/dismiss", { session_id: sessionId, seq: item.seq });
+        const res = await rpc.call("session/pending", { session_id: sessionId });
+        setPendingQueue(sessionId, res.pending, res.paused);
+      } catch (err) {
+        pushToast("error", err instanceof Error ? err.message : String(err));
+      }
+    }
+    pushToast("ok", `已将 #${item.seq} 转为旁白提问`);
+  };
+
+  const handleQueueDrop = (targetIdx: number, pos: "before" | "after") => {
+    const dragged = dragSeq;
+    setDragSeq(null);
+    setDropTarget(null);
+    if (dragged === null) return;
+    const list = live.pending;
+    const fromIdx = list.findIndex((x) => x.seq === dragged);
+    if (fromIdx < 0) return;
+    const insertIdx = pos === "before" ? targetIdx : targetIdx + 1;
+    if (insertIdx === fromIdx || insertIdx === fromIdx + 1) return;
+    const beforeSeq = insertIdx < list.length ? list[insertIdx].seq : null;
+    if (beforeSeq === dragged) return;
+    void moveQueueItem(dragged, beforeSeq);
   };
 
   return (
@@ -378,75 +565,171 @@ export const Composer: React.FC<ComposerProps> = ({
               </button>
             </div>
             <div className="space-y-1">
-              {live.pending.map((item, idx) => (
-                <div
-                  key={item.seq}
-                  className="flex items-center gap-2 rounded px-2 py-1"
-                  style={{ background: "var(--bg-elevated)" }}
-                >
-                  <span className="mono tabular shrink-0" style={{ color: "var(--text-muted)" }}>
-                    #{item.seq}
-                  </span>
-                  <span
-                    className="shrink-0 rounded px-1 text-[10px]"
+              {live.pending.map((item, idx) => {
+                const isDragging = dragSeq === item.seq;
+                const dropBefore = dropTarget?.seq === item.seq && dropTarget.pos === "before";
+                const dropAfter = dropTarget?.seq === item.seq && dropTarget.pos === "after";
+                return (
+                  <div
+                    key={item.seq}
+                    draggable
+                    onDragStart={(e) => {
+                      setDragSeq(item.seq);
+                      e.dataTransfer.effectAllowed = "move";
+                      e.dataTransfer.setData("application/x-praxis-queue-seq", String(item.seq));
+                    }}
+                    onDragOver={(e) => {
+                      if (dragSeq === null) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const pos = e.clientY - rect.top < rect.height / 2 ? "before" : "after";
+                      setDropTarget((cur) =>
+                        cur?.seq === item.seq && cur.pos === pos ? cur : { seq: item.seq, pos },
+                      );
+                    }}
+                    onDragLeave={() => {
+                      setDropTarget((cur) => (cur?.seq === item.seq ? null : cur));
+                    }}
+                    onDrop={(e) => {
+                      if (dragSeq === null) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const pos = e.clientY - rect.top < rect.height / 2 ? "before" : "after";
+                      handleQueueDrop(idx, pos);
+                    }}
+                    onDragEnd={() => {
+                      setDragSeq(null);
+                      setDropTarget(null);
+                    }}
+                    className="relative flex items-center gap-1.5 rounded px-2 py-1"
                     style={{
-                      background: "var(--bg-surface)",
-                      color: item.kind === "steer" ? "var(--warn)" : "var(--text-secondary)",
+                      background: "var(--bg-elevated)",
+                      opacity: isDragging ? 0.5 : 1,
+                      boxShadow: dropBefore
+                        ? "inset 0 2px 0 0 var(--accent)"
+                        : dropAfter
+                          ? "inset 0 -2px 0 0 var(--accent)"
+                          : undefined,
                     }}
                   >
-                    {item.kind}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditingQueueSeq(item.seq);
-                      setDraftText(sessionId, item.text);
-                    }}
-                    className="min-w-0 flex-1 truncate text-left hover:underline"
-                    title="点击载入输入框编辑"
-                  >
-                    {item.text}
-                  </button>
-                  <div className="flex shrink-0 items-center gap-0.5">
-                    {idx > 0 && (
+                    <span
+                      className="shrink-0 cursor-grab opacity-50 hover:opacity-100"
+                      style={{ color: "var(--text-muted)" }}
+                      title="拖拽排序"
+                    >
+                      <GripVertical size={12} />
+                    </span>
+                    <span className="mono tabular shrink-0" style={{ color: "var(--text-muted)" }}>
+                      #{item.seq}
+                    </span>
+                    <span
+                      className="shrink-0 rounded px-1 text-[10px]"
+                      style={{
+                        background: "var(--bg-surface)",
+                        color: item.kind === "steer" ? "var(--warn)" : "var(--text-secondary)",
+                      }}
+                    >
+                      {item.kind}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingQueueSeq(item.seq);
+                        setDraftText(sessionId, item.text);
+                        textareaRef.current?.focus();
+                      }}
+                      className="min-w-0 flex-1 truncate text-left hover:underline"
+                      title="点击载入输入框编辑"
+                    >
+                      {item.text}
+                    </button>
+                    <div className="flex shrink-0 items-center gap-0.5">
+                      {!isAcp && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void promoteQueueItem(item, "steer")}
+                            className="rounded px-1 py-0.5 text-[10px] font-medium hover:bg-[var(--bg-hover)]"
+                            style={{ color: "var(--warn)" }}
+                            title="提升为引导 (Steer)：下一步注入而不中断当前工具"
+                          >
+                            引导
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void promoteQueueItem(item, "redirect")}
+                            className="rounded px-1 py-0.5 text-[10px] font-medium hover:bg-[var(--bg-hover)]"
+                            style={{ color: "var(--accent)" }}
+                            title="提升为改道 (Redirect)：立即打断当前回合并执行此消息"
+                          >
+                            改道
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void promoteQueueItemToBtw(item)}
+                            className="rounded px-1 py-0.5 text-[10px] font-medium hover:bg-[var(--bg-hover)]"
+                            style={{ color: "var(--signal)" }}
+                            title="转为旁白 (BTW)：在旁路抽屉中提问并从队列移除"
+                          >
+                            旁白
+                          </button>
+                        </>
+                      )}
                       <button
                         type="button"
-                        onClick={() => void moveQueueItem(item.seq, live.pending[idx - 1].seq)}
+                        onClick={() => {
+                          setEditingQueueSeq(item.seq);
+                          setDraftText(sessionId, item.text);
+                          textareaRef.current?.focus();
+                        }}
                         className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
-                        title="上移"
+                        style={{ color: "var(--text-muted)" }}
+                        title="编辑"
                       >
-                        <ArrowUp size={12} />
+                        <Pencil size={11} />
                       </button>
-                    )}
-                    {idx < live.pending.length - 1 && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void moveQueueItem(
-                            item.seq,
-                            idx + 2 < live.pending.length ? live.pending[idx + 2].seq : null,
-                          )
-                        }
-                        className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
-                        title="下移"
-                      >
-                        <ArrowDown size={12} />
-                      </button>
-                    )}
-                    {!item.from && (
-                      <button
-                        type="button"
-                        onClick={() => void dismissQueueItem(item.seq)}
-                        className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
-                        style={{ color: "var(--danger)" }}
-                        title="移除"
-                      >
-                        <Trash2 size={12} />
-                      </button>
-                    )}
+                      {idx > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => void moveQueueItem(item.seq, live.pending[idx - 1].seq)}
+                          className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
+                          title="上移"
+                        >
+                          <ArrowUp size={12} />
+                        </button>
+                      )}
+                      {idx < live.pending.length - 1 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void moveQueueItem(
+                              item.seq,
+                              idx + 2 < live.pending.length ? live.pending[idx + 2].seq : null,
+                            )
+                          }
+                          className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
+                          title="下移"
+                        >
+                          <ArrowDown size={12} />
+                        </button>
+                      )}
+                      {!item.from && (
+                        <button
+                          type="button"
+                          onClick={() => void dismissQueueItem(item.seq)}
+                          className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
+                          style={{ color: "var(--danger)" }}
+                          title="删除"
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      )}
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         )}
@@ -572,7 +855,10 @@ export const Composer: React.FC<ComposerProps> = ({
             value={draft.text}
             onChange={(e) => {
               setDraftText(sessionId, e.target.value);
+              setHistoryIdx(null);
               setSlashIndex(0);
+              setSlashNavigated(false);
+              setSlashDismissed(false);
             }}
             onKeyDown={handleKeyDown}
             onPaste={(e) => {
@@ -592,7 +878,7 @@ export const Composer: React.FC<ComposerProps> = ({
             }}
             placeholder={
               live.busy
-                ? "回合运行中 — Enter 排队，或使用下方「插话」「改向」/ /命令..."
+                ? "回合运行中 — Enter 排队，或点击下方「引导」「改道」「旁白」· 双击 Esc 取消..."
                 : "输入消息、/命令、@文件，或 !sh / !py 直接执行..."
             }
             className="w-full resize-none bg-transparent px-1.5 py-1 text-sm leading-relaxed focus:outline-none"
@@ -670,39 +956,61 @@ export const Composer: React.FC<ComposerProps> = ({
               </span>
             </div>
 
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               {live.busy && (
                 <>
                   <button
                     type="button"
                     onClick={() => void cancelTurn()}
                     className="inline-flex h-7 items-center gap-1 rounded-md border px-2.5 text-xs font-medium hover:bg-[var(--danger-soft)]"
-                    style={{ borderColor: "var(--danger)", color: "var(--danger)" }}
+                    style={{
+                      borderColor: "var(--danger)",
+                      color: "var(--danger)",
+                      background: cancelArmed ? "var(--danger-soft)" : "transparent",
+                    }}
+                    title="取消当前运行中的回合（或连按两次 Esc）"
                   >
                     <Square size={11} />
-                    <span>取消</span>
+                    <span>{cancelArmed ? "再按 Esc 取消当前回合" : "取消"}</span>
                   </button>
+                  {!isAcp && (
+                    <button
+                      type="button"
+                      disabled={submitting || !draft.text.trim()}
+                      onClick={sendBtwFromDraft}
+                      title="旁白 (BTW)：不影响主回合，发起旁路快问"
+                      className="inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                      style={{ borderColor: "var(--border-default)", color: "var(--signal)" }}
+                    >
+                      <MessageSquarePlus size={12} />
+                      <span>旁白</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     disabled={submitting || isAcp || (!draft.text.trim() && draft.images.length === 0)}
                     onClick={() => void sendAction("steer")}
-                    title={isAcp ? "ACP 会话不支持 steer，请使用排队或改向" : "不中断回合补充指示"}
-                    className="inline-flex h-7 items-center gap-1 rounded-md border px-2.5 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                    title={
+                      isAcp
+                        ? "ACP 会话不支持引导 (Steer)，请使用排队或改道"
+                        : "引导 (Steer)：在下一步注入指令，不中断当前工具执行"
+                    }
+                    className="inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40"
                     style={{ borderColor: "var(--border-default)", color: "var(--warn)" }}
                   >
                     <CornerDownLeft size={12} />
-                    <span>插话</span>
+                    <span>引导</span>
                   </button>
                   <button
                     type="button"
                     disabled={submitting || (!draft.text.trim() && draft.images.length === 0)}
                     onClick={() => void sendAction("redirect")}
-                    title="中止当前方向并立刻执行新要求"
-                    className="inline-flex h-7 items-center gap-1 rounded-md border px-2.5 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                    title="改道 (Redirect)：立即打断当前回合并转向新目标"
+                    className="inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40"
                     style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
                   >
                     <FastForward size={12} />
-                    <span>改向</span>
+                    <span>改道</span>
                   </button>
                 </>
               )}

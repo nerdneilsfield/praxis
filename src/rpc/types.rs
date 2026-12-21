@@ -1204,6 +1204,8 @@ pub struct WorkspaceGitStatusResult {
     pub untracked: Vec<String>,
     pub branches: Vec<String>,
     pub commits: Vec<GitLogCommit>,
+    #[serde(default)]
+    pub stashes: Vec<String>,
 }
 
 /// Mutating Git operation requested through `workspace/gitAction`.
@@ -1242,6 +1244,12 @@ pub enum GitAction {
     },
     Discard {
         path: String,
+    },
+    Stash {
+        #[serde(default)]
+        pop: bool,
+        #[serde(default)]
+        message: Option<String>,
     },
 }
 

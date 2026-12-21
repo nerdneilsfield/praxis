@@ -210,6 +210,8 @@ export const BoardView: React.FC = () => {
   const [query, setQuery] = useState("");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [tagFilter, setTagFilter] = useState<string | null>(null);
+  const [editingTagsId, setEditingTagsId] = useState<string | null>(null);
+  const [editingTagsText, setEditingTagsText] = useState("");
 
   const { data } = useQuery({
     queryKey: ["sessions"],
@@ -421,16 +423,44 @@ export const BoardView: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => {
-                      const raw = window.prompt("设置会话标签（逗号分隔）", tags.join(", "));
-                      if (raw !== null) {
-                        setSessionTagsFor(s.session_id, raw.split(","));
+                      if (editingTagsId === s.session_id) {
+                        setEditingTagsId(null);
+                      } else {
+                        setEditingTagsId(s.session_id);
+                        setEditingTagsText(tags.join(", "));
                       }
                     }}
-                    className="rounded p-1 opacity-0 hover:bg-[var(--bg-elevated)] group-hover:opacity-100"
+                    className="rounded p-1 opacity-0 hover:bg-[var(--bg-elevated)] group-hover:opacity-100 [@media(hover:none)]:opacity-100"
                     title="编辑标签"
                   >
                     <Tag size={11} />
                   </button>
+                  {editingTagsId === s.session_id && (
+                    <input
+                      autoFocus
+                      value={editingTagsText}
+                      onChange={(e) => setEditingTagsText(e.target.value)}
+                      onBlur={() => {
+                        setSessionTagsFor(s.session_id, editingTagsText.split(","));
+                        setEditingTagsId(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                          setSessionTagsFor(s.session_id, editingTagsText.split(","));
+                          setEditingTagsId(null);
+                        } else if (e.key === "Escape") {
+                          setEditingTagsId(null);
+                        }
+                      }}
+                      placeholder="逗号分隔标签"
+                      className="w-28 rounded border px-1.5 py-0.5 text-[11px] outline-none"
+                      style={{
+                        borderColor: "var(--accent)",
+                        background: "var(--bg-canvas)",
+                        color: "var(--text-primary)",
+                      }}
+                    />
+                  )}
                   {waiting && (
                     <button
                       type="button"

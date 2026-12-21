@@ -335,6 +335,39 @@ textarea:focus-visible,
   animation: praxis-fade-in var(--dur-short) var(--ease-out);
 }
 
+/* Density-aware layout spacing wired to [data-density] CSS tokens */
+.praxis-timeline-scroll {
+  padding-top: calc(var(--density-gap) * 1.2);
+  padding-bottom: calc(var(--density-gap) * 1.2);
+}
+.praxis-timeline-row {
+  padding-bottom: var(--density-gap);
+}
+.praxis-timeline-card {
+  padding-top: var(--density-pad-y);
+  padding-bottom: var(--density-pad-y);
+}
+.praxis-timeline-exec {
+  margin-top: calc(var(--density-gap) * 0.35);
+  margin-bottom: calc(var(--density-gap) * 0.35);
+}
+.praxis-sidebar-shell aside .group.rounded-md {
+  padding-top: calc(var(--density-pad-y) * 0.72);
+  padding-bottom: calc(var(--density-pad-y) * 0.72);
+}
+.praxis-sidebar-shell aside .mb-3 {
+  margin-bottom: calc(var(--density-gap) * 1.1);
+}
+.praxis-right-drawer-body > div > .space-y-3 > :not(:first-child),
+.praxis-right-drawer-body > .space-y-3 > :not(:first-child),
+.praxis-panel-stack > :not(:first-child) {
+  margin-top: var(--density-gap);
+}
+.praxis-panel-pad {
+  padding-top: var(--density-pad-y);
+  padding-bottom: var(--density-pad-y);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

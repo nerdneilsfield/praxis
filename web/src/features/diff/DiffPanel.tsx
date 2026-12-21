@@ -1,6 +1,8 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  Archive,
+  ArchiveRestore,
   ArrowDownToLine,
   ArrowUpFromLine,
   ExternalLink,
@@ -15,11 +17,54 @@ import {
   RefreshCw,
   RotateCcw,
   Sparkles,
+  X,
 } from "lucide-react";
 import { rpc, newClientMsgId } from "../../rpc/client";
 import type { DiffScope, WorkspaceGitActionParams1 } from "../../rpc/types.generated";
 import { useAppStore } from "../../stores/app";
 import { DiffViewer } from "../../components/DiffViewer";
+
+interface TurnDiffFile {
+  path: string;
+  kind?: string;
+  added?: number;
+  removed?: number;
+  binary?: boolean;
+  diff?: string | null;
+  truncated?: boolean;
+}
+
+interface TurnDiffResult {
+  turns?: string[];
+  complete?: boolean;
+  missing?: string[];
+  files?: TurnDiffFile[];
+}
+
+function decodeBase64Utf8(b64: string): { text: string; binary: boolean } {
+  try {
+    const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return { text, binary: false };
+  } catch {
+    return { text: "", binary: true };
+  }
+}
+
+function buildAddedUnifiedDiff(path: string, text: string): string {
+  const rawLines = text.split("\n");
+  const lines =
+    rawLines.length > 0 && rawLines[rawLines.length - 1] === ""
+      ? rawLines.slice(0, -1)
+      : rawLines;
+  const header = [
+    `diff --git a/${path} b/${path}`,
+    "--- /dev/null",
+    `+++ b/${path}`,
+    `@@ -0,0 +1,${lines.length} @@`,
+  ];
+  return [...header, ...lines.map((l) => `+${l}`)].join("\n");
+}
 
 export const DiffPanel: React.FC<{
   workspace: string;
@@ -36,14 +81,22 @@ export const DiffPanel: React.FC<{
   const [scope, setScope] = useState<DiffScope>("head");
   const [commitRev, setCommitRev] = useState("");
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const [untrackedPreviewPath, setUntrackedPreviewPath] = useState<string | null>(null);
   const [fromTurn, setFromTurn] = useState("");
   const [toTurn, setToTurn] = useState("");
+  const [manualTurnInput, setManualTurnInput] = useState(false);
+  const [selectedTurnFile, setSelectedTurnFile] = useState<string | null>(null);
 
   // Git action UI state
   const [commitMsg, setCommitMsg] = useState("");
+  const [commitAmend, setCommitAmend] = useState(false);
+  const [pullRebase, setPullRebase] = useState(false);
   const [gitBusy, setGitBusy] = useState<string | null>(null);
   const [creatingBranch, setCreatingBranch] = useState(false);
   const [newBranchName, setNewBranchName] = useState("");
+  const [confirmDiscardPath, setConfirmDiscardPath] = useState<string | null>(null);
+
+  const liveEvents = useAppStore((s) => (sessionId ? s.sessions[sessionId]?.events : undefined));
 
   const { data: gitStatus, refetch: refetchStatus, isFetching: statusFetching } = useQuery({
     queryKey: ["workspace-git-status", workspace],
@@ -73,7 +126,9 @@ export const DiffPanel: React.FC<{
 
   useEffect(() => {
     setSelectedPath(null);
-  }, [workspace, scope, commitRev]);
+    setUntrackedPreviewPath(null);
+    setConfirmDiscardPath(null);
+  }, [workspace]);
 
   const { data: fileDiffRes, refetch: refetchPatch } = useQuery({
     queryKey: ["workspace-diff-file", workspace, scope, commitRev, activePath],
@@ -84,10 +139,75 @@ export const DiffPanel: React.FC<{
         revision: scope === "commit" && commitRev.trim() ? commitRev.trim() : undefined,
         path: activePath ?? undefined,
       }),
-    enabled: mode === "git" && Boolean(workspace) && Boolean(activePath),
+    enabled: mode === "git" && Boolean(workspace) && Boolean(activePath) && !untrackedPreviewPath,
   });
 
-  const { data: turnDiffRes, isFetching: turnFetching, refetch: refetchTurn } = useQuery({
+  const { data: untrackedFileRes, isFetching: untrackedFetching } = useQuery({
+    queryKey: ["workspace-untracked-preview", workspace, untrackedPreviewPath],
+    queryFn: () =>
+      rpc.call("workspace/fileRead", {
+        workspace,
+        path: untrackedPreviewPath!,
+      }),
+    enabled: mode === "git" && Boolean(workspace) && Boolean(untrackedPreviewPath),
+  });
+
+  const untrackedPreview = useMemo(() => {
+    if (!untrackedPreviewPath || !untrackedFileRes?.bytes_base64) return null;
+    const decoded = decodeBase64Utf8(untrackedFileRes.bytes_base64);
+    if (decoded.binary) return { binary: true, diff: "" };
+    return { binary: false, diff: buildAddedUnifiedDiff(untrackedPreviewPath, decoded.text) };
+  }, [untrackedPreviewPath, untrackedFileRes]);
+
+  const { data: turnOutlineData } = useQuery({
+    queryKey: ["outline", sessionId],
+    queryFn: () =>
+      rpc.call("session/historyPage", {
+        session_id: sessionId!,
+        outline: true,
+        limit: 200,
+      }),
+    enabled: mode === "turn" && Boolean(sessionId),
+  });
+
+  const availableTurns = useMemo(() => {
+    const map = new Map<string, { turn_id: string; seq: number; label: string }>();
+    for (const ev of turnOutlineData?.events ?? []) {
+      if (!ev.turn_id || ev.turn_id.startsWith("compact-")) continue;
+      const p = (ev.payload ?? {}) as Record<string, unknown>;
+      const snippet = String(p.text ?? "").replace(/\s+/g, " ").trim().slice(0, 48);
+      map.set(ev.turn_id, {
+        turn_id: ev.turn_id,
+        seq: ev.seq,
+        label: `#${ev.seq} ${ev.turn_id.slice(0, 8)}${snippet ? ` · ${snippet}` : ""}`,
+      });
+    }
+    for (const ev of liveEvents ?? []) {
+      if (!ev.turn_id || ev.turn_id.startsWith("compact-") || map.has(ev.turn_id)) continue;
+      if (ev.kind === "turn_finished" || ev.kind === "workspace_changed" || ev.kind === "user_message") {
+        const p = (ev.payload ?? {}) as Record<string, unknown>;
+        const snippet = String(p.text ?? p.content ?? "").replace(/\s+/g, " ").trim().slice(0, 48);
+        map.set(ev.turn_id, {
+          turn_id: ev.turn_id,
+          seq: ev.seq,
+          label: `#${ev.seq} ${ev.turn_id.slice(0, 8)}${snippet ? ` · ${snippet}` : ""}`,
+        });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.seq - b.seq);
+  }, [turnOutlineData, liveEvents]);
+
+  useEffect(() => {
+    if (mode === "turn" && !fromTurn && availableTurns.length > 0) {
+      setFromTurn(availableTurns[availableTurns.length - 1].turn_id);
+    }
+  }, [mode, fromTurn, availableTurns]);
+
+  useEffect(() => {
+    setSelectedTurnFile(null);
+  }, [fromTurn, toTurn, sessionId]);
+
+  const { data: turnDiffRaw, isFetching: turnFetching, refetch: refetchTurn } = useQuery({
     queryKey: ["session-diff", sessionId, fromTurn, toTurn],
     queryFn: () =>
       rpc.call("session/diff", {
@@ -99,10 +219,29 @@ export const DiffPanel: React.FC<{
     enabled: mode === "turn" && Boolean(sessionId) && Boolean(fromTurn.trim()),
   });
 
+  const turnDiff = (turnDiffRaw ?? null) as TurnDiffResult | null;
+  const turnFiles = turnDiff?.files ?? [];
+
+  const renderedTurnDiff = useMemo(() => {
+    if (turnFiles.length === 0) return "";
+    const targetFiles = selectedTurnFile
+      ? turnFiles.filter((f) => f.path === selectedTurnFile)
+      : turnFiles;
+    return targetFiles
+      .map((f) => {
+        if (typeof f.diff === "string" && f.diff.length > 0) return f.diff;
+        if (f.binary) return `diff --git a/${f.path} b/${f.path}\n--- Binary file (${f.kind ?? "changed"})`;
+        if (f.truncated) return `diff --git a/${f.path} b/${f.path}\n--- Diff truncated (+${f.added ?? 0} -${f.removed ?? 0})`;
+        return `diff --git a/${f.path} b/${f.path}\n--- (${f.kind ?? "changed"})`;
+      })
+      .join("\n");
+  }, [turnFiles, selectedTurnFile]);
+
   const refreshAll = () => {
     void refetchStatus();
     void refetch();
-    if (activePath) void refetchPatch();
+    if (activePath && !untrackedPreviewPath) void refetchPatch();
+    if (mode === "turn" && fromTurn.trim()) void refetchTurn();
     void queryClient.invalidateQueries({ queryKey: ["workspace-git", workspace] });
   };
 
@@ -127,9 +266,14 @@ export const DiffPanel: React.FC<{
       pushToast("warn", "请输入提交信息 (Commit message)");
       return;
     }
-    const ok = await runGit("提交 Commit", { action: "commit", message: msg, amend: false });
+    const ok = await runGit(commitAmend ? "修正提交 Amend" : "提交 Commit", {
+      action: "commit",
+      message: msg,
+      amend: commitAmend,
+    });
     if (ok) {
       setCommitMsg("");
+      setCommitAmend(false);
       if (alsoPush) {
         await runGit("推送 Push", {
           action: "push",
@@ -221,21 +365,36 @@ export const DiffPanel: React.FC<{
                 </span>
               )}
 
-              <button
-                type="button"
-                disabled={Boolean(gitBusy)}
-                onClick={() => void runGit("拉取 Pull", { action: "pull", rebase: false })}
-                className="inline-flex items-center gap-1 rounded border px-2 py-0.5 hover:bg-[var(--bg-hover)] disabled:opacity-40"
-                style={{ borderColor: "var(--border-default)" }}
-                title="执行 git pull --ff-only"
-              >
-                {gitBusy === "拉取 Pull" ? (
-                  <Loader2 size={11} className="animate-spin" />
-                ) : (
-                  <ArrowDownToLine size={11} />
-                )}
-                <span>Pull</span>
-              </button>
+              <div className="inline-flex items-center overflow-hidden rounded border" style={{ borderColor: "var(--border-default)" }}>
+                <button
+                  type="button"
+                  disabled={Boolean(gitBusy)}
+                  onClick={() => void runGit("拉取 Pull", { action: "pull", rebase: pullRebase })}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                  title={pullRebase ? "执行 git pull --rebase" : "执行 git pull --ff-only"}
+                >
+                  {gitBusy === "拉取 Pull" ? (
+                    <Loader2 size={11} className="animate-spin" />
+                  ) : (
+                    <ArrowDownToLine size={11} />
+                  )}
+                  <span>Pull</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(gitBusy)}
+                  onClick={() => setPullRebase((v) => !v)}
+                  className="border-l px-1.5 py-0.5 text-[10px] hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                  style={{
+                    borderColor: "var(--border-subtle)",
+                    background: pullRebase ? "var(--accent-soft)" : "transparent",
+                    color: pullRebase ? "var(--accent)" : "var(--text-muted)",
+                  }}
+                  title="切换拉取策略：开启使用 --rebase，关闭使用 --ff-only"
+                >
+                  rebase
+                </button>
+              </div>
 
               <button
                 type="button"
@@ -260,6 +419,40 @@ export const DiffPanel: React.FC<{
                   <ArrowUpFromLine size={11} />
                 )}
                 <span>Push</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={Boolean(gitBusy)}
+                onClick={() =>
+                  void runGit("暂存工作区 Stash", {
+                    action: "stash",
+                    pop: false,
+                  } as unknown as WorkspaceGitActionParams1)
+                }
+                className="inline-flex items-center gap-1 rounded border px-2 py-0.5 hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
+                title="暂存当前未提交改动 (git stash)"
+              >
+                <Archive size={11} />
+                <span>Stash</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={Boolean(gitBusy)}
+                onClick={() =>
+                  void runGit("恢复暂存 Pop Stash", {
+                    action: "stash",
+                    pop: true,
+                  } as unknown as WorkspaceGitActionParams1)
+                }
+                className="inline-flex items-center gap-1 rounded border px-2 py-0.5 hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
+                title="恢复最近一次暂存 (git stash pop)"
+              >
+                <ArchiveRestore size={11} />
+                <span>Pop</span>
               </button>
             </>
           ) : (
@@ -336,7 +529,7 @@ export const DiffPanel: React.FC<{
             value={newBranchName}
             onChange={(e) => setNewBranchName(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && newBranchName.trim()) {
+              if (e.key === "Enter" && !e.nativeEvent.isComposing && newBranchName.trim()) {
                 void runGit(`创建分支 ${newBranchName.trim()}`, {
                   action: "checkout",
                   branch: newBranchName.trim(),
@@ -406,18 +599,28 @@ export const DiffPanel: React.FC<{
                 <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
-                    disabled={Boolean(gitBusy) || !commitMsg.trim() || staged.length === 0}
+                    disabled={
+                      Boolean(gitBusy) || !commitMsg.trim() || (!commitAmend && staged.length === 0)
+                    }
                     onClick={() => void handleCommit(false)}
                     className="inline-flex items-center gap-1 rounded px-2.5 py-1 font-medium disabled:opacity-40"
                     style={{ background: "var(--accent)", color: "var(--text-inverse)" }}
-                    title={staged.length === 0 ? "请先暂存至少一个文件" : "提交已暂存更改"}
+                    title={
+                      !commitAmend && staged.length === 0
+                        ? "请先暂存至少一个文件或勾选 Amend"
+                        : commitAmend
+                          ? "修正最近一次提交 (git commit --amend)"
+                          : "提交已暂存更改"
+                    }
                   >
                     <GitCommitHorizontal size={12} />
-                    <span>Commit ({staged.length})</span>
+                    <span>{commitAmend ? "Amend" : `Commit (${staged.length})`}</span>
                   </button>
                   <button
                     type="button"
-                    disabled={Boolean(gitBusy) || !commitMsg.trim() || staged.length === 0}
+                    disabled={
+                      Boolean(gitBusy) || !commitMsg.trim() || (!commitAmend && staged.length === 0)
+                    }
                     onClick={() => void handleCommit(true)}
                     className="inline-flex items-center gap-1 rounded border px-2 py-1 hover:bg-[var(--bg-hover)] disabled:opacity-40"
                     style={{ borderColor: "var(--signal)", color: "var(--signal)" }}
@@ -425,6 +628,18 @@ export const DiffPanel: React.FC<{
                     <ArrowUpFromLine size={11} />
                     <span>Commit & Push</span>
                   </button>
+                  <label
+                    className="inline-flex cursor-pointer select-none items-center gap-1 text-[11px]"
+                    style={{ color: commitAmend ? "var(--accent)" : "var(--text-secondary)" }}
+                    title="修正最近一次提交 (--amend)"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={commitAmend}
+                      onChange={(e) => setCommitAmend(e.target.checked)}
+                    />
+                    <span>Amend</span>
+                  </label>
                   {sessionId && (
                     <button
                       type="button"
@@ -473,6 +688,7 @@ export const DiffPanel: React.FC<{
                     <button
                       type="button"
                       onClick={() => {
+                        setUntrackedPreviewPath(null);
                         setScope("staged");
                         setSelectedPath(entry.path);
                       }}
@@ -534,6 +750,7 @@ export const DiffPanel: React.FC<{
                     <button
                       type="button"
                       onClick={() => {
+                        setUntrackedPreviewPath(null);
                         setScope("unstaged");
                         setSelectedPath(entry.path);
                       }}
@@ -556,39 +773,73 @@ export const DiffPanel: React.FC<{
                     >
                       <Plus size={11} />
                     </button>
-                    <button
-                      type="button"
-                      disabled={Boolean(gitBusy)}
-                      onClick={() => {
-                        if (window.confirm(`确定放弃 ${entry.path} 的未暂存修改？此操作不可撤销。`)) {
-                          void runGit(`放弃改动 ${entry.path}`, {
-                            action: "discard",
-                            path: entry.path,
-                          });
-                        }
-                      }}
-                      className="rounded p-0.5 hover:bg-[var(--danger-soft)]"
-                      style={{ color: "var(--danger)" }}
-                      title="放弃未暂存更改 (git checkout --)"
-                    >
-                      <RotateCcw size={11} />
-                    </button>
+                    {confirmDiscardPath === entry.path ? (
+                      <span className="inline-flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={Boolean(gitBusy)}
+                          onClick={() => {
+                            setConfirmDiscardPath(null);
+                            void runGit(`放弃改动 ${entry.path}`, {
+                              action: "discard",
+                              path: entry.path,
+                            });
+                          }}
+                          className="rounded px-1.5 py-0.5 text-[10px] font-medium"
+                          style={{ background: "var(--danger)", color: "var(--text-inverse)" }}
+                        >
+                          确认丢弃?
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDiscardPath(null)}
+                          className="rounded px-1 py-0.5 text-[10px] hover:bg-[var(--bg-elevated)]"
+                          style={{ color: "var(--text-muted)" }}
+                        >
+                          取消
+                        </button>
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={Boolean(gitBusy)}
+                        onClick={() => setConfirmDiscardPath(entry.path)}
+                        className="rounded p-0.5 hover:bg-[var(--danger-soft)]"
+                        style={{ color: "var(--danger)" }}
+                        title="放弃未暂存更改 (git checkout --)"
+                      >
+                        <RotateCcw size={11} />
+                      </button>
+                    )}
                   </div>
                 ))}
                 {untracked.map((path) => (
                   <div
                     key={`untracked-${path}`}
                     className="group flex items-center gap-1.5 rounded px-1.5 py-1 hover:bg-[var(--bg-hover)]"
+                    style={{
+                      background:
+                        untrackedPreviewPath === path ? "var(--bg-active)" : "transparent",
+                    }}
                   >
                     <span className="mono w-3 text-center font-semibold" style={{ color: "var(--accent)" }}>
                       ?
                     </span>
                     <button
                       type="button"
-                      onClick={() => openWorkspaceFile({ workspace, path, mode: "source" })}
+                      onClick={() => setUntrackedPreviewPath(path)}
                       className="mono min-w-0 flex-1 truncate text-left text-[11px]"
+                      title="点击在右侧预览此未跟踪文件内容"
                     >
                       {path}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openWorkspaceFile({ workspace, path, mode: "source" })}
+                      className="rounded p-0.5 opacity-70 hover:bg-[var(--bg-elevated)] hover:opacity-100"
+                      title="在文件工作台打开"
+                    >
+                      <ExternalLink size={10} />
                     </button>
                     <button
                       type="button"
@@ -620,6 +871,8 @@ export const DiffPanel: React.FC<{
                       key={c.hash}
                       type="button"
                       onClick={() => {
+                        setUntrackedPreviewPath(null);
+                        setSelectedPath(null);
                         setScope("commit");
                         setCommitRev(c.hash);
                       }}
@@ -656,12 +909,15 @@ export const DiffPanel: React.FC<{
                 <button
                   key={id}
                   type="button"
-                  onClick={() => setScope(id)}
+                  onClick={() => {
+                    setUntrackedPreviewPath(null);
+                    setScope(id);
+                  }}
                   className="rounded border px-2 py-0.5"
                   style={{
-                    borderColor: scope === id ? "var(--accent)" : "var(--border-subtle)",
-                    background: scope === id ? "var(--accent-soft)" : "transparent",
-                    color: scope === id ? "var(--accent)" : "var(--text-secondary)",
+                    borderColor: !untrackedPreviewPath && scope === id ? "var(--accent)" : "var(--border-subtle)",
+                    background: !untrackedPreviewPath && scope === id ? "var(--accent-soft)" : "transparent",
+                    color: !untrackedPreviewPath && scope === id ? "var(--accent)" : "var(--text-secondary)",
                   }}
                 >
                   {label}
@@ -670,7 +926,10 @@ export const DiffPanel: React.FC<{
               {scope === "commit" && (
                 <input
                   value={commitRev}
-                  onChange={(e) => setCommitRev(e.target.value)}
+                  onChange={(e) => {
+                    setUntrackedPreviewPath(null);
+                    setCommitRev(e.target.value);
+                  }}
                   placeholder="commit SHA 或 HEAD~1..."
                   className="mono flex-1 rounded border px-2 py-0.5 text-xs"
                   style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
@@ -678,7 +937,92 @@ export const DiffPanel: React.FC<{
               )}
             </div>
 
-            {files.length === 0 ? (
+            {untrackedPreviewPath ? (
+              <>
+                <div
+                  className="flex flex-wrap items-center justify-between gap-2 rounded border px-2.5 py-1.5 text-[11px]"
+                  style={{ borderColor: "var(--accent)", background: "var(--accent-soft)" }}
+                >
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className="mono font-semibold" style={{ color: "var(--accent)" }}>
+                      ? 未跟踪新文件
+                    </span>
+                    <span className="mono truncate font-medium">{untrackedPreviewPath}</span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={Boolean(gitBusy)}
+                      onClick={() => {
+                        const target = untrackedPreviewPath;
+                        void runGit(`暂存 ${target}`, {
+                          action: "stage",
+                          paths: [target],
+                          all: false,
+                        }).then((ok) => {
+                          if (ok) {
+                            setUntrackedPreviewPath(null);
+                            setScope("staged");
+                            setSelectedPath(target);
+                          }
+                        });
+                      }}
+                      className="inline-flex items-center gap-1 rounded border px-2 py-0.5 hover:bg-[var(--bg-hover)]"
+                      style={{ borderColor: "var(--border-default)", background: "var(--bg-surface)" }}
+                    >
+                      <Plus size={11} />
+                      <span>暂存</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        openWorkspaceFile({
+                          workspace,
+                          path: untrackedPreviewPath,
+                          mode: "source",
+                        })
+                      }
+                      className="inline-flex items-center gap-1 rounded border px-2 py-0.5 hover:bg-[var(--bg-hover)]"
+                      style={{ borderColor: "var(--border-default)", background: "var(--bg-surface)" }}
+                    >
+                      <ExternalLink size={11} />
+                      <span>打开文件工作台</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setUntrackedPreviewPath(null)}
+                      className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
+                      title="关闭预览"
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                </div>
+                <div className="min-h-0 flex-1 overflow-hidden">
+                  {untrackedFetching ? (
+                    <div className="p-4 text-center" style={{ color: "var(--text-muted)" }}>
+                      读取新文件内容中...
+                    </div>
+                  ) : untrackedPreview?.binary ? (
+                    <div className="p-6 text-center" style={{ color: "var(--text-muted)" }}>
+                      二进制文件，无法以文本 Diff 预览，请点击右上角「打开文件工作台」查看。
+                    </div>
+                  ) : untrackedPreview ? (
+                    <DiffViewer
+                      key={`untracked-${untrackedPreviewPath}`}
+                      diff={untrackedPreview.diff}
+                      title={untrackedPreviewPath}
+                      maxHeight="100%"
+                      defaultView="unified"
+                    />
+                  ) : (
+                    <div className="p-4 text-center" style={{ color: "var(--text-muted)" }}>
+                      无法读取文件内容。
+                    </div>
+                  )}
+                </div>
+              </>
+            ) : files.length === 0 ? (
               <div className="flex flex-1 items-center justify-center text-center" style={{ color: "var(--text-muted)" }}>
                 {scope === "commit" && !commitRev.trim()
                   ? "选择左侧历史提交或输入 commit SHA 查看补丁。"
@@ -722,7 +1066,7 @@ export const DiffPanel: React.FC<{
                   })}
                 </div>
 
-                <div className="min-h-0 flex-1 overflow-auto">
+                <div className="min-h-0 flex-1 overflow-hidden">
                   {fileDiffRes?.diff ? (
                     <DiffViewer
                       key={`${activePath}-${fullScreen}`}
@@ -742,34 +1086,164 @@ export const DiffPanel: React.FC<{
           </div>
         </div>
       ) : (
-        <div className="flex min-h-0 flex-1 flex-col gap-2 p-3">
-          <div className="grid grid-cols-2 gap-1.5">
-            <input
-              value={fromTurn}
-              onChange={(e) => setFromTurn(e.target.value)}
-              placeholder="起始 turn_id（必填）"
-              className="mono rounded border px-2 py-1 text-xs"
-              style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
-            />
-            <input
-              value={toTurn}
-              onChange={(e) => setToTurn(e.target.value)}
-              placeholder="结束 turn_id（可选）"
-              className="mono rounded border px-2 py-1 text-xs"
-              style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
-            />
+        <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden p-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {!manualTurnInput && availableTurns.length > 0 ? (
+              <>
+                <select
+                  value={fromTurn}
+                  onChange={(e) => setFromTurn(e.target.value)}
+                  className="mono min-w-[160px] flex-1 rounded border px-2 py-1 text-xs"
+                  style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
+                  title="选择起始回合 (from_turn)"
+                >
+                  <option value="">选择起始回合...</option>
+                  {availableTurns.map((t) => (
+                    <option key={t.turn_id} value={t.turn_id}>
+                      {t.label}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={toTurn}
+                  onChange={(e) => setToTurn(e.target.value)}
+                  className="mono min-w-[160px] flex-1 rounded border px-2 py-1 text-xs"
+                  style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
+                  title="选择结束回合 (to_turn，留空表示单回合)"
+                >
+                  <option value="">结束回合（同起始）</option>
+                  {availableTurns.map((t) => (
+                    <option key={t.turn_id} value={t.turn_id}>
+                      {t.label}
+                    </option>
+                  ))}
+                </select>
+                {availableTurns.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFromTurn(availableTurns[0].turn_id);
+                      setToTurn(availableTurns[availableTurns.length - 1].turn_id);
+                    }}
+                    className="rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+                    style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
+                    title="选中会话从首个回合到最新回合的全部净变动"
+                  >
+                    全部回合
+                  </button>
+                )}
+              </>
+            ) : (
+              <>
+                <input
+                  value={fromTurn}
+                  onChange={(e) => setFromTurn(e.target.value)}
+                  placeholder="起始 turn_id（必填）"
+                  className="mono min-w-[140px] flex-1 rounded border px-2 py-1 text-xs"
+                  style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
+                />
+                <input
+                  value={toTurn}
+                  onChange={(e) => setToTurn(e.target.value)}
+                  placeholder="结束 turn_id（可选）"
+                  className="mono min-w-[140px] flex-1 rounded border px-2 py-1 text-xs"
+                  style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
+                />
+              </>
+            )}
+            {availableTurns.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setManualTurnInput((v) => !v)}
+                className="rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+                style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
+              >
+                {manualTurnInput ? "下拉选择" : "手动输入"}
+              </button>
+            )}
           </div>
-          <div className="min-h-0 flex-1 overflow-auto">
-            {turnDiffRes && typeof (turnDiffRes as Record<string, unknown>).diff === "string" ? (
+
+          {turnFiles.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setSelectedTurnFile(null)}
+                className="rounded border px-2 py-0.5 text-[11px]"
+                style={{
+                  borderColor: selectedTurnFile === null ? "var(--signal)" : "var(--border-subtle)",
+                  background: selectedTurnFile === null ? "var(--signal-soft)" : "var(--bg-surface)",
+                  color: selectedTurnFile === null ? "var(--signal)" : "var(--text-secondary)",
+                }}
+              >
+                全部文件 ({turnFiles.length})
+              </button>
+              {turnFiles.map((f) => {
+                const act = selectedTurnFile === f.path;
+                return (
+                  <div
+                    key={f.path}
+                    className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px]"
+                    style={{
+                      borderColor: act ? "var(--signal)" : "var(--border-subtle)",
+                      background: act ? "var(--signal-soft)" : "var(--bg-surface)",
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setSelectedTurnFile(f.path)}
+                      className="mono max-w-[200px] truncate"
+                    >
+                      {f.path}
+                    </button>
+                    {f.binary ? (
+                      <span className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                        bin
+                      </span>
+                    ) : (
+                      <span className="mono tabular text-[10px]">
+                        <span style={{ color: "var(--ok)" }}>+{f.added ?? 0}</span>{" "}
+                        <span style={{ color: "var(--danger)" }}>-{f.removed ?? 0}</span>
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => openWorkspaceFile({ workspace, path: f.path, mode: "source" })}
+                      className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
+                      title="打开此文件"
+                    >
+                      <ExternalLink size={10} />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="min-h-0 flex-1 overflow-hidden">
+            {turnFetching ? (
+              <div className="p-6 text-center" style={{ color: "var(--text-muted)" }}>
+                加载回合 Diff 中...
+              </div>
+            ) : turnDiff && turnFiles.length > 0 ? (
               <DiffViewer
-                diff={String((turnDiffRes as Record<string, unknown>).diff)}
-                title={`turn ${fromTurn}${toTurn ? `..${toTurn}` : ""}`}
+                key={`turn-${fromTurn}-${toTurn}-${selectedTurnFile ?? "all"}-${fullScreen}`}
+                diff={renderedTurnDiff}
+                title={
+                  selectedTurnFile ??
+                  `turn ${fromTurn.slice(0, 8)}${toTurn ? `..${toTurn.slice(0, 8)}` : ""} (${turnFiles.length} 文件)`
+                }
                 maxHeight="100%"
                 defaultView={fullScreen ? "split" : "unified"}
               />
+            ) : turnDiff ? (
+              <div className="p-6 text-center" style={{ color: "var(--text-muted)" }}>
+                所选回合范围内没有记录到文件变动。
+              </div>
             ) : (
               <div className="p-6 text-center" style={{ color: "var(--text-muted)" }}>
-                输入会话中的起始 turn_id（可在「回复大纲」查看），即可查看区间净变动。
+                {availableTurns.length > 0
+                  ? "请选择起始回合查看区间净变动。"
+                  : "当前会话暂无可选回合，也可手动输入 turn_id 查询。"}
               </div>
             )}
           </div>

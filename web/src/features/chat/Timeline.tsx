@@ -1,4 +1,4 @@
-import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   AlertTriangle,
@@ -538,7 +538,7 @@ const ExecCard: React.FC<{
 
   return (
     <div
-      className="group my-1 rounded-md border-l-2 pl-3"
+      className="praxis-timeline-exec group my-1 rounded-md border-l-2 pl-3"
       style={{
         borderColor: item.running ? "var(--warn)" : item.ok ? "var(--ok)" : "var(--danger)",
       }}
@@ -575,7 +575,7 @@ const ExecCard: React.FC<{
             {item.at ? ` · ${formatShortTime(item.at)}` : ""}
           </span>
         </button>
-        <div className="flex shrink-0 items-center opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+        <div className="flex shrink-0 items-center opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
           {item.command && <CopyBtn text={item.command} title="复制命令" />}
           {(fullOutput ?? item.output) && (
             <CopyBtn text={fullOutput ?? item.output ?? ""} title="复制输出" label="输出" />
@@ -689,7 +689,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
         <div
           id={`seq-${sessionId}-${item.seq}`}
           style={{ ...ringStyle, borderColor: "var(--user-bar)" }}
-          className="group rounded-md border-l-2 bg-[var(--bg-surface)] px-3.5 py-2.5"
+          className="praxis-timeline-card group rounded-md border-l-2 bg-[var(--bg-surface)] px-3.5 py-2.5"
         >
           <div className="mb-1 flex items-center justify-between gap-2 text-xs">
             <div className="flex items-center gap-2">
@@ -708,7 +708,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
               )}
             </div>
             <div className="flex items-center gap-0.5">
-              <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+              <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
                 <CopyBtn text={item.text} title="复制提问" />
                 <button
                   type="button"
@@ -790,7 +790,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
         <div
           id={`seq-${sessionId}-${item.seq}`}
           style={{ ...ringStyle, borderColor: "var(--assistant-bar)" }}
-          className="group border-l-2 py-1 pl-3.5"
+          className="praxis-timeline-card group border-l-2 py-1 pl-3.5"
         >
           <div className="mb-1 flex items-center justify-between gap-2 text-xs">
             <div className="flex items-center gap-2">
@@ -809,7 +809,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
               )}
             </div>
             <div className="flex items-center gap-0.5">
-              <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+              <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
                 {item.text && <CopyBtn text={item.text} title="复制 Markdown 回复" label="复制" />}
                 {item.turnId && (
                   <button
@@ -1135,6 +1135,7 @@ export const Timeline: React.FC<TimelineProps> = ({
   onReloadLatest,
 }) => {
   const detailConfig = useAppStore((s) => s.detailConfig);
+  const density = useAppStore((s) => s.density);
   const toggleCallExpanded = useAppStore((s) => s.toggleCallExpanded);
   const openWorkspaceFile = useAppStore((s) => s.openWorkspaceFile);
   const openRightTab = useAppStore((s) => s.openRightTab);
@@ -1148,8 +1149,14 @@ export const Timeline: React.FC<TimelineProps> = ({
   const pushToast = useAppStore((s) => s.pushToast);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
   const pinnedToBottomRef = useRef(true);
-  const prevCountRef = useRef(0);
+  const userInteractingRef = useRef(false);
+  const userInteractTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastScrollTopRef = useRef(0);
+  const prevFirstSeqRef = useRef<number | null>(null);
+  const prevLastSeqRef = useRef<number | null>(null);
+  const prevScrollHeightRef = useRef(0);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const [expandedGroups, setExpandedGroups] = useState<Record<number, boolean>>({});
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -1185,21 +1192,85 @@ export const Timeline: React.FC<TimelineProps> = ({
     return () => clearInterval(t);
   }, [retryAt]);
 
+  // Re-measure virtualized rows when density changes so spacing updates immediately
   useEffect(() => {
+    virtualizer.measure();
+  }, [density, virtualizer]);
+
+  const markUserInteraction = useCallback(() => {
+    userInteractingRef.current = true;
+    if (userInteractTimerRef.current) clearTimeout(userInteractTimerRef.current);
+    userInteractTimerRef.current = setTimeout(() => {
+      userInteractTimerRef.current = null;
+      userInteractingRef.current = false;
+    }, 300);
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (userInteractTimerRef.current) clearTimeout(userInteractTimerRef.current);
+    },
+    [],
+  );
+
+  // Keep pinned auto-scroll anchored even as streaming/measureElement grows content height
+  useEffect(() => {
+    const contentEl = contentRef.current;
+    if (!contentEl || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => {
+      const el = scrollRef.current;
+      if (!el) return;
+      if (pinnedToBottomRef.current) {
+        el.scrollTop = el.scrollHeight;
+        lastScrollTopRef.current = el.scrollTop;
+        prevScrollHeightRef.current = el.scrollHeight;
+      }
+    });
+    ro.observe(contentEl);
+    return () => ro.disconnect();
+  }, []);
+
+  const firstEventSeq = live.events.length > 0 ? live.events[0].seq : null;
+  const lastEventSeq = live.events.length > 0 ? live.events[live.events.length - 1].seq : null;
+
+  useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
-    if (pinnedToBottomRef.current) {
+    const prevFirst = prevFirstSeqRef.current;
+    const prevLast = prevLastSeqRef.current;
+    const prepended = prevFirst !== null && firstEventSeq !== null && firstEventSeq < prevFirst;
+
+    if (prepended) {
+      const delta = el.scrollHeight - prevScrollHeightRef.current;
+      if (delta > 0) {
+        el.scrollTop += delta;
+        lastScrollTopRef.current = el.scrollTop;
+      }
+    } else if (pinnedToBottomRef.current) {
       el.scrollTop = el.scrollHeight;
-    } else if (items.length > prevCountRef.current) {
+      lastScrollTopRef.current = el.scrollTop;
+    } else if (prevLast !== null && lastEventSeq !== null && lastEventSeq > prevLast) {
       bumpUnreadNew(sessionId);
     }
-    prevCountRef.current = items.length;
-  }, [items.length, deferredStreamText, deferredStreamReasoning, sessionId, bumpUnreadNew]);
+
+    prevFirstSeqRef.current = firstEventSeq;
+    prevLastSeqRef.current = lastEventSeq;
+    prevScrollHeightRef.current = el.scrollHeight;
+  }, [
+    items.length,
+    firstEventSeq,
+    lastEventSeq,
+    deferredStreamText,
+    deferredStreamReasoning,
+    sessionId,
+    bumpUnreadNew,
+  ]);
 
   useEffect(() => {
     if (!live.highlightSeq) return;
     const idx = items.findIndex((it) => "seq" in it && it.seq === live.highlightSeq);
     if (idx >= 0) {
+      pinnedToBottomRef.current = false;
       virtualizer.scrollToIndex(idx, { align: "center" });
       const timer = setTimeout(() => setHighlightSeq(sessionId, null), 3000);
       return () => clearTimeout(timer);
@@ -1211,11 +1282,19 @@ export const Timeline: React.FC<TimelineProps> = ({
     if (!el) return;
     const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     const atBottom = distFromBottom < 48;
-    pinnedToBottomRef.current = atBottom;
-    setShowNavTools(el.scrollHeight > el.clientHeight + 240);
-    if (atBottom && live.unreadNewWhileScrolled > 0) {
-      clearUnreadNew(sessionId);
+    const scrolledUp = el.scrollTop < lastScrollTopRef.current - 2;
+    lastScrollTopRef.current = el.scrollTop;
+    prevScrollHeightRef.current = el.scrollHeight;
+
+    if (atBottom) {
+      pinnedToBottomRef.current = true;
+      if (live.unreadNewWhileScrolled > 0) {
+        clearUnreadNew(sessionId);
+      }
+    } else if (userInteractingRef.current || scrolledUp) {
+      pinnedToBottomRef.current = false;
     }
+    setShowNavTools(el.scrollHeight > el.clientHeight + 240);
   };
 
   const scrollToBottom = () => {
@@ -1374,9 +1453,25 @@ export const Timeline: React.FC<TimelineProps> = ({
       <div
         ref={scrollRef}
         onScroll={handleScroll}
-        className="flex-1 overflow-y-auto px-4 py-4 sm:px-6"
+        onWheel={(e) => {
+          markUserInteraction();
+          const el = scrollRef.current;
+          if (e.deltaY < 0 && el && el.scrollHeight > el.clientHeight) {
+            pinnedToBottomRef.current = false;
+          }
+        }}
+        onTouchStart={() => markUserInteraction()}
+        onPointerDown={(e) => {
+          const el = scrollRef.current;
+          if (!el) return;
+          const rect = el.getBoundingClientRect();
+          if (e.clientX >= rect.right - 20) {
+            markUserInteraction();
+          }
+        }}
+        className="praxis-timeline-scroll flex-1 overflow-y-auto px-4 py-4 sm:px-6"
       >
-        <div className="mx-auto max-w-4xl">
+        <div ref={contentRef} className="mx-auto max-w-4xl">
           {live.hasMore && (
             <div className="flex justify-center pb-3">
               <button
@@ -1507,13 +1602,13 @@ export const Timeline: React.FC<TimelineProps> = ({
                     key={vRow.key}
                     data-index={vRow.index}
                     ref={virtualizer.measureElement}
+                    className="praxis-timeline-row"
                     style={{
                       position: "absolute",
                       top: 0,
                       left: 0,
                       width: "100%",
                       transform: `translateY(${vRow.start}px)`,
-                      paddingBottom: "10px",
                     }}
                   >
                     <TimelineRow

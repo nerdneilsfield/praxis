@@ -19,16 +19,16 @@
 }
 
 [data-density="compact"] {
-  --density-pad-y: 0.32rem;
-  --density-gap: 6px;
+  --density-pad-y: 0.25rem;
+  --density-gap: 5px;
 }
 [data-density="comfortable"] {
   --density-pad-y: 0.5rem;
   --density-gap: 10px;
 }
 [data-density="spacious"] {
-  --density-pad-y: 0.72rem;
-  --density-gap: 14px;
+  --density-pad-y: 0.85rem;
+  --density-gap: 16px;
 }
 
 [data-font-scale="sm"] {

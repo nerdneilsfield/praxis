@@ -196,6 +196,8 @@ export type WorkspaceDiffStatus = "changes" | "clean" | "empty_repository" | "no
 /**
  * Parameters for `workspace/gitAction`.
  *
+ * Unknown fields are rejected by the flattened `GitAction` enum (`deny_unknown_fields`).
+ *
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
  * via the `definition` "WorkspaceGitActionParams".
  */
@@ -235,6 +237,11 @@ export type WorkspaceGitActionParams1 =
   | {
       action: "discard";
       path: string;
+    }
+  | {
+      action: "stash";
+      pop?: boolean;
+      message?: string | null;
     };
 /**
  * How a scheduled prompt repeats.
@@ -1770,6 +1777,7 @@ export interface WorkspaceGitStatusResult {
   untracked: string[];
   branches: string[];
   commits: GitLogCommit[];
+  stashes?: string[];
 }
 /**
  * One changed file entry reported by `workspace/gitStatus`.

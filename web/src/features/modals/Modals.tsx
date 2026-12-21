@@ -7,6 +7,7 @@ import {
   Bot,
   CheckCircle2,
   Command,
+  Copy,
   Eye,
   GitFork,
   KeyRound,
@@ -143,6 +144,7 @@ export const Modals: React.FC<{
   const [logExclude, setLogExclude] = useState("");
   const [logStderr, setLogStderr] = useState(false);
   const [logLines, setLogLines] = useState(200);
+  const [confirmStopDaemon, setConfirmStopDaemon] = useState(false);
 
   const effectiveWorkspace = selectedWorkspace ?? defaultWorkspace ?? undefined;
 
@@ -173,6 +175,16 @@ export const Modals: React.FC<{
         limit: 200,
       }),
     enabled: activeModal === "outline" && Boolean(activeSessionId),
+  });
+
+  const {
+    data: recapData,
+    refetch: refetchRecap,
+    isFetching: recapFetching,
+  } = useQuery({
+    queryKey: ["session-recap", activeSessionId],
+    queryFn: () => rpc.call("session/recap", { session_id: activeSessionId! }),
+    enabled: (activeModal as string) === "recap" && Boolean(activeSessionId),
   });
 
   const { data: daemonStatus, refetch: refetchDaemon } = useQuery({
@@ -243,7 +255,10 @@ export const Modals: React.FC<{
   }, [outlineData, outlineFilter]);
 
   if (!activeModal) return null;
-  const close = () => setActiveModal(null);
+  const close = () => {
+    setConfirmStopDaemon(false);
+    setActiveModal(null);
+  };
 
   // ============================================================================
   // 1. Raycast/Linear-grade Command Palette powered by `cmdk`
@@ -461,9 +476,12 @@ export const Modals: React.FC<{
               <input
                 autoFocus
                 value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
+                onChange={(e) => {
+                  setSearchQuery(e.target.value);
+                  setSearchNextBefore(null);
+                }}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") void runSearch(false);
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing) void runSearch(false);
                 }}
                 placeholder='支持中文分词、短语 "exact"、排除词 -noise...'
                 className="w-full rounded-md border py-1.5 pl-8 pr-3 text-sm"
@@ -494,7 +512,10 @@ export const Modals: React.FC<{
                 <button
                   key={id}
                   type="button"
-                  onClick={() => setSearchScope(id)}
+                  onClick={() => {
+                    setSearchScope(id);
+                    setSearchNextBefore(null);
+                  }}
                   className="rounded border px-2 py-0.5 text-[11px]"
                   style={{
                     borderColor: searchScope === id ? "var(--signal)" : "var(--border-subtle)",
@@ -514,11 +535,12 @@ export const Modals: React.FC<{
                   <button
                     key={k}
                     type="button"
-                    onClick={() =>
+                    onClick={() => {
                       setSearchKinds((prev) =>
                         active ? prev.filter((x) => x !== k) : [...prev, k],
-                      )
-                    }
+                      );
+                      setSearchNextBefore(null);
+                    }}
                     className="rounded border px-2 py-0.5 text-[11px]"
                     style={{
                       borderColor: active ? "var(--accent)" : "var(--border-subtle)",
@@ -543,7 +565,10 @@ export const Modals: React.FC<{
                 <button
                   key={id}
                   type="button"
-                  onClick={() => setSearchSort(id)}
+                  onClick={() => {
+                    setSearchSort(id);
+                    setSearchNextBefore(null);
+                  }}
                   className="rounded px-2 py-0.5"
                   style={{
                     background: searchSort === id ? "var(--bg-active)" : "transparent",
@@ -677,7 +702,17 @@ export const Modals: React.FC<{
   // ============================================================================
   // 4. Outline & Rewind Modal (Filter + Fork Before/After + Rewind to Composer)
   // ============================================================================
-  if (activeModal === "outline" && activeSessionId) {
+  if (activeModal === "outline") {
+    if (!activeSessionId) {
+      return (
+        <ModalShell title="会话回复大纲与回溯 (/outline · /rewind)" onClose={close}>
+          <div className="p-6 text-center text-xs" style={{ color: "var(--text-muted)" }}>
+            当前未选中会话，请先选择一个会话再查看回复大纲。
+          </div>
+        </ModalShell>
+      );
+    }
+
     const forkAtTurn = async (turnId: string, boundary: "before" | "after", rewind = false) => {
       try {
         const res = await rpc.call("session/fork", {
@@ -687,12 +722,17 @@ export const Modals: React.FC<{
         });
         selectSession(res.session_id);
         if (rewind) {
-          // Locate original user message of that turn if present in local events
-          const evs = useAppStore.getState().sessions[activeSessionId]?.events ?? [];
-          const userEv = evs.find((e) => e.turn_id === turnId && e.kind === "user_message");
-          const p = (userEv?.payload ?? {}) as Record<string, unknown>;
-          const promptText = String(p.content ?? p.text ?? "");
-          if (promptText) setDraftText(res.session_id, promptText);
+          const backendDraft = res.draft?.content;
+          if (backendDraft) {
+            setDraftText(res.session_id, backendDraft);
+          } else {
+            // Fallback to local events if backend returned no draft
+            const evs = useAppStore.getState().sessions[activeSessionId]?.events ?? [];
+            const userEv = evs.find((e) => e.turn_id === turnId && e.kind === "user_message");
+            const p = (userEv?.payload ?? {}) as Record<string, unknown>;
+            const promptText = String(p.content ?? p.text ?? "");
+            if (promptText) setDraftText(res.session_id, promptText);
+          }
         }
         close();
         pushToast(
@@ -777,6 +817,115 @@ export const Modals: React.FC<{
   }
 
   // ============================================================================
+  // 4b. Session Recap Modal (/recap)
+  // ============================================================================
+  if ((activeModal as string) === "recap") {
+    const entries: string[] = Array.isArray(recapData)
+      ? recapData
+          .map((item) => {
+            if (typeof item === "string") return item;
+            if (item && typeof item === "object" && typeof (item as Record<string, unknown>).text === "string") {
+              return String((item as Record<string, unknown>).text);
+            }
+            return "";
+          })
+          .filter(Boolean)
+      : recapData && typeof recapData === "object" && typeof (recapData as Record<string, unknown>).summary === "string"
+        ? [String((recapData as Record<string, unknown>).summary)]
+        : [];
+    const joinedRecap = entries.join("\n\n");
+
+    return (
+      <ModalShell title="会话阶段回顾 (/recap)" onClose={close} wide>
+        {!activeSessionId ? (
+          <div className="p-6 text-center text-xs" style={{ color: "var(--text-muted)" }}>
+            当前未选中会话，无法生成阶段回顾。
+          </div>
+        ) : (
+          <div className="space-y-3 p-3.5 text-xs">
+            <div className="flex items-center justify-end gap-1.5">
+              <button
+                type="button"
+                onClick={() => void refetchRecap()}
+                className="inline-flex items-center gap-1 rounded border px-2 py-1 hover:bg-[var(--bg-hover)]"
+                style={{ borderColor: "var(--border-default)" }}
+              >
+                <RefreshCw size={11} className={recapFetching ? "animate-spin" : ""} />
+                刷新
+              </button>
+              {joinedRecap && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard.writeText(joinedRecap).catch(() => {});
+                    pushToast("ok", "已复制回顾内容");
+                  }}
+                  className="inline-flex items-center gap-1 rounded border px-2 py-1 hover:bg-[var(--bg-hover)]"
+                  style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
+                >
+                  <Copy size={11} />
+                  复制
+                </button>
+              )}
+            </div>
+            {recapFetching && entries.length === 0 ? (
+              <div className="p-6 text-center" style={{ color: "var(--text-muted)" }}>
+                正在生成阶段回顾...
+              </div>
+            ) : entries.length === 0 ? (
+              <div className="p-6 text-center" style={{ color: "var(--text-muted)" }}>
+                暂无可回顾的阶段记录。
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {entries.map((entryText, idx) => (
+                  <div
+                    key={idx}
+                    className="space-y-1.5 rounded-md border p-3"
+                    style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+                  >
+                    {entryText.split("\n").map((line, li) => {
+                      const trimmed = line.trim();
+                      if (!trimmed) return null;
+                      const sepIdx = trimmed.indexOf(" · ");
+                      if (sepIdx > 0) {
+                        const head = trimmed.slice(0, sepIdx);
+                        const body = trimmed.slice(sepIdx + 3);
+                        return (
+                          <div key={li} className="flex items-start gap-2 leading-relaxed">
+                            <span
+                              className="mono shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium"
+                              style={{ background: "var(--bg-elevated)", color: "var(--accent)" }}
+                            >
+                              {head}
+                            </span>
+                            <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">
+                              {body}
+                            </span>
+                          </div>
+                        );
+                      }
+                      return (
+                        <div
+                          key={li}
+                          className={li === 0 ? "mono font-semibold" : "whitespace-pre-wrap break-words"}
+                          style={{ color: li === 0 ? "var(--text-primary)" : "var(--text-secondary)" }}
+                        >
+                          {trimmed}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </ModalShell>
+    );
+  }
+
+  // ============================================================================
   // 5. Structured Observability Modal (Daemon / Doctor / MCP / Skills / Config / Auth / Logs)
   // ============================================================================
   if (activeModal === "status") {
@@ -791,7 +940,7 @@ export const Modals: React.FC<{
     ];
 
     const stopDaemon = async () => {
-      if (!window.confirm("确认停止本地 Praxis Daemon？")) return;
+      setConfirmStopDaemon(false);
       try {
         await rpc.call("daemon/stop", {});
         pushToast("warn", "已发送 Daemon 停止请求");
@@ -800,10 +949,10 @@ export const Modals: React.FC<{
       }
     };
 
-    const ds = daemonStatus as Record<string, unknown> | undefined;
-    const doctorObj = doctorData as { checks?: Array<Record<string, unknown>> } | undefined;
-    const mcpObj = mcpData as { servers?: Array<Record<string, unknown>> } | undefined;
-    const skillsObj = skillsData as { skills?: Array<Record<string, unknown>> } | undefined;
+    const ds = daemonStatus;
+    const doctorChecks = (doctorData as { checks?: Array<Record<string, unknown>> } | undefined)?.checks;
+    const mcpServers = (mcpData as { servers?: Array<Record<string, unknown>> } | undefined)?.servers;
+    const skillsList = (skillsData as { skills?: Array<Record<string, unknown>> } | undefined)?.skills;
 
     return (
       <ModalShell title="系统状态、诊断、配置与日志" onClose={close} wide>
@@ -816,7 +965,10 @@ export const Modals: React.FC<{
               <button
                 key={t.id}
                 type="button"
-                onClick={() => setStatusTab(t.id)}
+                onClick={() => {
+                  setConfirmStopDaemon(false);
+                  setStatusTab(t.id);
+                }}
                 className="rounded px-2.5 py-1 font-medium"
                 style={{
                   background: statusTab === t.id ? "var(--accent-soft)" : "transparent",
@@ -838,17 +990,38 @@ export const Modals: React.FC<{
                 <RefreshCw size={11} />
                 刷新
               </button>
-              {allowDaemonStop && (
-                <button
-                  type="button"
-                  onClick={() => void stopDaemon()}
-                  className="inline-flex items-center gap-1 rounded border px-2 py-1 hover:bg-[var(--danger-soft)]"
-                  style={{ borderColor: "var(--danger)", color: "var(--danger)" }}
-                >
-                  <Power size={11} />
-                  停止 Daemon
-                </button>
-              )}
+              {allowDaemonStop &&
+                (confirmStopDaemon ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void stopDaemon()}
+                      className="inline-flex items-center gap-1 rounded px-2 py-1 font-medium"
+                      style={{ background: "var(--danger)", color: "var(--text-inverse)" }}
+                    >
+                      <Power size={11} />
+                      确认停止 Daemon?
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmStopDaemon(false)}
+                      className="rounded border px-2 py-1 hover:bg-[var(--bg-hover)]"
+                      style={{ borderColor: "var(--border-subtle)", color: "var(--text-muted)" }}
+                    >
+                      取消
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmStopDaemon(true)}
+                    className="inline-flex items-center gap-1 rounded border px-2 py-1 hover:bg-[var(--danger-soft)]"
+                    style={{ borderColor: "var(--danger)", color: "var(--danger)" }}
+                  >
+                    <Power size={11} />
+                    停止 Daemon
+                  </button>
+                ))}
             </div>
           )}
         </div>
@@ -863,7 +1036,12 @@ export const Modals: React.FC<{
                       ["PID", String(ds.pid ?? "-")],
                       ["版本", String(ds.version ?? "-")],
                       ["构建匹配", ds.build_match ? "一致" : "不一致"],
-                      ["活跃会话", String(ds.active_sessions ?? ds.active ?? 0)],
+                      [
+                        "活跃会话",
+                        ds.counts?.sessions_running > 0
+                          ? `${ds.counts.sessions_loaded} (${ds.counts.sessions_running} 运行中)`
+                          : String(ds.counts?.sessions_loaded ?? 0),
+                      ],
                     ].map(([label, value]) => (
                       <div
                         key={label}
@@ -910,9 +1088,9 @@ export const Modals: React.FC<{
                   重新诊断
                 </button>
               </div>
-              {Array.isArray(doctorObj?.checks) ? (
+              {Array.isArray(doctorChecks) ? (
                 <div className="space-y-1.5">
-                  {doctorObj.checks.map((c, idx) => {
+                  {doctorChecks.map((c, idx) => {
                     const status = String(c.status ?? c.level ?? "ok").toLowerCase();
                     const isErr = status === "error" || status === "fail";
                     const isWarn = status === "warn" || status === "warning";
@@ -967,8 +1145,8 @@ export const Modals: React.FC<{
 
           {statusTab === "mcp" && (
             <div className="space-y-2">
-              {Array.isArray(mcpObj?.servers) && mcpObj.servers.length > 0 ? (
-                mcpObj.servers.map((srv, idx) => (
+              {Array.isArray(mcpServers) && mcpServers.length > 0 ? (
+                mcpServers.map((srv, idx) => (
                   <div
                     key={idx}
                     className="rounded-md border p-2.5"
@@ -1014,9 +1192,9 @@ export const Modals: React.FC<{
 
           {statusTab === "skills" && (
             <div className="space-y-2">
-              {Array.isArray(skillsObj?.skills) && skillsObj.skills.length > 0 ? (
+              {Array.isArray(skillsList) && skillsList.length > 0 ? (
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                  {skillsObj.skills.map((sk, idx) => (
+                  {skillsList.map((sk, idx) => (
                     <div
                       key={idx}
                       className="rounded-md border p-2.5"

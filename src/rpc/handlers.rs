@@ -1531,13 +1531,114 @@ pub(super) fn workspace_git(
     Ok(git_summary(&ws))
 }
 
-fn run_git_cmd(workspace: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
-    std::process::Command::new("git")
-        .arg("-C")
+const MAX_GIT_OUTPUT_BYTES: usize = 256 * 1024;
+const GIT_LOCAL_TIMEOUT: Duration = Duration::from_secs(10);
+const GIT_NETWORK_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn read_capped(mut reader: impl std::io::Read, cap: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() < cap {
+                    let take = n.min(cap - out.len());
+                    out.extend_from_slice(&buf[..take]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+fn run_git_cmd(
+    workspace: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
         .arg(workspace)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .args(args)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .args(args);
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        stdout_pipe.map_or_else(Vec::new, |r| read_capped(r, MAX_GIT_OUTPUT_BYTES))
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        stderr_pipe.map_or_else(Vec::new, |r| read_capped(r, MAX_GIT_OUTPUT_BYTES))
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut poll = Duration::from_millis(1);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("git command timed out after {}s", timeout.as_secs()),
+            ));
+        }
+        std::thread::sleep((deadline - now).min(poll));
+        poll = (poll * 2).min(Duration::from_millis(25));
+    };
+
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn run_git_readonly(workspace: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
+    let mut full = Vec::with_capacity(args.len() + 1);
+    full.push("--no-optional-locks");
+    full.extend_from_slice(args);
+    run_git_cmd(workspace, &full, GIT_LOCAL_TIMEOUT)
+}
+
+fn git_repo_prefix(workspace: &Path) -> String {
+    run_git_readonly(workspace, &["rev-parse", "--show-prefix"])
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim_end_matches(['\r', '\n'])
+                .to_owned()
+        })
+        .unwrap_or_default()
+}
+
+fn strip_repo_prefix(path: &str, prefix: &str) -> Option<String> {
+    if prefix.is_empty() {
+        (!path.is_empty()).then(|| path.to_owned())
+    } else {
+        path.strip_prefix(prefix)
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+    }
 }
 
 fn validate_git_rel_path(raw: &str) -> std::result::Result<&str, ErrorObjectOwned> {
@@ -1548,9 +1649,22 @@ fn validate_git_rel_path(raw: &str) -> std::result::Result<&str, ErrorObjectOwne
             "git path is empty or invalid",
         ));
     }
+    if raw.starts_with(':') {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            format!("git path must not start with pathspec magic: {raw}"),
+        ));
+    }
+    let mut has_normal = false;
     for comp in Path::new(raw).components() {
         match comp {
-            Component::Normal(_) | Component::CurDir => {}
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {
+                return Err(rpc_error(
+                    RpcErrorCode::Invalid,
+                    format!("git path must be a normalized relative path: {raw}"),
+                ));
+            }
             _ => {
                 return Err(rpc_error(
                     RpcErrorCode::Denied,
@@ -1558,6 +1672,12 @@ fn validate_git_rel_path(raw: &str) -> std::result::Result<&str, ErrorObjectOwne
                 ));
             }
         }
+    }
+    if !has_normal {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            format!("git path is empty or invalid: {raw}"),
+        ));
     }
     Ok(raw)
 }
@@ -1583,20 +1703,26 @@ pub(super) fn workspace_git_status(
 ) -> std::result::Result<WorkspaceGitStatusResult, ErrorObjectOwned> {
     let ws = expand_path(&params.workspace);
     check_origin(svc, params.origin.as_ref(), Permission::Read, Some(&ws))?;
-    let inside = run_git_cmd(&ws, &["rev-parse", "--is-inside-work-tree"])
+    Ok(collect_git_status(&ws))
+}
+
+fn collect_git_status(ws: &Path) -> WorkspaceGitStatusResult {
+    let inside = run_git_readonly(ws, &["rev-parse", "--is-inside-work-tree"])
         .ok()
         .is_some_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true");
     if !inside {
-        return Ok(WorkspaceGitStatusResult::default());
+        return WorkspaceGitStatusResult::default();
     }
 
-    let branch = run_git_cmd(&ws, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+    let prefix = git_repo_prefix(ws);
+
+    let branch = run_git_readonly(ws, &["symbolic-ref", "--quiet", "--short", "HEAD"])
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
 
-    let upstream = run_git_cmd(
-        &ws,
+    let upstream = run_git_readonly(
+        ws,
         &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
     )
     .ok()
@@ -1604,7 +1730,7 @@ pub(super) fn workspace_git_status(
     .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
 
     let (ahead, behind) = if upstream.is_some() {
-        run_git_cmd(&ws, &["rev-list", "--left-right", "--count", "HEAD...@{u}"])
+        run_git_readonly(ws, &["rev-list", "--left-right", "--count", "HEAD...@{u}"])
             .ok()
             .filter(|o| o.status.success())
             .and_then(|o| {
@@ -1619,7 +1745,7 @@ pub(super) fn workspace_git_status(
         (0, 0)
     };
 
-    let head_info = run_git_cmd(&ws, &["log", "-1", "--format=%h%x00%s", "HEAD", "--"])
+    let head_info = run_git_readonly(ws, &["log", "-1", "--format=%h%x00%s", "HEAD", "--"])
         .ok()
         .filter(|o| o.status.success());
     let (head, subject) = head_info
@@ -1634,7 +1760,7 @@ pub(super) fn workspace_git_status(
     let mut staged = Vec::new();
     let mut unstaged = Vec::new();
     let mut untracked = Vec::new();
-    if let Ok(out) = run_git_cmd(&ws, &["status", "--porcelain=v1", "-z", "-uall"])
+    if let Ok(out) = run_git_readonly(ws, &["status", "--porcelain=v1", "-z", "-uall", "--", "."])
         && out.status.success()
     {
         let mut iter = out.stdout.split(|b| *b == 0);
@@ -1644,11 +1770,15 @@ pub(super) fn workspace_git_status(
             }
             let x = raw[0] as char;
             let y = raw[1] as char;
-            let path = String::from_utf8_lossy(&raw[3..]).into_owned();
-            // Renames/copies emit an extra NUL-terminated source path we consume.
+            let raw_path = String::from_utf8_lossy(&raw[3..]);
+            // Renames/copies emit an extra NUL-terminated source path we must
+            // consume before any prefix filter so the iterator stays aligned.
             if matches!(x, 'R' | 'C') {
                 let _ = iter.next();
             }
+            let Some(path) = strip_repo_prefix(&raw_path, &prefix) else {
+                continue;
+            };
             if x == '?' && y == '?' {
                 untracked.push(path);
                 continue;
@@ -1668,20 +1798,20 @@ pub(super) fn workspace_git_status(
         }
     }
 
-    let branches = run_git_cmd(&ws, &["branch", "--format=%(refname:short)"])
+    let branches = run_git_readonly(ws, &["branch", "--format=%(refname:short)"])
         .ok()
         .filter(|o| o.status.success())
         .map(|o| {
             String::from_utf8_lossy(&o.stdout)
                 .lines()
                 .map(|l| l.trim().to_owned())
-                .filter(|l| !l.is_empty())
+                .filter(|l| !l.is_empty() && !l.starts_with('('))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
 
-    let commits = run_git_cmd(
-        &ws,
+    let commits = run_git_readonly(
+        ws,
         &["log", "-n", "12", "--format=%h%x00%s%x00%an%x00%cr", "--"],
     )
     .ok()
@@ -1702,7 +1832,31 @@ pub(super) fn workspace_git_status(
     })
     .unwrap_or_default();
 
-    Ok(WorkspaceGitStatusResult {
+    let stashes = run_git_readonly(ws, &["stash", "list", "-n", "15", "--format=%gd%x00%s"])
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .filter_map(|line| {
+                    let (id, msg) = line.split_once('\0')?;
+                    let id = id.trim();
+                    let msg = msg.trim();
+                    if id.is_empty() {
+                        return None;
+                    }
+                    if msg.is_empty() {
+                        Some(id.to_owned())
+                    } else {
+                        Some(format!("{id}: {msg}"))
+                    }
+                })
+                .take(15)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+
+    WorkspaceGitStatusResult {
         is_repo: true,
         branch,
         upstream,
@@ -1715,7 +1869,77 @@ pub(super) fn workspace_git_status(
         untracked,
         branches,
         commits,
-    })
+        stashes,
+    }
+}
+
+fn staged_rename_sources(root: &Path, targets: &[String]) -> Vec<String> {
+    let prefix = git_repo_prefix(root);
+    let Ok(out) = run_git_readonly(root, &["status", "--porcelain=v1", "-z", "--", "."]) else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let mut extra = Vec::new();
+    let mut iter = out.stdout.split(|b| *b == 0);
+    while let Some(raw) = iter.next() {
+        if raw.len() < 4 {
+            continue;
+        }
+        let x = raw[0] as char;
+        if !matches!(x, 'R' | 'C') {
+            continue;
+        }
+        let Some(src_raw) = iter.next() else {
+            break;
+        };
+        if x != 'R' {
+            continue;
+        }
+        let dst = String::from_utf8_lossy(&raw[3..]);
+        let src = String::from_utf8_lossy(src_raw);
+        let Some(dst_rel) = strip_repo_prefix(&dst, &prefix) else {
+            continue;
+        };
+        if !targets.iter().any(|t| t == &dst_rel) {
+            continue;
+        }
+        if let Some(src_rel) = strip_repo_prefix(&src, &prefix)
+            && validate_git_rel_path(&src_rel).is_ok()
+            && !targets.iter().any(|t| t == &src_rel)
+            && !extra.iter().any(|t| t == &src_rel)
+        {
+            extra.push(src_rel);
+        }
+    }
+    extra
+}
+
+fn resolve_push_remote(root: &Path, branch: &str) -> String {
+    let key = format!("branch.{branch}.remote");
+    if let Some(remote) = run_git_readonly(root, &["config", "--get", &key])
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|r| !r.is_empty())
+    {
+        return remote;
+    }
+    if let Some(remote) = run_git_readonly(root, &["remote"])
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .map(str::to_owned)
+        })
+    {
+        return remote;
+    }
+    "origin".to_owned()
 }
 
 pub(super) fn workspace_git_action(
@@ -1723,19 +1947,55 @@ pub(super) fn workspace_git_action(
     params: WorkspaceGitActionParams,
 ) -> std::result::Result<WorkspaceGitActionResult, ErrorObjectOwned> {
     reject_remote(params.origin.as_ref(), "workspace/gitAction")?;
-    let _ = svc;
     let ws = expand_path(&params.workspace);
     let root = ws
         .canonicalize()
         .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?;
+    let options = build_options(
+        svc,
+        params.origin.as_ref(),
+        Some(root.clone()),
+        None,
+        None,
+        None,
+        None,
+    )?;
+    let trust = ProjectTrust::from_options(&options)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    if trust.status != TrustStatus::Trusted {
+        return Err(rpc_error(
+            RpcErrorCode::Denied,
+            format!(
+                "workspace {} is not trusted ({}); trust the project before running git actions",
+                trust.root.display(),
+                trust.status.as_str()
+            ),
+        ));
+    }
+    execute_git_action(&root, params.action)
+}
 
+fn execute_git_action(
+    root: &Path,
+    action: GitAction,
+) -> std::result::Result<WorkspaceGitActionResult, ErrorObjectOwned> {
     let mut owned_args: Vec<String> = Vec::new();
+    let mut timeout = GIT_LOCAL_TIMEOUT;
     let label: String;
-    match params.action {
+    match action {
         GitAction::Stage { paths, all } => {
+            if !all && paths.is_empty() {
+                return Err(rpc_error(
+                    RpcErrorCode::Invalid,
+                    "no paths specified to stage",
+                ));
+            }
+            owned_args.push("--literal-pathspecs".into());
             owned_args.push("add".into());
-            if all || paths.is_empty() {
+            if all {
                 owned_args.push("-A".into());
+                owned_args.push("--".into());
+                owned_args.push(".".into());
                 label = "git add -A".into();
             } else {
                 owned_args.push("--".into());
@@ -1746,16 +2006,51 @@ pub(super) fn workspace_git_action(
             }
         }
         GitAction::Unstage { paths, all } => {
-            owned_args.push("reset".into());
-            owned_args.push("HEAD".into());
-            if all || paths.is_empty() {
-                label = "git reset HEAD".into();
-            } else {
-                owned_args.push("--".into());
-                for p in &paths {
-                    owned_args.push(validate_git_rel_path(p)?.to_owned());
+            if !all && paths.is_empty() {
+                return Err(rpc_error(
+                    RpcErrorCode::Invalid,
+                    "no paths specified to unstage",
+                ));
+            }
+            let has_head = run_git_readonly(root, &["rev-parse", "--verify", "--quiet", "HEAD"])
+                .ok()
+                .is_some_and(|o| o.status.success());
+            owned_args.push("--literal-pathspecs".into());
+            if all {
+                if has_head {
+                    owned_args.push("reset".into());
+                    owned_args.push("HEAD".into());
+                    owned_args.push("--".into());
+                    owned_args.push(".".into());
+                    label = "git reset HEAD".into();
+                } else {
+                    owned_args.push("rm".into());
+                    owned_args.push("-r".into());
+                    owned_args.push("--cached".into());
+                    owned_args.push("--ignore-unmatch".into());
+                    owned_args.push("--".into());
+                    owned_args.push(".".into());
+                    label = "git rm -r --cached".into();
                 }
-                label = format!("git reset HEAD ({} files)", paths.len());
+            } else {
+                let mut targets: Vec<String> = Vec::with_capacity(paths.len());
+                for p in &paths {
+                    targets.push(validate_git_rel_path(p)?.to_owned());
+                }
+                if has_head {
+                    targets.extend(staged_rename_sources(root, &targets));
+                    owned_args.push("reset".into());
+                    owned_args.push("HEAD".into());
+                    owned_args.push("--".into());
+                    owned_args.extend(targets);
+                    label = format!("git reset HEAD ({} files)", paths.len());
+                } else {
+                    owned_args.push("rm".into());
+                    owned_args.push("--cached".into());
+                    owned_args.push("--".into());
+                    owned_args.extend(targets);
+                    label = format!("git rm --cached ({} files)", paths.len());
+                }
             }
         }
         GitAction::Commit { message, amend } => {
@@ -1783,6 +2078,7 @@ pub(super) fn workspace_git_action(
             };
         }
         GitAction::Pull { rebase } => {
+            timeout = GIT_NETWORK_TIMEOUT;
             owned_args.push("pull".into());
             if rebase {
                 owned_args.push("--rebase".into());
@@ -1796,46 +2092,65 @@ pub(super) fn workspace_git_action(
             };
         }
         GitAction::Push { set_upstream } => {
+            timeout = GIT_NETWORK_TIMEOUT;
             owned_args.push("push".into());
             if set_upstream {
-                let branch = run_git_cmd(&root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-                    .filter(|b| !b.is_empty())
-                    .ok_or_else(|| {
-                        rpc_error(RpcErrorCode::Invalid, "detached HEAD cannot set upstream")
-                    })?;
+                let branch =
+                    run_git_readonly(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                        .filter(|b| !b.is_empty())
+                        .ok_or_else(|| {
+                            rpc_error(RpcErrorCode::Invalid, "detached HEAD cannot set upstream")
+                        })?;
+                let remote = resolve_push_remote(root, &branch);
                 owned_args.push("-u".into());
-                owned_args.push("origin".into());
+                owned_args.push(remote);
                 owned_args.push(branch);
             }
             label = "git push".into();
         }
         GitAction::Checkout { branch, create } => {
             let b = validate_git_branch(&branch)?.to_owned();
-            owned_args.push("checkout".into());
+            owned_args.push("switch".into());
             if create {
-                owned_args.push("-b".into());
+                owned_args.push("-c".into());
             }
             owned_args.push(b.clone());
             label = if create {
-                format!("git checkout -b {b}")
+                format!("git switch -c {b}")
             } else {
-                format!("git checkout {b}")
+                format!("git switch {b}")
             };
         }
         GitAction::Discard { path } => {
             let clean = validate_git_rel_path(&path)?.to_owned();
+            owned_args.push("--literal-pathspecs".into());
             owned_args.push("checkout".into());
             owned_args.push("--".into());
             owned_args.push(clean.clone());
             label = format!("git checkout -- {clean}");
         }
+        GitAction::Stash { pop, message } => {
+            owned_args.push("stash".into());
+            if pop {
+                owned_args.push("pop".into());
+                label = "git stash pop".into();
+            } else {
+                owned_args.push("push".into());
+                owned_args.push("-u".into());
+                if let Some(msg) = message.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+                    owned_args.push("-m".into());
+                    owned_args.push(msg.to_owned());
+                }
+                label = "git stash push".into();
+            }
+        }
     }
 
     let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
-    let out = run_git_cmd(&root, &arg_refs)
+    let out = run_git_cmd(root, &arg_refs, timeout)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, format!("failed to run git: {e}")))?;
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
@@ -4840,6 +5155,11 @@ mod tests {
     #[test]
     fn git_validators_reject_escapes_and_flags() {
         assert!(super::validate_git_rel_path("src/main.rs").is_ok());
+        assert!(super::validate_git_rel_path(".").is_err());
+        assert!(super::validate_git_rel_path("./").is_err());
+        assert!(super::validate_git_rel_path("./src/main.rs").is_err());
+        assert!(super::validate_git_rel_path(":/").is_err());
+        assert!(super::validate_git_rel_path(":(top)src/main.rs").is_err());
         assert!(super::validate_git_rel_path("../secret").is_err());
         assert!(super::validate_git_rel_path("/etc/passwd").is_err());
         assert!(super::validate_git_rel_path("").is_err());
@@ -4868,6 +5188,40 @@ mod tests {
             .expect("commit params should deserialize");
         assert_eq!(ok_commit.workspace, "/tmp/ws");
 
+        let ok_stash: super::WorkspaceGitActionParams = serde_json::from_value(serde_json::json!({
+            "workspace": "/tmp/ws",
+            "action": "stash",
+            "pop": false,
+            "message": "wip"
+        }))
+        .expect("stash params should deserialize");
+        assert!(matches!(
+            ok_stash.action,
+            super::GitAction::Stash {
+                pop: false,
+                message: Some(ref m),
+            } if m == "wip"
+        ));
+        let stash_json = serde_json::to_value(&ok_stash.action).expect("stash should serialize");
+        assert_eq!(stash_json["action"], "stash");
+        assert_eq!(stash_json["pop"], false);
+        assert_eq!(stash_json["message"], "wip");
+
+        let stash_pop: super::WorkspaceGitActionParams =
+            serde_json::from_value(serde_json::json!({
+                "workspace": "/tmp/ws",
+                "action": "stash",
+                "pop": true
+            }))
+            .expect("stash pop params should deserialize");
+        assert!(matches!(
+            stash_pop.action,
+            super::GitAction::Stash {
+                pop: true,
+                message: None,
+            }
+        ));
+
         let bad: std::result::Result<super::WorkspaceGitActionParams, _> =
             serde_json::from_value(serde_json::json!({
                 "workspace": "/tmp/ws",
@@ -4876,5 +5230,120 @@ mod tests {
                 "unexpected_field": 1
             }));
         assert!(bad.is_err(), "unknown field must be rejected");
+    }
+
+    #[test]
+    fn git_status_and_actions_handle_unborn_subdir_and_detached_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["init", "-q"]);
+
+        // Empty paths without `all: true` must be rejected.
+        let stage_err = super::execute_git_action(
+            dir.path(),
+            super::GitAction::Stage {
+                paths: vec![],
+                all: false,
+            },
+        )
+        .unwrap_err();
+        assert!(stage_err.message().contains("no paths specified to stage"));
+
+        let unstage_err = super::execute_git_action(
+            dir.path(),
+            super::GitAction::Unstage {
+                paths: vec![],
+                all: false,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            unstage_err
+                .message()
+                .contains("no paths specified to unstage")
+        );
+
+        // Subdirectory workspace reports workspace-relative paths only.
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("a.txt"), "hello\n").unwrap();
+        std::fs::write(dir.path().join("outside.txt"), "root\n").unwrap();
+        let sub_status = super::collect_git_status(&sub);
+        assert!(sub_status.is_repo);
+        assert_eq!(sub_status.untracked, vec!["a.txt"]);
+
+        // Unborn repo stage + unstage (single path and all).
+        super::execute_git_action(
+            dir.path(),
+            super::GitAction::Stage {
+                paths: vec!["outside.txt".into()],
+                all: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(super::collect_git_status(dir.path()).staged.len(), 1);
+        super::execute_git_action(
+            dir.path(),
+            super::GitAction::Unstage {
+                paths: vec!["outside.txt".into()],
+                all: false,
+            },
+        )
+        .unwrap();
+        assert!(super::collect_git_status(dir.path()).staged.is_empty());
+
+        super::execute_git_action(
+            dir.path(),
+            super::GitAction::Stage {
+                paths: vec!["outside.txt".into()],
+                all: false,
+            },
+        )
+        .unwrap();
+        super::execute_git_action(
+            dir.path(),
+            super::GitAction::Unstage {
+                paths: vec![],
+                all: true,
+            },
+        )
+        .unwrap();
+        assert!(super::collect_git_status(dir.path()).staged.is_empty());
+
+        // Commit, rename unstage, and detached HEAD branch filtering.
+        run(&["add", "outside.txt"]);
+        run(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "init",
+        ]);
+        run(&["mv", "outside.txt", "renamed.txt"]);
+        super::execute_git_action(
+            dir.path(),
+            super::GitAction::Unstage {
+                paths: vec!["renamed.txt".into()],
+                all: false,
+            },
+        )
+        .unwrap();
+        assert!(super::collect_git_status(dir.path()).staged.is_empty());
+
+        run(&["checkout", "--detach", "-q"]);
+        let detached = super::collect_git_status(dir.path());
+        assert!(detached.branch.is_none());
+        assert!(!detached.branches.is_empty());
+        assert!(detached.branches.iter().all(|b| !b.starts_with('(')));
     }
 }

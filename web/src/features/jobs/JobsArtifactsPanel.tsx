@@ -112,12 +112,10 @@ export const JobsArtifactsPanel: React.FC<{ sessionId: string }> = ({ sessionId 
         offset: 0,
         limit: 32768,
       });
-      const b64 = (res as { bytes_base64?: string }).bytes_base64 ?? "";
+      const b64 = res.data ?? (res as { bytes_base64?: string }).bytes_base64 ?? "";
       let text = "";
       try {
-        const bin = atob(b64);
-        const bytes = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
         text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
       } catch {
         text = "(二进制内容，请使用下载按钮获取)";

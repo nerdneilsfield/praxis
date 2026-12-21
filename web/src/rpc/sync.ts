@@ -342,7 +342,12 @@ export class SessionSyncManager {
           .catch(() => {});
       }
       if (ev.kind === "workspace_changed") {
-        this.scheduleInvalidate([`session-show:${sessionId}`, "workspace-diff"]);
+        this.scheduleInvalidate([
+          `session-show:${sessionId}`,
+          "workspace-diff",
+          "workspace-git-status",
+          "workspace-git",
+        ]);
       }
       if (ev.kind === "artifact_added") {
         this.scheduleInvalidate([`artifacts:${sessionId}`]);

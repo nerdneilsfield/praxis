@@ -167,6 +167,7 @@ export const FileWorkbenchPanel: React.FC<{
 }> = ({ sessionId, workspace, fullScreen = false, onToggleFullScreen }) => {
   const theme = useAppStore((s) => s.theme);
   const openFileTarget = useAppStore((s) => s.openFileTarget);
+  const clearOpenFileTarget = useAppStore((s) => s.clearOpenFileTarget);
   const appendToDraft = useAppStore((s) => s.appendToDraft);
   const setBtwOpen = useAppStore((s) => s.setBtwOpen);
   const setBtwDraft = useAppStore((s) => s.setBtwDraft);
@@ -187,6 +188,41 @@ export const FileWorkbenchPanel: React.FC<{
   const [handoffMenuOpen, setHandoffMenuOpen] = useState(false);
   const [saveAsOpen, setSaveAsOpen] = useState(false);
   const [saveAsPath, setSaveAsPath] = useState("");
+  const [confirmRefreshPath, setConfirmRefreshPath] = useState<string | null>(null);
+  const [confirmClosePath, setConfirmClosePath] = useState<string | null>(null);
+  const handoffMenuRef = useRef<HTMLDivElement | null>(null);
+  const tabsRef = useRef<OpenFileTab[]>(tabs);
+  tabsRef.current = tabs;
+
+  // Close Handoff menu on click-outside and Escape
+  useEffect(() => {
+    if (!handoffMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (handoffMenuRef.current && !handoffMenuRef.current.contains(e.target as Node)) {
+        setHandoffMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setHandoffMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [handoffMenuOpen]);
+
+  // Auto-reset two-click refresh confirmation after 4s or tab switch
+  useEffect(() => {
+    if (!confirmRefreshPath) return;
+    if (confirmRefreshPath !== activePath) {
+      setConfirmRefreshPath(null);
+      return;
+    }
+    const t = setTimeout(() => setConfirmRefreshPath(null), 4000);
+    return () => clearTimeout(t);
+  }, [confirmRefreshPath, activePath]);
 
   // Sync open tabs to workspace cache so drawer <-> full-screen preserves all tabs and dirty edits
   useEffect(() => {
@@ -270,11 +306,40 @@ export const FileWorkbenchPanel: React.FC<{
     }
   };
 
+  const openOrActivateFile = (
+    relPath: string,
+    requestedMode?: "preview" | "source" | "table",
+    line?: number | null,
+  ) => {
+    const existing = tabsRef.current.find((t) => t.path === relPath);
+    if (existing && !existing.isBinary && existing.content !== existing.savedContent) {
+      setActivePath(relPath);
+      setShowBrowser(false);
+      if (requestedMode || line) {
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.path === relPath
+              ? {
+                  ...t,
+                  mode: requestedMode ? defaultModeForPath(relPath, requestedMode) : t.mode,
+                  pendingLine: line ?? t.pendingLine,
+                }
+              : t,
+          ),
+        );
+      }
+      return;
+    }
+    void loadFile(relPath, requestedMode, line);
+  };
+
   // Honor external openWorkspaceFile triggers (from /open, diff, timeline links)
   useEffect(() => {
     if (!openFileTarget) return;
     if (openFileTarget.workspace === workspace || !workspace) {
-      void loadFile(openFileTarget.path, openFileTarget.mode, openFileTarget.line);
+      const target = openFileTarget;
+      clearOpenFileTarget();
+      openOrActivateFile(target.path, target.mode, target.line);
     }
   }, [openFileTarget?.nonce]);
 
@@ -333,6 +398,8 @@ export const FileWorkbenchPanel: React.FC<{
         conflictDiskContent: null,
         conflictDiskRev: null,
       });
+      setConfirmRefreshPath(null);
+      setConfirmClosePath((cur) => (cur === activeTab.path ? null : cur));
       pushToast("ok", `已保存 ${activeTab.path}`);
     } catch (err) {
       if (err instanceof RpcError && err.dataCode === "conflict") {
@@ -387,17 +454,28 @@ export const FileWorkbenchPanel: React.FC<{
     }
   };
 
-  const closeFileTab = (path: string) => {
-    const target = tabs.find((t) => t.path === path);
-    if (target && !target.isBinary && target.content !== target.savedContent) {
-      if (!window.confirm(`文件 ${path} 有未保存修改，确定关闭？`)) return;
-    }
+  const performCloseTab = (path: string) => {
     const next = tabs.filter((t) => t.path !== path);
     setTabs(next);
+    setConfirmClosePath((cur) => (cur === path ? null : cur));
+    setConfirmRefreshPath((cur) => (cur === path ? null : cur));
     if (activePath === path) {
       setActivePath(next[next.length - 1]?.path ?? null);
       if (next.length === 0) setShowBrowser(true);
     }
+  };
+
+  const closeFileTab = (path: string) => {
+    const target = tabs.find((t) => t.path === path);
+    if (target && !target.isBinary && target.content !== target.savedContent) {
+      if (confirmClosePath === path) {
+        performCloseTab(path);
+      } else {
+        setConfirmClosePath(path);
+      }
+      return;
+    }
+    performCloseTab(path);
   };
 
   const toggleMdCheckbox = (targetIdx: number) => {
@@ -591,6 +669,44 @@ export const FileWorkbenchPanel: React.FC<{
         )}
       </div>
 
+      {/* Inline close-dirty-tab confirmation banner */}
+      {confirmClosePath && (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 border-b px-2.5 py-1.5 text-xs"
+          style={{
+            borderColor: "var(--warn)",
+            background: "var(--warn-soft)",
+            color: "var(--warn)",
+          }}
+        >
+          <span className="truncate">
+            文件 <span className="mono font-medium">{confirmClosePath}</span> 有未保存修改，确定放弃修改并关闭？
+          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setConfirmClosePath(null)}
+              className="rounded border px-2 py-0.5 hover:bg-[var(--bg-hover)]"
+              style={{
+                borderColor: "var(--border-default)",
+                background: "var(--bg-surface)",
+                color: "var(--text-primary)",
+              }}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              onClick={() => performCloseTab(confirmClosePath)}
+              className="rounded px-2 py-0.5 font-medium"
+              style={{ background: "var(--danger)", color: "#fff" }}
+            >
+              放弃并关闭
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Body wrapper: side-by-side persistent file tree in fullScreen mode */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {fullScreen && treePinned && (
@@ -621,7 +737,7 @@ export const FileWorkbenchPanel: React.FC<{
                     type="button"
                     onClick={() => {
                       if (entry.endsWith("/")) setPrefix(entry);
-                      else void loadFile(entry);
+                      else openOrActivateFile(entry);
                     }}
                     className="mono flex w-full items-center gap-1.5 rounded px-2 py-1 text-left text-[11px] hover:bg-[var(--bg-hover)]"
                     style={{
@@ -662,7 +778,7 @@ export const FileWorkbenchPanel: React.FC<{
                 type="button"
                 onClick={() => {
                   if (entry.endsWith("/")) setPrefix(entry);
-                  else void loadFile(entry);
+                  else openOrActivateFile(entry);
                 }}
                 className="mono flex w-full items-center gap-1.5 rounded px-2 py-1 text-left text-[11px] hover:bg-[var(--bg-hover)]"
               >
@@ -780,7 +896,7 @@ export const FileWorkbenchPanel: React.FC<{
               )}
 
               {/* 6-Target File Handoff dropdown */}
-              <div className="relative">
+              <div ref={handoffMenuRef} className="relative">
                 <button
                   type="button"
                   onClick={() => setHandoffMenuOpen((v) => !v)}
@@ -826,20 +942,44 @@ export const FileWorkbenchPanel: React.FC<{
 
               <button
                 type="button"
-                onClick={() =>
-                  void loadFile(
-                    activeTab.path,
+                onClick={() => {
+                  const reloadMode =
                     activeTab.mode === "table"
                       ? "table"
                       : activeTab.mode === "source"
                         ? "source"
-                        : "preview",
-                  )
+                        : "preview";
+                  if (dirty && confirmRefreshPath !== activeTab.path) {
+                    setConfirmRefreshPath(activeTab.path);
+                    return;
+                  }
+                  setConfirmRefreshPath(null);
+                  void loadFile(activeTab.path, reloadMode);
+                }}
+                className={
+                  dirty && confirmRefreshPath === activeTab.path
+                    ? "inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-medium"
+                    : "rounded p-1 hover:bg-[var(--bg-hover)]"
                 }
-                className="rounded p-1 hover:bg-[var(--bg-hover)]"
-                title="重新读取磁盘文件"
+                style={
+                  dirty && confirmRefreshPath === activeTab.path
+                    ? {
+                        borderColor: "var(--warn)",
+                        background: "var(--warn-soft)",
+                        color: "var(--warn)",
+                      }
+                    : undefined
+                }
+                title={
+                  dirty && confirmRefreshPath === activeTab.path
+                    ? "未保存修改将丢失，再点确认刷新"
+                    : "重新读取磁盘文件"
+                }
               >
                 <RefreshCw size={12} />
+                {dirty && confirmRefreshPath === activeTab.path && (
+                  <span>未保存修改将丢失，再点确认刷新</span>
+                )}
               </button>
 
               {!activeTab.isBinary && (
@@ -1041,7 +1181,7 @@ export const FileWorkbenchPanel: React.FC<{
                 content={activeTab.content}
                 workspace={workspace}
                 filePath={activeTab.path}
-                onOpenWorkspaceLink={(rel) => void loadFile(rel, "preview")}
+                onOpenWorkspaceLink={(rel) => openOrActivateFile(rel, "preview")}
                 onToggleCheckbox={toggleMdCheckbox}
               />
             ) : activeTab.mode === "split" && isMarkdownPath(activeTab.path) ? (
@@ -1062,7 +1202,7 @@ export const FileWorkbenchPanel: React.FC<{
                     content={activeTab.content}
                     workspace={workspace}
                     filePath={activeTab.path}
-                    onOpenWorkspaceLink={(rel) => void loadFile(rel, "preview")}
+                    onOpenWorkspaceLink={(rel) => openOrActivateFile(rel, "preview")}
                     onToggleCheckbox={toggleMdCheckbox}
                   />
                 </div>
@@ -1076,13 +1216,14 @@ export const FileWorkbenchPanel: React.FC<{
                 }
               >
                 <CsvTableWorkbench
+                  key={activeTab.path}
                   content={activeTab.content}
                   isTsv={activeTab.path.toLowerCase().endsWith(".tsv")}
                   onChangeContent={(val) => patchActiveTab({ content: val })}
                 />
               </Suspense>
             ) : activeTab.mode === "tree" && isJsonPath(activeTab.path) ? (
-              <JsonTreeViewer content={activeTab.content} />
+              <JsonTreeViewer key={activeTab.path} content={activeTab.content} />
             ) : (
               <div className="flex h-full flex-col gap-2">
                 {isLogPath(activeTab.path) && (

@@ -17,9 +17,64 @@ import {
   Trash2,
 } from "lucide-react";
 import { rpc, newClientMsgId } from "../../rpc/client";
-import type { ControlOp } from "../../rpc/types.generated";
+import type { Approval, ControlOp, SandboxMode } from "../../rpc/types.generated";
 import { useAppStore } from "../../stores/app";
 import { permissionsPresetControl } from "../chat/slashCommands";
+
+interface ShowPermissions {
+  mode?: SandboxMode;
+  approval?: Approval;
+  network?: boolean | null;
+  gpu?: boolean | null;
+  writable_roots?: string[] | null;
+}
+
+interface ShowAutoState {
+  budget?: {
+    turns?: number | null;
+    time_ms?: number | null;
+    cost_usd?: number | null;
+  } | null;
+  started_at?: number;
+  turns_used?: number;
+  spent_usd?: number;
+}
+
+interface UsageContextStats {
+  estimated_tokens?: number | null;
+  measured_input_tokens?: number | null;
+  context_window?: number | null;
+  effective_context_window?: number | null;
+  input_budget?: number | null;
+}
+
+function derivePermissionsPreset(p: ShowPermissions | null | undefined): string | null {
+  if (!p?.mode || !p?.approval) return null;
+  if (p.mode === "read-only" && p.approval === "on-request") return "read-only";
+  if (p.mode === "workspace-write" && p.approval === "on-request") return "default";
+  if (p.mode === "workspace-write" && p.approval === "never") return "auto";
+  if (p.mode === "off" && p.approval === "on-request") return "full-access";
+  return null;
+}
+
+function formatRecapEntries(res: unknown): string {
+  if (Array.isArray(res)) {
+    const parts = res
+      .map((entry) => {
+        if (typeof entry === "string") return entry;
+        if (entry && typeof entry === "object" && typeof (entry as Record<string, unknown>).text === "string") {
+          return String((entry as Record<string, unknown>).text);
+        }
+        return "";
+      })
+      .filter(Boolean);
+    if (parts.length > 0) return parts.join("\n\n");
+  }
+  if (res && typeof res === "object" && typeof (res as Record<string, unknown>).summary === "string") {
+    return String((res as Record<string, unknown>).summary);
+  }
+  return JSON.stringify(res, null, 2);
+}
 
 interface TodoEntry {
   id?: number | string;
@@ -52,6 +107,8 @@ export const OverviewPanel: React.FC<{
   const [newTodoPhase, setNewTodoPhase] = useState("");
   const [collapsedPhases, setCollapsedPhases] = useState<Record<string, boolean>>({});
   const [busyOp, setBusyOp] = useState(false);
+  const [confirmForceWorktree, setConfirmForceWorktree] = useState(false);
+  const [recapText, setRecapText] = useState<string | null>(null);
 
   const { data: showRaw, refetch: refetchShow } = useQuery({
     queryKey: ["session-show", sessionId],
@@ -93,14 +150,15 @@ export const OverviewPanel: React.FC<{
   const backend = String(show.backend ?? "native");
   const backendProfile = show.backend_profile ? String(show.backend_profile) : null;
   const goalObj = show.goal as { text?: string; check?: string; done?: boolean } | null | undefined;
-  const autoObj = show.auto as { active?: boolean; turns_done?: number; max_turns?: number } | null | undefined;
-  const permObj = show.permissions as { preset?: string; network?: boolean; gpu?: boolean } | null | undefined;
-  const ctxWindow = Number(show.context_window ?? 0);
-  const ctxUsed = Number(
-    (show.context as Record<string, unknown> | undefined)?.tokens ??
-      usage.last_input_tokens ??
-      0,
+  const autoObj = (show.auto ?? null) as ShowAutoState | null;
+  const autoActive = autoObj != null;
+  const permObj = (show.permissions ?? null) as ShowPermissions | null;
+  const activePreset = derivePermissionsPreset(permObj);
+  const ctxObj = (usage.context ?? show.context ?? {}) as UsageContextStats;
+  const ctxWindow = Number(
+    ctxObj.effective_context_window ?? ctxObj.context_window ?? show.context_window ?? 0,
   );
+  const ctxUsed = Number(ctxObj.measured_input_tokens ?? ctxObj.estimated_tokens ?? 0);
   const ctxPct = ctxWindow > 0 ? Math.min(100, Math.round((ctxUsed / ctxWindow) * 100)) : 0;
 
   const todos: TodoEntry[] = useMemo(() => {
@@ -251,10 +309,8 @@ export const OverviewPanel: React.FC<{
     setBusyOp(true);
     try {
       const res = await rpc.call("session/recap", { session_id: sessionId });
-      const text =
-        typeof (res as Record<string, unknown>).summary === "string"
-          ? String((res as Record<string, unknown>).summary)
-          : JSON.stringify(res, null, 2);
+      const text = formatRecapEntries(res);
+      setRecapText(text);
       await navigator.clipboard.writeText(text).catch(() => {});
       pushToast("ok", "已生成阶段回顾并复制到剪贴板");
     } catch (err) {
@@ -374,6 +430,11 @@ export const OverviewPanel: React.FC<{
             <label className="mb-1 flex items-center gap-1 text-[11px]" style={{ color: "var(--text-secondary)" }}>
               <Shield size={11} />
               <span>权限预设</span>
+              {permObj?.mode && !activePreset && (
+                <span className="mono ml-auto text-[10px]" style={{ color: "var(--text-muted)" }}>
+                  {permObj.mode} · {permObj.approval}
+                </span>
+              )}
             </label>
             <div className="grid grid-cols-4 gap-1">
               {[
@@ -382,14 +443,18 @@ export const OverviewPanel: React.FC<{
                 { id: "auto", label: "自动" },
                 { id: "full-access", label: "完全" },
               ].map((p) => {
-                const active = (permObj?.preset ?? "default") === p.id;
+                const active = activePreset === p.id;
                 return (
                   <button
                     key={p.id}
                     type="button"
                     disabled={busyOp}
                     onClick={() => {
-                      const ctrl = permissionsPresetControl(p.id);
+                      const ctrl = permissionsPresetControl(p.id, {
+                        network: permObj?.network ?? null,
+                        gpu: permObj?.gpu ?? null,
+                        writable_roots: permObj?.writable_roots ?? null,
+                      });
                       if (ctrl) void applyControl(ctrl);
                     }}
                     className="rounded border py-1 text-[11px]"
@@ -407,14 +472,20 @@ export const OverviewPanel: React.FC<{
             <div className="mt-1.5 flex items-center gap-2 text-[11px]">
               <button
                 type="button"
-                disabled={busyOp}
+                disabled={busyOp || !permObj?.mode || !permObj?.approval}
                 onClick={() => {
-                  const ctrl = permissionsPresetControl(permObj?.preset ?? "default", {
-                    network: !permObj?.network,
+                  if (!permObj?.mode || !permObj?.approval) return;
+                  void applyControl({
+                    set_permissions: {
+                      sandbox: permObj.mode,
+                      approval: permObj.approval,
+                      network: !permObj.network,
+                      gpu: permObj.gpu ?? null,
+                      writable_roots: permObj.writable_roots ?? null,
+                    },
                   });
-                  if (ctrl) void applyControl(ctrl);
                 }}
-                className="rounded border px-2 py-0.5"
+                className="rounded border px-2 py-0.5 disabled:opacity-40"
                 style={{
                   borderColor: permObj?.network ? "var(--ok)" : "var(--border-subtle)",
                   background: permObj?.network ? "var(--ok-soft)" : "transparent",
@@ -425,14 +496,20 @@ export const OverviewPanel: React.FC<{
               </button>
               <button
                 type="button"
-                disabled={busyOp}
+                disabled={busyOp || !permObj?.mode || !permObj?.approval}
                 onClick={() => {
-                  const ctrl = permissionsPresetControl(permObj?.preset ?? "default", {
-                    gpu: !permObj?.gpu,
+                  if (!permObj?.mode || !permObj?.approval) return;
+                  void applyControl({
+                    set_permissions: {
+                      sandbox: permObj.mode,
+                      approval: permObj.approval,
+                      network: permObj.network ?? null,
+                      gpu: !permObj.gpu,
+                      writable_roots: permObj.writable_roots ?? null,
+                    },
                   });
-                  if (ctrl) void applyControl(ctrl);
                 }}
-                className="rounded border px-2 py-0.5"
+                className="rounded border px-2 py-0.5 disabled:opacity-40"
                 style={{
                   borderColor: permObj?.gpu ? "var(--ok)" : "var(--border-subtle)",
                   background: permObj?.gpu ? "var(--ok-soft)" : "transparent",
@@ -539,6 +616,29 @@ export const OverviewPanel: React.FC<{
             导出
           </button>
         </div>
+        {recapText && (
+          <div
+            className="space-y-1 rounded border p-2 text-[11px]"
+            style={{ background: "var(--bg-surface)", borderColor: "var(--border-subtle)" }}
+          >
+            <div className="flex items-center justify-between">
+              <span className="font-medium" style={{ color: "var(--accent)" }}>
+                阶段回顾
+              </span>
+              <button
+                type="button"
+                onClick={() => setRecapText(null)}
+                className="text-[10px] hover:underline"
+                style={{ color: "var(--text-muted)" }}
+              >
+                收起
+              </button>
+            </div>
+            <div className="max-h-48 overflow-y-auto whitespace-pre-wrap break-words leading-relaxed">
+              {recapText}
+            </div>
+          </div>
+        )}
       </section>
 
       {/* Goal & Autonomous mode */}
@@ -556,7 +656,7 @@ export const OverviewPanel: React.FC<{
             disabled={busyOp}
             onClick={() =>
               void applyControl(
-                autoObj?.active
+                autoActive
                   ? { stop_auto: {} }
                   : {
                       start_auto: {
@@ -568,19 +668,33 @@ export const OverviewPanel: React.FC<{
             }
             className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px]"
             style={{
-              background: autoObj?.active ? "var(--warn-soft)" : "var(--bg-elevated)",
-              color: autoObj?.active ? "var(--warn)" : "var(--text-secondary)",
+              background: autoActive ? "var(--warn-soft)" : "var(--bg-elevated)",
+              color: autoActive ? "var(--warn)" : "var(--text-secondary)",
             }}
           >
-            {autoObj?.active ? <Square size={10} /> : <Play size={10} />}
+            {autoActive ? <Square size={10} /> : <Play size={10} />}
             <span>
-              {autoObj?.active
-                ? `停止自主 (${autoObj.turns_done ?? 0}/${autoObj.max_turns ?? "∞"})`
+              {autoActive
+                ? `停止自主 (${autoObj.turns_used ?? 0}/${autoObj.budget?.turns ?? "∞"})`
                 : "开启自主"}
             </span>
           </button>
         </div>
-        {!autoObj?.active && (
+        {autoActive && (
+          <div
+            className="mono tabular flex flex-wrap items-center gap-x-3 gap-y-0.5 rounded px-2 py-1 text-[10px]"
+            style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
+          >
+            <span>
+              轮次: {autoObj.turns_used ?? 0}/{autoObj.budget?.turns ?? "∞"}
+            </span>
+            <span>
+              花费: ${(autoObj.spent_usd ?? 0).toFixed(4)}
+              {autoObj.budget?.cost_usd != null ? ` / $${autoObj.budget.cost_usd}` : ""}
+            </span>
+          </div>
+        )}
+        {!autoActive && (
           <div className="grid grid-cols-2 gap-1.5 text-[11px]">
             <input
               value={autoTurns}
@@ -624,7 +738,7 @@ export const OverviewPanel: React.FC<{
                 value={goalInput}
                 onChange={(e) => setGoalInput(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && goalInput.trim()) {
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing && goalInput.trim()) {
                     void applyControl({
                       set_goal: {
                         text: goalInput.trim(),
@@ -759,7 +873,7 @@ export const OverviewPanel: React.FC<{
               value={newTodoText}
               onChange={(e) => setNewTodoText(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter") addTodo();
+                if (e.key === "Enter" && !e.nativeEvent.isComposing) addTodo();
               }}
               placeholder="新增待办..."
               className="flex-1 rounded border px-2 py-1 text-xs"
@@ -829,16 +943,26 @@ export const OverviewPanel: React.FC<{
           )}
         </div>
 
-        {worktree && Boolean(worktree.path) && (
+        {worktree && Boolean(worktree.workspace) && (
           <div className="mt-2 border-t pt-2" style={{ borderColor: "var(--border-subtle)" }}>
-            <div className="mb-1 flex items-center gap-1 font-semibold">
-              <GitBranch size={12} />
-              <span>隔离 Worktree</span>
+            <div className="mb-1 flex items-center justify-between gap-1 font-semibold">
+              <span className="inline-flex items-center gap-1">
+                <GitBranch size={12} />
+                <span>隔离 Worktree</span>
+              </span>
+              {Boolean(worktree.dirty) && (
+                <span
+                  className="rounded px-1.5 py-0.5 text-[10px] font-normal"
+                  style={{ background: "var(--warn-soft)", color: "var(--warn)" }}
+                >
+                  有未提交改动
+                </span>
+              )}
             </div>
             <div className="mono break-all text-[11px]" style={{ color: "var(--text-secondary)" }}>
-              {String(worktree.branch ?? "")} · {String(worktree.path)}
+              {String(worktree.branch ?? "")} · {String(worktree.workspace)}
             </div>
-            <div className="mt-1.5 flex gap-1.5">
+            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => void removeWorktree(false)}
@@ -847,14 +971,38 @@ export const OverviewPanel: React.FC<{
               >
                 删除 Worktree
               </button>
-              <button
-                type="button"
-                onClick={() => void removeWorktree(true)}
-                className="rounded border px-2 py-0.5 text-[11px] hover:bg-[var(--danger-soft)]"
-                style={{ borderColor: "var(--danger)", color: "var(--danger)" }}
-              >
-                强制删除
-              </button>
+              {confirmForceWorktree ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmForceWorktree(false);
+                      void removeWorktree(true);
+                    }}
+                    className="rounded px-2 py-0.5 text-[11px] font-medium"
+                    style={{ background: "var(--danger)", color: "var(--text-inverse)" }}
+                  >
+                    确认强制删除?
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmForceWorktree(false)}
+                    className="rounded border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                    style={{ borderColor: "var(--border-subtle)", color: "var(--text-muted)" }}
+                  >
+                    取消
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmForceWorktree(true)}
+                  className="rounded border px-2 py-0.5 text-[11px] hover:bg-[var(--danger-soft)]"
+                  style={{ borderColor: "var(--danger)", color: "var(--danger)" }}
+                >
+                  强制删除
+                </button>
+              )}
             </div>
           </div>
         )}

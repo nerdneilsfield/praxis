@@ -651,11 +651,13 @@ interface AppStore {
 
   // Files & Toasts
   openWorkspaceFile: (target: Omit<OpenFileTarget, "nonce">) => void;
+  clearOpenFileTarget: () => void;
   pushToast: (kind: ToastNotice["kind"], text: string) => void;
   dismissToast: (id: number) => void;
 }
 
 let nextToastId = 1;
+let nextOpenFileNonce = 1;
 
 export const useAppStore = create<AppStore>((set, get) => ({
   theme: PALETTE_MODE_MAP[loadInitialPalette()],
@@ -1492,15 +1494,18 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }),
 
   openWorkspaceFile: (target) =>
-    set((s) =>
-      s.viewMode === "files"
-        ? { openFileTarget: { ...target, nonce: Date.now() } }
-        : {
-            rightDrawerOpen: true,
-            rightDrawerTab: "files",
-            openFileTarget: { ...target, nonce: Date.now() },
-          },
-    ),
+    set((s) => {
+      const openFileTarget = { ...target, nonce: nextOpenFileNonce++ };
+      if (s.viewMode === "files" || s.viewMode === "git" || s.viewMode === "board") {
+        return { viewMode: "files", openFileTarget };
+      }
+      return {
+        rightDrawerOpen: true,
+        rightDrawerTab: "files",
+        openFileTarget,
+      };
+    }),
+  clearOpenFileTarget: () => set({ openFileTarget: null }),
 
   pushToast: (kind, text) => {
     const id = nextToastId++;

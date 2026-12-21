@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Papa from "papaparse";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
@@ -21,9 +21,11 @@ import {
   Download,
   Heading,
   Plus,
+  Redo2,
   Sigma,
   Table2,
   Trash2,
+  Undo2,
 } from "lucide-react";
 
 type ChartKind = "bar" | "line" | "area" | "scatter";
@@ -56,9 +58,15 @@ export const CsvTableWorkbench: React.FC<{
   const [filterCol, setFilterCol] = useState<number | "all">("all");
   const [sortCol, setSortCol] = useState<number | null>(null);
   const [sortAsc, setSortAsc] = useState(true);
-  const [editingCell, setEditingCell] = useState<{ rowIdx: number; colIdx: number; val: string } | null>(
-    null,
-  );
+  const [editingCell, setEditingCell] = useState<{
+    rowIdx: number;
+    colIdx: number;
+    val: string;
+    original: string;
+  } | null>(null);
+  const [undoStack, setUndoStack] = useState<string[]>([]);
+  const [redoStack, setRedoStack] = useState<string[]>([]);
+  const rootRef = useRef<HTMLDivElement | null>(null);
 
   // Chart config
   const [chartKind, setChartKind] = useState<ChartKind>("bar");
@@ -115,16 +123,76 @@ export const CsvTableWorkbench: React.FC<{
   });
 
   const emitMatrix = (nextMatrix: string[][]) => {
-    const out = Papa.unparse(nextMatrix, { delimiter, newline: "\n" });
-    onChangeContent(out + "\n");
+    const out = Papa.unparse(nextMatrix, { delimiter, newline: "\n" }) + "\n";
+    if (out === content) return;
+    setUndoStack((prev) => [...prev.slice(-39), content]);
+    setRedoStack([]);
+    onChangeContent(out);
   };
+
+  const handleUndo = useCallback(() => {
+    if (readOnly || undoStack.length === 0) return;
+    const prev = undoStack[undoStack.length - 1];
+    setUndoStack((s) => s.slice(0, -1));
+    setRedoStack((s) => [...s.slice(-39), content]);
+    setEditingCell(null);
+    onChangeContent(prev);
+  }, [readOnly, undoStack, content, onChangeContent]);
+
+  const handleRedo = useCallback(() => {
+    if (readOnly || redoStack.length === 0) return;
+    const next = redoStack[redoStack.length - 1];
+    setRedoStack((s) => s.slice(0, -1));
+    setUndoStack((s) => [...s.slice(-39), content]);
+    setEditingCell(null);
+    onChangeContent(next);
+  }, [readOnly, redoStack, content, onChangeContent]);
+
+  useEffect(() => {
+    if (readOnly) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
+      const key = e.key.toLowerCase();
+      if (key !== "z" && key !== "y") return;
+      const active = document.activeElement as HTMLElement | null;
+      if (
+        active &&
+        (active.tagName === "INPUT" ||
+          active.tagName === "TEXTAREA" ||
+          active.isContentEditable ||
+          Boolean(active.closest(".cm-editor")))
+      ) {
+        return;
+      }
+      if (rootRef.current && active && !rootRef.current.contains(active) && active !== document.body) {
+        return;
+      }
+      if (key === "z" && !e.shiftKey) {
+        if (undoStack.length > 0) {
+          e.preventDefault();
+          handleUndo();
+        }
+      } else if ((key === "z" && e.shiftKey) || (key === "y" && !e.shiftKey)) {
+        if (redoStack.length > 0) {
+          e.preventDefault();
+          handleRedo();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [readOnly, undoStack.length, redoStack.length, handleUndo, handleRedo]);
 
   const commitCellEdit = () => {
     if (!editingCell || readOnly) {
       setEditingCell(null);
       return;
     }
-    const { rowIdx, colIdx, val } = editingCell;
+    const { rowIdx, colIdx, val, original } = editingCell;
+    if (val === original) {
+      setEditingCell(null);
+      return;
+    }
     const rawIdx = rowIdx + parsed.rawOffset;
     const next = parsed.normalized.map((r) => r.slice());
     if (next[rawIdx]) {
@@ -161,11 +229,14 @@ export const CsvTableWorkbench: React.FC<{
     URL.revokeObjectURL(url);
   };
 
-  // Column statistics
+  // Column statistics (loop-based min/max avoids spread stack overflow on 100k+ rows)
   const columnStats = useMemo(() => {
     return parsed.header.map((name, cIdx) => {
       let nonEmpty = 0;
-      const nums: number[] = [];
+      let numCount = 0;
+      let sum = 0;
+      let min = Infinity;
+      let max = -Infinity;
       const uniq = new Set<string>();
       for (const { cells } of indexedRows) {
         const s = String(cells[cIdx] ?? "").trim();
@@ -173,20 +244,21 @@ export const CsvTableWorkbench: React.FC<{
         nonEmpty++;
         if (uniq.size <= 5000) uniq.add(s);
         const n = Number(s);
-        if (!Number.isNaN(n)) nums.push(n);
+        if (!Number.isNaN(n)) {
+          numCount++;
+          sum += n;
+          if (n < min) min = n;
+          if (n > max) max = n;
+        }
       }
-      const sum = nums.reduce((a, b) => a + b, 0);
-      const min = nums.length > 0 ? Math.min(...nums) : null;
-      const max = nums.length > 0 ? Math.max(...nums) : null;
-      const mean = nums.length > 0 ? sum / nums.length : null;
       return {
         name: name || `C${cIdx + 1}`,
         nonEmpty,
         unique: uniq.size,
-        numCount: nums.length,
-        min,
-        max,
-        mean,
+        numCount,
+        min: numCount > 0 ? min : null,
+        max: numCount > 0 ? max : null,
+        mean: numCount > 0 ? sum / numCount : null,
         sum,
       };
     });
@@ -216,7 +288,7 @@ export const CsvTableWorkbench: React.FC<{
   }, [indexedRows, safeX, safeY, chartKind]);
 
   return (
-    <div className="flex h-full flex-col gap-2 text-xs">
+    <div ref={rootRef} className="flex h-full flex-col gap-2 text-xs">
       {/* Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-1.5">
         <div className="flex items-center gap-1">
@@ -259,16 +331,40 @@ export const CsvTableWorkbench: React.FC<{
             <span>{hasHeader ? "含表头" : "无表头"}</span>
           </button>
           {!readOnly && (
-            <button
-              type="button"
-              onClick={addRow}
-              className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
-              style={{ borderColor: "var(--border-default)" }}
-              title="末尾新增一行"
-            >
-              <Plus size={11} />
-              <span>加行</span>
-            </button>
+            <>
+              <button
+                type="button"
+                disabled={undoStack.length === 0}
+                onClick={handleUndo}
+                className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                style={{ borderColor: "var(--border-default)" }}
+                title="撤销编辑 (Cmd/Ctrl+Z)"
+              >
+                <Undo2 size={11} />
+                <span>撤销</span>
+              </button>
+              <button
+                type="button"
+                disabled={redoStack.length === 0}
+                onClick={handleRedo}
+                className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                style={{ borderColor: "var(--border-default)" }}
+                title="重做编辑 (Cmd/Ctrl+Shift+Z)"
+              >
+                <Redo2 size={11} />
+                <span>重做</span>
+              </button>
+              <button
+                type="button"
+                onClick={addRow}
+                className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
+                style={{ borderColor: "var(--border-default)" }}
+                title="末尾新增一行"
+              >
+                <Plus size={11} />
+                <span>加行</span>
+              </button>
+            </>
           )}
           <button
             type="button"
@@ -382,6 +478,8 @@ export const CsvTableWorkbench: React.FC<{
                     {parsed.header.map((_, cIdx) => {
                       const isEditing =
                         editingCell?.rowIdx === bodyIdx && editingCell?.colIdx === cIdx;
+                      const rawCellVal = String(cells[cIdx] ?? "");
+                      const hasNewline = rawCellVal.includes("\n") || rawCellVal.includes("\r");
                       return (
                         <div
                           key={cIdx}
@@ -390,34 +488,57 @@ export const CsvTableWorkbench: React.FC<{
                               setEditingCell({
                                 rowIdx: bodyIdx,
                                 colIdx: cIdx,
-                                val: String(cells[cIdx] ?? ""),
+                                val: rawCellVal,
+                                original: rawCellVal,
                               });
                             }
                           }}
-                          className="flex min-w-[110px] flex-1 items-center truncate border-r px-2"
+                          className={`relative flex min-w-[110px] flex-1 items-center border-r px-2 ${
+                            isEditing ? "z-20 overflow-visible" : "truncate"
+                          }`}
                           style={{ borderColor: "var(--border-subtle)" }}
-                          title={readOnly ? String(cells[cIdx] ?? "") : "双击编辑单元格"}
+                          title={
+                            readOnly
+                              ? rawCellVal
+                              : rawCellVal
+                                ? `${rawCellVal}\n（双击编辑，Shift+Enter 换行）`
+                                : "双击编辑单元格"
+                          }
                         >
                           {isEditing ? (
-                            <input
+                            <textarea
                               autoFocus
+                              rows={
+                                editingCell.val.includes("\n") || editingCell.val.includes("\r")
+                                  ? Math.min(5, editingCell.val.split(/\r?\n/).length + 1)
+                                  : 1
+                              }
                               value={editingCell.val}
                               onChange={(e) =>
                                 setEditingCell({ ...editingCell, val: e.target.value })
                               }
                               onBlur={commitCellEdit}
                               onKeyDown={(e) => {
-                                if (e.key === "Enter") commitCellEdit();
-                                if (e.key === "Escape") setEditingCell(null);
+                                if (e.nativeEvent.isComposing) return;
+                                if (e.key === "Enter" && !e.shiftKey) {
+                                  e.preventDefault();
+                                  commitCellEdit();
+                                } else if (e.key === "Escape") {
+                                  e.preventDefault();
+                                  setEditingCell(null);
+                                }
                               }}
-                              className="w-full rounded border px-1 py-0.5 text-xs"
+                              className="absolute left-0 top-0 z-30 min-h-[26px] w-full resize-y rounded border px-1.5 py-0.5 text-xs leading-snug shadow-md"
                               style={{
                                 background: "var(--bg-input)",
                                 borderColor: "var(--signal)",
+                                minWidth: "160px",
                               }}
                             />
                           ) : (
-                            <span className="truncate">{cells[cIdx] ?? ""}</span>
+                            <span className="truncate">
+                              {hasNewline ? rawCellVal.replace(/\r?\n/g, " ↵ ") : rawCellVal}
+                            </span>
                           )}
                         </div>
                       );

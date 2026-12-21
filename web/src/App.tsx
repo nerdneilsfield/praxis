@@ -223,11 +223,20 @@ export const App: React.FC = () => {
         e.preventDefault();
         setViewMode(useAppStore.getState().viewMode === "board" ? "chat" : "board");
       } else if (e.altKey && !e.ctrlKey && !e.metaKey && /^[1-9]$/.test(e.key)) {
-        const idx = Number(e.key) - 1;
-        const tabs = useAppStore.getState().openTabs;
-        if (tabs[idx]) {
-          e.preventDefault();
-          selectSession(tabs[idx]);
+        const activeEl = document.activeElement as HTMLElement | null;
+        const isEditable =
+          activeEl &&
+          (activeEl.tagName === "INPUT" ||
+            activeEl.tagName === "TEXTAREA" ||
+            activeEl.isContentEditable ||
+            Boolean(activeEl.closest(".cm-editor")));
+        if (!isEditable) {
+          const idx = Number(e.key) - 1;
+          const tabs = useAppStore.getState().openTabs;
+          if (tabs[idx]) {
+            e.preventDefault();
+            selectSession(tabs[idx]);
+          }
         }
       } else if (e.key === "Escape" && useAppStore.getState().activeModal) {
         setActiveModal(null);
@@ -301,11 +310,18 @@ export const App: React.FC = () => {
     activeShow.permissions && typeof activeShow.permissions === "object"
       ? String((activeShow.permissions as Record<string, unknown>).preset ?? "")
       : "";
-  const ctxWindow = Number(activeShow.context_window ?? 0);
-  const ctxUsed = Number(
-    (activeShow.context as Record<string, unknown> | undefined)?.tokens ??
-      activeUsage.last_input_tokens ??
+  const usageCtx =
+    activeUsage.context && typeof activeUsage.context === "object"
+      ? (activeUsage.context as Record<string, unknown>)
+      : undefined;
+  const ctxWindow = Number(
+    usageCtx?.effective_context_window ??
+      usageCtx?.context_window ??
+      activeShow.context_window ??
       0,
+  );
+  const ctxUsed = Number(
+    usageCtx?.measured_input_tokens ?? usageCtx?.estimated_tokens ?? 0,
   );
   const ctxPct = ctxWindow > 0 ? Math.min(100, Math.round((ctxUsed / ctxWindow) * 100)) : null;
   const sessionCostLabel = formatCost(activeSummary?.own_cost_usd);
@@ -545,10 +561,10 @@ export const App: React.FC = () => {
           </div>
         </div>
 
-        {/* Center Segmented Workspace Stage Switcher (Chat | Full-Screen Files | Full-Screen Git | Board) */}
+        {/* Center Segmented Workspace Stage Switcher (Chat | Files | Git | Board) */}
         <nav
           aria-label="主工作台视图切换"
-          className="hidden shrink-0 items-center gap-0.5 rounded-lg border p-0.5 md:flex"
+          className="flex shrink-0 items-center gap-0.5 rounded-lg border p-0.5"
           style={{
             background: "var(--bg-shell)",
             borderColor: "var(--border-default)",
@@ -557,7 +573,7 @@ export const App: React.FC = () => {
           {(
             [
               ["chat", "对话", <MessageSquare key="c" size={12} />, 0],
-              ["files", "文件全屏", <FileCode2 key="f" size={12} />, 0],
+              ["files", "文件", <FileCode2 key="f" size={12} />, 0],
               ["git", "Git", <FileDiff key="g" size={12} />, gitDirtyCount],
               ["board", "看板", <LayoutGrid key="b" size={12} />, 0],
             ] as const
@@ -568,7 +584,8 @@ export const App: React.FC = () => {
                 key={id}
                 type="button"
                 onClick={() => setViewMode(id)}
-                className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium"
+                title={label}
+                className="inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium md:px-2.5"
                 style={{
                   background: active ? "var(--bg-surface)" : "transparent",
                   color: active ? "var(--text-primary)" : "var(--text-secondary)",
@@ -576,7 +593,7 @@ export const App: React.FC = () => {
                 }}
               >
                 <span style={{ color: active ? "var(--signal)" : "currentColor" }}>{icon}</span>
-                <span>{label}</span>
+                <span className="hidden md:inline">{label}</span>
                 {badge > 0 && (
                   <span
                     className="tabular rounded-full px-1.5 text-[10px]"
@@ -620,16 +637,6 @@ export const App: React.FC = () => {
               <ListTree size={14} />
             </button>
           )}
-
-          <button
-            type="button"
-            onClick={() => setViewMode(viewMode === "board" ? "chat" : "board")}
-            className="inline-flex h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
-            style={{ color: viewMode === "board" ? "var(--accent)" : "var(--text-secondary)" }}
-            title="多会话看板 (Ctrl+G)"
-          >
-            <LayoutGrid size={14} />
-          </button>
 
           <button
             type="button"
@@ -699,7 +706,7 @@ export const App: React.FC = () => {
               onClick={() => setSidebarOpen(false)}
             />
             <div
-              className="fixed inset-y-0 left-0 z-30 w-[272px] shrink-0 md:static md:z-auto md:w-[var(--sidebar-w)]"
+              className="praxis-sidebar-shell fixed inset-y-0 left-0 z-30 w-[272px] shrink-0 md:static md:z-auto md:w-[var(--sidebar-w)]"
               style={{ ["--sidebar-w" as string]: `${sidebarWidth}px` }}
             >
               <Sidebar />
@@ -822,6 +829,7 @@ export const App: React.FC = () => {
               </div>
 
               <Timeline
+                key={activeSessionId}
                 sessionId={activeSessionId}
                 workspace={activeWorkspace}
                 live={activeLive}
@@ -872,15 +880,15 @@ export const App: React.FC = () => {
                       <span className="truncate">{shortDir(activeWorkspace)}</span>
                     </button>
                   )}
-                  {activeGitInfo?.branch && (
+                  {(activeGitStatus?.branch || activeGitInfo?.branch) && (
                     <button
                       type="button"
-                      onClick={() => openRightTab("diff")}
+                      onClick={() => setViewMode("git")}
                       className="mono inline-flex shrink-0 items-center gap-1 hover:text-[var(--text-primary)]"
-                      title="查看工作区 Diff"
+                      title="点击打开全屏 Git & Diff 控制中心"
                     >
                       <GitBranch size={11} />
-                      <span>{activeGitInfo.branch}</span>
+                      <span>{activeGitStatus?.branch || activeGitInfo?.branch}</span>
                     </button>
                   )}
                   {activeModel && (
@@ -896,22 +904,6 @@ export const App: React.FC = () => {
                   )}
                 </div>
                 <div className="flex shrink-0 items-center gap-2.5">
-                  {activeMode && (
-                    <button
-                      type="button"
-                      onClick={() => openRightTab("overview")}
-                      className="rounded px-1.5 py-0.2 font-medium hover:bg-[var(--bg-hover)]"
-                      style={{
-                        background:
-                          activeMode === "plan" ? "var(--warn-soft)" : "var(--bg-elevated)",
-                        color:
-                          activeMode === "plan" ? "var(--warn)" : "var(--text-secondary)",
-                      }}
-                      title="点击切换 Build / Plan 模式"
-                    >
-                      {activeMode === "plan" ? "Plan" : "Build"}
-                    </button>
-                  )}
                   {activePermPreset && (
                     <button
                       type="button"
@@ -1051,7 +1043,7 @@ export const App: React.FC = () => {
                 </button>
               </div>
 
-              <div className="min-h-0 flex-1 overflow-y-auto">
+              <div className="praxis-right-drawer-body min-h-0 flex-1 overflow-y-auto">
                 <Suspense fallback={<PanelFallback />}>
                   {rightDrawerTab === "decisions" ? (
                     <DecisionPanel />
@@ -1060,7 +1052,11 @@ export const App: React.FC = () => {
                       请先选择一个会话。
                     </div>
                   ) : rightDrawerTab === "overview" ? (
-                    <OverviewPanel sessionId={activeSessionId} workspace={activeWorkspace} />
+                    <OverviewPanel
+                      key={activeSessionId}
+                      sessionId={activeSessionId}
+                      workspace={activeWorkspace}
+                    />
                   ) : rightDrawerTab === "files" ? (
                     <FileWorkbenchPanel
                       key={`drawer-${activeWorkspace}`}
@@ -1075,9 +1071,13 @@ export const App: React.FC = () => {
                       onToggleFullScreen={() => toggleStudioFullscreen("git")}
                     />
                   ) : rightDrawerTab === "jobs" ? (
-                    <JobsArtifactsPanel sessionId={activeSessionId} />
+                    <JobsArtifactsPanel key={activeSessionId} sessionId={activeSessionId} />
                   ) : (
-                    <WebHandoffPanel sessionId={activeSessionId} workspace={activeWorkspace} />
+                    <WebHandoffPanel
+                      key={activeSessionId}
+                      sessionId={activeSessionId}
+                      workspace={activeWorkspace}
+                    />
                   )}
                 </Suspense>
               </div>

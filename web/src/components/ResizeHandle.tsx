@@ -1,4 +1,4 @@
-import React, { useRef } from "react";
+import React, { useEffect, useRef } from "react";
 
 export const ResizeHandle: React.FC<{
   side: "left" | "right";
@@ -10,9 +10,17 @@ export const ResizeHandle: React.FC<{
   label: string;
 }> = ({ side, width, min, max, defaultWidth, onResize, label }) => {
   const draggingRef = useRef(false);
+  const cleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      cleanupRef.current?.();
+    };
+  }, []);
 
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
+    cleanupRef.current?.();
     draggingRef.current = true;
     const startX = e.clientX;
     const startWidth = width;
@@ -26,16 +34,22 @@ export const ResizeHandle: React.FC<{
       onResize(Math.max(min, Math.min(max, Math.round(next))));
     };
 
-    const onUp = () => {
+    const cleanup = () => {
       draggingRef.current = false;
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
       window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointerup", cleanup);
+      window.removeEventListener("pointercancel", cleanup);
+      if (cleanupRef.current === cleanup) {
+        cleanupRef.current = null;
+      }
     };
 
+    cleanupRef.current = cleanup;
     window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointerup", cleanup);
+    window.addEventListener("pointercancel", cleanup);
   };
 
   return (
