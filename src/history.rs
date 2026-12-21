@@ -1520,11 +1520,13 @@ pub(crate) fn latest_acp_config_options(
     let Some(raw) = raw else {
         return Ok(None);
     };
-    let payload: Value = serde_json::from_str(&raw)?;
-    let Some(options) = payload.get("options").cloned() else {
-        return Ok(None);
-    };
-    Ok(serde_json::from_value(options).ok())
+    #[derive(serde::Deserialize)]
+    struct Payload {
+        options: Vec<crate::acp_client::AcpConfigOption>,
+    }
+    Ok(serde_json::from_str::<Payload>(&raw)
+        .ok()
+        .map(|payload| payload.options))
 }
 
 /// The owner and name of a session, when the session exists.

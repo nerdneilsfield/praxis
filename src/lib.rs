@@ -34,6 +34,8 @@ pub mod inspect;
 pub mod logging;
 #[cfg(feature = "local")]
 mod mcp;
+#[cfg(feature = "local")]
+pub mod mcp_server;
 pub mod mode;
 #[cfg(feature = "local")]
 mod nickname;
@@ -71,7 +73,7 @@ pub use agent::{Session, run_configured};
 pub use ops::{ControlOp, TurnOp, parse_auto_budget};
 
 /// Embedded built-in skills available in both `local` and `--no-default-features` builds.
-pub const BUILTIN_SKILLS: [(&str, &str); 8] = [
+pub const BUILTIN_SKILLS: [(&str, &str); 9] = [
     (
         "praxis-python",
         include_str!("skills/builtin/praxis-python/SKILL.md"),
@@ -108,6 +110,10 @@ pub const BUILTIN_SKILLS: [(&str, &str); 8] = [
             include_str!("skills/builtin/praxis-workflow/review.py"),
             "```\n",
         ),
+    ),
+    (
+        "praxis-acp",
+        include_str!("skills/builtin/praxis-acp/SKILL.md"),
     ),
 ];
 

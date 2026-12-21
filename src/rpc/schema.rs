@@ -414,6 +414,14 @@ pub fn document() -> Value {
     add("skills/list", p, json!({ "type": "object" }));
 
     let p = generator
+        .subschema_for::<types::SkillsReadParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::SkillsReadResult>()
+        .to_value();
+    add("skills/read", p, r);
+
+    let p = generator
         .subschema_for::<types::WorkspaceConfigParams>()
         .to_value();
     add("mcp/list", p, json!({ "type": "object" }));
@@ -556,6 +564,14 @@ pub fn document() -> Value {
         .to_value();
     let r = generator.subschema_for::<types::EmptyResult>().to_value();
     add("session/questionReply", p, r);
+
+    let p = generator
+        .subschema_for::<types::SessionAskUserParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::SessionAskUserResult>()
+        .to_value();
+    add("session/askUser", p, r);
 
     let p = generator
         .subschema_for::<types::GroupListParams>()

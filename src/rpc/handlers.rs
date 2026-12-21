@@ -18,21 +18,22 @@ use super::{
         JobsListParams, JobsListResult, JobsReadParams, JobsReadResult, JobsStartParams,
         JobsStopParams, MAX_FILE_RPC_BYTES, ModelsListParams, Origin, RpcErrorCode, RpcErrorData,
         ScheduleAddParams, ScheduleInfo, ScheduleListParams, ScheduleListResult,
-        ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult, SessionBlobParams,
-        SessionBlobResult, SessionBtwCancelParams, SessionBtwParams, SessionBtwResult,
-        SessionCreateParams, SessionCreateResult, SessionDiscardResult, SessionEnqueueParams,
-        SessionEvent, SessionExportParams, SessionExportResult, SessionForkParams,
-        SessionForkResult, SessionHandoffParams, SessionHandoffReadParams,
-        SessionHistoryAroundParams, SessionHistoryAroundResult, SessionHistoryPageParams,
-        SessionHistoryPageResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
-        SessionImportParams, SessionImportPreviewParams, SessionImportPreviewResult,
-        SessionImportResult, SessionNameParams, SessionNameResult, SessionPeerControlParams,
-        SessionPeerStatusResult, SessionPeersResult, SessionPendingResult,
-        SessionQuestionReplyParams, SessionReplyResult, SessionResolveParams, SessionResolveResult,
-        SessionRevertResult, SessionRunState, SessionSummary, SessionUnwatchParams,
-        SessionWatchInfo, SessionWatchParams, SessionWatchResult, SessionWatchesParams,
-        SessionWatchesResult, SessionWebSearchesParams, SessionWebSearchesResult,
-        SessionWorktreeRemoveParams, SessionsListParams, SessionsListResult, TerminalCloseParams,
+        ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult, SessionAskUserParams,
+        SessionAskUserResult, SessionBlobParams, SessionBlobResult, SessionBtwCancelParams,
+        SessionBtwParams, SessionBtwResult, SessionCreateParams, SessionCreateResult,
+        SessionDiscardResult, SessionEnqueueParams, SessionEvent, SessionExportParams,
+        SessionExportResult, SessionForkParams, SessionForkResult, SessionHandoffParams,
+        SessionHandoffReadParams, SessionHistoryAroundParams, SessionHistoryAroundResult,
+        SessionHistoryPageParams, SessionHistoryPageResult, SessionHistoryParams,
+        SessionHistoryResult, SessionIdParams, SessionImportParams, SessionImportPreviewParams,
+        SessionImportPreviewResult, SessionImportResult, SessionNameParams, SessionNameResult,
+        SessionPeerControlParams, SessionPeerStatusResult, SessionPeersResult,
+        SessionPendingResult, SessionQuestionReplyParams, SessionReplyResult, SessionResolveParams,
+        SessionResolveResult, SessionRevertResult, SessionRunState, SessionSummary,
+        SessionUnwatchParams, SessionWatchInfo, SessionWatchParams, SessionWatchResult,
+        SessionWatchesParams, SessionWatchesResult, SessionWebSearchesParams,
+        SessionWebSearchesResult, SessionWorktreeRemoveParams, SessionsListParams,
+        SessionsListResult, SkillsReadParams, SkillsReadResult, TerminalCloseParams,
         TerminalCreateParams, TerminalInfo, TerminalListParams, TerminalListResult,
         TerminalResizeParams, TerminalSubscribeParams, TerminalWriteParams, TrustStatusKind,
         TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult, UiPanelInfo,
@@ -662,6 +663,21 @@ pub(super) fn decision_answer(
     )
     .map_err(map_op_err)?;
     Ok(DecisionAnswerResult { resolved: true })
+}
+
+pub(super) fn session_ask_user(
+    svc: &Service,
+    params: SessionAskUserParams,
+    disconnected: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::result::Result<SessionAskUserResult, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "session/askUser")?;
+    if params.workspace.is_some() {
+        session_workspace(svc, &params.session_id, params.workspace.as_deref())?;
+    }
+    let (accepted, answers) =
+        daemon::ask_user_op(svc, &params.session_id, params.questions, disconnected)
+            .map_err(map_op_err)?;
+    Ok(SessionAskUserResult { accepted, answers })
 }
 
 pub(super) fn session_create(
@@ -3113,6 +3129,204 @@ pub(super) fn skills_list(
     let config =
         Config::load(options).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     Ok(inspect::skills_json(&config))
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct SkillFrontmatter {
+    name: Option<String>,
+    description: String,
+    #[serde(rename = "disable-model-invocation")]
+    disable_model_invocation: Option<bool>,
+}
+
+fn parse_skill_frontmatter(text: &str) -> Option<SkillFrontmatter> {
+    let text = text.trim_start_matches('\u{feff}');
+    let rest = text
+        .strip_prefix("---\r\n")
+        .or_else(|| text.strip_prefix("---\n"))
+        .or_else(|| text.strip_prefix("---\r"));
+    let Some(rest) = rest else {
+        return Some(SkillFrontmatter::default());
+    };
+    let mut start = 0;
+    let yaml = loop {
+        let rel = rest[start..].find("---")?;
+        let pos = start + rel;
+        if pos == 0 || matches!(rest.as_bytes()[pos - 1], b'\n' | b'\r') {
+            let tail = &rest[pos + 3..];
+            if !tail.is_empty() && !tail.starts_with('\n') && !tail.starts_with('\r') {
+                return None;
+            }
+            break &rest[..pos];
+        }
+        start = pos + 3;
+    };
+    if yaml.trim().is_empty() {
+        return None;
+    }
+    let yaml = if yaml.contains('\r') {
+        std::borrow::Cow::Owned(yaml.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(yaml)
+    };
+    serde_saphyr::from_str(&yaml).ok()
+}
+
+fn try_read_direct_skill(
+    root: &Path,
+    name: &str,
+    follow_links: bool,
+) -> Option<std::result::Result<SkillsReadResult, ErrorObjectOwned>> {
+    let dir = root.join(name);
+    if !follow_links {
+        let dir_meta = std::fs::symlink_metadata(&dir).ok()?;
+        if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
+            return None;
+        }
+    }
+    let skill_file = dir.join("SKILL.md");
+    let file_meta = std::fs::symlink_metadata(&skill_file).ok()?;
+    if !file_meta.is_file() && !(follow_links && file_meta.file_type().is_symlink()) {
+        return None;
+    }
+    if follow_links && !skill_file.is_file() {
+        return None;
+    }
+    let content = match std::fs::read_to_string(&skill_file) {
+        Ok(content) => content,
+        Err(err) => {
+            return Some(Err(rpc_error(
+                RpcErrorCode::Failed,
+                format!("{}: {err}", skill_file.display()),
+            )));
+        }
+    };
+    let meta = parse_skill_frontmatter(&content)?;
+    let effective_name = meta
+        .name
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| name.to_owned());
+    if effective_name != name {
+        return None;
+    }
+    if meta.disable_model_invocation.unwrap_or(false) {
+        return Some(Err(rpc_error(
+            RpcErrorCode::NotFound,
+            format!("unknown skill {name:?}"),
+        )));
+    }
+    Some(Ok(SkillsReadResult {
+        name: effective_name,
+        description: meta.description,
+        source: skill_file.display().to_string(),
+        content,
+    }))
+}
+
+pub(super) fn skills_read(
+    svc: &Service,
+    params: SkillsReadParams,
+) -> std::result::Result<SkillsReadResult, ErrorObjectOwned> {
+    let name = params.name.trim();
+    if name.is_empty() {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            "skill name must not be empty",
+        ));
+    }
+    let ws = params.workspace.as_deref().map(expand_path);
+    check_config_query(svc, params.origin.as_ref(), ws.as_deref())?;
+    let options = build_options(
+        svc,
+        params.origin.as_ref(),
+        ws,
+        params.config.as_deref(),
+        None,
+        None,
+        None,
+    )?;
+    let trust = ProjectTrust::from_options(&options)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    let config_path = config::global_config_path(options.config.as_deref())
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+
+    let safe_dir =
+        !name.starts_with('.') && name != "node_modules" && !name.contains(['/', '\\', '\0']);
+    if safe_dir {
+        if trust.status.is_trusted()
+            && let Some(res) =
+                try_read_direct_skill(&trust.root.join(".agents/skills"), name, false)
+        {
+            return res;
+        }
+        if let Some(config_dir) = config_path.parent()
+            && let Some(res) = try_read_direct_skill(&config_dir.join("skills"), name, true)
+        {
+            return res;
+        }
+        if let Some(home) = std::env::var_os("HOME")
+            && let Some(res) =
+                try_read_direct_skill(&PathBuf::from(home).join(".agents/skills"), name, true)
+        {
+            return res;
+        }
+    }
+
+    if let Some(text) = crate::read_builtin_skill(name) {
+        let description = parse_skill_frontmatter(text)
+            .map(|meta| meta.description)
+            .unwrap_or_default();
+        return Ok(SkillsReadResult {
+            name: name.to_owned(),
+            description,
+            source: format!("builtin:{name}"),
+            content: text.to_owned(),
+        });
+    }
+
+    let config = Config::load_with_trust(options, None, trust)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    let report = inspect::skills_json(&config);
+    if let Some(entry) = report["skills"]
+        .as_array()
+        .and_then(|list| list.iter().find(|s| s["name"].as_str() == Some(name)))
+    {
+        if entry["model_invocation"].as_bool() == Some(false) {
+            return Err(rpc_error(
+                RpcErrorCode::NotFound,
+                format!("unknown skill {name:?}"),
+            ));
+        }
+        let scope = entry["scope"].as_str().unwrap_or("builtin");
+        let path_str = entry["path"].as_str().unwrap_or("");
+        let description = entry["description"].as_str().unwrap_or("").to_owned();
+        let content = if scope == "builtin" || path_str.starts_with("builtin:") {
+            crate::read_builtin_skill(name)
+                .ok_or_else(|| {
+                    rpc_error(RpcErrorCode::NotFound, format!("unknown skill {name:?}"))
+                })?
+                .to_owned()
+        } else {
+            std::fs::read_to_string(path_str)
+                .map_err(|e| rpc_error(RpcErrorCode::Failed, format!("{path_str}: {e}")))?
+        };
+        let source = if path_str.is_empty() {
+            scope.to_owned()
+        } else {
+            path_str.to_owned()
+        };
+        return Ok(SkillsReadResult {
+            name: name.to_owned(),
+            description,
+            source,
+            content,
+        });
+    }
+    Err(rpc_error(
+        RpcErrorCode::NotFound,
+        format!("unknown skill {name:?}"),
+    ))
 }
 
 pub(super) fn mcp_list(

@@ -6,8 +6,9 @@ use super::{
         AgentWaitNotification, AgentWaitParams, ClientInfo, DaemonStatusParams, EventsWatchParams,
         GroupWaitNotification, GroupWaitParams, InitializeParams, InitializeResult, Origin,
         PeerEventsParams, RpcErrorCode, SessionAskNotification, SessionAskParams,
-        SessionBtwNotification, SessionBtwParams, SessionNotification, SessionSubscribeParams,
-        TerminalOutputNotification, TerminalSubscribeParams, WatchNotification,
+        SessionAskUserParams, SessionBtwNotification, SessionBtwParams, SessionNotification,
+        SessionSubscribeParams, TerminalOutputNotification, TerminalSubscribeParams,
+        WatchNotification,
     },
 };
 use crate::{Result, config::Permission, daemon, history};
@@ -61,6 +62,7 @@ impl RpcContext {
 struct ConnectionState {
     initialized: AtomicBool,
     build_match: AtomicBool,
+    disconnected: Arc<AtomicBool>,
     client: std::sync::Mutex<Option<ClientInfo>>,
     lagged: tokio::sync::Notify,
 }
@@ -226,6 +228,7 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
     register_blocking_default(&mut module, "config/show", handlers::config_show);
     register_blocking_default(&mut module, "daemon/logs", handlers::daemon_logs);
     register_blocking_default(&mut module, "skills/list", handlers::skills_list);
+    register_blocking(&mut module, "skills/read", handlers::skills_read);
     register_blocking_default(&mut module, "mcp/list", handlers::mcp_list);
     register_blocking_default(&mut module, "doctor/run", handlers::doctor_run);
     register_blocking_default(&mut module, "auth/status", handlers::auth_status);
@@ -268,6 +271,21 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
         "session/questionReply",
         handlers::session_question_reply,
     );
+    module
+        .register_async_method("session/askUser", |params, svc, ext| async move {
+            let parsed: SessionAskUserParams = params.parse()?;
+            let disconnected = ext
+                .get::<Arc<ConnectionState>>()
+                .map(|conn| Arc::clone(&conn.disconnected))
+                .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+            let svc = Arc::clone(&svc);
+            tokio::task::spawn_blocking(move || {
+                handlers::session_ask_user(&svc, parsed, disconnected)
+            })
+            .await
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, format!("task failed: {e}")))?
+        })
+        .expect("register session/askUser");
     register_blocking(&mut module, "group/list", handlers::group_list);
     register_blocking(&mut module, "group/get", handlers::group_get);
     register_blocking(&mut module, "group/add", handlers::group_add);
@@ -1519,6 +1537,7 @@ where
     let bounded_subs = BoundedSubscriptions::new(MAX_SUBSCRIPTIONS_PER_CONN);
     let id_provider = RandomIntegerIdProvider;
 
+    let writer_disconnected = Arc::clone(&conn_state.disconnected);
     let writer_task = tokio::spawn(async move {
         let mut line_buf = Vec::with_capacity(1024);
         while let Some(raw) = sink_rx.recv().await {
@@ -1533,9 +1552,11 @@ where
                 }
             }
             if writer.write_all(&line_buf).await.is_err() {
+                writer_disconnected.store(true, Ordering::Release);
                 break;
             }
             if writer.flush().await.is_err() {
+                writer_disconnected.store(true, Ordering::Release);
                 break;
             }
             if svc_stop.stopping.load(Ordering::Acquire) {
@@ -1683,6 +1704,7 @@ where
         }
     }
 
+    conn_state.disconnected.store(true, Ordering::Release);
     sub_tasks.abort_all();
     while in_flight.join_next().await.is_some() {}
     drop(method_sink);

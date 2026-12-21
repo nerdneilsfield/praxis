@@ -364,11 +364,13 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
-    /// List MCP servers
+    /// List MCP servers or serve Praxis tools over stdio
     #[cfg(feature = "local")]
     Mcp {
         #[arg(long)]
         json: bool,
+        #[command(subcommand)]
+        command: Option<McpAction>,
     },
     /// Show or decide the trust of this project
     #[cfg(feature = "local")]
@@ -1347,6 +1349,22 @@ fn cli() -> Result<ExitCode> {
     let is_host = matches!(action, Some(Action::Host(_)));
     #[cfg(not(feature = "local"))]
     let is_host = false;
+    #[cfg(feature = "local")]
+    let is_mcp_serve = matches!(
+        action,
+        Some(Action::Mcp {
+            command: Some(McpAction::Serve { .. }),
+            ..
+        })
+    );
+    #[cfg(feature = "local")]
+    let forbid_stdout_logs = is_mcp_serve
+        || matches!(
+            action,
+            Some(Action::Acp) | Some(Action::Daemon(DaemonAction::Proxy))
+        );
+    #[cfg(not(feature = "local"))]
+    let forbid_stdout_logs = matches!(action, Some(Action::Acp));
     if !is_host && std::env::var_os("PRAXIS_HOST").is_none() {
         let local_cfg = global.config.as_deref().filter(|_| !target.is_remote());
         let log_cfg = praxis::config::Log::load(local_cfg).unwrap_or_default();
@@ -1354,6 +1372,10 @@ fn cli() -> Result<ExitCode> {
         let default_stderr_level = if matches!(
             action,
             Some(Action::Daemon(DaemonAction::Run | DaemonAction::Proxy))
+                | Some(Action::Mcp {
+                    command: Some(McpAction::Serve { .. }),
+                    ..
+                })
                 | Some(Action::Acp)
                 | Some(Action::Web(_))
         ) {
@@ -1364,7 +1386,12 @@ fn cli() -> Result<ExitCode> {
         #[cfg(all(feature = "local", not(feature = "web")))]
         let default_stderr_level = if matches!(
             action,
-            Some(Action::Daemon(DaemonAction::Run | DaemonAction::Proxy)) | Some(Action::Acp)
+            Some(Action::Daemon(DaemonAction::Run | DaemonAction::Proxy))
+                | Some(Action::Mcp {
+                    command: Some(McpAction::Serve { .. }),
+                    ..
+                })
+                | Some(Action::Acp)
         ) {
             "warn"
         } else {
@@ -1389,14 +1416,19 @@ fn cli() -> Result<ExitCode> {
         let default_file = praxis::config::resolve_state_dir(state_cli)
             .ok()
             .map(|dir| praxis::logging::default_log_file(&dir));
-        praxis::logging::init(&log_cfg, default_file, default_stderr_level)?;
+        if forbid_stdout_logs {
+            praxis::logging::init_no_stdout(&log_cfg, default_file, default_stderr_level)?;
+        } else {
+            praxis::logging::init(&log_cfg, default_file, default_stderr_level)?;
+        }
     }
     // One local startup creates the global files. `--remote` leaves that to
     // the daemon on the other machine. A turn's `praxis host` inherits
     // `PRAXIS_HOST` and runs in the sandbox, which cannot write the home
     // directory; the process that started the turn already created the files.
     #[cfg(feature = "local")]
-    if !target.is_remote()
+    if !is_mcp_serve
+        && !target.is_remote()
         && std::env::var_os("PRAXIS_HOST").is_none()
         && let Err(error) = praxis::config::create_global_files(global.config.as_deref())
     {
@@ -1866,7 +1898,22 @@ fn cli() -> Result<ExitCode> {
         },
         Action::Skill { name, json } => skill_read_command(&global, &target, &name, json)?,
         #[cfg(feature = "local")]
-        Action::Mcp { json } => {
+        Action::Mcp {
+            command: Some(McpAction::Serve { session }),
+            ..
+        } => {
+            if global.remote.is_some() {
+                usage_error("--remote cannot run `mcp serve`");
+            }
+            let state_dir = praxis::config::resolve_state_dir(global.state_dir.as_deref())?;
+            let workspace = global.workspace.as_deref().map(absolutize).transpose()?;
+            runtime()?.block_on(praxis::mcp_server::serve(state_dir, session, workspace))?;
+        }
+        #[cfg(feature = "local")]
+        Action::Mcp {
+            json,
+            command: None,
+        } => {
             let ws = workspace_arg(&global, &target, false)?;
             let res: Value = runtime()?.block_on(async {
                 let client = connect_required_rpc(&target, true).await?;
@@ -2441,6 +2488,17 @@ fn list_workspaces_cmd(global: &Global, target: &RpcTarget) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "local")]
+#[derive(Subcommand)]
+enum McpAction {
+    /// Serve Praxis collaboration tools and skills as a stdio MCP server for external ACP agents
+    Serve {
+        /// Praxis session ID bound as caller identity
+        #[arg(long, value_name = "SESSION_ID")]
+        session: String,
+    },
 }
 
 #[cfg(feature = "local")]

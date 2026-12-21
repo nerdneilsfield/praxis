@@ -68,6 +68,7 @@ max_unattended_wakes = 20
 # name = "OpenCode"
 # command = "opencode"
 # args = ["acp"]
+# inject_mcp = true  # 默认 true：自动注入 Praxis stdio MCP server，设为 false 可禁用
 #
 # [agents.profiles.kimi]
 # name = "Kimi Code"

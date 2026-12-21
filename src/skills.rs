@@ -484,6 +484,7 @@ mod tests {
                 ("praxis-handoff", "builtin"),
                 ("web-search", "builtin"),
                 ("praxis-workflow", "builtin"),
+                ("praxis-acp", "builtin"),
                 ("alpha", "global"),
                 ("zeta", "global"),
             ]

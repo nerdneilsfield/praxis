@@ -277,6 +277,23 @@ pub(crate) fn build_file_appender(
 }
 
 pub fn init(log: &Log, default_file: Option<PathBuf>, default_stderr_level: &str) -> Result<()> {
+    init_inner(log, default_file, default_stderr_level, true)
+}
+
+pub fn init_no_stdout(
+    log: &Log,
+    default_file: Option<PathBuf>,
+    default_stderr_level: &str,
+) -> Result<()> {
+    init_inner(log, default_file, default_stderr_level, false)
+}
+
+fn init_inner(
+    log: &Log,
+    default_file: Option<PathBuf>,
+    default_stderr_level: &str,
+    allow_stdout: bool,
+) -> Result<()> {
     let praxis_file_level = non_empty_env("PRAXIS_LOG_FILE_LEVEL");
     let praxis_log = non_empty_env("PRAXIS_LOG");
     let rust_log = non_empty_env("RUST_LOG");
@@ -299,15 +316,20 @@ pub fn init(log: &Log, default_file: Option<PathBuf>, default_stderr_level: &str
     );
     let stderr_filter = parse_optional_filter(&stderr_level)?;
 
-    let praxis_stdout = non_empty_env("PRAXIS_LOG_STDOUT");
-    let (stdout_level, _) = resolve_stream_level_from(
-        praxis_stdout.as_deref(),
-        "PRAXIS_LOG_STDOUT",
-        Some(&log.stdout_level),
-        "config",
-        "off",
-    );
-    let stdout_filter = parse_optional_filter(&stdout_level)?;
+    let (stdout_level, stdout_filter) = if allow_stdout {
+        let praxis_stdout = non_empty_env("PRAXIS_LOG_STDOUT");
+        let (level, _) = resolve_stream_level_from(
+            praxis_stdout.as_deref(),
+            "PRAXIS_LOG_STDOUT",
+            Some(&log.stdout_level),
+            "config",
+            "off",
+        );
+        let filter = parse_optional_filter(&level)?;
+        (level, filter)
+    } else {
+        ("off".to_owned(), None)
+    };
 
     let praxis_log_file = non_empty_env("PRAXIS_LOG_FILE");
     let (explicit_file, _) =

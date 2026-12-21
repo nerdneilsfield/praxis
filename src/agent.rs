@@ -1344,6 +1344,7 @@ impl Session {
             goal.check = self.fixed.goal.check.clone();
         }
         let auto = self.history.auto_state()?;
+        let todos = self.history.todo_items()?;
         let name = self.name()?;
         let effective = self.effective_config()?;
         let web_caps = crate::host::web_capabilities(&effective.web, &self.mcp, None);
@@ -1368,6 +1369,7 @@ impl Session {
             "pending": crate::history::pending_inbox(&self.history.state, self.id())?.len(),
             "goal": goal,
             "auto": auto,
+            "todos": todos,
         });
         if let Some(profile) = backend_profile {
             out["backend_profile"] = json!(profile);

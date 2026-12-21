@@ -148,9 +148,8 @@ pub fn init_global_files(config: Option<&Path>, update: bool) -> Result<Vec<Init
     fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     let agents = dir.join("AGENTS.md");
     let skills = dir.join("skills");
-    let detected = detect_installed_acp_profiles();
-
     let cfg_status = if !config_path.exists() {
+        let detected = detect_installed_acp_profiles();
         let (initial, _) = append_missing_acp_profiles(GLOBAL_CONFIG, &detected)?;
         let _: Global = toml::from_str(&initial)?;
         if create_new(&config_path, initial.as_bytes())? {
@@ -161,6 +160,7 @@ pub fn init_global_files(config: Option<&Path>, update: bool) -> Result<Vec<Init
             InitFileStatus::Unchanged
         }
     } else if update {
+        let detected = detect_installed_acp_profiles();
         update_toml_file::<Global>(&config_path, GLOBAL_CONFIG, &detected)?
     } else {
         InitFileStatus::Unchanged
@@ -305,7 +305,36 @@ fn parse_table_header(line: &str) -> Option<String> {
         return None;
     }
     let inner = trimmed.strip_prefix('[')?;
-    let end = inner.find(']')?;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut end = None;
+    for (idx, ch) in inner.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                ']' => {
+                    end = Some(idx);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    let end = end?;
     let after = inner[end + 1..].trim();
     if !after.is_empty() && !after.starts_with('#') {
         return None;
@@ -376,6 +405,10 @@ fn parse_template_sections(template: &str) -> Vec<TemplateSection> {
         if let Some(rest) = trimmed.strip_prefix('#')
             && rest.trim_start().starts_with('[')
         {
+            if let Some((_, _, raw_lines, _)) = current.as_mut() {
+                let trim = pending_comments.len().min(raw_lines.len());
+                raw_lines.truncate(raw_lines.len() - trim);
+            }
             flush_section(&mut current, &mut sections);
             pending_comments.clear();
             continue;
@@ -420,26 +453,36 @@ fn lookup_table<'a>(root: &'a toml::Table, path: &[String]) -> Option<&'a toml::
 }
 
 #[cfg(feature = "local")]
+fn detect_eol(text: &str) -> &'static str {
+    if text.contains("\r\n") { "\r\n" } else { "\n" }
+}
+
+#[cfg(feature = "local")]
 fn insert_into_section(text: &str, header: &str, snippet: &str) -> Option<String> {
     let target_path = split_table_path(header);
+    let eol = detect_eol(text);
     let lines: Vec<&str> = text.lines().collect();
     let mut section_start: Option<usize> = None;
     let mut in_triple_double = false;
     let mut in_triple_single = false;
 
     for (idx, line) in lines.iter().enumerate() {
-        if !in_triple_double
-            && !in_triple_single
-            && let Some(found) = parse_table_header(line)
-            && split_table_path(&found) == target_path
-        {
-            section_start = Some(idx);
-            break;
+        if !in_triple_double && !in_triple_single {
+            let t = line.trim();
+            if t.starts_with('#') {
+                continue;
+            }
+            if let Some(found) = parse_table_header(line)
+                && split_table_path(&found) == target_path
+            {
+                section_start = Some(idx);
+                break;
+            }
         }
-        if line.contains("\"\"\"") && line.matches("\"\"\"").count() % 2 == 1 {
+        if !in_triple_single && line.matches("\"\"\"").count() % 2 == 1 {
             in_triple_double = !in_triple_double;
         }
-        if line.contains("'''") && line.matches("'''").count() % 2 == 1 {
+        if !in_triple_double && line.matches("'''").count() % 2 == 1 {
             in_triple_single = !in_triple_single;
         }
     }
@@ -451,52 +494,57 @@ fn insert_into_section(text: &str, header: &str, snippet: &str) -> Option<String
     for (idx, line) in lines.iter().enumerate().skip(start + 1) {
         if !in_triple_double && !in_triple_single {
             let t = line.trim();
+            if t.starts_with('#') {
+                continue;
+            }
             if t.starts_with('[') && (parse_table_header(line).is_some() || t.starts_with("[[")) {
                 end = idx;
                 break;
             }
         }
-        if line.contains("\"\"\"") && line.matches("\"\"\"").count() % 2 == 1 {
+        if !in_triple_single && line.matches("\"\"\"").count() % 2 == 1 {
             in_triple_double = !in_triple_double;
         }
-        if line.contains("'''") && line.matches("'''").count() % 2 == 1 {
+        if !in_triple_double && line.matches("'''").count() % 2 == 1 {
             in_triple_single = !in_triple_single;
         }
     }
 
-    // Walk back over trailing blank lines and standalone commented `[...]` headers so we insert
-    // directly at the end of the active section.
+    // Walk back over trailing blank lines so we insert directly at the end of the active section.
     let mut insert_at = end;
     while insert_at > start + 1 && lines[insert_at - 1].trim().is_empty() {
         insert_at -= 1;
     }
 
-    let mut out = String::with_capacity(text.len() + snippet.len() + 8);
+    let mut out = String::with_capacity(text.len() + snippet.len() + 16);
     for line in &lines[..insert_at] {
         out.push_str(line);
-        out.push('\n');
+        out.push_str(eol);
     }
-    out.push_str(snippet);
-    if !snippet.ends_with('\n') {
-        out.push('\n');
+    for line in snippet.lines() {
+        out.push_str(line);
+        out.push_str(eol);
     }
     for line in &lines[insert_at..] {
         out.push_str(line);
-        out.push('\n');
+        out.push_str(eol);
     }
     Some(out)
 }
 
 #[cfg(feature = "local")]
 fn append_block(text: &mut String, block: &str) {
+    let eol = detect_eol(text);
     if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
+        text.push_str(eol);
     }
-    if !text.is_empty() && !text.ends_with("\n\n") {
-        text.push('\n');
+    if !text.is_empty() && !(text.ends_with("\r\n\r\n") || text.ends_with("\n\n")) {
+        text.push_str(eol);
     }
-    text.push_str(block.trim_end());
-    text.push('\n');
+    for line in block.trim_end().lines() {
+        text.push_str(line);
+        text.push_str(eol);
+    }
 }
 
 /// Losslessly merge missing default sections and keys from `template` into `existing`,
@@ -512,8 +560,12 @@ fn merge_toml_template(existing: &str, template: &str) -> Result<(String, Vec<St
     for section in &sections {
         match lookup_table(&user_table, &section.path) {
             None => {
-                append_block(&mut out, &section.raw_block);
-                added.push(format!("[{}]", section.header));
+                let mut candidate = out.clone();
+                append_block(&mut candidate, &section.raw_block);
+                if toml::from_str::<toml::Table>(&candidate).is_ok() {
+                    out = candidate;
+                    added.push(format!("[{}]", section.header));
+                }
             }
             Some(existing_sec) => {
                 let missing: Vec<&TemplateKey> = section
@@ -531,11 +583,18 @@ fn merge_toml_template(existing: &str, template: &str) -> Result<(String, Vec<St
                     .join("\n");
                 if let Some(updated) = insert_into_section(&out, &section.header, &snippet) {
                     out = updated;
+                    for k in missing {
+                        added.push(format!("{}.{}", section.header, k.name));
+                    }
                 } else {
-                    append_block(&mut out, &format!("[{}]\n{snippet}", section.header));
-                }
-                for k in missing {
-                    added.push(format!("{}.{}", section.header, k.name));
+                    let mut candidate = out.clone();
+                    append_block(&mut candidate, &format!("[{}]\n{snippet}", section.header));
+                    if toml::from_str::<toml::Table>(&candidate).is_ok() {
+                        out = candidate;
+                        for k in missing {
+                            added.push(format!("{}.{}", section.header, k.name));
+                        }
+                    }
                 }
             }
         }
@@ -545,11 +604,33 @@ fn merge_toml_template(existing: &str, template: &str) -> Result<(String, Vec<St
 }
 
 #[cfg(feature = "local")]
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+#[cfg(feature = "local")]
 fn find_in_path(binary: &str) -> Option<PathBuf> {
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
         let candidate = dir.join(binary);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
     }
@@ -564,7 +645,7 @@ fn find_executable(binary: &str, extra_home_rel: &[&str]) -> Option<PathBuf> {
     if let Ok(home) = home_dir() {
         for rel in extra_home_rel {
             let candidate = home.join(rel);
-            if candidate.is_file() {
+            if is_executable_file(&candidate) {
                 return Some(candidate);
             }
         }
@@ -597,11 +678,12 @@ fn detect_installed_acp_profiles() -> Vec<DetectedAcpProfile> {
             });
         }
     }
-    if let (Some(codex_path), Some(_npx)) = (find_executable("codex", &[]), find_in_path("npx")) {
+    if let (Some(codex_path), Some(npx_path)) = (find_executable("codex", &[]), find_in_path("npx"))
+    {
         found.push(DetectedAcpProfile {
             id: "codex",
             name: "Codex",
-            command: "npx".to_owned(),
+            command: npx_path.display().to_string(),
             args: vec!["-y", "@agentclientprotocol/codex-acp"],
             env: vec![("CODEX_PATH", codex_path.display().to_string())],
         });
@@ -658,8 +740,12 @@ fn append_missing_acp_profiles(
         if existing_profiles.is_some_and(|m| m.contains_key(profile.id)) {
             continue;
         }
-        append_block(&mut out, &format_acp_profile_block(profile));
-        added.push(format!("[agents.profiles.{}]", profile.id));
+        let mut candidate = out.clone();
+        append_block(&mut candidate, &format_acp_profile_block(profile));
+        if toml::from_str::<toml::Table>(&candidate).is_ok() {
+            out = candidate;
+            added.push(format!("[agents.profiles.{}]", profile.id));
+        }
     }
     Ok((out, added))
 }
@@ -1481,6 +1567,8 @@ pub struct AcpProfileConfig {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub inject_mcp: Option<bool>,
 }
 
 /// How many child agents may run at once, set by the user.
@@ -1600,6 +1688,8 @@ impl Agents {
             args: cfg.args.clone(),
             env,
             workspace,
+            mcp_servers: Vec::new(),
+            inject_mcp: cfg.inject_mcp.unwrap_or(true),
         };
         spec.validate()?;
         Ok(spec)

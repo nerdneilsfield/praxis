@@ -1944,6 +1944,30 @@ export interface WorkspaceConfigParams {
   origin?: Origin | null;
 }
 /**
+ * Parameters for `skills/read`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "SkillsReadParams".
+ */
+export interface SkillsReadParams {
+  name: string;
+  workspace?: string | null;
+  config?: string | null;
+  origin?: Origin | null;
+}
+/**
+ * Result for `skills/read`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "SkillsReadResult".
+ */
+export interface SkillsReadResult {
+  name: string;
+  description: string;
+  source: string;
+  content: string;
+}
+/**
  * Parameters for `doctor/run`.
  *
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -2307,6 +2331,28 @@ export interface SessionQuestionReplyParams {
   session_id: string;
   question_id: string;
   text: string;
+}
+/**
+ * Parameters for `session/askUser`: present structured user questions via Praxis UI.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "SessionAskUserParams".
+ */
+export interface SessionAskUserParams {
+  session_id: string;
+  questions: unknown;
+  workspace?: string | null;
+  origin?: Origin | null;
+}
+/**
+ * Result for `session/askUser`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "SessionAskUserResult".
+ */
+export interface SessionAskUserResult {
+  accepted: boolean;
+  answers?: unknown;
 }
 /**
  * Parameters for `group/list`.
@@ -3486,6 +3532,7 @@ export interface RpcMethodMap {
   "workspace/fileWrite": { params: WorkspaceFileWriteParams; result: WorkspaceFileWriteResult };
   "config/show": { params: ConfigShowParams; result: unknown };
   "skills/list": { params: WorkspaceConfigParams; result: unknown };
+  "skills/read": { params: SkillsReadParams; result: SkillsReadResult };
   "mcp/list": { params: WorkspaceConfigParams; result: unknown };
   "doctor/run": { params: DoctorRunParams; result: unknown };
   "auth/status": { params: AuthStatusParams; result: AuthStatusResult };
@@ -3506,6 +3553,7 @@ export interface RpcMethodMap {
   "session/callOutput": { params: CallOutputParams; result: OutputPage };
   "session/send": { params: AgentSendParams; result: AgentSendResult };
   "session/questionReply": { params: SessionQuestionReplyParams; result: EmptyResult };
+  "session/askUser": { params: SessionAskUserParams; result: SessionAskUserResult };
   "group/list": { params: GroupListParams; result: GroupListResult };
   "group/get": { params: GroupNameParams; result: GroupGetResult };
   "group/add": { params: GroupAddParams; result: EmptyResult };
