@@ -157,3 +157,22 @@ mod tests {
         assert!(p.validate().is_err());
     }
 }
+
+#[cfg(test)]
+mod fixture_tests {
+    use super::*;
+    #[tokio::test]
+    async fn scripted_process_completes_initialize_new_prompt() {
+        let profile = AcpProfile {
+            name: "fixture".into(),
+            command: format!(
+                "python3 {}/tests/fixtures/acp_echo.py",
+                env!("CARGO_MANIFEST_DIR")
+            ),
+            workspace: std::env::current_dir().unwrap(),
+        };
+        let (stop, events) = run_prompt(profile, "hello".into()).await.unwrap();
+        assert!(stop.contains("EndTurn") || stop.contains("end_turn"));
+        assert!(matches!(events.last(), Some(AcpUpdate::Finished(_))));
+    }
+}
