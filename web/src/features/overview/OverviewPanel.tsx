@@ -150,6 +150,7 @@ interface CatalogModel {
   id?: string;
   provider?: string;
   context_window?: number;
+  usable?: boolean;
 }
 
 export const OverviewPanel: React.FC<{
@@ -283,6 +284,7 @@ export const OverviewPanel: React.FC<{
     const raw = (modelsData as { models?: CatalogModel[] } | undefined)?.models ?? [];
     const q = modelFilter.trim().toLowerCase();
     const list = raw
+      .filter((m) => m.usable !== false)
       .map((m) => ({
         key: m.key || m.id || "",
         context_window: m.context_window,

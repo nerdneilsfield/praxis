@@ -85,7 +85,7 @@ export const ThemeMenu: React.FC<{ onLogout?: () => Promise<void> | void }> = ({
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="inline-flex h-9 min-w-9 items-center justify-center gap-1.5 rounded border px-1.5 text-xs hover:bg-[var(--bg-hover)] sm:h-7 sm:min-w-0 sm:px-2"
+        className="inline-flex h-8 w-8 items-center justify-center gap-1.5 rounded border text-xs hover:bg-[var(--bg-hover)] sm:h-7 sm:w-auto sm:px-2"
         style={{
           borderColor: open ? "var(--signal)" : "var(--border-subtle)",
           color: "var(--text-secondary)",
@@ -94,11 +94,12 @@ export const ThemeMenu: React.FC<{ onLogout?: () => Promise<void> | void }> = ({
         aria-label="外观与日本配色"
         aria-expanded={open}
       >
-        <span className="inline-flex items-center gap-0.5">
+        <Palette size={14} className="sm:hidden" />
+        <span className="hidden items-center gap-0.5 sm:inline-flex">
           {currentMeta.swatches.map((hex, i) => (
             <span
               key={i}
-              className="inline-block h-2 w-2 rounded-full border sm:h-2.5 sm:w-2.5"
+              className="inline-block h-2.5 w-2.5 rounded-full border"
               style={{ background: hex, borderColor: "var(--border-strong)" }}
             />
           ))}

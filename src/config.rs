@@ -3404,37 +3404,75 @@ impl ModelCatalog {
         })
     }
 
+    fn auth_statuses(&self) -> Result<BTreeMap<String, crate::auth::ProviderAccounts>> {
+        let Some(path) = self.config_path.as_deref() else {
+            return Ok(BTreeMap::new());
+        };
+        let providers = Config::auth_providers_from(path);
+        let statuses = crate::auth::AuthStore::new(path).statuses(&providers)?;
+        Ok(providers
+            .into_iter()
+            .zip(statuses)
+            .map(|(provider, status)| (provider.id, status))
+            .collect())
+    }
+
+    fn model_usable(
+        &self,
+        key: &str,
+        model: &ModelSpec,
+        accounts: &BTreeMap<String, crate::auth::ProviderAccounts>,
+    ) -> bool {
+        let Some(provider) = model.provider.as_deref() else {
+            return true;
+        };
+        if accounts
+            .get(provider)
+            .is_some_and(|status| status.logged_in)
+        {
+            return true;
+        }
+        if self.provider_key_usable(provider) {
+            return true;
+        }
+        if !model.api_key_env.is_empty()
+            && std::env::var(&model.api_key_env)
+                .ok()
+                .is_some_and(|value| !value.is_empty())
+        {
+            return true;
+        }
+        // A user-configured custom baseUrl without an explicit apiKey (e.g. local Ollama/proxy)
+        // is treated as configured and usable.
+        !self.has_api_key(provider) && self.user_base_urls.contains(key)
+    }
+
     pub fn json(&self, current: Option<&str>) -> serde_json::Value {
+        let accounts = self.auth_statuses().unwrap_or_default();
         let current = current
             .and_then(|name| self.resolve(name).ok())
             .map(|(key, _)| key);
         serde_json::json!({
             "current": current,
-            "models": self.models.iter().map(|(key, model)| serde_json::json!({
-                "key": key,
-                "id": model.id,
-                "provider": model.provider,
-                "api": model.api.as_str(),
-                "context_window": model.context_window,
-                "reserve_output_tokens": model.reserve_output_tokens,
-                "pricing": Self::pricing_json(&model.pricing),
-            })).collect::<Vec<_>>(),
+            "models": self.models.iter().map(|(key, model)| {
+                let usable = self.model_usable(key, model, &accounts);
+                serde_json::json!({
+                    "key": key,
+                    "id": model.id,
+                    "provider": model.provider,
+                    "api": model.api.as_str(),
+                    "context_window": model.context_window,
+                    "reserve_output_tokens": model.reserve_output_tokens,
+                    "pricing": Self::pricing_json(&model.pricing),
+                    "usable": usable,
+                })
+            }).collect::<Vec<_>>(),
         })
     }
 
     /// The model catalog for the model itself: prices and usable accounts.
     pub fn agent_json(&self, current: Option<&str>) -> Result<serde_json::Value> {
-        let accounts = if let Some(path) = self.config_path.as_deref() {
-            let providers = Config::auth_providers_from(path);
-            let statuses = crate::auth::AuthStore::new(path).statuses(&providers)?;
-            providers
-                .into_iter()
-                .zip(statuses)
-                .map(|(provider, status)| (provider.id, status))
-                .collect::<BTreeMap<_, _>>()
-        } else {
-            BTreeMap::new()
-        };
+        let accounts = self.auth_statuses()?;
         let current = current
             .and_then(|name| self.resolve(name).ok())
             .map(|(key, _)| key);
@@ -3446,15 +3484,7 @@ impl ModelCatalog {
                     .provider
                     .as_deref()
                     .and_then(|provider| accounts.get(provider));
-                let logged_in = status.is_some_and(|status| status.logged_in);
-                let has_key = model.provider.as_deref().is_none_or(|provider| {
-                    self.provider_key_usable(provider)
-                        || (!model.api_key_env.is_empty()
-                            && std::env::var(&model.api_key_env)
-                                .ok()
-                                .is_some_and(|value| !value.is_empty()))
-                });
-                let usable = model.provider.is_none() || logged_in || has_key;
+                let usable = self.model_usable(key, model, &accounts);
                 let account_names: Vec<String> = status
                     .into_iter()
                     .flat_map(|status| status.accounts.iter())
@@ -5541,5 +5571,70 @@ args = ["acp", "--print-logs"]
         assert_eq!(parsed.model.name.as_deref(), Some("gpt-5"));
         assert_eq!(parsed.model.key, "");
         assert_eq!(parsed.model.api_key_env, "OPENAI_API_KEY");
+    }
+
+    #[test]
+    fn models_json_marks_configured_and_unconfigured_providers() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("work");
+        fs::create_dir(&workspace).unwrap();
+        let state = root.path().join("state");
+        fs::create_dir(&state).unwrap();
+        let config_path = root.path().join("config.toml");
+        fs::write(&config_path, "").unwrap();
+        let models_path = root.path().join("models.json");
+        fs::write(
+            &models_path,
+            r#"{
+              "providers": {
+                "with-key": {
+                  "baseUrl": "https://key.example/v1",
+                  "api": "openai-completions",
+                  "apiKey": "literal-key",
+                  "models": [{"id": "m1"}]
+                },
+                "local-no-key": {
+                  "baseUrl": "http://127.0.0.1:11434/v1",
+                  "api": "openai-completions",
+                  "models": [{"id": "qwen"}]
+                },
+                "missing-env": {
+                  "baseUrl": "https://missing.example/v1",
+                  "api": "openai-completions",
+                  "apiKey": "$PRAXIS_TEST_DEFINITELY_UNSET_KEY_999",
+                  "models": [{"id": "m2"}]
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        let cfg = Config::load(Options {
+            workspace: Some(workspace),
+            config: Some(config_path),
+            state_dir: Some(state),
+            ..Default::default()
+        })
+        .unwrap();
+        let listed = cfg.models_json(None);
+        let models = listed["models"].as_array().unwrap();
+        let usable_of = |key: &str| {
+            models
+                .iter()
+                .find(|m| m["key"] == key)
+                .and_then(|m| m["usable"].as_bool())
+        };
+        assert_eq!(usable_of("with-key/m1"), Some(true));
+        assert_eq!(usable_of("local-no-key/qwen"), Some(true));
+        assert_eq!(usable_of("missing-env/m2"), Some(false));
+        // Unconfigured builtin provider without auth or env key is marked unusable.
+        if std::env::var("CMD_API_KEY")
+            .ok()
+            .is_none_or(|v| v.is_empty())
+        {
+            assert_eq!(
+                usable_of("command-code/deepseek/deepseek-v4-flash"),
+                Some(false)
+            );
+        }
     }
 }

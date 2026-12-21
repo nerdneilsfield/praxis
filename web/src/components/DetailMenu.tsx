@@ -41,7 +41,7 @@ export const DetailMenu: React.FC = () => {
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="inline-flex h-9 min-w-9 items-center justify-center gap-1 rounded border px-2 text-xs hover:bg-[var(--bg-hover)] sm:h-7 sm:min-w-0"
+        className="inline-flex h-8 w-8 items-center justify-center gap-1 rounded border text-xs hover:bg-[var(--bg-hover)] sm:h-7 sm:w-auto sm:px-2"
         style={{
           borderColor: open ? "var(--accent)" : "var(--border-subtle)",
           color: "var(--text-secondary)",

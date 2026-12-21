@@ -11,7 +11,9 @@ import {
   Gauge,
   GripVertical,
   ImagePlus,
+  Maximize2,
   MessageSquarePlus,
+  Minimize2,
   Pause,
   Pencil,
   Play,
@@ -43,6 +45,7 @@ interface CatalogModel {
   id?: string;
   provider?: string;
   context_window?: number;
+  usable?: boolean;
 }
 
 const EFFORT_OPTIONS: Array<{ value: string; label: string }> = [
@@ -177,6 +180,7 @@ export const Composer: React.FC<ComposerProps> = ({
   const pushToast = useAppStore((s) => s.pushToast);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const expandedTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const cancelArmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
@@ -203,6 +207,7 @@ export const Composer: React.FC<ComposerProps> = ({
   const [effortBusy, setEffortBusy] = useState(false);
   const [modeMenuOpen, setModeMenuOpen] = useState(false);
   const [modeBusy, setModeBusy] = useState(false);
+  const [expandedEditorOpen, setExpandedEditorOpen] = useState(false);
 
   const { data: modelsData } = useQuery({
     queryKey: ["models", workspace],
@@ -249,6 +254,7 @@ export const Composer: React.FC<ComposerProps> = ({
     for (const m of raw) {
       const key = m.key || m.id || "";
       if (!key || seen.has(key)) continue;
+      if (m.usable === false && key !== currentModel) continue;
       if (q && !key.toLowerCase().includes(q) && !(m.provider || "").toLowerCase().includes(q)) {
         continue;
       }
@@ -256,7 +262,7 @@ export const Composer: React.FC<ComposerProps> = ({
       list.push({ key, provider: m.provider, context_window: m.context_window });
     }
     return list.slice(0, 80);
-  }, [modelsData, modelSearch]);
+  }, [modelsData, modelSearch, currentModel]);
 
   const clearCancelArm = useCallback(() => {
     if (cancelArmTimerRef.current) {
@@ -283,8 +289,32 @@ export const Composer: React.FC<ComposerProps> = ({
     setModelSearch("");
     setEffortMenuOpen(false);
     setModeMenuOpen(false);
+    setExpandedEditorOpen(false);
     clearCancelArm();
   }, [sessionId, clearCancelArm]);
+
+  // Focus fullscreen editor textarea when opened and close on Escape.
+  useEffect(() => {
+    if (!expandedEditorOpen) return;
+    requestAnimationFrame(() => {
+      const el = expandedTextareaRef.current;
+      if (el) {
+        el.focus();
+        const len = el.value.length;
+        el.setSelectionRange(len, len);
+      }
+    });
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setExpandedEditorOpen(false);
+        requestAnimationFrame(() => textareaRef.current?.focus());
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [expandedEditorOpen]);
 
   const isCoarse =
     typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches;
@@ -591,6 +621,7 @@ export const Composer: React.FC<ComposerProps> = ({
       if (text) pushComposerHistory(text);
       setHistoryIdx(null);
       clearDraft(sessionId);
+      setExpandedEditorOpen(false);
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : String(err));
     } finally {
@@ -776,6 +807,12 @@ export const Composer: React.FC<ComposerProps> = ({
       return;
     }
 
+    if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "e") {
+      e.preventDefault();
+      setExpandedEditorOpen(true);
+      return;
+    }
+
     if (e.key === "Enter" && !e.shiftKey && !isCoarse) {
       e.preventDefault();
       void sendAction("auto");
@@ -865,7 +902,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
   return (
     <div
-      className="px-3 pb-3 pt-1.5 sm:px-6"
+      className="px-2.5 pb-2 pt-1 sm:px-6 sm:pb-3 sm:pt-1.5"
       style={{
         background: "var(--bg-canvas)",
       }}
@@ -1096,7 +1133,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
         {/* Sculpted Floating Composer Dock (kimi-code & opencode-v2 inspired) */}
         <div
-          className="praxis-composer-dock relative rounded-2xl border p-2.5"
+          className="praxis-composer-dock relative rounded-2xl border p-2 sm:p-2.5"
           style={{
             borderColor: isDraggingFiles
               ? "var(--accent)"
@@ -1227,44 +1264,72 @@ export const Composer: React.FC<ComposerProps> = ({
             </div>
           )}
 
-          <textarea
-            ref={textareaRef}
-            rows={1}
-            enterKeyHint={isCoarse ? "enter" : "send"}
-            value={draft.text}
-            onChange={(e) => {
-              setDraftText(sessionId, e.target.value);
-              setHistoryIdx(null);
-              setSlashIndex(0);
-              setSlashNavigated(false);
-              setSlashDismissed(false);
-            }}
-            onKeyDown={handleKeyDown}
-            onPaste={(e) => {
-              const items = e.clipboardData?.items;
-              if (!items) return;
-              const imgs: File[] = [];
-              for (const it of Array.from(items)) {
-                if (it.type.startsWith("image/")) {
-                  const f = it.getAsFile();
-                  if (f) imgs.push(f);
+          <div className="flex items-start gap-1">
+            <textarea
+              ref={textareaRef}
+              rows={1}
+              enterKeyHint={isCoarse ? "enter" : "send"}
+              value={draft.text}
+              onChange={(e) => {
+                setDraftText(sessionId, e.target.value);
+                setHistoryIdx(null);
+                setSlashIndex(0);
+                setSlashNavigated(false);
+                setSlashDismissed(false);
+              }}
+              onKeyDown={handleKeyDown}
+              onPaste={(e) => {
+                const items = e.clipboardData?.items;
+                if (!items) return;
+                const imgs: File[] = [];
+                for (const it of Array.from(items)) {
+                  if (it.type.startsWith("image/")) {
+                    const f = it.getAsFile();
+                    if (f) imgs.push(f);
+                  }
                 }
+                if (imgs.length > 0) {
+                  e.preventDefault();
+                  void handleFiles(imgs);
+                }
+              }}
+              placeholder={
+                live.busy
+                  ? isCoarse
+                    ? "运行中 — 输入排队、引导或改道..."
+                    : "回合运行中 — Enter 排队，或点击下方「引导」「改道」「旁白」· 双击 Esc 取消..."
+                  : isCoarse
+                    ? "输入消息、/命令、@文件..."
+                    : "输入消息、/命令、@文件，或 !sh / !py 直接执行..."
               }
-              if (imgs.length > 0) {
-                e.preventDefault();
-                void handleFiles(imgs);
-              }
-            }}
-            placeholder={
-              live.busy
-                ? "回合运行中 — Enter 排队，或点击下方「引导」「改道」「旁白」· 双击 Esc 取消..."
-                : "输入消息、/命令、@文件，或 !sh / !py 直接执行..."
-            }
-            className="w-full resize-none bg-transparent px-1.5 py-1 text-sm leading-relaxed focus:outline-none"
-          />
+              className="praxis-composer-input min-w-0 flex-1 resize-none bg-transparent px-1.5 py-0.5 text-sm leading-relaxed focus:outline-none sm:py-1"
+            />
+            <button
+              type="button"
+              onClick={() => {
+                setModelMenuOpen(false);
+                setEffortMenuOpen(false);
+                setModeMenuOpen(false);
+                setExpandedEditorOpen(true);
+              }}
+              className="mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md opacity-65 hover:bg-[var(--bg-hover)] hover:opacity-100"
+              style={{ color: "var(--text-secondary)" }}
+              title="全屏多行编辑 (Cmd/Ctrl+Shift+E)"
+              aria-label="全屏多行编辑"
+            >
+              <Maximize2 size={13} />
+            </button>
+          </div>
 
-          <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1.5 border-t pt-1.5 sm:gap-2" style={{ borderColor: "var(--border-subtle)" }}>
-            <div className="flex min-w-0 flex-wrap items-center gap-1.5 sm:gap-1">
+          <div
+            className={
+              live.busy
+                ? "mt-1 flex flex-col gap-1.5 border-t pt-1.5 sm:mt-1.5 sm:flex-row sm:items-center sm:justify-between sm:gap-2"
+                : "mt-1 flex flex-nowrap items-center justify-between gap-1.5 border-t pt-1.5 sm:mt-1.5 sm:gap-2"
+            }
+            style={{ borderColor: "var(--border-subtle)" }}
+          >
+            <div className="praxis-no-scrollbar flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto sm:flex-wrap sm:overflow-visible">
               <input
                 ref={fileInputRef}
                 type="file"
@@ -1279,32 +1344,18 @@ export const Composer: React.FC<ComposerProps> = ({
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                className="inline-flex min-h-8 items-center gap-1 rounded px-2.5 text-xs hover:bg-[var(--bg-hover)] sm:h-7 sm:min-h-0 sm:px-2"
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center gap-1 rounded-md text-xs hover:bg-[var(--bg-hover)] sm:h-7 sm:w-auto sm:px-2"
                 style={{ color: "var(--text-secondary)" }}
                 title="添加图片（也支持粘贴或拖拽）"
+                aria-label="添加图片"
               >
                 <ImagePlus size={14} />
                 <span className="hidden sm:inline">图片</span>
               </button>
-              {!isAcp && (
-                <button
-                  type="button"
-                  onClick={() => setBtwOpen(sessionId, !live.btw.open)}
-                  className="inline-flex min-h-8 items-center gap-1 rounded-full px-2.5 text-xs hover:bg-[var(--bg-hover)] sm:h-7 sm:min-h-0"
-                  style={{
-                    color: live.btw.open ? "var(--accent)" : "var(--text-secondary)",
-                    background: live.btw.open ? "var(--accent-soft)" : "transparent",
-                  }}
-                  title="打开旁路快问 (BTW)"
-                >
-                  <MessageSquarePlus size={14} />
-                  <span>BTW</span>
-                </button>
-              )}
 
               {/* Inline Model Picker (Native) */}
               {!isAcp && (
-                <div ref={modelMenuRef} className="relative inline-flex items-center">
+                <div ref={modelMenuRef} className="relative inline-flex shrink-0 items-center">
                   <button
                     type="button"
                     disabled={modelBusy}
@@ -1313,7 +1364,7 @@ export const Composer: React.FC<ComposerProps> = ({
                       setModeMenuOpen(false);
                       setModelMenuOpen((v) => !v);
                     }}
-                    className="inline-flex min-h-8 max-w-[150px] items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-6 sm:min-h-0 sm:max-w-[170px] sm:px-2"
+                    className="inline-flex h-8 max-w-[128px] shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-6 sm:max-w-[170px]"
                     style={{
                       borderColor: modelMenuOpen ? "var(--accent-border)" : "var(--border-subtle)",
                       background: modelMenuOpen ? "var(--accent-soft)" : "var(--bg-elevated)",
@@ -1346,7 +1397,7 @@ export const Composer: React.FC<ComposerProps> = ({
                           type="text"
                           value={modelSearch}
                           onChange={(e) => setModelSearch(e.target.value)}
-                          placeholder="搜索模型（claude / gpt / deepseek...）"
+                          placeholder="搜索已配置模型..."
                           className="w-full bg-transparent text-xs focus:outline-none"
                           style={{ color: "var(--text-primary)" }}
                         />
@@ -1367,7 +1418,9 @@ export const Composer: React.FC<ComposerProps> = ({
                             className="px-3 py-4 text-center text-[11px]"
                             style={{ color: "var(--text-muted)" }}
                           >
-                            未找到匹配模型
+                            {modelSearch.trim()
+                              ? "未找到匹配的已配置模型"
+                              : "暂无已配置的模型，请在账户设置中配置 Provider"}
                           </div>
                         ) : (
                           catalogModels.map((m) => {
@@ -1409,7 +1462,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
               {/* Inline Model Picker (ACP) */}
               {isAcp && acpModelOpt && acpModelOpt.options.length > 0 && (
-                <div ref={modelMenuRef} className="relative inline-flex items-center">
+                <div ref={modelMenuRef} className="relative inline-flex shrink-0 items-center">
                   <button
                     type="button"
                     disabled={modelBusy}
@@ -1418,7 +1471,7 @@ export const Composer: React.FC<ComposerProps> = ({
                       setModeMenuOpen(false);
                       setModelMenuOpen((v) => !v);
                     }}
-                    className="inline-flex min-h-8 max-w-[150px] items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-6 sm:min-h-0 sm:max-w-[180px] sm:px-2"
+                    className="inline-flex h-8 max-w-[128px] shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-6 sm:max-w-[180px]"
                     style={{
                       borderColor: modelMenuOpen ? "var(--accent-border)" : "var(--border-subtle)",
                       background: modelMenuOpen ? "var(--accent-soft)" : "var(--bg-elevated)",
@@ -1531,7 +1584,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
               {/* Inline Effort Picker (Native) */}
               {!isAcp && (
-                <div ref={effortMenuRef} className="relative inline-flex items-center">
+                <div ref={effortMenuRef} className="relative inline-flex shrink-0 items-center">
                   <button
                     type="button"
                     disabled={effortBusy}
@@ -1540,7 +1593,7 @@ export const Composer: React.FC<ComposerProps> = ({
                       setModeMenuOpen(false);
                       setEffortMenuOpen((v) => !v);
                     }}
-                    className="inline-flex min-h-8 items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-6 sm:min-h-0 sm:px-2"
+                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-6"
                     style={{
                       borderColor: effortMenuOpen ? "var(--accent-border)" : "var(--border-subtle)",
                       background: effortMenuOpen ? "var(--accent-soft)" : "var(--bg-elevated)",
@@ -1599,7 +1652,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
               {/* Inline Effort Picker (ACP) */}
               {isAcp && acpEffortOpt && acpEffortOpt.options.length > 0 && (
-                <div ref={effortMenuRef} className="relative inline-flex items-center">
+                <div ref={effortMenuRef} className="relative inline-flex shrink-0 items-center">
                   <button
                     type="button"
                     disabled={effortBusy}
@@ -1608,7 +1661,7 @@ export const Composer: React.FC<ComposerProps> = ({
                       setModeMenuOpen(false);
                       setEffortMenuOpen((v) => !v);
                     }}
-                    className="inline-flex min-h-8 items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-6 sm:min-h-0 sm:px-2"
+                    className="inline-flex h-8 max-w-[110px] shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-6 sm:max-w-none"
                     style={{
                       borderColor: effortMenuOpen ? "var(--accent-border)" : "var(--border-subtle)",
                       background: effortMenuOpen ? "var(--accent-soft)" : "var(--bg-elevated)",
@@ -1618,7 +1671,7 @@ export const Composer: React.FC<ComposerProps> = ({
                     aria-expanded={effortMenuOpen}
                   >
                     <Gauge size={11} className="shrink-0" style={{ color: "var(--text-muted)" }} />
-                    <span className="mono">
+                    <span className="mono truncate">
                       {findAcpChoiceName(acpEffortOpt, acpEffortOpt.current_value || currentEffort) ||
                         "effort"}
                     </span>
@@ -1694,7 +1747,7 @@ export const Composer: React.FC<ComposerProps> = ({
                         pushToast("error", err instanceof Error ? err.message : String(err)),
                       )
                   }
-                  className="inline-flex min-h-8 items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium hover:bg-[var(--bg-hover)] sm:h-6 sm:min-h-0 sm:px-2"
+                  className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] sm:h-6"
                   style={{
                     borderColor: currentMode === "plan" ? "var(--signal)" : "var(--border-subtle)",
                     background: currentMode === "plan" ? "var(--signal-soft)" : "var(--bg-elevated)",
@@ -1718,7 +1771,7 @@ export const Composer: React.FC<ComposerProps> = ({
                         acpModeOpt.options[0];
                       if (nextChoice) void selectAcpConfig(acpModeOpt, nextChoice, "mode");
                     }}
-                    className="inline-flex min-h-8 items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-6 sm:min-h-0 sm:px-2"
+                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-6"
                     style={{
                       borderColor:
                         acpModeOpt.current_value === "plan"
@@ -1738,7 +1791,7 @@ export const Composer: React.FC<ComposerProps> = ({
                     <span>{findAcpChoiceName(acpModeOpt)}</span>
                   </button>
                 ) : (
-                  <div ref={modeMenuRef} className="relative inline-flex items-center">
+                  <div ref={modeMenuRef} className="relative inline-flex shrink-0 items-center">
                     <button
                       type="button"
                       disabled={modeBusy}
@@ -1747,7 +1800,7 @@ export const Composer: React.FC<ComposerProps> = ({
                         setEffortMenuOpen(false);
                         setModeMenuOpen((v) => !v);
                       }}
-                      className="inline-flex min-h-8 items-center gap-1 rounded-full border px-2.5 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-6 sm:min-h-0 sm:px-2"
+                      className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-6"
                       style={{
                         borderColor:
                           modeMenuOpen || acpModeOpt.current_value === "plan"
@@ -1820,28 +1873,52 @@ export const Composer: React.FC<ComposerProps> = ({
                 )
               )}
 
-              <ContextRing
-                sessionId={sessionId}
-                workspace={workspace}
-                activeShow={activeShow}
-                activeUsage={activeUsage}
-                busy={live.busy}
-                isAcp={isAcp}
-                onRefreshSession={onRefreshSession}
-              />
+              {!isAcp && (
+                <button
+                  type="button"
+                  onClick={() => setBtwOpen(sessionId, !live.btw.open)}
+                  className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full px-2 text-[11px] hover:bg-[var(--bg-hover)] sm:h-7 sm:text-xs"
+                  style={{
+                    color: live.btw.open ? "var(--accent)" : "var(--text-secondary)",
+                    background: live.btw.open ? "var(--accent-soft)" : "transparent",
+                  }}
+                  title="打开旁路快问 (BTW)"
+                >
+                  <MessageSquarePlus size={13} />
+                  <span>BTW</span>
+                </button>
+              )}
+
+              <div className="hidden shrink-0 sm:inline-flex">
+                <ContextRing
+                  sessionId={sessionId}
+                  workspace={workspace}
+                  activeShow={activeShow}
+                  activeUsage={activeUsage}
+                  busy={live.busy}
+                  isAcp={isAcp}
+                  onRefreshSession={onRefreshSession}
+                />
+              </div>
 
               <span className="hidden text-[11px] xl:inline" style={{ color: "var(--text-muted)" }}>
                 Shift+Enter 换行 · ↑ 历史
               </span>
             </div>
 
-            <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
+            <div
+              className={
+                live.busy
+                  ? "praxis-no-scrollbar flex w-full shrink-0 flex-nowrap items-center justify-end gap-1 overflow-x-auto sm:w-auto sm:gap-1.5"
+                  : "flex shrink-0 items-center justify-end gap-1.5"
+              }
+            >
               {live.busy && (
                 <>
                   <button
                     type="button"
                     onClick={() => void cancelTurn()}
-                    className="inline-flex min-h-9 items-center gap-1 rounded-md border px-2.5 text-xs font-medium hover:bg-[var(--danger-soft)] sm:h-7 sm:min-h-0"
+                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2 text-xs font-medium hover:bg-[var(--danger-soft)] sm:h-7 sm:px-2.5"
                     style={{
                       borderColor: "var(--danger)",
                       color: "var(--danger)",
@@ -1850,7 +1927,7 @@ export const Composer: React.FC<ComposerProps> = ({
                     title="取消当前运行中的回合（或连按两次 Esc）"
                   >
                     <Square size={11} />
-                    <span>{cancelArmed ? "再按 Esc 取消当前回合" : "取消"}</span>
+                    <span>{cancelArmed ? "再按 Esc 取消" : "取消"}</span>
                   </button>
                   {!isAcp && (
                     <button
@@ -1858,7 +1935,7 @@ export const Composer: React.FC<ComposerProps> = ({
                       disabled={submitting || !draft.text.trim()}
                       onClick={sendBtwFromDraft}
                       title="旁白 (BTW)：不影响主回合，发起旁路快问"
-                      className="inline-flex min-h-8 items-center gap-1 rounded-md border px-2.5 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40 sm:h-7 sm:min-h-0 sm:px-2"
+                      className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40 sm:h-7"
                       style={{ borderColor: "var(--border-default)", color: "var(--signal)" }}
                     >
                       <MessageSquarePlus size={12} />
@@ -1874,7 +1951,7 @@ export const Composer: React.FC<ComposerProps> = ({
                         ? "ACP 会话不支持引导 (Steer)，请使用排队或改道"
                         : "引导 (Steer)：在下一步注入指令，不中断当前工具执行"
                     }
-                    className="inline-flex min-h-8 items-center gap-1 rounded-md border px-2.5 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40 sm:h-7 sm:min-h-0 sm:px-2"
+                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40 sm:h-7"
                     style={{ borderColor: "var(--border-default)", color: "var(--warn)" }}
                   >
                     <CornerDownLeft size={12} />
@@ -1885,7 +1962,7 @@ export const Composer: React.FC<ComposerProps> = ({
                     disabled={submitting || (!draft.text.trim() && draft.images.length === 0)}
                     onClick={() => void sendAction("redirect")}
                     title="改道 (Redirect)：立即打断当前回合并转向新目标"
-                    className="inline-flex min-h-8 items-center gap-1 rounded-md border px-2.5 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40 sm:h-7 sm:min-h-0 sm:px-2"
+                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40 sm:h-7"
                     style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
                   >
                     <FastForward size={12} />
@@ -1897,7 +1974,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 type="button"
                 disabled={submitting || (!draft.text.trim() && draft.images.length === 0)}
                 onClick={() => void sendAction("auto")}
-                className="inline-flex min-h-9 items-center gap-1.5 rounded-md px-3.5 text-xs font-medium disabled:opacity-40 sm:h-7 sm:min-h-0 sm:px-3"
+                className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md px-3 text-xs font-medium disabled:opacity-40 sm:h-7 sm:gap-1.5"
                 style={{
                   background: "var(--accent)",
                   color: "var(--text-inverse)",
@@ -1916,6 +1993,203 @@ export const Composer: React.FC<ComposerProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Fullscreen / Expanded Multi-Line Composer Modal */}
+      {expandedEditorOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="全屏多行编辑"
+          className="fixed inset-0 z-50 flex items-stretch justify-center bg-black/55 sm:items-center sm:p-6"
+          onClick={() => setExpandedEditorOpen(false)}
+        >
+          <div
+            className="praxis-animate-in flex h-full w-full flex-col overflow-hidden sm:h-[min(82dvh,760px)] sm:max-w-4xl sm:rounded-2xl sm:border"
+            style={{
+              background: "var(--bg-surface)",
+              borderColor: "var(--border-default)",
+              boxShadow: "var(--shadow-popover)",
+              paddingTop: "env(safe-area-inset-top)",
+              paddingBottom: "env(safe-area-inset-bottom)",
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Header */}
+            <div
+              className="flex shrink-0 items-center justify-between gap-2 border-b px-3 py-2 sm:px-4"
+              style={{ borderColor: "var(--border-subtle)" }}
+            >
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="text-xs font-semibold sm:text-sm">多行编辑</span>
+                <span
+                  className="mono tabular text-[11px]"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  {draft.text ? draft.text.split("\n").length : 0} 行 · {draft.text.length} 字
+                </span>
+                {currentModel && (
+                  <span
+                    className="mono hidden truncate rounded-full border px-2 py-0.5 text-[10px] sm:inline"
+                    style={{
+                      borderColor: "var(--border-subtle)",
+                      background: "var(--bg-elevated)",
+                      color: "var(--text-secondary)",
+                    }}
+                  >
+                    {shortModelName(currentModel)}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setExpandedEditorOpen(false);
+                  requestAnimationFrame(() => textareaRef.current?.focus());
+                }}
+                className="inline-flex h-8 items-center gap-1 rounded-md border px-2.5 text-xs hover:bg-[var(--bg-hover)] sm:h-7"
+                style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
+                title="收起全屏编辑（保留草稿，Esc）"
+              >
+                <Minimize2 size={13} />
+                <span>收起</span>
+              </button>
+            </div>
+
+            {/* Attached images */}
+            {draft.images.length > 0 && (
+              <div
+                className="flex shrink-0 flex-wrap gap-2 border-b px-3 py-2 sm:px-4"
+                style={{ borderColor: "var(--border-subtle)" }}
+              >
+                {draft.images.map((img, i) => (
+                  <div
+                    key={`exp-${img.previewUrl}-${i}`}
+                    className="relative overflow-hidden rounded border"
+                    style={{ borderColor: "var(--border-default)" }}
+                  >
+                    <img
+                      src={img.previewUrl}
+                      alt={img.name || "attachment"}
+                      className="h-14 w-auto object-cover"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => removeDraftImage(sessionId, i)}
+                      className="absolute right-0.5 top-0.5 rounded-full bg-black/70 p-0.5 text-white"
+                      aria-label="移除图片"
+                    >
+                      <X size={11} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Full-height multiline textarea */}
+            <textarea
+              ref={expandedTextareaRef}
+              value={draft.text}
+              onChange={(e) => {
+                setDraftText(sessionId, e.target.value);
+                setHistoryIdx(null);
+              }}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing) return;
+                if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                  e.preventDefault();
+                  void sendAction("auto");
+                }
+              }}
+              onPaste={(e) => {
+                const items = e.clipboardData?.items;
+                if (!items) return;
+                const imgs: File[] = [];
+                for (const it of Array.from(items)) {
+                  if (it.type.startsWith("image/")) {
+                    const f = it.getAsFile();
+                    if (f) imgs.push(f);
+                  }
+                }
+                if (imgs.length > 0) {
+                  e.preventDefault();
+                  void handleFiles(imgs);
+                }
+              }}
+              placeholder="在此自由输入多行内容（Enter 换行，Cmd/Ctrl+Enter 发送，支持粘贴图片、/命令、@文件）..."
+              className="praxis-composer-input min-h-0 flex-1 w-full resize-none bg-transparent px-3 py-3 text-sm leading-relaxed focus:outline-none sm:px-5 sm:py-4"
+            />
+
+            {/* Footer */}
+            <div
+              className="flex shrink-0 flex-nowrap items-center justify-between gap-2 border-t px-3 py-2 sm:px-4"
+              style={{ borderColor: "var(--border-subtle)" }}
+            >
+              <div className="flex min-w-0 items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2.5 text-xs hover:bg-[var(--bg-hover)] sm:h-7"
+                  style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
+                >
+                  <ImagePlus size={14} />
+                  <span>图片</span>
+                </button>
+                <span
+                  className="hidden truncate text-[11px] sm:inline"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  Enter 换行 · Cmd/Ctrl+Enter 发送 · Esc 收起
+                </span>
+              </div>
+              <div className="praxis-no-scrollbar flex shrink-0 flex-nowrap items-center gap-1.5 overflow-x-auto">
+                {live.busy && !isAcp && (
+                  <button
+                    type="button"
+                    disabled={submitting || (!draft.text.trim() && draft.images.length === 0)}
+                    onClick={() => void sendAction("steer")}
+                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2.5 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40 sm:h-7"
+                    style={{ borderColor: "var(--border-default)", color: "var(--warn)" }}
+                  >
+                    <CornerDownLeft size={12} />
+                    <span>引导</span>
+                  </button>
+                )}
+                {live.busy && (
+                  <button
+                    type="button"
+                    disabled={submitting || (!draft.text.trim() && draft.images.length === 0)}
+                    onClick={() => void sendAction("redirect")}
+                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2.5 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40 sm:h-7"
+                    style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
+                  >
+                    <FastForward size={12} />
+                    <span>改道</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={submitting || (!draft.text.trim() && draft.images.length === 0)}
+                  onClick={() => void sendAction("auto")}
+                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md px-3.5 text-xs font-medium disabled:opacity-40 sm:h-7"
+                  style={{
+                    background: "var(--accent)",
+                    color: "var(--text-inverse)",
+                  }}
+                >
+                  <Send size={12} />
+                  <span>
+                    {editingQueueSeq !== null
+                      ? "保存修改"
+                      : live.busy
+                        ? "排队"
+                        : "发送"}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

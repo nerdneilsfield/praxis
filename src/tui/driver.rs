@@ -4846,13 +4846,20 @@ async fn fetch_models(
         .filter(|p| p.logged_in)
         .map(|p| p.id)
         .collect();
-    // The key, then what else names the model: its id and provider.
+    let current = current_model
+        .or_else(|| models_val["current"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    // Hide models whose provider is not configured (no login, no key, no custom baseUrl),
+    // always keeping the currently active model if present.
     let mut found: Vec<_> = models_val["models"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|m| {
             let key = m["key"].as_str()?;
+            if m["usable"].as_bool() == Some(false) && key != current {
+                return None;
+            }
             let others = ["id", "provider"].map(|field| m[field].as_str().unwrap_or_default());
             Some((
                 key.to_owned(),
@@ -4862,11 +4869,8 @@ async fn fetch_models(
         })
         .collect();
     if found.is_empty() {
-        return Err("没有配置模型".into());
+        return Err("没有已配置的模型（请先使用 /login 或配置 API Key）".into());
     }
-    let current = current_model
-        .or_else(|| models_val["current"].as_str().map(str::to_owned))
-        .unwrap_or_default();
     let provider_of = |key: &str| -> String {
         key.split_once('/')
             .map_or_else(|| key.to_owned(), |(p, _)| p.to_owned())
