@@ -23,6 +23,7 @@ import type {
 } from "../../rpc/types.generated";
 import { useAppStore } from "../../stores/app";
 import { RichMarkdown } from "../../components/RichMarkdown";
+import { copyText } from "@/utils/clipboard";
 
 type WebToolAction = "search" | "scrape" | "fetch" | "map" | "crawl";
 
@@ -233,9 +234,12 @@ export const WebHandoffPanel: React.FC<{
                   <button
                     type="button"
                     onClick={async () => {
-                      await navigator.clipboard.writeText(handoff.prompt);
-                      setCopiedPrompt(true);
-                      setTimeout(() => setCopiedPrompt(false), 1500);
+                      if (await copyText(handoff.prompt)) {
+                        setCopiedPrompt(true);
+                        setTimeout(() => setCopiedPrompt(false), 1500);
+                      } else {
+                        pushToast("warn", "无法写入剪贴板");
+                      }
                     }}
                     className="inline-flex items-center gap-1 rounded border px-2 py-0.5 hover:bg-[var(--bg-hover)]"
                     style={{ borderColor: "var(--border-default)" }}

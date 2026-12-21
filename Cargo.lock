@@ -3716,6 +3716,7 @@ dependencies = [
  "csv",
  "encoding_rs",
  "fast_image_resize",
+ "flate2",
  "futures-util",
  "genai",
  "htmd",

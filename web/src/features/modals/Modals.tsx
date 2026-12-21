@@ -39,6 +39,7 @@ import {
   type StatusModalTab,
 } from "../../stores/app";
 import { SLASH_COMMANDS } from "../chat/slashCommands";
+import { copyText } from "@/utils/clipboard";
 
 type AuthActionRpc = {
   call: (
@@ -1022,8 +1023,10 @@ export const Modals: React.FC<{
                 <button
                   type="button"
                   onClick={() => {
-                    void navigator.clipboard.writeText(joinedRecap).catch(() => {});
-                    pushToast("ok", "已复制回顾内容");
+                    void copyText(joinedRecap).then((ok) => {
+                      if (ok) pushToast("ok", "已复制回顾内容");
+                      else pushToast("warn", "无法写入剪贴板");
+                    });
                   }}
                   className="inline-flex items-center gap-1 rounded border px-2 py-1 hover:bg-[var(--bg-hover)]"
                   style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}

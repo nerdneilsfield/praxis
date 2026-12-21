@@ -1,5 +1,6 @@
 import React, { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
+import { useShallow } from "zustand/react/shallow";
 import {
   AlertTriangle,
   ArrowDown,
@@ -28,12 +29,12 @@ import { blobImageUrl } from "../../rpc/auth";
 import type { SessionEvent, UiPanelInfo } from "../../rpc/types.generated";
 import {
   useAppStore,
-  type LiveSessionState,
   type TimelineDetailConfig,
 } from "../../stores/app";
 import { RichMarkdown } from "../../components/RichMarkdown";
 import { DiffViewer } from "../../components/DiffViewer";
 import { HankoMark } from "../../components/HankoMark";
+import { copyText } from "@/utils/clipboard";
 import {
   dateDayKey,
   formatDaySeparator,
@@ -716,9 +717,10 @@ const CopyBtn: React.FC<{ text: string; title: string; label?: string }> = ({
       type="button"
       onClick={async (e) => {
         e.stopPropagation();
-        await navigator.clipboard.writeText(text);
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1400);
+        if (await copyText(text)) {
+          setCopied(true);
+          setTimeout(() => setCopied(false), 1400);
+        }
       }}
       className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
       style={{ color: copied ? "var(--ok)" : "var(--text-muted)" }}
@@ -1471,10 +1473,144 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
 );
 TimelineRow.displayName = "TimelineRow";
 
+const EMPTY_EVENTS: SessionEvent[] = [];
+const EMPTY_EXPANDED_CALLS: Record<string, boolean> = {};
+
+const StreamingTurnTail: React.FC<{
+  sessionId: string;
+  workspace: string;
+  showThinking: boolean;
+  expandThinking: boolean;
+}> = React.memo(({ sessionId, workspace, showThinking, expandThinking }) => {
+  const { busy, progress, streamText, streamReasoning, streamToolStarted } = useAppStore(
+    useShallow((s) => {
+      const cur = s.sessions[sessionId];
+      return {
+        busy: cur?.busy ?? false,
+        progress: cur?.progress ?? null,
+        streamText: cur?.streamText ?? "",
+        streamReasoning: cur?.streamReasoning ?? "",
+        streamToolStarted: cur?.streamToolStarted ?? false,
+      };
+    }),
+  );
+
+  // Defer rapid streaming Markdown updates so input typing stays instant.
+  const deferredStreamText = useDeferredValue(streamText);
+  const deferredStreamReasoning = useDeferredValue(streamReasoning);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const retryAt = progress?.retry?.retry_at ?? null;
+
+  useEffect(() => {
+    if (!retryAt) return;
+    setNowMs(Date.now());
+    const t = setInterval(() => setNowMs(Date.now()), 500);
+    return () => clearInterval(t);
+  }, [retryAt]);
+
+  if (!busy && !deferredStreamText && !deferredStreamReasoning) {
+    return null;
+  }
+
+  return (
+    <div
+      className="mt-2 rounded-md border border-l-2 p-3"
+      style={{
+        borderColor: "var(--border-default)",
+        borderLeftColor: "var(--warn)",
+        background: "var(--bg-surface)",
+      }}
+    >
+      <div className="mb-2 flex flex-wrap items-center gap-2 text-xs">
+        <Loader2 size={13} className="animate-spin" style={{ color: "var(--accent)" }} />
+        <span className="font-medium" style={{ color: "var(--text-primary)" }}>
+          {progress?.phase || "运行中"}
+        </span>
+        {progress?.tool && (
+          <span className="mono" style={{ color: "var(--text-secondary)" }}>
+            {progress.tool}
+          </span>
+        )}
+        {progress?.command && (
+          <span className="mono max-w-md truncate" style={{ color: "var(--text-muted)" }}>
+            {progress.command.split("\n")[0]}
+          </span>
+        )}
+        {progress?.retry && (
+          <span
+            className="tabular inline-flex items-center gap-1 rounded px-1.5 py-0.5"
+            style={{ background: "var(--warn-soft)", color: "var(--warn)" }}
+          >
+            <Clock size={11} />
+            重试 {progress.retry.attempt}/{progress.retry.max_attempts}
+            {progress.retry.retry_at
+              ? ` (${Math.max(0, Math.ceil((progress.retry.retry_at - nowMs) / 1000))}s)`
+              : ""}
+          </span>
+        )}
+      </div>
+
+      {progress?.progress && (
+        <div className="mb-2 text-xs" style={{ color: "var(--text-secondary)" }}>
+          <div className="flex items-center justify-between">
+            <span>{progress.progress.label}</span>
+            {progress.progress.current !== null &&
+            progress.progress.current !== undefined &&
+            progress.progress.total ? (
+              <span className="tabular">
+                {progress.progress.current}/{progress.progress.total}
+              </span>
+            ) : null}
+          </div>
+          {progress.progress.current !== null &&
+          progress.progress.current !== undefined &&
+          progress.progress.total ? (
+            <div
+              className="mt-1 h-1.5 overflow-hidden rounded-full"
+              style={{ background: "var(--bg-elevated)" }}
+            >
+              <div
+                className="h-full"
+                style={{
+                  width: `${Math.min(100, (progress.progress.current / progress.progress.total) * 100)}%`,
+                  background: "var(--accent)",
+                }}
+              />
+            </div>
+          ) : null}
+        </div>
+      )}
+
+      {deferredStreamReasoning && showThinking && (
+        <details
+          open={!streamToolStarted && expandThinking}
+          className="mb-2 rounded border px-2.5 py-1.5 text-xs"
+          style={{
+            borderColor: "var(--border-subtle)",
+            background: "var(--bg-code)",
+            color: "var(--text-secondary)",
+          }}
+        >
+          <summary className="cursor-pointer select-none">
+            实时思考 · {deferredStreamReasoning.length} 字
+          </summary>
+          <div className="mt-1.5 whitespace-pre-wrap leading-relaxed">
+            {deferredStreamReasoning}
+          </div>
+        </details>
+      )}
+
+      {deferredStreamText && (
+        <RichMarkdown content={deferredStreamText} workspace={workspace} streaming />
+      )}
+    </div>
+  );
+});
+StreamingTurnTail.displayName = "StreamingTurnTail";
+
 export interface TimelineProps {
   sessionId: string;
   workspace: string;
-  live: LiveSessionState;
   onLoadOlder: () => void;
   onReloadLatest: () => void;
 }
@@ -1482,10 +1618,36 @@ export interface TimelineProps {
 export const Timeline: React.FC<TimelineProps> = ({
   sessionId,
   workspace,
-  live,
   onLoadOlder,
   onReloadLatest,
 }) => {
+  const {
+    loaded,
+    hasMore,
+    loadingMore,
+    events,
+    busy,
+    expandedCalls,
+    highlightSeq,
+    detachedWindow,
+    unreadNewWhileScrolled,
+  } = useAppStore(
+    useShallow((s) => {
+      const cur = s.sessions[sessionId];
+      return {
+        loaded: cur?.loaded ?? false,
+        hasMore: cur?.hasMore ?? false,
+        loadingMore: cur?.loadingMore ?? false,
+        events: cur?.events ?? EMPTY_EVENTS,
+        busy: cur?.busy ?? false,
+        expandedCalls: cur?.expandedCalls ?? EMPTY_EXPANDED_CALLS,
+        highlightSeq: cur?.highlightSeq ?? null,
+        detachedWindow: cur?.detachedWindow ?? false,
+        unreadNewWhileScrolled: cur?.unreadNewWhileScrolled ?? 0,
+      };
+    }),
+  );
+
   const detailConfig = useAppStore((s) => s.detailConfig);
   const density = useAppStore((s) => s.density);
   const toggleCallExpanded = useAppStore((s) => s.toggleCallExpanded);
@@ -1503,6 +1665,7 @@ export const Timeline: React.FC<TimelineProps> = ({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const pinnedToBottomRef = useRef(true);
+  const scrollRafRef = useRef<number | null>(null);
   const userInteractingRef = useRef(false);
   const userInteractTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastScrollTopRef = useRef(0);
@@ -1511,7 +1674,6 @@ export const Timeline: React.FC<TimelineProps> = ({
   const prevScrollHeightRef = useRef(0);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const [expandedGroups, setExpandedGroups] = useState<Record<number, boolean>>({});
-  const [nowMs, setNowMs] = useState(() => Date.now());
   const [showNavTools, setShowNavTools] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchFocusTrigger, setSearchFocusTrigger] = useState(0);
@@ -1523,8 +1685,8 @@ export const Timeline: React.FC<TimelineProps> = ({
   const tocHighlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const items = useMemo(
-    () => buildTimelineItems(live.events, detailConfig),
-    [live.events, detailConfig],
+    () => buildTimelineItems(events, detailConfig),
+    [events, detailConfig],
   );
 
   // User turn entries for floating ConversationToc rail.
@@ -1577,10 +1739,6 @@ export const Timeline: React.FC<TimelineProps> = ({
   const activeMatchItemIndex =
     safeMatchCursor >= 0 ? searchMatchIndices[safeMatchCursor] : -1;
 
-  // Defer rapid streaming Markdown updates so input typing stays instant.
-  const deferredStreamText = useDeferredValue(live.streamText);
-  const deferredStreamReasoning = useDeferredValue(live.streamReasoning);
-
   const virtualizer = useVirtualizer({
     count: items.length,
     getScrollElement: () => scrollRef.current,
@@ -1594,13 +1752,6 @@ export const Timeline: React.FC<TimelineProps> = ({
     },
     overscan: 8,
   });
-
-  const retryAt = live.progress?.retry?.retry_at ?? null;
-  useEffect(() => {
-    if (!retryAt) return;
-    const t = setInterval(() => setNowMs(Date.now()), 500);
-    return () => clearInterval(t);
-  }, [retryAt]);
 
   // Re-measure virtualized rows when density changes so spacing updates immediately
   useEffect(() => {
@@ -1616,32 +1767,52 @@ export const Timeline: React.FC<TimelineProps> = ({
     }, 300);
   }, []);
 
+  const unpinBottom = useCallback(() => {
+    pinnedToBottomRef.current = false;
+    if (scrollRafRef.current !== null) {
+      cancelAnimationFrame(scrollRafRef.current);
+      scrollRafRef.current = null;
+    }
+  }, []);
+
+  const scheduleStickToBottom = useCallback(() => {
+    if (!pinnedToBottomRef.current || scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const el = scrollRef.current;
+      if (!el || !pinnedToBottomRef.current) return;
+      const sh = el.scrollHeight;
+      el.scrollTop = sh;
+      lastScrollTopRef.current = el.scrollTop;
+      prevScrollHeightRef.current = sh;
+    });
+  }, []);
+
   useEffect(
     () => () => {
       if (userInteractTimerRef.current) clearTimeout(userInteractTimerRef.current);
+      if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current);
     },
     [],
   );
 
-  // Keep pinned auto-scroll anchored even as streaming/measureElement grows content height
+  // Coalesce content resize auto-scroll into a single rAF per frame to avoid layout thrashing.
   useEffect(() => {
     const contentEl = contentRef.current;
     if (!contentEl || typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(() => {
-      const el = scrollRef.current;
-      if (!el) return;
       if (pinnedToBottomRef.current) {
-        el.scrollTop = el.scrollHeight;
-        lastScrollTopRef.current = el.scrollTop;
-        prevScrollHeightRef.current = el.scrollHeight;
+        scheduleStickToBottom();
+      } else if (scrollRef.current) {
+        prevScrollHeightRef.current = scrollRef.current.scrollHeight;
       }
     });
     ro.observe(contentEl);
     return () => ro.disconnect();
-  }, []);
+  }, [scheduleStickToBottom]);
 
-  const firstEventSeq = live.events.length > 0 ? live.events[0].seq : null;
-  const lastEventSeq = live.events.length > 0 ? live.events[live.events.length - 1].seq : null;
+  const firstEventSeq = events.length > 0 ? events[0].seq : null;
+  const lastEventSeq = events.length > 0 ? events[events.length - 1].seq : null;
 
   useLayoutEffect(() => {
     const el = scrollRef.current;
@@ -1651,29 +1822,28 @@ export const Timeline: React.FC<TimelineProps> = ({
     const prepended = prevFirst !== null && firstEventSeq !== null && firstEventSeq < prevFirst;
 
     if (prepended) {
-      const delta = el.scrollHeight - prevScrollHeightRef.current;
+      const sh = el.scrollHeight;
+      const delta = sh - prevScrollHeightRef.current;
       if (delta > 0) {
         el.scrollTop += delta;
         lastScrollTopRef.current = el.scrollTop;
       }
+      prevScrollHeightRef.current = sh;
     } else if (pinnedToBottomRef.current) {
-      el.scrollTop = el.scrollHeight;
-      lastScrollTopRef.current = el.scrollTop;
+      scheduleStickToBottom();
     } else if (prevLast !== null && lastEventSeq !== null && lastEventSeq > prevLast) {
       bumpUnreadNew(sessionId);
     }
 
     prevFirstSeqRef.current = firstEventSeq;
     prevLastSeqRef.current = lastEventSeq;
-    prevScrollHeightRef.current = el.scrollHeight;
   }, [
     items.length,
     firstEventSeq,
     lastEventSeq,
-    deferredStreamText,
-    deferredStreamReasoning,
     sessionId,
     bumpUnreadNew,
+    scheduleStickToBottom,
   ]);
 
   // Cmd/Ctrl+F opens in-conversation search when in chat view and not inside CodeMirror or another search input.
@@ -1718,10 +1888,10 @@ export const Timeline: React.FC<TimelineProps> = ({
     lastSearchJumpKeyRef.current = jumpKey;
     setActiveMatchCursor(0);
     if (searchMatchIndices.length > 0) {
-      pinnedToBottomRef.current = false;
+      unpinBottom();
       virtualizer.scrollToIndex(searchMatchIndices[0], { align: "center" });
     }
-  }, [searchOpen, deferredSearchQuery, searchMatchIndices, sessionId, virtualizer]);
+  }, [searchOpen, deferredSearchQuery, searchMatchIndices, sessionId, virtualizer, unpinBottom]);
 
   useEffect(
     () => () => {
@@ -1736,10 +1906,10 @@ export const Timeline: React.FC<TimelineProps> = ({
       const len = searchMatchIndices.length;
       const next = ((safeMatchCursor < 0 ? 0 : safeMatchCursor) + delta + len) % len;
       setActiveMatchCursor(next);
-      pinnedToBottomRef.current = false;
+      unpinBottom();
       virtualizer.scrollToIndex(searchMatchIndices[next], { align: "center" });
     },
-    [searchMatchIndices, safeMatchCursor, virtualizer],
+    [searchMatchIndices, safeMatchCursor, virtualizer, unpinBottom],
   );
 
   const handleCloseSearch = useCallback(() => {
@@ -1748,7 +1918,7 @@ export const Timeline: React.FC<TimelineProps> = ({
 
   const handleJumpToTurn = useCallback(
     (itemIndex: number, seq: number) => {
-      pinnedToBottomRef.current = false;
+      unpinBottom();
       virtualizer.scrollToIndex(itemIndex, { align: "start", behavior: "smooth" });
       setTocHighlightSeq(seq);
       if (tocHighlightTimerRef.current) clearTimeout(tocHighlightTimerRef.current);
@@ -1757,24 +1927,24 @@ export const Timeline: React.FC<TimelineProps> = ({
         setTocHighlightSeq(null);
       }, 1800);
     },
-    [virtualizer],
+    [virtualizer, unpinBottom],
   );
 
   useEffect(() => {
-    if (!live.highlightSeq) return;
+    if (!highlightSeq) return;
     const idx = items.findIndex(
       (it) =>
-        ("seq" in it && it.seq === live.highlightSeq) ||
+        ("seq" in it && it.seq === highlightSeq) ||
         (it.kind === "workspace_changed" &&
-          Boolean(it.sourceSeqs?.includes(live.highlightSeq!))),
+          Boolean(it.sourceSeqs?.includes(highlightSeq))),
     );
     if (idx >= 0) {
-      pinnedToBottomRef.current = false;
+      unpinBottom();
       virtualizer.scrollToIndex(idx, { align: "center" });
       const timer = setTimeout(() => setHighlightSeq(sessionId, null), 3000);
       return () => clearTimeout(timer);
     }
-  }, [live.highlightSeq, items, sessionId, setHighlightSeq, virtualizer]);
+  }, [highlightSeq, items, sessionId, setHighlightSeq, virtualizer, unpinBottom]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -1787,11 +1957,11 @@ export const Timeline: React.FC<TimelineProps> = ({
 
     if (atBottom) {
       pinnedToBottomRef.current = true;
-      if (live.unreadNewWhileScrolled > 0) {
+      if (unreadNewWhileScrolled > 0) {
         clearUnreadNew(sessionId);
       }
     } else if (userInteractingRef.current || scrolledUp) {
-      pinnedToBottomRef.current = false;
+      unpinBottom();
     }
     setShowNavTools(el.scrollHeight > el.clientHeight + 240);
   };
@@ -1799,13 +1969,20 @@ export const Timeline: React.FC<TimelineProps> = ({
   const scrollToBottom = () => {
     const el = scrollRef.current;
     if (!el) return;
+    if (scrollRafRef.current !== null) {
+      cancelAnimationFrame(scrollRafRef.current);
+      scrollRafRef.current = null;
+    }
     pinnedToBottomRef.current = true;
-    el.scrollTop = el.scrollHeight;
+    const sh = el.scrollHeight;
+    el.scrollTop = sh;
+    lastScrollTopRef.current = el.scrollTop;
+    prevScrollHeightRef.current = sh;
     clearUnreadNew(sessionId);
   };
 
   const scrollToTop = () => {
-    pinnedToBottomRef.current = false;
+    unpinBottom();
     if (items.length > 0) {
       virtualizer.scrollToIndex(0, { align: "start" });
     }
@@ -1826,7 +2003,7 @@ export const Timeline: React.FC<TimelineProps> = ({
       const next = assistantIndices.filter((i) => i > midIdx);
       target = next.length > 0 ? next[0] : assistantIndices[assistantIndices.length - 1];
     }
-    pinnedToBottomRef.current = false;
+    unpinBottom();
     virtualizer.scrollToIndex(target, { align: "start" });
   };
 
@@ -1849,7 +2026,7 @@ export const Timeline: React.FC<TimelineProps> = ({
     async (panel: UiPanelInfo, actionName: string, label: string) => {
       try {
         const msg = `[panel:${panel.id} action:${actionName}] ${label}`;
-        if (live.busy) {
+        if (busy) {
           await rpc.call("inbox/queue", {
             session_id: sessionId,
             text: msg,
@@ -1868,7 +2045,7 @@ export const Timeline: React.FC<TimelineProps> = ({
         pushToast("error", err instanceof Error ? err.message : String(err));
       }
     },
-    [live.busy, sessionId, workspace, pushToast],
+    [busy, sessionId, workspace, pushToast],
   );
 
   const handleForkAt = useCallback(
@@ -1989,7 +2166,7 @@ export const Timeline: React.FC<TimelineProps> = ({
           markUserInteraction();
           const el = scrollRef.current;
           if (e.deltaY < 0 && el && el.scrollHeight > el.clientHeight) {
-            pinnedToBottomRef.current = false;
+            unpinBottom();
           }
         }}
         onTouchStart={() => markUserInteraction()}
@@ -2004,11 +2181,11 @@ export const Timeline: React.FC<TimelineProps> = ({
         className="praxis-timeline-scroll flex-1 overflow-y-auto px-4 py-4 sm:px-6"
       >
         <div ref={contentRef} className="mx-auto max-w-4xl">
-          {live.hasMore && (
+          {hasMore && (
             <div className="flex justify-center pb-3">
               <button
                 type="button"
-                disabled={live.loadingMore}
+                disabled={loadingMore}
                 onClick={onLoadOlder}
                 className="inline-flex items-center gap-1.5 rounded-md border px-3 py-1 text-xs hover:bg-[var(--bg-hover)] disabled:opacity-50"
                 style={{
@@ -2016,13 +2193,13 @@ export const Timeline: React.FC<TimelineProps> = ({
                   color: "var(--text-secondary)",
                 }}
               >
-                {live.loadingMore && <Loader2 size={12} className="animate-spin" />}
-                <span>{live.loadingMore ? "加载中..." : "加载更早记录"}</span>
+                {loadingMore && <Loader2 size={12} className="animate-spin" />}
+                <span>{loadingMore ? "加载中..." : "加载更早记录"}</span>
               </button>
             </div>
           )}
 
-          {!live.loaded ? (
+          {!loaded ? (
             <div className="space-y-3 py-8">
               {[1, 2, 3].map((n) => (
                 <div
@@ -2032,7 +2209,7 @@ export const Timeline: React.FC<TimelineProps> = ({
                 />
               ))}
             </div>
-          ) : items.length === 0 && !live.busy ? (
+          ) : items.length === 0 && !busy ? (
             <div className="praxis-studio-canvas my-8 rounded-2xl border p-8 sm:p-10" style={{ borderColor: "var(--border-subtle)" }}>
               <div className="flex flex-col gap-6 sm:flex-row sm:items-end sm:justify-between">
                 <div className="space-y-3">
@@ -2127,10 +2304,10 @@ export const Timeline: React.FC<TimelineProps> = ({
               {virtualRows.map((vRow) => {
                 const item = items[vRow.index];
                 const isHighlighted = Boolean(
-                  (live.highlightSeq &&
-                    (("seq" in item && item.seq === live.highlightSeq) ||
+                  (highlightSeq &&
+                    (("seq" in item && item.seq === highlightSeq) ||
                       (item.kind === "workspace_changed" &&
-                        item.sourceSeqs?.includes(live.highlightSeq)))) ||
+                        item.sourceSeqs?.includes(highlightSeq)))) ||
                     (tocHighlightSeq !== null && "seq" in item && item.seq === tocHighlightSeq),
                 );
                 const isSearchActiveMatch = searchOpen && vRow.index === activeMatchItemIndex;
@@ -2154,7 +2331,7 @@ export const Timeline: React.FC<TimelineProps> = ({
                       sessionId={sessionId}
                       workspace={workspace}
                       detailConfig={detailConfig}
-                      expandedCalls={live.expandedCalls}
+                      expandedCalls={expandedCalls}
                       expandedGroups={expandedGroups}
                       isHighlighted={isHighlighted}
                       isSearchMatch={isSearchMatch}
@@ -2178,105 +2355,18 @@ export const Timeline: React.FC<TimelineProps> = ({
             </div>
           )}
 
-          {/* Live streaming area (isolated from virtualized history rows) */}
-          {(live.busy || deferredStreamText || deferredStreamReasoning) && (
-            <div
-              className="mt-2 rounded-md border border-l-2 p-3"
-              style={{
-                borderColor: "var(--border-default)",
-                borderLeftColor: "var(--warn)",
-                background: "var(--bg-surface)",
-              }}
-            >
-              <div className="mb-2 flex flex-wrap items-center gap-2 text-xs">
-                <Loader2 size={13} className="animate-spin" style={{ color: "var(--accent)" }} />
-                <span className="font-medium" style={{ color: "var(--text-primary)" }}>
-                  {live.progress?.phase || "运行中"}
-                </span>
-                {live.progress?.tool && (
-                  <span className="mono" style={{ color: "var(--text-secondary)" }}>
-                    {live.progress.tool}
-                  </span>
-                )}
-                {live.progress?.command && (
-                  <span className="mono max-w-md truncate" style={{ color: "var(--text-muted)" }}>
-                    {live.progress.command.split("\n")[0]}
-                  </span>
-                )}
-                {live.progress?.retry && (
-                  <span
-                    className="tabular inline-flex items-center gap-1 rounded px-1.5 py-0.5"
-                    style={{ background: "var(--warn-soft)", color: "var(--warn)" }}
-                  >
-                    <Clock size={11} />
-                    重试 {live.progress.retry.attempt}/{live.progress.retry.max_attempts}
-                    {live.progress.retry.retry_at
-                      ? ` (${Math.max(0, Math.ceil((live.progress.retry.retry_at - nowMs) / 1000))}s)`
-                      : ""}
-                  </span>
-                )}
-              </div>
-
-              {live.progress?.progress && (
-                <div className="mb-2 text-xs" style={{ color: "var(--text-secondary)" }}>
-                  <div className="flex items-center justify-between">
-                    <span>{live.progress.progress.label}</span>
-                    {live.progress.progress.current !== null &&
-                    live.progress.progress.current !== undefined &&
-                    live.progress.progress.total ? (
-                      <span className="tabular">
-                        {live.progress.progress.current}/{live.progress.progress.total}
-                      </span>
-                    ) : null}
-                  </div>
-                  {live.progress.progress.current !== null &&
-                  live.progress.progress.current !== undefined &&
-                  live.progress.progress.total ? (
-                    <div
-                      className="mt-1 h-1.5 overflow-hidden rounded-full"
-                      style={{ background: "var(--bg-elevated)" }}
-                    >
-                      <div
-                        className="h-full"
-                        style={{
-                          width: `${Math.min(100, (live.progress.progress.current / live.progress.progress.total) * 100)}%`,
-                          background: "var(--accent)",
-                        }}
-                      />
-                    </div>
-                  ) : null}
-                </div>
-              )}
-
-              {deferredStreamReasoning && detailConfig.showThinking && (
-                <details
-                  open={!live.streamToolStarted && detailConfig.expandThinking}
-                  className="mb-2 rounded border px-2.5 py-1.5 text-xs"
-                  style={{
-                    borderColor: "var(--border-subtle)",
-                    background: "var(--bg-code)",
-                    color: "var(--text-secondary)",
-                  }}
-                >
-                  <summary className="cursor-pointer select-none">
-                    实时思考 · {deferredStreamReasoning.length} 字
-                  </summary>
-                  <div className="mt-1.5 whitespace-pre-wrap leading-relaxed">
-                    {deferredStreamReasoning}
-                  </div>
-                </details>
-              )}
-
-              {deferredStreamText && (
-                <RichMarkdown content={deferredStreamText} workspace={workspace} streaming />
-              )}
-            </div>
-          )}
+          {/* Live streaming area (isolated in React.memo child so token deltas skip Timeline virtual list) */}
+          <StreamingTurnTail
+            sessionId={sessionId}
+            workspace={workspace}
+            showThinking={detailConfig.showThinking}
+            expandThinking={detailConfig.expandThinking}
+          />
         </div>
       </div>
 
       {/* Detached jump window banner */}
-      {live.detachedWindow && (
+      {detachedWindow && (
         <div
           className="flex items-center justify-center gap-3 border-t px-3 py-1.5 text-xs"
           style={{
@@ -2298,7 +2388,7 @@ export const Timeline: React.FC<TimelineProps> = ({
       )}
 
       {/* Compact navigation cluster (search / top / prev reply / next reply / bottom) */}
-      {(showNavTools || live.unreadNewWhileScrolled > 0) && (
+      {(showNavTools || unreadNewWhileScrolled > 0) && (
         <div
           className="absolute bottom-3 right-4 flex items-center gap-1 rounded-full border p-1 shadow-md"
           style={{
@@ -2348,13 +2438,13 @@ export const Timeline: React.FC<TimelineProps> = ({
             onClick={scrollToBottom}
             className="inline-flex items-center gap-1 rounded-full px-1.5 py-1 text-xs hover:bg-[var(--bg-hover)]"
             style={{
-              color: live.unreadNewWhileScrolled > 0 ? "var(--accent)" : "var(--text-primary)",
+              color: unreadNewWhileScrolled > 0 ? "var(--accent)" : "var(--text-primary)",
             }}
             title="回到底部并跟随"
           >
             <ArrowDown size={13} />
-            {live.unreadNewWhileScrolled > 0 && (
-              <span className="tabular font-medium">{live.unreadNewWhileScrolled}</span>
+            {unreadNewWhileScrolled > 0 && (
+              <span className="tabular font-medium">{unreadNewWhileScrolled}</span>
             )}
           </button>
         </div>

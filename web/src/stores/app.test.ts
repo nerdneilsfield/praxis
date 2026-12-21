@@ -268,4 +268,128 @@ describe("app store session synchronization invariants", () => {
       expect(useAppStore.getState().sessions[sid].blocked).toBeNull();
     }
   });
+
+  test("incremental stream deltas, model_output reset, and partial model_retry rollback keep stream buffers exact", () => {
+    const sid = "test-stream-incremental";
+    const store = useAppStore.getState();
+    store.ensureSession(sid);
+    store.applySessionEvent(sid, {
+      seq: 1,
+      cursor: 1,
+      at: "2026-12-21T16:00:00Z",
+      turn_id: "t1",
+      kind: "turn_started",
+      payload: {},
+    });
+
+    // Incremental deltas accumulate directly on streamText/streamReasoning.
+    store.appendStreamDelta(sid, "hello ", "think-1 ");
+    store.appendStreamDelta(sid, "world", "think-2");
+    expect(useAppStore.getState().sessions[sid].streamText).toBe("hello world");
+    expect(useAppStore.getState().sessions[sid].streamReasoning).toBe("think-1 think-2");
+
+    // model_output commits step 1 (11 bytes text, 15 bytes reasoning) and clears live stream buffers.
+    store.applySessionEvent(sid, {
+      seq: 2,
+      cursor: 2,
+      at: "2026-12-21T16:00:01Z",
+      turn_id: "t1",
+      kind: "model_output",
+      payload: [{ type: "message", content: [{ type: "output_text", text: "hello world" }] }],
+    });
+    expect(useAppStore.getState().sessions[sid].streamText).toBe("");
+    expect(useAppStore.getState().sessions[sid].streamReasoning).toBe("");
+    expect(useAppStore.getState().sessions[sid].committedTextBytes).toBe(11);
+    expect(useAppStore.getState().sessions[sid].committedReasoningBytes).toBe(15);
+
+    // Step 2 streams "好的!bad", then rolls back to committed(11) + "好的"(6) = 17 bytes.
+    store.appendStreamDelta(sid, "好的!bad", "r2-ok-bad");
+    expect(useAppStore.getState().sessions[sid].streamText).toBe("好的!bad");
+    store.applySessionEvent(sid, {
+      seq: 3,
+      cursor: 3,
+      at: "2026-12-21T16:00:02Z",
+      turn_id: "t1",
+      kind: "model_retry",
+      payload: { rollback: true, text_bytes: 17, reasoning_bytes: 20 },
+    });
+    expect(useAppStore.getState().sessions[sid].streamText).toBe("好的");
+    expect(useAppStore.getState().sessions[sid].streamReasoning).toBe("r2-ok");
+
+    // Subsequent delta appends cleanly after the partial rollback.
+    store.appendStreamDelta(sid, "继续", "");
+    expect(useAppStore.getState().sessions[sid].streamText).toBe("好的继续");
+  });
+
+  test("detachedWindow increments unreadNewWhileScrolled on new live events", () => {
+    const sid = "test-detached-unread";
+    const store = useAppStore.getState();
+    store.prependHistoryPage(
+      sid,
+      [
+        {
+          seq: 10,
+          cursor: 10,
+          at: "2026-12-21T16:00:00Z",
+          turn_id: "t1",
+          kind: "user_message",
+          payload: { content: "latest" },
+        },
+      ],
+      true,
+    );
+    // Jump to an older disjoint window (hasAfter=true => detachedWindow=true).
+    store.applyHistoryWindow(
+      sid,
+      [
+        {
+          seq: 2,
+          cursor: 2,
+          at: "2026-12-21T15:00:00Z",
+          turn_id: "t0",
+          kind: "user_message",
+          payload: { content: "old" },
+        },
+      ],
+      false,
+      true,
+    );
+    expect(useAppStore.getState().sessions[sid].detachedWindow).toBe(true);
+    expect(useAppStore.getState().sessions[sid].unreadNewWhileScrolled).toBe(0);
+
+    // Replayed/stale event (seq <= lastSeq) should not increment unread count.
+    store.applySessionEvent(sid, {
+      seq: 10,
+      cursor: 10,
+      at: "2026-12-21T16:00:00Z",
+      turn_id: "t1",
+      kind: "user_message",
+      payload: { content: "latest" },
+    });
+    expect(useAppStore.getState().sessions[sid].unreadNewWhileScrolled).toBe(0);
+
+    // New live events (seq > lastSeq) increment unreadNewWhileScrolled without splicing into detached events.
+    store.applySessionEvent(sid, {
+      seq: 11,
+      cursor: 11,
+      at: "2026-12-21T16:01:00Z",
+      turn_id: "t2",
+      kind: "model_output",
+      payload: [],
+    });
+    store.applySessionEvent(sid, {
+      seq: 12,
+      cursor: 12,
+      at: "2026-12-21T16:01:01Z",
+      turn_id: "t2",
+      kind: "turn_finished",
+      payload: {},
+    });
+
+    const cur = useAppStore.getState().sessions[sid];
+    expect(cur.unreadNewWhileScrolled).toBe(2);
+    expect(cur.events).toHaveLength(1);
+    expect(cur.events[0].seq).toBe(2);
+    expect(cur.lastSeq).toBe(12);
+  });
 });

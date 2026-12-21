@@ -23,6 +23,7 @@ import {
 import { rpc, newClientMsgId } from "../../rpc/client";
 import type { Approval, ControlOp, GoalBlock, SandboxMode } from "../../rpc/types.generated";
 import { useAppStore } from "../../stores/app";
+import { copyText } from "@/utils/clipboard";
 import { permissionsPresetControl } from "../chat/slashCommands";
 import {
   applyAcpConfigOption,
@@ -439,8 +440,11 @@ export const OverviewPanel: React.FC<{
       const res = await rpc.call("session/recap", { session_id: sessionId });
       const text = formatRecapEntries(res);
       setRecapText(text);
-      await navigator.clipboard.writeText(text).catch(() => {});
-      pushToast("ok", "已生成阶段回顾并复制到剪贴板");
+      if (await copyText(text)) {
+        pushToast("ok", "已生成阶段回顾并复制到剪贴板");
+      } else {
+        pushToast("warn", "已生成阶段回顾，但无法写入剪贴板");
+      }
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : String(err));
     } finally {
@@ -1262,10 +1266,10 @@ export const OverviewPanel: React.FC<{
                     <button
                       type="button"
                       onClick={() => {
-                        void navigator.clipboard
-                          .writeText(wtBranch)
-                          .then(() => pushToast("ok", `已复制分支名: ${wtBranch}`))
-                          .catch(() => pushToast("warn", "复制失败"));
+                        void copyText(wtBranch).then((ok) => {
+                          if (ok) pushToast("ok", `已复制分支名: ${wtBranch}`);
+                          else pushToast("warn", "无法写入剪贴板");
+                        });
                       }}
                       className="inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] hover:bg-[var(--bg-hover)]"
                       style={{ borderColor: "var(--border-default)", color: "var(--text-secondary)" }}

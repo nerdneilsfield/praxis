@@ -1,5 +1,6 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useShallow } from "zustand/react/shallow";
 import { Toaster } from "sonner";
 import {
   Activity,
@@ -26,10 +27,16 @@ import {
   X,
 } from "lucide-react";
 import { fetchAuthStatus, logout, type AuthStatus } from "./rpc/auth";
-import type { SessionSummary } from "./rpc/types.generated";
+import type { InboxEntry, SessionSummary } from "./rpc/types.generated";
 import { rpc, newClientMsgId, type ActiveSubscription } from "./rpc/client";
 import { SessionSyncManager } from "./rpc/sync";
-import { createEmptyLiveSession, useAppStore, type RightDrawerTab } from "./stores/app";
+import {
+  createEmptyLiveSession,
+  useAppStore,
+  type BtwState,
+  type LiveSessionState,
+  type RightDrawerTab,
+} from "./stores/app";
 import { LoginView } from "./components/LoginView";
 import { DetailMenu } from "./components/DetailMenu";
 import { ThemeMenu } from "./components/ThemeMenu";
@@ -39,17 +46,34 @@ import { Timeline } from "./features/chat/Timeline";
 import { Composer } from "./features/chat/Composer";
 import { BtwDrawer } from "./features/chat/BtwDrawer";
 import { executeSlashOrBang } from "./features/chat/slashCommands";
-import { DecisionPanel } from "./features/decisions/DecisionPanel";
-import { OverviewPanel } from "./features/overview/OverviewPanel";
-import { Modals } from "./features/modals/Modals";
 
-// Lazy-load heavy secondary drawers & views for fast initial boot
+// Lazy-load heavy secondary drawers, panels, modals & views for fast initial boot
+const DecisionPanel = lazy(() =>
+  import("./features/decisions/DecisionPanel").then((m) => ({ default: m.DecisionPanel })),
+);
+const OverviewPanel = lazy(() =>
+  import("./features/overview/OverviewPanel").then((m) => ({ default: m.OverviewPanel })),
+);
+const Modals = lazy(() =>
+  import("./features/modals/Modals").then((m) => ({ default: m.Modals })),
+);
 const FileWorkbenchPanel = lazy(() => import("./features/files/FileWorkbenchPanel"));
 const DiffPanel = lazy(() => import("./features/diff/DiffPanel"));
 const JobsArtifactsPanel = lazy(() => import("./features/jobs/JobsArtifactsPanel"));
 const WebHandoffPanel = lazy(() => import("./features/webtools/WebHandoffPanel"));
 const BoardView = lazy(() => import("./features/board/BoardView"));
 const TerminalPanel = lazy(() => import("./features/terminal/TerminalPanel"));
+
+const EMPTY_PENDING: InboxEntry[] = [];
+const EMPTY_BTW: BtwState = {
+  open: false,
+  turns: [],
+  streamingAnswer: "",
+  running: false,
+  error: null,
+  requestId: null,
+  draft: "",
+};
 
 const PanelFallback: React.FC = () => (
   <div className="flex h-full items-center justify-center p-6 text-xs" style={{ color: "var(--text-muted)" }}>
@@ -174,16 +198,32 @@ export const App: React.FC = () => {
   const viewMode = useAppStore((s) => s.viewMode);
   const setViewMode = useAppStore((s) => s.setViewMode);
   const toggleStudioFullscreen = useAppStore((s) => s.toggleStudioFullscreen);
+  const activeModal = useAppStore((s) => s.activeModal);
   const setActiveModal = useAppStore((s) => s.setActiveModal);
   const openStatusTab = useAppStore((s) => s.openStatusTab);
   const cycleDetailLevel = useAppStore((s) => s.cycleDetailLevel);
+  const selectedWorkspace = useAppStore((s) => s.selectedWorkspace);
+  const storeRemoteHost = useAppStore((s) => s.remoteHost);
   const openTabs = useAppStore((s) => s.openTabs);
   const activeSessionId = useAppStore((s) => s.activeSessionId);
   const selectSession = useAppStore((s) => s.selectSession);
   const closeTab = useAppStore((s) => s.closeTab);
   const decisions = useAppStore((s) => s.decisions);
-  const live = useAppStore((s) =>
-    s.activeSessionId ? s.sessions[s.activeSessionId] : undefined,
+  // Subscribe only to low-frequency session metadata so streaming token deltas never re-render App/Sidebar/Composer.
+  const liveMeta = useAppStore(
+    useShallow((s) => {
+      const cur = s.activeSessionId ? s.sessions[s.activeSessionId] : undefined;
+      return {
+        busy: cur?.busy ?? false,
+        turnId: cur?.turnId ?? null,
+        model: cur?.model ?? null,
+        effort: cur?.effort ?? null,
+        paused: cur?.paused ?? false,
+        pending: cur?.pending ?? EMPTY_PENDING,
+        btw: cur?.btw ?? EMPTY_BTW,
+        detachedWindow: cur?.detachedWindow ?? false,
+      };
+    }),
   );
 
   const syncRef = useRef<SessionSyncManager | null>(null);
@@ -349,8 +389,14 @@ export const App: React.FC = () => {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [cycleDetailLevel, setActiveModal, setViewMode, selectSession]);
 
+  const remoteHost = storeRemoteHost || auth?.remote || null;
+  useEffect(() => {
+    document.title = remoteHost ? `Praxis · ${remoteHost}` : "Praxis · Workbench";
+  }, [remoteHost]);
+
   const activeSummary = activeSessionId ? sessionsById.get(activeSessionId) : undefined;
-  const activeWorkspace = activeSummary?.workspace || auth?.default_workspace || "";
+  const activeWorkspace =
+    activeSummary?.workspace || selectedWorkspace || auth?.default_workspace || "";
   const { data: activeShowRaw } = useQuery({
     queryKey: ["session-show", activeSessionId],
     queryFn: () => rpc.call("session/show", { session_id: activeSessionId! }),
@@ -406,9 +452,9 @@ export const App: React.FC = () => {
   const activeMode =
     typeof activeShow.mode === "string" ? activeShow.mode : undefined;
   const activeModel =
-    live?.model || (typeof activeShow.model === "string" ? activeShow.model : "");
+    liveMeta.model || (typeof activeShow.model === "string" ? activeShow.model : "");
   const activeEffort =
-    live?.effort || (typeof activeShow.effort === "string" ? activeShow.effort : "");
+    liveMeta.effort || (typeof activeShow.effort === "string" ? activeShow.effort : "");
   const activePermPreset =
     activeShow.permissions && typeof activeShow.permissions === "object"
       ? String((activeShow.permissions as Record<string, unknown>).preset ?? "")
@@ -428,9 +474,22 @@ export const App: React.FC = () => {
   );
   const ctxPct = ctxWindow > 0 ? Math.min(100, Math.round((ctxUsed / ctxWindow) * 100)) : null;
   const sessionCostLabel = formatCost(activeSummary?.own_cost_usd);
-  const activeLive = useMemo(
-    () => live ?? (activeSessionId ? createEmptyLiveSession(activeSessionId) : null),
-    [live, activeSessionId],
+  const activeLive = useMemo<LiveSessionState | null>(
+    () =>
+      activeSessionId
+        ? {
+            ...createEmptyLiveSession(activeSessionId),
+            busy: liveMeta.busy,
+            turnId: liveMeta.turnId,
+            model: liveMeta.model,
+            effort: liveMeta.effort,
+            paused: liveMeta.paused,
+            pending: liveMeta.pending,
+            btw: liveMeta.btw,
+            detachedWindow: liveMeta.detachedWindow,
+          }
+        : null,
+    [activeSessionId, liveMeta],
   );
   const decisionCount = Object.keys(decisions).length;
 
@@ -714,6 +773,20 @@ export const App: React.FC = () => {
 
         {/* Right toolbar controls */}
         <div className="flex shrink-0 items-center gap-1">
+          {remoteHost && (
+            <span
+              className="mono inline-flex max-w-[140px] items-center truncate rounded-md border px-2 py-0.5 text-[11px]"
+              style={{
+                background: "var(--accent-soft)",
+                borderColor: "var(--accent-border)",
+                color: "var(--accent)",
+              }}
+              title={`远端主机: ${remoteHost}`}
+            >
+              SSH · {remoteHost}
+            </span>
+          )}
+
           {decisionCount > 0 && (
             <button
               type="button"
@@ -738,6 +811,7 @@ export const App: React.FC = () => {
               onClick={() => setActiveModal("outline")}
               className="hidden h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)] md:inline-flex"
               title="回复大纲 (/outline)"
+              aria-label="回复大纲"
             >
               <ListTree size={14} />
             </button>
@@ -749,6 +823,7 @@ export const App: React.FC = () => {
             className="inline-flex h-7 items-center gap-1 rounded border px-2 hover:bg-[var(--bg-hover)]"
             style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
             title="命令面板 (Cmd+K)"
+            aria-label="命令面板"
           >
             <Command size={12} />
             <span className="hidden sm:inline">K</span>
@@ -769,6 +844,7 @@ export const App: React.FC = () => {
             onClick={() => setActiveModal("status")}
             className="inline-flex h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
             title="系统状态与日志 (/status)"
+            aria-label="系统状态与日志"
           >
             <Activity size={14} style={{ color: connColor }} />
           </button>
@@ -780,6 +856,7 @@ export const App: React.FC = () => {
             onClick={() => setActiveModal("help")}
             className="hidden h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)] sm:inline-flex"
             title="帮助"
+            aria-label="帮助"
           >
             <HelpCircle size={14} />
           </button>
@@ -804,6 +881,7 @@ export const App: React.FC = () => {
               }}
               className="inline-flex h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
               title="退出登录"
+              aria-label="退出登录"
             >
               <LogOut size={13} />
             </button>
@@ -1003,7 +1081,6 @@ export const App: React.FC = () => {
                 key={activeSessionId}
                 sessionId={activeSessionId}
                 workspace={activeWorkspace}
-                live={activeLive}
                 onLoadOlder={() => void syncRef.current?.loadOlderPage(activeSessionId)}
                 onReloadLatest={() => void syncRef.current?.reloadLatestPage(activeSessionId)}
               />
@@ -1170,6 +1247,7 @@ export const App: React.FC = () => {
                     onClick={() => setActiveModal("status")}
                     className="inline-flex items-center gap-1 hover:text-[var(--text-primary)]"
                     title="连接与守护进程状态"
+                    aria-label="连接与守护进程状态"
                   >
                     <span
                       className="inline-block h-1.5 w-1.5 rounded-full"
@@ -1224,26 +1302,36 @@ export const App: React.FC = () => {
           )}
         </main>
 
-        {/* Right Workbench Drawer (collapsible + resizable on desktop, overlay on mobile/tablet) */}
-        {rightDrawerOpen && viewMode === "chat" && (
+        {/* Right Workbench Drawer (inline + resizable in chat desktop, overlay with backdrop otherwise) */}
+        {rightDrawerOpen && (
           <>
             <div
-              className="fixed inset-0 z-20 bg-black/35 lg:hidden"
+              className={
+                viewMode === "chat"
+                  ? "fixed inset-0 z-20 bg-black/35 lg:hidden"
+                  : "fixed inset-0 z-20 bg-black/35"
+              }
               onClick={() => setRightDrawerOpen(false)}
             />
-            <div className="hidden lg:flex">
-              <ResizeHandle
-                side="right"
-                width={rightDrawerWidth}
-                min={320}
-                max={720}
-                defaultWidth={400}
-                onResize={setRightDrawerWidth}
-                label="调整右侧工作台宽度"
-              />
-            </div>
+            {viewMode === "chat" && (
+              <div className="hidden lg:flex">
+                <ResizeHandle
+                  side="right"
+                  width={rightDrawerWidth}
+                  min={320}
+                  max={720}
+                  defaultWidth={400}
+                  onResize={setRightDrawerWidth}
+                  label="调整右侧工作台宽度"
+                />
+              </div>
+            )}
             <aside
-              className="praxis-stage-frame fixed inset-y-0 right-0 z-30 flex w-full max-w-[440px] flex-col overflow-hidden border-l lg:static lg:z-auto lg:w-[var(--right-w)] lg:max-w-none lg:shrink-0 lg:rounded-[14px] lg:border"
+              className={
+                viewMode === "chat"
+                  ? "praxis-stage-frame fixed inset-y-0 right-0 z-30 flex w-full max-w-[440px] flex-col overflow-hidden border-l lg:static lg:z-auto lg:w-[var(--right-w)] lg:max-w-none lg:shrink-0 lg:rounded-[14px] lg:border"
+                  : "praxis-stage-frame fixed inset-y-0 right-0 z-30 flex w-full max-w-[440px] flex-col overflow-hidden border-l shadow-2xl lg:w-[var(--right-w)] lg:max-w-[90vw]"
+              }
               style={{
                 ["--right-w" as string]: `${rightDrawerWidth}px`,
                 background: "var(--bg-surface)",
@@ -1336,11 +1424,15 @@ export const App: React.FC = () => {
         )}
       </div>
 
-      {/* Modals */}
-      <Modals
-        onJumpToSeq={(sid, seq) => void syncRef.current?.jumpToSeq(sid, seq)}
-        onRunSlashCommand={runSlashFromPalette}
-      />
+      {/* Modals (mounted on demand) */}
+      {activeModal !== null && (
+        <Suspense fallback={null}>
+          <Modals
+            onJumpToSeq={(sid, seq) => void syncRef.current?.jumpToSeq(sid, seq)}
+            onRunSlashCommand={runSlashFromPalette}
+          />
+        </Suspense>
+      )}
 
       {/* Sonner stacked toast notifications */}
       <Toaster

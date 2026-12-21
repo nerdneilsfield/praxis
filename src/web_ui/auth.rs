@@ -147,6 +147,16 @@ impl AuthManager {
             "http"
         };
         if !origin_url.scheme().eq_ignore_ascii_case(expected_scheme) {
+            if origin_url.scheme().eq_ignore_ascii_case("https")
+                && expected_scheme == "http"
+                && !self.trust_proxy
+            {
+                tracing::warn!(
+                    origin = %normalized,
+                    host = %request_host,
+                    "rejected HTTPS Origin on HTTP listener; if accessing via Tailscale Serve or an HTTPS reverse proxy, restart with `--trust-proxy`"
+                );
+            }
             return false;
         }
         let Some(origin_host) = origin_url.host_str() else {
@@ -590,4 +600,43 @@ pub fn render_qr_terminal(content: &str) -> Option<String> {
         y += 2;
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_origin_rejects_https_on_http_without_trust_proxy() {
+        let (auth, _, _) = AuthManager::new(AuthConfig {
+            port: 3847,
+            token: Some("tok".to_owned()),
+            no_auth: false,
+            trust_proxy: false,
+            allowed_origins: Vec::new(),
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://praxis.tailnet.ts.net"),
+        );
+        headers.insert(
+            header::HOST,
+            HeaderValue::from_static("praxis.tailnet.ts.net"),
+        );
+        headers.insert(
+            "x-forwarded-proto",
+            HeaderValue::from_static("https"),
+        );
+        assert!(!auth.check_origin(&headers));
+
+        let (trusted_auth, _, _) = AuthManager::new(AuthConfig {
+            port: 3847,
+            token: Some("tok".to_owned()),
+            no_auth: false,
+            trust_proxy: true,
+            allowed_origins: Vec::new(),
+        });
+        assert!(trusted_auth.check_origin(&headers));
+    }
 }

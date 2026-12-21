@@ -38,6 +38,7 @@ export const Sidebar: React.FC = () => {
   const activeSessionId = useAppStore((s) => s.activeSessionId);
   const selectedWorkspace = useAppStore((s) => s.selectedWorkspace);
   const defaultWorkspace = useAppStore((s) => s.defaultWorkspace);
+  const remoteHost = useAppStore((s) => s.remoteHost);
   const decisions = useAppStore((s) => s.decisions);
   const liveSessions = useAppStore((s) => s.sessions);
   const selectSession = useAppStore((s) => s.selectSession);
@@ -155,7 +156,12 @@ export const Sidebar: React.FC = () => {
   const createNewSession = async (opts?: { worktree?: boolean; branch?: string }) => {
     const ws = selectedWorkspace || defaultWorkspace || workspaces[0];
     if (!ws) {
-      pushToast("warn", "没有可用工作区，请先用 praxis trust allow 信任目录");
+      pushToast(
+        "warn",
+        remoteHost
+          ? "没有可用工作区，可在启动时传入 --workspace <远程路径>，或在远端执行 praxis trust allow"
+          : "没有可用工作区，请先用 praxis trust allow 信任目录",
+      );
       return;
     }
     setCreating(true);
@@ -198,7 +204,7 @@ export const Sidebar: React.FC = () => {
       setNewMenuOpen(false);
       setWorktreeOpen(false);
       setWorktreeBranch("");
-      if (window.innerWidth < 960) setSidebarOpen(false);
+      if (window.innerWidth < 768) setSidebarOpen(false);
     } catch (err) {
       pushToast("error", `创建会话失败: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -310,7 +316,7 @@ export const Sidebar: React.FC = () => {
               type="button"
               onClick={() => {
                 selectSession(s.session_id);
-                if (window.innerWidth < 960) setSidebarOpen(false);
+                if (window.innerWidth < 768) setSidebarOpen(false);
               }}
               className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
             >
@@ -695,7 +701,10 @@ export const Sidebar: React.FC = () => {
         <div className="grid grid-cols-2 gap-1.5">
           <button
             type="button"
-            onClick={() => setViewMode("board")}
+            onClick={() => {
+              setViewMode("board");
+              if (window.innerWidth < 768) setSidebarOpen(false);
+            }}
             className="flex items-center justify-center gap-1.5 rounded-md border px-2 py-1 text-xs hover:bg-[var(--bg-hover)]"
             style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
           >
@@ -704,7 +713,10 @@ export const Sidebar: React.FC = () => {
           </button>
           <button
             type="button"
-            onClick={() => setActiveModal("search")}
+            onClick={() => {
+              setActiveModal("search");
+              if (window.innerWidth < 768) setSidebarOpen(false);
+            }}
             className="flex items-center justify-center gap-1.5 rounded-md border px-2 py-1 text-xs hover:bg-[var(--bg-hover)]"
             style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
           >
@@ -727,8 +739,10 @@ export const Sidebar: React.FC = () => {
             ))}
           </div>
         ) : grouped.length === 0 ? (
-          <div className="p-4 text-center text-xs" style={{ color: "var(--text-muted)" }}>
-            暂无会话。点击上方「新会话」开始。
+          <div className="p-4 text-center text-xs leading-relaxed" style={{ color: "var(--text-muted)" }}>
+            {workspaces.length === 0 && remoteHost
+              ? "暂无可用工作区。可在启动时传入 --workspace <远程路径>，或在远端执行 praxis trust allow。"
+              : "暂无会话。点击上方「新会话」开始。"}
           </div>
         ) : (
           grouped.map(([proj, group]) => (

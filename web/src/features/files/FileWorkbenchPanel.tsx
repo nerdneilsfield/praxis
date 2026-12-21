@@ -46,6 +46,7 @@ import { DiffViewer } from "../../components/DiffViewer";
 import { JsonTreeViewer } from "./JsonTreeViewer";
 import { FileTree } from "./FileTree";
 import { praxisCodeMirrorTheme } from "./cmTheme";
+import { copyText } from "@/utils/clipboard";
 
 const CsvTableWorkbench = lazy(() => import("./CsvTableWorkbench"));
 
@@ -806,9 +807,13 @@ export const FileWorkbenchPanel: React.FC<{
           format: "bundle",
           files: [activeTab.path],
         });
-        await navigator.clipboard.writeText(res.prompt).catch(() => {});
+        const copied = await copyText(res.prompt);
         openRightTab("web");
-        pushToast("ok", `已附带 ${activeTab.path} 生成交接包 ${res.handoff_id.slice(0, 8)}（已复制）`);
+        if (copied) {
+          pushToast("ok", `已附带 ${activeTab.path} 生成交接包 ${res.handoff_id.slice(0, 8)}（已复制）`);
+        } else {
+          pushToast("warn", `已附带 ${activeTab.path} 生成交接包 ${res.handoff_id.slice(0, 8)}，但无法写入剪贴板`);
+        }
       } catch (err) {
         pushToast("error", err instanceof Error ? err.message : String(err));
       }

@@ -47,7 +47,11 @@ export const ThemeMenu: React.FC = () => {
       pushToast("info", "已关闭桌面通知");
       return;
     }
-    if (typeof Notification === "undefined") {
+    if (typeof window !== "undefined" && !window.isSecureContext) {
+      pushToast("warn", "浏览器通知需要 HTTPS 或本机访问");
+      return;
+    }
+    if (typeof window === "undefined" || !("Notification" in window)) {
       pushToast("warn", "当前浏览器不支持桌面通知");
       return;
     }
@@ -56,12 +60,19 @@ export const ThemeMenu: React.FC = () => {
       pushToast("ok", "已开启后台审批与完成通知");
       return;
     }
-    const perm = await Notification.requestPermission();
-    if (perm === "granted") {
-      setNotificationsEnabled(true);
-      pushToast("ok", "已开启后台审批与完成通知");
-    } else {
-      pushToast("warn", "浏览器未授予通知权限");
+    try {
+      const perm = await Notification.requestPermission();
+      if (perm === "granted") {
+        setNotificationsEnabled(true);
+        pushToast("ok", "已开启后台审批与完成通知");
+      } else {
+        pushToast("warn", "浏览器未授予通知权限");
+      }
+    } catch (err) {
+      pushToast(
+        "warn",
+        `请求通知权限失败: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   };
 

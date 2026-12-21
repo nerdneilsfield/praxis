@@ -460,31 +460,33 @@ function saveTabs(tabs: string[]): void {
   }
 }
 
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
 function utf8ByteLength(input: string): number {
-  return new TextEncoder().encode(input).length;
+  return textEncoder.encode(input).length;
 }
 
 function sliceUtf8FromBytes(input: string, startBytes: number): string {
   if (startBytes <= 0) return input;
-  const bytes = new TextEncoder().encode(input);
+  const bytes = textEncoder.encode(input);
   if (startBytes >= bytes.length) return "";
   let pos = startBytes;
   while (pos < bytes.length && (bytes[pos] & 0xc0) === 0x80) {
     pos += 1;
   }
-  return new TextDecoder().decode(bytes.subarray(pos));
+  return textDecoder.decode(bytes.subarray(pos));
 }
 
 function truncateUtf8Bytes(input: string, maxBytes: number): string {
   if (maxBytes <= 0) return "";
-  const encoder = new TextEncoder();
-  const bytes = encoder.encode(input);
+  const bytes = textEncoder.encode(input);
   if (bytes.length <= maxBytes) return input;
   let cut = maxBytes;
   while (cut > 0 && (bytes[cut] & 0xc0) === 0x80) {
     cut -= 1;
   }
-  return new TextDecoder().decode(bytes.subarray(0, cut));
+  return textDecoder.decode(bytes.subarray(0, cut));
 }
 
 function parseTodoPayload(payload: Record<string, unknown>): TodoEntryState[] {
@@ -1110,7 +1112,13 @@ export const useAppStore = create<AppStore>((set, get) => ({
       let turnReasoning = cur.turnReasoning;
       let committedTextBytes = cur.committedTextBytes;
       let committedReasoningBytes = cur.committedReasoningBytes;
+      let streamText = cur.streamText;
+      let streamReasoning = cur.streamReasoning;
       let streamToolStarted = cur.streamToolStarted;
+      const unreadNewWhileScrolled =
+        cur.detachedWindow && event.seq > cur.lastSeq
+          ? cur.unreadNewWhileScrolled + 1
+          : cur.unreadNewWhileScrolled;
       let busy = cur.busy;
       let turnId = cur.turnId;
       let progress = cur.progress;
@@ -1128,6 +1136,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
         turnReasoning = "";
         committedTextBytes = 0;
         committedReasoningBytes = 0;
+        streamText = "";
+        streamReasoning = "";
         streamToolStarted = false;
       } else if (
         event.kind === "turn_finished" ||
@@ -1141,11 +1151,15 @@ export const useAppStore = create<AppStore>((set, get) => ({
         turnReasoning = "";
         committedTextBytes = 0;
         committedReasoningBytes = 0;
+        streamText = "";
+        streamReasoning = "";
         streamToolStarted = false;
       } else if (event.kind === "model_output") {
         // Advance cumulative committed byte offsets matching Daemon TurnStream semantics.
         committedTextBytes = utf8ByteLength(turnText);
         committedReasoningBytes = utf8ByteLength(turnReasoning);
+        streamText = "";
+        streamReasoning = "";
         streamToolStarted = false;
       } else if (event.kind === "model_retry") {
         if (payload.rollback === true) {
@@ -1155,6 +1169,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
           turnReasoning = truncateUtf8Bytes(turnReasoning, rb);
           committedTextBytes = Math.min(committedTextBytes, tb);
           committedReasoningBytes = Math.min(committedReasoningBytes, rb);
+          streamText = sliceUtf8FromBytes(turnText, committedTextBytes);
+          streamReasoning = sliceUtf8FromBytes(turnReasoning, committedReasoningBytes);
         }
       } else if (event.kind === "decision_opened") {
         const id = String(payload.decision_id ?? "");
@@ -1234,9 +1250,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
             turnReasoning,
             committedTextBytes,
             committedReasoningBytes,
-            streamText: sliceUtf8FromBytes(turnText, committedTextBytes),
-            streamReasoning: sliceUtf8FromBytes(turnReasoning, committedReasoningBytes),
+            streamText,
+            streamReasoning,
             streamToolStarted,
+            unreadNewWhileScrolled,
             panels,
             todos,
             blocked,
@@ -1283,20 +1300,21 @@ export const useAppStore = create<AppStore>((set, get) => ({
   appendStreamDelta: (sessionId, textDelta, reasoningDelta) =>
     set((s) => {
       const cur = s.sessions[sessionId] ?? createEmptyLiveSession(sessionId);
-      const turnText = textDelta ? cur.turnText + textDelta : cur.turnText;
-      const turnReasoning = reasoningDelta
-        ? cur.turnReasoning + reasoningDelta
-        : cur.turnReasoning;
+      if (!textDelta && !reasoningDelta && cur.busy) return s;
       return {
         sessions: {
           ...s.sessions,
           [sessionId]: {
             ...cur,
             busy: true,
-            turnText,
-            turnReasoning,
-            streamText: sliceUtf8FromBytes(turnText, cur.committedTextBytes),
-            streamReasoning: sliceUtf8FromBytes(turnReasoning, cur.committedReasoningBytes),
+            turnText: textDelta ? cur.turnText + textDelta : cur.turnText,
+            turnReasoning: reasoningDelta
+              ? cur.turnReasoning + reasoningDelta
+              : cur.turnReasoning,
+            streamText: textDelta ? cur.streamText + textDelta : cur.streamText,
+            streamReasoning: reasoningDelta
+              ? cur.streamReasoning + reasoningDelta
+              : cur.streamReasoning,
           },
         },
       };

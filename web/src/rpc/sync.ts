@@ -7,6 +7,42 @@ import type {
 } from "./types.generated";
 import { useAppStore } from "../stores/app";
 
+function showBrowserNotification(
+  title: string,
+  options: NotificationOptions,
+  onClick?: () => void,
+): void {
+  try {
+    if (typeof Notification === "undefined" || Notification.permission !== "granted") {
+      return;
+    }
+    try {
+      const n = new Notification(title, options);
+      if (onClick) {
+        n.onclick = onClick;
+      }
+    } catch (err) {
+      if (
+        err instanceof TypeError &&
+        typeof navigator !== "undefined" &&
+        navigator.serviceWorker &&
+        typeof navigator.serviceWorker.getRegistration === "function"
+      ) {
+        void navigator.serviceWorker
+          .getRegistration()
+          .then((reg) => {
+            if (reg && typeof reg.showNotification === "function") {
+              return reg.showNotification(title, options);
+            }
+          })
+          .catch(() => {});
+      }
+    }
+  } catch {
+    // Ignore notification failures on unsupported contexts.
+  }
+}
+
 /**
  * Coordinates global `events/watch` and active session `session/subscribe`
  * across reconnects, batching high-frequency token deltas via requestAnimationFrame.
@@ -138,7 +174,16 @@ export class SessionSyncManager {
     if (this.desiredSessionId && gen === this.attachGen) {
       await this.attachSession(this.desiredSessionId, gen);
     }
-    this.scheduleInvalidate(["sessions", "workspaces", "profiles"]);
+    const invalidateKeys = ["sessions", "workspaces", "profiles"];
+    if (this.desiredSessionId) {
+      invalidateKeys.push(
+        `session-show:${this.desiredSessionId}`,
+        `session-usage:${this.desiredSessionId}`,
+        "workspace-git",
+        "workspace-git-status",
+      );
+    }
+    this.scheduleInvalidate(invalidateKeys);
   }
 
   private async startWatch(): Promise<void> {
@@ -257,18 +302,12 @@ export class SessionSyncManager {
         if (this.watchCaughtUp) {
           const summary = String(payload.summary ?? payload.kind ?? "decision");
           store.pushToast("warn", `有新的待决定事项 (${String(payload.kind ?? "decision")})`);
-          if (
-            store.notificationsEnabled &&
-            typeof Notification !== "undefined" &&
-            Notification.permission === "granted" &&
-            document.visibilityState !== "visible"
-          ) {
-            const n = new Notification("Praxis · 待决定事项", { body: summary });
-            n.onclick = () => {
+          if (store.notificationsEnabled && document.visibilityState !== "visible") {
+            showBrowserNotification("Praxis · 待决定事项", { body: summary }, () => {
               window.focus();
               useAppStore.getState().selectSession(notif.session_id);
               useAppStore.getState().openRightTab("decisions");
-            };
+            });
           }
         }
       }
@@ -395,19 +434,15 @@ export class SessionSyncManager {
           void rpc
             .call("session/markRead", { session_id: sessionId, through_seq: ev.seq })
             .catch(() => {});
-        } else if (
-          store.notificationsEnabled &&
-          typeof Notification !== "undefined" &&
-          Notification.permission === "granted" &&
-          document.visibilityState !== "visible"
-        ) {
-          const n = new Notification("Praxis · 回合已完成", {
-            body: `会话 ${sessionId.slice(0, 8)} 已完成当前回复`,
-          });
-          n.onclick = () => {
-            window.focus();
-            useAppStore.getState().selectSession(sessionId);
-          };
+        } else if (store.notificationsEnabled && document.visibilityState !== "visible") {
+          showBrowserNotification(
+            "Praxis · 回合已完成",
+            { body: `会话 ${sessionId.slice(0, 8)} 已完成当前回复` },
+            () => {
+              window.focus();
+              useAppStore.getState().selectSession(sessionId);
+            },
+          );
         }
       }
     } else if (notif.type === "delta") {

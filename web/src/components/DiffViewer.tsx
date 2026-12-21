@@ -1,64 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Check, Columns2, Copy, Rows3, WrapText } from "lucide-react";
-import hljs from "highlight.js/lib/core";
-import bash from "highlight.js/lib/languages/bash";
-import c from "highlight.js/lib/languages/c";
-import cpp from "highlight.js/lib/languages/cpp";
-import css from "highlight.js/lib/languages/css";
-import diffLang from "highlight.js/lib/languages/diff";
-import dockerfile from "highlight.js/lib/languages/dockerfile";
-import go from "highlight.js/lib/languages/go";
-import ini from "highlight.js/lib/languages/ini";
-import java from "highlight.js/lib/languages/java";
-import javascript from "highlight.js/lib/languages/javascript";
-import json from "highlight.js/lib/languages/json";
-import kotlin from "highlight.js/lib/languages/kotlin";
-import lua from "highlight.js/lib/languages/lua";
-import makefile from "highlight.js/lib/languages/makefile";
-import markdownLang from "highlight.js/lib/languages/markdown";
-import python from "highlight.js/lib/languages/python";
-import ruby from "highlight.js/lib/languages/ruby";
-import rust from "highlight.js/lib/languages/rust";
-import shell from "highlight.js/lib/languages/shell";
-import sql from "highlight.js/lib/languages/sql";
-import swift from "highlight.js/lib/languages/swift";
-import typescript from "highlight.js/lib/languages/typescript";
-import xml from "highlight.js/lib/languages/xml";
-import yaml from "highlight.js/lib/languages/yaml";
-
-const DIFF_HLJS_LANGS: Record<string, Parameters<typeof hljs.registerLanguage>[1]> = {
-  bash,
-  c,
-  cpp,
-  css,
-  diff: diffLang,
-  dockerfile,
-  go,
-  ini,
-  java,
-  javascript,
-  json,
-  kotlin,
-  lua,
-  makefile,
-  markdown: markdownLang,
-  python,
-  ruby,
-  rust,
-  shell,
-  sql,
-  swift,
-  typescript,
-  xml,
-  yaml,
-};
-
-for (const [name, def] of Object.entries(DIFF_HLJS_LANGS)) {
-  if (!hljs.getLanguage(name)) {
-    hljs.registerLanguage(name, def);
-  }
-}
+import { useAppStore } from "../stores/app";
+import { copyText } from "@/utils/clipboard";
+import { hljs } from "@/utils/hljs";
 
 const EXT_TO_LANG: Record<string, string> = {
   ts: "typescript",
@@ -318,9 +263,12 @@ export const DiffViewer: React.FC<{
   }, [wrap, view, diff, virtualizer]);
 
   const copy = async () => {
-    await navigator.clipboard.writeText(diff);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1400);
+    if (await copyText(diff)) {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1400);
+    } else {
+      useAppStore.getState().pushToast("warn", "无法写入剪贴板");
+    }
   };
 
   const isFillHeight = maxHeight === "100%";

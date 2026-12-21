@@ -41,8 +41,15 @@ interface RawFrame {
   params?: { subscription?: string | number; result?: unknown };
 }
 
+const DEFAULT_RPC_TIMEOUT_MS = 60_000;
+const CONNECT_TIMEOUT_MS = 10_000;
+const AUTH_PROBE_TIMEOUT_MS = 3_500;
+const LIVENESS_PROBE_TIMEOUT_MS = 4_000;
+const STALE_CONNECTING_MS = 5_000;
+
 export class WsRpcClient {
   private ws: WebSocket | null = null;
+  private wsCreatedAt = 0;
   private state: ConnectionState = "disconnected";
   private initInfo: InitializeResult | null = null;
   private nextId = 1;
@@ -57,17 +64,23 @@ export class WsRpcClient {
   private reconnectAttempt = 0;
   private shouldRun = false;
   private connectPromise: Promise<InitializeResult> | null = null;
+  private rejectConnect: ((err: Error) => void) | null = null;
+  private authProbeAbort: AbortController | null = null;
+  private probeInFlight = false;
 
   constructor() {
     if (typeof window !== "undefined") {
       window.addEventListener("online", () => {
-        if (this.shouldRun && this.state !== "connected") {
-          this.scheduleReconnect(100);
-        }
+        this.handleResume();
       });
       document.addEventListener("visibilitychange", () => {
-        if (document.visibilityState === "visible" && this.shouldRun && this.state !== "connected") {
-          this.scheduleReconnect(100);
+        if (document.visibilityState === "visible") {
+          this.handleResume();
+        }
+      });
+      window.addEventListener("pageshow", (ev) => {
+        if (ev.persisted || document.visibilityState === "visible") {
+          this.handleResume();
         }
       });
     }
@@ -100,12 +113,13 @@ export class WsRpcClient {
   start(): void {
     this.shouldRun = true;
     if (this.state === "disconnected") {
-      void this.connect();
+      void this.connect().catch(() => {});
     }
   }
 
   stop(): void {
     this.shouldRun = false;
+    this.abortAuthProbe();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -127,9 +141,10 @@ export class WsRpcClient {
   async call<M extends RpcMethodName>(
     method: M,
     params?: RpcMethodMap[M]["params"],
+    options?: { timeoutMs?: number },
   ): Promise<RpcMethodMap[M]["result"]> {
     await this.ensureConnected();
-    return this.rawCall(method, params) as Promise<RpcMethodMap[M]["result"]>;
+    return this.rawCall(method, params, options?.timeoutMs) as Promise<RpcMethodMap[M]["result"]>;
   }
 
   async subscribe<S extends RpcSubscriptionName>(
@@ -138,7 +153,7 @@ export class WsRpcClient {
     onNotification: (payload: RpcSubscriptionMap[S]["notification"]) => void,
   ): Promise<ActiveSubscription> {
     await this.ensureConnected();
-    const subIdRaw = await this.rawCall(method, params);
+    const subIdRaw = await this.rawCall(method, params, 30_000);
     const subId = String(subIdRaw);
     const handler = onNotification as (payload: unknown) => void;
     this.subscriptions.set(subId, handler);
@@ -184,27 +199,160 @@ export class WsRpcClient {
     return `${proto}//${window.location.host}/ws`;
   }
 
+  private abortAuthProbe(): void {
+    if (this.authProbeAbort) {
+      const ac = this.authProbeAbort;
+      this.authProbeAbort = null;
+      ac.abort();
+    }
+  }
+
+  private handleResume(): void {
+    if (!this.shouldRun) return;
+    if (this.state === "connected" && this.ws && this.ws.readyState === WebSocket.OPEN) {
+      void this.probeAlive();
+      return;
+    }
+    if (this.state === "connecting" || this.state === "reconnecting") {
+      if (
+        this.ws &&
+        this.ws.readyState === WebSocket.CONNECTING &&
+        Date.now() - this.wsCreatedAt > STALE_CONNECTING_MS
+      ) {
+        this.abortAuthProbe();
+        this.teardownSocket(new Error("WebSocket CONNECTING stalled on resume"));
+        this.setState("reconnecting", null);
+        this.scheduleReconnect(0);
+        return;
+      }
+      if (!this.ws) {
+        this.abortAuthProbe();
+        this.scheduleReconnect(100);
+      }
+      return;
+    }
+    if (this.state === "disconnected") {
+      this.abortAuthProbe();
+      this.scheduleReconnect(0);
+    }
+  }
+
+  private async probeAlive(): Promise<void> {
+    if (this.probeInFlight) return;
+    const ws = this.ws;
+    if (!this.shouldRun || this.state !== "connected" || !ws || ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    this.probeInFlight = true;
+    try {
+      await this.rawCall("daemon/status", {}, LIVENESS_PROBE_TIMEOUT_MS);
+    } catch (err) {
+      if (this.shouldRun && this.ws === ws) {
+        this.teardownSocket(err instanceof Error ? err : new Error(String(err)));
+        this.setState("reconnecting", null);
+        this.scheduleReconnect(0);
+      }
+    } finally {
+      this.probeInFlight = false;
+    }
+  }
+
+  private scheduleWithBackoff(): void {
+    if (!this.shouldRun) return;
+    const baseDelay = Math.min(10_000, 500 * Math.pow(1.6, this.reconnectAttempt));
+    const jitteredDelay = Math.round(baseDelay * (0.8 + Math.random() * 0.4));
+    this.reconnectAttempt += 1;
+    this.scheduleReconnect(jitteredDelay);
+  }
+
+  private probeAuthAndScheduleReconnect(): void {
+    this.abortAuthProbe();
+    const ac = new AbortController();
+    this.authProbeAbort = ac;
+    const timer = setTimeout(() => ac.abort(), AUTH_PROBE_TIMEOUT_MS);
+    void fetch("/api/auth/status", {
+      credentials: "same-origin",
+      signal: ac.signal,
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((st: { authenticated?: boolean } | null) => {
+        if (this.authProbeAbort !== ac || !this.shouldRun) return;
+        if (st && st.authenticated === false) {
+          this.shouldRun = false;
+          this.setState("disconnected", null);
+          for (const l of this.authLostListeners) l();
+          return;
+        }
+        this.scheduleWithBackoff();
+      })
+      .catch(() => {
+        if (this.authProbeAbort !== ac || !this.shouldRun) return;
+        this.scheduleWithBackoff();
+      })
+      .finally(() => {
+        clearTimeout(timer);
+        if (this.authProbeAbort === ac) {
+          this.authProbeAbort = null;
+        }
+      });
+  }
+
   private connect(): Promise<InitializeResult> {
     if (this.connectPromise) return this.connectPromise;
 
+    this.abortAuthProbe();
     this.setState(this.reconnectAttempt > 0 ? "reconnecting" : "connecting", null);
 
     const p = new Promise<InitializeResult>((resolve, reject) => {
       const ws = new WebSocket(this.wsUrl());
       this.ws = ws;
+      this.wsCreatedAt = Date.now();
       let settled = false;
+
+      const finishReject = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(connectTimer);
+        if (this.rejectConnect === finishReject) {
+          this.rejectConnect = null;
+        }
+        reject(err);
+      };
+      this.rejectConnect = finishReject;
+
+      const connectTimer = setTimeout(() => {
+        const err = new Error("WebSocket connect handshake timed out");
+        if (this.ws === ws) {
+          this.teardownSocket(err);
+          if (this.shouldRun) {
+            this.setState("reconnecting", null);
+            this.scheduleWithBackoff();
+          } else {
+            this.setState("disconnected", null);
+          }
+        } else {
+          finishReject(err);
+        }
+      }, CONNECT_TIMEOUT_MS);
 
       ws.onopen = async () => {
         try {
-          const info = (await this.rawCall("initialize", {
-            client: { name: "praxis-web", version: "0.5.1" },
-          })) as InitializeResult;
+          const info = (await this.rawCall(
+            "initialize",
+            { client: { name: "praxis-web", version: "0.5.1" } },
+            CONNECT_TIMEOUT_MS,
+          )) as InitializeResult;
           if (info.protocol !== PRAXIS_PROTOCOL_VERSION) {
             throw new Error(
               `Protocol version mismatch: daemon=${info.protocol}, client=${PRAXIS_PROTOCOL_VERSION}`,
             );
           }
+          if (settled) return;
           settled = true;
+          clearTimeout(connectTimer);
+          if (this.rejectConnect === finishReject) {
+            this.rejectConnect = null;
+          }
           this.reconnectAttempt = 0;
           this.setState("connected", info);
           for (const listener of this.reconnectListeners) {
@@ -212,10 +360,13 @@ export class WsRpcClient {
           }
           resolve(info);
         } catch (err) {
-          settled = true;
           const error = err instanceof Error ? err : new Error(String(err));
-          ws.close();
-          reject(error);
+          finishReject(error);
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
         }
       };
 
@@ -232,32 +383,10 @@ export class WsRpcClient {
         if (!wasCurrent) return;
         const err = new Error(`WebSocket closed (code=${ev.code})`);
         this.teardownSocket(err);
-        if (!settled) {
-          settled = true;
-          reject(err);
-        }
         if (this.shouldRun) {
-          // Verify whether the failure was due to expired auth cookie.
-          void fetch("/api/auth/status", { credentials: "same-origin" })
-            .then((r) => (r.ok ? r.json() : null))
-            .then((st: { authenticated?: boolean } | null) => {
-              if (st && st.authenticated === false) {
-                this.shouldRun = false;
-                this.setState("disconnected", null);
-                for (const l of this.authLostListeners) l();
-                return;
-              }
-              this.setState("reconnecting", null);
-              const delay = Math.min(10_000, 500 * Math.pow(1.6, this.reconnectAttempt));
-              this.reconnectAttempt += 1;
-              this.scheduleReconnect(delay);
-            })
-            .catch(() => {
-              this.setState("reconnecting", null);
-              const delay = Math.min(10_000, 500 * Math.pow(1.6, this.reconnectAttempt));
-              this.reconnectAttempt += 1;
-              this.scheduleReconnect(delay);
-            });
+          // Immediately transition away from "connected" before probing auth status.
+          this.setState("reconnecting", null);
+          this.probeAuthAndScheduleReconnect();
         } else {
           this.setState("disconnected", null);
         }
@@ -286,6 +415,7 @@ export class WsRpcClient {
   private teardownSocket(error: Error): void {
     const ws = this.ws;
     this.ws = null;
+    this.wsCreatedAt = 0;
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
       try {
         ws.close();
@@ -299,9 +429,17 @@ export class WsRpcClient {
     this.pending.clear();
     this.subscriptions.clear();
     this.earlyNotifs.clear();
+    this.connectPromise = null;
+    const rejectConnect = this.rejectConnect;
+    this.rejectConnect = null;
+    rejectConnect?.(error);
   }
 
-  private rawCall(method: string, params?: unknown): Promise<unknown> {
+  private rawCall(
+    method: string,
+    params?: unknown,
+    timeoutMs = DEFAULT_RPC_TIMEOUT_MS,
+  ): Promise<unknown> {
     return new Promise((resolve, reject) => {
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
         reject(new Error("WebSocket is not connected"));
@@ -309,7 +447,22 @@ export class WsRpcClient {
       }
       const id = this.nextId++;
       const key = String(id);
-      this.pending.set(key, { resolve, reject });
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const finishResolve = (value: unknown) => {
+        if (timer !== null) clearTimeout(timer);
+        resolve(value);
+      };
+      const finishReject = (err: Error) => {
+        if (timer !== null) clearTimeout(timer);
+        reject(err);
+      };
+      this.pending.set(key, { resolve: finishResolve, reject: finishReject });
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          if (!this.pending.delete(key)) return;
+          reject(new Error(`RPC timeout (${timeoutMs}ms): ${method}`));
+        }, timeoutMs);
+      }
       const payload =
         params === undefined
           ? { jsonrpc: "2.0", id, method }
@@ -318,7 +471,7 @@ export class WsRpcClient {
         this.ws.send(JSON.stringify(payload));
       } catch (err) {
         this.pending.delete(key);
-        reject(err instanceof Error ? err : new Error(String(err)));
+        finishReject(err instanceof Error ? err : new Error(String(err)));
       }
     });
   }

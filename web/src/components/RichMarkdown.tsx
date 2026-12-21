@@ -2,92 +2,34 @@ import React, { useEffect, useId, useMemo, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
-import rehypeKatex from "rehype-katex";
-import hljs from "highlight.js/lib/core";
-import bash from "highlight.js/lib/languages/bash";
-import c from "highlight.js/lib/languages/c";
-import cpp from "highlight.js/lib/languages/cpp";
-import css from "highlight.js/lib/languages/css";
-import diffLang from "highlight.js/lib/languages/diff";
-import dockerfile from "highlight.js/lib/languages/dockerfile";
-import go from "highlight.js/lib/languages/go";
-import ini from "highlight.js/lib/languages/ini";
-import java from "highlight.js/lib/languages/java";
-import javascript from "highlight.js/lib/languages/javascript";
-import json from "highlight.js/lib/languages/json";
-import kotlin from "highlight.js/lib/languages/kotlin";
-import lua from "highlight.js/lib/languages/lua";
-import makefile from "highlight.js/lib/languages/makefile";
-import markdownLang from "highlight.js/lib/languages/markdown";
-import python from "highlight.js/lib/languages/python";
-import ruby from "highlight.js/lib/languages/ruby";
-import rust from "highlight.js/lib/languages/rust";
-import shell from "highlight.js/lib/languages/shell";
-import sql from "highlight.js/lib/languages/sql";
-import swift from "highlight.js/lib/languages/swift";
-import typescript from "highlight.js/lib/languages/typescript";
-import xml from "highlight.js/lib/languages/xml";
-import yaml from "highlight.js/lib/languages/yaml";
 import { Check, Code2, Copy, Download, Eye, Maximize2, X } from "lucide-react";
 import { rawWorkspaceFileUrl } from "../rpc/auth";
 import { useAppStore } from "../stores/app";
-
-// Register ~25 core engineering languages (~90% smaller & faster than full 190-language bundle).
-const HLJS_LANGS: Record<string, Parameters<typeof hljs.registerLanguage>[1]> = {
-  bash,
-  sh: bash,
-  zsh: bash,
-  c,
-  cpp,
-  cc: cpp,
-  cxx: cpp,
-  css,
-  diff: diffLang,
-  patch: diffLang,
-  dockerfile,
-  docker: dockerfile,
-  go,
-  golang: go,
-  ini,
-  toml: ini,
-  java,
-  javascript,
-  js: javascript,
-  jsx: javascript,
-  json,
-  jsonc: json,
-  kotlin,
-  kt: kotlin,
-  lua,
-  makefile,
-  make: makefile,
-  markdown: markdownLang,
-  md: markdownLang,
-  python,
-  py: python,
-  ruby,
-  rb: ruby,
-  rust,
-  rs: rust,
-  shell,
-  sql,
-  swift,
-  typescript,
-  ts: typescript,
-  tsx: typescript,
-  xml,
-  html: xml,
-  svg: xml,
-  yaml,
-  yml: yaml,
-};
-
-for (const [name, def] of Object.entries(HLJS_LANGS)) {
-  hljs.registerLanguage(name, def);
-}
+import { copyText } from "@/utils/clipboard";
+import { hljs } from "@/utils/hljs";
 
 const REMARK_PLUGINS = [remarkGfm, remarkMath];
-const REHYPE_PLUGINS: Array<any> = [[rehypeKatex, { strict: false, throwOnError: false }]];
+const EMPTY_REHYPE_PLUGINS: Array<any> = [];
+
+let katexLoadPromise: Promise<void> | null = null;
+let katexRehypePlugins: Array<any> | null = null;
+
+function loadKatex(): Promise<void> {
+  if (!katexLoadPromise) {
+    katexLoadPromise = Promise.all([
+      import("rehype-katex"),
+      import("katex/dist/katex.min.css"),
+    ])
+      .then(([mod]) => {
+        katexRehypePlugins = [[mod.default, { strict: false, throwOnError: false }]];
+      })
+      .catch((err) => {
+        katexLoadPromise = null;
+        throw err;
+      });
+  }
+  return katexLoadPromise;
+}
 
 // Lazy-loaded mermaid singleton: 0 kB on initial boot until a diagram renders.
 let mermaidPromise: Promise<typeof import("mermaid")["default"]> | null = null;
@@ -260,9 +202,12 @@ const MermaidBlock: React.FC<{ code: string; streaming?: boolean }> = React.memo
     }, [code, theme, palette, uid, cacheKey, streaming]);
 
     const copySource = async () => {
-      await navigator.clipboard.writeText(code);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
+      if (await copyText(code)) {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1500);
+      } else {
+        useAppStore.getState().pushToast("warn", "无法写入剪贴板");
+      }
     };
 
     const downloadSvg = () => {
@@ -341,10 +286,9 @@ const MermaidBlock: React.FC<{ code: string; streaming?: boolean }> = React.memo
             </pre>
           </div>
         ) : (
-          <div
-            className="flex justify-center overflow-x-auto p-3"
-            dangerouslySetInnerHTML={{ __html: svg }}
-          />
+          <div className="overflow-x-auto p-3">
+            <div className="mx-auto w-fit" dangerouslySetInnerHTML={{ __html: svg }} />
+          </div>
         )}
 
         {zoomed && svg && (
@@ -354,19 +298,22 @@ const MermaidBlock: React.FC<{ code: string; streaming?: boolean }> = React.memo
             onClick={() => setZoomed(false)}
           >
             <div
-              className="relative max-h-[90vh] max-w-[92vw] overflow-auto rounded-lg border p-6"
+              className="relative flex max-h-[90vh] max-w-[92vw] flex-col overflow-hidden rounded-lg border"
               style={{ background: "var(--bg-surface)", borderColor: "var(--border-strong)" }}
               onClick={(e) => e.stopPropagation()}
             >
               <button
                 type="button"
                 onClick={() => setZoomed(false)}
-                className="absolute right-3 top-3 rounded p-1.5 hover:bg-[var(--bg-hover)]"
+                className="absolute right-3 top-3 z-10 rounded p-1.5 hover:bg-[var(--bg-hover)]"
+                style={{ background: "var(--bg-surface)" }}
                 aria-label="关闭"
               >
                 <X size={16} />
               </button>
-              <div dangerouslySetInnerHTML={{ __html: svg }} />
+              <div className="min-h-0 flex-1 overflow-auto p-6">
+                <div className="mx-auto w-fit" dangerouslySetInnerHTML={{ __html: svg }} />
+              </div>
             </div>
           </div>
         )}
@@ -397,9 +344,12 @@ const CodeBlock: React.FC<{ language?: string; code: string; streaming?: boolean
     }, [code, language, streaming]);
 
     const copy = async () => {
-      await navigator.clipboard.writeText(code);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1400);
+      if (await copyText(code)) {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1400);
+      } else {
+        useAppStore.getState().pushToast("warn", "无法写入剪贴板");
+      }
     };
 
     return (
@@ -448,20 +398,26 @@ const SingleMarkdownBlock: React.FC<{
   workspace?: string;
   baseDir: string;
   streaming?: boolean;
+  katexReady?: boolean;
   onOpenWorkspaceLink?: (relPath: string) => void;
   onToggleCheckbox?: (checkboxIndex: number) => void;
-}> = React.memo(({ content, workspace, baseDir, streaming, onOpenWorkspaceLink, onToggleCheckbox }) => {
+}> = React.memo(({ content, workspace, baseDir, streaming, katexReady, onOpenWorkspaceLink, onToggleCheckbox }) => {
   let checkboxCounter = 0;
+  const rehypePlugins =
+    !streaming && katexReady && content.includes("$") && katexRehypePlugins
+      ? katexRehypePlugins
+      : EMPTY_REHYPE_PLUGINS;
 
   return (
     <ReactMarkdown
       remarkPlugins={REMARK_PLUGINS}
-      rehypePlugins={REHYPE_PLUGINS}
+      rehypePlugins={rehypePlugins}
       components={{
         code({ className, children, ...props }) {
+          const isInlineMath = Boolean(className && /\bmath-inline\b/.test(className));
           const match = /language-([^\s]+)/.exec(className || "");
           const raw = String(children).replace(/\n$/, "");
-          const isBlock = Boolean(match) || raw.includes("\n");
+          const isBlock = !isInlineMath && (Boolean(match) || raw.includes("\n"));
           if (!isBlock) {
             return (
               <code className={className} {...props}>
@@ -537,6 +493,26 @@ SingleMarkdownBlock.displayName = "SingleMarkdownBlock";
 
 export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
   ({ content, workspace, filePath, streaming, onOpenWorkspaceLink, onToggleCheckbox }) => {
+    const needsKatex = content.includes("$");
+    const [katexReady, setKatexReady] = useState(() => katexRehypePlugins !== null);
+
+    useEffect(() => {
+      if (!needsKatex) return;
+      if (katexRehypePlugins) {
+        if (!katexReady) setKatexReady(true);
+        return;
+      }
+      let cancelled = false;
+      void loadKatex()
+        .then(() => {
+          if (!cancelled) setKatexReady(true);
+        })
+        .catch(() => {});
+      return () => {
+        cancelled = true;
+      };
+    }, [needsKatex, katexReady]);
+
     const baseDir = useMemo(() => {
       if (!filePath) return "";
       const idx = filePath.lastIndexOf("/");
@@ -559,6 +535,7 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
               workspace={workspace}
               baseDir={baseDir}
               streaming={idx === blocks.length - 1}
+              katexReady={katexReady && block.includes("$")}
               onOpenWorkspaceLink={onOpenWorkspaceLink}
             />
           ))}
@@ -573,6 +550,7 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
           workspace={workspace}
           baseDir={baseDir}
           streaming={streaming}
+          katexReady={katexReady}
           onOpenWorkspaceLink={onOpenWorkspaceLink}
           onToggleCheckbox={onToggleCheckbox}
         />

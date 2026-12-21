@@ -3,6 +3,7 @@
 mod common;
 
 use futures_util::{SinkExt, StreamExt};
+use flate2::read::GzDecoder;
 use praxis::{
     Result,
     rpc::client::RpcTarget,
@@ -11,10 +12,12 @@ use praxis::{
 use serde_json::{Value, json};
 use std::{
     fs,
+    io::Read,
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{Message as WsMessage, client::IntoClientRequest, http::HeaderValue},
@@ -137,10 +140,59 @@ async fn web_gateway_auth_origin_ws_relay_and_media_endpoints() -> Result<()> {
         index_resp.status()
     );
     if index_resp.status() == 200 {
+        assert_eq!(
+            index_resp
+                .headers()
+                .get("vary")
+                .and_then(|v| v.to_str().ok()),
+            Some("Accept-Encoding")
+        );
+        assert!(index_resp.headers().get("content-encoding").is_none());
         let html = index_resp.text().await?;
         assert!(
             html.contains("Praxis"),
             "embedded index.html should contain Praxis"
+        );
+
+        let mut tcp = tokio::net::TcpStream::connect(addr).await?;
+        tcp.write_all(
+            format!("GET / HTTP/1.1\r\nHost: {addr}\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await?;
+        let mut raw_resp = Vec::new();
+        tcp.read_to_end(&mut raw_resp).await?;
+        let split = raw_resp
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP header separator");
+        let resp_headers = std::str::from_utf8(&raw_resp[..split])?.to_ascii_lowercase();
+        assert!(
+            resp_headers.contains("vary: accept-encoding"),
+            "missing Vary header in:\n{resp_headers}"
+        );
+        assert!(
+            resp_headers.contains("content-encoding: gzip"),
+            "missing Content-Encoding: gzip in:\n{resp_headers}"
+        );
+        let mut decoder = GzDecoder::new(&raw_resp[split + 4..]);
+        let mut decompressed = String::new();
+        decoder.read_to_string(&mut decompressed)?;
+        assert!(
+            decompressed.contains("Praxis"),
+            "gzipped index.html should decompress to Praxis HTML"
+        );
+    }
+
+    // Missing static assets must return 404 rather than falling back to index.html.
+    for missing in ["/favicon.ico", "/apple-touch-icon.png", "/assets/missing-1234.js"] {
+        assert_eq!(
+            http.get(format!("{base}{missing}"))
+                .send()
+                .await?
+                .status(),
+            404,
+            "expected 404 for {missing}"
         );
     }
     let status: Value = http
@@ -325,8 +377,30 @@ async fn web_gateway_auth_origin_ws_relay_and_media_endpoints() -> Result<()> {
     let batch_resp = recv_json(&mut ws).await?;
     assert_eq!(batch_resp["error"]["code"], -32600);
 
-    // Cross-scheme Origin mismatch under --trust-proxy must be rejected.
+    // Cross-scheme Origin mismatch under --trust-proxy must be rejected, and HTTPS Origin on HTTP without --trust-proxy must also be rejected.
     {
+        let (non_proxy_auth, _, _) =
+            praxis::web_ui::auth::AuthManager::new(praxis::web_ui::auth::AuthConfig {
+                port: 3847,
+                token: Some("tok".to_owned()),
+                no_auth: false,
+                trust_proxy: false,
+                allowed_origins: Vec::new(),
+            });
+        let mut https_hdrs = axum::http::HeaderMap::new();
+        https_hdrs.insert(
+            axum::http::header::ORIGIN,
+            axum::http::HeaderValue::from_static("https://praxis.example.com"),
+        );
+        https_hdrs.insert(
+            axum::http::header::HOST,
+            axum::http::HeaderValue::from_static("praxis.example.com"),
+        );
+        assert!(
+            !non_proxy_auth.check_origin(&https_hdrs),
+            "https origin must be rejected on http listener without --trust-proxy"
+        );
+
         let (proxy_auth, _, _) =
             praxis::web_ui::auth::AuthManager::new(praxis::web_ui::auth::AuthConfig {
                 port: 443,

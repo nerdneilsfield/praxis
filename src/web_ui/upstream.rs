@@ -7,7 +7,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::{process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    process::{Child, Command},
+    process::{Child, ChildStderr, Command},
     sync::Mutex,
 };
 
@@ -16,6 +16,7 @@ const MEDIA_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct RawUpstream {
     pub reader: Box<dyn AsyncRead + Unpin + Send>,
     pub writer: Box<dyn AsyncWrite + Unpin + Send>,
+    pub stderr: Option<ChildStderr>,
     pub _child: Option<Child>,
 }
 
@@ -69,6 +70,7 @@ impl Upstream {
                 Ok(RawUpstream {
                     reader: Box::new(r),
                     writer: Box::new(w),
+                    stderr: None,
                     _child: None,
                 })
             }
@@ -88,7 +90,7 @@ impl Upstream {
                 ])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
+                .stderr(Stdio::piped())
                 .kill_on_drop(true);
                 let mut child = cmd
                     .spawn()
@@ -101,9 +103,11 @@ impl Upstream {
                     .stdin
                     .take()
                     .ok_or_else(|| "ssh proxy stdin unavailable".to_owned())?;
+                let stderr = child.stderr.take();
                 Ok(RawUpstream {
                     reader: Box::new(stdout),
                     writer: Box::new(stdin),
+                    stderr,
                     _child: Some(child),
                 })
             }

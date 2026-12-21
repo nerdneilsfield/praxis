@@ -331,6 +331,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
   const writeQueueRef = useRef<Promise<void>>(Promise.resolve());
   const autoSpawnedKeyRef = useRef<string | null>(null);
   const lastCmdByTerminalRef = useRef<Record<string, TerminalLastCommand>>({});
+  const replayingRef = useRef(false);
   const refreshTerminalsRef = useRef<(allowAutoSpawn?: boolean) => Promise<void>>(async () => {});
 
   const activeTerminal = useMemo(
@@ -371,9 +372,13 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
 
   const refreshTerminals = useCallback(
     async (allowAutoSpawn = false) => {
-      if (connectionState !== "connected" || !workspace) {
+      if (!workspace || connectionState === "disconnected") {
         setTerminals([]);
         setActiveTerminalId(null);
+        return;
+      }
+      if (connectionState !== "connected") {
+        // Keep existing terminals & active tab intact during transient reconnects.
         return;
       }
       setLoading(true);
@@ -383,9 +388,11 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
         const list = res.terminals ?? [];
         setTerminals(list);
         setActiveTerminalId((cur) => {
-          if (cur && list.some((t) => t.terminal_id === cur)) return cur;
+          const curItem = cur ? list.find((t) => t.terminal_id === cur) : undefined;
+          if (curItem && curItem.alive) return cur;
           const alive = list.find((t) => t.alive);
-          return alive?.terminal_id ?? list[0]?.terminal_id ?? null;
+          if (alive) return alive.terminal_id;
+          return curItem ? curItem.terminal_id : (list[0]?.terminal_id ?? null);
         });
         const spawnKey = `${workspace}::${sessionId ?? ""}`;
         if (
@@ -438,16 +445,15 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     [pushToast],
   );
 
-  // Mount xterm.js instance & bidirectional RPC stream for the active terminal tab
+  // Mount xterm.js instance for the active terminal tab (kept alive across transient reconnects)
   useEffect(() => {
     const container = containerRef.current;
-    if (!activeTerminalId || !container || connectionState !== "connected") {
+    if (!activeTerminalId || !container) {
       setHasSelection(false);
       return;
     }
 
     let disposed = false;
-    let activeSub: ActiveSubscription | null = null;
     let resizeTimer: ReturnType<typeof setTimeout> | null = null;
     let lastCols = 0;
     let lastRows = 0;
@@ -474,6 +480,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
 
     const sendResize = (cols: number, rows: number) => {
       if (disposed || cols <= 0 || rows <= 0) return;
+      if (useAppStore.getState().connectionState !== "connected") return;
       if (cols === lastCols && rows === lastRows) return;
       lastCols = cols;
       lastRows = rows;
@@ -528,7 +535,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     // Lightweight OSC 133 shell integration (A: prompt start, B: input start, C: exec start, D;code: done)
     let promptEndPos: { absY: number; col: number } | null = null;
     let activeCommand: { command?: string; startedAt?: number } | null = null;
-    let replayingOutput = false;
+    replayingRef.current = false;
     const osc133Disposable = term.parser.registerOscHandler(133, (data) => {
       const parts = data.split(";");
       const marker = parts[0];
@@ -544,7 +551,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
       if (marker === "C") {
         const command = extractOsc133Command(term, promptEndPos);
         promptEndPos = null;
-        const startedAt = replayingOutput ? undefined : Date.now();
+        const startedAt = replayingRef.current ? undefined : Date.now();
         activeCommand = { command, startedAt };
         if (command) {
           lastCmdByTerminalRef.current[activeTerminalId] = { command };
@@ -558,7 +565,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
             ? Number(rawCode)
             : undefined;
         const durationMs =
-          !replayingOutput && activeCommand?.startedAt !== undefined
+          !replayingRef.current && activeCommand?.startedAt !== undefined
             ? Math.max(0, Date.now() - activeCommand.startedAt)
             : undefined;
         const entry: TerminalLastCommand = {
@@ -595,6 +602,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
 
     const dataDisposable = term.onData((data) => {
       if (disposed || !data) return;
+      if (useAppStore.getState().connectionState !== "connected") return;
       const bytes = utf8Encoder.encode(data);
       const chunks: Uint8Array[] = [];
       for (let offset = 0; offset < bytes.length; offset += MAX_CHUNK) {
@@ -616,18 +624,54 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
       });
     });
 
+    return () => {
+      disposed = true;
+      cancelAnimationFrame(rafId);
+      if (resizeTimer) clearTimeout(resizeTimer);
+      resizeObserver.disconnect();
+      selDisposable.dispose();
+      osc133Disposable.dispose();
+      dataDisposable.dispose();
+      replayingRef.current = false;
+      term.dispose();
+      if (termRef.current === term) termRef.current = null;
+      if (fitAddonRef.current === fitAddon) fitAddonRef.current = null;
+      setHasSelection(false);
+    };
+  }, [activeTerminalId]);
+
+  // Subscribe & re-subscribe terminal output stream whenever connected
+  useEffect(() => {
+    const term = termRef.current;
+    if (!activeTerminalId || !term || connectionState !== "connected") {
+      return;
+    }
+
+    let cancelled = false;
+    let activeSub: ActiveSubscription | null = null;
+
+    if (term.cols > 0 && term.rows > 0) {
+      void terminalRpc
+        .call("terminal/resize", {
+          terminal_id: activeTerminalId,
+          cols: term.cols,
+          rows: term.rows,
+        })
+        .catch(() => {});
+    }
+
     void terminalRpc
       .subscribe("terminal/subscribe", { terminal_id: activeTerminalId }, (notif) => {
-        if (disposed) return;
+        if (cancelled) return;
         if (notif.replay) {
           term.reset();
         }
         if (notif.data_base64) {
           const bytes = base64ToBytes(notif.data_base64);
           if (notif.replay) {
-            replayingOutput = true;
+            replayingRef.current = true;
             term.write(bytes, () => {
-              replayingOutput = false;
+              replayingRef.current = false;
             });
           } else {
             term.write(bytes);
@@ -650,34 +694,25 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
         }
       })
       .then((sub) => {
-        if (disposed) {
+        if (cancelled) {
           void sub.unsubscribe().catch(() => {});
           return;
         }
         activeSub = sub;
       })
       .catch((err) => {
-        if (disposed) return;
+        if (cancelled) return;
         const msg = err instanceof Error ? err.message : String(err);
         term.write(`\r\n\x1b[31m[订阅终端输出失败: ${msg}]\x1b[0m\r\n`);
       });
 
     return () => {
-      disposed = true;
-      cancelAnimationFrame(rafId);
-      if (resizeTimer) clearTimeout(resizeTimer);
-      resizeObserver.disconnect();
-      selDisposable.dispose();
-      osc133Disposable.dispose();
-      dataDisposable.dispose();
+      cancelled = true;
+      replayingRef.current = false;
       if (activeSub) {
         void activeSub.unsubscribe().catch(() => {});
         activeSub = null;
       }
-      term.dispose();
-      if (termRef.current === term) termRef.current = null;
-      if (fitAddonRef.current === fitAddon) fitAddonRef.current = null;
-      setHasSelection(false);
     };
   }, [activeTerminalId, connectionState]);
 
@@ -794,6 +829,17 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
 
         {/* Right Terminal Actions */}
         <div className="flex shrink-0 items-center gap-1">
+          {connectionState === "reconnecting" && (
+            <span
+              className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px]"
+              style={{ background: "var(--warn-soft)", color: "var(--warn)" }}
+              title="连接暂时中断，正在自动重连并保留终端画面"
+            >
+              <RefreshCw size={10} className="animate-spin" />
+              <span>重连中…</span>
+            </span>
+          )}
+
           {workspace && (
             <span
               className="mono hidden max-w-[160px] truncate px-1.5 text-[10px] lg:inline"

@@ -1,6 +1,7 @@
 import { rpc, newClientMsgId } from "../../rpc/client";
 import type { ControlOp } from "../../rpc/types.generated";
 import { JAPANESE_PALETTES, useAppStore, type JapanesePaletteId } from "../../stores/app";
+import { copyText } from "@/utils/clipboard";
 
 export interface SlashCommandDef {
   name: string;
@@ -265,8 +266,11 @@ export async function executeSlashOrBang(
     case "/copy": {
       const res = await rpc.call("session/reply", { session_id: ctx.sessionId });
       if (res.text) {
-        await navigator.clipboard.writeText(res.text).catch(() => {});
-        store.pushToast("ok", "已复制最新助手回复");
+        if (await copyText(res.text)) {
+          store.pushToast("ok", "已复制最新助手回复");
+        } else {
+          store.pushToast("warn", "无法写入剪贴板");
+        }
       } else {
         store.pushToast("info", "本会话暂无可复制的助手回复");
       }
@@ -340,8 +344,11 @@ export async function executeSlashOrBang(
         typeof (res as Record<string, unknown>).summary === "string"
           ? String((res as Record<string, unknown>).summary)
           : JSON.stringify(res, null, 2);
-      await navigator.clipboard.writeText(text).catch(() => {});
-      store.pushToast("ok", `回顾已生成并复制 (${text.slice(0, 80)}${text.length > 80 ? "…" : ""})`);
+      if (await copyText(text)) {
+        store.pushToast("ok", `回顾已生成并复制 (${text.slice(0, 80)}${text.length > 80 ? "…" : ""})`);
+      } else {
+        store.pushToast("warn", `回顾已生成，但无法写入剪贴板 (${text.slice(0, 80)}${text.length > 80 ? "…" : ""})`);
+      }
       return true;
     }
     case "/trust": {
@@ -373,8 +380,11 @@ export async function executeSlashOrBang(
       if (arg.startsWith("show ")) {
         const id = arg.slice(5).trim();
         const res = await rpc.call("session/handoffRead", { handoff_id: id });
-        await navigator.clipboard.writeText(res.prompt).catch(() => {});
-        store.pushToast("ok", `已读取交接 ${res.handoff_id.slice(0, 8)} 并复制 Prompt`);
+        if (await copyText(res.prompt)) {
+          store.pushToast("ok", `已读取交接 ${res.handoff_id.slice(0, 8)} 并复制 Prompt`);
+        } else {
+          store.pushToast("warn", `已读取交接 ${res.handoff_id.slice(0, 8)}，但无法写入剪贴板`);
+        }
         return true;
       }
       const files: string[] = [];
@@ -399,8 +409,11 @@ export async function executeSlashOrBang(
         through_seq: throughSeq,
         note: noteParts.join(" ") || undefined,
       });
-      await navigator.clipboard.writeText(res.prompt).catch(() => {});
-      store.pushToast("ok", `已生成交接 ${res.handoff_id.slice(0, 8)}（提示词已复制）`);
+      if (await copyText(res.prompt)) {
+        store.pushToast("ok", `已生成交接 ${res.handoff_id.slice(0, 8)}（提示词已复制）`);
+      } else {
+        store.pushToast("warn", `已生成交接 ${res.handoff_id.slice(0, 8)}，但无法写入剪贴板`);
+      }
       return true;
     }
     case "/open":

@@ -16,12 +16,14 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     sync::mpsc,
 };
 
 const MAX_WS_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 const OUTBOUND_QUEUE_CAP: usize = 4096;
+const MAX_STDERR_BYTES: usize = 4096;
+const STDERR_FLUSH_TIMEOUT: Duration = Duration::from_millis(200);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -47,21 +49,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
         Err(err) => {
             tracing::warn!(error = %err, "web ws failed to open upstream daemon stream");
             let mut socket = socket;
-            let _ = socket
-                .send(Message::Text(
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": null,
-                        "error": {
-                            "code": -32000,
-                            "message": err,
-                            "data": { "code": "failed" }
-                        }
-                    })
-                    .to_string()
-                    .into(),
-                ))
-                .await;
+            let _ = socket.send(failed_rpc_frame(&err)).await;
             let _ = socket.close().await;
             return;
         }
@@ -81,42 +69,14 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
 
     let mut upstream_writer = upstream.writer;
     let upstream_reader = upstream.reader;
+    let stderr_task = upstream
+        .stderr
+        .map(|stderr| tokio::spawn(read_stderr_capped(stderr)));
     let _child_guard = upstream._child;
 
     // Task 1: Upstream NDJSON -> Browser WS.
     let out_tx_up = out_tx.clone();
-    let mut from_upstream = tokio::spawn(async move {
-        let mut lines = BufReader::new(upstream_reader);
-        let mut buf = String::new();
-        let mut started = false;
-        loop {
-            buf.clear();
-            match lines.read_line(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-            let trimmed = buf.trim_end_matches(['\r', '\n']);
-            if trimmed.is_empty() {
-                continue;
-            }
-            let frame = if !started {
-                let Some(pos) = trimmed.find("{\"jsonrpc\"") else {
-                    continue;
-                };
-                started = true;
-                &trimmed[pos..]
-            } else {
-                trimmed
-            };
-            if out_tx_up
-                .send(Message::Text(frame.to_owned().into()))
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
-    });
+    let mut from_upstream = tokio::spawn(forward_upstream(upstream_reader, out_tx_up));
 
     // Task 2: Browser WS -> Upstream NDJSON + Ping/Pong liveness.
     let allow_stop = state.allow_daemon_stop;
@@ -195,17 +155,135 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
         let _ = upstream_writer.shutdown().await;
     });
 
+    let mut premature_exit: Option<Option<String>> = None;
     tokio::select! {
-        _ = &mut from_upstream => {
+        res = &mut from_upstream => {
             from_browser.abort();
+            if let Ok((true, read_err)) = res {
+                premature_exit = Some(read_err);
+            }
         }
         _ = &mut from_browser => {
             from_upstream.abort();
         }
     }
 
+    if let Some(read_err) = premature_exit {
+        let stderr_summary = collect_stderr_summary(stderr_task).await;
+        let msg = format_early_eof_message(&stderr_summary, read_err.as_deref());
+        tracing::warn!(
+            stderr = %stderr_summary,
+            read_error = ?read_err,
+            "web ws upstream stream ended before receiving any JSON-RPC frame"
+        );
+        let _ = out_tx.send(failed_rpc_frame(&msg)).await;
+    } else if let Some(task) = stderr_task {
+        task.abort();
+    }
+
     drop(out_tx);
     let _ = writer_task.await;
+}
+
+fn failed_rpc_frame(message: &str) -> Message {
+    Message::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": {
+                "code": -32000,
+                "message": message,
+                "data": { "code": "failed" }
+            }
+        })
+        .to_string()
+        .into(),
+    )
+}
+
+async fn forward_upstream<R: AsyncRead + Unpin>(
+    upstream_reader: R,
+    out_tx_up: mpsc::Sender<Message>,
+) -> (bool, Option<String>) {
+    let mut lines = BufReader::new(upstream_reader);
+    let mut buf = String::new();
+    let mut started = false;
+    let mut read_err = None;
+    loop {
+        buf.clear();
+        match lines.read_line(&mut buf).await {
+            Ok(0) => break,
+            Err(err) => {
+                read_err = Some(err.to_string());
+                break;
+            }
+            Ok(_) => {}
+        }
+        let trimmed = buf.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let frame = if !started {
+            let Some(pos) = trimmed.find("{\"jsonrpc\"") else {
+                continue;
+            };
+            started = true;
+            &trimmed[pos..]
+        } else {
+            trimmed
+        };
+        if out_tx_up
+            .send(Message::Text(frame.to_owned().into()))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    (!started, read_err)
+}
+
+async fn read_stderr_capped<R: AsyncRead + Unpin>(mut stderr: R) -> String {
+    let mut captured = Vec::with_capacity(512);
+    let mut chunk = [0u8; 1024];
+    loop {
+        match stderr.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let remaining = MAX_STDERR_BYTES.saturating_sub(captured.len());
+                if remaining > 0 {
+                    captured.extend_from_slice(&chunk[..n.min(remaining)]);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&captured).trim().to_owned()
+}
+
+async fn collect_stderr_summary(
+    stderr_task: Option<tokio::task::JoinHandle<String>>,
+) -> String {
+    let Some(mut task) = stderr_task else {
+        return String::new();
+    };
+    match tokio::time::timeout(STDERR_FLUSH_TIMEOUT, &mut task).await {
+        Ok(Ok(summary)) => summary,
+        Ok(Err(_)) => String::new(),
+        Err(_) => {
+            task.abort();
+            String::new()
+        }
+    }
+}
+
+fn format_early_eof_message(stderr_summary: &str, read_err: Option<&str>) -> String {
+    if !stderr_summary.is_empty() {
+        format!("upstream stream closed before handshake: {stderr_summary}")
+    } else if let Some(err) = read_err {
+        format!("upstream stream failed before handshake: {err}")
+    } else {
+        "upstream stream closed before handshake (EOF)".to_owned()
+    }
 }
 
 enum SanitizedFrame {
@@ -305,5 +383,56 @@ fn sanitize_client_frame(
             });
             SanitizedFrame::Reject(err.to_string())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn read_stderr_capped_truncates_at_4kib_and_drains() {
+        let (mut writer, reader) = tokio::io::duplex(8192);
+        let task = tokio::spawn(read_stderr_capped(reader));
+        let payload = vec![b'x'; MAX_STDERR_BYTES + 2048];
+        writer.write_all(&payload).await.unwrap();
+        drop(writer);
+        let captured = task.await.unwrap();
+        assert_eq!(captured.len(), MAX_STDERR_BYTES);
+    }
+
+    #[tokio::test]
+    async fn forward_upstream_reports_premature_eof_with_stderr_diagnostic() {
+        let (stdout_tx, stdout_rx) = tokio::io::duplex(256);
+        let (mut stderr_tx, stderr_rx) = tokio::io::duplex(256);
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+
+        let stderr_task = tokio::spawn(read_stderr_capped(stderr_rx));
+        stderr_tx
+            .write_all(b"Permission denied (publickey).\n")
+            .await
+            .unwrap();
+        drop(stderr_tx);
+        drop(stdout_tx);
+
+        let (premature, read_err) = forward_upstream(stdout_rx, out_tx.clone()).await;
+        assert!(premature);
+        let summary = collect_stderr_summary(Some(stderr_task)).await;
+        let msg = format_early_eof_message(&summary, read_err.as_deref());
+        let _ = out_tx.send(failed_rpc_frame(&msg)).await;
+        drop(out_tx);
+
+        let Some(Message::Text(text)) = out_rx.recv().await else {
+            panic!("expected diagnostic JSON-RPC text frame");
+        };
+        let frame: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(frame["error"]["code"], -32000);
+        assert_eq!(frame["error"]["data"]["code"], "failed");
+        assert!(
+            frame["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Permission denied (publickey)")
+        );
     }
 }

@@ -1,5 +1,7 @@
 import React, { useMemo, useState } from "react";
 import { Check, ChevronDown, ChevronRight, Copy } from "lucide-react";
+import { useAppStore } from "../../stores/app";
+import { copyText } from "@/utils/clipboard";
 
 const JsonNode: React.FC<{
   name: string;
@@ -16,9 +18,12 @@ const JsonNode: React.FC<{
 
   const copyPath = async (e: React.MouseEvent) => {
     e.stopPropagation();
-    await navigator.clipboard.writeText(path).catch(() => {});
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1200);
+    if (await copyText(path)) {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1200);
+    } else {
+      useAppStore.getState().pushToast("warn", "无法写入剪贴板");
+    }
   };
 
   if (!isObj) {
