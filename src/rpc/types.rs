@@ -51,12 +51,22 @@ pub struct ClientInfo {
     pub version: String,
 }
 
+/// Transient metadata describing the client surface attached to a connection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ClientSurfaceInfo {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
 /// Parameters for `initialize`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct InitializeParams {
     pub client: ClientInfo,
     #[serde(default)]
     pub build: Option<String>,
+    #[serde(default)]
+    pub surface: Option<ClientSurfaceInfo>,
 }
 
 /// Result for `initialize`.
@@ -286,6 +296,14 @@ pub struct UnreadStatus {
     pub unread_count: usize,
 }
 
+/// Active goal block reason reported for a session.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct GoalBlockInfo {
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+}
+
 /// Summary row for a session in `sessions/list`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionSummary {
@@ -314,6 +332,9 @@ pub struct SessionSummary {
     pub unattended: u32,
     /// The unattended cap was hit and has not been cleared.
     pub limited: bool,
+    /// Active goal block reason if the session's goal is currently blocked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<GoalBlockInfo>,
     /// Session execution backend (`acp` for external ACP agent sessions; omitted for native).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
@@ -1482,10 +1503,36 @@ pub struct AuthProviderStatus {
     pub accounts: Vec<AuthAccountStatus>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, JsonSchema)]
+pub struct QuotaWindow {
+    /// Window label such as `"5h"`, `"7d"`, `"requests"`, `"tokens"`, or `"unified"`.
+    pub label: String,
+    /// Percentage of the window consumed, clamped to `0.0..=100.0`.
+    pub used_percent: Option<f32>,
+    pub remaining: Option<u64>,
+    pub limit: Option<u64>,
+    /// Window reset timestamp in Unix epoch milliseconds.
+    pub resets_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, JsonSchema)]
+pub struct QuotaSnapshot {
+    pub provider: String,
+    pub account: Option<String>,
+    pub windows: Vec<QuotaWindow>,
+    /// Last update timestamp in Unix epoch milliseconds.
+    pub updated_at: i64,
+    /// Active cooldown expiry in Unix epoch milliseconds.
+    pub cooled_until: Option<i64>,
+    pub reason: Option<String>,
+}
+
 /// Result for `auth/status`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct AuthStatusResult {
     pub providers: Vec<AuthProviderStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quotas: Vec<QuotaSnapshot>,
 }
 
 /// Parameters for `session/resolve`.
@@ -1546,6 +1593,8 @@ pub struct SessionWatchInfo {
     pub prompt: Option<String>,
     #[serde(default)]
     pub scoped: bool,
+    #[serde(default)]
+    pub inject: bool,
 }
 
 /// Result for `session/watches`.
@@ -1945,6 +1994,8 @@ pub struct SessionWatchParams {
     pub source_id: Option<String>,
     #[serde(default)]
     pub prompt: Option<String>,
+    #[serde(default)]
+    pub inject: bool,
 }
 
 /// Result for `session/watch`.
@@ -2683,7 +2734,10 @@ pub struct AgentsProfilesResult {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TerminalCreateParams {
-    pub workspace: String,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
     #[serde(default)]
     pub cols: Option<u16>,
     #[serde(default)]
@@ -2698,6 +2752,8 @@ pub struct TerminalCreateParams {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct TerminalInfo {
     pub terminal_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     pub workspace: String,
     pub title: String,
     pub shell: String,

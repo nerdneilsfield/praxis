@@ -81,7 +81,7 @@ For work that must outlive the current turn, use `praxis.jobs.start(command, *, 
 
 - `await praxis.artifacts.add(source, *, name=None, mime=None)` archives an immutable copy of a path or `bytes` and returns an `Artifact` (`id`, `session_id`, `turn_id`, `name`, `mime`, `size`, `sha256`, `created_at`). Paths are read inside Python under the interpreter sandbox; the host never reads arbitrary paths. Later edits to the source file do not alter the archived copy.
 - `await praxis.artifacts.list(session=None, turn_id=None)` returns metadata only (no file bytes). `await praxis.artifacts.get(ref, session=None)` returns one `Artifact`. `await artifact.read(offset=0, limit=None)` returns an `ArtifactChunk` (`data` as `bytes`, `nextOffset`, `eof`, `size`, `mime`, `name`, `sha256`, `capped`, `.text()`). Single reads are capped at 64 KiB.
-- `await praxis.publish(title, *, text="", files=())` archives any file entries (`Artifact`, path, `bytes`, or `(source, name)`) and records a `PublishedResult` with a `result_published` lifecycle event.
+- `await praxis.publish(title, *, text="", files=(), data=None)` archives any file entries (`Artifact`, path, `bytes`, or `(source, name)`) and optional structured `data`, and records a `PublishedResult` (`.data`) with a `result_published` lifecycle event. `await praxis.report.submit(summary, *, validation=None, blockers=None, data=None)` (or `submit_report`) records optional structured `data` that `agent.wait()` / `praxis.wait()` expose on `.data`.
 
 ## Handoffs (optional in-turn supplement)
 
@@ -128,6 +128,7 @@ print(await praxis.todo.get())                           # [Todo(id, text, statu
 await praxis.goal.set("all tests pass")      # the check command can only come from the user
 print(await praxis.goal.get())               # {text, check, done, summary} or None
 await praxis.goal.done("fixed in parser.rs") # runs the check; {"done": True} or {"done": False, exitCode, output}
+await praxis.goal.block("missing API token", category="credential") # marks blocked (stops /auto until user replies)
 
 answers = await praxis.ask_user([
     {"question": "Which database?", "options": [{"label": "sqlite", "description": "local file"}, {"label": "postgres"}], "multi": False},
@@ -212,7 +213,7 @@ Use `peer = praxis.session("name-or-id")` in Python. `await peer.summary()` retu
 
 Use `await peer.recap()` for a read-only progress report that preserves unread results. `await peer.compactions(before=None, limit=20)` returns attempts in ascending seq order. Only `context_compact` records a checkpoint. Its `payload` contains the saved summary and inclusive source range. To retrieve original commands for that range, use `await peer.calls(after=p["from_seq"]-1, before=p["to_seq"]+1)` with that payload as `p`. Use `praxis.self` for the current session.
 
-The daemon sends a short reminder for unread results. Successful `praxis host agent wait`, Python agent waits and reading the terminal answer through summary/history consume that reminder. A timeout or progress check preserves it. Python `spawn`, session and group `send` accept `notify="auto"` (default), `True` (always send full reply) or `False` (silent). See `praxis-agents` for background examples.
+The daemon sends a short reminder for unread results. Successful `praxis host agent wait`, Python agent waits and reading the terminal answer through summary/history consume that reminder. A timeout or progress check preserves it. Python `spawn`, session and group `send` accept `notify="auto"` (default), `True` (always send full reply) or `False` (silent); `session.send(..., how="inject")` and `session.watch(..., wake=False, inject=True)` persist context for the next turn without waking an idle session. See `praxis-agents` for background examples.
 
 ## Show an image
 

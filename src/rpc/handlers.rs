@@ -7,31 +7,31 @@ use super::{
         AgentSpawnResult, AgentStatusResult, AgentTargetParams, AgentsProfilesParams,
         AgentsProfilesResult, ArtifactInfo, ArtifactReadResult, ArtifactsGetParams,
         ArtifactsListParams, ArtifactsListResult, ArtifactsReadParams, AuthAccountStatus,
-        AuthProviderStatus, AuthStatusParams, AuthStatusResult, ConfigShowParams,
-        ControlApplyParams, ControlApplyResult, DaemonLogsParams, DaemonLogsResult,
-        DaemonStopResult, DecisionAnswerParams, DecisionAnswerResult, DoctorRunParams, EmptyResult,
-        GitAction, GitLogCommit, GitStatusEntry, GroupAddParams, GroupCancelResult, GroupGetResult,
-        GroupListParams, GroupListResult, GroupMembersResult, GroupNameParams, GroupSendParams,
-        GroupSendResult, GroupSent, HandoffFormat, HandoffResult, InboxDismissParams,
-        InboxDismissResult, InboxQueueParams, InboxQueueResult, InboxRedirectParams,
-        InboxRedirectResult, InboxSteerParams, InboxSteerResult, JobInfo, JobsGetParams,
-        JobsListParams, JobsListResult, JobsReadParams, JobsReadResult, JobsStartParams,
-        JobsStopParams, MAX_FILE_RPC_BYTES, ModelsListParams, Origin, RpcErrorCode, RpcErrorData,
-        ScheduleAddParams, ScheduleInfo, ScheduleListParams, ScheduleListResult,
-        ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult, SessionAskUserParams,
-        SessionAskUserResult, SessionBlobParams, SessionBlobResult, SessionBtwCancelParams,
-        SessionBtwParams, SessionBtwResult, SessionCreateParams, SessionCreateResult,
-        SessionDiscardResult, SessionEnqueueParams, SessionEvent, SessionExportParams,
-        SessionExportResult, SessionForkParams, SessionForkResult, SessionHandoffParams,
-        SessionHandoffReadParams, SessionHistoryAroundParams, SessionHistoryAroundResult,
-        SessionHistoryPageParams, SessionHistoryPageResult, SessionHistoryParams,
-        SessionHistoryResult, SessionIdParams, SessionImportParams, SessionImportPreviewParams,
-        SessionImportPreviewResult, SessionImportResult, SessionNameParams, SessionNameResult,
-        SessionPeerControlParams, SessionPeerStatusResult, SessionPeersResult,
-        SessionPendingResult, SessionQuestionReplyParams, SessionReplyResult, SessionResolveParams,
-        SessionResolveResult, SessionRevertResult, SessionRunState, SessionSummary,
-        SessionUnwatchParams, SessionWatchInfo, SessionWatchParams, SessionWatchResult,
-        SessionWatchesParams, SessionWatchesResult, SessionWebSearchesParams,
+        AuthProviderStatus, AuthStatusParams, AuthStatusResult, ClientSurfaceInfo,
+        ConfigShowParams, ControlApplyParams, ControlApplyResult, DaemonLogsParams,
+        DaemonLogsResult, DaemonStopResult, DecisionAnswerParams, DecisionAnswerResult,
+        DoctorRunParams, EmptyResult, GitAction, GitLogCommit, GitStatusEntry, GoalBlockInfo,
+        GroupAddParams, GroupCancelResult, GroupGetResult, GroupListParams, GroupListResult,
+        GroupMembersResult, GroupNameParams, GroupSendParams, GroupSendResult, GroupSent,
+        HandoffFormat, HandoffResult, InboxDismissParams, InboxDismissResult, InboxQueueParams,
+        InboxQueueResult, InboxRedirectParams, InboxRedirectResult, InboxSteerParams,
+        InboxSteerResult, JobInfo, JobsGetParams, JobsListParams, JobsListResult, JobsReadParams,
+        JobsReadResult, JobsStartParams, JobsStopParams, MAX_FILE_RPC_BYTES, ModelsListParams,
+        Origin, RpcErrorCode, RpcErrorData, ScheduleAddParams, ScheduleInfo, ScheduleListParams,
+        ScheduleListResult, ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult,
+        SessionAskUserParams, SessionAskUserResult, SessionBlobParams, SessionBlobResult,
+        SessionBtwCancelParams, SessionBtwParams, SessionBtwResult, SessionCreateParams,
+        SessionCreateResult, SessionDiscardResult, SessionEnqueueParams, SessionEvent,
+        SessionExportParams, SessionExportResult, SessionForkParams, SessionForkResult,
+        SessionHandoffParams, SessionHandoffReadParams, SessionHistoryAroundParams,
+        SessionHistoryAroundResult, SessionHistoryPageParams, SessionHistoryPageResult,
+        SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionImportParams,
+        SessionImportPreviewParams, SessionImportPreviewResult, SessionImportResult,
+        SessionNameParams, SessionNameResult, SessionPeerControlParams, SessionPeerStatusResult,
+        SessionPeersResult, SessionPendingResult, SessionQuestionReplyParams, SessionReplyResult,
+        SessionResolveParams, SessionResolveResult, SessionRevertResult, SessionRunState,
+        SessionSummary, SessionUnwatchParams, SessionWatchInfo, SessionWatchParams,
+        SessionWatchResult, SessionWatchesParams, SessionWatchesResult, SessionWebSearchesParams,
         SessionWebSearchesResult, SessionWorktreeRemoveParams, SessionsListParams,
         SessionsListResult, SkillsReadParams, SkillsReadResult, TerminalCloseParams,
         TerminalCreateParams, TerminalInfo, TerminalListParams, TerminalListResult,
@@ -322,9 +322,17 @@ fn store_images(
         .map_err(|err| rpc_error(RpcErrorCode::Invalid, err.to_string()))
 }
 
+fn to_client_surface(info: Option<ClientSurfaceInfo>) -> Option<crate::agent::ClientSurface> {
+    info.map(|s| crate::agent::ClientSurface {
+        kind: s.kind,
+        url: s.url,
+    })
+}
+
 pub(super) fn turn_start(
     svc: &Service,
     params: TurnStartParams,
+    surface: Option<ClientSurfaceInfo>,
 ) -> std::result::Result<TurnStartResult, ErrorObjectOwned> {
     let needed = if matches!(params.turn, crate::TurnOp::Message(_)) {
         Permission::Message
@@ -365,6 +373,7 @@ pub(super) fn turn_start(
         params.session_id.as_deref(),
         options,
         origin_json(params.origin.as_ref()),
+        to_client_surface(surface),
         claim,
         |info| serde_json::to_value(to_result(info)).unwrap_or(Value::Null),
     )
@@ -391,6 +400,7 @@ pub(super) fn turn_cancel(
 pub(super) fn inbox_queue(
     svc: &Service,
     params: InboxQueueParams,
+    surface: Option<ClientSurfaceInfo>,
 ) -> std::result::Result<InboxQueueResult, ErrorObjectOwned> {
     let ws = authorize_session(
         svc,
@@ -430,6 +440,43 @@ pub(super) fn inbox_queue(
         params.preserve_paused,
         params.replace_images,
         options,
+        origin_json(params.origin.as_ref()),
+        to_client_surface(surface),
+        claim,
+        |seq, turn_id| serde_json::to_value(to_result(seq, turn_id)).unwrap_or(Value::Null),
+    )
+    .map_err(map_op_err)?;
+    Ok(to_result(seq, turn_id.as_deref()))
+}
+
+pub(super) fn inbox_inject(
+    svc: &Service,
+    params: InboxQueueParams,
+) -> std::result::Result<InboxQueueResult, ErrorObjectOwned> {
+    authorize_session(
+        svc,
+        params.origin.as_ref(),
+        Permission::Message,
+        &params.session_id,
+        params.workspace.as_deref(),
+    )?;
+
+    let (claim, cached) = claim_id(svc, params.origin.as_ref(), params.client_msg_id.as_deref())?;
+    if let Some(cached) = cached {
+        return decode_cached(cached);
+    }
+
+    let to_result = |seq: i64, turn_id: Option<&str>| InboxQueueResult {
+        seq,
+        turn_id: turn_id.map(str::to_owned),
+        replaces: None,
+        duplicate: None,
+    };
+    let (seq, turn_id) = daemon::inject_op(
+        svc,
+        &params.session_id,
+        &params.text,
+        store_images(svc, &params.images)?,
         origin_json(params.origin.as_ref()),
         claim,
         |seq, turn_id| serde_json::to_value(to_result(seq, turn_id)).unwrap_or(Value::Null),
@@ -484,6 +531,7 @@ pub(super) fn inbox_steer(
 pub(super) fn inbox_redirect(
     svc: &Service,
     params: InboxRedirectParams,
+    surface: Option<ClientSurfaceInfo>,
 ) -> std::result::Result<InboxRedirectResult, ErrorObjectOwned> {
     authorize_session(
         svc,
@@ -514,6 +562,7 @@ pub(super) fn inbox_redirect(
         replaces,
         params.replace_images,
         origin_json(params.origin.as_ref()),
+        to_client_surface(surface),
         claim,
         |turn_id, seq| serde_json::to_value(to_result(turn_id, seq)).unwrap_or(Value::Null),
     )
@@ -947,6 +996,7 @@ pub(super) fn session_fork(
             options,
             None,
             None,
+            None,
             |_| Value::Null,
         )
         .map_err(map_op_err)?;
@@ -1158,6 +1208,10 @@ pub(super) fn sessions_list(
         } else {
             (None, 0)
         };
+        let blocked = history::goal_blocked(&svc.state, &summary.id)
+            .ok()
+            .flatten()
+            .map(|(reason, category)| GoalBlockInfo { reason, category });
         sessions.push(SessionSummary {
             own_cost_usd: brief.own_cost_usd,
             first_unread_seq,
@@ -1185,6 +1239,7 @@ pub(super) fn sessions_list(
             depth: row.depth,
             unattended: summary.unattended,
             limited: row.limited,
+            blocked,
         });
     }
 
@@ -3417,7 +3472,10 @@ pub(super) fn auth_status(
             }
         })
         .collect();
-    Ok(AuthStatusResult { providers })
+    Ok(AuthStatusResult {
+        providers,
+        quotas: crate::provider::quota::all(),
+    })
 }
 
 pub(super) fn mark_read(
@@ -3504,6 +3562,7 @@ pub(super) fn session_watches(
             source_id: row.source_id,
             prompt: row.prompt,
             scoped: row.scoped,
+            inject: row.inject,
         })
         .collect();
     Ok(SessionWatchesResult { watches })
@@ -5415,7 +5474,45 @@ pub(super) fn terminal_create(
     params: TerminalCreateParams,
 ) -> std::result::Result<TerminalInfo, ErrorObjectOwned> {
     reject_remote(params.origin.as_ref(), "terminal/create")?;
-    let ws = expand_path(&params.workspace);
+    let (ws, session_id) = match params.session_id.as_deref() {
+        Some(raw) => {
+            let sid = raw.trim();
+            if sid.is_empty() {
+                return Err(rpc_error(
+                    RpcErrorCode::Invalid,
+                    "session_id cannot be empty",
+                ));
+            }
+            if history::worktree_removed(&svc.state, sid)
+                .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
+            {
+                return Err(rpc_error(
+                    RpcErrorCode::Invalid,
+                    format!("session {sid} worktree was removed"),
+                ));
+            }
+            let workspace = history::workspace(&svc.state, sid)
+                .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
+                .ok_or_else(|| {
+                    rpc_error(RpcErrorCode::NotFound, format!("unknown session {sid}"))
+                })?;
+            (std::path::PathBuf::from(workspace), Some(sid.to_owned()))
+        }
+        None => {
+            let raw = params
+                .workspace
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    rpc_error(
+                        RpcErrorCode::Invalid,
+                        "terminal/create requires workspace or session_id",
+                    )
+                })?;
+            (expand_path(raw), None)
+        }
+    };
     let root = ws
         .canonicalize()
         .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?;
@@ -5449,7 +5546,7 @@ pub(super) fn terminal_create(
     let cols = params.cols.unwrap_or(80);
     let rows = params.rows.unwrap_or(24);
     svc.pty
-        .create(root, cols, rows, params.title)
+        .create_for_session(root, cols, rows, params.title, session_id)
         .map_err(map_pty_err)
 }
 

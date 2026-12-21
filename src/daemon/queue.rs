@@ -86,6 +86,8 @@ pub(crate) fn queue_control(
                         guard.working = true;
                         session.set_event_lock(slot.event_lock.clone());
                         observe(&mut session, &slot, svc);
+                        let surface = guard.surfaces.remove(&message.seq);
+                        let injected = guard.take_injected();
                         let work = Work {
                             op: TurnOp::Message(message.text),
                             images: message.images,
@@ -93,6 +95,8 @@ pub(crate) fn queue_control(
                             origin: message.origin,
                             from: message.from,
                             from_name: message.from_name,
+                            surface,
+                            injected,
                             turn,
                         };
                         let svc = svc.clone();

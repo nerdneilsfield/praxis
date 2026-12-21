@@ -81,6 +81,7 @@ pub(crate) const LIFECYCLE: &[&str] = &[
     "goal_set",
     "goal_done",
     "goal_cleared",
+    "goal_blocked",
     "auto_started",
     "auto_stopped",
     "quota_parked",
@@ -413,6 +414,28 @@ fn open_configured(db_path: &Path) -> Result<Connection> {
     Ok(db)
 }
 
+fn ensure_watches_inject_column(db: &Connection) -> Result<()> {
+    let has_inject = db
+        .prepare("PRAGMA table_info(watches)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .iter()
+        .any(|name| name == "inject");
+    if !has_inject {
+        let _guard = MIGRATE.lock().unwrap_or_else(|e| e.into_inner());
+        let recheck = db
+            .prepare("PRAGMA table_info(watches)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .iter()
+            .any(|name| name == "inject");
+        if !recheck {
+            db.execute_batch("ALTER TABLE watches ADD COLUMN inject INTEGER NOT NULL DEFAULT 0;")?;
+        }
+    }
+    Ok(())
+}
+
 fn ensure_migrated(db: &mut Connection) -> Result<()> {
     if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != SCHEMA_VERSION {
         let _guard = MIGRATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -435,6 +458,7 @@ fn ensure_migrated(db: &mut Connection) -> Result<()> {
             tx.commit()?;
         }
     }
+    ensure_watches_inject_column(db)?;
     backfill_projects(db)?;
     Ok(())
 }
@@ -919,7 +943,13 @@ pub fn pending_inbox(state: &Path, session: &str) -> Result<Vec<InboxEntry>> {
         .into_iter()
         .map(|event| {
             let kind = match event.kind.as_str() {
-                "inbox_queued" => "queue",
+                "inbox_queued" => {
+                    if event.payload["how"].as_str() == Some("inject") {
+                        "inject"
+                    } else {
+                        "queue"
+                    }
+                }
                 "inbox_steered" => "steer",
                 "inbox_redirected" => "redirect",
                 other => other,
@@ -962,7 +992,13 @@ pub(crate) fn pending_inbox_messages(
         .filter(|event| !event.payload["paused"].as_bool().unwrap_or(false))
         .filter_map(|event| {
             let how = match event.kind.as_str() {
-                "inbox_queued" => "queue",
+                "inbox_queued" => {
+                    if event.payload["how"].as_str() == Some("inject") {
+                        "inject"
+                    } else {
+                        "queue"
+                    }
+                }
                 "inbox_redirected" => "redirect",
                 _ => return None,
             }
@@ -1000,6 +1036,19 @@ pub(crate) fn pending_inbox_messages(
         .collect::<Vec<_>>();
     items.sort_by_key(|(order_seq, msg)| (*order_seq, msg.seq));
     Ok(items.into_iter().map(|(_, msg)| msg).collect())
+}
+
+/// Pending `how = "inject"` inbox entries in queue order, used to restore
+/// `Entry.injected` across daemon restarts.
+#[cfg(test)]
+pub(crate) fn pending_injects(
+    state: &Path,
+    session_id: &str,
+) -> Result<Vec<crate::agent::InboxMessage>> {
+    Ok(pending_inbox_messages(state, session_id)?
+        .into_iter()
+        .filter(|msg| msg.how == "inject")
+        .collect())
 }
 
 /// The image of the given hash that an event of the session refers to: a
@@ -2131,7 +2180,11 @@ pub(crate) struct NewWatch<'a> {
 }
 
 /// Create a watch (or replace the legacy `(holder, target)` watch when `scoped` is false).
-pub(crate) fn replace_watch(state: &Path, watch: NewWatch<'_>) -> Result<String> {
+pub(crate) fn replace_watch_with_inject(
+    state: &Path,
+    watch: NewWatch<'_>,
+    inject: bool,
+) -> Result<String> {
     let mut db = open_state(state)?;
     let id = new_id();
     let kinds = serde_json::to_string(watch.on)?;
@@ -2148,8 +2201,8 @@ pub(crate) fn replace_watch(state: &Path, watch: NewWatch<'_>) -> Result<String>
         )?;
     }
     tx.execute(
-        "INSERT INTO watches(id, holder, target, on_kinds, wake, once, setter_depth, source_id, prompt, last_cursor, created_at, scoped)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+        "INSERT INTO watches(id, holder, target, on_kinds, wake, once, setter_depth, source_id, prompt, last_cursor, created_at, scoped, inject)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
         params![
             id,
             watch.holder,
@@ -2163,6 +2216,7 @@ pub(crate) fn replace_watch(state: &Path, watch: NewWatch<'_>) -> Result<String>
             last_cursor,
             now,
             i64::from(watch.scoped),
+            i64::from(inject),
         ],
     )?;
     tx.commit()?;
@@ -2202,13 +2256,14 @@ pub struct WatchRow {
     pub source_id: Option<String>,
     pub prompt: Option<String>,
     pub scoped: bool,
+    pub inject: bool,
 }
 
 /// Watches this holder set, in creation order.
 pub fn list_watches(state: &Path, holder: &str) -> Result<Vec<WatchRow>> {
     let db = open_state(state)?;
     let mut stmt = db.prepare(
-        "SELECT id, target, on_kinds, wake, once, source_id, prompt, scoped FROM watches WHERE holder=?1 ORDER BY rowid",
+        "SELECT id, target, on_kinds, wake, once, source_id, prompt, scoped, inject FROM watches WHERE holder=?1 ORDER BY rowid",
     )?;
     let rows = stmt
         .query_map([holder], |row| {
@@ -2221,6 +2276,7 @@ pub fn list_watches(state: &Path, holder: &str) -> Result<Vec<WatchRow>> {
                 source_id: row.get(5)?,
                 prompt: row.get(6)?,
                 scoped: row.get::<_, i64>(7)? != 0,
+                inject: row.get::<_, i64>(8)? != 0,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2234,6 +2290,7 @@ pub(crate) struct Watch {
     pub once: bool,
     /// Depth of the turn that set the watch. A wake starts at this depth.
     pub setter_depth: u32,
+    pub inject: bool,
 }
 
 /// Legacy (unscoped) watches on target whose `on` includes this kind.
@@ -2243,7 +2300,7 @@ pub(crate) fn watches_on(state: &Path, target: &str, kind: &str) -> Result<Vec<W
     }
     let db = connect(&state.canonicalize()?)?;
     let mut stmt = db.prepare(
-        "SELECT id, holder, on_kinds, wake, once, setter_depth FROM watches WHERE target=?1 AND scoped=0",
+        "SELECT id, holder, on_kinds, wake, once, setter_depth, inject FROM watches WHERE target=?1 AND scoped=0",
     )?;
     let rows = stmt
         .query_map([target], |row| {
@@ -2254,11 +2311,12 @@ pub(crate) fn watches_on(state: &Path, target: &str, kind: &str) -> Result<Vec<W
                 row.get::<_, i64>(3)?,
                 row.get::<_, i64>(4)?,
                 row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut watches = Vec::new();
-    for (id, holder, kinds, wake, once, depth) in rows {
+    for (id, holder, kinds, wake, once, depth, inject) in rows {
         let on: Vec<String> = serde_json::from_str(&kinds).unwrap_or_default();
         if on.iter().any(|item| item == kind) {
             watches.push(Watch {
@@ -2267,6 +2325,7 @@ pub(crate) fn watches_on(state: &Path, target: &str, kind: &str) -> Result<Vec<W
                 wake: wake != 0,
                 once: once != 0,
                 setter_depth: depth.max(0) as u32,
+                inject: inject != 0,
             });
         }
     }
@@ -2284,6 +2343,7 @@ pub(crate) struct ScopedWatch {
     pub source_id: Option<String>,
     pub prompt: Option<String>,
     pub last_cursor: i64,
+    pub inject: bool,
 }
 
 /// Active W2 scoped watches in creation order.
@@ -2293,7 +2353,7 @@ pub(crate) fn scoped_watches(state: &Path) -> Result<Vec<ScopedWatch>> {
     }
     let db = connect(&state.canonicalize()?)?;
     let mut stmt = db.prepare(
-        "SELECT id, holder, target, on_kinds, wake, once, setter_depth, source_id, prompt, last_cursor
+        "SELECT id, holder, target, on_kinds, wake, once, setter_depth, source_id, prompt, last_cursor, inject
          FROM watches WHERE scoped=1 ORDER BY rowid",
     )?;
     let rows = stmt
@@ -2310,6 +2370,7 @@ pub(crate) fn scoped_watches(state: &Path) -> Result<Vec<ScopedWatch>> {
                 source_id: row.get(7)?,
                 prompt: row.get(8)?,
                 last_cursor: row.get(9)?,
+                inject: row.get::<_, i64>(10)? != 0,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2499,7 +2560,7 @@ pub(crate) fn duplicate_pending(
         return Ok(None);
     }
     let kind = match how {
-        "queue" => "inbox_queued",
+        "queue" | "inject" => "inbox_queued",
         "steer" => "inbox_steered",
         "redirect" => "inbox_redirected",
         _ => return Ok(None),
@@ -2523,7 +2584,13 @@ pub(crate) fn duplicate_pending(
     for row in rows {
         let (seq, payload) = row?;
         let payload: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
-        if payload["text"] == text
+        let how_matches = match how {
+            "inject" => payload["how"].as_str() == Some("inject"),
+            "queue" => payload["how"].as_str().is_none_or(|h| h == "queue"),
+            _ => true,
+        };
+        if how_matches
+            && payload["text"] == text
             && payload["from"] == sender
             && payload["sender_turn"] == sender_turn
             && target_turn.is_none_or(|id| payload["target_turn"] == id)
@@ -3135,6 +3202,75 @@ pub(crate) fn goal_state_at(state: &Path, session: &str) -> Result<Option<GoalSt
     }
     let db = connect(&state.canonicalize()?)?;
     read_goal_state(&db, session)
+}
+
+/// Active goal block `(reason, category)` if the latest blocking/clearing event
+/// is `goal_blocked`. Cleared by user-initiated messages (`from IS NULL`),
+/// `goal_set`, `goal_done`, or `goal_cleared`.
+pub fn goal_blocked(state: &Path, session_id: &str) -> Result<Option<(String, Option<String>)>> {
+    if !state.join("history.db").exists() {
+        return Ok(None);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let row: Option<(String, String)> = db
+        .query_row(
+            "SELECT kind, payload FROM events
+             WHERE session_id=?1
+               AND (
+                 kind IN ('goal_blocked', 'goal_set', 'goal_done', 'goal_cleared')
+                 OR (kind='user_message' AND json_extract(payload,'$.from') IS NULL)
+               )
+             ORDER BY seq DESC LIMIT 1",
+            params![session_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((kind, raw_payload)) = row else {
+        return Ok(None);
+    };
+    if kind != "goal_blocked" {
+        return Ok(None);
+    }
+    let payload: Value = serde_json::from_str(&raw_payload)?;
+    let reason = payload["reason"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    let category = payload["category"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok(Some((reason, category)))
+}
+
+/// Latest structured `data` field submitted in `agent_report` (or, if absent,
+/// `result_published`) for `turn_id`.
+pub fn latest_report_data(state: &Path, session_id: &str, turn_id: &str) -> Result<Option<Value>> {
+    if !state.join("history.db").exists() {
+        return Ok(None);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    for kind in ["agent_report", "result_published"] {
+        let mut stmt = db.prepare(
+            "SELECT payload FROM events
+             WHERE session_id=?1 AND turn_id=?2 AND kind=?3
+             ORDER BY seq DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![session_id, turn_id, kind], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for raw in rows {
+            let payload: Value = serde_json::from_str(&raw)?;
+            if let Some(data) = payload.get("data").filter(|v| !v.is_null()) {
+                return Ok(Some(data.clone()));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn read_todo_items(db: &Connection, session: &str) -> Result<Vec<TodoItem>> {
@@ -4277,6 +4413,10 @@ pub(crate) fn text_of(kind: &str, payload: &Value) -> String {
         "goal_set" => payload["text"].as_str().unwrap_or_default().to_owned(),
         "goal_done" => payload["summary"].as_str().unwrap_or_default().to_owned(),
         "goal_cleared" => "goal cleared".into(),
+        "goal_blocked" => payload["reason"]
+            .as_str()
+            .unwrap_or("goal blocked")
+            .to_owned(),
         "session_notice" => payload["text"].as_str().unwrap_or_default().to_owned(),
         "artifact_added" => format!(
             "artifact {} ({})",
@@ -6320,5 +6460,179 @@ mod tests {
         assert!(read_around(&fx.state, &id, 0, 1, 1).is_err());
         assert!(read_around(&fx.state, &id, 1, -1, 1).is_err());
         assert!(read_around(&fx.state, &id, 1, 1, 101).is_err());
+    }
+
+    #[test]
+    fn pending_inbox_and_injects_preserve_inject_entries() {
+        let fx = fixture();
+        let id = fx.history.session.clone();
+        let q = append(
+            &fx.state,
+            &id,
+            "inbox",
+            "inbox_queued",
+            &json!({"text": "queued-msg", "target_turn": "inbox"}),
+        )
+        .unwrap()
+        .seq;
+        let inj = append(
+            &fx.state,
+            &id,
+            "inbox",
+            "inbox_queued",
+            &json!({"text": "inject-msg", "target_turn": "inbox", "how": "inject", "from": "s2"}),
+        )
+        .unwrap()
+        .seq;
+
+        let pending = pending_inbox(&fx.state, &id).unwrap();
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].seq, q);
+        assert_eq!(pending[0].kind, "queue");
+        assert_eq!(pending[1].seq, inj);
+        assert_eq!(pending[1].kind, "inject");
+
+        let msgs = pending_inbox_messages(&fx.state, &id).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].how, "queue");
+        assert_eq!(msgs[1].how, "inject");
+
+        let injects = pending_injects(&fx.state, &id).unwrap();
+        assert_eq!(injects.len(), 1);
+        assert_eq!(injects[0].seq, inj);
+        assert_eq!(injects[0].how, "inject");
+        assert_eq!(injects[0].from.as_deref(), Some("s2"));
+    }
+
+    #[test]
+    fn watches_inject_column_migrates_and_roundtrips() {
+        let fx = fixture();
+        let id = fx.history.session.clone();
+        let w1 = replace_watch_with_inject(
+            &fx.state,
+            NewWatch {
+                holder: &id,
+                target: "other",
+                on: &["turn_finished".into()],
+                wake: false,
+                once: false,
+                setter_depth: 0,
+                source_id: None,
+                prompt: None,
+                scoped: false,
+            },
+            true,
+        )
+        .unwrap();
+        let rows = list_watches(&fx.state, &id).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, w1);
+        assert!(rows[0].inject);
+        let legacy = watches_on(&fx.state, "other", "turn_finished").unwrap();
+        assert_eq!(legacy.len(), 1);
+        assert!(legacy[0].inject);
+
+        replace_watch_with_inject(
+            &fx.state,
+            NewWatch {
+                holder: &id,
+                target: "other",
+                on: &["turn_finished".into()],
+                wake: false,
+                once: false,
+                setter_depth: 0,
+                source_id: None,
+                prompt: None,
+                scoped: false,
+            },
+            false,
+        )
+        .unwrap();
+        assert!(!list_watches(&fx.state, &id).unwrap()[0].inject);
+    }
+
+    #[test]
+    fn goal_blocked_clears_on_user_message_or_goal_events_but_not_agent_messages() {
+        let mut fx = fixture();
+        let id = fx.history.session.clone();
+        assert_eq!(goal_blocked(&fx.state, &id).unwrap(), None);
+
+        fx.history
+            .event_in(
+                "t1",
+                "goal_blocked",
+                &json!({"reason": "missing API key", "category": "credential"}),
+            )
+            .unwrap();
+        assert_eq!(
+            goal_blocked(&fx.state, &id).unwrap(),
+            Some(("missing API key".into(), Some("credential".into())))
+        );
+
+        // Agent-originated user_message does not clear goal_blocked.
+        fx.history
+            .event_in(
+                "t2",
+                "user_message",
+                &json!({"role": "user", "content": "agent note", "from": "child"}),
+            )
+            .unwrap();
+        assert_eq!(
+            goal_blocked(&fx.state, &id).unwrap(),
+            Some(("missing API key".into(), Some("credential".into())))
+        );
+
+        // Human user_message (from IS NULL) clears goal_blocked.
+        fx.history
+            .event_in(
+                "t3",
+                "user_message",
+                &json!({"role": "user", "content": "here is the key"}),
+            )
+            .unwrap();
+        assert_eq!(goal_blocked(&fx.state, &id).unwrap(), None);
+
+        fx.history
+            .event_in("t4", "goal_blocked", &json!({"reason": "ambiguous spec"}))
+            .unwrap();
+        assert_eq!(
+            goal_blocked(&fx.state, &id).unwrap(),
+            Some(("ambiguous spec".into(), None))
+        );
+        fx.history
+            .event_in("t4", "goal_done", &json!({"summary": "done"}))
+            .unwrap();
+        assert_eq!(goal_blocked(&fx.state, &id).unwrap(), None);
+    }
+
+    #[test]
+    fn latest_report_data_prefers_agent_report_and_falls_back_to_published_result() {
+        let mut fx = fixture();
+        let id = fx.history.session.clone();
+        assert_eq!(latest_report_data(&fx.state, &id, "t1").unwrap(), None);
+
+        fx.history
+            .event_in(
+                "t1",
+                "result_published",
+                &json!({"id": "r1", "title": "res", "text": "ok", "data": {"count": 3}}),
+            )
+            .unwrap();
+        assert_eq!(
+            latest_report_data(&fx.state, &id, "t1").unwrap(),
+            Some(json!({"count": 3}))
+        );
+
+        fx.history
+            .event_in(
+                "t1",
+                "agent_report",
+                &json!({"summary": "done", "data": [1, 2, 3]}),
+            )
+            .unwrap();
+        assert_eq!(
+            latest_report_data(&fx.state, &id, "t1").unwrap(),
+            Some(json!([1, 2, 3]))
+        );
     }
 }

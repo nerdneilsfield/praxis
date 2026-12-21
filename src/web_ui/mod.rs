@@ -68,6 +68,7 @@ pub struct AppState {
     pub allow_daemon_stop: bool,
     pub default_workspace: Option<String>,
     pub remote_host: Option<String>,
+    pub local_url: String,
 }
 
 /// Build the Axum router for the Web UI gateway (also used directly by integration tests).
@@ -134,12 +135,14 @@ pub async fn prepare(
     // Warm up daemon connection on startup (starts local daemon if needed).
     upstream.ensure_ready().await?;
 
+    let local_url = format!("http://127.0.0.1:{}", local_addr.port());
     let state = Arc::new(AppState {
         auth: Arc::new(auth_manager),
         upstream,
         allow_daemon_stop: args.allow_daemon_stop,
         default_workspace,
-        remote_host,
+        remote_host: remote_host.clone(),
+        local_url,
     });
 
     let router = build_router(state);
@@ -148,6 +151,7 @@ pub async fn prepare(
         generated_token,
         pair_code,
         no_auth: args.no_auth,
+        remote_host,
     };
     Ok((listener, router, info))
 }
@@ -157,6 +161,7 @@ pub struct PreparedInfo {
     pub generated_token: Option<String>,
     pub pair_code: Option<String>,
     pub no_auth: bool,
+    pub remote_host: Option<String>,
 }
 
 /// Run the `praxis web` server until interrupted by Ctrl+C / SIGTERM.
@@ -168,12 +173,9 @@ pub async fn run(
     let (listener, router, info) = prepare(&args, target, default_workspace).await?;
     let open_url = print_startup_banner(&args, &info);
 
-    #[cfg(feature = "local")]
     if args.open {
         let _ = webbrowser::open(&open_url);
     }
-    #[cfg(not(feature = "local"))]
-    let _ = open_url;
 
     axum::serve(
         listener,
@@ -240,8 +242,15 @@ fn print_startup_banner(args: &WebArgs, info: &PreparedInfo) -> String {
     let open_url = format!("{local_base}{pair_suffix}");
 
     let version_label = format!("v{}", env!("CARGO_PKG_VERSION"));
-    eprintln!("{} {}", s.bold("praxis web"), s.dim(&version_label));
+    #[cfg(feature = "local")]
+    let bin_label = "praxis web";
+    #[cfg(not(feature = "local"))]
+    let bin_label = "praxis-remote web";
+    eprintln!("{} {}", s.bold(bin_label), s.dim(&version_label));
     eprintln!("  {} {}", s.dim("local:"), s.accent(&local_base));
+    if let Some(host) = &info.remote_host {
+        eprintln!("  {} {}", s.dim("remote:"), s.accent(host));
+    }
 
     let mut share_url = open_url.clone();
     if !info.local_addr.ip().is_loopback() {

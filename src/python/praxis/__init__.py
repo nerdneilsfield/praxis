@@ -731,6 +731,11 @@ class goal:
         """
         return await _call("goal.done", summary=summary)
 
+    @staticmethod
+    async def block(reason, *, category=None):
+        """标记当前目标受外部条件阻塞并记录原因，/auto 模式下会停止后续自动推进。"""
+        return await _call("goal.block", reason=reason, category=category)
+
 
 class context:
     """当前会话的工作视图。"""
@@ -1052,11 +1057,27 @@ class Report:
     validation: str | None = None
     blockers: str | None = None
     files: list[str] | None = None
+    data: object = None
 
 
-async def submit_report(summary, *, validation=None, blockers=None):
-    """将本回合的结论、实际验证和阻塞存入历史，不另发消息。"""
-    await _call("report.submit", summary=summary, validation=validation, blockers=blockers)
+async def submit_report(summary, *, validation=None, blockers=None, data=None):
+    """将本回合的结论、实际验证、阻塞和可选结构化数据存入历史，不另发消息。"""
+    await _call(
+        "report.submit",
+        summary=summary,
+        validation=validation,
+        blockers=blockers,
+        data=data,
+    )
+
+
+class report:
+    """结构化回合报告提交入口。"""
+
+    @staticmethod
+    async def submit(summary, *, validation=None, blockers=None, data=None):
+        """同 submit_report：将结论、验证、阻塞和可选结构化 data 写入 agent_report。"""
+        await submit_report(summary, validation=validation, blockers=blockers, data=data)
 
 
 @dataclass
@@ -1193,6 +1214,8 @@ class Session:
                     report.summary = data["summary"]
                     report.validation = data.get("validation")
                     report.blockers = data.get("blockers")
+                    if "data" in data:
+                        report.data = data.get("data")
                 elif event.kind == "workspace_changed":
                     report.files = [item["path"] for item in data["files"]]
                 elif event.kind == "turn_finished" and not report.summary:
@@ -1293,8 +1316,9 @@ class Session:
         return answer if isinstance(answer, str) else ""
 
     async def send(self, text, *, how="queue", notify="auto"):
-        """向该会话发消息。how 是 queue、steer 或 redirect，返回 seq。
+        """向该会话发消息。how 是 queue、steer、redirect 或 inject，返回 seq。
 
+        inject 在会话忙碌时等价于 steer，空闲时仅持久化待注入上下文而不唤醒会话。
         auto 只提醒未读结果。True 始终回传全文，False 不通知。
         """
         result = await _call(
@@ -1307,7 +1331,7 @@ class Session:
         return result["seq"]
 
     async def send_message(self, text, *, how="queue", notify="auto", turn_id=None):
-        """发送并返回 Delivery。steer 和 redirect 可指定仍在运行的 turn_id。"""
+        """发送并返回 Delivery。how 是 queue、steer、redirect 或 inject；steer 和 redirect 可指定仍在运行的 turn_id。"""
         row = await _call(
             "session.send", session=self._wire_id, text=text, how=how,
             notify=_notify(notify), turn_id=turn_id, tracked=True,
@@ -1334,9 +1358,10 @@ class Session:
             writer.close()
             await writer.wait_closed()
 
-    async def watch(self, *, on, wake=False, once=False, source_id=None, prompt=None):
+    async def watch(self, *, on, wake=False, once=False, source_id=None, prompt=None, inject=False):
         """在该会话上设置订阅，返回 watch id。
 
+        wake=False 且 inject=True 时，触发后向当前会话写入待注入上下文而不唤醒新回合。
         仅包含 turn_finished/turn_failed/decision_opened 且未传 source_id/prompt 时，
         沿用旧语义替换同一对会话的旧回调；含 job_exited/agent_report/result_published
         或指定 source_id/prompt 时创建独立订阅，不覆盖其他意图。
@@ -1349,6 +1374,7 @@ class Session:
             once=once,
             source_id=source_id,
             prompt=prompt,
+            inject=True if inject else None,
         )
         return result["watch_id"]
 
@@ -1377,12 +1403,18 @@ class Session:
 class Agent(Session):
     """一个子会话。比 Session 多一个 wait。"""
 
+    def __init__(self, id, name=None, *, wire_id=None, _self=False):
+        super().__init__(id, name=name, wire_id=wire_id, _self=_self)
+        self.data = None
+
     async def wait(self, *, timeout=None):
-        """等待本次回合结束并返回答复文本。失败或取消时抛出对应异常。"""
+        """等待本次回合结束并返回答复文本（同时将可选结构化字段更新到 self.data）。失败或取消时抛出对应异常。"""
         finished = await _wait_result([self._wire_id], timeout=timeout)
         if not finished:
             raise PraxisError("宿主没有返回响应")
-        return _finished_text(finished[0])
+        row = finished[0]
+        self.data = row.get("data")
+        return _finished_text(row)
 
 
 async def reply(question_id, text):
@@ -1647,7 +1679,7 @@ async def spawn(
 
 
 async def wait(agents, *, any=False, timeout=None):
-    """等待这些子会话的当前回合结束，返回已经结束的 Agent。
+    """等待这些子会话的当前回合结束，返回已经结束的 Agent（含可选 .data）。
 
     any 为真时任一结束即返回。timeout 以秒计，时间到了抛出 TimeoutError。
     结束状态是 failed 或 cancelled 时抛出 AgentFailed 或 Cancelled。
@@ -1659,7 +1691,9 @@ async def wait(agents, *, any=False, timeout=None):
     done = []
     for row in finished:
         _finished_text(row)
-        done.append(by_id.get(row["session_id"]) or Agent(row["session_id"]))
+        agent = by_id.get(row["session_id"]) or Agent(row["session_id"])
+        agent.data = row.get("data")
+        done.append(agent)
     return done
 
 
@@ -1770,6 +1804,7 @@ class PublishedResult:
     text: str
     artifacts: list
     created_at: int
+    data: object = None
 
 
 @dataclass
@@ -1848,8 +1883,8 @@ class artifacts:
         return _take(Artifact, await _call("artifacts.get", ref=ref, session=session))
 
 
-async def publish(title, *, text="", files=()):
-    """发布结果并归档附件。files 支持 Artifact、路径、bytes 或 (source, name)。"""
+async def publish(title, *, text="", files=(), data=None):
+    """发布结果并归档附件。files 支持 Artifact、路径、bytes 或 (source, name)，data 为可选结构化 JSON。"""
     entries = []
     for item in files:
         if isinstance(item, Artifact):
@@ -1858,7 +1893,7 @@ async def publish(title, *, text="", files=()):
             entries.append(_artifact_payload(item[0], name=item[1]))
         else:
             entries.append(_artifact_payload(item))
-    row = await _call("publish", title=title, text=text, files=entries)
+    row = await _call("publish", title=title, text=text, files=entries, data=data)
     return PublishedResult(
         id=row["id"],
         session_id=row["session_id"],
@@ -1867,6 +1902,7 @@ async def publish(title, *, text="", files=()):
         text=row["text"],
         artifacts=[_take(Artifact, a) for a in row.get("artifacts") or []],
         created_at=row["created_at"],
+        data=row.get("data"),
     )
 
 

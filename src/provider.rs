@@ -1,5 +1,7 @@
 pub mod chat;
 pub(crate) mod cooldown;
+#[cfg(feature = "local")]
+pub mod quota;
 use crate::{Result, config::RuntimeModel};
 use serde_json::Value;
 use url::Url;

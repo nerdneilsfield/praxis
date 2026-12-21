@@ -2292,6 +2292,7 @@ fn at_mention_completes_files_and_history_sessions() {
         depth: 0,
         unattended: 0,
         limited: false,
+        blocked: None,
     };
     app.set_mention_sessions(&[
         summary("s1", Some("current"), "current session"),
@@ -4168,6 +4169,7 @@ fn compact_bar_stays_within_two_lines_and_status_overview_renders_sections() {
             "pinned": [],
         })),
         mcp: Some(json!({"servers": [{"name": "magpie", "transport": "stdio", "enabled": true}]})),
+        quotas: vec![],
     };
     app.capabilities = overview.show.as_ref().unwrap()["capabilities"].clone();
     app.key(key(KeyCode::F(1)));
@@ -12012,4 +12014,74 @@ fn app_summary_reasoning() -> App {
     a.cells
         .push(Cell::Reasoning("deep thought\ndetail line".into()));
     a
+}
+
+#[test]
+fn body_selection_auto_closes_on_typing_or_drag_copy_so_enter_submits() {
+    let mut a = four_level_app();
+    let _ = timeline_text(&mut a, 80, 30);
+
+    a.key(ctrl('x'));
+    a.key(key(KeyCode::Char('v')));
+    assert!(a.body.is_some());
+    a.key(key(KeyCode::Enter));
+    assert!(a.body.is_some());
+
+    // Typing any character leaves body selection so the next Enter submits instead of toggling.
+    a.key(key(KeyCode::Char('h')));
+    a.key(key(KeyCode::Char('i')));
+    assert_eq!(a.body, None);
+    let effects = a.key(key(KeyCode::Enter));
+    assert!(matches!(
+        effects.as_slice(),
+        [(_, Effect::Turn { op: crate::TurnOp::Message(text), .. })] if text == "hi"
+    ));
+}
+
+#[test]
+fn compact_turn_shows_compacting_status_label() {
+    let mut app = app();
+    app.busy = true;
+    app.turn_id = Some("compact-1".into());
+    let rows = drawn(&mut app, 100, 30);
+    let screen = rows
+        .iter()
+        .map(|r| r.concat().replace(' ', ""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(screen.contains("整理上下文中·可输入排队"), "{screen}");
+}
+
+#[test]
+fn goal_blocked_event_sets_and_clears_tab_blocked_state() {
+    let mut app = app();
+    app.apply(event(
+        1,
+        "t1",
+        "goal_blocked",
+        json!({"reason": "等待 API Key", "category": "auth"}),
+    ));
+    let info = app.blocked.as_ref().expect("blocked state should be set");
+    assert_eq!(info.reason, "等待 API Key");
+    assert_eq!(info.category.as_deref(), Some("auth"));
+
+    // User message without `from` clears blocked state.
+    app.apply(event(
+        2,
+        "t2",
+        "user_message",
+        json!({"content": "已配置好"}),
+    ));
+    assert!(app.blocked.is_none());
+
+    // `goal_done` also clears blocked state.
+    app.apply(event(
+        3,
+        "t3",
+        "goal_blocked",
+        json!({"reason": "需要确认"}),
+    ));
+    assert!(app.blocked.is_some());
+    app.apply(event(4, "t3", "goal_done", json!({})));
+    assert!(app.blocked.is_none());
 }

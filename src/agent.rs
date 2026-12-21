@@ -50,7 +50,7 @@ pub(crate) struct InboxMessage {
     pub from_name: Option<String>,
     /// Depth recorded on the message. A turn this message starts uses it.
     pub depth: u32,
-    /// `queue`, `steer` or `redirect`.
+    /// `queue`, `steer`, `redirect` or `inject`.
     pub how: String,
     /// A todo edit carried in the steer queue.
     pub todo: Option<Vec<TodoItem>>,
@@ -484,6 +484,12 @@ fn serialize_context<S: serde::Serializer>(
     serde::Serialize::serialize(&Value::Object(obj), serializer)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClientSurface {
+    pub kind: String,
+    pub url: Option<String>,
+}
+
 struct MeasuredInput {
     model_key: String,
     epoch: i64,
@@ -544,6 +550,10 @@ pub struct Session {
     image_cache: Mutex<VecDeque<(String, String)>>,
     /// Last reliable provider-reported input token count for the active model and epoch.
     measured: Option<MeasuredInput>,
+    /// Transient client surface metadata (for example Web UI URL) for the current turn.
+    client_surface: Option<ClientSurface>,
+    /// Pending `how = "inject"` messages to deliver before the next main user message.
+    pending_injects: Vec<InboxMessage>,
 }
 
 enum PlannedCall {
@@ -688,11 +698,43 @@ impl Session {
             stored_config_cache: None,
             image_cache: Mutex::new(VecDeque::new()),
             measured: None,
+            client_surface: None,
+            pending_injects: Vec::new(),
         })
     }
 
     pub(crate) fn set_hosted(&mut self) {
         self.hosted = true;
+    }
+
+    pub(crate) fn set_client_surface(&mut self, surface: Option<ClientSurface>) {
+        self.client_surface = surface;
+    }
+
+    pub(crate) fn set_pending_injects(&mut self, injects: Vec<InboxMessage>) {
+        self.pending_injects = injects;
+    }
+
+    fn web_url(&self) -> Option<&str> {
+        self.client_surface
+            .as_ref()
+            .filter(|s| s.kind == "web")
+            .and_then(|s| s.url.as_deref())
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+    }
+
+    fn client_surface_note(&self) -> Option<String> {
+        let surface = self.client_surface.as_ref()?;
+        if surface.kind != "web" {
+            return None;
+        }
+        Some(match self.web_url() {
+            Some(url) => format!(
+                "Client surface: Praxis Web UI at {url}. Verify UI changes against this running server rather than starting a separate dev server unless asked."
+            ),
+            None => "Client surface: remote Praxis Web UI (running on the user's local machine; its localhost URL is not reachable from this host).".to_owned(),
+        })
     }
 
     /// Start a session with a snapshot of the entry files as they are now.
@@ -1542,6 +1584,39 @@ impl Session {
         Ok(true)
     }
 
+    /// Fold unfolded `function_call_output` items from earlier turns, or from
+    /// earlier steps within the current turn strictly before its latest model
+    /// output, so the model still sees the tool outputs it has not read yet.
+    fn fold_older_unfolded_outputs(&mut self, input: &[PromptItem]) -> Result<bool> {
+        let folded = self.folded_through()?;
+        let current_turn = self.history.turn_id();
+        let latest_model_seq = input
+            .iter()
+            .filter(|item| {
+                item.turn == current_turn
+                    && (item.value["type"] == "function_call"
+                        || item.value["type"] == "reasoning"
+                        || (item.value["type"] == "message" && item.value["role"] == "assistant"))
+            })
+            .map(|item| item.seq)
+            .max();
+        let Some(max_seq) = input
+            .iter()
+            .filter(|item| {
+                item.seq > folded
+                    && item.value["type"] == "function_call_output"
+                    && (item.turn != current_turn
+                        || latest_model_seq.is_some_and(|model_seq| item.seq < model_seq))
+            })
+            .map(|item| item.seq)
+            .max()
+        else {
+            return Ok(false);
+        };
+        self.set_fold(max_seq, true)?;
+        Ok(true)
+    }
+
     pub fn fold(&mut self, through: Option<i64>) -> Result<String> {
         self.set_fold(through.unwrap_or(self.history.last_seq()), false)?;
         self.context_report()
@@ -2145,7 +2220,7 @@ impl Session {
     }
 
     /// The view sent with a model request: the working view plus the plan
-    /// rules in plan mode.
+    /// rules in plan mode and any transient client surface note.
     fn request_view<'a>(
         &self,
         input: &'a [PromptItem],
@@ -2154,6 +2229,13 @@ impl Session {
         if self.history.mode()? == Mode::Plan {
             view.to_mut().push(note_item(
                 mode::PLAN_RULES,
+                self.history.last_seq(),
+                self.history.turn_id(),
+            ));
+        }
+        if let Some(note) = self.client_surface_note() {
+            view.to_mut().push(note_item(
+                note,
                 self.history.last_seq(),
                 self.history.turn_id(),
             ));
@@ -2330,6 +2412,10 @@ impl Session {
         self.cancellation.check()?;
         let mut input = self.restore()?;
         self.cancellation.check()?;
+        let pending_injects = std::mem::take(&mut self.pending_injects);
+        if !pending_injects.is_empty() {
+            self.append_steers(&mut input, pending_injects)?;
+        }
         let mut user = json!({"role": "user", "content": prompt});
         if !images.is_empty() {
             user["images"] = json!(images);
@@ -2532,27 +2618,41 @@ impl Session {
                 let last_estimate = context_budget::estimate(instructions, tools, &view);
                 (view, last_estimate)
             } else {
-                let view = self.request_view(input)?;
-                let last_estimate = context_budget::estimate(instructions, tools, &view);
+                let mut view = self.request_view(input)?;
+                let mut last_estimate = context_budget::estimate(instructions, tools, &view);
+                let (_, budget_input, _) = self.input_for_budget(last_estimate)?;
+                let mut effective_estimate = budget_input.max(last_estimate);
                 if auto_compact
                     && let Some(at) = threshold
-                    && last_estimate >= at
+                    && effective_estimate >= at
                 {
                     drop(view);
-                    self.compact_or_fold_on_overflow(
-                        model,
-                        input,
-                        None,
-                        &mut auto_compact,
-                        true,
-                        CompactReason::Threshold,
-                    )?;
-                    let view = self.request_view(input)?;
-                    let last_estimate = context_budget::estimate(instructions, tools, &view);
-                    (view, last_estimate)
-                } else {
-                    (view, last_estimate)
+                    let mut folded_view = None;
+                    if self.fold_older_unfolded_outputs(input)? {
+                        let next_view = self.request_view(input)?;
+                        last_estimate = context_budget::estimate(instructions, tools, &next_view);
+                        let (_, next_budget_input, _) = self.input_for_budget(last_estimate)?;
+                        effective_estimate = next_budget_input.max(last_estimate);
+                        if effective_estimate < at {
+                            folded_view = Some(next_view);
+                        }
+                    }
+                    if let Some(next_view) = folded_view {
+                        view = next_view;
+                    } else {
+                        self.compact_or_fold_on_overflow(
+                            model,
+                            input,
+                            None,
+                            &mut auto_compact,
+                            true,
+                            CompactReason::Threshold,
+                        )?;
+                        view = self.request_view(input)?;
+                        last_estimate = context_budget::estimate(instructions, tools, &view);
+                    }
                 }
+                (view, last_estimate)
             };
             let send_epoch = self.context_epoch()?;
             let (_measured_input, budget_input, budget_estimated) =
@@ -3006,6 +3106,7 @@ impl Session {
         let started = Instant::now();
         let hosted = self.hosted;
         let agents = Arc::clone(&self.local);
+        let web_url = self.web_url().map(str::to_owned);
         let result = match refusal {
             Some(error) => Ok(json!({ "error": error })),
             None => self.kernels.lock().unwrap().execute(
@@ -3020,6 +3121,7 @@ impl Session {
                 self.ask.as_ref(),
                 &self.catalog,
                 self.confirm.as_ref(),
+                web_url.as_deref(),
             ),
         };
         let reverted = self.history.take_reverted();
@@ -3176,6 +3278,7 @@ impl Session {
                     context_status: json!({}),
                     operations: Vec::new(),
                 };
+                let web_url = self.web_url().map(str::to_owned);
                 let kernels = self
                     .hook_kernels
                     .get_or_insert_with(runtime::Kernels::default);
@@ -3191,6 +3294,7 @@ impl Session {
                     self.ask.as_ref(),
                     &self.catalog,
                     self.confirm.as_ref(),
+                    web_url.as_deref(),
                 ) {
                     Ok(output) => {
                         let timed_out = output["timedOut"] == true;
@@ -4189,6 +4293,8 @@ impl LocalAgents {
         let turn = history::latest_turn(state, id)?.unwrap_or_else(|| "inbox".into());
         let (kind, turn_id, deliver) = match how {
             "queue" => ("inbox_queued", "inbox", false),
+            "inject" if running => ("inbox_queued", turn.as_str(), true),
+            "inject" => ("inbox_queued", "inbox", false),
             "steer" if running => ("inbox_steered", turn.as_str(), true),
             "steer" => ("inbox_steered", "inbox", false),
             "redirect" if running => ("inbox_redirected", turn.as_str(), true),
@@ -4196,12 +4302,15 @@ impl LocalAgents {
             _ => {
                 return Err(crate::host::failure(
                     "invalid",
-                    "how must be queue, steer or redirect",
+                    "how must be queue, steer, redirect or inject",
                 ));
             }
         };
         let mut payload = json!({"text": text, "from": from});
-        if how != "queue" {
+        if how == "inject" {
+            payload["how"] = json!("inject");
+        }
+        if how != "queue" && how != "inject" {
             payload["target_turn"] = json!(turn_id);
         }
         let event = history::publish(state, id, turn_id, kind, &payload, |_| {})?;
@@ -4221,7 +4330,7 @@ impl LocalAgents {
         let mut inbox = run.inbox.lock().unwrap();
         match how {
             "queue" => inbox.queue.push_back(message),
-            "steer" if deliver && inbox.open => inbox.steers.push_back(message),
+            "steer" | "inject" if deliver && inbox.open => inbox.steers.push_back(message),
             "redirect" if deliver => {
                 inbox.redirect = Some(message);
                 inbox.open = false;
@@ -5173,5 +5282,230 @@ mod tests {
             done("after tool"),
         ]));
         assert_eq!(session.turn(&mut model, "go2").unwrap(), "after tool");
+    }
+
+    #[test]
+    fn auto_compact_folds_older_tool_outputs_before_calling_summary_model() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = session(root.path());
+        session.fixed.model.context_window = 6_000;
+        session.fixed.model.reserve_output_tokens = 1_000;
+        session.fixed.context.auto_compact = 0.25;
+        session.history.update_config(&session.fixed).unwrap();
+
+        // Turn 1 produces a large older tool output (~3000 tokens) from a short command.
+        let cmd = "python3 -c 'print(\"x\" * 12000)'";
+        let mut turn1 = script([vec![call("c1", cmd)], vec![text("turn1 done")]]);
+        assert_eq!(session.turn(&mut turn1, "step1").unwrap(), "turn1 done");
+        assert_eq!(turn1.requests.len(), 2);
+
+        // Turn 2 exceeds threshold (4500) unless turn1's tool output is folded first.
+        // With folding, it drops well below 4500 so no summary model call is made.
+        let mut turn2 = script([vec![text("turn2 done")]]);
+        assert_eq!(
+            session.turn(&mut turn2, &"y".repeat(4_000)).unwrap(),
+            "turn2 done"
+        );
+        assert_eq!(turn2.requests.len(), 1);
+        let events = session.history.events(0, 100).unwrap();
+        assert!(events.iter().any(|e| e.kind == "context_fold"));
+        assert!(!events.iter().any(|e| e.kind == "context_compact"));
+    }
+
+    #[test]
+    fn auto_compact_calls_summary_model_when_older_fold_is_insufficient() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = session(root.path());
+        session.fixed.model.context_window = 6_000;
+        session.fixed.model.reserve_output_tokens = 1_000;
+        session.fixed.context.auto_compact = 0.25;
+        session.history.update_config(&session.fixed).unwrap();
+
+        let mut turn1 = script([
+            vec![call("c1", "echo small")],
+            vec![text(&"a".repeat(16_000))],
+        ]);
+        assert!(session.turn(&mut turn1, "step1").is_ok());
+
+        // Folding turn1's small output is not enough because turn1's assistant text
+        // already exceeds threshold; summary model must be called first, then turn2.
+        let mut turn2 = script([vec![text("handoff summary")], vec![text("turn2 done")]]);
+        assert_eq!(session.turn(&mut turn2, "step2").unwrap(), "turn2 done");
+        assert_eq!(turn2.requests.len(), 2);
+        let events = session.history.events(0, 100).unwrap();
+        assert!(events.iter().any(|e| e.kind == "context_fold"));
+        assert!(events.iter().any(|e| e.kind == "context_compact"));
+    }
+
+    #[test]
+    fn fold_older_unfolded_outputs_keeps_latest_current_turn_output() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = session(root.path());
+        session.history.begin_turn().unwrap();
+        let turn = session.history.turn_id().to_owned();
+        // Advance history.last_seq() so set_fold's clamp(0, last_seq) does not zero out seq 3.
+        for _ in 0..5 {
+            session.history.event("turn_started", &json!({})).unwrap();
+        }
+
+        let input_single_step = vec![
+            PromptItem::event(json!({"role": "user", "content": "go"}), 1, turn.clone()),
+            PromptItem::event(
+                json!({"type": "function_call", "call_id": "c1", "name": "shell", "arguments": "{}"}),
+                2,
+                turn.clone(),
+            ),
+            PromptItem::event(
+                json!({"type": "function_call_output", "call_id": "c1", "output": "fresh"}),
+                3,
+                turn.clone(),
+            ),
+        ];
+        assert!(
+            !session
+                .fold_older_unfolded_outputs(&input_single_step)
+                .unwrap()
+        );
+        assert_eq!(session.folded_through().unwrap(), 0);
+
+        let mut input_two_steps = input_single_step;
+        input_two_steps.push(PromptItem::event(
+            json!({"type": "function_call", "call_id": "c2", "name": "shell", "arguments": "{}"}),
+            4,
+            turn.clone(),
+        ));
+        input_two_steps.push(PromptItem::event(
+            json!({"type": "function_call_output", "call_id": "c2", "output": "newest"}),
+            5,
+            turn,
+        ));
+        assert!(
+            session
+                .fold_older_unfolded_outputs(&input_two_steps)
+                .unwrap()
+        );
+        assert_eq!(session.folded_through().unwrap(), 3);
+    }
+
+    #[test]
+    fn client_surface_note_distinguishes_local_web_remote_web_and_tui() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = session(root.path());
+
+        session.set_client_surface(Some(ClientSurface {
+            kind: "web".into(),
+            url: Some("http://127.0.0.1:4123".into()),
+        }));
+        let mut m1 = script([vec![text("ok1")]]);
+        session.turn(&mut m1, "hello1").unwrap();
+        let last1 = m1.requests[0]["input"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(last1.contains("http://127.0.0.1:4123"), "{last1}");
+
+        session.set_client_surface(Some(ClientSurface {
+            kind: "web".into(),
+            url: None,
+        }));
+        let mut m2 = script([vec![text("ok2")]]);
+        session.turn(&mut m2, "hello2").unwrap();
+        let last2 = m2.requests[0]["input"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(last2.contains("remote Praxis Web UI"), "{last2}");
+        assert!(!last2.contains("127.0.0.1"), "{last2}");
+
+        // Clearing client_surface removes the transient note on TUI turns without polluting history.
+        session.set_client_surface(None);
+        let mut m3 = script([vec![text("ok3")]]);
+        session.turn(&mut m3, "hello3").unwrap();
+        let req3 = serde_json::to_string(&m3.requests[0]["input"]).unwrap();
+        assert!(!req3.contains("Client surface:"), "{req3}");
+    }
+
+    #[test]
+    fn pending_injects_are_delivered_before_main_user_message() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = session(root.path());
+        session.set_pending_injects(vec![InboxMessage {
+            seq: 42,
+            text: "remember constraint X".into(),
+            images: Vec::new(),
+            origin: None,
+            from: Some("watcher-1".into()),
+            from_name: Some("watcher".into()),
+            depth: 1,
+            how: "inject".into(),
+            todo: None,
+            mode: None,
+            sandbox: None,
+        }]);
+        let mut model = script([vec![text("ack")]]);
+        assert_eq!(session.turn(&mut model, "do work").unwrap(), "ack");
+        assert_eq!(
+            shape(&model.requests[0]),
+            ["user remember constraint X", "user do work"]
+        );
+        let events = session.history.events(0, 100).unwrap();
+        let injected_ev = events
+            .iter()
+            .find(|e| e.kind == "user_message" && e.payload["source_seq"] == 42)
+            .unwrap();
+        assert_eq!(injected_ev.payload["from"], "watcher-1");
+        assert_eq!(injected_ev.payload["from_name"], "watcher");
+        assert_eq!(injected_ev.payload["depth"], 1);
+    }
+
+    #[test]
+    fn session_injects_and_clears_praxis_web_url_across_turns() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = session(root.path());
+        let py_call = |id: &str, code: &str| {
+            json!({"type": "function_call", "name": "python", "call_id": id,
+                "arguments": json!({"code": code}).to_string()})
+        };
+
+        session.set_client_surface(Some(ClientSurface {
+            kind: "web".into(),
+            url: Some("http://127.0.0.1:4321".into()),
+        }));
+        let mut m1 = script([
+            vec![
+                call("b1", "printf '%s' \"${PRAXIS_WEB_URL:-NONE}\" > bash1"),
+                py_call(
+                    "p1",
+                    "import os\nopen('py1', 'w').write(os.environ.get('PRAXIS_WEB_URL', 'NONE'))",
+                ),
+            ],
+            vec![text("done1")],
+        ]);
+        assert_eq!(session.turn(&mut m1, "t1").unwrap(), "done1");
+
+        session.set_client_surface(None);
+        let mut m2 = script([
+            vec![
+                call("b2", "printf '%s' \"${PRAXIS_WEB_URL:-NONE}\" > bash2"),
+                py_call(
+                    "p2",
+                    "import os\nopen('py2', 'w').write(os.environ.get('PRAXIS_WEB_URL', 'NONE'))",
+                ),
+            ],
+            vec![text("done2")],
+        ]);
+        assert_eq!(session.turn(&mut m2, "t2").unwrap(), "done2");
+
+        let work = root.path().join("work");
+        assert_eq!(
+            std::fs::read_to_string(work.join("bash1")).unwrap(),
+            "http://127.0.0.1:4321"
+        );
+        assert_eq!(
+            std::fs::read_to_string(work.join("py1")).unwrap(),
+            "http://127.0.0.1:4321"
+        );
+        assert_eq!(std::fs::read_to_string(work.join("bash2")).unwrap(), "NONE");
+        assert_eq!(std::fs::read_to_string(work.join("py2")).unwrap(), "NONE");
     }
 }

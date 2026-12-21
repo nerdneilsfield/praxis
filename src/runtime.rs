@@ -242,9 +242,15 @@ while IFS=' ' read -r _prx_status PRAXIS_HOST PRAXIS_CALL_TOKEN <&3; do
     export PRAXIS_HOST PRAXIS_CALL_TOKEN
     # The program and the log are under the name of the status directory.
     _prx_dir="$PRAXIS_EXEC_DIR/${_prx_status##*/}"
+    if [ -f "$_prx_dir/web_url" ]; then
+        IFS= read -r PRAXIS_WEB_URL <"$_prx_dir/web_url"
+        export PRAXIS_WEB_URL
+    else
+        unset PRAXIS_WEB_URL
+    fi
     . "$_prx_dir/input" 3<&- >|"$_prx_dir/log" 2>&1
     _prx_rc=$?
-    unset PRAXIS_HOST PRAXIS_CALL_TOKEN
+    unset PRAXIS_HOST PRAXIS_CALL_TOKEN PRAXIS_WEB_URL
     builtin printf '%s\n%s\n' "$_prx_rc" "$PWD" >"$_prx_status/status"
 done
 "#;
@@ -266,6 +272,16 @@ for line in control:
     report, host, token = line.split()
     root = os.path.join(os.environ["PRAXIS_EXEC_DIR"], os.path.basename(report))
     os.environ.update(PRAXIS_HOST=host, PRAXIS_CALL_TOKEN=token)
+    _web_url_path = os.path.join(root, "web_url")
+    if os.path.isfile(_web_url_path):
+        with open(_web_url_path) as _wf:
+            _web_url = _wf.read().strip()
+        if _web_url:
+            os.environ["PRAXIS_WEB_URL"] = _web_url
+        else:
+            os.environ.pop("PRAXIS_WEB_URL", None)
+    else:
+        os.environ.pop("PRAXIS_WEB_URL", None)
     with open(root+"/log", "wb") as log:
         os.dup2(log.fileno(), 1)
         os.dup2(log.fileno(), 2)
@@ -294,6 +310,7 @@ for line in control:
         os.dup2(null, 2)
         os.environ.pop("PRAXIS_HOST", None)
         os.environ.pop("PRAXIS_CALL_TOKEN", None)
+        os.environ.pop("PRAXIS_WEB_URL", None)
     with open(report+"/status","w") as f:
         print(status, os.getcwd(), sep=chr(10), file=f)
 "#;
@@ -386,6 +403,7 @@ impl Kernel {
             });
         }
         options.filter_env(&mut command, env_references);
+        command.env_remove("PRAXIS_WEB_URL");
         if python {
             command.env("PRAXIS_PYTHON", install_praxis(history)?);
             command.env("PRAXIS_SELF", &history.session);
@@ -477,6 +495,7 @@ impl Kernels {
         ask: Option<&Ask>,
         catalog: &ModelCatalog,
         confirm: Option<&Confirm>,
+        web_url: Option<&str>,
     ) -> Result<Value> {
         let options = &config.execution;
         let env_references = &config.env_references()[..];
@@ -493,6 +512,9 @@ impl Kernels {
         let token = format!("{:032x}", rand::random::<u128>());
         let (output_id, path, ()) = history.archive("log", |_| Ok(()))?;
         std::fs::write(files.program.join("input"), &program.command)?;
+        if let Some(url) = web_url.map(str::trim).filter(|u| !u.is_empty()) {
+            std::fs::write(files.program.join("web_url"), url)?;
+        }
         std::os::unix::fs::symlink(path.canonicalize()?, files.program.join("log"))?;
         // Interpreters keep the options they started with, so new options
         // replace them, and the program learns its state is gone.
@@ -1394,10 +1416,45 @@ impl Kernels {
                                             }
                                         }
                                     }
-                                    Request::SubmitReport { summary, validation, blockers } => {
-                                        history.event("agent_report", &json!({
-                                            "summary": summary, "validation": validation, "blockers": blockers,
-                                        }))?;
+                                    Request::GoalBlock { reason, category } => {
+                                        let reason = reason.trim().to_owned();
+                                        if reason.is_empty() {
+                                            return Err(host::failure(
+                                                "invalid",
+                                                "goal.block needs a reason",
+                                            ));
+                                        }
+                                        let category = category
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(str::to_owned);
+                                        let payload = json!({
+                                            "reason": reason,
+                                            "category": category,
+                                        });
+                                        history.event("goal_blocked", &payload)?;
+                                        json!({
+                                            "blocked": true,
+                                            "reason": reason,
+                                            "category": category,
+                                        })
+                                    }
+                                    Request::SubmitReport {
+                                        summary,
+                                        validation,
+                                        blockers,
+                                        data,
+                                    } => {
+                                        let mut payload = json!({
+                                            "summary": summary,
+                                            "validation": validation,
+                                            "blockers": blockers,
+                                        });
+                                        if let Some(data) = data {
+                                            payload["data"] = data;
+                                        }
+                                        history.event("agent_report", &payload)?;
                                         Value::Null
                                     }
                                     Request::Progress {
@@ -1460,9 +1517,18 @@ impl Kernels {
                                             mime.as_deref(),
                                         )?)?
                                     }
-                                    Request::Publish { title, text, files } => {
-                                        publish_result(history, &title, text.as_deref(), files)?
-                                    }
+                                    Request::Publish {
+                                        title,
+                                        text,
+                                        files,
+                                        data,
+                                    } => publish_result(
+                                        history,
+                                        &title,
+                                        text.as_deref(),
+                                        files,
+                                        data,
+                                    )?,
                                     Request::UiTable {
                                         title,
                                         columns,
@@ -3729,6 +3795,7 @@ fn publish_result(
     title: &str,
     text: Option<&str>,
     files: Vec<host::PublishFileInput>,
+    data: Option<Value>,
 ) -> Result<Value> {
     let title = title.trim();
     if title.is_empty() {
@@ -3774,7 +3841,7 @@ fn publish_result(
             created_at,
         },
     )?;
-    let payload = json!({
+    let mut payload = json!({
         "id": id,
         "session_id": history.session,
         "turn_id": turn_id,
@@ -3783,6 +3850,9 @@ fn publish_result(
         "artifacts": artifacts,
         "created_at": created_at,
     });
+    if let Some(data) = data {
+        payload["data"] = data;
+    }
     history.event("result_published", &payload)?;
     Ok(payload)
 }
@@ -4268,6 +4338,7 @@ fn serve_session(
             once,
             source_id,
             prompt,
+            inject,
         } => {
             let result = daemon_call::<_, SessionWatchResult>(
                 &history.state,
@@ -4280,6 +4351,7 @@ fn serve_session(
                     once: Some(once),
                     source_id,
                     prompt,
+                    inject,
                 },
             )
             .map(|res| json!({"watch_id": res.watch_id}));
@@ -4698,28 +4770,25 @@ fn retain_for_owner(history: &History, text: &str, how: &str) -> Result<Value> {
     }
     let kind = match how {
         "steer" => "inbox_steered",
-        "queue" => "inbox_queued",
+        "queue" | "inject" => "inbox_queued",
         "redirect" => {
             return Err(host::failure("invalid", "not available without a daemon"));
         }
         _ => {
             return Err(host::failure(
                 "invalid",
-                "how must be queue, steer or redirect",
+                "how must be queue, steer, redirect or inject",
             ));
         }
     };
     let parent = history::identity(&history.state, &history.session)?
         .and_then(|(parent, _)| parent)
         .ok_or("this session has no owner")?;
-    let event = history::publish(
-        &history.state,
-        &parent,
-        "inbox",
-        kind,
-        &json!({"text": text, "target_turn": "inbox", "from": history.session}),
-        |_| {},
-    )?;
+    let mut payload = json!({"text": text, "target_turn": "inbox", "from": history.session});
+    if how == "inject" {
+        payload["how"] = json!("inject");
+    }
+    let event = history::publish(&history.state, &parent, "inbox", kind, &payload, |_| {})?;
     Ok(json!({"seq": event.seq}))
 }
 
@@ -5111,7 +5180,11 @@ fn stream_local_wait(
                 {
                     return;
                 }
-                finished.push(history::end_row(id, &event));
+                let mut row = history::end_row(id, &event);
+                if let Ok(Some(data)) = history::latest_report_data(state, id, &event.turn) {
+                    row["data"] = data;
+                }
+                finished.push(row);
             }
         }
         let ready = if any {
@@ -5541,5 +5614,79 @@ mod tests {
         assert!(got.starts_with("[truncated]\n"));
         assert!(got.ends_with("END"));
         assert!(got.len() < 5000);
+    }
+
+    #[test]
+    fn python_and_bash_kernels_inject_and_clear_praxis_web_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let exec_dir = dir.path().join("exec");
+        for (name, runner, flag, code_with_url, code_without_url) in [
+            (
+                "python",
+                "python3",
+                "-u",
+                "import os\nwith open('out1', 'w') as f: f.write(os.environ.get('PRAXIS_WEB_URL', 'NONE'))\n",
+                "import os\nwith open('out2', 'w') as f: f.write(os.environ.get('PRAXIS_WEB_URL', 'NONE'))\n",
+            ),
+            (
+                "bash",
+                "bash",
+                "-c",
+                "printf '%s' \"${PRAXIS_WEB_URL:-NONE}\" > out1\n",
+                "printf '%s' \"${PRAXIS_WEB_URL:-NONE}\" > out2\n",
+            ),
+        ] {
+            let work = dir.path().join(format!("work-{name}"));
+            let rep1 = dir.path().join(format!("r1-{name}"));
+            let rep2 = dir.path().join(format!("r2-{name}"));
+            let run1 = exec_dir.join(format!("r1-{name}"));
+            let run2 = exec_dir.join(format!("r2-{name}"));
+            for d in [&work, &exec_dir, &rep1, &rep2, &run1, &run2] {
+                std::fs::create_dir_all(d).unwrap();
+            }
+            std::fs::write(run1.join("input"), code_with_url).unwrap();
+            std::fs::write(run1.join("web_url"), "http://127.0.0.1:4123").unwrap();
+            std::fs::write(run2.join("input"), code_without_url).unwrap();
+
+            let script = if name == "python" {
+                super::PYTHON
+            } else {
+                super::BASH
+            };
+            let mut cmd = std::process::Command::new(runner);
+            if name == "python" {
+                cmd.args([flag, "-c", script]);
+            } else {
+                cmd.args(["-c", script]);
+            }
+            let mut child = cmd
+                .current_dir(&work)
+                .env(
+                    "PRAXIS_PYTHON",
+                    concat!(env!("CARGO_MANIFEST_DIR"), "/src/python"),
+                )
+                .env("PRAXIS_EXEC_DIR", &exec_dir)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            {
+                let mut stdin = child.stdin.take().unwrap();
+                writeln!(stdin, "{} h t", rep1.display()).unwrap();
+                writeln!(stdin, "{} h t", rep2.display()).unwrap();
+            }
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "{name} stderr: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                std::fs::read_to_string(work.join("out1")).unwrap(),
+                "http://127.0.0.1:4123"
+            );
+            assert_eq!(std::fs::read_to_string(work.join("out2")).unwrap(), "NONE");
+        }
     }
 }

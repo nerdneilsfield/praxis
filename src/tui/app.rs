@@ -18,7 +18,7 @@ use super::{
 };
 use crate::{
     history::{BoardSession, Event},
-    rpc::types::{SessionRunState, SessionSummary},
+    rpc::types::{GoalBlockInfo, SessionRunState, SessionSummary},
 };
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -217,6 +217,7 @@ pub struct App {
     /// titles when known.
     waiting: Vec<(String, Option<String>)>,
     live: HashMap<String, Live>,
+    blocked_sessions: HashMap<String, GoalBlockInfo>,
     children: HashMap<String, ChildSession>,
     pub board: Option<Board>,
     pub agents: Vec<BoardSession>,
@@ -312,6 +313,7 @@ impl App {
             next_id: 1,
             waiting: Vec::new(),
             live: HashMap::new(),
+            blocked_sessions: HashMap::new(),
             children: HashMap::new(),
             board: None,
             agents: Vec::new(),
@@ -2846,26 +2848,27 @@ impl App {
             }
             return Vec::new();
         }
-        if self.body.is_some()
-            && self.popups.is_empty()
-            && self.tabs[self.active].popups.is_empty()
-            && key.modifiers.is_empty()
+        if self.body.is_some() && self.popups.is_empty() && self.tabs[self.active].popups.is_empty()
         {
-            match key.code {
-                KeyCode::Esc => {
-                    self.body = None;
-                    return Vec::new();
+            if key.modifiers.is_empty() {
+                match key.code {
+                    KeyCode::Esc => {
+                        self.body = None;
+                        return Vec::new();
+                    }
+                    KeyCode::Up | KeyCode::Down => {
+                        self.step_body(key.code == KeyCode::Down);
+                        return Vec::new();
+                    }
+                    KeyCode::Enter => {
+                        self.toggle_body();
+                        return Vec::new();
+                    }
+                    _ => {}
                 }
-                KeyCode::Up | KeyCode::Down => {
-                    self.step_body(key.code == KeyCode::Down);
-                    return Vec::new();
-                }
-                KeyCode::Enter => {
-                    self.toggle_body();
-                    return Vec::new();
-                }
-                _ => {}
             }
+            // Any other action (typing, Ctrl+V, shortcuts) leaves body selection automatically.
+            self.body = None;
         }
         if self.board.is_some() {
             return self.board_key(key);
@@ -3673,6 +3676,7 @@ impl App {
             return Vec::new();
         };
         let Some(index) = tab.rendered.cell_at(row, &tab.cells) else {
+            self.body = None;
             return Vec::new();
         };
         enum ClickAction {
@@ -3698,9 +3702,12 @@ impl App {
                 self.body = Some(index);
             }
             Some(ClickAction::Sources(call_id)) => {
+                self.body = None;
                 tab.open_sources(Some(&call_id));
             }
-            None => {}
+            None => {
+                self.body = None;
+            }
         }
         Vec::new()
     }
@@ -3945,9 +3952,12 @@ impl App {
                         self.tabs[self.active].toggle_phase(&name);
                     }
                 } else if self.layout.help.contains(at) {
+                    self.body = None;
                     self.help();
                 } else if area.contains(at) {
                     self.drag = Some((at, at));
+                } else {
+                    self.body = None;
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
@@ -3970,6 +3980,7 @@ impl App {
                     }
                     self.drag = None;
                 } else {
+                    self.body = None;
                     self.hint = Some(format!("已复制 {} 个字符", text.chars().count()));
                     return vec![(self.tabs[self.active].id, Effect::Copy(text))];
                 }
@@ -4587,6 +4598,15 @@ impl App {
             });
         }
         for s in sessions {
+            match &s.blocked {
+                Some(info) => {
+                    self.blocked_sessions
+                        .insert(s.session_id.clone(), info.clone());
+                }
+                None => {
+                    self.blocked_sessions.remove(&s.session_id);
+                }
+            }
             self.note_name(&s.session_id, s.name.clone());
             if update_live && s.state == SessionRunState::Running {
                 let live = self.live.entry(s.session_id.clone()).or_insert(Live {
@@ -4788,6 +4808,9 @@ impl App {
         self.note_board(session, &event);
         match event.kind.as_str() {
             "user_message" => {
+                if event.payload["from"].as_str().is_none_or(str::is_empty) {
+                    self.blocked_sessions.remove(session);
+                }
                 if let Some(child) = self.children.get_mut(session)
                     && let Some(text) = event.payload["content"].as_str()
                 {
@@ -4826,6 +4849,21 @@ impl App {
                     child.cancelled = event.kind == "turn_cancelled";
                     child.ended_at = Some(crate::schedule::now_millis());
                 }
+            }
+            "goal_blocked" => {
+                let reason = event.payload["reason"]
+                    .as_str()
+                    .unwrap_or("blocked")
+                    .to_owned();
+                let category = event.payload["category"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                self.blocked_sessions
+                    .insert(session.to_owned(), GoalBlockInfo { reason, category });
+            }
+            "goal_set" | "goal_done" | "goal_cleared" => {
+                self.blocked_sessions.remove(session);
             }
             _ => {}
         }
@@ -4978,6 +5016,16 @@ impl App {
 
     pub fn live(&self, session: &str) -> Option<&Live> {
         self.live.get(session)
+    }
+
+    pub fn set_blocked(&mut self, blocked: Vec<(String, GoalBlockInfo)>) {
+        self.blocked_sessions = blocked.into_iter().collect();
+    }
+
+    pub fn blocked_info(&self, session: &str) -> Option<&GoalBlockInfo> {
+        self.blocked_sessions
+            .get(session)
+            .or_else(|| self.showing(session).and_then(|tab| tab.blocked.as_ref()))
     }
 
     pub fn visible_read(&mut self) -> Option<crate::rpc::types::MarkReadParams> {

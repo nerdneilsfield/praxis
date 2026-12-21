@@ -22,24 +22,25 @@ use crate::{
             AgentProfileInfo, AgentsProfilesParams, AgentsProfilesResult, ArtifactReadResult,
             ArtifactsReadParams, AuthStatusParams, AuthStatusResult, ConfigShowParams,
             ControlApplyParams, ControlApplyResult, DaemonStatusResult, DecisionAnswerParams,
-            DecisionAnswerResult, DoctorRunParams, HandoffResult, ImageInput, InboxDismissParams,
-            InboxDismissResult, InboxQueueParams, InboxQueueResult, InboxRedirectParams,
-            InboxRedirectResult, InboxSteerParams, InboxSteerResult, JobsGetParams, JobsListParams,
-            JobsListResult, JobsStopParams, ModelsListParams, ScheduleAddParams, ScheduleInfo,
-            ScheduleListParams, ScheduleListResult, ScheduleRemoveParams, ScheduleRunsParams,
-            ScheduleRunsResult, SessionBlobParams, SessionBlobResult, SessionBtwCancelParams,
-            SessionBtwNotification, SessionBtwParams, SessionCreateParams, SessionCreateResult,
-            SessionForkParams, SessionForkResult, SessionHandoffParams, SessionHandoffReadParams,
-            SessionHistoryAroundParams, SessionHistoryAroundResult, SessionHistoryPageParams,
-            SessionHistoryPageResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
-            SessionNameParams, SessionNameResult, SessionNotification, SessionRevertResult,
-            SessionRunState, SessionSummary, SessionWatchesParams, SessionWatchesResult,
-            SessionsListParams, SessionsListResult, TrustStatusKind, TurnCancelParams,
-            TurnCancelResult, TurnStartParams, TurnStartResult, WatchNotification,
-            WorkspaceCompleteParams, WorkspaceCompleteResult, WorkspaceConfigParams,
-            WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceFileReadParams,
-            WorkspaceFileReadResult, WorkspaceFileWriteParams, WorkspaceFileWriteResult,
-            WorkspaceGitResult, WorkspaceTrustParams, WorkspaceTrustResult,
+            DecisionAnswerResult, DoctorRunParams, GoalBlockInfo, HandoffResult, ImageInput,
+            InboxDismissParams, InboxDismissResult, InboxQueueParams, InboxQueueResult,
+            InboxRedirectParams, InboxRedirectResult, InboxSteerParams, InboxSteerResult,
+            JobsGetParams, JobsListParams, JobsListResult, JobsStopParams, ModelsListParams,
+            QuotaSnapshot, ScheduleAddParams, ScheduleInfo, ScheduleListParams, ScheduleListResult,
+            ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult, SessionBlobParams,
+            SessionBlobResult, SessionBtwCancelParams, SessionBtwNotification, SessionBtwParams,
+            SessionCreateParams, SessionCreateResult, SessionForkParams, SessionForkResult,
+            SessionHandoffParams, SessionHandoffReadParams, SessionHistoryAroundParams,
+            SessionHistoryAroundResult, SessionHistoryPageParams, SessionHistoryPageResult,
+            SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionNameParams,
+            SessionNameResult, SessionNotification, SessionRevertResult, SessionRunState,
+            SessionSummary, SessionWatchesParams, SessionWatchesResult, SessionsListParams,
+            SessionsListResult, TrustStatusKind, TurnCancelParams, TurnCancelResult,
+            TurnStartParams, TurnStartResult, WatchNotification, WorkspaceCompleteParams,
+            WorkspaceCompleteResult, WorkspaceConfigParams, WorkspaceDiffParams,
+            WorkspaceDiffResult, WorkspaceFileReadParams, WorkspaceFileReadResult,
+            WorkspaceFileWriteParams, WorkspaceFileWriteResult, WorkspaceGitResult,
+            WorkspaceTrustParams, WorkspaceTrustResult,
         },
     },
     schedule::format_local,
@@ -89,7 +90,11 @@ const SECOND: Duration = Duration::from_secs(1);
 /// How long the watch of the workspace waits before it tries the daemon again.
 const RETRY: Duration = Duration::from_millis(500);
 
-type BoardData = (Vec<history::BoardSession>, Vec<(String, Option<String>)>);
+type BoardData = (
+    Vec<history::BoardSession>,
+    Vec<(String, Option<String>)>,
+    Vec<(String, GoalBlockInfo)>,
+);
 
 type InboxWork = (u64, RpcTarget, Option<Arc<RpcClient>>, InboxAction, Reply);
 
@@ -99,6 +104,7 @@ pub(super) struct StatusOverview {
     pub usage: Option<Value>,
     pub context: Option<Value>,
     pub mcp: Option<Value>,
+    pub quotas: Vec<QuotaSnapshot>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1001,6 +1007,7 @@ impl Driver {
             Event::Key(key) => self.app.key(key),
             Event::Paste(text) => {
                 self.app.leader = false;
+                self.app.body = None;
                 if let Some(board) = &mut self.app.board {
                     if let Some((_, _, editor)) = &mut board.input {
                         editor.paste(&text);
@@ -1910,10 +1917,11 @@ impl Driver {
                 Vec::new()
             }
             Msg::BoardDone(result) => match result {
-                Ok((rows, busy)) => {
+                Ok((rows, busy, blocked)) => {
                     for row in &rows {
                         self.app.note_name(&row.id, row.name.clone());
                     }
+                    self.app.set_blocked(blocked);
                     self.app.board_data(rows, busy)
                 }
                 Err(error) => {
@@ -4660,6 +4668,17 @@ async fn fetch_status(
         )
         .await
         .ok();
+    let quotas = client
+        .request::<_, AuthStatusResult>(
+            "auth/status",
+            AuthStatusParams {
+                config: cfg_file.clone(),
+                origin: None,
+            },
+        )
+        .await
+        .map(|auth| auth.quotas)
+        .unwrap_or_default();
     let (show, usage, context) = match session {
         Some(id) => {
             let params = SessionIdParams {
@@ -4690,6 +4709,7 @@ async fn fetch_status(
         usage,
         context,
         mcp,
+        quotas,
     })
 }
 
@@ -4891,16 +4911,38 @@ async fn fetch_providers(
         )
         .await
         .map_err(|e| rpc_error(e).to_string())?;
+    let now_ms = crate::schedule::now_millis();
+    let append_quota = |row: &mut popup::PickerRow, provider: &str, account: Option<&str>| {
+        if let Some(q) = auth
+            .quotas
+            .iter()
+            .find(|q| q.provider == provider && q.account.as_deref() == account)
+        {
+            let summary = view::quota_summary(q, now_ms);
+            if !summary.is_empty() {
+                let cooled = q.cooled_until.is_some_and(|until| until > now_ms);
+                let style = if cooled {
+                    theme::fg(theme::palette().warn)
+                } else {
+                    theme::muted()
+                };
+                row.line
+                    .push_span(ratatui::text::Span::styled(format!("  {summary}"), style));
+            }
+        }
+    };
     let mut rows = Vec::new();
     for p in auth.providers {
         if p.accounts.is_empty() {
-            rows.push(popup::provider_row(
+            let mut row = popup::provider_row(
                 &format!("login:{}", p.id),
                 &p.label,
                 "",
                 false,
                 &format!("{} {}", p.id, p.label),
-            ));
+            );
+            append_quota(&mut row, &p.id, None);
+            rows.push(row);
         } else {
             for account in p.accounts {
                 let key = crate::auth::account_key(&p.id, account.name.as_deref())
@@ -4909,13 +4951,15 @@ async fn fetch_providers(
                 let method = if account.active { "active" } else { "saved" };
                 let label = format!("{} ({name})", p.label);
                 let search = format!("{} {label}", p.id);
-                rows.push(popup::provider_row(
+                let mut row = popup::provider_row(
                     &format!("use:{key}"),
                     &label,
                     method,
                     account.active,
                     &search,
-                ));
+                );
+                append_quota(&mut row, &p.id, account.name.as_deref());
+                rows.push(row);
             }
         }
     }
@@ -4992,7 +5036,7 @@ async fn fetch_board(
     target: &RpcTarget,
     existing: Option<Arc<RpcClient>>,
     cfg: &WorkerConfig,
-) -> std::result::Result<(Vec<history::BoardSession>, Vec<(String, Option<String>)>), String> {
+) -> std::result::Result<BoardData, String> {
     let client = rpc_connect(target, existing).await?;
     let listed: SessionsListResult = client
         .sessions_list(SessionsListParams {
@@ -5004,6 +5048,7 @@ async fn fetch_board(
         .await
         .map_err(|e| rpc_error(e).to_string())?;
     let mut busy = Vec::new();
+    let mut blocked = Vec::new();
     let mut rows: Vec<history::BoardSession> = listed
         .sessions
         .into_iter()
@@ -5011,11 +5056,14 @@ async fn fetch_board(
             if s.state == SessionRunState::Running {
                 busy.push((s.session_id.clone(), s.turn_id.clone()));
             }
+            if let Some(info) = &s.blocked {
+                blocked.push((s.session_id.clone(), info.clone()));
+            }
             history::BoardSession::from(&s)
         })
         .collect();
     rows.reverse();
-    Ok((rows, busy))
+    Ok((rows, busy, blocked))
 }
 
 /// Follow the lifecycle of every session of the workspace for as long as the

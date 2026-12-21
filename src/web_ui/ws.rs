@@ -120,6 +120,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
 
     // Task 2: Browser WS -> Upstream NDJSON + Ping/Pong liveness.
     let allow_stop = state.allow_daemon_stop;
+    let surface_url = state.remote_host.is_none().then(|| state.local_url.clone());
     let out_tx_in = out_tx.clone();
     let mut from_browser = tokio::spawn(async move {
         let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
@@ -146,7 +147,11 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                     last_activity = Instant::now();
                     match msg {
                         Message::Text(text) => {
-                            let line = match sanitize_client_frame(&text, allow_stop) {
+                            let line = match sanitize_client_frame(
+                                &text,
+                                allow_stop,
+                                surface_url.as_deref(),
+                            ) {
                                 SanitizedFrame::Forward(serialized) => serialized,
                                 SanitizedFrame::Reject(err_frame) => {
                                     if out_tx_in.send(Message::Text(err_frame.into())).await.is_err() {
@@ -213,8 +218,12 @@ enum SanitizedFrame {
 /// 1. Require a single valid JSON object (never forward raw text or arrays that could smuggle NDJSON newlines).
 /// 2. Strip any client-supplied `params.origin` (owner gateway enforces owner identity).
 /// 3. Block `daemon/stop` unless `--allow-daemon-stop` was explicitly enabled.
-/// 4. Normalize `initialize` client metadata to `praxis-web`.
-fn sanitize_client_frame(raw: &str, allow_daemon_stop: bool) -> SanitizedFrame {
+/// 4. Normalize `initialize` client metadata to `praxis-web` and inject `params.surface`.
+fn sanitize_client_frame(
+    raw: &str,
+    allow_daemon_stop: bool,
+    surface_url: Option<&str>,
+) -> SanitizedFrame {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return SanitizedFrame::Ignore;
@@ -277,6 +286,12 @@ fn sanitize_client_frame(raw: &str, allow_daemon_stop: bool) -> SanitizedFrame {
                 c.entry("version".to_owned())
                     .or_insert_with(|| Value::String(env!("CARGO_PKG_VERSION").to_owned()));
             }
+            let mut surface = serde_json::Map::new();
+            surface.insert("kind".to_owned(), Value::String("web".to_owned()));
+            if let Some(url) = surface_url {
+                surface.insert("url".to_owned(), Value::String(url.to_owned()));
+            }
+            params.insert("surface".to_owned(), Value::Object(surface));
         }
     }
 

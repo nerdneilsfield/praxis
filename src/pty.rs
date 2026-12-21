@@ -10,8 +10,10 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
+        mpsc,
     },
     thread,
+    time::{Duration, Instant},
 };
 use tokio::sync::broadcast;
 
@@ -19,6 +21,9 @@ pub const MAX_TERMINALS: usize = 16;
 pub const SCROLLBACK_CAP: usize = 256 * 1024;
 pub const MAX_WRITE_BYTES: usize = 64 * 1024;
 const BROADCAST_CAP: usize = 256;
+const COALESCE_WINDOW: Duration = Duration::from_millis(5);
+const COALESCE_MAX_BYTES: usize = 64 * 1024;
+const COALESCE_CHANNEL_CAP: usize = 128;
 const MIN_COLS: u16 = 10;
 const MAX_COLS: u16 = 400;
 const MIN_ROWS: u16 = 4;
@@ -65,6 +70,7 @@ struct PtyState {
 
 struct PtySession {
     id: String,
+    pub session_id: Option<String>,
     created_seq: u64,
     workspace: PathBuf,
     title: String,
@@ -83,6 +89,7 @@ impl PtySession {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         TerminalInfo {
             terminal_id: self.id.clone(),
+            session_id: self.session_id.clone(),
             workspace: self.workspace.display().to_string(),
             title: self.title.clone(),
             shell: self.shell.clone(),
@@ -148,6 +155,17 @@ impl PtyManager {
         cols: u16,
         rows: u16,
         title: Option<String>,
+    ) -> PtyResult<TerminalInfo> {
+        self.create_for_session(workspace, cols, rows, title, None)
+    }
+
+    pub fn create_for_session(
+        &self,
+        workspace: PathBuf,
+        cols: u16,
+        rows: u16,
+        title: Option<String>,
+        session_id: Option<String>,
     ) -> PtyResult<TerminalInfo> {
         {
             let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -222,6 +240,7 @@ impl PtyManager {
         let (tx, _) = broadcast::channel(BROADCAST_CAP);
         let session = Arc::new(PtySession {
             id: id.clone(),
+            session_id,
             created_seq,
             workspace,
             title,
@@ -253,10 +272,57 @@ impl PtyManager {
             map.insert(id.clone(), Arc::clone(&session));
         }
 
+        let (chunk_tx, chunk_rx) = mpsc::sync_channel::<Vec<u8>>(COALESCE_CHANNEL_CAP);
         let child_slot: Arc<Mutex<Option<Box<dyn Child + Send + Sync>>>> =
             Arc::new(Mutex::new(Some(child)));
-        let child_bg = Arc::clone(&child_slot);
-        let session_bg = Arc::clone(&session);
+
+        let flush_session = Arc::clone(&session);
+        let flush_child = Arc::clone(&child_slot);
+        let flush_name = format!("pty-flush-{}", &id[..id.len().min(16)]);
+        thread::Builder::new()
+            .name(flush_name)
+            .spawn(move || {
+                coalesce_loop(chunk_rx, COALESCE_WINDOW, COALESCE_MAX_BYTES, |chunk| {
+                    let mut state = flush_session
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    append_scrollback(&mut state.scrollback, &chunk);
+                    let _ = flush_session.tx.send(PtyChunk::Output(chunk));
+                });
+                let exit_code = flush_child
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .and_then(|mut child| child.wait().ok())
+                    .map(|status| status.exit_code() as i32);
+                let mut state = flush_session
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if state.alive {
+                    state.alive = false;
+                    state.exit_code = exit_code;
+                    let _ = flush_session.tx.send(PtyChunk::Exit(exit_code));
+                }
+            })
+            .map_err(|e| {
+                self.sessions
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .remove(&id);
+                session.terminate();
+                if let Some(mut child) = child_slot
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .take()
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                PtyError::Failed(format!("failed to spawn PTY flusher thread: {e}"))
+            })?;
+
         let thread_name = format!("pty-read-{}", &id[..id.len().min(16)]);
         thread::Builder::new()
             .name(thread_name)
@@ -266,28 +332,15 @@ impl PtyManager {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            let chunk = buf[..n].to_vec();
-                            let mut state =
-                                session_bg.state.lock().unwrap_or_else(|e| e.into_inner());
-                            append_scrollback(&mut state.scrollback, &chunk);
-                            let _ = session_bg.tx.send(PtyChunk::Output(chunk));
+                            if chunk_tx.send(buf[..n].to_vec()).is_err() {
+                                break;
+                            }
                         }
                         Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
                     }
                 }
-                let exit_code = child_bg
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take()
-                    .and_then(|mut child| child.wait().ok())
-                    .map(|status| status.exit_code() as i32);
-                let mut state = session_bg.state.lock().unwrap_or_else(|e| e.into_inner());
-                if state.alive {
-                    state.alive = false;
-                    state.exit_code = exit_code;
-                    let _ = session_bg.tx.send(PtyChunk::Exit(exit_code));
-                }
+                drop(chunk_tx);
             })
             .map_err(|e| {
                 self.sessions
@@ -384,10 +437,23 @@ impl PtyManager {
         Ok((replay, alive, exit_code, rx))
     }
 
-    pub fn snapshot_scrollback(&self, terminal_id: &str) -> Option<Vec<u8>> {
+    pub fn snapshot_state(&self, terminal_id: &str) -> Option<(Vec<u8>, bool, Option<i32>)> {
         let session = self.get(terminal_id).ok()?;
         let state = session.state.lock().unwrap_or_else(|e| e.into_inner());
-        Some(state.scrollback.iter().copied().collect())
+        Some((
+            state.scrollback.iter().copied().collect(),
+            state.alive,
+            state.exit_code,
+        ))
+    }
+
+    pub fn snapshot_scrollback(&self, terminal_id: &str) -> Option<Vec<u8>> {
+        self.snapshot_state(terminal_id).map(|(bytes, _, _)| bytes)
+    }
+
+    pub fn session_id(&self, terminal_id: &str) -> Option<String> {
+        let session = self.get(terminal_id).ok()?;
+        session.session_id.clone()
     }
 
     pub fn shutdown_all(&self) {
@@ -411,6 +477,68 @@ impl PtyManager {
 impl Drop for PtyManager {
     fn drop(&mut self) {
         self.shutdown_all();
+    }
+}
+
+fn coalesce_loop(
+    rx: mpsc::Receiver<Vec<u8>>,
+    window: Duration,
+    max_bytes: usize,
+    mut emit: impl FnMut(Vec<u8>),
+) {
+    let mut pending = Vec::new();
+    let mut last_flush: Option<Instant> = None;
+    loop {
+        if pending.is_empty() {
+            let Ok(chunk) = rx.recv() else {
+                break;
+            };
+            if chunk.is_empty() {
+                continue;
+            }
+            let now = Instant::now();
+            if last_flush.is_none_or(|t| now.saturating_duration_since(t) >= window) {
+                emit(chunk);
+                last_flush = Some(now);
+            } else {
+                pending.extend_from_slice(&chunk);
+                if pending.len() >= max_bytes {
+                    emit(std::mem::take(&mut pending));
+                    last_flush = Some(now);
+                }
+            }
+        } else {
+            let now = Instant::now();
+            let remaining = match last_flush {
+                Some(t) => window.saturating_sub(now.saturating_duration_since(t)),
+                None => Duration::ZERO,
+            };
+            if remaining.is_zero() {
+                emit(std::mem::take(&mut pending));
+                last_flush = Some(now);
+                continue;
+            }
+            match rx.recv_timeout(remaining) {
+                Ok(chunk) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    pending.extend_from_slice(&chunk);
+                    if pending.len() >= max_bytes {
+                        emit(std::mem::take(&mut pending));
+                        last_flush = Some(Instant::now());
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    emit(std::mem::take(&mut pending));
+                    last_flush = Some(Instant::now());
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    emit(std::mem::take(&mut pending));
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -462,8 +590,13 @@ fn build_shell_command(shell: &str) -> CommandBuilder {
 
 #[cfg(test)]
 mod tests {
-    use super::{PtyChunk, PtyManager};
-    use std::{path::PathBuf, time::Duration};
+    use super::{COALESCE_MAX_BYTES, PtyChunk, PtyManager, coalesce_loop};
+    use std::{
+        path::PathBuf,
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
 
     #[tokio::test]
     async fn spawn_echo_and_exit_cleanly() {
@@ -523,5 +656,125 @@ mod tests {
 
         mgr.close(&info.terminal_id).expect("close");
         assert!(mgr.list(None).is_empty());
+    }
+
+    #[tokio::test]
+    async fn snapshot_state_tracks_running_and_exited_terminal() {
+        let mgr = PtyManager::new();
+        let info = mgr
+            .create_for_session(
+                PathBuf::from("/tmp"),
+                80,
+                24,
+                Some("snap".into()),
+                Some("sess-123".into()),
+            )
+            .expect("create pty");
+        assert_eq!(
+            mgr.session_id(&info.terminal_id).as_deref(),
+            Some("sess-123")
+        );
+
+        let (_bytes, alive, exit_code) = mgr
+            .snapshot_state(&info.terminal_id)
+            .expect("snapshot running");
+        assert!(alive);
+        assert_eq!(exit_code, None);
+
+        let (_replay, _alive, _exit_code, mut rx) = mgr.subscribe(&info.terminal_id).expect("sub");
+        mgr.write(&info.terminal_id, b"echo SNAP_OK\nexit 0\n")
+            .expect("write");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!remaining.is_zero(), "timed out waiting for PTY exit");
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Ok(PtyChunk::Exit(_))) => break,
+                Ok(Ok(PtyChunk::Output(_)))
+                | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+                Err(_) => panic!("timed out waiting for PTY exit"),
+            }
+        }
+
+        let (bytes, alive, exit_code) = mgr
+            .snapshot_state(&info.terminal_id)
+            .expect("snapshot exited");
+        assert!(!alive);
+        assert_eq!(exit_code, Some(0));
+        assert!(String::from_utf8_lossy(&bytes).contains("SNAP_OK"));
+
+        mgr.close(&info.terminal_id).expect("close");
+        assert!(mgr.snapshot_state(&info.terminal_id).is_none());
+        assert!(mgr.session_id(&info.terminal_id).is_none());
+    }
+
+    #[test]
+    fn coalescer_merges_burst_without_losing_bytes_and_flushes_on_disconnect() {
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(128);
+        let handle = thread::spawn(move || {
+            let mut frames = Vec::new();
+            coalesce_loop(
+                rx,
+                Duration::from_millis(200),
+                COALESCE_MAX_BYTES,
+                |chunk| {
+                    frames.push(chunk);
+                },
+            );
+            frames
+        });
+
+        let mut expected = Vec::new();
+        for i in 0u8..50 {
+            let part = vec![i; 16];
+            expected.extend_from_slice(&part);
+            tx.send(part).expect("send");
+        }
+        let dropped_at = Instant::now();
+        drop(tx);
+
+        let frames = handle.join().expect("join coalescer");
+        assert!(
+            dropped_at.elapsed() < Duration::from_millis(150),
+            "disconnect should flush promptly instead of waiting for window"
+        );
+        assert!(
+            frames.len() <= 2,
+            "expected burst to coalesce into <= 2 frames, got {}",
+            frames.len()
+        );
+        let actual: Vec<u8> = frames.into_iter().flatten().collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn coalescer_flushes_when_max_bytes_reached() {
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(128);
+        let handle = thread::spawn(move || {
+            let mut frames = Vec::new();
+            coalesce_loop(rx, Duration::from_secs(5), 64, |chunk| {
+                frames.push(chunk);
+            });
+            frames
+        });
+
+        let mut expected = Vec::new();
+        for i in 0u8..10 {
+            let part = vec![i; 20];
+            expected.extend_from_slice(&part);
+            tx.send(part).expect("send");
+        }
+        drop(tx);
+
+        let frames = handle.join().expect("join coalescer");
+        assert!(
+            frames.len() >= 3,
+            "expected max_bytes cap to trigger intermediate flushes, got {}",
+            frames.len()
+        );
+        let actual: Vec<u8> = frames.into_iter().flatten().collect();
+        assert_eq!(actual, expected);
     }
 }

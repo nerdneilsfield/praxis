@@ -271,6 +271,7 @@ impl RpcClient {
                 version: client_version.into(),
             },
             build,
+            surface: None,
         };
         let info: InitializeResult = client.request("initialize", NamedParams(params)).await?;
         if info.protocol != PROTOCOL_VERSION {

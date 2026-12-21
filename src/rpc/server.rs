@@ -3,12 +3,12 @@
 use super::{
     PROTOCOL_VERSION, build_id, handlers, rpc_error,
     types::{
-        AgentWaitNotification, AgentWaitParams, ClientInfo, DaemonStatusParams, EventsWatchParams,
-        GroupWaitNotification, GroupWaitParams, InitializeParams, InitializeResult, Origin,
-        PeerEventsParams, RpcErrorCode, SessionAskNotification, SessionAskParams,
-        SessionAskUserParams, SessionBtwNotification, SessionBtwParams, SessionNotification,
-        SessionSubscribeParams, TerminalOutputNotification, TerminalSubscribeParams,
-        WatchNotification,
+        AgentWaitNotification, AgentWaitParams, ClientInfo, ClientSurfaceInfo, DaemonStatusParams,
+        EventsWatchParams, GroupWaitNotification, GroupWaitParams, InitializeParams,
+        InitializeResult, Origin, PeerEventsParams, RpcErrorCode, SessionAskNotification,
+        SessionAskParams, SessionAskUserParams, SessionBtwNotification, SessionBtwParams,
+        SessionNotification, SessionSubscribeParams, TerminalOutputNotification,
+        TerminalSubscribeParams, WatchNotification,
     },
 };
 use crate::{Result, config::Permission, daemon, history};
@@ -64,6 +64,7 @@ struct ConnectionState {
     build_match: AtomicBool,
     disconnected: Arc<AtomicBool>,
     client: std::sync::Mutex<Option<ClientInfo>>,
+    surface: std::sync::Mutex<Option<ClientSurfaceInfo>>,
     lagged: tokio::sync::Notify,
 }
 
@@ -90,6 +91,7 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                 .as_deref()
                 .is_none_or(|remote| remote == local_build);
             *conn.client.lock().unwrap() = Some(params.client);
+            *conn.surface.lock().unwrap() = params.surface;
             conn.build_match.store(build_match, Ordering::Release);
             conn.initialized.store(true, Ordering::Release);
             Ok(InitializeResult {
@@ -131,15 +133,16 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
         handlers::daemon_stop(svc)
     });
 
-    register_blocking(&mut module, "turn/start", handlers::turn_start);
+    register_blocking_with_surface(&mut module, "turn/start", handlers::turn_start);
     register_blocking(&mut module, "turn/cancel", handlers::turn_cancel);
     register_blocking(&mut module, "inbox/pause", handlers::inbox_pause);
     register_blocking(&mut module, "inbox/resume", handlers::inbox_resume);
     register_blocking(&mut module, "inbox/move", handlers::inbox_move);
     register_blocking(&mut module, "session/inbox", handlers::sender_inbox);
-    register_blocking(&mut module, "inbox/queue", handlers::inbox_queue);
+    register_blocking_with_surface(&mut module, "inbox/queue", handlers::inbox_queue);
+    register_blocking(&mut module, "inbox/inject", handlers::inbox_inject);
     register_blocking(&mut module, "inbox/steer", handlers::inbox_steer);
-    register_blocking(&mut module, "inbox/redirect", handlers::inbox_redirect);
+    register_blocking_with_surface(&mut module, "inbox/redirect", handlers::inbox_redirect);
     register_blocking(&mut module, "inbox/dismiss", handlers::inbox_dismiss);
     register_blocking(&mut module, "inbox/delivery", handlers::inbox_delivery);
     register_blocking(
@@ -664,8 +667,19 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                                 daemon::turn_watch(&poll_svc, id)
                                     .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
                             {
+                                let mut row = history::end_row(id, &event);
+                                if !event.turn.is_empty()
+                                    && let Some(data) = history::latest_report_data(
+                                        &poll_svc.state,
+                                        id,
+                                        &event.turn,
+                                    )
+                                    .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
+                                {
+                                    row["data"] = data;
+                                }
                                 newly_finished.push((id.clone(), daemon::event_frame(&event)));
-                                finished.push(history::end_row(id, &event));
+                                finished.push(row);
                             }
                         }
                         Ok::<_, ErrorObjectOwned>((newly_finished, finished))
@@ -1171,16 +1185,18 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                                 break;
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                if let Some(snap) = svc.pty.snapshot_scrollback(&terminal_id) {
+                                if let Some((snap, alive, exit_code)) =
+                                    svc.pty.snapshot_state(&terminal_id)
+                                {
                                     let notif = TerminalOutputNotification {
                                         terminal_id: terminal_id.clone(),
                                         data_base64: base64::engine::general_purpose::STANDARD
                                             .encode(&snap),
                                         replay: true,
-                                        exited: false,
-                                        exit_code: None,
+                                        exited: !alive,
+                                        exit_code,
                                     };
-                                    if send_notif(&sink, &notif).await.is_err() {
+                                    if send_notif(&sink, &notif).await.is_err() || !alive {
                                         break;
                                     }
                                 }
@@ -1217,6 +1233,34 @@ fn register_blocking<P, R>(
         .register_async_method(name, move |params, svc, _| async move {
             let parsed: P = params.parse()?;
             tokio::task::spawn_blocking(move || handler(&svc, parsed))
+                .await
+                .map_err(|err| rpc_error(RpcErrorCode::Failed, format!("task failed: {err}")))?
+        })
+        .unwrap_or_else(|err| panic!("register {name}: {err}"));
+}
+
+fn conn_surface(ext: &Extensions) -> Option<ClientSurfaceInfo> {
+    ext.get::<Arc<ConnectionState>>()
+        .and_then(|conn| conn.surface.lock().unwrap().clone())
+}
+
+fn register_blocking_with_surface<P, R>(
+    module: &mut RpcModule<daemon::Service>,
+    name: &'static str,
+    handler: fn(
+        &daemon::Service,
+        P,
+        Option<ClientSurfaceInfo>,
+    ) -> std::result::Result<R, ErrorObjectOwned>,
+) where
+    P: serde::de::DeserializeOwned + Send + 'static,
+    R: serde::Serialize + Clone + Send + Sync + 'static,
+{
+    module
+        .register_async_method(name, move |params, svc, ext| async move {
+            let parsed: P = params.parse()?;
+            let surface = conn_surface(&ext);
+            tokio::task::spawn_blocking(move || handler(&svc, parsed, surface))
                 .await
                 .map_err(|err| rpc_error(RpcErrorCode::Failed, format!("task failed: {err}")))?
         })

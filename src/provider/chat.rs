@@ -3,7 +3,7 @@ use crate::{
     auth::{AuthMethod, AuthStore},
     cancel::Cancellation,
     config::{ModelApi, ModelPrices, RuntimeModel},
-    provider::{Delta, DeltaSink, RetrySink, Usage, cooldown, runtime_model_url},
+    provider::{Delta, DeltaSink, RetrySink, Usage, cooldown, quota, runtime_model_url},
 };
 use backon::{BackoffBuilder, ExponentialBuilder};
 use futures_util::StreamExt;
@@ -636,6 +636,7 @@ impl Provider for Chat {
                         request.clone(),
                         options.clone(),
                         headers.clone(),
+                        route.provider.as_deref(),
                         route.auth.as_ref(),
                         cand.account.as_deref(),
                         refresh_now,
@@ -657,6 +658,14 @@ impl Provider for Chat {
                             if let Some(acct_key) = cand.acct_cd_key.as_deref() {
                                 cooldown::clear(acct_key);
                             }
+                            if let Some(provider) = route.provider.as_deref() {
+                                quota::record_cooldown(
+                                    provider,
+                                    cand.account.as_deref(),
+                                    None,
+                                    None,
+                                );
+                            }
                             if cand.route_idx > 0 {
                                 response.model = Some(route.key.clone());
                                 response.pricing = route.pricing;
@@ -677,7 +686,9 @@ impl Provider for Chat {
                     let Some(failure) = error.downcast_ref::<Failure>() else {
                         let cd_key = cand.acct_cd_key.as_deref().unwrap_or(&cand.route_cd_key);
                         if has_uncooled_excluding(&healthy, idx + 1, cd_key) {
-                            cooldown::mark(
+                            mark_cooldown(
+                                route,
+                                cand.account.as_deref(),
                                 cd_key,
                                 Some(Duration::from_secs(600)),
                                 false,
@@ -754,7 +765,9 @@ impl Provider for Chat {
                             }
                             let cd_key = cand.acct_cd_key.as_deref().unwrap_or(&cand.route_cd_key);
                             if has_uncooled_excluding(&healthy, idx + 1, cd_key) {
-                                cooldown::mark(
+                                mark_cooldown(
+                                    route,
+                                    cand.account.as_deref(),
                                     cd_key,
                                     Some(Duration::from_secs(600)),
                                     false,
@@ -780,7 +793,9 @@ impl Provider for Chat {
                         Failure::AccountAuth { reason, .. } => {
                             let cd_key = cand.acct_cd_key.as_deref().unwrap_or(&cand.route_cd_key);
                             if has_uncooled_excluding(&healthy, idx + 1, cd_key) {
-                                cooldown::mark(
+                                mark_cooldown(
+                                    route,
+                                    cand.account.as_deref(),
                                     cd_key,
                                     Some(Duration::from_secs(600)),
                                     false,
@@ -812,7 +827,9 @@ impl Provider for Chat {
                             let cd_key = cand.acct_cd_key.as_deref().unwrap_or(&cand.route_cd_key);
                             let effective_delay = delay.filter(|d| !d.is_zero());
                             if *parkable && let Some(wait) = effective_delay {
-                                cooldown::mark(
+                                mark_cooldown(
+                                    route,
+                                    cand.account.as_deref(),
                                     cd_key,
                                     Some(wait),
                                     wait <= MAX_PARK_WAIT,
@@ -820,7 +837,9 @@ impl Provider for Chat {
                                 );
                                 record_earliest_park(&mut earliest_park, wait, reason);
                             } else if has_uncooled_excluding(&healthy, idx + 1, cd_key) {
-                                cooldown::mark(
+                                mark_cooldown(
+                                    route,
+                                    cand.account.as_deref(),
                                     cd_key,
                                     Some(Duration::from_secs(900)),
                                     false,
@@ -869,7 +888,9 @@ impl Provider for Chat {
                             if let Some(wait) = effective_delay
                                 && wait > RETRY_WAIT
                             {
-                                cooldown::mark(
+                                mark_cooldown(
+                                    route,
+                                    cand.account.as_deref(),
                                     long_cd_key,
                                     Some(wait),
                                     wait <= MAX_PARK_WAIT,
@@ -894,7 +915,9 @@ impl Provider for Chat {
                                 return Err(park_or_error(earliest_park.take(), Some(error)));
                             }
                             if has_uncooled_excluding(&healthy, idx + 1, short_cd_key) {
-                                cooldown::mark(
+                                mark_cooldown(
+                                    route,
+                                    cand.account.as_deref(),
                                     short_cd_key,
                                     effective_delay.or(Some(Duration::from_secs(60))),
                                     effective_delay.is_some(),
@@ -921,7 +944,9 @@ impl Provider for Chat {
                             }
                             if *no_quick_retry {
                                 if let Some(wait) = effective_delay {
-                                    cooldown::mark(
+                                    mark_cooldown(
+                                        route,
+                                        cand.account.as_deref(),
                                         long_cd_key,
                                         Some(wait),
                                         wait <= MAX_PARK_WAIT,
@@ -934,7 +959,9 @@ impl Provider for Chat {
                             }
                             let Some(sleep_for) = next_retry_delay(&mut backoff, waited, *delay)
                             else {
-                                cooldown::mark(
+                                mark_cooldown(
+                                    route,
+                                    cand.account.as_deref(),
                                     long_cd_key,
                                     effective_delay,
                                     effective_delay.is_some(),
@@ -972,8 +999,17 @@ impl Provider for Chat {
                             }
                             let Some(sleep_for) = next_retry_delay(&mut backoff, waited, *delay)
                             else {
-                                cooldown::mark(&cand.route_cd_key, None, false, reason.clone());
+                                let applied =
+                                    cooldown::mark(&cand.route_cd_key, None, false, reason.clone());
                                 if let Some(next) = next_healthy_candidate(&healthy, idx + 1) {
+                                    if let Some(provider) = route.provider.as_deref() {
+                                        quota::record_cooldown(
+                                            provider,
+                                            cand.account.as_deref(),
+                                            Some(cooldown_until_ms(applied)),
+                                            Some(reason.clone()),
+                                        );
+                                    }
                                     emit_retry_event(
                                         retry,
                                         turn_id.as_deref(),
@@ -1040,6 +1076,61 @@ fn expand_turn_headers(
         .collect()
 }
 
+fn cooldown_until_ms(delay: Duration) -> i64 {
+    crate::schedule::now_millis()
+        .saturating_add(i64::try_from(delay.as_millis()).unwrap_or(i64::MAX))
+}
+
+fn mark_cooldown(
+    route: &Route,
+    account: Option<&str>,
+    cd_key: &str,
+    explicit: Option<Duration>,
+    parkable: bool,
+    reason: String,
+) -> Duration {
+    let applied = cooldown::mark(cd_key, explicit, parkable, reason.clone());
+    if let Some(provider) = route.provider.as_deref() {
+        quota::record_cooldown(
+            provider,
+            account,
+            Some(cooldown_until_ms(applied)),
+            Some(reason),
+        );
+    }
+    applied
+}
+
+fn error_headers(error: &genai::Error) -> Option<&HeaderMap> {
+    match error {
+        genai::Error::WebStream { error: inner, .. } => inner
+            .downcast_ref::<genai::Error>()
+            .and_then(genai::Error::headers),
+        other => other.headers(),
+    }
+}
+
+fn capture_error_headers(
+    provider: Option<&str>,
+    account: Option<&str>,
+    error: &genai::Error,
+    failure: &Failure,
+) {
+    let Some(provider) = provider else {
+        return;
+    };
+    let Some(headers) = error_headers(error) else {
+        return;
+    };
+    let reason = match failure {
+        Failure::QuotaLimit { reason, .. } | Failure::RateLimit { reason, .. } => {
+            Some(reason.clone())
+        }
+        _ => None,
+    };
+    quota::record_headers(provider, account, headers, reason, None);
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn exchange(
     client: &Client,
@@ -1047,6 +1138,7 @@ async fn exchange(
     request: ChatRequest,
     mut options: ChatOptions,
     mut headers: BTreeMap<String, String>,
+    provider: Option<&str>,
     auth: Option<&(AuthStore, String, AuthMethod)>,
     account: Option<&str>,
     force_refresh: bool,
@@ -1134,7 +1226,11 @@ async fn exchange(
         message: "model endpoint timed out before responding".into(),
         http2: false,
     })?
-    .map_err(|error| Box::new(classify(&error, is_oauth)) as Box<dyn std::error::Error>)?;
+    .map_err(|error| {
+        let failure = classify(&error, is_oauth);
+        capture_error_headers(provider, account, &error, &failure);
+        Box::new(failure) as Box<dyn std::error::Error>
+    })?;
     let mut first_token_ms = None;
     let mut calling = false;
     let mut last_activity = Instant::now();
@@ -1158,9 +1254,11 @@ async fn exchange(
         let Some(event) = next else {
             break;
         };
-        match event
-            .map_err(|error| Box::new(classify(&error, is_oauth)) as Box<dyn std::error::Error>)?
-        {
+        match event.map_err(|error| {
+            let failure = classify(&error, is_oauth);
+            capture_error_headers(provider, account, &error, &failure);
+            Box::new(failure) as Box<dyn std::error::Error>
+        })? {
             ChatStreamEvent::Chunk(chunk) => {
                 last_activity = Instant::now();
                 if let Some(sink) = delta.as_deref_mut() {

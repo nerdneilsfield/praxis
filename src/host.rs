@@ -499,6 +499,8 @@ pub(crate) enum Request {
         source_id: Option<String>,
         #[serde(default)]
         prompt: Option<String>,
+        #[serde(default)]
+        inject: bool,
     },
     #[serde(rename = "session.unwatch")]
     SessionUnwatch {
@@ -636,11 +638,19 @@ pub(crate) enum Request {
     GoalSet { text: String },
     #[serde(rename = "goal.done")]
     GoalDone { summary: String },
+    #[serde(rename = "goal.block")]
+    GoalBlock {
+        reason: String,
+        #[serde(default)]
+        category: Option<String>,
+    },
     #[serde(rename = "report.submit")]
     SubmitReport {
         summary: String,
         validation: Option<String>,
         blockers: Option<String>,
+        #[serde(default)]
+        data: Option<Value>,
     },
     #[serde(rename = "progress")]
     Progress {
@@ -698,6 +708,8 @@ pub(crate) enum Request {
         text: Option<String>,
         #[serde(default)]
         files: Vec<PublishFileInput>,
+        #[serde(default)]
+        data: Option<Value>,
     },
     #[serde(rename = "ui.table")]
     UiTable {
@@ -1069,7 +1081,7 @@ pub enum Agent {
     Send {
         session_id: String,
         text: String,
-        /// `queue`, `steer` or `redirect`
+        /// `queue`, `steer`, `redirect` or `inject`
         #[arg(long)]
         how: String,
         /// Require this active turn for steer or redirect
@@ -2211,5 +2223,65 @@ mod tests {
         }
 
         assert!(Wrapper::try_parse_from(["host", "handoff", "create", "--format", "bad"]).is_err());
+    }
+
+    #[test]
+    fn parses_new_request_fields_with_backwards_compatible_defaults() {
+        let watch: super::Request = serde_json::from_value(serde_json::json!({
+            "op": "session.watch",
+            "session": "s1",
+            "on": ["turn_finished"]
+        }))
+        .unwrap();
+        assert!(matches!(
+            watch,
+            super::Request::SessionWatch { inject: false, .. }
+        ));
+
+        let watch_inject: super::Request = serde_json::from_value(serde_json::json!({
+            "op": "session.watch",
+            "session": "s1",
+            "on": ["turn_finished"],
+            "inject": true
+        }))
+        .unwrap();
+        assert!(matches!(
+            watch_inject,
+            super::Request::SessionWatch { inject: true, .. }
+        ));
+
+        let block: super::Request = serde_json::from_value(serde_json::json!({
+            "op": "goal.block",
+            "reason": "missing token",
+            "category": "credential"
+        }))
+        .unwrap();
+        assert!(matches!(
+            block,
+            super::Request::GoalBlock { reason, category: Some(cat) }
+            if reason == "missing token" && cat == "credential"
+        ));
+
+        let report: super::Request = serde_json::from_value(serde_json::json!({
+            "op": "report.submit",
+            "summary": "ok",
+            "data": {"passed": 3}
+        }))
+        .unwrap();
+        assert!(matches!(
+            report,
+            super::Request::SubmitReport { data: Some(_), .. }
+        ));
+
+        let published: super::Request = serde_json::from_value(serde_json::json!({
+            "op": "publish",
+            "title": "done",
+            "data": [1, 2]
+        }))
+        .unwrap();
+        assert!(matches!(
+            published,
+            super::Request::Publish { data: Some(_), .. }
+        ));
     }
 }

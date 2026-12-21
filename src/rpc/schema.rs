@@ -68,7 +68,8 @@ pub fn document() -> Value {
     let r = generator
         .subschema_for::<types::InboxQueueResult>()
         .to_value();
-    add("inbox/queue", p, r);
+    add("inbox/queue", p.clone(), r.clone());
+    add("inbox/inject", p, r);
     add(
         "session/inbox",
         generator

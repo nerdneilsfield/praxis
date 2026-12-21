@@ -588,6 +588,8 @@ pub struct Tab {
     pub jobs: Vec<ProcessJob>,
     /// Active autonomous mode progress `(turns_used, max_turns)` from `auto_*` events.
     pub auto: Option<(u32, Option<u32>)>,
+    /// Active goal block reason from `goal_blocked` events, cleared on user message or goal change.
+    pub blocked: Option<crate::rpc::types::GoalBlockInfo>,
     /// Next auto-resume wall-clock timestamp (epoch ms) and schedule ID while quota-parked.
     pub parked_until: Option<i64>,
     pub park_schedule_id: Option<String>,
@@ -725,6 +727,7 @@ impl Tab {
             unread: 0,
             jobs: Vec::new(),
             auto: None,
+            blocked: None,
             parked_until: None,
             park_schedule_id: None,
             mode: Mode::Build,
@@ -871,6 +874,7 @@ impl Tab {
         self.ended_turns.clear();
         self.plain_turns.clear();
         self.clock.clear();
+        self.blocked = None;
     }
 
     fn rebuild_window_cells(
@@ -1509,6 +1513,9 @@ impl Tab {
                 if text.is_empty() || is_refine_request(text) {
                     return true;
                 }
+                if payload["from"].as_str().is_none_or(str::is_empty) {
+                    self.blocked = None;
+                }
                 if self.title.is_none() {
                     self.title = text
                         .lines()
@@ -1913,6 +1920,24 @@ impl Tab {
                     let reason = payload["reason"].as_str().unwrap_or("stopped");
                     self.notice(format!("自主模式已停止 · {reason}"));
                 }
+            }
+            "goal_blocked" => {
+                let reason = payload["reason"].as_str().unwrap_or("blocked").to_owned();
+                let category = payload["category"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let label = match &category {
+                    Some(cat) => format!("目标受阻 [{cat}] · {reason}"),
+                    None => format!("目标受阻 · {reason}"),
+                };
+                self.blocked = Some(crate::rpc::types::GoalBlockInfo { reason, category });
+                if !self.replay {
+                    self.notice(label);
+                }
+            }
+            "goal_set" | "goal_done" | "goal_cleared" => {
+                self.blocked = None;
             }
             "mode_changed" => {
                 self.mode = serde_json::from_value(payload["mode"].clone()).unwrap_or(Mode::Build);

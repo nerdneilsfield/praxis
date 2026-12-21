@@ -275,9 +275,12 @@ pub(crate) struct Entry {
     /// Model-requested refine/distill turns to run after the current turn.
     ops: VecDeque<TurnOp>,
     steers: VecDeque<InboxMessage>,
+    injected: VecDeque<InboxMessage>,
     redirect: Option<InboxMessage>,
     /// Steer and redirect that arrived while a decision was unanswered.
     held: VecDeque<InboxMessage>,
+    /// Client surface metadata attached to queued/redirected messages waiting to start.
+    surfaces: HashMap<i64, crate::agent::ClientSurface>,
     /// Explicit queue pause leaves runnable messages in place.
     queue_paused: bool,
     /// A user cancel converted other sessions' undelivered messages to retained.
@@ -320,6 +323,13 @@ impl Entry {
         steers
     }
 
+    fn take_injected(&mut self) -> Vec<InboxMessage> {
+        let injected: Vec<_> = self.injected.drain(..).collect();
+        self.delivering
+            .extend(injected.iter().map(|message| message.seq));
+        injected
+    }
+
     fn take_redirect(&mut self) -> Option<InboxMessage> {
         let message = self.redirect.take()?;
         self.delivering.insert(message.seq);
@@ -335,6 +345,7 @@ impl Entry {
         self.queue
             .iter()
             .chain(&self.steers)
+            .chain(&self.injected)
             .chain(&self.held)
             .chain(&self.redirect)
             .any(|message| message.seq == seq)
@@ -350,7 +361,9 @@ impl Entry {
     fn forget(&mut self, seq: i64) {
         self.queue.retain(|item| item.seq != seq);
         self.steers.retain(|item| item.seq != seq);
+        self.injected.retain(|item| item.seq != seq);
         self.held.retain(|item| item.seq != seq);
+        self.surfaces.remove(&seq);
         if self.redirect.as_ref().is_some_and(|item| item.seq == seq) {
             self.redirect = None;
         }
@@ -664,6 +677,10 @@ struct Work {
     /// The session that sent the message, when a session did.
     from: Option<String>,
     from_name: Option<String>,
+    /// Transient client surface metadata attached to this turn.
+    surface: Option<crate::agent::ClientSurface>,
+    /// Pending `how = "inject"` messages drained when this turn starts.
+    injected: Vec<InboxMessage>,
     turn: Arc<Turn>,
 }
 
@@ -2660,6 +2677,7 @@ pub(crate) fn start_turn_op(
     id: Option<&str>,
     options: Options,
     origin: Option<Value>,
+    surface: Option<crate::agent::ClientSurface>,
     claim: Option<Claim>,
     make_claim: impl FnOnce(&StartedTurnInfo) -> Value,
 ) -> std::result::Result<StartedTurnInfo, OpError> {
@@ -2715,12 +2733,17 @@ pub(crate) fn start_turn_op(
     .map_err(OpError::classify)?;
     let session_slot = slot(&svc.registry, &svc.state, &session_id).map_err(OpError::classify)?;
     session.set_event_lock(Arc::clone(&session_slot.event_lock));
-    {
+    let injected = {
         let mut guard = session_slot.entry.lock().unwrap();
         guard.active = Some(Arc::clone(&turn));
         guard.working = true;
         guard.user_paused = false;
-    }
+        if matches!(op, TurnOp::Message(_)) {
+            guard.take_injected()
+        } else {
+            Vec::new()
+        }
+    };
     svc.notify_turn_change();
     let _ = history::set_unattended(&svc.state, &session_id, 0);
     drop(lifecycle);
@@ -2751,6 +2774,7 @@ pub(crate) fn start_turn_op(
         created,
         name,
     };
+    let is_message = matches!(op, TurnOp::Message(_));
     let work = Work {
         op,
         images,
@@ -2758,6 +2782,8 @@ pub(crate) fn start_turn_op(
         origin,
         from: None,
         from_name: None,
+        surface: if is_message { surface } else { None },
+        injected,
         turn,
     };
     let claim_value = make_claim(&info);
@@ -3030,6 +3056,8 @@ fn clear_steers(svc: &Service, slot: &SessionSlot, guard: &mut Entry) {
                 "sandbox_changed",
                 &json!(permissions),
             );
+        } else if message.how == "inject" {
+            guard.injected.push_back(message);
         }
     }
 }
@@ -3281,6 +3309,7 @@ fn finish_queued_op(
     preserve_paused: bool,
     replace_images: bool,
     origin: Option<Value>,
+    surface: Option<crate::agent::ClientSurface>,
     claim: Option<Claim>,
     make_claim: impl FnOnce(i64, Option<&str>) -> Value,
 ) -> std::result::Result<(i64, Option<String>), OpError> {
@@ -3329,6 +3358,12 @@ fn finish_queued_op(
         } else {
             guard.queue.push_back(msg);
         }
+        if let Some(old_seq) = replaced {
+            guard.surfaces.remove(&old_seq);
+        }
+        if let Some(surface) = surface {
+            guard.surfaces.insert(event.seq, surface);
+        }
         guard.user_paused = false;
         let _ = history::set_unattended(&svc.state, id, 0);
     }
@@ -3351,6 +3386,7 @@ pub(crate) fn queue_op(
     replace_images: bool,
     mut options: Options,
     origin: Option<Value>,
+    surface: Option<crate::agent::ClientSurface>,
     claim: Option<Claim>,
     make_claim: impl FnOnce(i64, Option<&str>) -> Value,
 ) -> std::result::Result<(i64, Option<String>), OpError> {
@@ -3405,6 +3441,7 @@ pub(crate) fn queue_op(
                 preserve_paused,
                 replace_images,
                 origin,
+                surface,
                 claim,
                 make_claim,
             );
@@ -3469,6 +3506,7 @@ pub(crate) fn queue_op(
             preserve_paused,
             replace_images,
             origin,
+            surface,
             claim,
             make_claim,
         );
@@ -3488,6 +3526,7 @@ pub(crate) fn queue_op(
     )
     .map_err(OpError::classify)?;
     guard.delivering.insert(event.seq);
+    let injected = guard.take_injected();
     guard.user_paused = false;
     let _ = history::set_unattended(&svc.state, id, 0);
     let next_id = session.next_turn().map_err(OpError::classify)?;
@@ -3507,6 +3546,8 @@ pub(crate) fn queue_op(
         origin,
         from: None,
         from_name: None,
+        surface,
+        injected,
         turn,
     };
     let svc_clone = svc.clone();
@@ -3732,6 +3773,7 @@ pub(crate) fn redirect_op(
     replaced: Option<i64>,
     replace_images: bool,
     origin: Option<Value>,
+    surface: Option<crate::agent::ClientSurface>,
     claim: Option<Claim>,
     make_claim: impl FnOnce(&str, i64) -> Value,
 ) -> std::result::Result<(String, i64), OpError> {
@@ -3785,6 +3827,7 @@ pub(crate) fn redirect_op(
         });
         // The later redirect overrides the earlier one, which is never delivered.
         if let Some(overridden) = overridden {
+            guard.surfaces.remove(&overridden.seq);
             abandon(
                 svc,
                 &session_slot,
@@ -3794,6 +3837,9 @@ pub(crate) fn redirect_op(
                 Some(event.seq),
             )
             .map_err(OpError::classify)?;
+        }
+        if let Some(surface) = surface {
+            guard.surfaces.insert(event.seq, surface);
         }
         (target_turn, event.seq, active.cancellation.clone())
     };
@@ -3850,6 +3896,7 @@ pub(crate) fn delivery_op(
         None if guard.queue_paused && guard.queue.iter().any(|m| m.seq == seq) => {
             ("paused", None, None)
         }
+        None if guard.injected.iter().any(|m| m.seq == seq) => ("injected", None, None),
         None if guard.pending(seq) => ("queued", None, None),
         None => ("retained", None, None),
     };
@@ -4555,6 +4602,8 @@ pub(crate) fn agent_spawn_op(
         origin: None,
         from: None,
         from_name: None,
+        surface: None,
+        injected: Vec::new(),
         turn,
     };
     let svc_clone = svc.clone();
@@ -4763,6 +4812,7 @@ fn user_deliver(
                 },
                 None,
                 None,
+                None,
                 |_, _| Value::Null,
             )?;
             Ok((seq, false))
@@ -4793,6 +4843,7 @@ fn user_deliver(
                 false,
                 None,
                 None,
+                None,
                 |_, _| Value::Null,
             )?;
             Ok((seq, false))
@@ -4821,10 +4872,10 @@ pub(crate) fn group_send_op(
             "group.send needs text",
         ));
     }
-    if !matches!(how, "queue" | "steer" | "redirect") {
+    if !matches!(how, "queue" | "steer" | "redirect" | "inject") {
         return Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Invalid,
-            "how must be queue, steer or redirect",
+            "how must be queue, steer, redirect or inject",
         ));
     }
     let members = require_group(svc, caller, name)?;
@@ -4953,10 +5004,10 @@ pub(crate) fn agent_send_op(
             "agent.send needs text",
         ));
     }
-    if !matches!(how, "queue" | "steer" | "redirect") {
+    if !matches!(how, "queue" | "steer" | "redirect" | "inject") {
         return Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Invalid,
-            "how must be queue, steer or redirect",
+            "how must be queue, steer, redirect or inject",
         ));
     }
     let dest = if target == "parent" {
@@ -5322,8 +5373,8 @@ fn post_to_turn(
     if history::worktree_removed(&svc.state, id)? {
         return Err(format!("session {id} worktree was removed").into());
     }
-    if !matches!(send.how, "queue" | "steer" | "redirect") {
-        return Err("how must be queue, steer or redirect".into());
+    if !matches!(send.how, "queue" | "steer" | "redirect" | "inject") {
+        return Err("how must be queue, steer, redirect or inject".into());
     }
     if send.how == "queue" {
         if turn_id.is_some() {
@@ -5337,6 +5388,7 @@ fn post_to_turn(
         "queue" => post_queue(svc, id, &send)?,
         "steer" => post_steer(svc, id, &send, turn_id)?,
         "redirect" => post_redirect(svc, id, &send, turn_id)?,
+        "inject" => post_inject(svc, id, &send, turn_id)?,
         _ => unreachable!(),
     };
     if let Some(body) = posted.poke.take()
@@ -5524,6 +5576,7 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
         history::set_unattended(&svc.state, &slot.id, count + 1)?;
     }
     guard.delivering.insert(event.seq);
+    let injected = guard.take_injected();
     let turn = Turn::new(next_id, !is_acp_session(&svc.state, id), depth);
     let turn_id = turn.id.clone();
     publish_question_asked(svc, &slot, &mut guard, send, &turn_id);
@@ -5543,6 +5596,8 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
         origin: send.origin.cloned(),
         from: Some(send.from.to_owned()),
         from_name: send.from_name.clone(),
+        surface: None,
+        injected,
         turn,
     };
     let svc = svc.clone();
@@ -5552,6 +5607,140 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
         duplicate: false,
         retained: false,
         turn_id: Some(turn_id),
+        poke: None,
+    })
+}
+
+/// Client-initiated `inbox/inject`: deliver inline when an accepting turn is
+/// active, otherwise buffer in `Entry.injected` without starting a turn.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn inject_op(
+    svc: &Service,
+    id: &str,
+    text: &str,
+    images: Vec<ImageRef>,
+    origin: Option<Value>,
+    claim: Option<Claim>,
+    make_claim: impl FnOnce(i64, Option<&str>) -> Value,
+) -> std::result::Result<(i64, Option<String>), OpError> {
+    if text.trim().is_empty() {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            "inject message cannot be empty",
+        ));
+    }
+    if history::worktree_removed(&svc.state, id).map_err(OpError::classify)? {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            format!("session {id} worktree was removed"),
+        ));
+    }
+    let session_slot = slot(&svc.registry, &svc.state, id).map_err(OpError::classify)?;
+    let (seq, target_turn) = {
+        let _events = session_slot.event_lock.lock().unwrap();
+        let mut guard = session_slot.entry.lock().unwrap();
+        ensure_not_foreground(&svc.state, id, &guard).map_err(OpError::classify)?;
+        let inline_turn = guard
+            .working
+            .then(|| guard.active.clone())
+            .flatten()
+            .filter(|active| {
+                active.steerable
+                    && active.accepting_steer.load(Ordering::Acquire)
+                    && guard.decision_summary.is_none()
+            })
+            .map(|active| active.id.clone());
+        let mut payload = with_images(json!({"text": text, "how": "inject"}), &images);
+        if let Some(turn_id) = &inline_turn {
+            payload["target_turn"] = json!(turn_id);
+        }
+        let turn_label = inline_turn.as_deref().unwrap_or("inbox");
+        let event = append_inbox(
+            svc,
+            &session_slot,
+            &mut guard,
+            turn_label,
+            "inbox_queued",
+            payload,
+            None,
+            origin.as_ref(),
+        )
+        .map_err(OpError::classify)?;
+        let msg = InboxMessage {
+            seq: event.seq,
+            images,
+            text: text.to_owned(),
+            origin,
+            from: None,
+            from_name: None,
+            depth: 0,
+            how: "inject".into(),
+            todo: None,
+            mode: None,
+            sandbox: None,
+        };
+        if inline_turn.is_some() {
+            guard.steers.push_back(msg);
+        } else {
+            guard.injected.push_back(msg);
+        }
+        (event.seq, inline_turn)
+    };
+    let claim_val = make_claim(seq, target_turn.as_deref());
+    answered(claim, &claim_val).map_err(OpError::classify)?;
+    Ok((seq, target_turn))
+}
+
+fn post_inject(
+    svc: &Service,
+    id: &str,
+    send: &AgentSend<'_>,
+    turn_id: Option<&str>,
+) -> Result<Posted> {
+    let depth = message_depth(send);
+    let slot = slot(&svc.registry, &svc.state, id)?;
+    let _events = slot.event_lock.lock().unwrap();
+    let mut guard = slot.entry.lock().unwrap();
+    check_target_turn(id, turn_id, guard.active.as_ref())?;
+    if let Some(posted) = duplicate_send(svc, id, send, turn_id)? {
+        return Ok(posted);
+    }
+    ensure_not_foreground(&svc.state, id, &guard)?;
+    let inline_turn = guard
+        .working
+        .then(|| guard.active.clone())
+        .flatten()
+        .filter(|active| {
+            active.steerable
+                && active.accepting_steer.load(Ordering::Acquire)
+                && guard.decision_summary.is_none()
+        })
+        .map(|active| active.id.clone());
+    let mut payload = send_payload(send, depth, inline_turn.as_deref());
+    payload["how"] = json!("inject");
+    let turn_label = inline_turn.as_deref().unwrap_or("inbox");
+    let event = append_inbox(
+        svc,
+        &slot,
+        &mut guard,
+        turn_label,
+        "inbox_queued",
+        payload,
+        None,
+        None,
+    )?;
+    let message = inbox_message(event.seq, send, depth);
+    if inline_turn.is_some() {
+        guard.steers.push_back(message);
+    } else {
+        guard.injected.push_back(message);
+    }
+    arm_notify(svc, id, send, event.seq, inline_turn.as_deref());
+    Ok(Posted {
+        seq: event.seq,
+        duplicate: false,
+        retained: false,
+        turn_id: inline_turn,
         poke: None,
     })
 }
@@ -5704,7 +5893,13 @@ fn fire_watches(svc: &Service, target: &str, kind: &str, body: &str) {
     };
     let name = session_name(svc, target);
     for watch in watches {
-        let how = if watch.wake { "queue" } else { "steer" };
+        let how = if watch.wake {
+            "queue"
+        } else if watch.inject {
+            "inject"
+        } else {
+            "steer"
+        };
         let delivered = post_message(
             svc,
             &watch.holder,
@@ -7047,10 +7242,10 @@ pub(crate) fn session_send_op(
             "session.send needs text",
         ));
     }
-    if !matches!(how, "queue" | "steer" | "redirect") {
+    if !matches!(how, "queue" | "steer" | "redirect" | "inject") {
         return Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Invalid,
-            "how must be queue, steer or redirect",
+            "how must be queue, steer, redirect or inject",
         ));
     }
     let target = caller_target_op(svc, caller, raw_target)?;
@@ -7630,6 +7825,52 @@ fn dispatch_scoped_watches(svc: &Service) -> bool {
                         break;
                     }
                 }
+            } else if watch.inject {
+                let from = format!("watch:{}:{}", watch.id, event.cursor);
+                if let Ok(Some(_)) =
+                    history::find_inbox_event_by_from(&svc.state, &watch.holder, &from)
+                {
+                    if finish_watch_event(svc, &watch, event.cursor) {
+                        break;
+                    }
+                    continue;
+                }
+                let text = format_scoped_watch_text(&watch, &event);
+                let origin = json!({"channel": &from});
+                match post_message(
+                    svc,
+                    &watch.holder,
+                    AgentSend {
+                        text: &text,
+                        how: "inject",
+                        from: &from,
+                        from_name: target_name.clone(),
+                        sender_depth: watch.setter_depth,
+                        sender_turn: "",
+                        callback: true,
+                        retain_when_idle: false,
+                        notify: Some(false),
+                        question_id: None,
+                        origin: Some(&origin),
+                        claim_due_schedule: None,
+                    },
+                ) {
+                    Ok(posted) if posted.seq > 0 || posted.duplicate => {
+                        if finish_watch_event(svc, &watch, event.cursor) {
+                            break;
+                        }
+                    }
+                    Ok(_) => break,
+                    Err(err) if schedule_error_is_transient(&err) => break,
+                    Err(_) if svc.stopping.load(Ordering::Acquire) => return has_watches,
+                    Err(err) => {
+                        tracing::warn!("watch {} inject delivery failed: {err}", watch.id);
+                        if schedule_error_is_permanent(&err) {
+                            let _ = history::delete_watch(&svc.state, &watch.holder, &watch.id);
+                        }
+                        break;
+                    }
+                }
             } else {
                 // Notify-only W2 watches record a replayable session_notice and never wake or steer.
                 let from = format!("watch:{}", watch.id);
@@ -7731,7 +7972,7 @@ pub(crate) fn session_watch_op(
     let scoped = clean_source.is_some() || clean_prompt.is_some() || has_w2_kind;
     let target = caller_target_op(svc, &params.session_id, &params.target)?;
     let depth = sender_depth(svc, &params.session_id);
-    let watch_id = history::replace_watch(
+    let watch_id = history::replace_watch_with_inject(
         &svc.state,
         history::NewWatch {
             holder: &params.session_id,
@@ -7744,6 +7985,7 @@ pub(crate) fn session_watch_op(
             prompt: clean_prompt,
             scoped,
         },
+        params.inject,
     )
     .map_err(OpError::classify)?;
     if scoped {
@@ -7904,6 +8146,8 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
             origin,
             from,
             from_name,
+            surface,
+            injected,
             turn,
         } = work;
         let is_compact = matches!(op, TurnOp::Compact {});
@@ -7919,6 +8163,8 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
                 turn: Arc::clone(&turn),
             }) as Box<dyn Inbox>
         }));
+        active.set_client_surface(if is_message { surface } else { None });
+        active.set_pending_injects(if is_message { injected } else { Vec::new() });
         let question_id = if matches!(op, TurnOp::Message(_)) {
             let question_id = source_seq.and_then(|seq| {
                 history::event_question(&svc.state, active.id(), seq)
@@ -8558,6 +8804,7 @@ fn close(
             Ok(false) => {
                 unattended_hit = true;
                 guard.delivering.remove(&message.seq);
+                guard.surfaces.remove(&message.seq);
                 let _ = history::mark_retained(&svc.state, &slot.id, message.seq);
                 resolve_dropped_question(
                     svc,
@@ -8609,6 +8856,8 @@ fn close(
             Some(format!("turn failed: {error}"))
         } else if unattended_hit {
             Some("unattended wake limit reached".to_owned())
+        } else if let Ok(Some((reason, _))) = history::goal_blocked(&svc.state, &slot.id) {
+            Some(format!("blocked: {reason}"))
         } else {
             let goal = history::goal_state_at(&svc.state, &slot.id).ok().flatten();
             let until_todos = goal
@@ -8675,6 +8924,8 @@ fn close(
             !is_acp_session(&svc.state, &slot.id),
             message.depth,
         );
+        let surface = guard.surfaces.remove(&message.seq);
+        let injected = guard.take_injected();
         guard.active = Some(Arc::clone(&next_turn));
         return (
             Some(Work {
@@ -8684,6 +8935,8 @@ fn close(
                 origin: message.origin,
                 from: message.from,
                 from_name: message.from_name,
+                surface,
+                injected,
                 turn: next_turn,
             }),
             None,
@@ -8708,6 +8961,8 @@ fn close(
                 origin: None,
                 from: None,
                 from_name: None,
+                surface: None,
+                injected: Vec::new(),
                 turn: next_turn,
             }),
             None,
@@ -8856,10 +9111,12 @@ pub(crate) fn slot(registry: &Registry, state: &Path, id: &str) -> Result<Sessio
         .entry(id.to_owned())
         .or_insert_with(|| {
             let mut queue = VecDeque::new();
+            let mut injected = VecDeque::new();
             let mut redirect = None;
             for msg in pending {
                 match msg.how.as_str() {
                     "queue" => queue.push_back(msg),
+                    "inject" => injected.push_back(msg),
                     "redirect" => redirect = Some(msg),
                     _ => {}
                 }
@@ -8867,6 +9124,7 @@ pub(crate) fn slot(registry: &Registry, state: &Path, id: &str) -> Result<Sessio
             SessionSlot {
                 entry: Arc::new(Mutex::new(Entry {
                     queue,
+                    injected,
                     redirect,
                     queue_paused: meta.queue_paused,
                     ..Default::default()
@@ -10057,6 +10315,176 @@ mod tests {
                 .unwrap()
                 .iter()
                 .all(|j| j.id != recurring.id)
+        );
+    }
+
+    #[test]
+    fn post_inject_buffers_idle_restores_and_delivers_on_next_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+        let ws = root.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let h = crate::history::History::create(
+            &ws,
+            &state,
+            &crate::config::SessionConfig::default(),
+            &json!({}),
+            None,
+        )
+        .unwrap();
+        let id = h.session.clone();
+        drop(h);
+
+        let svc = Service {
+            state: state.clone(),
+            settings: Arc::new(Settings::default()),
+            registry: Arc::new(Mutex::new(HashMap::new())),
+            watchers: Arc::new(Mutex::new(Vec::new())),
+            lifecycle: Arc::new(Mutex::new(())),
+            stopping: Arc::new(AtomicBool::new(false)),
+            spawned: Arc::new(Mutex::new(Vec::new())),
+            bridges: Arc::new(Mutex::new(Vec::new())),
+            config: None,
+            jobs: Arc::new(Mutex::new(JobsState::default())),
+            btw_cancels: Arc::new(Mutex::new(HashMap::new())),
+            acp_sessions: Arc::new(Mutex::new(HashMap::new())),
+            pty: Arc::new(crate::pty::PtyManager::new()),
+            started: Instant::now(),
+            started_at: 0,
+            listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
+            scheduler_wake: Arc::new((Mutex::new(false), Condvar::new())),
+            turn_notify: watch::channel(0).0,
+            question_notify: watch::channel(0).0,
+            group_notify: watch::channel(0).0,
+        };
+
+        let posted = post_inject(
+            &svc,
+            &id,
+            &AgentSend {
+                text: "remember this",
+                how: "inject",
+                from: "watch:w1:1",
+                from_name: None,
+                sender_depth: 0,
+                sender_turn: "",
+                callback: true,
+                retain_when_idle: false,
+                notify: Some(false),
+                question_id: None,
+                origin: None,
+                claim_due_schedule: None,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(posted.turn_id.is_none());
+        assert_eq!(crate::history::unattended_wakes(&state, &id).unwrap(), 0);
+        let delivery =
+            delivery_op(&svc, &id, posted.seq, None).unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(delivery.state, "injected");
+        {
+            let s = slot(&svc.registry, &svc.state, &id).unwrap();
+            let guard = s.entry.lock().unwrap();
+            assert!(!guard.working);
+            assert_eq!(guard.injected.len(), 1);
+            assert_eq!(guard.injected[0].seq, posted.seq);
+        }
+
+        // Simulate daemon restart: drop registry entry and recover via slot().
+        svc.registry.lock().unwrap().clear();
+        let recovered = slot(&svc.registry, &svc.state, &id).unwrap();
+        let taken = {
+            let mut guard = recovered.entry.lock().unwrap();
+            assert_eq!(guard.injected.len(), 1);
+            let drained = guard.take_injected();
+            assert!(guard.injected.is_empty());
+            assert!(guard.delivering.contains(&posted.seq));
+            drained
+        };
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].text, "remember this");
+        assert_eq!(taken[0].how, "inject");
+    }
+
+    #[test]
+    fn goal_blocked_stops_auto_continuation() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+        let ws = root.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let h = crate::history::History::create(
+            &ws,
+            &state,
+            &crate::config::SessionConfig::default(),
+            &json!({}),
+            None,
+        )
+        .unwrap();
+        let id = h.session.clone();
+        drop(h);
+
+        let svc = Service {
+            state: state.clone(),
+            settings: Arc::new(Settings::default()),
+            registry: Arc::new(Mutex::new(HashMap::new())),
+            watchers: Arc::new(Mutex::new(Vec::new())),
+            lifecycle: Arc::new(Mutex::new(())),
+            stopping: Arc::new(AtomicBool::new(false)),
+            spawned: Arc::new(Mutex::new(Vec::new())),
+            bridges: Arc::new(Mutex::new(Vec::new())),
+            config: None,
+            jobs: Arc::new(Mutex::new(JobsState::default())),
+            btw_cancels: Arc::new(Mutex::new(HashMap::new())),
+            acp_sessions: Arc::new(Mutex::new(HashMap::new())),
+            pty: Arc::new(crate::pty::PtyManager::new()),
+            started: Instant::now(),
+            started_at: 0,
+            listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
+            scheduler_wake: Arc::new((Mutex::new(false), Condvar::new())),
+            turn_notify: watch::channel(0).0,
+            question_notify: watch::channel(0).0,
+            group_notify: watch::channel(0).0,
+        };
+
+        let s = slot(&svc.registry, &svc.state, &id).unwrap();
+        let turn = Turn::new("t1".into(), true, 0);
+        {
+            let mut guard = s.entry.lock().unwrap();
+            guard.active = Some(Arc::clone(&turn));
+            guard.working = true;
+        }
+        publish_on(&svc, &id, "goal", "goal_set", &json!({"text": "ship it"}));
+        publish_on(
+            &svc,
+            &id,
+            "auto",
+            "auto_started",
+            &json!({"budget": {}, "started_at": crate::schedule::now_millis()}),
+        );
+        publish_on(
+            &svc,
+            &id,
+            "t1",
+            "goal_blocked",
+            &json!({"reason": "waiting on API credentials", "category": "external"}),
+        );
+
+        let mut session = None;
+        let (next, auto_prompt) = close(&svc, &s, &turn, Ok("paused".into()), None, &mut session);
+        assert!(next.is_none());
+        assert!(auto_prompt.is_none());
+
+        let events = crate::history::read(&state, &id, 0).unwrap();
+        let stopped = events
+            .into_iter()
+            .rfind(|ev| ev.kind == "auto_stopped")
+            .expect("auto_stopped emitted");
+        assert_eq!(
+            stopped.payload["reason"],
+            "blocked: waiting on API credentials"
         );
     }
 }

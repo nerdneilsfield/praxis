@@ -648,6 +648,12 @@ fn status_bar(app: &App, width: u16, sidebar: bool) -> Line<'static> {
         let spinner = ["⠋", "⠙", "⠸", "⠴"][app.frame % 4];
         let action = if !app.questions.is_empty() {
             "等待回答".to_owned()
+        } else if app
+            .turn_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("compact-"))
+        {
+            "整理上下文中 · 可输入排队".to_owned()
         } else if let Some(line) = app.activity.line(crate::schedule::now_millis()) {
             line
         } else {
@@ -668,6 +674,11 @@ fn status_bar(app: &App, width: u16, sidebar: bool) -> Line<'static> {
         match (&app.link, app.end) {
             (Link::Connecting, _) => ("●", "连接中".to_owned(), theme::palette().warn),
             (Link::Offline(error), _) => ("●", format!("离线 · {error}"), theme::palette().error),
+            _ if app.blocked.is_some() => (
+                "●",
+                format!("阻塞 · {}", app.blocked.as_ref().unwrap().reason),
+                theme::palette().error,
+            ),
             (_, Some(End::Cancelled)) => ("●", "已取消".to_owned(), theme::palette().warn),
             (_, Some(End::Failed)) => ("●", "失败".to_owned(), theme::palette().error),
             _ => ("●", "空闲".to_owned(), theme::palette().ok),
@@ -2738,6 +2749,13 @@ fn job_status_label(status: JobStatus) -> (String, ratatui::style::Color) {
 
 fn session_state_label(app: &App) -> (String, ratatui::style::Color) {
     if app.busy && matches!(app.link, Link::Ready) {
+        if app
+            .turn_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("compact-"))
+        {
+            return ("整理上下文".to_owned(), theme::palette().warn);
+        }
         let action = match &app.running {
             Some(running) => format!("执行 {}", cell::language_name(running.language)),
             None if app.turn_id.is_none() => "提交中".to_owned(),
@@ -2754,6 +2772,10 @@ fn session_state_label(app: &App) -> (String, ratatui::style::Color) {
     match (&app.link, app.end) {
         (Link::Connecting, _) => ("连接中".to_owned(), theme::palette().warn),
         (Link::Offline(_), _) => ("离线".to_owned(), theme::palette().error),
+        _ if app.blocked.is_some() => (
+            format!("阻塞 · {}", app.blocked.as_ref().unwrap().reason),
+            theme::palette().error,
+        ),
         (_, Some(End::Cancelled)) => ("已取消".to_owned(), theme::palette().warn),
         (_, Some(End::Failed)) => ("失败".to_owned(), theme::palette().error),
         _ => ("空闲".to_owned(), theme::palette().ok),
@@ -3722,7 +3744,61 @@ pub(super) fn status_overview_lines(
             .map(|line| Line::raw(line.to_owned())),
     );
 
+    // 9. Provider quotas
+    if !data.quotas.is_empty() {
+        let now_ms = crate::schedule::now_millis();
+        section(&mut lines, "配额快照");
+        for q in &data.quotas {
+            let target = match q.account.as_deref().filter(|s| !s.is_empty()) {
+                Some(account) => format!("{} ({account})", q.provider),
+                None => q.provider.clone(),
+            };
+            let summary = quota_summary(q, now_ms);
+            let cooled = q.cooled_until.is_some_and(|until| until > now_ms);
+            let mut spans = vec![
+                Span::raw(format!("  {target}")),
+                Span::styled(
+                    format!(
+                        " · {}",
+                        if summary.is_empty() {
+                            "无窗口数据".to_owned()
+                        } else {
+                            summary
+                        }
+                    ),
+                    if cooled {
+                        theme::fg(theme::palette().warn)
+                    } else {
+                        theme::muted()
+                    },
+                ),
+            ];
+            if let Some(reason) = q.reason.as_deref().filter(|s| !s.is_empty()) {
+                spans.push(Span::styled(format!(" · {reason}"), theme::muted()));
+            }
+            lines.push(Line::from(spans));
+        }
+    }
+
     lines
+}
+
+pub(super) fn quota_summary(snapshot: &crate::rpc::types::QuotaSnapshot, now_ms: i64) -> String {
+    let mut parts = Vec::new();
+    if let Some(until) = snapshot.cooled_until.filter(|&until| until > now_ms) {
+        let left = Duration::from_millis((until - now_ms) as u64);
+        parts.push(format!("冷却 {}", countdown(left)));
+    }
+    for w in &snapshot.windows {
+        if let Some(pct) = w.used_percent {
+            parts.push(format!("{} {:.0}%", w.label, pct));
+        } else if let (Some(rem), Some(lim)) = (w.remaining, w.limit) {
+            parts.push(format!("{} {rem}/{lim}", w.label));
+        } else if let Some(rem) = w.remaining {
+            parts.push(format!("{} 剩{rem}", w.label));
+        }
+    }
+    parts.join(" · ")
 }
 
 /// The full-screen layout: the tab bar, the conversation as a timeline that
@@ -4580,16 +4656,29 @@ fn row_state(app: &App, session: &crate::history::BoardSession) -> (String, rata
     }
     if let Some(live) = app.live(id) {
         let seconds = live.since.elapsed().as_secs();
-        let action = match app.showing(id) {
-            Some(tab) if tab.running.is_some() => format!(
-                "执行 {}",
-                cell::language_name(tab.running.as_ref().map_or("", |running| running.language))
-            ),
-            Some(tab) if tab.streaming() => "生成".to_owned(),
-            Some(_) => "等待模型".to_owned(),
-            None => "运行中".to_owned(),
+        let action = if live
+            .turn
+            .as_deref()
+            .is_some_and(|t| t.starts_with("compact-"))
+        {
+            "整理上下文".to_owned()
+        } else {
+            match app.showing(id) {
+                Some(tab) if tab.running.is_some() => format!(
+                    "执行 {}",
+                    cell::language_name(
+                        tab.running.as_ref().map_or("", |running| running.language)
+                    )
+                ),
+                Some(tab) if tab.streaming() => "生成".to_owned(),
+                Some(_) => "等待模型".to_owned(),
+                None => "运行中".to_owned(),
+            }
         };
         return (format!("{action} · {seconds}s"), theme::palette().warn);
+    }
+    if let Some(blocked) = app.blocked_info(id) {
+        return (format!("阻塞 · {}", blocked.reason), theme::palette().error);
     }
     if session.limited {
         return ("已达无人值守上限".into(), theme::palette().warn);
@@ -4635,6 +4724,13 @@ fn progress(
         ),
         popup::workspace_label(&item.workspace),
     ];
+    if let Some(blocked) = app.blocked_info(session) {
+        let detail = match &blocked.category {
+            Some(cat) => format!("阻塞 [{cat}] · {}", blocked.reason),
+            None => format!("阻塞 · {}", blocked.reason),
+        };
+        info.push(detail);
+    }
     if let Some(tab) = app.showing(session) {
         if let Some(todo) = tab.todo.iter().find(|i| i.status != "done") {
             info.push(format!("计划 · {}", todo.text));
