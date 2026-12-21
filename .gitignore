@@ -32,3 +32,4 @@ __pycache__/
 /.cw/
 /web/node_modules/
 /web/dist/
+/web/*.tsbuildinfo
