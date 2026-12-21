@@ -20,6 +20,7 @@ import {
   PanelLeft,
   PanelRight,
   PanelRightClose,
+  Settings,
   SlidersHorizontal,
   Terminal,
   X,
@@ -174,6 +175,7 @@ export const App: React.FC = () => {
   const setViewMode = useAppStore((s) => s.setViewMode);
   const toggleStudioFullscreen = useAppStore((s) => s.toggleStudioFullscreen);
   const setActiveModal = useAppStore((s) => s.setActiveModal);
+  const openStatusTab = useAppStore((s) => s.openStatusTab);
   const cycleDetailLevel = useAppStore((s) => s.cycleDetailLevel);
   const openTabs = useAppStore((s) => s.openTabs);
   const activeSessionId = useAppStore((s) => s.activeSessionId);
@@ -750,6 +752,16 @@ export const App: React.FC = () => {
           >
             <Command size={12} />
             <span className="hidden sm:inline">K</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => openStatusTab("auth")}
+            className="inline-flex h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
+            title="Provider、账户与配额设置 (/auth)"
+            aria-label="Provider 与账户设置"
+          >
+            <Settings size={14} />
           </button>
 
           <button

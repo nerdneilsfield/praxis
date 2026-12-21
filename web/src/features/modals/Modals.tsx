@@ -4,6 +4,7 @@ import { Command as Cmdk } from "cmdk";
 import {
   Activity,
   AlertTriangle,
+  ArrowRight,
   Bot,
   CheckCircle2,
   Command,
@@ -18,12 +19,18 @@ import {
   RotateCcw,
   Search,
   Server,
+  Settings,
   Sparkles,
   Wrench,
   X,
 } from "lucide-react";
 import { rpc } from "../../rpc/client";
-import type { SearchHit, SearchSort } from "../../rpc/types.generated";
+import type {
+  QuotaSnapshot,
+  QuotaWindow,
+  SearchHit,
+  SearchSort,
+} from "../../rpc/types.generated";
 import {
   DETAIL_PRESET_META,
   DETAIL_PRESET_ORDER,
@@ -32,6 +39,135 @@ import {
   type StatusModalTab,
 } from "../../stores/app";
 import { SLASH_COMMANDS } from "../chat/slashCommands";
+
+type AuthActionRpc = {
+  call: (
+    method: "auth/use" | "auth/logout",
+    params: { provider: string; account?: string | null },
+  ) => Promise<unknown>;
+};
+
+const authActionRpc = rpc as unknown as AuthActionRpc;
+
+function formatResetCountdown(targetMs: number, nowMs: number): string {
+  const diffSec = Math.max(0, Math.round((targetMs - nowMs) / 1000));
+  if (diffSec <= 0) return "即将重置";
+  const mins = Math.floor(diffSec / 60);
+  const hours = Math.floor(mins / 60);
+  const days = Math.floor(hours / 24);
+  if (days > 0) return `${days}d ${hours % 24}h`;
+  if (hours > 0) return `${hours}h ${mins % 60}m`;
+  if (mins > 0) return `${mins}m`;
+  return `${diffSec}s`;
+}
+
+function windowPercent(w: QuotaWindow): number | null {
+  if (typeof w.used_percent === "number" && Number.isFinite(w.used_percent)) {
+    return Math.max(0, Math.min(100, w.used_percent));
+  }
+  if (
+    typeof w.limit === "number" &&
+    w.limit > 0 &&
+    typeof w.remaining === "number" &&
+    Number.isFinite(w.remaining)
+  ) {
+    return Math.max(0, Math.min(100, ((w.limit - w.remaining) / w.limit) * 100));
+  }
+  return null;
+}
+
+function parseFailoverChain(
+  fields: Record<string, { value?: unknown; source?: string }> | undefined,
+  rawConfig: Record<string, unknown> | undefined,
+): string[] {
+  const candidate =
+    fields?.["model.fallback"]?.value ??
+    fields?.failover_models?.value ??
+    rawConfig?.failover_models;
+  if (Array.isArray(candidate)) {
+    return candidate.map((x) => String(x).trim()).filter(Boolean);
+  }
+  if (typeof candidate === "string") {
+    const trimmed = candidate.trim();
+    if (!trimmed) return [];
+    if (trimmed.startsWith("[")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) {
+          return parsed.map((x) => String(x).trim()).filter(Boolean);
+        }
+      } catch {
+        // fall through to CSV split
+      }
+    }
+    return trimmed
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+const QuotaBars: React.FC<{ snapshot: QuotaSnapshot }> = ({ snapshot }) => {
+  const now = Date.now();
+  const cooled = Boolean(snapshot.cooled_until && snapshot.cooled_until > now);
+  if (snapshot.windows.length === 0 && !cooled) return null;
+
+  return (
+    <div className="mt-1.5 space-y-1">
+      {cooled && snapshot.cooled_until && (
+        <div
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px]"
+          style={{ background: "var(--warn-soft)", color: "var(--warn)" }}
+        >
+          <AlertTriangle size={10} />
+          <span>
+            冷却中 · 剩余 {formatResetCountdown(snapshot.cooled_until, now)}
+            {snapshot.reason ? ` (${snapshot.reason})` : ""}
+          </span>
+        </div>
+      )}
+      {snapshot.windows.map((w, idx) => {
+        const pct = windowPercent(w);
+        const barColor =
+          pct === null
+            ? "var(--accent)"
+            : pct >= 85
+              ? "var(--danger)"
+              : pct >= 65
+                ? "var(--warn)"
+                : "var(--ok)";
+        return (
+          <div key={`${w.label}-${idx}`} className="space-y-0.5">
+            <div className="flex items-center justify-between gap-2 text-[10px]">
+              <span className="mono font-medium" style={{ color: "var(--text-secondary)" }}>
+                {w.label}
+                {pct !== null ? ` ${Math.round(pct)}%` : ""}
+                {pct === null && w.remaining != null ? ` 剩 ${w.remaining}` : ""}
+              </span>
+              {w.resets_at ? (
+                <span className="tabular" style={{ color: "var(--text-muted)" }}>
+                  重置 {formatResetCountdown(w.resets_at, now)}
+                </span>
+              ) : null}
+            </div>
+            {pct !== null && (
+              <div
+                className="h-1.5 overflow-hidden rounded-full"
+                style={{ background: "var(--bg-elevated)" }}
+              >
+                <div
+                  className="h-full transition-all"
+                  style={{ width: `${pct}%`, background: barColor }}
+                />
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+};
 
 const ModalShell: React.FC<{
   title: string;
@@ -145,6 +281,8 @@ export const Modals: React.FC<{
   const [logStderr, setLogStderr] = useState(false);
   const [logLines, setLogLines] = useState(200);
   const [confirmStopDaemon, setConfirmStopDaemon] = useState(false);
+  const [authBusyKey, setAuthBusyKey] = useState<string | null>(null);
+  const [confirmLogoutKey, setConfirmLogoutKey] = useState<string | null>(null);
 
   const effectiveWorkspace = selectedWorkspace ?? defaultWorkspace ?? undefined;
 
@@ -218,13 +356,23 @@ export const Modals: React.FC<{
   const { data: configData } = useQuery({
     queryKey: ["config-show", effectiveWorkspace],
     queryFn: () => rpc.call("config/show", { workspace: effectiveWorkspace, sources: true }),
-    enabled: activeModal === "status" && statusTab === "config",
+    enabled: activeModal === "status" && (statusTab === "config" || statusTab === "auth"),
   });
 
-  const { data: authData } = useQuery({
+  const {
+    data: authData,
+    refetch: refetchAuth,
+    isFetching: authFetching,
+  } = useQuery({
     queryKey: ["auth-status"],
     queryFn: () => rpc.call("auth/status", {}),
     enabled: activeModal === "status" && statusTab === "auth",
+  });
+
+  const { data: activeSessionShow } = useQuery({
+    queryKey: ["session-show", activeSessionId],
+    queryFn: () => rpc.call("session/show", { session_id: activeSessionId! }),
+    enabled: activeModal === "status" && statusTab === "auth" && Boolean(activeSessionId),
   });
 
   const { data: logsData, refetch: refetchLogs, isFetching: logsFetching } = useQuery({
@@ -424,6 +572,23 @@ export const Modals: React.FC<{
                     </span>
                   </Cmdk.Item>
                 ))}
+              </Cmdk.Group>
+
+              <Cmdk.Group heading="系统与设置">
+                <Cmdk.Item
+                  value="settings provider account auth quota failover model"
+                  onSelect={() => {
+                    useAppStore.getState().openStatusTab("auth");
+                  }}
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Settings size={12} style={{ color: "var(--accent)" }} />
+                    <span className="font-medium">Provider、账户与配额设置</span>
+                  </span>
+                  <span className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    /auth
+                  </span>
+                </Cmdk.Item>
               </Cmdk.Group>
             </Cmdk.List>
           </Cmdk>
@@ -935,7 +1100,7 @@ export const Modals: React.FC<{
       { id: "mcp", label: "MCP" },
       { id: "skills", label: "Skills" },
       { id: "config", label: "配置" },
-      { id: "auth", label: "认证" },
+      { id: "auth", label: "Provider & 账户" },
       { id: "logs", label: "日志" },
     ];
 
@@ -1239,42 +1404,360 @@ export const Modals: React.FC<{
             </pre>
           )}
 
-          {statusTab === "auth" && (
-            <div className="space-y-2">
-              {(authData?.providers ?? []).length > 0 ? (
-                authData!.providers.map((p) => (
-                  <div
-                    key={p.id}
-                    className="flex items-center justify-between rounded-md border p-2.5"
-                    style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
-                  >
-                    <div className="flex items-center gap-2">
-                      <KeyRound size={14} style={{ color: p.logged_in ? "var(--ok)" : "var(--text-muted)" }} />
-                      <div>
-                        <div className="font-semibold">{p.label || p.id}</div>
-                        <div className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
-                          {p.account_id || (p.accounts?.length ? `${p.accounts.length} 个账号` : p.id)}
-                        </div>
-                      </div>
-                    </div>
-                    <span
-                      className="rounded px-2 py-0.5 text-[11px] font-medium"
-                      style={{
-                        background: p.logged_in ? "var(--ok-soft)" : "var(--bg-elevated)",
-                        color: p.logged_in ? "var(--ok)" : "var(--text-muted)",
-                      }}
+          {statusTab === "auth" && (() => {
+            const rawConfig = configData as Record<string, unknown> | undefined;
+            const fields = rawConfig?.fields as
+              | Record<string, { value?: unknown; source?: string }>
+              | undefined;
+            const defaultModelName = String(fields?.["model.name"]?.value ?? "");
+            const defaultProvider = String(fields?.["model.provider"]?.value ?? "");
+            const defaultEffort = String(fields?.["model.effort"]?.value ?? "");
+            const sessionModel = String(
+              (activeSessionShow as Record<string, unknown> | undefined)?.model ?? "",
+            );
+            const displayModel = sessionModel || defaultModelName;
+            const failoverModels = parseFailoverChain(fields, rawConfig);
+            const quotas = authData?.quotas ?? [];
+
+            const switchActiveAccount = async (providerId: string, accountName: string) => {
+              const key = `use:${providerId}:${accountName}`;
+              setAuthBusyKey(key);
+              try {
+                await authActionRpc.call("auth/use", {
+                  provider: providerId,
+                  account: accountName,
+                });
+                await refetchAuth();
+                pushToast("ok", `已切换 ${providerId} 活跃账户为 ${accountName}`);
+              } catch (err) {
+                pushToast(
+                  "error",
+                  `切换账户失败: ${err instanceof Error ? err.message : String(err)}`,
+                );
+              } finally {
+                setAuthBusyKey(null);
+              }
+            };
+
+            const logoutAccount = async (providerId: string, accountName?: string | null) => {
+              const key = `logout:${providerId}:${accountName ?? ""}`;
+              setConfirmLogoutKey(null);
+              setAuthBusyKey(key);
+              try {
+                await authActionRpc.call("auth/logout", {
+                  provider: providerId,
+                  account: accountName ?? undefined,
+                });
+                await refetchAuth();
+                pushToast(
+                  "ok",
+                  accountName
+                    ? `已登出 ${providerId} (${accountName})`
+                    : `已登出 ${providerId}`,
+                );
+              } catch (err) {
+                pushToast(
+                  "error",
+                  `登出失败: ${err instanceof Error ? err.message : String(err)}`,
+                );
+              } finally {
+                setAuthBusyKey(null);
+              }
+            };
+
+            return (
+              <div className="space-y-3">
+                {/* Model & Failover Chain */}
+                <div
+                  className="space-y-2 rounded-md border p-3"
+                  style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold">模型与容灾链 (Model & Failover)</span>
+                    <button
+                      type="button"
+                      onClick={() => void refetchAuth()}
+                      className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                      style={{ borderColor: "var(--border-default)" }}
                     >
-                      {p.logged_in ? "已登录" : "未登录"}
-                    </span>
+                      <RefreshCw size={11} className={authFetching ? "animate-spin" : ""} />
+                      刷新
+                    </button>
                   </div>
-                ))
-              ) : (
-                <div className="p-6 text-center" style={{ color: "var(--text-muted)" }}>
-                  加载认证状态中...
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <div
+                      className="rounded border p-2"
+                      style={{ borderColor: "var(--border-subtle)", background: "var(--bg-surface)" }}
+                    >
+                      <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                        {sessionModel ? "当前会话模型" : "全局默认模型"}
+                      </div>
+                      <div className="mono mt-0.5 truncate font-semibold" style={{ color: "var(--accent)" }}>
+                        {displayModel || "未指定"}
+                      </div>
+                      {(defaultProvider || defaultEffort) && (
+                        <div className="mono mt-0.5 text-[10px]" style={{ color: "var(--text-muted)" }}>
+                          {[defaultProvider, defaultEffort].filter(Boolean).join(" · ")}
+                        </div>
+                      )}
+                      {sessionModel && defaultModelName && sessionModel !== defaultModelName && (
+                        <div className="mono mt-0.5 text-[10px]" style={{ color: "var(--text-muted)" }}>
+                          全局默认: {defaultModelName}
+                        </div>
+                      )}
+                    </div>
+                    <div
+                      className="rounded border p-2"
+                      style={{ borderColor: "var(--border-subtle)", background: "var(--bg-surface)" }}
+                    >
+                      <div className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                        容灾备选链 (failover_models)
+                      </div>
+                      {failoverModels.length > 0 ? (
+                        <div className="mt-1 flex flex-wrap items-center gap-1">
+                          {failoverModels.map((m, idx) => (
+                            <React.Fragment key={`${m}-${idx}`}>
+                              {idx > 0 && (
+                                <ArrowRight size={10} style={{ color: "var(--text-muted)" }} />
+                              )}
+                              <span
+                                className="mono rounded border px-1.5 py-0.5 text-[10px]"
+                                style={{
+                                  borderColor: "var(--border-default)",
+                                  color: "var(--text-primary)",
+                                }}
+                              >
+                                {m}
+                              </span>
+                            </React.Fragment>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="mt-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                          未配置容灾备选模型（可在 config.toml 配置）
+                        </div>
+                      )}
+                    </div>
+                  </div>
                 </div>
-              )}
-            </div>
-          )}
+
+                {/* Providers, Named Accounts & Quotas */}
+                {(authData?.providers ?? []).length > 0 ? (
+                  <div className="space-y-2">
+                    {authData!.providers.map((p) => {
+                      const accounts = p.accounts ?? [];
+                      const providerQuotas = quotas.filter(
+                        (q) => q.provider === p.id && !q.account,
+                      );
+                      const logoutProviderKey = `logout:${p.id}:`;
+
+                      return (
+                        <div
+                          key={p.id}
+                          className="space-y-2 rounded-md border p-3"
+                          style={{
+                            borderColor: p.logged_in ? "var(--border-default)" : "var(--border-subtle)",
+                            background: "var(--bg-canvas)",
+                          }}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-2">
+                              <KeyRound
+                                size={14}
+                                className="shrink-0"
+                                style={{ color: p.logged_in ? "var(--ok)" : "var(--text-muted)" }}
+                              />
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5 font-semibold">
+                                  <span>{p.label || p.id}</span>
+                                  <span
+                                    className="mono rounded px-1 py-0.2 text-[10px] font-normal"
+                                    style={{ background: "var(--bg-elevated)", color: "var(--text-muted)" }}
+                                  >
+                                    {p.id}
+                                  </span>
+                                </div>
+                                {accounts.length === 0 && p.account_id && (
+                                  <div className="mono truncate text-[11px]" style={{ color: "var(--text-muted)" }}>
+                                    {p.account_id}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              <span
+                                className="rounded px-2 py-0.5 text-[11px] font-medium"
+                                style={{
+                                  background: p.logged_in ? "var(--ok-soft)" : "var(--bg-elevated)",
+                                  color: p.logged_in ? "var(--ok)" : "var(--text-muted)",
+                                }}
+                              >
+                                {p.logged_in ? "已登录" : "未登录"}
+                              </span>
+                              {p.logged_in && accounts.length === 0 && (
+                                confirmLogoutKey === logoutProviderKey ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      disabled={authBusyKey === logoutProviderKey}
+                                      onClick={() => void logoutAccount(p.id, null)}
+                                      className="rounded px-2 py-0.5 text-[11px] font-medium"
+                                      style={{ background: "var(--danger)", color: "var(--text-inverse)" }}
+                                    >
+                                      确认登出?
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setConfirmLogoutKey(null)}
+                                      className="rounded border px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                                      style={{ borderColor: "var(--border-subtle)", color: "var(--text-muted)" }}
+                                    >
+                                      取消
+                                    </button>
+                                  </>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmLogoutKey(logoutProviderKey)}
+                                    className="rounded border px-2 py-0.5 text-[11px] hover:bg-[var(--danger-soft)]"
+                                    style={{ borderColor: "var(--danger)", color: "var(--danger)" }}
+                                  >
+                                    登出
+                                  </button>
+                                )
+                              )}
+                            </div>
+                          </div>
+
+                          {providerQuotas.map((q, qi) => (
+                            <QuotaBars key={`pq-${qi}`} snapshot={q} />
+                          ))}
+
+                          {accounts.length > 0 && (
+                            <div
+                              className="space-y-1.5 border-t pt-2"
+                              style={{ borderColor: "var(--border-subtle)" }}
+                            >
+                              {accounts.map((acct, ai) => {
+                                const acctName = acct.name || "default";
+                                const useKey = `use:${p.id}:${acctName}`;
+                                const logoutKey = `logout:${p.id}:${acctName}`;
+                                const acctQuotas = quotas.filter(
+                                  (q) =>
+                                    q.provider === p.id &&
+                                    (q.account === acct.name ||
+                                      (!q.account && acct.active && providerQuotas.length === 0)),
+                                );
+
+                                return (
+                                  <div
+                                    key={`${acctName}-${ai}`}
+                                    className="rounded border p-2"
+                                    style={{
+                                      borderColor: acct.active
+                                        ? "var(--accent-border)"
+                                        : "var(--border-subtle)",
+                                      background: "var(--bg-surface)",
+                                    }}
+                                  >
+                                    <div className="flex items-center justify-between gap-2">
+                                      <div className="min-w-0">
+                                        <div className="flex items-center gap-1.5">
+                                          <span className="mono font-medium">{acctName}</span>
+                                          {acct.active && (
+                                            <span
+                                              className="rounded px-1.5 py-0.2 text-[10px] font-medium"
+                                              style={{
+                                                background: "var(--accent-soft)",
+                                                color: "var(--accent)",
+                                              }}
+                                            >
+                                              当前活跃
+                                            </span>
+                                          )}
+                                        </div>
+                                        {acct.account_id && (
+                                          <div
+                                            className="mono truncate text-[10px]"
+                                            style={{ color: "var(--text-muted)" }}
+                                          >
+                                            {acct.account_id}
+                                          </div>
+                                        )}
+                                      </div>
+                                      <div className="flex shrink-0 items-center gap-1">
+                                        {!acct.active && acct.name && (
+                                          <button
+                                            type="button"
+                                            disabled={authBusyKey === useKey}
+                                            onClick={() => void switchActiveAccount(p.id, acct.name!)}
+                                            className="rounded border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                                            style={{
+                                              borderColor: "var(--accent-border)",
+                                              color: "var(--accent)",
+                                            }}
+                                          >
+                                            {authBusyKey === useKey ? "切换中..." : "设为活跃"}
+                                          </button>
+                                        )}
+                                        {confirmLogoutKey === logoutKey ? (
+                                          <>
+                                            <button
+                                              type="button"
+                                              disabled={authBusyKey === logoutKey}
+                                              onClick={() => void logoutAccount(p.id, acct.name)}
+                                              className="rounded px-2 py-0.5 text-[11px] font-medium"
+                                              style={{
+                                                background: "var(--danger)",
+                                                color: "var(--text-inverse)",
+                                              }}
+                                            >
+                                              确认登出?
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => setConfirmLogoutKey(null)}
+                                              className="rounded border px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                                              style={{
+                                                borderColor: "var(--border-subtle)",
+                                                color: "var(--text-muted)",
+                                              }}
+                                            >
+                                              取消
+                                            </button>
+                                          </>
+                                        ) : (
+                                          <button
+                                            type="button"
+                                            onClick={() => setConfirmLogoutKey(logoutKey)}
+                                            className="rounded border px-2 py-0.5 text-[11px] hover:bg-[var(--danger-soft)]"
+                                            style={{ borderColor: "var(--danger)", color: "var(--danger)" }}
+                                          >
+                                            登出
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+                                    {acctQuotas.map((q, qi) => (
+                                      <QuotaBars key={`aq-${qi}`} snapshot={q} />
+                                    ))}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="p-6 text-center" style={{ color: "var(--text-muted)" }}>
+                    加载认证状态中...
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {statusTab === "logs" && (
             <div className="space-y-2">

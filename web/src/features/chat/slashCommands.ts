@@ -35,7 +35,8 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   { name: "/config", usage: "/config", desc: "查看生效配置 (config/show)", group: "system" },
   { name: "/skills", usage: "/skills", desc: "查看当前可用 Skills 列表", group: "system" },
   { name: "/mcp", usage: "/mcp", desc: "查看 MCP 服务器与工具状态", group: "system" },
-  { name: "/auth", usage: "/auth", desc: "查看 Provider 认证状态", group: "system" },
+  { name: "/auth", usage: "/auth", desc: "管理 Provider 账户、配额与容灾模型", group: "system" },
+  { name: "/settings", usage: "/settings", desc: "打开 Provider 与账户设置", group: "system" },
   { name: "/models", usage: "/models", desc: "查看或切换可用模型", group: "model" },
   { name: "/model", usage: "/model <模型名>", desc: "切换当前会话模型", needsArg: true, group: "model" },
   { name: "/effort", usage: "/effort <low|medium|high|max>", desc: "切换推理强度", needsArg: true, group: "model" },
@@ -289,6 +290,7 @@ export async function executeSlashOrBang(
     case "/auth":
     case "/login":
     case "/logout":
+    case "/settings":
       store.openStatusTab("auth");
       return true;
     case "/files":

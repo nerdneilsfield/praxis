@@ -201,4 +201,71 @@ describe("app store session synchronization invariants", () => {
     expect(blocks[2]).toContain("println!");
     expect(blocks[3]).toBe("Trailing active line");
   });
+
+  test("goal_blocked sets blocked state and clears on human user_message or goal events only", () => {
+    const sid = "test-goal-blocked";
+    const store = useAppStore.getState();
+    store.ensureSession(sid);
+
+    store.applySessionEvent(sid, {
+      seq: 1,
+      cursor: 1,
+      at: "2026-12-21T16:00:00Z",
+      turn_id: "t1",
+      kind: "goal_blocked",
+      payload: { reason: "missing API key", category: "credential" },
+    });
+    expect(useAppStore.getState().sessions[sid].blocked).toEqual({
+      reason: "missing API key",
+      category: "credential",
+    });
+
+    // Agent-originated user_message (with `from`) must not clear blocked.
+    store.applySessionEvent(sid, {
+      seq: 2,
+      cursor: 2,
+      at: "2026-12-21T16:00:01Z",
+      turn_id: "t2",
+      kind: "user_message",
+      payload: { from: "child-1", content: "ping" },
+    });
+    expect(useAppStore.getState().sessions[sid].blocked).toEqual({
+      reason: "missing API key",
+      category: "credential",
+    });
+
+    // Human user_message (no `from`) clears blocked.
+    store.applySessionEvent(sid, {
+      seq: 3,
+      cursor: 3,
+      at: "2026-12-21T16:00:02Z",
+      turn_id: "t3",
+      kind: "user_message",
+      payload: { content: "added key" },
+    });
+    expect(useAppStore.getState().sessions[sid].blocked).toBeNull();
+
+    // goal_set / goal_done / goal_cleared also clear blocked.
+    for (const clearKind of ["goal_set", "goal_done", "goal_cleared"]) {
+      store.applySessionEvent(sid, {
+        seq: 10,
+        cursor: 10,
+        at: "2026-12-21T16:00:03Z",
+        turn_id: "t4",
+        kind: "goal_blocked",
+        payload: { reason: "ambiguous spec" },
+      });
+      expect(useAppStore.getState().sessions[sid].blocked?.reason).toBe("ambiguous spec");
+
+      store.applySessionEvent(sid, {
+        seq: 11,
+        cursor: 11,
+        at: "2026-12-21T16:00:04Z",
+        turn_id: "t5",
+        kind: clearKind,
+        payload: {},
+      });
+      expect(useAppStore.getState().sessions[sid].blocked).toBeNull();
+    }
+  });
 });

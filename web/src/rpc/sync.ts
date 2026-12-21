@@ -275,6 +275,21 @@ export class SessionSyncManager {
     } else if (notif.kind === "decision_resolved") {
       const id = String(payload.decision_id ?? "");
       if (id) store.removeDecision(id);
+    } else if (notif.kind === "goal_blocked") {
+      const reason = String(payload.reason ?? "目标已阻塞");
+      const category =
+        typeof payload.category === "string" && payload.category ? payload.category : null;
+      store.setSessionBlocked(notif.session_id, { reason, category });
+      if (this.watchCaughtUp) {
+        store.pushToast("warn", `目标已阻塞: ${reason}`);
+      }
+    } else if (
+      notif.kind === "goal_set" ||
+      notif.kind === "goal_done" ||
+      notif.kind === "goal_cleared" ||
+      (notif.kind === "user_message" && !payload.from)
+    ) {
+      store.setSessionBlocked(notif.session_id, null);
     }
 
     // Invalidate relevant TanStack Query caches with coalescing.
@@ -295,6 +310,8 @@ export class SessionSyncManager {
         notif.kind === "goal_set" ||
         notif.kind === "goal_done" ||
         notif.kind === "goal_cleared" ||
+        notif.kind === "goal_blocked" ||
+        (notif.kind === "user_message" && !payload.from) ||
         notif.kind === "mode_changed" ||
         notif.kind === "acp_config_updated" ||
         notif.kind === "sandbox_changed" ||
@@ -328,6 +345,15 @@ export class SessionSyncManager {
       };
       store.applySessionEvent(sessionId, ev);
 
+      if (
+        ev.kind === "goal_blocked" ||
+        ev.kind === "goal_set" ||
+        ev.kind === "goal_done" ||
+        ev.kind === "goal_cleared" ||
+        (ev.kind === "user_message" && !(ev.payload as Record<string, unknown> | undefined)?.from)
+      ) {
+        this.scheduleInvalidate(["sessions", `session-show:${sessionId}`]);
+      }
       if (
         ev.kind === "inbox_queued" ||
         ev.kind === "inbox_steered" ||

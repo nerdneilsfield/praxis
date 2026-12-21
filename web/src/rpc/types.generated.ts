@@ -1234,6 +1234,10 @@ export interface SessionsListParams {
 export interface SessionsListResult {
   sessions: SessionSummary[];
 }
+export interface GoalBlock {
+  reason: string;
+  category?: string | null;
+}
 /**
  * Summary row for a session in `sessions/list`.
  *
@@ -1284,6 +1288,10 @@ export interface SessionSummary {
    * Configured ACP profile name when `backend == "acp"`.
    */
   backend_profile?: string | null;
+  /**
+   * Goal blocked reason & category when `/auto` or `praxis.goal.block` paused progress.
+   */
+  blocked?: GoalBlock | null;
 }
 /**
  * Parameters for session-scoped queries and actions.
@@ -1989,6 +1997,21 @@ export interface AuthStatusParams {
   config?: string | null;
   origin?: Origin | null;
 }
+export interface QuotaWindow {
+  label: string;
+  used_percent?: number | null;
+  remaining?: number | null;
+  limit?: number | null;
+  resets_at?: number | null;
+}
+export interface QuotaSnapshot {
+  provider: string;
+  account?: string | null;
+  windows: QuotaWindow[];
+  updated_at: number;
+  cooled_until?: number | null;
+  reason?: string | null;
+}
 /**
  * Result for `auth/status`.
  *
@@ -1997,6 +2020,7 @@ export interface AuthStatusParams {
  */
 export interface AuthStatusResult {
   providers: AuthProviderStatus[];
+  quotas?: QuotaSnapshot[];
 }
 /**
  * One provider entry returned by `auth/status`.
@@ -3241,7 +3265,8 @@ export interface AgentProfileInfo {
  * via the `definition` "TerminalCreateParams".
  */
 export interface TerminalCreateParams {
-  workspace: string;
+  workspace?: string | null;
+  session_id?: string | null;
   cols?: number | null;
   rows?: number | null;
   title?: string | null;
@@ -3256,6 +3281,7 @@ export interface TerminalCreateParams {
 export interface TerminalInfo {
   terminal_id: string;
   workspace: string;
+  session_id?: string | null;
   title: string;
   shell: string;
   cols: number;

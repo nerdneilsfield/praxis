@@ -21,28 +21,26 @@ import {
   type ThemeMode,
 } from "../../stores/app";
 
-export interface TerminalInfo {
-  terminal_id: string;
-  workspace: string;
-  title: string;
-  shell: string;
-  cols: number;
-  rows: number;
-  alive: boolean;
-  exit_code?: number | null;
-}
+import type {
+  TerminalInfo,
+  TerminalOutputNotification,
+} from "../../rpc/types.generated";
 
-export interface TerminalOutputNotification {
-  terminal_id: string;
-  data_base64?: string | null;
-  replay?: boolean;
-  exited?: boolean;
-  exit_code?: number | null;
+export interface TerminalLastCommand {
+  command?: string;
+  exitCode?: number;
+  durationMs?: number;
 }
 
 type TerminalRpcMethodMap = {
   "terminal/create": {
-    params: { workspace: string; cols?: number; rows?: number; title?: string };
+    params: {
+      workspace?: string;
+      session_id?: string;
+      cols?: number;
+      rows?: number;
+      title?: string;
+    };
     result: TerminalInfo;
   };
   "terminal/list": {
@@ -107,6 +105,54 @@ function shortShell(shell: string): string {
 function shortDir(path: string): string {
   const parts = path.replace(/\/+$/, "").split("/");
   return parts[parts.length - 1] || path;
+}
+
+function extractOsc133Command(
+  term: XTerm,
+  startPos: { absY: number; col: number } | null,
+): string | undefined {
+  const buf = term.buffer.active;
+  const endAbsY = buf.baseY + buf.cursorY;
+  if (!startPos || startPos.absY > endAbsY) return undefined;
+  const parts: string[] = [];
+  for (let y = startPos.absY; y <= endAbsY; y += 1) {
+    const line = buf.getLine(y);
+    if (!line) continue;
+    const text =
+      y === startPos.absY
+        ? line.translateToString(true, startPos.col)
+        : line.translateToString(true);
+    parts.push(text);
+  }
+  const cmd = parts.join(" ").replace(/\s+/g, " ").trim();
+  return cmd || undefined;
+}
+
+export function formatTerminalCommandMeta(
+  cmd: TerminalLastCommand | undefined,
+): string | null {
+  if (!cmd) return null;
+  const metaParts: string[] = [];
+  if (cmd.command) {
+    const compact = cmd.command.replace(/\s+/g, " ").trim();
+    if (compact) {
+      metaParts.push(
+        `cmd: ${compact.length > 100 ? `${compact.slice(0, 99)}…` : compact}`,
+      );
+    }
+  }
+  if (cmd.exitCode !== undefined) {
+    metaParts.push(`exit ${cmd.exitCode}`);
+  }
+  if (cmd.durationMs !== undefined) {
+    const dur =
+      cmd.durationMs < 1000
+        ? `${cmd.durationMs}ms`
+        : `${(cmd.durationMs / 1000).toFixed(1)}s`;
+    metaParts.push(dur);
+  }
+  if (metaParts.length === 0) return null;
+  return `[终端 · ${metaParts.join(" · ")}]`;
 }
 
 function readCssVar(styles: CSSStyleDeclaration, name: string, fallback: string): string {
@@ -284,6 +330,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
   const fitAddonRef = useRef<FitAddon | null>(null);
   const writeQueueRef = useRef<Promise<void>>(Promise.resolve());
   const autoSpawnedKeyRef = useRef<string | null>(null);
+  const lastCmdByTerminalRef = useRef<Record<string, TerminalLastCommand>>({});
   const refreshTerminalsRef = useRef<(allowAutoSpawn?: boolean) => Promise<void>>(async () => {});
 
   const activeTerminal = useMemo(
@@ -292,7 +339,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
   );
 
   const createTerminal = useCallback(async () => {
-    if (!workspace) {
+    if (!workspace && !sessionId) {
       pushToast("warn", "没有可用工作区，无法创建终端");
       return;
     }
@@ -303,7 +350,8 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
       const cols = dims && dims.cols >= 20 ? dims.cols : 100;
       const rows = dims && dims.rows >= 6 ? dims.rows : 28;
       const info = await terminalRpc.call("terminal/create", {
-        workspace,
+        workspace: workspace || undefined,
+        session_id: sessionId || undefined,
         cols,
         rows,
       });
@@ -319,7 +367,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     } finally {
       setSpawning(false);
     }
-  }, [workspace, pushToast]);
+  }, [workspace, sessionId, pushToast]);
 
   const refreshTerminals = useCallback(
     async (allowAutoSpawn = false) => {
@@ -339,13 +387,14 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
           const alive = list.find((t) => t.alive);
           return alive?.terminal_id ?? list[0]?.terminal_id ?? null;
         });
+        const spawnKey = `${workspace}::${sessionId ?? ""}`;
         if (
           allowAutoSpawn &&
           autoSpawnIfEmpty &&
           list.length === 0 &&
-          autoSpawnedKeyRef.current !== workspace
+          autoSpawnedKeyRef.current !== spawnKey
         ) {
-          autoSpawnedKeyRef.current = workspace;
+          autoSpawnedKeyRef.current = spawnKey;
           await createTerminal();
         }
       } catch (err) {
@@ -355,7 +404,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
         setLoading(false);
       }
     },
-    [connectionState, workspace, autoSpawnIfEmpty, createTerminal],
+    [connectionState, workspace, sessionId, autoSpawnIfEmpty, createTerminal],
   );
 
   // Fetch terminals on mount, workspace change, or reconnect
@@ -374,6 +423,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
       } catch (err) {
         pushToast("error", `关闭终端失败: ${err instanceof Error ? err.message : String(err)}`);
       } finally {
+        delete lastCmdByTerminalRef.current[terminalId];
         setTerminals((prev) => {
           const next = prev.filter((t) => t.terminal_id !== terminalId);
           setActiveTerminalId((cur) => {
@@ -475,6 +525,60 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
       }
     });
 
+    // Lightweight OSC 133 shell integration (A: prompt start, B: input start, C: exec start, D;code: done)
+    let promptEndPos: { absY: number; col: number } | null = null;
+    let activeCommand: { command?: string; startedAt?: number } | null = null;
+    let replayingOutput = false;
+    const osc133Disposable = term.parser.registerOscHandler(133, (data) => {
+      const parts = data.split(";");
+      const marker = parts[0];
+      if (marker === "A") {
+        promptEndPos = null;
+        return true;
+      }
+      if (marker === "B") {
+        const buf = term.buffer.active;
+        promptEndPos = { absY: buf.baseY + buf.cursorY, col: buf.cursorX };
+        return true;
+      }
+      if (marker === "C") {
+        const command = extractOsc133Command(term, promptEndPos);
+        promptEndPos = null;
+        const startedAt = replayingOutput ? undefined : Date.now();
+        activeCommand = { command, startedAt };
+        if (command) {
+          lastCmdByTerminalRef.current[activeTerminalId] = { command };
+        }
+        return true;
+      }
+      if (marker === "D") {
+        const rawCode = parts[1];
+        const parsedCode =
+          rawCode !== undefined && rawCode !== "" && /^-?\d+$/.test(rawCode)
+            ? Number(rawCode)
+            : undefined;
+        const durationMs =
+          !replayingOutput && activeCommand?.startedAt !== undefined
+            ? Math.max(0, Date.now() - activeCommand.startedAt)
+            : undefined;
+        const entry: TerminalLastCommand = {
+          command: activeCommand?.command,
+          exitCode: parsedCode,
+          durationMs,
+        };
+        if (
+          entry.command !== undefined ||
+          entry.exitCode !== undefined ||
+          entry.durationMs !== undefined
+        ) {
+          lastCmdByTerminalRef.current[activeTerminalId] = entry;
+        }
+        activeCommand = null;
+        return true;
+      }
+      return false;
+    });
+
     writeQueueRef.current = Promise.resolve();
     let lastWriteErrMsg: string | null = null;
     let lastWriteErrAt = 0;
@@ -519,7 +623,15 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
           term.reset();
         }
         if (notif.data_base64) {
-          term.write(base64ToBytes(notif.data_base64));
+          const bytes = base64ToBytes(notif.data_base64);
+          if (notif.replay) {
+            replayingOutput = true;
+            term.write(bytes, () => {
+              replayingOutput = false;
+            });
+          } else {
+            term.write(bytes);
+          }
         }
         if (notif.exited) {
           const codeLabel =
@@ -556,6 +668,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
       if (resizeTimer) clearTimeout(resizeTimer);
       resizeObserver.disconnect();
       selDisposable.dispose();
+      osc133Disposable.dispose();
       dataDisposable.dispose();
       if (activeSub) {
         void activeSub.unsubscribe().catch(() => {});
@@ -590,13 +703,18 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     }
     const raw = term.getSelection().replace(/\s+$/, "");
     if (!raw.trim()) return;
-    const snippet = `\`\`\`terminal\n${raw}\n\`\`\``;
+    const lastCmd = activeTerminalId
+      ? lastCmdByTerminalRef.current[activeTerminalId]
+      : undefined;
+    const meta = formatTerminalCommandMeta(lastCmd);
+    const body = meta ? `${meta}\n${raw}` : raw;
+    const snippet = `\`\`\`terminal\n${body}\n\`\`\``;
     const store = useAppStore.getState();
     const prevText = store.drafts[sessionId]?.text ?? "";
     const nextText = prevText.trim().length > 0 ? `${prevText}\n${snippet}` : snippet;
     store.setDraftText(sessionId, nextText);
     pushToast("ok", "已引用终端选中内容到对话输入框");
-  }, [sessionId, pushToast]);
+  }, [sessionId, activeTerminalId, pushToast]);
 
   const handleClear = useCallback(() => {
     termRef.current?.clear();
@@ -662,7 +780,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
 
           <button
             type="button"
-            disabled={spawning || !workspace}
+            disabled={spawning || (!workspace && !sessionId)}
             onClick={() => void createTerminal()}
             className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40"
             style={{ color: "var(--accent)" }}
@@ -801,7 +919,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
             </div>
             <button
               type="button"
-              disabled={spawning || !workspace}
+              disabled={spawning || (!workspace && !sessionId)}
               onClick={() => void createTerminal()}
               className="inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40"
               style={{

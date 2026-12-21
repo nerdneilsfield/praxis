@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { toast } from "sonner";
 import type {
+  GoalBlock,
   ImageInput,
   InboxEntry,
   InitializeResult,
@@ -257,6 +258,7 @@ export interface LiveSessionState {
   paused: boolean;
   panels: UiPanelInfo[];
   todos: TodoEntryState[];
+  blocked: GoalBlock | null | undefined;
   expandedCalls: Record<string, boolean>;
   unreadNewWhileScrolled: number;
   highlightSeq: number | null;
@@ -312,6 +314,7 @@ export function createEmptyLiveSession(sessionId: string): LiveSessionState {
     paused: false,
     panels: [],
     todos: [],
+    blocked: undefined,
     expandedCalls: {},
     unreadNewWhileScrolled: 0,
     highlightSeq: null,
@@ -503,6 +506,35 @@ function parseTodoPayload(payload: Record<string, unknown>): TodoEntryState[] {
   return out;
 }
 
+function parseGoalBlockPayload(payload: Record<string, unknown>): GoalBlock {
+  return {
+    reason: String(payload.reason ?? "目标已阻塞"),
+    category: typeof payload.category === "string" && payload.category ? payload.category : null,
+  };
+}
+
+function isHumanUserMessagePayload(payload: Record<string, unknown>): boolean {
+  return !payload.from;
+}
+
+function deriveBlockedFromEvents(events: SessionEvent[]): GoalBlock | null {
+  let blocked: GoalBlock | null = null;
+  for (const ev of events) {
+    const p = ev.payload && typeof ev.payload === "object" ? (ev.payload as Record<string, unknown>) : {};
+    if (ev.kind === "goal_blocked") {
+      blocked = parseGoalBlockPayload(p);
+    } else if (
+      ev.kind === "goal_set" ||
+      ev.kind === "goal_done" ||
+      ev.kind === "goal_cleared" ||
+      (ev.kind === "user_message" && isHumanUserMessagePayload(p))
+    ) {
+      blocked = null;
+    }
+  }
+  return blocked;
+}
+
 function deriveTodosFromEvents(events: SessionEvent[]): TodoEntryState[] {
   let todos: TodoEntryState[] = [];
   for (const ev of events) {
@@ -627,6 +659,7 @@ interface AppStore {
   markToolCallStarted: (sessionId: string) => void;
   setPendingQueue: (sessionId: string, pending: InboxEntry[], paused: boolean) => void;
   setPanels: (sessionId: string, panels: UiPanelInfo[]) => void;
+  setSessionBlocked: (sessionId: string, blocked: GoalBlock | null) => void;
   toggleCallExpanded: (sessionId: string, key: string) => void;
   setHighlightSeq: (sessionId: string, seq: number | null) => void;
   clearUnreadNew: (sessionId: string) => void;
@@ -987,6 +1020,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
             hasMore,
             events: merged,
             todos: deriveTodosFromEvents(merged),
+            blocked: deriveBlockedFromEvents(merged),
             lastSeq: Math.max(cur.lastSeq, maxSeq),
           },
         },
@@ -1053,6 +1087,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
             hasMore,
             detachedWindow: false,
             events: sorted,
+            todos: deriveTodosFromEvents(sorted),
+            blocked: deriveBlockedFromEvents(sorted),
             lastSeq: Math.max(cur.lastSeq, maxSeq),
           },
         },
@@ -1080,6 +1116,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       let progress = cur.progress;
       let panels = cur.panels;
       let todos = cur.todos;
+      let blocked = cur.blocked;
       const decisions = { ...s.decisions };
 
       const payload = (event.payload ?? {}) as Record<string, unknown>;
@@ -1145,6 +1182,13 @@ export const useAppStore = create<AppStore>((set, get) => ({
         if (id) delete decisions[id];
       } else if (event.kind === "goal_set") {
         todos = [];
+        blocked = null;
+      } else if (event.kind === "goal_done" || event.kind === "goal_cleared") {
+        blocked = null;
+      } else if (event.kind === "goal_blocked") {
+        blocked = parseGoalBlockPayload(payload);
+      } else if (event.kind === "user_message" && isHumanUserMessagePayload(payload)) {
+        blocked = null;
       } else if (event.kind === "todo_updated") {
         todos = parseTodoPayload(payload);
       } else if (event.kind === "ui_panel") {
@@ -1195,6 +1239,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
             streamToolStarted,
             panels,
             todos,
+            blocked,
           },
         },
       };
@@ -1285,6 +1330,14 @@ export const useAppStore = create<AppStore>((set, get) => ({
       const cur = s.sessions[sessionId] ?? createEmptyLiveSession(sessionId);
       return {
         sessions: { ...s.sessions, [sessionId]: { ...cur, panels } },
+      };
+    }),
+
+  setSessionBlocked: (sessionId, blocked) =>
+    set((s) => {
+      const cur = s.sessions[sessionId] ?? createEmptyLiveSession(sessionId);
+      return {
+        sessions: { ...s.sessions, [sessionId]: { ...cur, blocked } },
       };
     }),
 

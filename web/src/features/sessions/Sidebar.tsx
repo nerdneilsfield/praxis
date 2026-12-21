@@ -39,6 +39,7 @@ export const Sidebar: React.FC = () => {
   const selectedWorkspace = useAppStore((s) => s.selectedWorkspace);
   const defaultWorkspace = useAppStore((s) => s.defaultWorkspace);
   const decisions = useAppStore((s) => s.decisions);
+  const liveSessions = useAppStore((s) => s.sessions);
   const selectSession = useAppStore((s) => s.selectSession);
   const setSelectedWorkspace = useAppStore((s) => s.setSelectedWorkspace);
   const setActiveModal = useAppStore((s) => s.setActiveModal);
@@ -256,6 +257,8 @@ export const Sidebar: React.FC = () => {
     const isActive = s.session_id === activeSessionId;
     const isAcp = s.backend === "acp";
     const isWaiting = s.waiting || (waitingBySession.get(s.session_id) ?? 0) > 0;
+    const liveBlocked = liveSessions[s.session_id]?.blocked;
+    const blocked = liveBlocked !== undefined ? liveBlocked : (s.blocked ?? null);
     const isRunning = s.state !== "idle";
     const cost = formatCost(s.own_cost_usd);
 
@@ -314,13 +317,15 @@ export const Sidebar: React.FC = () => {
               <span
                 className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
                 style={{
-                  background: isWaiting
-                    ? "var(--warn)"
-                    : s.failed
-                      ? "var(--danger)"
-                      : isRunning
-                        ? "var(--accent)"
-                        : "var(--border-strong)",
+                  background: blocked
+                    ? "var(--danger)"
+                    : isWaiting
+                      ? "var(--warn)"
+                      : s.failed
+                        ? "var(--danger)"
+                        : isRunning
+                          ? "var(--accent)"
+                          : "var(--border-strong)",
                 }}
               />
               <span className="truncate font-medium" style={{ color: "var(--text-primary)" }}>
@@ -344,6 +349,15 @@ export const Sidebar: React.FC = () => {
           )}
 
           <div className="flex shrink-0 items-center gap-1">
+            {blocked && (
+              <span
+                className="rounded px-1 text-[10px] font-medium"
+                style={{ background: "var(--danger-soft)", color: "var(--danger)" }}
+                title={blocked.category ? `[${blocked.category}] ${blocked.reason}` : blocked.reason}
+              >
+                阻塞
+              </span>
+            )}
             {isWaiting && (
               <span
                 className="rounded px-1 text-[10px] font-medium"
@@ -422,6 +436,16 @@ export const Sidebar: React.FC = () => {
             </div>
           </div>
         </div>
+        {blocked && (
+          <div
+            className="truncate pb-1 text-[10px]"
+            style={{ paddingLeft: `${28 + depth * 14}px`, color: "var(--danger)" }}
+            title={blocked.category ? `[${blocked.category}] ${blocked.reason}` : blocked.reason}
+          >
+            {blocked.category ? `${blocked.category}: ` : ""}
+            {blocked.reason}
+          </div>
+        )}
         {expanded && kids.map((k) => renderSessionRow(k, depth + 1, childrenByParent))}
       </div>
     );

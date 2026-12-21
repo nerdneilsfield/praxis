@@ -1,10 +1,13 @@
 import React, { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  AlertTriangle,
   CheckSquare,
   ChevronDown,
   ChevronRight,
+  Copy,
   Download,
+  ExternalLink,
   Eye,
   GitBranch,
   Play,
@@ -14,10 +17,11 @@ import {
   Sparkles,
   Square,
   Target,
+  Terminal,
   Trash2,
 } from "lucide-react";
 import { rpc, newClientMsgId } from "../../rpc/client";
-import type { Approval, ControlOp, SandboxMode } from "../../rpc/types.generated";
+import type { Approval, ControlOp, GoalBlock, SandboxMode } from "../../rpc/types.generated";
 import { useAppStore } from "../../stores/app";
 import { permissionsPresetControl } from "../chat/slashCommands";
 import {
@@ -63,6 +67,57 @@ function derivePermissionsPreset(p: ShowPermissions | null | undefined): string 
   return null;
 }
 
+function parseGithubRepoUrl(rawUrl: string): { owner: string; repo: string } | null {
+  const url = rawUrl.trim();
+  if (!url) return null;
+  // Matches https://github.com/owner/repo(.git), ssh://git@github.com/owner/repo(.git), git@github.com:owner/repo(.git)
+  const m = /(?:github\.com[:/])([^/\s]+)\/([^/\s#?]+?)(?:\.git)?(?:[/?#]|$)/i.exec(url);
+  if (!m) return null;
+  return { owner: m[1], repo: m[2] };
+}
+
+function parseGithubRepoFromGitConfig(configText: string): { owner: string; repo: string } | null {
+  let currentRemote: string | null = null;
+  let originRepo: { owner: string; repo: string } | null = null;
+  let fallbackRepo: { owner: string; repo: string } | null = null;
+  for (const rawLine of configText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#") || line.startsWith(";")) continue;
+    const sec = /^\[remote\s+"([^"]+)"\]$/i.exec(line);
+    if (sec) {
+      currentRemote = sec[1];
+      continue;
+    }
+    if (line.startsWith("[")) {
+      currentRemote = null;
+      continue;
+    }
+    if (currentRemote && /^url\s*=/i.test(line)) {
+      const urlVal = line.slice(line.indexOf("=") + 1).trim();
+      const parsed = parseGithubRepoUrl(urlVal);
+      if (parsed) {
+        if (currentRemote === "origin") {
+          originRepo = parsed;
+          break;
+        }
+        if (!fallbackRepo) fallbackRepo = parsed;
+      }
+    }
+  }
+  return originRepo ?? fallbackRepo;
+}
+
+function decodeBase64Text(b64: string): string {
+  try {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder("utf-8").decode(bytes);
+  } catch {
+    return "";
+  }
+}
+
 function formatRecapEntries(res: unknown): string {
   if (Array.isArray(res)) {
     const parts = res
@@ -102,7 +157,9 @@ export const OverviewPanel: React.FC<{
 }> = ({ sessionId, workspace }) => {
   const queryClient = useQueryClient();
   const pushToast = useAppStore((s) => s.pushToast);
+  const setTerminalDockOpen = useAppStore((s) => s.setTerminalDockOpen);
   const liveTodos = useAppStore((s) => s.sessions[sessionId]?.todos);
+  const liveBlocked = useAppStore((s) => s.sessions[sessionId]?.blocked);
 
   const [goalInput, setGoalInput] = useState("");
   const [goalCheckInput, setGoalCheckInput] = useState("");
@@ -154,6 +211,47 @@ export const OverviewPanel: React.FC<{
 
   const usage = (usageRaw ?? {}) as Record<string, unknown>;
   const worktree = (worktreeRaw ?? null) as Record<string, unknown> | null;
+  const worktreeWorkspace = worktree?.workspace ? String(worktree.workspace) : "";
+  const worktreeProject = worktree?.project ? String(worktree.project) : workspace;
+  const directRemoteUrl =
+    typeof worktree?.remote_url === "string"
+      ? worktree.remote_url
+      : typeof worktree?.remote === "string"
+        ? worktree.remote
+        : "";
+
+  const { data: gitConfigFile } = useQuery({
+    queryKey: ["worktree-git-config", worktreeProject],
+    queryFn: () =>
+      rpc.call("workspace/fileRead", {
+        workspace: worktreeProject,
+        path: ".git/config",
+      }),
+    enabled: Boolean(worktreeWorkspace) && Boolean(worktreeProject) && !directRemoteUrl,
+    retry: false,
+  });
+
+  const githubRepo = useMemo(() => {
+    if (directRemoteUrl) {
+      return parseGithubRepoUrl(directRemoteUrl);
+    }
+    if (gitConfigFile?.bytes_base64) {
+      return parseGithubRepoFromGitConfig(decodeBase64Text(gitConfigFile.bytes_base64));
+    }
+    return null;
+  }, [directRemoteUrl, gitConfigFile]);
+
+  const blockedInfo = useMemo(() => {
+    if (show.blocked && typeof show.blocked === "object") {
+      const b = show.blocked as Record<string, unknown>;
+      return {
+        reason: String(b.reason ?? "目标已阻塞"),
+        category: typeof b.category === "string" && b.category ? b.category : null,
+      } satisfies GoalBlock;
+    }
+    if (liveBlocked !== undefined) return liveBlocked;
+    return null;
+  }, [show.blocked, liveBlocked]);
 
   const currentModel = String(show.model ?? "");
   const currentEffort = String(show.effort ?? "medium");
@@ -368,6 +466,41 @@ export const OverviewPanel: React.FC<{
 
   return (
     <div className="space-y-4 p-3 text-xs">
+      {/* Blocked Goal Alert (M7) */}
+      {blockedInfo && (
+        <section
+          className="space-y-1 rounded-md border p-2.5"
+          style={{
+            borderColor: "var(--danger)",
+            background: "var(--danger-soft)",
+          }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span
+              className="inline-flex items-center gap-1 font-semibold"
+              style={{ color: "var(--danger)" }}
+            >
+              <AlertTriangle size={12} />
+              <span>目标已阻塞</span>
+            </span>
+            {blockedInfo.category && (
+              <span
+                className="mono rounded px-1.5 py-0.5 text-[10px]"
+                style={{ background: "var(--bg-surface)", color: "var(--danger)" }}
+              >
+                {blockedInfo.category}
+              </span>
+            )}
+          </div>
+          <div className="break-words text-[11px] leading-relaxed" style={{ color: "var(--text-primary)" }}>
+            {blockedInfo.reason}
+          </div>
+          <div className="text-[10px]" style={{ color: "var(--text-secondary)" }}>
+            发送消息、重设或清除目标后自动解除阻塞。
+          </div>
+        </section>
+      )}
+
       {/* Backend / Model / Effort (Native) or External ACP Config */}
       {isAcp ? (
         <section
@@ -1074,69 +1207,155 @@ export const OverviewPanel: React.FC<{
           )}
         </div>
 
-        {worktree && Boolean(worktree.workspace) && (
-          <div className="mt-2 border-t pt-2" style={{ borderColor: "var(--border-subtle)" }}>
-            <div className="mb-1 flex items-center justify-between gap-1 font-semibold">
-              <span className="inline-flex items-center gap-1">
-                <GitBranch size={12} />
-                <span>隔离 Worktree</span>
-              </span>
-              {Boolean(worktree.dirty) && (
-                <span
-                  className="rounded px-1.5 py-0.5 text-[10px] font-normal"
-                  style={{ background: "var(--warn-soft)", color: "var(--warn)" }}
-                >
-                  有未提交改动
+        {worktree && Boolean(worktree.workspace) && (() => {
+          const wtBranch = String(worktree.branch ?? "");
+          const wtBase = String(worktree.base_branch ?? worktree.base ?? "").trim();
+          const wtAhead =
+            typeof worktree.ahead === "number"
+              ? worktree.ahead
+              : Array.isArray(worktree.unmerged)
+                ? worktree.unmerged.filter(Boolean).length
+                : 0;
+          const wtDirty = Boolean(worktree.dirty);
+          const prUrl =
+            githubRepo && wtAhead > 0 && wtBranch
+              ? `https://github.com/${githubRepo.owner}/${githubRepo.repo}/compare/${encodeURIComponent(wtBase || "main")}...${encodeURIComponent(wtBranch)}?expand=1`
+              : null;
+
+          return (
+            <div className="mt-2 space-y-2 border-t pt-2" style={{ borderColor: "var(--border-subtle)" }}>
+              <div className="flex flex-wrap items-center justify-between gap-1 font-semibold">
+                <span className="inline-flex items-center gap-1">
+                  <GitBranch size={12} />
+                  <span>隔离 Worktree</span>
                 </span>
-              )}
-            </div>
-            <div className="mono break-all text-[11px]" style={{ color: "var(--text-secondary)" }}>
-              {String(worktree.branch ?? "")} · {String(worktree.workspace)}
-            </div>
-            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => void removeWorktree(false)}
-                className="rounded border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
-                style={{ borderColor: "var(--border-default)" }}
-              >
-                删除 Worktree
-              </button>
-              {confirmForceWorktree ? (
-                <>
+                <div className="flex flex-wrap items-center gap-1 font-normal">
+                  <span
+                    className="tabular rounded px-1.5 py-0.5 text-[10px]"
+                    style={{
+                      background: wtAhead > 0 ? "var(--accent-soft)" : "var(--bg-elevated)",
+                      color: wtAhead > 0 ? "var(--accent)" : "var(--text-muted)",
+                    }}
+                  >
+                    {wtAhead} commits ahead
+                  </span>
+                  {wtDirty && (
+                    <span
+                      className="rounded px-1.5 py-0.5 text-[10px]"
+                      style={{ background: "var(--warn-soft)", color: "var(--warn)" }}
+                    >
+                      有未提交改动
+                    </span>
+                  )}
+                </div>
+              </div>
+              <div className="space-y-0.5">
+                {wtBranch && (
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span
+                      className="mono truncate font-medium"
+                      style={{ color: "var(--text-primary)" }}
+                      title={wtBranch}
+                    >
+                      {wtBranch}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard
+                          .writeText(wtBranch)
+                          .then(() => pushToast("ok", `已复制分支名: ${wtBranch}`))
+                          .catch(() => pushToast("warn", "复制失败"));
+                      }}
+                      className="inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] hover:bg-[var(--bg-hover)]"
+                      style={{ borderColor: "var(--border-default)", color: "var(--text-secondary)" }}
+                      title="复制分支名"
+                    >
+                      <Copy size={10} />
+                      <span>复制分支名</span>
+                    </button>
+                  </div>
+                )}
+                <div className="mono break-all text-[10px]" style={{ color: "var(--text-muted)" }}>
+                  {String(worktree.workspace)}
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {prUrl ? (
+                  <a
+                    href={prUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium hover:bg-[var(--bg-hover)]"
+                    style={{
+                      borderColor: "var(--accent-border)",
+                      background: "var(--accent-soft)",
+                      color: "var(--accent)",
+                    }}
+                  >
+                    <ExternalLink size={11} />
+                    <span>在 GitHub 开 PR</span>
+                  </a>
+                ) : (
                   <button
                     type="button"
                     onClick={() => {
-                      setConfirmForceWorktree(false);
-                      void removeWorktree(true);
+                      setTerminalDockOpen(true);
+                      if (wtBranch) {
+                        pushToast("info", `已打开终端，可执行 git merge ${wtBranch}`);
+                      }
                     }}
-                    className="rounded px-2 py-0.5 text-[11px] font-medium"
-                    style={{ background: "var(--danger)", color: "var(--text-inverse)" }}
+                    className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                    style={{ borderColor: "var(--border-default)", color: "var(--text-secondary)" }}
                   >
-                    确认强制删除?
+                    <Terminal size={11} />
+                    <span>在终端中合并</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setConfirmForceWorktree(false)}
-                    className="rounded border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
-                    style={{ borderColor: "var(--border-subtle)", color: "var(--text-muted)" }}
-                  >
-                    取消
-                  </button>
-                </>
-              ) : (
+                )}
                 <button
                   type="button"
-                  onClick={() => setConfirmForceWorktree(true)}
-                  className="rounded border px-2 py-0.5 text-[11px] hover:bg-[var(--danger-soft)]"
-                  style={{ borderColor: "var(--danger)", color: "var(--danger)" }}
+                  onClick={() => void removeWorktree(false)}
+                  className="rounded border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                  style={{ borderColor: "var(--border-default)" }}
                 >
-                  强制删除
+                  删除 Worktree
                 </button>
-              )}
+                {confirmForceWorktree ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmForceWorktree(false);
+                        void removeWorktree(true);
+                      }}
+                      className="rounded px-2 py-0.5 text-[11px] font-medium"
+                      style={{ background: "var(--danger)", color: "var(--text-inverse)" }}
+                    >
+                      确认强制删除?
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmForceWorktree(false)}
+                      className="rounded border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                      style={{ borderColor: "var(--border-subtle)", color: "var(--text-muted)" }}
+                    >
+                      取消
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmForceWorktree(true)}
+                    className="rounded border px-2 py-0.5 text-[11px] hover:bg-[var(--danger-soft)]"
+                    style={{ borderColor: "var(--danger)", color: "var(--danger)" }}
+                  >
+                    强制删除
+                  </button>
+                )}
+              </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
       </section>
 
       {/* Active Persistent Watches */}
