@@ -4073,6 +4073,7 @@ pub(crate) fn agent_spawn_op(
         };
         let lifecycle = svc.lifecycle.lock().unwrap();
         if svc.stopping.load(Ordering::Relaxed) {
+            drop(lifecycle);
             acp_runtime().block_on(handle.close());
             session.abandon(&parent_path, worktree);
             return Err(OpError::new(
@@ -4080,7 +4081,26 @@ pub(crate) fn agent_spawn_op(
                 "daemon is stopping",
             ));
         }
+        match running_children(svc) {
+            Ok(running) if running >= max => {
+                drop(lifecycle);
+                acp_runtime().block_on(handle.close());
+                session.abandon(&parent_path, worktree);
+                return Err(OpError::new(
+                    crate::rpc::types::RpcErrorCode::Limit,
+                    format!("max_running {max} reached"),
+                ));
+            }
+            Ok(_) => {}
+            Err(error) => {
+                drop(lifecycle);
+                acp_runtime().block_on(handle.close());
+                session.abandon(&parent_path, worktree);
+                return Err(error);
+            }
+        }
         if let Err(error) = history::set_acp_session_id(&svc.state, &id, handle.acp_session_id()) {
+            drop(lifecycle);
             acp_runtime().block_on(handle.close());
             session.abandon(&parent_path, worktree);
             return Err(OpError::classify(error));

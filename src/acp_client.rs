@@ -262,6 +262,7 @@ impl AcpSessionHandle {
         let join = tokio::spawn(async move {
             let init_slot = Arc::new(Mutex::new(Some(init_tx)));
             let inner_init = Arc::clone(&init_slot);
+            let inner_alive = Arc::clone(&task_alive);
             let outcome = Client
                 .v1()
                 .name("praxis")
@@ -417,6 +418,10 @@ impl AcpSessionHandle {
                                     *guard = None;
                                 }
                                 let failed = result.is_err();
+                                if failed || desynced {
+                                    // Publish dead state before waking the caller so immediate next turns evict cleanly.
+                                    inner_alive.store(false, Ordering::Release);
+                                }
                                 let _ = done_tx.send(result);
                                 if failed || desynced {
                                     break;
