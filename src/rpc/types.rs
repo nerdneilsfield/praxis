@@ -731,6 +731,12 @@ pub struct SessionCreateParams {
     /// Named ACP agent profile from `[agents.profiles.<name>]`. Setting `profile` selects `backend="acp"`.
     #[serde(default)]
     pub profile: Option<String>,
+    /// Create an isolated git worktree under `state/worktrees/<id>` on `branch` (or `praxis/<name>`).
+    #[serde(default)]
+    pub worktree: Option<bool>,
+    /// Optional branch name when `worktree == true`.
+    #[serde(default)]
+    pub branch: Option<String>,
     #[serde(default)]
     pub origin: Option<Origin>,
 }
@@ -748,6 +754,10 @@ pub struct SessionCreateResult {
     pub backend: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 /// Parameters for session-scoped queries and actions.
@@ -2667,4 +2677,99 @@ pub struct AgentProfileInfo {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct AgentsProfilesResult {
     pub profiles: Vec<AgentProfileInfo>,
+}
+
+/// Parameters for `terminal/create`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalCreateParams {
+    pub workspace: String,
+    #[serde(default)]
+    pub cols: Option<u16>,
+    #[serde(default)]
+    pub rows: Option<u16>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Metadata and live state of a daemon-owned PTY terminal.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct TerminalInfo {
+    pub terminal_id: String,
+    pub workspace: String,
+    pub title: String,
+    pub shell: String,
+    pub cols: u16,
+    pub rows: u16,
+    pub alive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+}
+
+/// Parameters for `terminal/list`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalListParams {
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `terminal/list`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct TerminalListResult {
+    pub terminals: Vec<TerminalInfo>,
+}
+
+/// Parameters for `terminal/write`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalWriteParams {
+    pub terminal_id: String,
+    pub data_base64: String,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Parameters for `terminal/resize`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalResizeParams {
+    pub terminal_id: String,
+    pub cols: u16,
+    pub rows: u16,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Parameters for `terminal/close`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalCloseParams {
+    pub terminal_id: String,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Parameters for `terminal/subscribe`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalSubscribeParams {
+    pub terminal_id: String,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Notification payload sent under `terminal/output`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct TerminalOutputNotification {
+    pub terminal_id: String,
+    pub data_base64: String,
+    pub replay: bool,
+    pub exited: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
 }

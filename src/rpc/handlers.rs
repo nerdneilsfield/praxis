@@ -32,7 +32,9 @@ use super::{
         SessionRevertResult, SessionRunState, SessionSummary, SessionUnwatchParams,
         SessionWatchInfo, SessionWatchParams, SessionWatchResult, SessionWatchesParams,
         SessionWatchesResult, SessionWebSearchesParams, SessionWebSearchesResult,
-        SessionWorktreeRemoveParams, SessionsListParams, SessionsListResult, TrustStatusKind,
+        SessionWorktreeRemoveParams, SessionsListParams, SessionsListResult, TerminalCloseParams,
+        TerminalCreateParams, TerminalInfo, TerminalListParams, TerminalListResult,
+        TerminalResizeParams, TerminalSubscribeParams, TerminalWriteParams, TrustStatusKind,
         TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult, UiPanelInfo,
         UiPanelsParams, UiPanelsResult, WebCrawlParams, WebFetchParams, WebFetchResult,
         WebMapParams, WebScrapeParams, WebSearchParams, WebSearchRecord, WebSearchRpcResult,
@@ -668,15 +670,44 @@ pub(super) fn session_create(
 ) -> std::result::Result<SessionCreateResult, ErrorObjectOwned> {
     let ws = expand_path(&params.workspace);
     check_origin(svc, params.origin.as_ref(), Permission::Message, Some(&ws))?;
+    let create_worktree = params.worktree.unwrap_or(false);
+    let requested_branch = if create_worktree {
+        match params.branch.as_deref() {
+            Some(branch) => Some(validate_git_branch(branch)?.to_owned()),
+            None => None,
+        }
+    } else {
+        None
+    };
     let options = build_options(
         svc,
         params.origin.as_ref(),
-        Some(ws),
+        Some(ws.clone()),
         params.config.as_deref(),
         params.model,
         params.effort,
         params.base_url,
     )?;
+    let worktree_base = if create_worktree {
+        let trust = ProjectTrust::from_options(&options)
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+        if trust.status != TrustStatus::Trusted {
+            return Err(rpc_error(
+                RpcErrorCode::Denied,
+                format!(
+                    "workspace {} is not trusted ({}); trust the project before creating a worktree",
+                    trust.root.display(),
+                    trust.status.as_str()
+                ),
+            ));
+        }
+        Some(
+            crate::worktree::require_head(&ws)
+                .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?,
+        )
+    } else {
+        None
+    };
     let config = Config::load_for(options, Some(CatalogUse::Turn))
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     let requested_backend = params
@@ -696,6 +727,24 @@ pub(super) fn session_create(
             let name = session
                 .name()
                 .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+            let (workspace, branch) = if let Some(base) = worktree_base.as_deref() {
+                match daemon::attach_session_worktree(
+                    &svc.state,
+                    &config.workspace,
+                    session.id(),
+                    name.as_deref(),
+                    requested_branch.as_deref(),
+                    base,
+                ) {
+                    Ok((dest, branch)) => (dest.display().to_string(), Some(branch)),
+                    Err(e) => {
+                        let _ = session.discard();
+                        return Err(rpc_error(RpcErrorCode::Failed, e.to_string()));
+                    }
+                }
+            } else {
+                (session.workspace().display().to_string(), None)
+            };
             Ok(SessionCreateResult {
                 session_id: session.id().to_owned(),
                 model: session.fixed().model.name.clone(),
@@ -703,6 +752,8 @@ pub(super) fn session_create(
                 name,
                 backend: Some("native".to_owned()),
                 backend_profile: None,
+                workspace: Some(workspace),
+                branch,
             })
         }
         (Some("native"), Some(_)) => Err(rpc_error(
@@ -714,8 +765,16 @@ pub(super) fn session_create(
             "ACP backend requires a configured profile name",
         )),
         (None | Some("acp"), Some(profile)) => {
-            let (session, name) =
-                daemon::create_acp_session_op(svc, &config, profile).map_err(map_op_err)?;
+            let wt_spec = worktree_base.as_deref().map(|base| {
+                (
+                    config.workspace.as_path(),
+                    requested_branch.as_deref(),
+                    base,
+                )
+            });
+            let (session, name, launch_ws, branch) =
+                daemon::create_acp_session_op(svc, &config, profile, wt_spec)
+                    .map_err(map_op_err)?;
             Ok(SessionCreateResult {
                 session_id: session.id().to_owned(),
                 model: session.fixed().model.name.clone(),
@@ -723,6 +782,8 @@ pub(super) fn session_create(
                 name,
                 backend: Some("acp".to_owned()),
                 backend_profile: Some(profile.to_owned()),
+                workspace: Some(launch_ws.display().to_string()),
+                branch,
             })
         }
         (Some(other), _) => Err(rpc_error(
@@ -5084,6 +5145,127 @@ pub(super) fn session_handoff_read(
             format!("corrupt handoff payload: {e}"),
         )
     })
+}
+
+fn map_pty_err(err: crate::pty::PtyError) -> ErrorObjectOwned {
+    match err {
+        crate::pty::PtyError::NotFound(m) => rpc_error(RpcErrorCode::NotFound, m),
+        crate::pty::PtyError::Limit(m) => rpc_error(RpcErrorCode::Limit, m),
+        crate::pty::PtyError::Invalid(m) => rpc_error(RpcErrorCode::Invalid, m),
+        crate::pty::PtyError::Failed(m) => rpc_error(RpcErrorCode::Failed, m),
+    }
+}
+
+pub(super) fn terminal_create(
+    svc: &Service,
+    params: TerminalCreateParams,
+) -> std::result::Result<TerminalInfo, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "terminal/create")?;
+    let ws = expand_path(&params.workspace);
+    let root = ws
+        .canonicalize()
+        .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?;
+    if !root.is_dir() {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            format!("workspace is not a directory: {}", root.display()),
+        ));
+    }
+    let options = build_options(
+        svc,
+        params.origin.as_ref(),
+        Some(root.clone()),
+        None,
+        None,
+        None,
+        None,
+    )?;
+    let trust = ProjectTrust::from_options(&options)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    if trust.status != TrustStatus::Trusted {
+        return Err(rpc_error(
+            RpcErrorCode::Denied,
+            format!(
+                "workspace {} is not trusted ({}); trust the project before opening a terminal",
+                trust.root.display(),
+                trust.status.as_str()
+            ),
+        ));
+    }
+    let cols = params.cols.unwrap_or(80);
+    let rows = params.rows.unwrap_or(24);
+    svc.pty
+        .create(root, cols, rows, params.title)
+        .map_err(map_pty_err)
+}
+
+pub(super) fn terminal_list(
+    svc: &Service,
+    params: TerminalListParams,
+) -> std::result::Result<TerminalListResult, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "terminal/list")?;
+    let ws = params.workspace.as_deref().map(expand_path);
+    let terminals = svc.pty.list(ws.as_deref());
+    Ok(TerminalListResult { terminals })
+}
+
+pub(super) fn terminal_write(
+    svc: &Service,
+    params: TerminalWriteParams,
+) -> std::result::Result<EmptyResult, ErrorObjectOwned> {
+    use base64::Engine as _;
+
+    reject_remote(params.origin.as_ref(), "terminal/write")?;
+    let max_b64 = crate::pty::MAX_WRITE_BYTES.div_ceil(3) * 4 + 4;
+    if params.data_base64.len() > max_b64 {
+        return Err(rpc_error(
+            RpcErrorCode::Limit,
+            format!(
+                "encoded payload exceeds terminal write limit ({} raw bytes)",
+                crate::pty::MAX_WRITE_BYTES
+            ),
+        ));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(params.data_base64.as_bytes())
+        .map_err(|e| {
+            rpc_error(
+                RpcErrorCode::Invalid,
+                format!("invalid base64 payload: {e}"),
+            )
+        })?;
+    svc.pty
+        .write(&params.terminal_id, &bytes)
+        .map_err(map_pty_err)?;
+    Ok(EmptyResult {})
+}
+
+pub(super) fn terminal_resize(
+    svc: &Service,
+    params: TerminalResizeParams,
+) -> std::result::Result<EmptyResult, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "terminal/resize")?;
+    svc.pty
+        .resize(&params.terminal_id, params.cols, params.rows)
+        .map_err(map_pty_err)?;
+    Ok(EmptyResult {})
+}
+
+pub(super) fn terminal_close(
+    svc: &Service,
+    params: TerminalCloseParams,
+) -> std::result::Result<EmptyResult, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "terminal/close")?;
+    svc.pty.close(&params.terminal_id).map_err(map_pty_err)?;
+    Ok(EmptyResult {})
+}
+
+pub(super) fn prepare_terminal_subscribe(
+    svc: &Service,
+    params: &TerminalSubscribeParams,
+) -> std::result::Result<crate::pty::PtySubscribeSnapshot, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "terminal/subscribe")?;
+    svc.pty.subscribe(&params.terminal_id).map_err(map_pty_err)
 }
 
 #[cfg(test)]

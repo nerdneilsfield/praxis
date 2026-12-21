@@ -1,0 +1,794 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Terminal as XTerm, type ITheme } from "@xterm/xterm";
+import { FitAddon } from "@xterm/addon-fit";
+import { WebLinksAddon } from "@xterm/addon-web-links";
+import "@xterm/xterm/css/xterm.css";
+import {
+  Eraser,
+  Maximize2,
+  Minimize2,
+  Plus,
+  Quote,
+  RefreshCw,
+  Terminal as TerminalIcon,
+  X,
+} from "lucide-react";
+import { rpc, type ActiveSubscription } from "../../rpc/client";
+import {
+  useAppStore,
+  type FontScale,
+  type JapanesePaletteId,
+  type ThemeMode,
+} from "../../stores/app";
+
+export interface TerminalInfo {
+  terminal_id: string;
+  workspace: string;
+  title: string;
+  shell: string;
+  cols: number;
+  rows: number;
+  alive: boolean;
+  exit_code?: number | null;
+}
+
+export interface TerminalOutputNotification {
+  terminal_id: string;
+  data_base64?: string | null;
+  replay?: boolean;
+  exited?: boolean;
+  exit_code?: number | null;
+}
+
+type TerminalRpcMethodMap = {
+  "terminal/create": {
+    params: { workspace: string; cols?: number; rows?: number; title?: string };
+    result: TerminalInfo;
+  };
+  "terminal/list": {
+    params: { workspace?: string };
+    result: { terminals: TerminalInfo[] };
+  };
+  "terminal/write": {
+    params: { terminal_id: string; data_base64: string };
+    result: Record<string, never>;
+  };
+  "terminal/resize": {
+    params: { terminal_id: string; cols: number; rows: number };
+    result: Record<string, never>;
+  };
+  "terminal/close": {
+    params: { terminal_id: string };
+    result: Record<string, never>;
+  };
+};
+
+type TerminalRpcClient = {
+  call: <M extends keyof TerminalRpcMethodMap>(
+    method: M,
+    params: TerminalRpcMethodMap[M]["params"],
+  ) => Promise<TerminalRpcMethodMap[M]["result"]>;
+  subscribe: (
+    method: string,
+    params: { terminal_id: string },
+    handler: (notif: TerminalOutputNotification) => void,
+  ) => Promise<ActiveSubscription>;
+};
+
+const terminalRpc = rpc as unknown as TerminalRpcClient;
+
+const utf8Encoder = new TextEncoder();
+
+function base64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function stringToBase64(text: string): string {
+  const bytes = utf8Encoder.encode(text);
+  let bin = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+function shortShell(shell: string): string {
+  const clean = shell.replace(/\/+$/, "");
+  const parts = clean.split("/");
+  return parts[parts.length - 1] || shell || "shell";
+}
+
+function shortDir(path: string): string {
+  const parts = path.replace(/\/+$/, "").split("/");
+  return parts[parts.length - 1] || path;
+}
+
+function readCssVar(styles: CSSStyleDeclaration, name: string, fallback: string): string {
+  const v = styles.getPropertyValue(name).trim();
+  return v || fallback;
+}
+
+function fontSizeForScale(scale: FontScale): number {
+  if (scale === "sm") return 12;
+  if (scale === "lg") return 14;
+  return 13;
+}
+
+function resolveMonoFontFamily(): string {
+  if (typeof document === "undefined") {
+    return '"JetBrains Mono", "SF Mono", "Fira Code", Menlo, Monaco, Consolas, monospace';
+  }
+  const styles = getComputedStyle(document.documentElement);
+  return readCssVar(
+    styles,
+    "--font-mono",
+    '"JetBrains Mono", "SF Mono", "Fira Code", Menlo, Monaco, Consolas, monospace',
+  );
+}
+
+/**
+ * Sync xterm.js colors with all 6 Japanese pigment palettes (kinari, seiji, rikyu,
+ * sumi, kachi, kintsugi) by reading live CSS tokens plus calibrated ANSI-16 pigments.
+ */
+function buildTerminalTheme(palette: JapanesePaletteId, theme: ThemeMode): ITheme {
+  const styles =
+    typeof document !== "undefined" ? getComputedStyle(document.documentElement) : null;
+  const isLight = theme === "light";
+
+  const bg = styles
+    ? readCssVar(styles, "--bg-code", isLight ? "#f5f3ec" : "#14171c")
+    : isLight
+      ? "#f5f3ec"
+      : "#14171c";
+  const fg = styles
+    ? readCssVar(styles, "--text-primary", isLight ? "#262626" : "#f2f0ea")
+    : isLight
+      ? "#262626"
+      : "#f2f0ea";
+  const muted = styles
+    ? readCssVar(styles, "--text-muted", isLight ? "#7a7977" : "#7f838c")
+    : isLight
+      ? "#7a7977"
+      : "#7f838c";
+  const accent = styles
+    ? readCssVar(styles, "--accent", isLight ? "#165e83" : "#6fb3d2")
+    : isLight
+      ? "#165e83"
+      : "#6fb3d2";
+  const signal = styles
+    ? readCssVar(styles, "--signal", isLight ? "#eb6101" : "#f08354")
+    : isLight
+      ? "#eb6101"
+      : "#f08354";
+  const ok = styles
+    ? readCssVar(styles, "--ok", isLight ? "#006e54" : "#68be8d")
+    : isLight
+      ? "#006e54"
+      : "#68be8d";
+  const warn = styles
+    ? readCssVar(styles, "--warn", isLight ? "#b77712" : "#e9b95a")
+    : isLight
+      ? "#b77712"
+      : "#e9b95a";
+  const danger = styles
+    ? readCssVar(styles, "--danger", isLight ? "#d7003a" : "#f0778f")
+    : isLight
+      ? "#d7003a"
+      : "#f0778f";
+  const purple = styles
+    ? readCssVar(styles, "--user-bar", isLight ? "#745399" : "#b7a8d6")
+    : isLight
+      ? "#745399"
+      : "#b7a8d6";
+
+  const selectionByPalette: Record<JapanesePaletteId, string> = {
+    kinari: "rgba(22, 94, 131, 0.22)",
+    seiji: "rgba(29, 107, 98, 0.22)",
+    rikyu: "rgba(74, 98, 66, 0.22)",
+    sumi: "rgba(111, 179, 210, 0.28)",
+    kachi: "rgba(124, 192, 235, 0.28)",
+    kintsugi: "rgba(223, 168, 76, 0.28)",
+  };
+
+  if (isLight) {
+    return {
+      background: bg,
+      foreground: fg,
+      cursor: signal,
+      cursorAccent: bg,
+      selectionBackground: selectionByPalette[palette],
+      selectionForeground: fg,
+      black: "#262626",
+      red: danger,
+      green: ok,
+      yellow: warn,
+      blue: accent,
+      magenta: purple,
+      cyan: palette === "seiji" ? "#197278" : "#1c7288",
+      white: "#d5d1c6",
+      brightBlack: muted,
+      brightRed: signal,
+      brightGreen: "#1c8566",
+      brightYellow: "#c4841d",
+      brightBlue: "#2678a3",
+      brightMagenta: "#8a68b0",
+      brightCyan: "#228b96",
+      brightWhite: "#fbfaf5",
+    };
+  }
+
+  return {
+    background: bg,
+    foreground: fg,
+    cursor: signal,
+    cursorAccent: bg,
+    selectionBackground: selectionByPalette[palette],
+    selectionForeground: fg,
+    black: "#1b1f27",
+    red: danger,
+    green: ok,
+    yellow: warn,
+    blue: accent,
+    magenta: purple,
+    cyan: palette === "kintsugi" ? "#77c2b3" : "#6fc3c7",
+    white: "#d4d2cc",
+    brightBlack: muted,
+    brightRed: signal,
+    brightGreen: "#8ad4a8",
+    brightYellow: "#f3cd7a",
+    brightBlue: "#93cce8",
+    brightMagenta: "#cdbde6",
+    brightCyan: "#92dbde",
+    brightWhite: "#f7f5ef",
+  };
+}
+
+export interface TerminalPanelProps {
+  workspace: string;
+  sessionId?: string | null;
+  fullScreen?: boolean;
+  autoSpawnIfEmpty?: boolean;
+  onToggleFullScreen?: () => void;
+  onCloseDock?: () => void;
+}
+
+export const TerminalPanel: React.FC<TerminalPanelProps> = ({
+  workspace,
+  sessionId,
+  fullScreen = false,
+  autoSpawnIfEmpty = false,
+  onToggleFullScreen,
+  onCloseDock,
+}) => {
+  const palette = useAppStore((s) => s.palette);
+  const theme = useAppStore((s) => s.theme);
+  const fontScale = useAppStore((s) => s.fontScale);
+  const connectionState = useAppStore((s) => s.connectionState);
+  const pushToast = useAppStore((s) => s.pushToast);
+
+  const [terminals, setTerminals] = useState<TerminalInfo[]>([]);
+  const [activeTerminalId, setActiveTerminalId] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [spawning, setSpawning] = useState(false);
+  const [hasSelection, setHasSelection] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const termRef = useRef<XTerm | null>(null);
+  const fitAddonRef = useRef<FitAddon | null>(null);
+  const autoSpawnedKeyRef = useRef<string | null>(null);
+  const refreshTerminalsRef = useRef<(allowAutoSpawn?: boolean) => Promise<void>>(async () => {});
+
+  const activeTerminal = useMemo(
+    () => terminals.find((t) => t.terminal_id === activeTerminalId) ?? null,
+    [terminals, activeTerminalId],
+  );
+
+  const createTerminal = useCallback(async () => {
+    if (!workspace) {
+      pushToast("warn", "没有可用工作区，无法创建终端");
+      return;
+    }
+    setSpawning(true);
+    setError(null);
+    try {
+      const dims = fitAddonRef.current?.proposeDimensions();
+      const cols = dims && dims.cols >= 20 ? dims.cols : 100;
+      const rows = dims && dims.rows >= 6 ? dims.rows : 28;
+      const info = await terminalRpc.call("terminal/create", {
+        workspace,
+        cols,
+        rows,
+      });
+      setTerminals((prev) => {
+        const rest = prev.filter((t) => t.terminal_id !== info.terminal_id);
+        return [...rest, info];
+      });
+      setActiveTerminalId(info.terminal_id);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setError(msg);
+      pushToast("error", `创建终端失败: ${msg}`);
+    } finally {
+      setSpawning(false);
+    }
+  }, [workspace, pushToast]);
+
+  const refreshTerminals = useCallback(
+    async (allowAutoSpawn = false) => {
+      if (connectionState !== "connected" || !workspace) {
+        setTerminals([]);
+        setActiveTerminalId(null);
+        return;
+      }
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await terminalRpc.call("terminal/list", { workspace });
+        const list = res.terminals ?? [];
+        setTerminals(list);
+        setActiveTerminalId((cur) => {
+          if (cur && list.some((t) => t.terminal_id === cur)) return cur;
+          const alive = list.find((t) => t.alive);
+          return alive?.terminal_id ?? list[0]?.terminal_id ?? null;
+        });
+        if (
+          allowAutoSpawn &&
+          autoSpawnIfEmpty &&
+          list.length === 0 &&
+          autoSpawnedKeyRef.current !== workspace
+        ) {
+          autoSpawnedKeyRef.current = workspace;
+          await createTerminal();
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setError(msg);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [connectionState, workspace, autoSpawnIfEmpty, createTerminal],
+  );
+
+  // Fetch terminals on mount, workspace change, or reconnect
+  useEffect(() => {
+    refreshTerminalsRef.current = refreshTerminals;
+  }, [refreshTerminals]);
+
+  useEffect(() => {
+    void refreshTerminals(true);
+  }, [refreshTerminals]);
+
+  const closeTerminal = useCallback(
+    async (terminalId: string) => {
+      try {
+        await terminalRpc.call("terminal/close", { terminal_id: terminalId });
+      } catch (err) {
+        pushToast("error", `关闭终端失败: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        setTerminals((prev) => {
+          const next = prev.filter((t) => t.terminal_id !== terminalId);
+          setActiveTerminalId((cur) => {
+            if (cur !== terminalId) return cur;
+            const alive = next.find((t) => t.alive);
+            return alive?.terminal_id ?? next[next.length - 1]?.terminal_id ?? null;
+          });
+          return next;
+        });
+      }
+    },
+    [pushToast],
+  );
+
+  // Mount xterm.js instance & bidirectional RPC stream for the active terminal tab
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!activeTerminalId || !container || connectionState !== "connected") {
+      setHasSelection(false);
+      return;
+    }
+
+    let disposed = false;
+    let activeSub: ActiveSubscription | null = null;
+    let resizeTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastCols = 0;
+    let lastRows = 0;
+
+    const st = useAppStore.getState();
+    const term = new XTerm({
+      cursorBlink: true,
+      cursorStyle: "bar",
+      fontFamily: resolveMonoFontFamily(),
+      fontSize: fontSizeForScale(st.fontScale),
+      lineHeight: 1.28,
+      scrollback: 5000,
+      theme: buildTerminalTheme(st.palette, st.theme),
+    });
+    const fitAddon = new FitAddon();
+    const webLinksAddon = new WebLinksAddon();
+    term.loadAddon(fitAddon);
+    term.loadAddon(webLinksAddon);
+    term.open(container);
+
+    termRef.current = term;
+    fitAddonRef.current = fitAddon;
+    setHasSelection(false);
+
+    const sendResize = (cols: number, rows: number) => {
+      if (disposed || cols <= 0 || rows <= 0) return;
+      if (cols === lastCols && rows === lastRows) return;
+      lastCols = cols;
+      lastRows = rows;
+      void terminalRpc
+        .call("terminal/resize", {
+          terminal_id: activeTerminalId,
+          cols,
+          rows,
+        })
+        .catch(() => {
+          // Terminal may have already exited.
+        });
+    };
+
+    const fitAndScheduleResize = (immediate = false) => {
+      if (disposed) return;
+      try {
+        fitAddon.fit();
+      } catch {
+        return;
+      }
+      const cols = term.cols;
+      const rows = term.rows;
+      if (immediate) {
+        sendResize(cols, rows);
+        return;
+      }
+      if (resizeTimer) clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        resizeTimer = null;
+        sendResize(term.cols, term.rows);
+      }, 80);
+    };
+
+    // Initial fit on next animation frame so container layout is settled
+    const rafId = requestAnimationFrame(() => {
+      fitAndScheduleResize(true);
+      if (!disposed) term.focus();
+    });
+
+    const resizeObserver = new ResizeObserver(() => {
+      fitAndScheduleResize(false);
+    });
+    resizeObserver.observe(container);
+
+    const selDisposable = term.onSelectionChange(() => {
+      if (!disposed) {
+        setHasSelection(term.hasSelection());
+      }
+    });
+
+    const dataDisposable = term.onData((data) => {
+      if (disposed || !data) return;
+      void terminalRpc
+        .call("terminal/write", {
+          terminal_id: activeTerminalId,
+          data_base64: stringToBase64(data),
+        })
+        .catch(() => {
+          // Ignore writes after PTY exit.
+        });
+    });
+
+    void terminalRpc
+      .subscribe("terminal/subscribe", { terminal_id: activeTerminalId }, (notif) => {
+        if (disposed) return;
+        if (notif.data_base64) {
+          term.write(base64ToBytes(notif.data_base64));
+        }
+        if (notif.exited) {
+          const codeLabel =
+            notif.exit_code !== undefined && notif.exit_code !== null
+              ? `code=${notif.exit_code}`
+              : "signal";
+          term.write(`\r\n\x1b[2m[进程已退出 (${codeLabel})]\x1b[0m\r\n`);
+          setTerminals((prev) =>
+            prev.map((t) =>
+              t.terminal_id === activeTerminalId
+                ? { ...t, alive: false, exit_code: notif.exit_code ?? null }
+                : t,
+            ),
+          );
+          void refreshTerminalsRef.current(false);
+        }
+      })
+      .then((sub) => {
+        if (disposed) {
+          void sub.unsubscribe().catch(() => {});
+          return;
+        }
+        activeSub = sub;
+      })
+      .catch((err) => {
+        if (disposed) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        term.write(`\r\n\x1b[31m[订阅终端输出失败: ${msg}]\x1b[0m\r\n`);
+      });
+
+    return () => {
+      disposed = true;
+      cancelAnimationFrame(rafId);
+      if (resizeTimer) clearTimeout(resizeTimer);
+      resizeObserver.disconnect();
+      selDisposable.dispose();
+      dataDisposable.dispose();
+      if (activeSub) {
+        void activeSub.unsubscribe().catch(() => {});
+        activeSub = null;
+      }
+      term.dispose();
+      if (termRef.current === term) termRef.current = null;
+      if (fitAddonRef.current === fitAddon) fitAddonRef.current = null;
+      setHasSelection(false);
+    };
+  }, [activeTerminalId, connectionState]);
+
+  // Live theme & font-scale sync without recreating PTY session
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    term.options.theme = buildTerminalTheme(palette, theme);
+    term.options.fontSize = fontSizeForScale(fontScale);
+    try {
+      fitAddonRef.current?.fit();
+    } catch {
+      // ignore if hidden
+    }
+  }, [palette, theme, fontScale]);
+
+  const quoteSelectionToChat = useCallback(() => {
+    const term = termRef.current;
+    if (!term || !term.hasSelection()) return;
+    if (!sessionId) {
+      pushToast("warn", "请先选择一个对话会话");
+      return;
+    }
+    const raw = term.getSelection().replace(/\s+$/, "");
+    if (!raw.trim()) return;
+    const snippet = `\`\`\`terminal\n${raw}\n\`\`\``;
+    const store = useAppStore.getState();
+    const prevText = store.drafts[sessionId]?.text ?? "";
+    const nextText = prevText.trim().length > 0 ? `${prevText}\n${snippet}` : snippet;
+    store.setDraftText(sessionId, nextText);
+    pushToast("ok", "已引用终端选中内容到对话输入框");
+  }, [sessionId, pushToast]);
+
+  const handleClear = useCallback(() => {
+    termRef.current?.clear();
+    termRef.current?.focus();
+  }, []);
+
+  return (
+    <section
+      aria-label="集成终端"
+      className="flex h-full min-h-0 w-full flex-col overflow-hidden"
+      style={{ background: "var(--bg-code)" }}
+    >
+      {/* Architectural Hairline Terminal Tab Bar */}
+      <div
+        className="flex h-9 shrink-0 items-center justify-between gap-2 border-b px-2 text-xs"
+        style={{
+          background: "var(--bg-surface)",
+          borderColor: "var(--border-subtle)",
+        }}
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+          {terminals.map((t) => {
+            const active = t.terminal_id === activeTerminalId;
+            return (
+              <div
+                key={t.terminal_id}
+                className={`group flex max-w-[180px] shrink-0 items-center gap-1.5 rounded-md border px-2 py-0.5 ${active ? "praxis-tab-active" : ""}`}
+                style={{
+                  background: active ? "var(--bg-code)" : "transparent",
+                  borderColor: active ? "var(--border-default)" : "transparent",
+                  color: active ? "var(--text-primary)" : "var(--text-secondary)",
+                }}
+              >
+                <button
+                  type="button"
+                  onClick={() => setActiveTerminalId(t.terminal_id)}
+                  className="flex min-w-0 items-center gap-1.5 truncate text-left"
+                  title={`${t.title || shortShell(t.shell)} · ${t.workspace}${t.alive ? "" : ` (已退出${t.exit_code != null ? ` ${t.exit_code}` : ""})`}`}
+                >
+                  <span
+                    className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
+                    style={{ background: t.alive ? "var(--ok)" : "var(--text-muted)" }}
+                  />
+                  <span className="mono truncate text-[11px] font-medium">
+                    {t.title || shortShell(t.shell)}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void closeTerminal(t.terminal_id);
+                  }}
+                  className="rounded p-0.5 opacity-60 hover:bg-[var(--bg-hover)] hover:opacity-100"
+                  title="关闭此终端"
+                  aria-label="关闭终端"
+                >
+                  <X size={11} />
+                </button>
+              </div>
+            );
+          })}
+
+          <button
+            type="button"
+            disabled={spawning || !workspace}
+            onClick={() => void createTerminal()}
+            className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40"
+            style={{ color: "var(--accent)" }}
+            title="新建终端标签"
+            aria-label="新建终端"
+          >
+            <Plus size={13} />
+            {terminals.length === 0 && <span>新建终端</span>}
+          </button>
+        </div>
+
+        {/* Right Terminal Actions */}
+        <div className="flex shrink-0 items-center gap-1">
+          {workspace && (
+            <span
+              className="mono hidden max-w-[160px] truncate px-1.5 text-[10px] lg:inline"
+              style={{ color: "var(--text-muted)" }}
+              title={workspace}
+            >
+              {shortDir(workspace)}
+            </span>
+          )}
+
+          <button
+            type="button"
+            disabled={!hasSelection || !sessionId}
+            onClick={quoteSelectionToChat}
+            className="inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-40"
+            style={{
+              borderColor: hasSelection && sessionId ? "var(--signal-border)" : "var(--border-subtle)",
+              background: hasSelection && sessionId ? "var(--signal-soft)" : "transparent",
+              color: hasSelection && sessionId ? "var(--signal)" : "var(--text-secondary)",
+            }}
+            title={
+              !sessionId
+                ? "请先选择一个对话会话"
+                : hasSelection
+                  ? "将终端选中文本插入对话草稿"
+                  : "先在终端中拖选输出内容"
+            }
+          >
+            <Quote size={11} />
+            <span className="hidden sm:inline">引用选中到对话</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={!activeTerminal}
+            onClick={handleClear}
+            className="inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)] disabled:opacity-35"
+            style={{ color: "var(--text-secondary)" }}
+            title="清屏"
+            aria-label="清屏"
+          >
+            <Eraser size={12} />
+          </button>
+
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => void refreshTerminals(false)}
+            className="inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)] disabled:opacity-35"
+            style={{ color: "var(--text-secondary)" }}
+            title="刷新终端列表"
+            aria-label="刷新终端列表"
+          >
+            <RefreshCw size={12} className={loading ? "animate-spin" : ""} />
+          </button>
+
+          {onToggleFullScreen && (
+            <button
+              type="button"
+              onClick={onToggleFullScreen}
+              className="inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
+              style={{ color: "var(--text-secondary)" }}
+              title={fullScreen ? "切换到底部停靠终端" : "展开全屏终端"}
+              aria-label={fullScreen ? "切换到底部停靠终端" : "展开全屏终端"}
+            >
+              {fullScreen ? <Minimize2 size={12} /> : <Maximize2 size={12} />}
+            </button>
+          )}
+
+          {!fullScreen && onCloseDock && (
+            <button
+              type="button"
+              onClick={onCloseDock}
+              className="inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
+              style={{ color: "var(--text-secondary)" }}
+              title="收起底部终端 (Ctrl+` / ⌘J)"
+              aria-label="收起底部终端"
+            >
+              <X size={13} />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Terminal Viewport or Architectural Empty State */}
+      <div className="relative min-h-0 flex-1 overflow-hidden">
+        {activeTerminal ? (
+          <div
+            ref={containerRef}
+            className="praxis-xterm-host h-full w-full overflow-hidden"
+            onClick={() => termRef.current?.focus()}
+          />
+        ) : (
+          <div className="praxis-studio-canvas flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
+            <div
+              className="flex h-10 w-10 items-center justify-center rounded-xl border"
+              style={{
+                background: "var(--bg-surface)",
+                borderColor: "var(--border-default)",
+                color: "var(--accent)",
+              }}
+            >
+              <TerminalIcon size={18} />
+            </div>
+            <div className="space-y-1">
+              <div className="text-xs font-semibold" style={{ color: "var(--text-primary)" }}>
+                {loading || spawning
+                  ? "正在准备 PTY 终端..."
+                  : !workspace
+                    ? "尚未选择工作区"
+                    : "当前工作区暂无活动终端"}
+              </div>
+              {workspace && (
+                <div className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
+                  {workspace}
+                </div>
+              )}
+              {error && (
+                <div className="text-[11px]" style={{ color: "var(--danger)" }}>
+                  {error}
+                </div>
+              )}
+            </div>
+            <button
+              type="button"
+              disabled={spawning || !workspace}
+              onClick={() => void createTerminal()}
+              className="inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40"
+              style={{
+                background: "var(--accent-soft)",
+                borderColor: "var(--accent-border)",
+                color: "var(--accent)",
+              }}
+            >
+              <Plus size={13} />
+              <span>新建终端</span>
+            </button>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+};
+
+export default TerminalPanel;

@@ -276,6 +276,8 @@ async fn new_session(state: &State, request: NewSessionRequest) -> AcpResult<New
                 config: state.opts.config.as_ref().map(|p| p.display().to_string()),
                 backend: None,
                 profile: None,
+                worktree: None,
+                branch: None,
                 origin: None,
             },
         )

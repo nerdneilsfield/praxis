@@ -368,6 +368,15 @@ textarea:focus-visible,
   padding-bottom: var(--density-pad-y);
 }
 
+/* Integrated xterm.js PTY host */
+.praxis-xterm-host .xterm {
+  height: 100%;
+  padding: 6px 10px 4px;
+}
+.praxis-xterm-host .xterm-viewport {
+  background-color: transparent !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

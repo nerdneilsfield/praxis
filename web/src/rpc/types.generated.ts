@@ -1052,6 +1052,14 @@ export interface SessionCreateParams {
    * Named ACP agent profile from `[agents.profiles.<name>]`. Setting `profile` selects `backend="acp"`.
    */
   profile?: string | null;
+  /**
+   * Create an isolated git worktree under `state/worktrees/<id>` on `branch` (or `praxis/<name>`).
+   */
+  worktree?: boolean | null;
+  /**
+   * Optional branch name when `worktree == true`.
+   */
+  branch?: string | null;
   origin?: Origin | null;
 }
 /**
@@ -1070,6 +1078,8 @@ export interface SessionCreateResult {
   name?: string | null;
   backend?: string | null;
   backend_profile?: string | null;
+  workspace?: string | null;
+  branch?: string | null;
 }
 /**
  * Result for `session/revert`.
@@ -3173,6 +3183,87 @@ export interface AgentProfileInfo {
   command: string;
 }
 /**
+ * Parameters for `terminal/create`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "TerminalCreateParams".
+ */
+export interface TerminalCreateParams {
+  workspace: string;
+  cols?: number | null;
+  rows?: number | null;
+  title?: string | null;
+  origin?: Origin | null;
+}
+/**
+ * Metadata and live state of a daemon-owned PTY terminal.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "TerminalInfo".
+ */
+export interface TerminalInfo {
+  terminal_id: string;
+  workspace: string;
+  title: string;
+  shell: string;
+  cols: number;
+  rows: number;
+  alive: boolean;
+  exit_code?: number | null;
+}
+/**
+ * Parameters for `terminal/list`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "TerminalListParams".
+ */
+export interface TerminalListParams {
+  workspace?: string | null;
+  origin?: Origin | null;
+}
+/**
+ * Result for `terminal/list`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "TerminalListResult".
+ */
+export interface TerminalListResult {
+  terminals: TerminalInfo[];
+}
+/**
+ * Parameters for `terminal/write`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "TerminalWriteParams".
+ */
+export interface TerminalWriteParams {
+  terminal_id: string;
+  data_base64: string;
+  origin?: Origin | null;
+}
+/**
+ * Parameters for `terminal/resize`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "TerminalResizeParams".
+ */
+export interface TerminalResizeParams {
+  terminal_id: string;
+  cols: number;
+  rows: number;
+  origin?: Origin | null;
+}
+/**
+ * Parameters for `terminal/close`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "TerminalCloseParams".
+ */
+export interface TerminalCloseParams {
+  terminal_id: string;
+  origin?: Origin | null;
+}
+/**
  * Parameters for `session/subscribe`.
  *
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -3298,6 +3389,29 @@ export interface PeerEventsParams {
   after?: number | null;
 }
 /**
+ * Parameters for `terminal/subscribe`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "TerminalSubscribeParams".
+ */
+export interface TerminalSubscribeParams {
+  terminal_id: string;
+  origin?: Origin | null;
+}
+/**
+ * Notification payload sent under `terminal/output`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "TerminalOutputNotification".
+ */
+export interface TerminalOutputNotification {
+  terminal_id: string;
+  data_base64: string;
+  replay: boolean;
+  exited: boolean;
+  exit_code?: number | null;
+}
+/**
  * Structured error `data` payload for `-32000` business errors.
  *
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -3417,6 +3531,11 @@ export interface RpcMethodMap {
   "artifacts/read": { params: ArtifactsReadParams; result: ArtifactReadResult };
   "ui/panels": { params: UiPanelsParams; result: UiPanelsResult };
   "agents/profiles": { params: AgentsProfilesParams; result: AgentsProfilesResult };
+  "terminal/create": { params: TerminalCreateParams; result: TerminalInfo };
+  "terminal/list": { params: TerminalListParams; result: TerminalListResult };
+  "terminal/write": { params: TerminalWriteParams; result: EmptyResult };
+  "terminal/resize": { params: TerminalResizeParams; result: EmptyResult };
+  "terminal/close": { params: TerminalCloseParams; result: EmptyResult };
 }
 
 export interface RpcSubscriptionMap {
@@ -3428,6 +3547,7 @@ export interface RpcSubscriptionMap {
   "group/wait": { unsubscribe: "group/wait/unwait"; notificationMethod: "group/wait/notification"; params: GroupWaitParams; notification: GroupWaitNotification };
   "agent/events": { unsubscribe: "agent/events/unwatch"; notificationMethod: "agent/events/notification"; params: PeerEventsParams; notification: SessionNotification };
   "session/events": { unsubscribe: "session/events/unwatch"; notificationMethod: "session/events/notification"; params: PeerEventsParams; notification: SessionNotification };
+  "terminal/subscribe": { unsubscribe: "terminal/unsubscribe"; notificationMethod: "terminal/output"; params: TerminalSubscribeParams; notification: TerminalOutputNotification };
 }
 
 export const RPC_SUBSCRIPTIONS = {
@@ -3439,6 +3559,7 @@ export const RPC_SUBSCRIPTIONS = {
   "group/wait": { unsubscribe: "group/wait/unwait", notificationMethod: "group/wait/notification" },
   "agent/events": { unsubscribe: "agent/events/unwatch", notificationMethod: "agent/events/notification" },
   "session/events": { unsubscribe: "session/events/unwatch", notificationMethod: "session/events/notification" },
+  "terminal/subscribe": { unsubscribe: "terminal/unsubscribe", notificationMethod: "terminal/output" },
 } as const;
 
 export type RpcMethodName = keyof RpcMethodMap;

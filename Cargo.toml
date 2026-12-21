@@ -35,6 +35,7 @@ local = [
     "dep:sysinfo",
     "dep:landlock",
     "dep:seccompiler",
+    "dep:portable-pty",
     "jsonrpsee/server-core",
     "agent-client-protocol/process",
 ]
@@ -114,6 +115,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 rust-embed = { version = "8", optional = true }
 mime_guess = { version = "2", default-features = false, optional = true }
 qrcode = { version = "0.14", default-features = false, optional = true }
+portable-pty = { version = "0.9", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.3"

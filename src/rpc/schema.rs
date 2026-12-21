@@ -780,6 +780,38 @@ pub fn document() -> Value {
         .to_value();
     add("agents/profiles", p, r);
 
+    let p = generator
+        .subschema_for::<types::TerminalCreateParams>()
+        .to_value();
+    let r = generator.subschema_for::<types::TerminalInfo>().to_value();
+    add("terminal/create", p, r);
+
+    let p = generator
+        .subschema_for::<types::TerminalListParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::TerminalListResult>()
+        .to_value();
+    add("terminal/list", p, r);
+
+    let p = generator
+        .subschema_for::<types::TerminalWriteParams>()
+        .to_value();
+    let r = generator.subschema_for::<types::EmptyResult>().to_value();
+    add("terminal/write", p, r);
+
+    let p = generator
+        .subschema_for::<types::TerminalResizeParams>()
+        .to_value();
+    let r = generator.subschema_for::<types::EmptyResult>().to_value();
+    add("terminal/resize", p, r);
+
+    let p = generator
+        .subschema_for::<types::TerminalCloseParams>()
+        .to_value();
+    let r = generator.subschema_for::<types::EmptyResult>().to_value();
+    add("terminal/close", p, r);
+
     let subscriptions = json!({
         "session/subscribe": {
             "unsubscribe": "session/unsubscribe",
@@ -828,6 +860,12 @@ pub fn document() -> Value {
             "notification_method": "session/events/notification",
             "params": generator.subschema_for::<types::PeerEventsParams>().to_value(),
             "notification": generator.subschema_for::<types::SessionNotification>().to_value(),
+        },
+        "terminal/subscribe": {
+            "unsubscribe": "terminal/unsubscribe",
+            "notification_method": "terminal/output",
+            "params": generator.subschema_for::<types::TerminalSubscribeParams>().to_value(),
+            "notification": generator.subschema_for::<types::TerminalOutputNotification>().to_value(),
         }
     });
 

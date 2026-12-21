@@ -433,6 +433,7 @@ pub(crate) struct Service {
     jobs: Arc<Mutex<JobsState>>,
     btw_cancels: BtwCancels,
     acp_sessions: Arc<Mutex<HashMap<String, Arc<crate::acp_client::AcpSessionHandle>>>>,
+    pub pty: Arc<crate::pty::PtyManager>,
     started: Instant,
     started_at: i64,
     /// Shut down to wake the accept loop; this works even when the socket
@@ -955,6 +956,7 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
         jobs: Arc::new(Mutex::new(JobsState::default())),
         btw_cancels: Arc::new(Mutex::new(HashMap::new())),
         acp_sessions: Arc::new(Mutex::new(HashMap::new())),
+        pty: Arc::new(crate::pty::PtyManager::new()),
         started: Instant::now(),
         started_at: crate::schedule::now_millis(),
         listener: Arc::clone(&listener),
@@ -1041,6 +1043,7 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
     halt(&svc);
     let _ = scheduler.join();
     shutdown_jobs(&svc);
+    svc.pty.shutdown_all();
     shutdown_sessions(&svc);
     if let Some(bridges) = bridges {
         let _ = bridges.join();
@@ -1160,15 +1163,59 @@ pub(crate) fn acp_config_options(
     handle.is_alive().then(|| handle.config_options())
 }
 
+pub(crate) fn attach_session_worktree(
+    state: &Path,
+    parent_ws: &Path,
+    session_id: &str,
+    name: Option<&str>,
+    requested_branch: Option<&str>,
+    base: &str,
+) -> Result<(PathBuf, String)> {
+    let branch = requested_branch.map(str::to_owned).unwrap_or_else(|| {
+        let label = name
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| session_id.chars().take(8).collect());
+        format!("praxis/{label}")
+    });
+    let dest = state.join("worktrees").join(session_id);
+    crate::worktree::add(parent_ws, &dest, &branch)?;
+    let dest_canon = match dest.canonicalize() {
+        Ok(path) => path,
+        Err(err) => {
+            let _ = crate::worktree::remove(parent_ws, &dest, true);
+            let _ = crate::worktree::delete_branch(parent_ws, &branch);
+            return Err(err.into());
+        }
+    };
+    let Some(dest_str) = dest_canon.to_str() else {
+        let _ = crate::worktree::remove(parent_ws, &dest, true);
+        let _ = crate::worktree::delete_branch(parent_ws, &branch);
+        return Err("non UTF-8 worktree path".into());
+    };
+    let updated = history::open_state(state).and_then(|db| {
+        db.execute(
+            "UPDATE sessions SET workspace=?2, worktree_branch=?3, worktree_base=?4 WHERE id=?1",
+            rusqlite::params![session_id, dest_str, branch, base],
+        )?;
+        Ok(())
+    });
+    if let Err(err) = updated {
+        let _ = crate::worktree::remove(parent_ws, &dest, true);
+        let _ = crate::worktree::delete_branch(parent_ws, &branch);
+        return Err(err);
+    }
+    Ok((dest_canon, branch))
+}
+
 pub(crate) fn create_acp_session_op(
     svc: &Service,
     config: &Config,
     profile: &str,
-) -> std::result::Result<(Session, Option<String>), OpError> {
-    let spec = config
-        .agents
-        .resolve_acp_launch(profile, config.workspace.clone())
-        .map_err(|e| {
+    worktree: Option<(&Path, Option<&str>, &str)>,
+) -> std::result::Result<(Session, Option<String>, PathBuf, Option<String>), OpError> {
+    let resolve_launch = |ws: PathBuf| {
+        config.agents.resolve_acp_launch(profile, ws).map_err(|e| {
             let msg = e.to_string();
             let code = if msg.starts_with("unknown ACP agent profile") {
                 crate::rpc::types::RpcErrorCode::Invalid
@@ -1176,39 +1223,80 @@ pub(crate) fn create_acp_session_op(
                 crate::rpc::types::RpcErrorCode::Failed
             };
             OpError::new(code, msg)
-        })?;
+        })
+    };
+    let mut spec = resolve_launch(config.workspace.clone())?;
     let session = Session::create(config).map_err(OpError::classify)?;
     let id = session.id().to_owned();
+    let name = match session.name() {
+        Ok(name) => name,
+        Err(err) => {
+            session.abandon(&config.workspace, false);
+            return Err(OpError::classify(err));
+        }
+    };
+    let (launch_ws, branch, created_wt) = if let Some((parent_ws, req_branch, base)) = worktree {
+        match attach_session_worktree(
+            &svc.state,
+            parent_ws,
+            &id,
+            name.as_deref(),
+            req_branch,
+            base,
+        ) {
+            Ok((dest, branch)) => {
+                spec = match resolve_launch(dest.clone()) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let _ = crate::worktree::remove(parent_ws, &dest, true);
+                        let _ = crate::worktree::delete_branch(parent_ws, &branch);
+                        let _ = session.discard();
+                        return Err(err);
+                    }
+                };
+                (
+                    dest.clone(),
+                    Some(branch.clone()),
+                    Some((parent_ws.to_path_buf(), dest, branch)),
+                )
+            }
+            Err(err) => {
+                let _ = session.discard();
+                return Err(OpError::classify(err));
+            }
+        }
+    } else {
+        (session.workspace().to_path_buf(), None, None)
+    };
+    let cleanup = |session: Session, wt: Option<(PathBuf, PathBuf, String)>| {
+        if let Some((parent_ws, dest, branch)) = wt {
+            let _ = crate::worktree::remove(&parent_ws, &dest, true);
+            let _ = crate::worktree::delete_branch(&parent_ws, &branch);
+        }
+        let _ = session.discard();
+    };
     if let Err(err) = history::set_session_backend(&svc.state, &id, "acp", Some(profile)) {
-        session.abandon(&config.workspace, false);
+        cleanup(session, created_wt);
         return Err(OpError::classify(err));
     }
     let handle =
         match acp_runtime().block_on(crate::acp_client::AcpSessionHandle::connect(spec, None)) {
             Ok(handle) => Arc::new(handle),
             Err(err) => {
-                session.abandon(&config.workspace, false);
+                cleanup(session, created_wt);
                 return Err(OpError::new(crate::rpc::types::RpcErrorCode::Failed, err));
             }
         };
     if let Err(err) = history::set_acp_session_id(&svc.state, &id, handle.acp_session_id()) {
         acp_runtime().block_on(handle.close());
-        session.abandon(&config.workspace, false);
+        cleanup(session, created_wt);
         return Err(OpError::classify(err));
     }
-    let name = match session.name() {
-        Ok(name) => name,
-        Err(err) => {
-            acp_runtime().block_on(handle.close());
-            session.abandon(&config.workspace, false);
-            return Err(OpError::classify(err));
-        }
-    };
     svc.acp_sessions
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(id, handle);
-    Ok((session, name))
+    Ok((session, name, launch_ws, branch))
 }
 
 fn ensure_acp_handle(
@@ -8796,6 +8884,7 @@ mod tests {
             jobs: Arc::new(Mutex::new(JobsState::default())),
             btw_cancels: Arc::new(Mutex::new(HashMap::new())),
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
+            pty: Arc::new(crate::pty::PtyManager::new()),
             started: Instant::now(),
             started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
@@ -8905,6 +8994,7 @@ mod tests {
             jobs: Arc::new(Mutex::new(JobsState::default())),
             btw_cancels: Arc::new(Mutex::new(HashMap::new())),
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
+            pty: Arc::new(crate::pty::PtyManager::new()),
             started: Instant::now(),
             started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
@@ -8935,6 +9025,7 @@ mod tests {
             jobs: Arc::new(Mutex::new(JobsState::default())),
             btw_cancels: Arc::new(Mutex::new(HashMap::new())),
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
+            pty: Arc::new(crate::pty::PtyManager::new()),
             started: Instant::now(),
             started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
@@ -9010,6 +9101,7 @@ mod tests {
             jobs: Arc::new(Mutex::new(JobsState::default())),
             btw_cancels: Arc::new(Mutex::new(HashMap::new())),
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
+            pty: Arc::new(crate::pty::PtyManager::new()),
             started: Instant::now(),
             started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
@@ -9204,6 +9296,7 @@ mod tests {
             jobs: Arc::new(Mutex::new(JobsState::default())),
             btw_cancels: Arc::new(Mutex::new(HashMap::new())),
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
+            pty: Arc::new(crate::pty::PtyManager::new()),
             started: Instant::now(),
             started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),

@@ -2351,6 +2351,8 @@ fn exec_command(global: &Global, target: &RpcTarget, args: Exec) -> Result<ExitC
                             config: cfg_path.clone(),
                             backend: None,
                             profile: None,
+                            worktree: None,
+                            branch: None,
                             origin: None,
                         },
                     )
@@ -3150,6 +3152,8 @@ fn agent_command(global: &Global, target: &RpcTarget, op: AgentOp) -> Result<()>
                             config: cfg_arg,
                             backend: Some("acp".into()),
                             profile: Some(profile),
+                            worktree: None,
+                            branch: None,
                             origin: None,
                         },
                     )

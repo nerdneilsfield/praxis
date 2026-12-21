@@ -48,12 +48,94 @@ const DiffPanel = lazy(() => import("./features/diff/DiffPanel"));
 const JobsArtifactsPanel = lazy(() => import("./features/jobs/JobsArtifactsPanel"));
 const WebHandoffPanel = lazy(() => import("./features/webtools/WebHandoffPanel"));
 const BoardView = lazy(() => import("./features/board/BoardView"));
+const TerminalPanel = lazy(() => import("./features/terminal/TerminalPanel"));
 
 const PanelFallback: React.FC = () => (
   <div className="flex h-full items-center justify-center p-6 text-xs" style={{ color: "var(--text-muted)" }}>
     加载面板中...
   </div>
 );
+
+const TerminalDockHandle: React.FC<{
+  height: number;
+  min: number;
+  max: number;
+  defaultHeight: number;
+  onResize: (nextHeight: number) => void;
+}> = ({ height, min, max, defaultHeight, onResize }) => {
+  const draggingRef = useRef(false);
+  const cleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      cleanupRef.current?.();
+    };
+  }, []);
+
+  const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    cleanupRef.current?.();
+    draggingRef.current = true;
+    const startY = e.clientY;
+    const startHeight = height;
+    document.body.style.cursor = "row-resize";
+    document.body.style.userSelect = "none";
+
+    const onMove = (ev: PointerEvent) => {
+      if (!draggingRef.current) return;
+      const dy = startY - ev.clientY;
+      onResize(Math.max(min, Math.min(max, Math.round(startHeight + dy))));
+    };
+
+    const cleanup = () => {
+      draggingRef.current = false;
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", cleanup);
+      window.removeEventListener("pointercancel", cleanup);
+      if (cleanupRef.current === cleanup) {
+        cleanupRef.current = null;
+      }
+    };
+
+    cleanupRef.current = cleanup;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", cleanup);
+    window.addEventListener("pointercancel", cleanup);
+  };
+
+  return (
+    <div
+      role="separator"
+      aria-orientation="horizontal"
+      aria-label="调整底部终端高度"
+      aria-valuenow={height}
+      aria-valuemin={min}
+      aria-valuemax={max}
+      tabIndex={0}
+      title="拖拽调整底部终端高度，双击恢复默认"
+      onPointerDown={onPointerDown}
+      onDoubleClick={() => onResize(defaultHeight)}
+      onKeyDown={(e) => {
+        if (e.key === "ArrowUp") {
+          e.preventDefault();
+          onResize(Math.max(min, Math.min(max, height + 20)));
+        } else if (e.key === "ArrowDown") {
+          e.preventDefault();
+          onResize(Math.max(min, Math.min(max, height - 20)));
+        }
+      }}
+      className="group relative h-1.5 shrink-0 cursor-row-resize select-none"
+      style={{ background: "transparent" }}
+    >
+      <div
+        className="absolute inset-x-0 top-0 h-px transition-colors group-hover:h-[2px] group-hover:bg-[var(--signal)]"
+        style={{ background: "var(--border-subtle)" }}
+      />
+    </div>
+  );
+};
 
 function shortDir(path: string): string {
   const parts = path.replace(/\/+$/, "").split("/");
@@ -83,6 +165,11 @@ export const App: React.FC = () => {
   const rightDrawerTab = useAppStore((s) => s.rightDrawerTab);
   const setRightDrawerTab = useAppStore((s) => s.setRightDrawerTab);
   const openRightTab = useAppStore((s) => s.openRightTab);
+  const terminalDockOpen = useAppStore((s) => s.terminalDockOpen);
+  const terminalDockHeight = useAppStore((s) => s.terminalDockHeight);
+  const toggleTerminalDock = useAppStore((s) => s.toggleTerminalDock);
+  const setTerminalDockOpen = useAppStore((s) => s.setTerminalDockOpen);
+  const setTerminalDockHeight = useAppStore((s) => s.setTerminalDockHeight);
   const viewMode = useAppStore((s) => s.viewMode);
   const setViewMode = useAppStore((s) => s.setViewMode);
   const toggleStudioFullscreen = useAppStore((s) => s.toggleStudioFullscreen);
@@ -215,6 +302,20 @@ export const App: React.FC = () => {
           st.setViewMode("chat");
         } else {
           st.setViewMode(st.rightDrawerTab === "diff" ? "git" : "files");
+        }
+      } else if (
+        (e.ctrlKey && !e.metaKey && !e.altKey && e.key === "`") ||
+        ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "j")
+      ) {
+        e.preventDefault();
+        const st = useAppStore.getState();
+        if (st.viewMode === "terminal") {
+          st.setViewMode("chat");
+        } else if (st.viewMode !== "chat") {
+          st.setViewMode("chat");
+          st.setTerminalDockOpen(true);
+        } else {
+          st.toggleTerminalDock();
         }
       } else if (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "o") {
         e.preventDefault();
@@ -490,6 +591,7 @@ export const App: React.FC = () => {
     ["chat", "对话", <MessageSquare key="c" size={12} />, 0],
     ["files", "文件", <FileCode2 key="f" size={12} />, 0],
     ["git", "Git", <FileDiff key="g" size={12} />, gitDirtyCount],
+    ["terminal", "终端", <Terminal key="t" size={12} />, 0],
     ["board", "看板", <LayoutGrid key="b" size={12} />, 0],
   ] as const;
 
@@ -703,7 +805,7 @@ export const App: React.FC = () => {
         style={{ borderColor: "var(--border-subtle)" }}
       >
         <div
-          className="grid w-full grid-cols-4 gap-0.5 rounded-lg border p-0.5"
+          className="grid w-full grid-cols-5 gap-0.5 rounded-lg border p-0.5"
           style={{
             background: "var(--bg-shell)",
             borderColor: "var(--border-default)",
@@ -792,6 +894,19 @@ export const App: React.FC = () => {
                 sessionId={activeSessionId}
                 fullScreen
                 onToggleFullScreen={() => toggleStudioFullscreen("git")}
+              />
+            </Suspense>
+          ) : viewMode === "terminal" ? (
+            <Suspense fallback={<PanelFallback />}>
+              <TerminalPanel
+                workspace={activeWorkspace}
+                sessionId={activeSessionId}
+                fullScreen
+                autoSpawnIfEmpty
+                onToggleFullScreen={() => {
+                  setViewMode("chat");
+                  setTerminalDockOpen(true);
+                }}
               />
             </Suspense>
           ) : activeSessionId && activeLive ? (
@@ -904,6 +1019,35 @@ export const App: React.FC = () => {
                   });
                 }}
               />
+              {/* Dockable Bottom PTY Terminal */}
+              {terminalDockOpen && (
+                <>
+                  <TerminalDockHandle
+                    height={terminalDockHeight}
+                    min={140}
+                    max={520}
+                    defaultHeight={260}
+                    onResize={setTerminalDockHeight}
+                  />
+                  <div
+                    className="shrink-0 overflow-hidden"
+                    style={{ height: `${terminalDockHeight}px` }}
+                  >
+                    <Suspense fallback={<PanelFallback />}>
+                      <TerminalPanel
+                        workspace={activeWorkspace}
+                        sessionId={activeSessionId}
+                        autoSpawnIfEmpty
+                        onToggleFullScreen={() => {
+                          setTerminalDockOpen(false);
+                          setViewMode("terminal");
+                        }}
+                        onCloseDock={() => setTerminalDockOpen(false)}
+                      />
+                    </Suspense>
+                  </div>
+                </>
+              )}
               {/* Compact bottom status bar (remains visible when both panels are collapsed) */}
               <footer
                 className="flex h-7 shrink-0 items-center justify-between gap-3 border-t px-3 text-[11px]"
@@ -949,6 +1093,20 @@ export const App: React.FC = () => {
                   )}
                 </div>
                 <div className="flex shrink-0 items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={toggleTerminalDock}
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                    style={{
+                      color: terminalDockOpen ? "var(--signal)" : "var(--text-secondary)",
+                      background: terminalDockOpen ? "var(--signal-soft)" : "transparent",
+                    }}
+                    title="展开/收起底部终端 (Ctrl+` / ⌘J)"
+                    aria-label="切换底部终端"
+                  >
+                    <Terminal size={11} />
+                    <span className="hidden sm:inline">终端</span>
+                  </button>
                   {activePermPreset && (
                     <button
                       type="button"
@@ -1009,13 +1167,44 @@ export const App: React.FC = () => {
               </footer>
             </>
           ) : (
-            <div className="flex flex-1 flex-col items-center justify-center p-6 text-center text-sm">
-              <div className="font-semibold">选择一个会话，或在左侧新建会话</div>
-              <p className="mt-1 text-xs" style={{ color: "var(--text-secondary)" }}>
-                按 <kbd className="mono rounded border px-1 py-0.5">Cmd+K</kbd> 打开命令面板，或按{" "}
-                <kbd className="mono rounded border px-1 py-0.5">Ctrl+G</kbd> 进入多会话看板。
-              </p>
-            </div>
+            <>
+              <div className="flex flex-1 flex-col items-center justify-center p-6 text-center text-sm">
+                <div className="font-semibold">选择一个会话，或在左侧新建会话</div>
+                <p className="mt-1 text-xs" style={{ color: "var(--text-secondary)" }}>
+                  按 <kbd className="mono rounded border px-1 py-0.5">Cmd+K</kbd> 打开命令面板，按{" "}
+                  <kbd className="mono rounded border px-1 py-0.5">Ctrl+G</kbd> 进入多会话看板，或按{" "}
+                  <kbd className="mono rounded border px-1 py-0.5">Ctrl+`</kbd> 打开终端。
+                </p>
+              </div>
+              {terminalDockOpen && (
+                <>
+                  <TerminalDockHandle
+                    height={terminalDockHeight}
+                    min={140}
+                    max={520}
+                    defaultHeight={260}
+                    onResize={setTerminalDockHeight}
+                  />
+                  <div
+                    className="shrink-0 overflow-hidden"
+                    style={{ height: `${terminalDockHeight}px` }}
+                  >
+                    <Suspense fallback={<PanelFallback />}>
+                      <TerminalPanel
+                        workspace={activeWorkspace}
+                        sessionId={activeSessionId}
+                        autoSpawnIfEmpty
+                        onToggleFullScreen={() => {
+                          setTerminalDockOpen(false);
+                          setViewMode("terminal");
+                        }}
+                        onCloseDock={() => setTerminalDockOpen(false)}
+                      />
+                    </Suspense>
+                  </div>
+                </>
+              )}
+            </>
           )}
         </main>
 

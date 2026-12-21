@@ -2381,6 +2381,8 @@ impl Driver {
                                         config: cfg_path(&cfg),
                                         backend: None,
                                         profile: None,
+                                        worktree: None,
+                                        branch: None,
                                         origin: None,
                                     },
                                 )
@@ -2863,6 +2865,8 @@ impl Driver {
                                     config: cfg_path(&cfg),
                                     backend: Some("acp".into()),
                                     profile: Some(profile.clone()),
+                                    worktree: None,
+                                    branch: None,
                                     origin: None,
                                 },
                             )
@@ -4276,6 +4280,8 @@ async fn apply_control(
                         config: cfg_path(cfg),
                         backend: None,
                         profile: None,
+                        worktree: None,
+                        branch: None,
                         origin: None,
                     },
                 )

@@ -7,7 +7,7 @@ use super::{
         GroupWaitNotification, GroupWaitParams, InitializeParams, InitializeResult, Origin,
         PeerEventsParams, RpcErrorCode, SessionAskNotification, SessionAskParams,
         SessionBtwNotification, SessionBtwParams, SessionNotification, SessionSubscribeParams,
-        WatchNotification,
+        TerminalOutputNotification, TerminalSubscribeParams, WatchNotification,
     },
 };
 use crate::{Result, config::Permission, daemon, history};
@@ -313,6 +313,11 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
     register_blocking(&mut module, "artifacts/get", handlers::artifacts_get);
     register_blocking(&mut module, "artifacts/read", handlers::artifacts_read);
     register_blocking(&mut module, "ui/panels", handlers::ui_panels);
+    register_blocking(&mut module, "terminal/create", handlers::terminal_create);
+    register_blocking_default(&mut module, "terminal/list", handlers::terminal_list);
+    register_blocking(&mut module, "terminal/write", handlers::terminal_write);
+    register_blocking(&mut module, "terminal/resize", handlers::terminal_resize);
+    register_blocking(&mut module, "terminal/close", handlers::terminal_close);
 
     module
         .register_subscription(
@@ -1058,6 +1063,93 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
             },
         )
         .expect("register events/watch");
+
+    module
+        .register_subscription(
+            "terminal/subscribe",
+            "terminal/output",
+            "terminal/unsubscribe",
+            |params, pending, svc, _| async move {
+                use base64::Engine as _;
+
+                let params: TerminalSubscribeParams = match params.parse() {
+                    Ok(params) => params,
+                    Err(err) => {
+                        pending.reject(err).await;
+                        return;
+                    }
+                };
+                let terminal_id = params.terminal_id.clone();
+                let setup = tokio::task::spawn_blocking({
+                    let svc = Arc::clone(&svc);
+                    move || handlers::prepare_terminal_subscribe(&svc, &params)
+                })
+                .await;
+                let (replay, alive, exit_code, mut rx) = match setup {
+                    Ok(Ok(data)) => data,
+                    Ok(Err(err)) => {
+                        pending.reject(err).await;
+                        return;
+                    }
+                    Err(err) => {
+                        pending
+                            .reject(rpc_error(
+                                RpcErrorCode::Failed,
+                                format!("task failed: {err}"),
+                            ))
+                            .await;
+                        return;
+                    }
+                };
+                let Ok(sink) = pending.accept().await else {
+                    return;
+                };
+                let initial = TerminalOutputNotification {
+                    terminal_id: terminal_id.clone(),
+                    data_base64: base64::engine::general_purpose::STANDARD.encode(&replay),
+                    replay: true,
+                    exited: !alive,
+                    exit_code,
+                };
+                if send_notif(&sink, &initial).await.is_err() || !alive {
+                    return;
+                }
+                loop {
+                    tokio::select! {
+                        _ = sink.closed() => break,
+                        chunk = rx.recv() => match chunk {
+                            Ok(crate::pty::PtyChunk::Output(bytes)) => {
+                                let notif = TerminalOutputNotification {
+                                    terminal_id: terminal_id.clone(),
+                                    data_base64: base64::engine::general_purpose::STANDARD
+                                        .encode(&bytes),
+                                    replay: false,
+                                    exited: false,
+                                    exit_code: None,
+                                };
+                                if send_notif(&sink, &notif).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(crate::pty::PtyChunk::Exit(code)) => {
+                                let notif = TerminalOutputNotification {
+                                    terminal_id: terminal_id.clone(),
+                                    data_base64: String::new(),
+                                    replay: false,
+                                    exited: true,
+                                    exit_code: code,
+                                };
+                                let _ = send_notif(&sink, &notif).await;
+                                break;
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            },
+        )
+        .expect("register terminal/subscribe");
 
     module
 }

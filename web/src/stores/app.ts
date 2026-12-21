@@ -17,7 +17,7 @@ export type FontScale = "sm" | "md" | "lg";
 export type StatusModalTab = "daemon" | "doctor" | "mcp" | "skills" | "config" | "auth" | "logs";
 export type DetailLevel = 0 | 1 | 2 | 3; // kept for backward compat
 export type DetailPresetId = "text-only" | "compact" | "folded" | "light" | "full" | "custom";
-export type ViewMode = "chat" | "files" | "git" | "board";
+export type ViewMode = "chat" | "files" | "git" | "board" | "terminal";
 export type RightDrawerTab = "overview" | "decisions" | "files" | "diff" | "jobs" | "web";
 export type ActiveModal = null | "palette" | "search" | "status" | "help" | "new-acp" | "outline";
 
@@ -540,6 +540,8 @@ interface AppStore {
   rightDrawerOpen: boolean;
   rightDrawerWidth: number;
   rightDrawerTab: RightDrawerTab;
+  terminalDockOpen: boolean;
+  terminalDockHeight: number;
   viewMode: ViewMode;
   activeModal: ActiveModal;
   statusModalTab: StatusModalTab;
@@ -583,8 +585,11 @@ interface AppStore {
   setRightDrawerWidth: (width: number) => void;
   setRightDrawerTab: (tab: RightDrawerTab) => void;
   openRightTab: (tab: RightDrawerTab) => void;
+  toggleTerminalDock: () => void;
+  setTerminalDockOpen: (open: boolean) => void;
+  setTerminalDockHeight: (height: number) => void;
   setViewMode: (mode: ViewMode) => void;
-  toggleStudioFullscreen: (target: "files" | "git") => void;
+  toggleStudioFullscreen: (target: "files" | "git" | "terminal") => void;
   setActiveModal: (modal: ActiveModal) => void;
   cycleDetailLevel: () => void;
   setDetailLevel: (level: DetailLevel) => void;
@@ -682,6 +687,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
   ),
   rightDrawerWidth: loadNumberPref("praxis-right-width", 420, 320, 760),
   rightDrawerTab: "overview",
+  terminalDockOpen: loadBoolPref("praxis-terminal-dock-open", false),
+  terminalDockHeight: loadNumberPref("praxis-terminal-dock-height", 260, 140, 520),
   viewMode: "chat",
   activeModal: null,
   statusModalTab: "daemon",
@@ -843,6 +850,27 @@ export const useAppStore = create<AppStore>((set, get) => ({
       // ignore
     }
     set({ rightDrawerOpen: true, rightDrawerTab });
+  },
+  setTerminalDockOpen: (terminalDockOpen) => {
+    try {
+      localStorage.setItem("praxis-terminal-dock-open", terminalDockOpen ? "1" : "0");
+    } catch {
+      // ignore
+    }
+    set({ terminalDockOpen });
+  },
+  toggleTerminalDock: () => {
+    const next = !get().terminalDockOpen;
+    get().setTerminalDockOpen(next);
+  },
+  setTerminalDockHeight: (height) => {
+    const clamped = Math.max(140, Math.min(520, Math.round(height)));
+    try {
+      localStorage.setItem("praxis-terminal-dock-height", String(clamped));
+    } catch {
+      // ignore
+    }
+    set({ terminalDockHeight: clamped });
   },
   setViewMode: (viewMode) => set({ viewMode }),
   toggleStudioFullscreen: (target) =>
@@ -1496,7 +1524,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
   openWorkspaceFile: (target) =>
     set((s) => {
       const openFileTarget = { ...target, nonce: nextOpenFileNonce++ };
-      if (s.viewMode === "files" || s.viewMode === "git" || s.viewMode === "board") {
+      if (
+        s.viewMode === "files" ||
+        s.viewMode === "git" ||
+        s.viewMode === "board" ||
+        s.viewMode === "terminal"
+      ) {
         return { viewMode: "files", openFileTarget };
       }
       return {

@@ -1942,6 +1942,8 @@ async fn single_connection_multiple_subscriptions_and_concurrent_requests() -> R
                 config: Some(cfg_str.clone()),
                 backend: None,
                 profile: None,
+                worktree: None,
+                branch: None,
                 origin: None,
             },
         )
@@ -1957,6 +1959,8 @@ async fn single_connection_multiple_subscriptions_and_concurrent_requests() -> R
                 config: Some(cfg_str.clone()),
                 backend: None,
                 profile: None,
+                worktree: None,
+                branch: None,
                 origin: None,
             },
         )
@@ -2073,6 +2077,8 @@ async fn subscribe_reconnect_with_after_delivers_remaining_events() -> Result<()
                 config: Some(cfg_str.clone()),
                 backend: None,
                 profile: None,
+                worktree: None,
+                branch: None,
                 origin: None,
             },
         )
@@ -2812,6 +2818,8 @@ async fn cancelled_turn_preserves_cancellation_without_firing_failed_watch() -> 
                 config: Some(cfg_str.clone()),
                 backend: None,
                 profile: None,
+                worktree: None,
+                branch: None,
                 origin: None,
             },
         )
@@ -3089,6 +3097,8 @@ async fn schedule_at_delivers_prompt_and_supports_cli_python_and_foreground_deni
                 config: Some(config_path.display().to_string()),
                 backend: None,
                 profile: None,
+                worktree: None,
+                branch: None,
                 origin: None,
             },
         )
@@ -3621,6 +3631,8 @@ async fn auto_time_budget_does_not_cancel_a_turn_after_stop_or_restart() -> Resu
                 config: Some(config_path.display().to_string()),
                 backend: None,
                 profile: None,
+                worktree: None,
+                branch: None,
                 origin: None,
             },
         )
@@ -3729,6 +3741,8 @@ async fn auto_turns_do_not_consume_unattended_wakes() -> Result<()> {
                 config: Some(config_path.display().to_string()),
                 backend: None,
                 profile: None,
+                worktree: None,
+                branch: None,
                 origin: None,
             },
         )
@@ -3834,6 +3848,8 @@ async fn auto_mode_starts_a_turn_immediately_when_enabled_on_an_idle_session() -
                 config: Some(config_path.display().to_string()),
                 backend: None,
                 profile: None,
+                worktree: None,
+                branch: None,
                 origin: None,
             },
         )
@@ -3990,6 +4006,8 @@ async fn auto_mode_refuses_sandbox_off_stops_on_budget_and_goal_done_and_skips_f
         config: Some(config_path.display().to_string()),
         backend: None,
         profile: None,
+        worktree: None,
+        branch: None,
         origin: None,
     };
     let s_budget: SessionCreateResult = client.request("session/create", create()).await?;
@@ -4526,6 +4544,8 @@ async fn jobs_persist_across_turns_and_enforce_tail_bytes_and_origin() -> Result
                 config: Some(config_path.display().to_string()),
                 backend: None,
                 profile: None,
+                worktree: None,
+                branch: None,
                 origin: None,
             },
         )
@@ -5301,6 +5321,8 @@ async fn progress_updates_reconnect_snapshot_and_notify_does_not_trigger_turn() 
                 config: Some(config_path.display().to_string()),
                 backend: None,
                 profile: None,
+                worktree: None,
+                branch: None,
                 origin: None,
             },
         )
@@ -6350,6 +6372,8 @@ async fn w2_scoped_watches_dedup_notify_cancel_and_restart() -> Result<()> {
                 config: Some(cfg_str.clone()),
                 backend: None,
                 profile: None,
+                worktree: None,
+                branch: None,
                 origin: None,
             },
         )
@@ -6798,6 +6822,8 @@ async fn w2_job_wake_and_watch_share_single_delivery() -> Result<()> {
                 config: Some(cfg_str.clone()),
                 backend: None,
                 profile: None,
+                worktree: None,
+                branch: None,
                 origin: None,
             },
         )
@@ -7036,6 +7062,8 @@ async fn w2_crash_recovery_and_cursor_advance() -> Result<()> {
                 config: Some(cfg_str.clone()),
                 backend: None,
                 profile: None,
+                worktree: None,
+                branch: None,
                 origin: None,
             },
         )
@@ -8804,6 +8832,8 @@ allow = ["read", "message"]
                 config: None,
                 backend: None,
                 profile: None,
+                worktree: None,
+                branch: None,
                 origin: None,
             },
         )
@@ -8819,6 +8849,8 @@ allow = ["read", "message"]
                 config: None,
                 backend: None,
                 profile: None,
+                worktree: None,
+                branch: None,
                 origin: None,
             },
         )
@@ -9340,6 +9372,8 @@ allow = ["read", "message"]
                 config: None,
                 backend: None,
                 profile: None,
+                worktree: None,
+                branch: None,
                 origin: None,
             },
         )
@@ -9839,6 +9873,8 @@ env = {{ ACP_NO_LOAD = "1" }}
                 config: Some(cfg_str.clone()),
                 backend: Some("acp".into()),
                 profile: Some("does-not-exist".into()),
+                worktree: None,
+                branch: None,
                 origin: None,
             },
         )
@@ -9863,6 +9899,8 @@ env = {{ ACP_NO_LOAD = "1" }}
                 config: Some(cfg_str.clone()),
                 backend: Some("acp".into()),
                 profile: Some("echo".into()),
+                worktree: None,
+                branch: None,
                 origin: None,
             },
         )
@@ -10331,6 +10369,8 @@ env = {{ ACP_NO_LOAD = "1" }}
                 config: Some(cfg_str.clone()),
                 backend: Some("acp".into()),
                 profile: Some("echo".into()),
+                worktree: None,
+                branch: None,
                 origin: None,
             },
         )
@@ -10360,6 +10400,8 @@ env = {{ ACP_NO_LOAD = "1" }}
                 config: Some(cfg_str.clone()),
                 backend: Some("acp".into()),
                 profile: Some("no_load".into()),
+                worktree: None,
+                branch: None,
                 origin: None,
             },
         )
@@ -10487,6 +10529,8 @@ args = [{fixture:?}]
                 config: Some(cfg_str.clone()),
                 backend: None,
                 profile: None,
+                worktree: None,
+                branch: None,
                 origin: None,
             },
         )

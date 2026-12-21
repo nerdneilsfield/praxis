@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Bot,
@@ -51,6 +51,32 @@ export const Sidebar: React.FC = () => {
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameText, setRenameText] = useState("");
   const [creating, setCreating] = useState(false);
+  const [newMenuOpen, setNewMenuOpen] = useState(false);
+  const [worktreeOpen, setWorktreeOpen] = useState(false);
+  const [worktreeBranch, setWorktreeBranch] = useState("");
+  const newMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!newMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (newMenuRef.current && !newMenuRef.current.contains(e.target as Node)) {
+        setNewMenuOpen(false);
+        setWorktreeOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setNewMenuOpen(false);
+        setWorktreeOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [newMenuOpen]);
 
   const { data: workspacesData } = useQuery({
     queryKey: ["workspaces"],
@@ -125,7 +151,7 @@ export const Sidebar: React.FC = () => {
     return Array.from(byProject.entries());
   }, [allSessions, selectedWorkspace, filter]);
 
-  const createNewSession = async () => {
+  const createNewSession = async (opts?: { worktree?: boolean; branch?: string }) => {
     const ws = selectedWorkspace || defaultWorkspace || workspaces[0];
     if (!ws) {
       pushToast("warn", "没有可用工作区，请先用 praxis trust allow 信任目录");
@@ -133,9 +159,44 @@ export const Sidebar: React.FC = () => {
     }
     setCreating(true);
     try {
-      const created = await rpc.call("session/create", { workspace: ws });
+      const isWorktree = Boolean(opts?.worktree);
+      const trimmedBranch = opts?.branch?.trim() || undefined;
+      const created = await (
+        rpc as unknown as {
+          call: (
+            method: "session/create",
+            params: { workspace: string; worktree?: boolean; branch?: string },
+          ) => Promise<{
+            session_id: string;
+            model: string;
+            effort: string;
+            name: string;
+            backend: string;
+            backend_profile?: string | null;
+            workspace?: string;
+            branch?: string;
+          }>;
+        }
+      ).call(
+        "session/create",
+        isWorktree
+          ? { workspace: ws, worktree: true, branch: trimmedBranch }
+          : { workspace: ws },
+      );
       selectSession(created.session_id);
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      if (isWorktree) {
+        void queryClient.invalidateQueries({ queryKey: ["workspaces"] });
+        pushToast(
+          "ok",
+          created.branch
+            ? `已创建 Git Worktree 会话 (${created.branch})`
+            : "已创建 Git Worktree 会话",
+        );
+      }
+      setNewMenuOpen(false);
+      setWorktreeOpen(false);
+      setWorktreeBranch("");
       if (window.innerWidth < 960) setSidebarOpen(false);
     } catch (err) {
       pushToast("error", `创建会话失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -388,27 +449,172 @@ export const Sidebar: React.FC = () => {
           </span>
         </div>
         <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => void createNewSession()}
-            disabled={creating}
-            className="inline-flex h-7 items-center gap-1 rounded px-2 text-xs font-medium hover:bg-[var(--bg-hover)]"
-            style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-            title="新建原生会话"
-          >
-            <Plus size={13} />
-            <span>新会话</span>
-          </button>
-          {(profilesData?.profiles?.length ?? 0) > 0 && (
-            <button
-              type="button"
-              onClick={() => setActiveModal("new-acp")}
-              className="inline-flex h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
-              title="启动 ACP Agent 会话"
+          {/* Split New-Session Button + Worktree / ACP Popover */}
+          <div ref={newMenuRef} className="relative flex items-center">
+            <div
+              className="inline-flex h-7 items-stretch overflow-hidden rounded-md border"
+              style={{
+                background: "var(--accent-soft)",
+                borderColor: "var(--accent-border)",
+                color: "var(--accent)",
+              }}
             >
-              <Bot size={14} style={{ color: "var(--accent)" }} />
-            </button>
-          )}
+              <button
+                type="button"
+                onClick={() => void createNewSession()}
+                disabled={creating}
+                className="inline-flex items-center gap-1 px-2 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                title="在本地目录快速新建会话"
+              >
+                <Plus size={13} />
+                <span>新会话</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setNewMenuOpen((v) => !v);
+                  if (newMenuOpen) setWorktreeOpen(false);
+                }}
+                disabled={creating}
+                className="inline-flex items-center justify-center border-l px-1 hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                style={{ borderColor: "var(--accent-border)" }}
+                title="更多新建选项（Git Worktree / ACP Agent）"
+                aria-label="展开新建会话选项"
+                aria-expanded={newMenuOpen}
+              >
+                <ChevronDown size={12} />
+              </button>
+            </div>
+
+            {newMenuOpen && (
+              <div
+                className="praxis-animate-in absolute -right-8 top-full z-40 mt-1.5 w-60 rounded-lg border p-1.5 text-xs md:left-0 md:right-auto md:w-64"
+                style={{
+                  background: "var(--bg-surface)",
+                  borderColor: "var(--border-default)",
+                  boxShadow: "var(--shadow-popover)",
+                }}
+              >
+                <button
+                  type="button"
+                  disabled={creating}
+                  onClick={() => void createNewSession({ worktree: false })}
+                  className="flex w-full items-start gap-2 rounded-md px-2 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                >
+                  <FolderGit2
+                    size={13}
+                    className="mt-0.5 shrink-0"
+                    style={{ color: "var(--accent)" }}
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="font-medium" style={{ color: "var(--text-primary)" }}>
+                      本地目录新建 (Local)
+                    </div>
+                    <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                      在当前工作区直接开始对话
+                    </div>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={creating}
+                  onClick={() => setWorktreeOpen((v) => !v)}
+                  className="mt-0.5 flex w-full items-start gap-2 rounded-md px-2 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                  style={{
+                    background: worktreeOpen ? "var(--bg-active)" : "transparent",
+                  }}
+                >
+                  <GitBranch
+                    size={13}
+                    className="mt-0.5 shrink-0"
+                    style={{ color: "var(--signal)" }}
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="font-medium" style={{ color: "var(--text-primary)" }}>
+                      新建 Git Worktree (隔离分支)
+                    </div>
+                    <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                      检出独立工作树与分支，互不干扰
+                    </div>
+                  </div>
+                </button>
+
+                {worktreeOpen && (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void createNewSession({ worktree: true, branch: worktreeBranch });
+                    }}
+                    className="mt-1 space-y-1.5 rounded-md border p-2"
+                    style={{
+                      background: "var(--bg-canvas)",
+                      borderColor: "var(--border-subtle)",
+                    }}
+                  >
+                    <label className="block text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                      分支名（可选）
+                    </label>
+                    <input
+                      autoFocus
+                      value={worktreeBranch}
+                      onChange={(e) => setWorktreeBranch(e.target.value)}
+                      placeholder="praxis/feat-xxx，留空自动生成"
+                      className="mono w-full rounded border px-2 py-1 text-[11px]"
+                      style={{
+                        background: "var(--bg-input)",
+                        borderColor: "var(--border-default)",
+                        color: "var(--text-primary)",
+                      }}
+                    />
+                    <button
+                      type="submit"
+                      disabled={creating}
+                      className="inline-flex w-full items-center justify-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium hover:opacity-90 disabled:opacity-50"
+                      style={{
+                        background: "var(--signal-soft)",
+                        borderColor: "var(--signal-border)",
+                        color: "var(--signal)",
+                      }}
+                    >
+                      <GitBranch size={11} />
+                      <span>{creating ? "创建中..." : "创建 Worktree 会话"}</span>
+                    </button>
+                  </form>
+                )}
+
+                <div
+                  className="my-1 border-t"
+                  style={{ borderColor: "var(--border-subtle)" }}
+                />
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNewMenuOpen(false);
+                    setWorktreeOpen(false);
+                    setActiveModal("new-acp");
+                  }}
+                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                >
+                  <Bot size={13} className="shrink-0" style={{ color: "var(--accent)" }} />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-1 font-medium" style={{ color: "var(--text-primary)" }}>
+                      <span>ACP 外部 Agent</span>
+                      {(profilesData?.profiles?.length ?? 0) > 0 && (
+                        <span
+                          className="tabular rounded px-1 text-[10px]"
+                          style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                        >
+                          {profilesData?.profiles?.length}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </button>
+              </div>
+            )}
+          </div>
           <button
             type="button"
             onClick={() => setSidebarOpen(false)}

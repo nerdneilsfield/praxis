@@ -44,6 +44,8 @@ pub mod portable;
 mod process;
 #[cfg(feature = "local")]
 mod provider;
+#[cfg(feature = "local")]
+pub mod pty;
 pub mod refine;
 pub mod rpc;
 #[cfg(feature = "local")]
