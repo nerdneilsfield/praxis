@@ -767,6 +767,16 @@ pub(super) fn session_fork(
         &params.session_id,
         params.workspace.as_deref(),
     )?;
+    if history::session_backend(&svc.state, &params.session_id)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
+        .0
+        == "acp"
+    {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            "ACP sessions do not support session/fork",
+        ));
+    }
     if (params.boundary.is_some() && params.turn_id.is_none())
         || (params.turn_id.is_some() && !params.btw_turns.is_empty())
         || (params.boundary == Some(super::types::ForkBoundary::Before) && params.prompt.is_some())
@@ -910,6 +920,16 @@ pub(super) fn prepare_btw(
         &ids.session_id,
         ids.workspace.as_deref(),
     )?;
+    if history::session_backend(&svc.state, &ids.session_id)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
+        .0
+        == "acp"
+    {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            "ACP sessions do not support /btw side questions",
+        ));
+    }
     daemon::observe_reader(svc, &mut view)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     let (cancel, _guard) = daemon::register_btw_cancel(svc, &ids.session_id, request_id);
@@ -2611,11 +2631,12 @@ pub(super) fn agents_profiles(
     svc: &Service,
     params: AgentsProfilesParams,
 ) -> std::result::Result<AgentsProfilesResult, ErrorObjectOwned> {
-    check_origin(svc, params.origin.as_ref(), Permission::Read, None)?;
+    let ws = params.workspace.as_deref().map(expand_path);
+    check_config_query(svc, params.origin.as_ref(), ws.as_deref())?;
     let opts = build_options(
         svc,
         params.origin.as_ref(),
-        None,
+        ws,
         params.config.as_deref(),
         None,
         None,

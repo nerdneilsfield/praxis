@@ -9957,7 +9957,13 @@ env = {{ ACP_NO_LOAD = "1" }}
                 "execution_started" => saw_tool_start = true,
                 "execution_finished" => saw_tool_done = true,
                 "todo_updated" => saw_plan = true,
-                "model_usage" => saw_usage = true,
+                "model_usage" => {
+                    assert!(
+                        payload["at"].is_i64(),
+                        "model_usage must include `at`: {payload}"
+                    );
+                    saw_usage = true;
+                }
                 "turn_finished" => {
                     t1_text = payload["text"].as_str().unwrap_or_default().to_owned();
                     break;
@@ -10125,6 +10131,27 @@ env = {{ ACP_NO_LOAD = "1" }}
         )
         .await?;
     tokio::time::sleep(Duration::from_millis(120)).await;
+    // Steer on a running ACP turn is rejected explicitly rather than silently dropped.
+    let steer_err = client
+        .request::<_, praxis::rpc::types::InboxSteerResult>(
+            "inbox/steer",
+            praxis::rpc::types::InboxSteerParams {
+                session_id: sid.clone(),
+                text: "mid-turn steer".into(),
+                images: Vec::new(),
+                turn_id: Some(t4.turn_id.clone()),
+                replaces: None,
+                replace_images: false,
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        !steer_err.to_string().is_empty(),
+        "steer on ACP turn must fail explicitly"
+    );
     let _: TurnCancelResult = client
         .request(
             "turn/cancel",
@@ -10243,6 +10270,83 @@ env = {{ ACP_NO_LOAD = "1" }}
         .await?;
     assert_eq!(handoff.session_id, sid);
     assert!(handoff.prompt.contains("praxis history around"));
+
+    // 10b. Unsupported native-only session operations (session/fork, session/btw) are rejected on ACP sessions.
+    let fork_err = client
+        .request::<_, praxis::rpc::types::SessionForkResult>(
+            "session/fork",
+            praxis::rpc::types::SessionForkParams {
+                session_id: sid.clone(),
+                turn_id: None,
+                boundary: None,
+                prompt: None,
+                btw_turns: Vec::new(),
+                by_model: false,
+                name: None,
+                workspace: Some(ws_str.clone()),
+                config: Some(cfg_str.clone()),
+                origin: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        fork_err
+            .to_string()
+            .contains("ACP sessions do not support session/fork"),
+        "unexpected fork error: {fork_err}"
+    );
+
+    let btw_err = client
+        .request::<_, SessionBtwResult>(
+            "session/btw",
+            SessionBtwParams {
+                session_id: sid.clone(),
+                request_id: Some("btw-acp-1".into()),
+                question: "quick question".into(),
+                history: Vec::new(),
+                workspace: Some(ws_str.clone()),
+                config: Some(cfg_str.clone()),
+                origin: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        btw_err
+            .to_string()
+            .contains("ACP sessions do not support /btw"),
+        "unexpected btw error: {btw_err}"
+    );
+
+    // 10c. session/discard removes an unused ACP session cleanly without leaking its handle.
+    let unused: SessionCreateResult = client
+        .request(
+            "session/create",
+            SessionCreateParams {
+                workspace: ws_str.clone(),
+                model: None,
+                effort: None,
+                base_url: None,
+                config: Some(cfg_str.clone()),
+                backend: Some("acp".into()),
+                profile: Some("echo".into()),
+                origin: None,
+            },
+        )
+        .await?;
+    let discarded: praxis::rpc::types::SessionDiscardResult = client
+        .request(
+            "session/discard",
+            SessionIdParams {
+                session_id: unused.session_id,
+                workspace: Some(ws_str.clone()),
+                config: Some(cfg_str.clone()),
+                origin: None,
+            },
+        )
+        .await?;
+    assert!(discarded.discarded);
 
     // 11. Agent without loadSession fails explicitly after crash (never silently creates a blank session).
     let no_load: SessionCreateResult = client

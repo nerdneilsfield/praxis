@@ -557,6 +557,7 @@ impl App {
         name: Option<String>,
         profile: String,
     ) -> Effects {
+        self.note_name(&session, name.clone());
         let mut tab = self.make(Some(session), (None, None), None);
         tab.name = name;
         tab.backend = Some("acp".to_owned());
@@ -3469,7 +3470,6 @@ impl App {
             KeyCode::Char('n') => {
                 self.new_tab(None);
             }
-            KeyCode::Char('a') => return vec![(id, Effect::AgentProfiles)],
             KeyCode::Char('k') => self.open_palette(),
             KeyCode::Char('w') => return self.close(),
             KeyCode::Char(digit @ '1'..='9') => self.switch_entry(digit as usize - '1' as usize),
@@ -3534,6 +3534,7 @@ impl App {
                 }
             }
             KeyCode::Char('p') => return vec![(id, Effect::Sessions)],
+            KeyCode::Char('a') => return vec![(id, Effect::AgentProfiles)],
             KeyCode::Char('b') => self.tabs[self.active].toggle_btw(),
             KeyCode::Char('o') => self.tabs[self.active].open_outline(),
             KeyCode::Char('q') => self.tabs[self.active].open_inbox(),

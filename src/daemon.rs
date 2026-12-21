@@ -1113,6 +1113,21 @@ fn acp_runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
+fn is_acp_session(state: &Path, id: &str) -> bool {
+    history::session_backend(state, id).is_ok_and(|(backend, _, _)| backend == "acp")
+}
+
+fn close_acp_session(svc: &Service, session_id: &str) {
+    let handle = svc
+        .acp_sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(session_id);
+    if let Some(handle) = handle {
+        acp_runtime().block_on(handle.close());
+    }
+}
+
 fn close_all_acp(svc: &Service) {
     let handles: Vec<_> = {
         let mut guard = svc.acp_sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -1122,9 +1137,13 @@ fn close_all_acp(svc: &Service) {
         return;
     }
     acp_runtime().block_on(async move {
+        let mut set = tokio::task::JoinSet::new();
         for handle in handles {
-            handle.close().await;
+            set.spawn(async move {
+                handle.close().await;
+            });
         }
+        while set.join_next().await.is_some() {}
     });
 }
 
@@ -1196,8 +1215,10 @@ fn ensure_acp_handle(
     svc: &Service,
     config: &Config,
     session_id: &str,
+    workspace: &Path,
     profile: &str,
     acp_session_id: Option<&str>,
+    cancel: Option<&Cancellation>,
 ) -> Result<Arc<crate::acp_client::AcpSessionHandle>> {
     if let Some(existing) = svc
         .acp_sessions
@@ -1216,10 +1237,14 @@ fn ensure_acp_handle(
     }
     let spec = config
         .agents
-        .resolve_acp_launch(profile, config.workspace.clone())?;
+        .resolve_acp_launch(profile, workspace.to_path_buf())?;
     let resume = acp_session_id.map(str::to_owned);
     let handle = acp_runtime()
-        .block_on(crate::acp_client::AcpSessionHandle::connect(spec, resume))
+        .block_on(crate::acp_client::AcpSessionHandle::connect_with_cancel(
+            spec,
+            resume,
+            cancel.cloned(),
+        ))
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
     let handle = Arc::new(handle);
     history::set_acp_session_id(&svc.state, session_id, handle.acp_session_id())?;
@@ -1254,8 +1279,16 @@ fn run_acp_control(
     if matches!(&op, ControlOp::SetTodo(_)) {
         return session.run_control(config, op).map_err(OpError::classify);
     }
-    let handle = ensure_acp_handle(svc, config, session.id(), profile, acp_session_id)
-        .map_err(OpError::classify)?;
+    let handle = ensure_acp_handle(
+        svc,
+        config,
+        session.id(),
+        session.workspace(),
+        profile,
+        acp_session_id,
+        None,
+    )
+    .map_err(OpError::classify)?;
     let options = handle.config_options();
     let find_option = |category: &str, id_match: &str| {
         options.iter().find(|opt| {
@@ -1406,7 +1439,15 @@ fn drive_acp_turn(
     }
     active.record_event_in(&turn.id, "user_message", &user)?;
     let encoded_images = active.load_acp_images(images)?;
-    let handle = ensure_acp_handle(svc, config, active.id(), profile, acp_session_id)?;
+    let handle = ensure_acp_handle(
+        svc,
+        config,
+        active.id(),
+        active.workspace(),
+        profile,
+        acp_session_id,
+        Some(&turn.cancellation),
+    )?;
 
     let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
@@ -1430,6 +1471,7 @@ fn drive_acp_turn(
     let mut started_tools: HashSet<String> = HashSet::new();
     let mut finished_tools: HashSet<String> = HashSet::new();
     let mut tool_meta: HashMap<String, (String, String)> = HashMap::new();
+    let mut latest_usage: Option<(u64, u64, Option<f64>)> = None;
     let mut disconnect_err: Option<String> = None;
 
     let emit_delta = |delta: Delta| {
@@ -1541,16 +1583,7 @@ fn drive_acp_turn(
                 size,
                 cost_usd,
             } => {
-                let mut payload = json!({
-                    "input_tokens": used,
-                    "output_tokens": 0,
-                    "context_window": size,
-                    "purpose": "turn",
-                });
-                if let Some(cost) = cost_usd {
-                    payload["cost_usd"] = json!(cost);
-                }
-                let _ = active.record_event_in(&turn.id, "model_usage", &payload);
+                latest_usage = Some((used, size, cost_usd));
             }
             crate::acp_client::AcpEvent::ConfigOptions(opts) => {
                 let summary: Vec<String> = opts
@@ -1578,30 +1611,48 @@ fn drive_acp_turn(
                 }
             }
             crate::acp_client::AcpEvent::Permission(perm) => {
-                let reply = decider.ask(
-                    "acp_permission",
-                    perm.title,
-                    perm.paths,
-                    perm.diff.as_deref().unwrap_or(""),
-                    None,
-                );
-                let decision = match reply {
-                    Ok(_) if turn.cancellation.is_cancelled() => {
-                        crate::acp_client::AcpPermissionReply::Cancelled
+                let decision = if !handle.is_alive() || turn.cancellation.is_cancelled() {
+                    crate::acp_client::AcpPermissionReply::Cancelled
+                } else {
+                    let _ = &decider;
+                    let gone = || !handle.is_alive();
+                    let mut perm_decider = Decider {
+                        svc,
+                        slot,
+                        turn: &turn.id,
+                        cancellation: Some(active.cancellation().clone()),
+                        gone: Some(&gone),
+                        rule: Decision::default(),
+                    };
+                    let reply = perm_decider.ask(
+                        "acp_permission",
+                        perm.title,
+                        perm.paths,
+                        perm.diff.as_deref().unwrap_or(""),
+                        None,
+                    );
+                    match reply {
+                        Ok(_) if turn.cancellation.is_cancelled() || !handle.is_alive() => {
+                            crate::acp_client::AcpPermissionReply::Cancelled
+                        }
+                        Ok(ans) if ans.accepted => perm
+                            .options
+                            .iter()
+                            .find(|opt| opt.allows)
+                            .map(|opt| {
+                                crate::acp_client::AcpPermissionReply::Selected(opt.id.clone())
+                            })
+                            .unwrap_or(crate::acp_client::AcpPermissionReply::Cancelled),
+                        Ok(_) => perm
+                            .options
+                            .iter()
+                            .find(|opt| !opt.allows)
+                            .map(|opt| {
+                                crate::acp_client::AcpPermissionReply::Selected(opt.id.clone())
+                            })
+                            .unwrap_or(crate::acp_client::AcpPermissionReply::Cancelled),
+                        Err(_) => crate::acp_client::AcpPermissionReply::Cancelled,
                     }
-                    Ok(ans) if ans.accepted => perm
-                        .options
-                        .iter()
-                        .find(|opt| opt.allows)
-                        .map(|opt| crate::acp_client::AcpPermissionReply::Selected(opt.id.clone()))
-                        .unwrap_or(crate::acp_client::AcpPermissionReply::Cancelled),
-                    Ok(_) => perm
-                        .options
-                        .iter()
-                        .find(|opt| !opt.allows)
-                        .map(|opt| crate::acp_client::AcpPermissionReply::Selected(opt.id.clone()))
-                        .unwrap_or(crate::acp_client::AcpPermissionReply::Cancelled),
-                    Err(_) => crate::acp_client::AcpPermissionReply::Cancelled,
                 };
                 let _ = perm.respond.send(decision);
             }
@@ -1628,6 +1679,19 @@ fn drive_acp_turn(
         }
         Ok(_) if turn.cancellation.is_cancelled() => Err("turn cancelled".into()),
         Ok(_) => {
+            if let Some((used, size, cost_usd)) = latest_usage {
+                let mut payload = json!({
+                    "at": crate::schedule::now_millis(),
+                    "input_tokens": used,
+                    "output_tokens": 0,
+                    "context_window": size,
+                    "purpose": "turn",
+                });
+                if let Some(cost) = cost_usd.and_then(|c| handle.take_cost_delta(c)) {
+                    payload["cost_usd"] = json!(cost);
+                }
+                let _ = active.record_event_in(&turn.id, "model_usage", &payload);
+            }
             active.finish_acp_turn(&turn.id, &full_text, &full_reasoning)?;
             Ok(full_text)
         }
@@ -2340,7 +2404,9 @@ pub(crate) fn start_turn_op(
             false,
             0,
         )),
-        TurnOp::Message(_) => session.next_turn().map(|id| Turn::new(id, true, 0)),
+        TurnOp::Message(_) => session
+            .next_turn()
+            .map(|id| Turn::new(id, !is_acp_session(&svc.state, &session_id), 0)),
         _ => session.next_turn().map(|id| Turn::new(id, false, 0)),
     }
     .map_err(OpError::classify)?;
@@ -3104,7 +3170,7 @@ pub(crate) fn queue_op(
     guard.user_paused = false;
     let _ = history::set_unattended(&svc.state, id, 0);
     let next_id = session.next_turn().map_err(OpError::classify)?;
-    let turn = Turn::new(next_id.clone(), true, 0);
+    let turn = Turn::new(next_id.clone(), !is_acp_session(&svc.state, id), 0);
     guard.active = Some(Arc::clone(&turn));
     guard.working = true;
     session.set_event_lock(Arc::clone(&session_slot.event_lock));
@@ -3817,6 +3883,7 @@ pub(crate) fn worktree_remove_op(
         }
     }
     session_slot.kernels.lock().unwrap().clear();
+    close_acp_session(svc, session);
     crate::worktree::remove(parent_path, &dest, force)
         .map_err(|error| OpError::new(RpcErrorCode::Failed, error.to_string()))?;
     history::clear_worktree(&svc.state, &record.workspace, &parent_ws)
@@ -3980,7 +4047,7 @@ pub(crate) fn agent_spawn_op(
         };
     let id = session.id().to_owned();
     let mut acp_handle: Option<Arc<crate::acp_client::AcpSessionHandle>> = None;
-    if let Some(profile) = profile {
+    let lifecycle = if let Some(profile) = profile {
         if let Err(error) = history::set_session_backend(&svc.state, &id, "acp", Some(profile)) {
             session.abandon(&parent_path, worktree);
             return Err(OpError::classify(error));
@@ -3993,6 +4060,8 @@ pub(crate) fn agent_spawn_op(
                 return Err(OpError::classify(error));
             }
         };
+        // Release global lifecycle lock before spawning and handshaking with the external ACP child.
+        drop(lifecycle);
         let handle = match acp_runtime()
             .block_on(crate::acp_client::AcpSessionHandle::connect(spec, None))
         {
@@ -4002,13 +4071,25 @@ pub(crate) fn agent_spawn_op(
                 return Err(OpError::new(crate::rpc::types::RpcErrorCode::Failed, error));
             }
         };
+        let lifecycle = svc.lifecycle.lock().unwrap();
+        if svc.stopping.load(Ordering::Relaxed) {
+            acp_runtime().block_on(handle.close());
+            session.abandon(&parent_path, worktree);
+            return Err(OpError::new(
+                crate::rpc::types::RpcErrorCode::Failed,
+                "daemon is stopping",
+            ));
+        }
         if let Err(error) = history::set_acp_session_id(&svc.state, &id, handle.acp_session_id()) {
             acp_runtime().block_on(handle.close());
             session.abandon(&parent_path, worktree);
             return Err(OpError::classify(error));
         }
         acp_handle = Some(handle);
-    }
+        lifecycle
+    } else {
+        lifecycle
+    };
     let cleanup_spawn =
         |session: Session, handle: Option<Arc<crate::acp_client::AcpSessionHandle>>| {
             if let Some(handle) = handle {
@@ -4031,7 +4112,7 @@ pub(crate) fn agent_spawn_op(
         }
     };
     let turn = match session.next_turn() {
-        Ok(turn) => Turn::new(turn, true, parent_depth + 1),
+        Ok(turn) => Turn::new(turn, profile.is_none(), parent_depth + 1),
         Err(error) => {
             cleanup_spawn(session, acp_handle);
             return Err(OpError::classify(error));
@@ -5101,7 +5182,7 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
         history::set_unattended(&svc.state, &slot.id, count + 1)?;
     }
     guard.delivering.insert(event.seq);
-    let turn = Turn::new(next_id, true, depth);
+    let turn = Turn::new(next_id, !is_acp_session(&svc.state, id), depth);
     let turn_id = turn.id.clone();
     publish_question_asked(svc, &slot, &mut guard, send, &turn_id);
     arm_notify(svc, id, send, event.seq, Some(&turn_id));
@@ -8181,7 +8262,11 @@ fn close(
         && let Ok(next_id) = session.as_ref().unwrap().next_turn()
     {
         let _ = history::bind_notify(&svc.state, &slot.id, message.seq, &next_id);
-        let next_turn = Turn::new(next_id, true, message.depth);
+        let next_turn = Turn::new(
+            next_id,
+            !is_acp_session(&svc.state, &slot.id),
+            message.depth,
+        );
         guard.active = Some(Arc::clone(&next_turn));
         return (
             Some(Work {
@@ -8390,6 +8475,8 @@ pub(crate) fn discard_unused(svc: &Service, id: &str) -> Result<bool> {
         history::History::open(Path::new(&workspace), &svc.state, id, true)?.discard_unused()?;
     if removed {
         registry.remove(id);
+        drop(registry);
+        close_acp_session(svc, id);
     }
     Ok(removed)
 }

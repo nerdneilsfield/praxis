@@ -1116,11 +1116,17 @@ impl Session {
         })
     }
 
-    pub(crate) fn load_acp_images(&self, images: &[ImageRef]) -> Result<Vec<(String, String)>> {
+    pub(crate) fn load_acp_images(
+        &self,
+        images: &[ImageRef],
+    ) -> Result<Vec<crate::acp_client::AcpImage>> {
         let mut out = Vec::with_capacity(images.len());
         for image in images {
             let data = images::load(&self.history.state, image)?;
-            out.push((image.mime.clone(), data));
+            out.push(crate::acp_client::AcpImage {
+                data,
+                mime: image.mime.clone(),
+            });
         }
         Ok(out)
     }

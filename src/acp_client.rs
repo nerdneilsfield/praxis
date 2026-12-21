@@ -38,6 +38,17 @@ use tokio::sync::{mpsc, oneshot};
 /// before detaching the active turn listener.
 const CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long to wait for an external ACP agent process to complete `initialize`
+/// and `session/new` or `session/load`.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Base64-encoded image attachment sent to an external ACP agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcpImage {
+    pub data: String,
+    pub mime: String,
+}
+
 /// Structured process launch configuration for an ACP agent profile.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcpLaunchSpec {
@@ -175,7 +186,7 @@ pub enum AcpEvent {
 enum AcpCommand {
     Prompt {
         text: String,
-        images: Vec<(String, String)>,
+        images: Vec<AcpImage>,
         events_tx: mpsc::UnboundedSender<AcpEvent>,
         cancel_rx: oneshot::Receiver<()>,
         done_tx: oneshot::Sender<std::result::Result<AcpStopReason, String>>,
@@ -204,8 +215,10 @@ pub struct AcpSessionHandle {
     load_session: bool,
     agent_name: Option<String>,
     config_options: Arc<Mutex<Vec<AcpConfigOption>>>,
+    last_cost_usd: Arc<Mutex<f64>>,
     alive: Arc<AtomicBool>,
     cmd_tx: mpsc::UnboundedSender<AcpCommand>,
+    abort_handle: tokio::task::AbortHandle,
 }
 
 impl AcpSessionHandle {
@@ -217,6 +230,16 @@ impl AcpSessionHandle {
     pub async fn connect(
         spec: AcpLaunchSpec,
         resume_session_id: Option<String>,
+    ) -> std::result::Result<Self, String> {
+        Self::connect_with_cancel(spec, resume_session_id, None).await
+    }
+
+    /// Like [`Self::connect`], bounding initialization by [`CONNECT_TIMEOUT`] and
+    /// aborting the handshake immediately if `cancel` is triggered.
+    pub(crate) async fn connect_with_cancel(
+        spec: AcpLaunchSpec,
+        resume_session_id: Option<String>,
+        cancel: Option<crate::cancel::Cancellation>,
     ) -> std::result::Result<Self, String> {
         let agent = spec.build_agent().map_err(|e| e.to_string())?;
         let profile = spec.profile.clone();
@@ -236,7 +259,7 @@ impl AcpSessionHandle {
         let task_configs = Arc::clone(&config_options);
         let task_active = Arc::clone(&active_tx);
 
-        tokio::spawn(async move {
+        let join = tokio::spawn(async move {
             let init_slot = Arc::new(Mutex::new(Some(init_tx)));
             let inner_init = Arc::clone(&init_slot);
             let outcome = Client
@@ -360,11 +383,15 @@ impl AcpSessionHandle {
                                 }
                                 let mut blocks = Vec::with_capacity(1 + images.len());
                                 blocks.push(ContentBlock::Text(TextContent::new(text)));
-                                for (data, mime) in images {
-                                    blocks.push(ContentBlock::Image(ImageContent::new(data, mime)));
+                                for image in images {
+                                    blocks.push(ContentBlock::Image(ImageContent::new(
+                                        image.data,
+                                        image.mime,
+                                    )));
                                 }
                                 let req = PromptRequest::new(acp_session_id.clone(), blocks);
                                 let mut prompt_fut = Box::pin(cx.send_request(req).block_task());
+                                let mut desynced = false;
                                 let result = tokio::select! {
                                     res = &mut prompt_fut => {
                                         res.map(|r| AcpStopReason::from(r.stop_reason))
@@ -376,7 +403,12 @@ impl AcpSessionHandle {
                                         ));
                                         match tokio::time::timeout(CANCEL_SETTLE_TIMEOUT, prompt_fut).await {
                                             Ok(Ok(r)) => Ok(AcpStopReason::from(r.stop_reason)),
-                                            Ok(Err(_)) | Err(_) => Ok(AcpStopReason::Cancelled),
+                                            Ok(Err(_)) | Err(_) => {
+                                                // Prompt never settled after cancel; drop the connection so the
+                                                // next turn cannot overlap with late frames from this prompt.
+                                                desynced = true;
+                                                Ok(AcpStopReason::Cancelled)
+                                            }
                                         }
                                     }
                                 };
@@ -386,7 +418,7 @@ impl AcpSessionHandle {
                                 }
                                 let failed = result.is_err();
                                 let _ = done_tx.send(result);
-                                if failed {
+                                if failed || desynced {
                                     break;
                                 }
                             }
@@ -449,9 +481,32 @@ impl AcpSessionHandle {
             }
         });
 
-        let init = init_rx
-            .await
-            .map_err(|_| "ACP agent process exited during initialization".to_owned())??;
+        let abort_handle = join.abort_handle();
+        let init_outcome = tokio::select! {
+            res = init_rx => res.map_err(|_| "ACP agent process exited during initialization".to_owned()),
+            _ = tokio::time::sleep(CONNECT_TIMEOUT) => {
+                Err(format!("ACP agent profile `{profile}` timed out during initialization"))
+            }
+            _ = async {
+                match &cancel {
+                    Some(token) => token.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            } => Err("turn cancelled".to_owned()),
+        };
+        let init = match init_outcome {
+            Ok(Ok(init)) => init,
+            Ok(Err(err)) => {
+                abort_handle.abort();
+                alive.store(false, Ordering::Release);
+                return Err(err);
+            }
+            Err(err) => {
+                abort_handle.abort();
+                alive.store(false, Ordering::Release);
+                return Err(err);
+            }
+        };
 
         Ok(Self {
             profile,
@@ -459,8 +514,10 @@ impl AcpSessionHandle {
             load_session: init.load_session,
             agent_name: init.agent_name,
             config_options,
+            last_cost_usd: Arc::new(Mutex::new(0.0)),
             alive,
             cmd_tx,
+            abort_handle,
         })
     }
 
@@ -491,10 +548,24 @@ impl AcpSessionHandle {
             .unwrap_or_default()
     }
 
+    /// Convert a cumulative ACP session cost into a non-negative per-turn delta
+    /// so Praxis `SUM(cost_usd)` queries never double-count across turns.
+    pub fn take_cost_delta(&self, cumulative_cost: f64) -> Option<f64> {
+        if !cumulative_cost.is_finite() || cumulative_cost < 0.0 {
+            return None;
+        }
+        let mut prev = self.last_cost_usd.lock().unwrap_or_else(|e| e.into_inner());
+        let delta = (cumulative_cost - *prev).max(0.0);
+        if cumulative_cost > *prev {
+            *prev = cumulative_cost;
+        }
+        Some(delta)
+    }
+
     pub async fn prompt(
         &self,
         text: String,
-        images: Vec<(String, String)>,
+        images: Vec<AcpImage>,
         events_tx: mpsc::UnboundedSender<AcpEvent>,
         cancel_rx: oneshot::Receiver<()>,
     ) -> std::result::Result<AcpStopReason, String> {
@@ -542,6 +613,8 @@ impl AcpSessionHandle {
         if self.cmd_tx.send(AcpCommand::Close { done_tx }).is_ok() {
             let _ = tokio::time::timeout(Duration::from_secs(2), done_rx).await;
         }
+        self.abort_handle.abort();
+        self.alive.store(false, Ordering::Release);
     }
 }
 
