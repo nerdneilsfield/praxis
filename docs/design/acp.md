@@ -68,3 +68,13 @@ Daemon 要求确认写文件（例如 `refine`）或放行越权执行（`escala
 | 音频 | 初始化时声明不支持，收到会返回参数错误 |
 | 模式和模型选择 | 不提供 `session/set_mode` 和 `session/set_model`，改用下文的会话配置项 |
 | 回放时仍在运行的回合 | `session/load` 在 Daemon 报告追上进度时立即返回，不继续流式转发正在进行的回合；需要实时观察时可在终端运行 `praxis session <ID> attach` |
+
+## ACP Client Sessions（外部 ACP Agent 作为正式会话）
+
+除 `praxis acp`（Praxis 作为 ACP Agent 服务端）外，Daemon 还内置持久化的 ACP v1 进程客户端（[`src/acp_client.rs`](../../src/acp_client.rs)），可将外部 ACP Agent 接入为普通 Praxis 会话（`sessions.backend = 'acp'`、`backend_profile`、`acp_session_id`）：
+
+- **命名 Profile 边界**：外部进程由用户全局配置 `[agents.profiles.<name>]` 定义，模型与 RPC 客户端只能通过 `profile` 名称启动，不能传任意 shell 命令、环境变量或凭据；`agents/profiles` RPC 不暴露 `env`。
+- **Daemon 持有长生命周期进程**：每个活跃 ACP 会话在 Daemon 内维护一条长连接子进程，TUI / Bridge / Feishu 断开仅撤销订阅，不中断外部 Agent；Daemon 退出时统一关闭。
+- **重连边界**：子进程退出或 Daemon 重启后，若外部 Agent 声明了 `loadSession` 能力则通过 `session/load(acp_session_id)` 恢复；否则明确报错，不静默新建空白会话或重放上一条 prompt。
+- **事件与权限映射**：ACP 文本/思考增量、工具调用与状态更新、plan、用量和配置选项统一写入 Praxis 事件流与 `history.db`；`session/request_permission` 经现有 `Decider::ask`（`kind = "acp_permission"`）走多端 `decision/answer`，永不自动批准。
+- **v1 非目标**：第一版不实现 ACP v2 草案、客户端文件系统代理、终端代理或 MCP bridge；不支持的原生控制（如 `SetPermissions`、`StartAuto`、`Compact`）显式拒绝。

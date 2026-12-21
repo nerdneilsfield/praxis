@@ -9,11 +9,13 @@ All calls are async Python (`praxis` module). A child is a full session with its
 
 ```python
 agent = await praxis.spawn("inspect the tests", name="tests", model=None, effort=None,
-                           detach=False, notify="auto", worktree=False, group=None)
+                           profile=None, detach=False, notify="auto", worktree=False, group=None)
 print(await agent.wait(timeout=None))      # the child's final reply; raises AgentFailed, Cancelled or TimeoutError
-text = await praxis.delegate("summarize src/lib.rs")    # spawn + wait in one call, returns the reply text
+text = await praxis.delegate("summarize src/lib.rs", profile=None)    # spawn + wait in one call, returns the reply text
 fork = await praxis.fork("try the other approach", name="alt")   # copies the committed context; needs the daemon
 ```
+
+Pass `profile="<name>"` to spawn a named external ACP agent configured under `[agents.profiles.<name>]` in the user's `config.toml` (requires a running daemon; models cannot supply arbitrary shell commands or credentials). ACP child sessions use normal Praxis session IDs and nicknames and work with `agent.wait`, `agent.send`, `agent.events`, `watch`, and `handoff`.
 
 Parallel fan-out and gather:
 

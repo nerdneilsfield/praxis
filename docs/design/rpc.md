@@ -237,3 +237,11 @@ praxis exec --remote devbox --workspace /srv/app "跑一下测试"
 远端需安装相同协议版本的 `praxis`：`initialize` 若返回不匹配的 `protocol` 则报错退出；若仅 `build_match` 为 `false`，客户端向标准错误输出构建不一致警告后继续运行，不会替远端重启 Daemon。在 `--remote` 下，`daemon` 子命令仅允许 `daemon status` 与 `daemon stop`（其余返回用法错误 `2`），`auth login`、`auth use`、`auth logout` 与 `exec --foreground` 同样禁用（远程需登录时直接登录远端机器运行）。`/copy` 继续通过 OSC 52 写入本地终端剪贴板。
 
 [Bridge](bridge.md) 同样可以经 `praxis daemon proxy` 连接远端主机上的 Daemon，使渠道服务不必与工作区在同一台机器上部署。
+
+## ACP Client Sessions RPC 扩展
+
+- `agents/profiles`（`Permission::Read`）：返回已配置命名 ACP profile 列表（`id`、`name`、`command`），不返回 `env` 密钥。
+- `session/create`：新增可选 `backend`（`"native"` | `"acp"`）与 `profile`，结果补充 `backend`、`backend_profile`；ACP 会话沿用普通 `session_id`、昵称与全部现有会话/回合/收件箱/决策/交接 RPC。
+- `agent/spawn`：新增可选 `profile`，支持原生会话派生外部 ACP 子会话。
+- `sessions/list` 与 `session/show`：透出 `backend`、`backend_profile`，活跃 ACP 会话的 `session/show` 额外附带 `acp_config_options`。
+- `control/apply`：对 ACP 会话将 `SetMode` / `SetModel` / `SetEffort` 映射到外部 Agent 声明的 `session/set_config_option`，未声明或原生专属控制显式报错。

@@ -34,14 +34,14 @@ use praxis::{
         client::{RpcClient, RpcTarget, SendResult, rpc_error, warn_remote_mismatch},
         format as rpc_format,
         types::{
-            ConfigShowParams, ControlApplyParams, ControlApplyResult, DaemonLogsParams,
-            DaemonLogsResult, DaemonStatusResult, HandoffFormat, HandoffResult, SearchScope,
-            SearchSort, SessionCreateParams, SessionCreateResult, SessionHandoffParams,
-            SessionHandoffReadParams, SessionHistoryAroundParams, SessionHistoryAroundResult,
-            SessionIdParams, SessionResolveParams, SessionResolveResult, SessionSearchParams,
-            SessionSearchResult, SessionSummary, SessionsListParams, SessionsListResult,
-            TrustStatusKind, WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams,
-            WorkspaceTrustResult,
+            AgentsProfilesParams, AgentsProfilesResult, ConfigShowParams, ControlApplyParams,
+            ControlApplyResult, DaemonLogsParams, DaemonLogsResult, DaemonStatusResult,
+            HandoffFormat, HandoffResult, SearchScope, SearchSort, SessionCreateParams,
+            SessionCreateResult, SessionHandoffParams, SessionHandoffReadParams,
+            SessionHistoryAroundParams, SessionHistoryAroundResult, SessionIdParams,
+            SessionResolveParams, SessionResolveResult, SessionSearchParams, SessionSearchResult,
+            SessionSummary, SessionsListParams, SessionsListResult, TrustStatusKind,
+            WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams, WorkspaceTrustResult,
         },
     },
     tui::{RemoteChoice, WorkerConfig, pick_remote_target, resume_command, run as run_tui},
@@ -435,6 +435,11 @@ enum Action {
     Handoff {
         #[command(subcommand)]
         op: HandoffOp,
+    },
+    /// Manage external ACP agent profiles and sessions
+    Agent {
+        #[command(subcommand)]
+        op: AgentOp,
     },
     /// Read archived session artifacts
     Artifacts {
@@ -893,6 +898,24 @@ enum TodoAction {
         status: Option<String>,
         #[arg(long)]
         text: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AgentOp {
+    /// List configured named ACP agent profiles
+    List {
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a new ACP session from a configured profile
+    Create {
+        /// Configured profile name under [agents.profiles.<name>]
+        profile: String,
+        /// Output structured JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1695,6 +1718,7 @@ fn cli() -> Result<ExitCode> {
             return import_command(&global, &target, &source, workspace.as_deref(), yes, json);
         }
         Action::Sessions { all, json } => sessions(&global, &target, all, json)?,
+        Action::Agent { op } => agent_command(&global, &target, op)?,
         #[cfg(feature = "local")]
         Action::Groups => groups(&global, &target)?,
         #[cfg(feature = "local")]
@@ -3002,6 +3026,108 @@ fn logs_command(global: &Global, rpc_target: &RpcTarget, args: LogsArgs) -> Resu
     }
 }
 
+fn agent_command(global: &Global, target: &RpcTarget, op: AgentOp) -> Result<()> {
+    let cfg_arg = config_arg(global, target)?;
+    match op {
+        AgentOp::List { json } => {
+            let ws = workspace_arg(global, target, false)?;
+            let res: AgentsProfilesResult = runtime()?.block_on(async {
+                let client = connect_required_rpc(target, true).await?;
+                client
+                    .request(
+                        "agents/profiles",
+                        AgentsProfilesParams {
+                            workspace: ws,
+                            config: cfg_arg,
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)
+            })?;
+            if json {
+                return out_json(&serde_json::to_value(&res)?);
+            }
+            if res.profiles.is_empty() {
+                out("No ACP agent profiles configured under [agents.profiles.<name>].")?;
+                return Ok(());
+            }
+            let s = cli_style::Style::stdout();
+            if s.enabled() {
+                let table_rows: Vec<Vec<cli_style::TableCell>> = res
+                    .profiles
+                    .iter()
+                    .map(|p| {
+                        vec![
+                            (
+                                p.id.clone(),
+                                cli_style::accent_cell as fn(cli_style::Style, &str) -> String,
+                            ),
+                            (
+                                p.name.clone().unwrap_or_else(|| p.id.clone()),
+                                cli_style::plain_cell,
+                            ),
+                            (p.command.clone(), cli_style::dim_cell),
+                        ]
+                    })
+                    .collect();
+                out(cli_style::table_lines(
+                    &["PROFILE", "NAME", "COMMAND"],
+                    &table_rows,
+                    s,
+                ))?;
+            } else {
+                for p in &res.profiles {
+                    out(format!(
+                        "{}\t{}\t{}",
+                        p.id,
+                        p.name.as_deref().unwrap_or(&p.id),
+                        p.command
+                    ))?;
+                }
+            }
+            Ok(())
+        }
+        AgentOp::Create { profile, json } => {
+            let ws = workspace_arg(global, target, true)?
+                .ok_or("workspace is required to create an ACP session")?;
+            let created: SessionCreateResult = runtime()?.block_on(async {
+                let client = connect_required_rpc(target, true).await?;
+                client
+                    .request(
+                        "session/create",
+                        SessionCreateParams {
+                            workspace: ws,
+                            model: None,
+                            effort: None,
+                            base_url: None,
+                            config: cfg_arg,
+                            backend: Some("acp".into()),
+                            profile: Some(profile),
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)
+            })?;
+            if json {
+                return out_json(&serde_json::to_value(&created)?);
+            }
+            let label = created
+                .name
+                .as_deref()
+                .map(|n| format!(" ({n})"))
+                .unwrap_or_default();
+            let badge = created
+                .backend_profile
+                .as_deref()
+                .map(|p| format!(" [acp:{p}]"))
+                .unwrap_or_else(|| " [acp]".to_owned());
+            out(format!("{}{label}{badge}", created.session_id))
+        }
+    }
+}
+
 fn sessions(global: &Global, target: &RpcTarget, all: bool, json: bool) -> Result<()> {
     let all = all || (target.is_remote() && global.workspace.is_none());
     let ws = workspace_arg(global, target, !all)?;
@@ -3031,6 +3157,8 @@ fn sessions(global: &Global, target: &RpcTarget, all: bool, json: bool) -> Resul
                 "pending": s.pending,
                 "parent": s.parent,
                 "name": s.name,
+                "backend": s.backend,
+                "backend_profile": s.backend_profile,
             })
         })
         .collect();
@@ -3082,7 +3210,20 @@ fn sessions(global: &Global, target: &RpcTarget, all: bool, json: bool) -> Resul
                         cli_style::dim_cell,
                     ),
                     (
-                        row["name"].as_str().unwrap_or("-").to_owned(),
+                        match (
+                            row["name"].as_str(),
+                            row["backend"].as_str(),
+                            row["backend_profile"].as_str(),
+                        ) {
+                            (Some(name), Some("acp"), Some(profile)) => {
+                                format!("{name} [acp:{profile}]")
+                            }
+                            (None, Some("acp"), Some(profile)) => format!("[acp:{profile}]"),
+                            (Some(name), Some("acp"), None) => format!("{name} [acp]"),
+                            (None, Some("acp"), None) => "[acp]".to_owned(),
+                            (Some(name), _, _) => name.to_owned(),
+                            (None, _, _) => "-".to_owned(),
+                        },
                         cli_style::plain_cell,
                     ),
                     (row["pending"].to_string(), cli_style::dim_cell),
@@ -3105,10 +3246,18 @@ fn sessions(global: &Global, target: &RpcTarget, all: bool, json: bool) -> Resul
     } else {
         for row in &rows {
             let indent = if row["parent"].is_null() { "" } else { "  " };
-            let name = row["name"]
-                .as_str()
-                .map(|name| format!("\t{name}"))
-                .unwrap_or_default();
+            let name = match (
+                row["name"].as_str(),
+                row["backend"].as_str(),
+                row["backend_profile"].as_str(),
+            ) {
+                (Some(name), Some("acp"), Some(profile)) => format!("\t{name} [acp:{profile}]"),
+                (None, Some("acp"), Some(profile)) => format!("\t[acp:{profile}]"),
+                (Some(name), Some("acp"), None) => format!("\t{name} [acp]"),
+                (None, Some("acp"), None) => "\t[acp]".to_owned(),
+                (Some(name), _, _) => format!("\t{name}"),
+                (None, _, _) => String::new(),
+            };
             out(format!(
                 "{indent}{}\t{}\tseq {}\t{}\t{}{name}\tpending {}",
                 row["session_id"].as_str().unwrap_or_default(),

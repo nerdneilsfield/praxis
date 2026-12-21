@@ -1618,6 +1618,7 @@ async def spawn(
     name=None,
     model=None,
     effort=None,
+    profile=None,
     detach=False,
     notify="auto",
     worktree=False,
@@ -1625,6 +1626,7 @@ async def spawn(
 ):
     """派生子会话并立即返回 Agent。不等待模型开始工作。
 
+    profile 指定时派生已配置的外部 ACP Agent 会话（来自 [agents.profiles.<name>]）。
     auto 只提醒未读结果。True 始终回传全文，False 不通知。
     worktree 为真时，子会话在 state/worktrees/<id> 的新分支上工作。
     group 省略时，子会话加入当前会话所在的组；没有组则不加入。
@@ -1635,6 +1637,7 @@ async def spawn(
         name=name,
         model=model,
         effort=effort,
+        profile=profile or None,
         detach=detach,
         notify=_notify(notify),
         worktree=True if worktree else None,
@@ -2014,13 +2017,13 @@ async def watches():
     return (await _call("session.watches"))["watches"]
 
 
-async def delegate(prompt, *, model=None, effort=None):
+async def delegate(prompt, *, model=None, effort=None, profile=None):
     """spawn 后立即 wait，返回答复文本。
 
-    model 和 effort 省略时不发送。spawn 带 notify=False，因为 wait 已经取回答复。
+    model、effort 和 profile 省略时不发送。spawn 带 notify=False，因为 wait 已经取回答复。
     这个协程被取消时，先取消子会话再继续抛出。
     """
-    agent = await spawn(prompt, model=model, effort=effort, notify=False)
+    agent = await spawn(prompt, model=model, effort=effort, profile=profile, notify=False)
     try:
         return await agent.wait()
     except asyncio.CancelledError:

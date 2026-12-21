@@ -135,3 +135,7 @@ Python 库以 `praxis.session(ref)` 构造 `Session` 句柄（`Agent` 继承自 
 ## 不做的事
 
 不提供内置任务 DAG、角色定义或调度框架，不允许多层嵌套派生，也不跨会话向终端注入或模拟按键——所有协作只通过结构体消息、回调、提问与组原语完成。
+
+## 派生外部 ACP 子智能体
+
+原生会话可通过 `praxis.spawn(..., profile="<name>")`、`praxis.delegate(..., profile="<name>")` 或 `praxis host agent spawn --profile <name>` 派生命名 ACP 子会话（需要运行中的 Daemon）。ACP 子会话与原生子会话共享完全一致的 `session_id`、昵称、`parent_session`、可选 `worktree`、`agent.list`/`status`/`wait`/`send`/`events`、watch 与 handoff 语义，并在 `sessions/list`、`agent/list` 与 `session/show` 中携带 `backend = "acp"` 和 `backend_profile`。

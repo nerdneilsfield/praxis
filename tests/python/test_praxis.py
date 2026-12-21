@@ -573,6 +573,35 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
             {"op": "agent.wait", "session_ids": ["c1"], "any": False},
         )
 
+    async def test_spawn_and_delegate_forward_acp_profile_when_set(self):
+        def reply(request):
+            op = request[1]["op"]
+            if op == "agent.spawn":
+                return {"result": {"session_id": "c-acp"}}
+            if op == "agent.wait":
+                return {
+                    "result": {
+                        "finished": [
+                            {
+                                "session_id": "c-acp",
+                                "status": "finished",
+                                "text": "acp ok",
+                                "reason": None,
+                            }
+                        ],
+                        "timed_out": False,
+                    }
+                }
+            raise AssertionError(op)
+
+        async with FakeHost(reply) as host:
+            child = await praxis.spawn("inspect repo", name="ext", profile="codex")
+            ans = await praxis.delegate("quick check", profile="codex")
+        self.assertEqual(child.id, "c-acp")
+        self.assertEqual(ans, "acp ok")
+        self.assertEqual(host.requests[0][1]["profile"], "codex")
+        self.assertEqual(host.requests[1][1]["profile"], "codex")
+
     async def test_wait_maps_timeout_failure_and_events(self):
         async with FakeHost({"result": {"finished": [], "timed_out": True}}) as host:
             agent = praxis.Agent("c1")

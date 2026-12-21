@@ -154,6 +154,7 @@
 | `[agents].max_running` | `4` | 全局同时运行中的子会话数量上限 |
 | `[agents].max_wake_depth` | `3` | 由用户回合触发的跨会话连锁唤醒深度上限 |
 | `[agents].max_unattended_wakes` | `20` | 自上次用户消息后，允许由其他会话自动唤醒开启回合的最大次数 |
+| `[agents.profiles.<name>]` | 空 | 命名外部 ACP Agent 配置（`name`、`command`、`args`、`env`），仅从全局配置读取；模型与客户端只能按 profile 名引用，不能传任意命令或密钥 |
 | `[decisions.write].timeout` | 未设置 | 写入审批等待人工应答的超时时长（`humantime` 格式，如 `"20m"`、`"90s"`） |
 | `[decisions.write].on_timeout` | `"deny"` | 写入超时后的自动结论，取 `"accept"` 或 `"deny"` |
 | `[decisions.undo].timeout` | 未设置 | 撤销确认等待应答的超时时长 |
@@ -203,6 +204,12 @@ on_timeout = "deny"
 max_running = 4
 max_wake_depth = 3
 max_unattended_wakes = 20
+
+[agents.profiles.codex]
+name = "Codex CLI"
+command = "codex-acp"
+args = []
+env = { OPENAI_API_KEY = "$OPENAI_API_KEY" }
 
 [[bridge]]
 name = "feishu"

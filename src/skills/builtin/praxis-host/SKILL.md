@@ -15,7 +15,7 @@ praxis host history around SEQ [--session ID] [--before N] [--after N]
 praxis host process start COMMAND | read ID [--offset BYTES] [--limit N] | stop ID
 praxis host skills [list | read NAME]
 praxis host mcp list | tools SERVER | call SERVER TOOL [ARGS or - for stdin]
-praxis host agent spawn [--name NAME] [--model ID] [--effort LEVEL] [--detach] [--worktree] [--group NAME] PROMPT
+praxis host agent spawn [--name NAME] [--model ID] [--effort LEVEL] [--profile NAME] [--detach] [--worktree] [--group NAME] PROMPT
 praxis host agent list | status ID | wait [--any] [--timeout MS] [ID...] | events ID [--after SEQ] | cancel ID
 praxis host agent send (ID|parent) TEXT --how queue|steer|redirect
 praxis host session context | fold [--through SEQ] | unfold | compact [--instructions TEXT] | pin SEQ | unpin SEQ

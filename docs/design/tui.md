@@ -151,3 +151,7 @@ inline 模式下终端宽度变化时（75 ms 防抖合并），终端回滚区�
 TUI 代码拆分为三层：状态层（[`state.rs`](../../src/tui/state.rs)、[`app.rs`](../../src/tui/app.rs)、[`board.rs`](../../src/tui/board.rs)）纯内存处理终端输入与 RPC 帧并产出渲染数据与副作用清单；渲染层（[`view.rs`](../../src/tui/view.rs)、[`cell.rs`](../../src/tui/cell.rs)、[`term.rs`](../../src/tui/term.rs)）将记录增量写入终端回滚区并绘制底部区域，或绘制全屏布局与全屏视图；驱动层（[`driver.rs`](../../src/tui/driver.rs)）运行异步事件循环并管理终端模式与 RPC 连接。端到端测试固定使用 inline 模式（它们读取回滚区）；全屏布局的点击、选择复制由状态层测试直接驱动。
 
 自动化测试（[`src/tui/tests.rs`](../../src/tui/tests.rs) 与 [`tests/tui/`](../../tests/tui)）直接驱动状态层并借助 `vt100` 仿真终端校验屏幕行与回滚区输出，结合 `insta` 快照覆盖首帧不等待 Daemon、流式 Markdown 分块提交、执行摘要含 `outputId`、宽度变化后按新宽度重写回滚区、弹窗优先拦截 `Esc`、后台收件箱状态同步以及 `tui-tabs/` 按 `project` 恢复等核心场景。
+
+## ACP Agent 标签页
+
+TUI 通过 `/agent`、`/agent <profile>` 和 `Ctrl+X a` 选择并启动外部 ACP Agent。打开后的 ACP 会话复用现有 `TabEntry::Session` 状态机，不引入第二套标签页状态：标签栏在昵称旁显示 `[acp:<profile>]`，状态栏显示 `acp:<profile>`，`/sessions` 选择器同样标记 ACP 后端；外部 Agent 发出的权限请求通过现有 `Popup::Confirm`（`ACP 权限确认`）交由用户显式同意或拒绝。
