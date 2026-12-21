@@ -6,12 +6,13 @@ import {
   ChevronRight,
   FolderGit2,
   GitBranch,
+  GitFork,
   LayoutGrid,
+  PanelLeftClose,
   Pencil,
   Plus,
   Search,
   Trash2,
-  X,
 } from "lucide-react";
 import { rpc } from "../../rpc/client";
 import type { SessionSummary } from "../../rpc/types.generated";
@@ -169,6 +170,17 @@ export const Sidebar: React.FC = () => {
     }
   };
 
+  const forkSession = async (sessionId: string) => {
+    try {
+      const res = await rpc.call("session/fork", { session_id: sessionId });
+      selectSession(res.session_id);
+      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      pushToast("ok", "已分叉出新会话");
+    } catch (err) {
+      pushToast("error", `分叉失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
   const renderSessionRow = (
     s: SessionSummary,
     depth: number,
@@ -303,7 +315,21 @@ export const Sidebar: React.FC = () => {
                 {cost}
               </span>
             )}
-            <div className="hidden items-center gap-0.5 group-hover:flex">
+            <div className="hidden items-center gap-0.5 group-hover:flex group-focus-within:flex">
+              {s.last_seq > 0 && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void forkSession(s.session_id);
+                  }}
+                  className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
+                  title="从该会话分叉新会话"
+                  aria-label="从该会话分叉新会话"
+                >
+                  <GitFork size={11} />
+                </button>
+              )}
               <button
                 type="button"
                 onClick={(e) => {
@@ -313,6 +339,7 @@ export const Sidebar: React.FC = () => {
                 }}
                 className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
                 title="重命名"
+                aria-label="重命名会话"
               >
                 <Pencil size={11} />
               </button>
@@ -325,6 +352,7 @@ export const Sidebar: React.FC = () => {
                   }}
                   className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
                   title="清理空会话"
+                  aria-label="清理空会话"
                 >
                   <Trash2 size={11} />
                 </button>
@@ -339,7 +367,7 @@ export const Sidebar: React.FC = () => {
 
   return (
     <aside
-      className="flex h-full w-[272px] shrink-0 flex-col border-r"
+      className="flex h-full w-full flex-col border-r md:border-r-0"
       style={{
         background: "var(--bg-surface)",
         borderColor: "var(--border-subtle)",
@@ -384,10 +412,12 @@ export const Sidebar: React.FC = () => {
           <button
             type="button"
             onClick={() => setSidebarOpen(false)}
-            className="inline-flex h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)] md:hidden"
+            className="inline-flex h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
+            style={{ color: "var(--text-secondary)" }}
+            title="收起左侧栏 (Cmd/Ctrl+B)"
             aria-label="收起侧栏"
           >
-            <X size={14} />
+            <PanelLeftClose size={14} />
           </button>
         </div>
       </div>

@@ -1,13 +1,23 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   AlertTriangle,
   ArrowDown,
+  ArrowUp,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Clock,
+  Copy,
   FileDiff,
+  FoldVertical,
+  GitFork,
   Loader2,
+  MessageSquarePlus,
+  Pencil,
+  Pin,
   Sparkles,
   Terminal,
   X,
@@ -15,13 +25,25 @@ import {
 import { rpc, newClientMsgId } from "../../rpc/client";
 import { blobImageUrl } from "../../rpc/auth";
 import type { SessionEvent, UiPanelInfo } from "../../rpc/types.generated";
-import { useAppStore, type DetailLevel, type LiveSessionState } from "../../stores/app";
+import {
+  useAppStore,
+  type LiveSessionState,
+  type TimelineDetailConfig,
+} from "../../stores/app";
 import { RichMarkdown } from "../../components/RichMarkdown";
 import { DiffViewer } from "../../components/DiffViewer";
+import {
+  dateDayKey,
+  formatDaySeparator,
+  formatFullDateTime,
+  formatShortTime,
+} from "../../utils/time";
 
 interface ExecPair {
   kind: "exec";
   seq: number;
+  turnId: string;
+  at?: string;
   callId: string;
   tool: string;
   command: string;
@@ -36,15 +58,37 @@ interface ExecPair {
 }
 
 type TimelineItem =
-  | { kind: "user"; seq: number; text: string; images: Array<{ sha256: string; name?: string }>; origin?: string; at?: string }
-  | { kind: "assistant"; seq: number; text: string; reasoning?: string; at?: string }
+  | { kind: "day"; key: string; label: string }
+  | {
+      kind: "user";
+      seq: number;
+      turnId: string;
+      text: string;
+      images: Array<{ sha256: string; name?: string }>;
+      origin?: string;
+      at?: string;
+    }
+  | { kind: "assistant"; seq: number; turnId: string; text: string; reasoning?: string; at?: string }
   | ExecPair
-  | { kind: "exec_group"; seq: number; items: ExecPair[] }
-  | { kind: "workspace_changed"; seq: number; files: Array<{ path: string; added?: number; removed?: number }>; diff?: string }
-  | { kind: "ui_table"; seq: number; title: string; markdown: string }
-  | { kind: "ui_panel"; seq: number; panel: UiPanelInfo }
-  | { kind: "result_published"; seq: number; title: string; body: string; artifacts: string[] }
-  | { kind: "notice"; seq: number; tone: "info" | "warn" | "error" | "ok"; label: string; text: string };
+  | { kind: "exec_group"; seq: number; at?: string; items: ExecPair[] }
+  | {
+      kind: "workspace_changed";
+      seq: number;
+      at?: string;
+      files: Array<{ path: string; added?: number; removed?: number }>;
+      diff?: string;
+    }
+  | { kind: "ui_table"; seq: number; at?: string; title: string; markdown: string }
+  | { kind: "ui_panel"; seq: number; at?: string; panel: UiPanelInfo }
+  | { kind: "result_published"; seq: number; at?: string; title: string; body: string; artifacts: string[] }
+  | {
+      kind: "notice";
+      seq: number;
+      at?: string;
+      tone: "info" | "warn" | "error" | "ok";
+      label: string;
+      text: string;
+    };
 
 function extractAssistantFromModelOutput(payload: unknown): {
   text: string;
@@ -54,7 +98,9 @@ function extractAssistantFromModelOutput(payload: unknown): {
   const reasoningParts: string[] = [];
   const items = Array.isArray(payload)
     ? payload
-    : payload && typeof payload === "object" && Array.isArray((payload as Record<string, unknown>).output)
+    : payload &&
+        typeof payload === "object" &&
+        Array.isArray((payload as Record<string, unknown>).output)
       ? ((payload as Record<string, unknown>).output as unknown[])
       : null;
 
@@ -81,14 +127,22 @@ function extractAssistantFromModelOutput(payload: unknown): {
         if (typeof obj.text === "string" && obj.text) reasoningParts.push(obj.text);
         if (Array.isArray(obj.summary)) {
           for (const s of obj.summary) {
-            if (s && typeof s === "object" && typeof (s as Record<string, unknown>).text === "string") {
+            if (
+              s &&
+              typeof s === "object" &&
+              typeof (s as Record<string, unknown>).text === "string"
+            ) {
               reasoningParts.push(String((s as Record<string, unknown>).text));
             }
           }
         }
       }
     }
-  } else if (payload && typeof payload === "object" && typeof (payload as Record<string, unknown>).text === "string") {
+  } else if (
+    payload &&
+    typeof payload === "object" &&
+    typeof (payload as Record<string, unknown>).text === "string"
+  ) {
     textParts.push(String((payload as Record<string, unknown>).text));
   }
   return {
@@ -129,15 +183,15 @@ function parseExecutionOutput(raw: unknown): {
         };
       }
     } catch {
-      // Fall through to plain string display.
+      // fall through
     }
   }
   return { display: raw };
 }
 
-function buildTimelineItems(events: SessionEvent[], detailLevel: DetailLevel): TimelineItem[] {
+function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailConfig): TimelineItem[] {
   const raw: TimelineItem[] = [];
-  const startedMap = new Map<string, number>(); // execution_id -> index in raw
+  const startedMap = new Map<string, number>();
 
   for (const ev of events) {
     const p = (ev.payload ?? {}) as Record<string, unknown>;
@@ -156,30 +210,47 @@ function buildTimelineItems(events: SessionEvent[], detailLevel: DetailLevel): T
         const origin = originObj
           ? `${String(originObj.channel ?? "")}${originObj.user ? `:${String(originObj.user)}` : ""}`
           : undefined;
-        raw.push({ kind: "user", seq: ev.seq, text, images: imgs, origin, at: ev.at });
+        raw.push({
+          kind: "user",
+          seq: ev.seq,
+          turnId: ev.turn_id,
+          text,
+          images: imgs,
+          origin,
+          at: ev.at,
+        });
         break;
       }
       case "model_output": {
         const { text, reasoning } = extractAssistantFromModelOutput(ev.payload);
-        if (text || reasoning) {
-          raw.push({ kind: "assistant", seq: ev.seq, text, reasoning, at: ev.at });
+        if (text || (reasoning && cfg.showThinking)) {
+          raw.push({
+            kind: "assistant",
+            seq: ev.seq,
+            turnId: ev.turn_id,
+            text,
+            reasoning,
+            at: ev.at,
+          });
         }
         break;
       }
       case "turn_finished": {
         const text = typeof p.text === "string" ? p.text.trim() : "";
-        // Avoid duplicating model_output if previous item already rendered identical text.
         const prev = raw[raw.length - 1];
         if (text && !(prev && prev.kind === "assistant" && prev.text === text)) {
-          raw.push({ kind: "assistant", seq: ev.seq, text, at: ev.at });
+          raw.push({ kind: "assistant", seq: ev.seq, turnId: ev.turn_id, text, at: ev.at });
         }
         break;
       }
       case "execution_started": {
+        if (!cfg.showTools) break;
         const callId = String(p.execution_id ?? p.call_id ?? ev.seq);
         const item: ExecPair = {
           kind: "exec",
           seq: ev.seq,
+          turnId: ev.turn_id,
+          at: ev.at,
           callId,
           tool: String(p.tool ?? p.language ?? "exec"),
           command: String(p.command ?? p.code ?? ""),
@@ -202,9 +273,13 @@ function buildTimelineItems(events: SessionEvent[], detailLevel: DetailLevel): T
           (exitCode !== null && exitCode !== 0)
             ? false
             : true;
+        // Always surface failed executions even if tools are hidden.
+        if (!cfg.showTools && ok) break;
         const finished: ExecPair = {
           kind: "exec",
           seq: ev.seq,
+          turnId: ev.turn_id,
+          at: ev.at,
           callId,
           tool: String(p.tool ?? p.language ?? "exec"),
           command: String(p.command ?? p.code ?? ""),
@@ -236,6 +311,7 @@ function buildTimelineItems(events: SessionEvent[], detailLevel: DetailLevel): T
         break;
       }
       case "workspace_changed": {
+        if (!cfg.showTools && !cfg.showInlineDiff) break;
         const filesRaw = Array.isArray(p.files) ? p.files : [];
         const files = filesRaw.map((f) => {
           if (typeof f === "string") return { path: f };
@@ -249,6 +325,7 @@ function buildTimelineItems(events: SessionEvent[], detailLevel: DetailLevel): T
         raw.push({
           kind: "workspace_changed",
           seq: ev.seq,
+          at: ev.at,
           files,
           diff: typeof p.diff === "string" ? p.diff : undefined,
         });
@@ -261,7 +338,7 @@ function buildTimelineItems(events: SessionEvent[], detailLevel: DetailLevel): T
         const header = `| ${cols.join(" | ")} |`;
         const sep = `| ${cols.map(() => "---").join(" | ")} |`;
         const body = rows.map((r) => `| ${r.map((c) => String(c ?? "")).join(" | ")} |`).join("\n");
-        raw.push({ kind: "ui_table", seq: ev.seq, title, markdown: `${header}\n${sep}\n${body}` });
+        raw.push({ kind: "ui_table", seq: ev.seq, at: ev.at, title, markdown: `${header}\n${sep}\n${body}` });
         break;
       }
       case "ui_panel": {
@@ -282,10 +359,10 @@ function buildTimelineItems(events: SessionEvent[], detailLevel: DetailLevel): T
         if (existingIdx >= 0) {
           const prev = raw[existingIdx];
           if (prev.kind === "ui_panel" && rev >= prev.panel.revision) {
-            raw[existingIdx] = { kind: "ui_panel", seq: ev.seq, panel };
+            raw[existingIdx] = { kind: "ui_panel", seq: ev.seq, at: ev.at, panel };
           }
         } else {
-          raw.push({ kind: "ui_panel", seq: ev.seq, panel });
+          raw.push({ kind: "ui_panel", seq: ev.seq, at: ev.at, panel });
         }
         break;
       }
@@ -293,6 +370,7 @@ function buildTimelineItems(events: SessionEvent[], detailLevel: DetailLevel): T
         raw.push({
           kind: "result_published",
           seq: ev.seq,
+          at: ev.at,
           title: String(p.title ?? "发布结果"),
           body: String(p.body ?? p.summary ?? ""),
           artifacts: Array.isArray(p.artifacts) ? p.artifacts.map(String) : [],
@@ -300,9 +378,11 @@ function buildTimelineItems(events: SessionEvent[], detailLevel: DetailLevel): T
         break;
       }
       case "agent_report": {
+        if (!cfg.showNotices) break;
         raw.push({
           kind: "notice",
           seq: ev.seq,
+          at: ev.at,
           tone: "info",
           label: "子代理报告",
           text: String(p.summary ?? p.text ?? JSON.stringify(p)),
@@ -311,11 +391,13 @@ function buildTimelineItems(events: SessionEvent[], detailLevel: DetailLevel): T
       }
       case "hook_output":
       case "session_notice": {
+        if (!cfg.showNotices) break;
         const text = String(p.text ?? p.message ?? p.output ?? "");
         if (text) {
           raw.push({
             kind: "notice",
             seq: ev.seq,
+            at: ev.at,
             tone: "info",
             label: ev.kind === "hook_output" ? "Hook 输出" : "通知",
             text,
@@ -327,6 +409,7 @@ function buildTimelineItems(events: SessionEvent[], detailLevel: DetailLevel): T
         raw.push({
           kind: "notice",
           seq: ev.seq,
+          at: ev.at,
           tone: "error",
           label: "回合失败",
           text: String(p.reason ?? p.error ?? p.message ?? "未知错误"),
@@ -334,9 +417,11 @@ function buildTimelineItems(events: SessionEvent[], detailLevel: DetailLevel): T
         break;
       }
       case "turn_cancelled": {
+        if (!cfg.showNotices) break;
         raw.push({
           kind: "notice",
           seq: ev.seq,
+          at: ev.at,
           tone: "warn",
           label: "回合已取消",
           text: String(p.reason ?? "已停止当前回合，已完成的工作已保留"),
@@ -348,42 +433,84 @@ function buildTimelineItems(events: SessionEvent[], detailLevel: DetailLevel): T
     }
   }
 
-  // In compact mode (detailLevel === 0), coalesce consecutive successful executions into one summary row (matching TUI).
-  if (detailLevel !== 0) return raw;
-
-  const compacted: TimelineItem[] = [];
-  for (const item of raw) {
-    if (item.kind === "exec" && item.ok && !item.running) {
-      const prev = compacted[compacted.length - 1];
-      if (prev && prev.kind === "exec_group") {
-        prev.items.push(item);
-      } else if (prev && prev.kind === "exec" && prev.ok && !prev.running) {
-        compacted[compacted.length - 1] = {
-          kind: "exec_group",
-          seq: prev.seq,
-          items: [prev, item],
-        };
+  // Coalesce consecutive successful executions when enabled.
+  const grouped: TimelineItem[] = [];
+  if (cfg.groupSuccessTools) {
+    for (const item of raw) {
+      if (item.kind === "exec" && item.ok && !item.running) {
+        const prev = grouped[grouped.length - 1];
+        if (prev && prev.kind === "exec_group") {
+          prev.items.push(item);
+        } else if (prev && prev.kind === "exec" && prev.ok && !prev.running) {
+          grouped[grouped.length - 1] = {
+            kind: "exec_group",
+            seq: prev.seq,
+            at: prev.at,
+            items: [prev, item],
+          };
+        } else {
+          grouped.push(item);
+        }
       } else {
-        compacted.push(item);
+        grouped.push(item);
       }
-    } else {
-      compacted.push(item);
     }
+  } else {
+    grouped.push(...raw);
   }
-  return compacted;
+
+  // Insert natural date separators when the calendar day changes.
+  const withDays: TimelineItem[] = [];
+  let lastDay: string | null = null;
+  const now = new Date();
+  for (const item of grouped) {
+    const at = "at" in item ? item.at : undefined;
+    const day = dateDayKey(at);
+    if (day && day !== lastDay) {
+      lastDay = day;
+      withDays.push({ kind: "day", key: day, label: formatDaySeparator(day, now) });
+    }
+    withDays.push(item);
+  }
+  return withDays;
 }
+
+const CopyBtn: React.FC<{ text: string; title: string; label?: string }> = ({
+  text,
+  title,
+  label,
+}) => {
+  const [copied, setCopied] = useState(false);
+  return (
+    <button
+      type="button"
+      onClick={async (e) => {
+        e.stopPropagation();
+        await navigator.clipboard.writeText(text);
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1400);
+      }}
+      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+      style={{ color: copied ? "var(--ok)" : "var(--text-muted)" }}
+      title={title}
+    >
+      {copied ? <Check size={12} /> : <Copy size={12} />}
+      {label && <span>{copied ? "已复制" : label}</span>}
+    </button>
+  );
+};
 
 const ExecCard: React.FC<{
   item: ExecPair;
   sessionId: string;
-  detailLevel: DetailLevel;
+  expandByDefault: boolean;
   expanded: boolean;
   onToggle: () => void;
-}> = ({ item, sessionId, detailLevel, expanded, onToggle }) => {
+}> = React.memo(({ item, sessionId, expandByDefault, expanded, onToggle }) => {
   const [fullOutput, setFullOutput] = useState<string | null>(null);
   const [loadingOutput, setLoadingOutput] = useState(false);
 
-  const showDetails = expanded || detailLevel >= 2 || (!item.ok && detailLevel >= 1);
+  const showDetails = expanded || expandByDefault || !item.ok;
   const firstLine = (item.command || "").split("\n")[0]?.slice(0, 140) || "(command)";
   const dur =
     item.durationMs !== undefined
@@ -410,37 +537,50 @@ const ExecCard: React.FC<{
 
   return (
     <div
-      className="my-1.5 rounded-md border-l-2 pl-3"
+      className="group my-1 rounded-md border-l-2 pl-3"
       style={{
         borderColor: item.running ? "var(--warn)" : item.ok ? "var(--ok)" : "var(--danger)",
       }}
     >
-      <button
-        type="button"
-        onClick={onToggle}
-        className="flex w-full items-center gap-2 rounded py-1 text-left text-xs hover:bg-[var(--bg-hover)]"
-      >
-        {showDetails ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-        {item.running ? (
-          <Loader2 size={13} className="animate-spin" style={{ color: "var(--warn)" }} />
-        ) : item.ok ? (
-          <CheckCircle2 size={13} style={{ color: "var(--ok)" }} />
-        ) : (
-          <AlertTriangle size={13} style={{ color: "var(--danger)" }} />
-        )}
-        <span className="mono shrink-0" style={{ color: "var(--text-secondary)" }}>
-          {item.tool}
-        </span>
-        <span className="mono truncate" style={{ color: "var(--text-primary)" }}>
-          {firstLine}
-        </span>
-        <span className="tabular ml-auto shrink-0" style={{ color: "var(--text-muted)" }}>
-          {!item.ok && item.exitCode !== null && item.exitCode !== undefined
-            ? `exit ${item.exitCode} `
-            : ""}
-          {dur}
-        </span>
-      </button>
+      <div className="flex items-center gap-1.5">
+        <button
+          type="button"
+          onClick={onToggle}
+          className="flex min-w-0 flex-1 items-center gap-2 rounded py-1 text-left text-xs hover:bg-[var(--bg-hover)]"
+        >
+          {showDetails ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+          {item.running ? (
+            <Loader2 size={13} className="animate-spin" style={{ color: "var(--warn)" }} />
+          ) : item.ok ? (
+            <CheckCircle2 size={13} style={{ color: "var(--ok)" }} />
+          ) : (
+            <AlertTriangle size={13} style={{ color: "var(--danger)" }} />
+          )}
+          <span className="mono shrink-0" style={{ color: "var(--text-secondary)" }}>
+            {item.tool}
+          </span>
+          <span className="mono truncate" style={{ color: "var(--text-primary)" }}>
+            {firstLine}
+          </span>
+          <span
+            className="tabular ml-auto shrink-0"
+            style={{ color: "var(--text-muted)" }}
+            title={formatFullDateTime(item.at)}
+          >
+            {!item.ok && item.exitCode !== null && item.exitCode !== undefined
+              ? `exit ${item.exitCode} `
+              : ""}
+            {dur}
+            {item.at ? ` · ${formatShortTime(item.at)}` : ""}
+          </span>
+        </button>
+        <div className="flex shrink-0 items-center opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+          {item.command && <CopyBtn text={item.command} title="复制命令" />}
+          {(fullOutput ?? item.output) && (
+            <CopyBtn text={fullOutput ?? item.output ?? ""} title="复制输出" label="输出" />
+          )}
+        </div>
+      </div>
 
       {showDetails && (
         <div
@@ -465,7 +605,7 @@ const ExecCard: React.FC<{
               </pre>
             </div>
           )}
-          {(item.truncated || item.outputId) && !fullOutput && (
+          {(item.truncated || (item.outputId && !item.output && !item.error)) && !fullOutput && (
             <button
               type="button"
               disabled={loadingOutput}
@@ -480,7 +620,503 @@ const ExecCard: React.FC<{
       )}
     </div>
   );
-};
+});
+ExecCard.displayName = "ExecCard";
+
+interface TimelineRowProps {
+  item: TimelineItem;
+  sessionId: string;
+  workspace: string;
+  detailConfig: TimelineDetailConfig;
+  expandedCalls: Record<string, boolean>;
+  expandedGroups: Record<number, boolean>;
+  isHighlighted: boolean;
+  onToggleCall: (key: string) => void;
+  onToggleGroup: (seq: number) => void;
+  onOpenLightbox: (url: string) => void;
+  onOpenFile: (relPath: string) => void;
+  onOpenDiff: () => void;
+  onOpenJobs: () => void;
+  onTriggerPanel: (panel: UiPanelInfo, actionName: string, label: string) => void;
+  onForkAt: (turnId: string, boundary: "before" | "after") => void;
+  onReuseUserText: (text: string) => void;
+  onPinSeq: (seq: number) => void;
+  onFoldSeq: (seq: number) => void;
+  onAskBtwAbout: (snippet: string) => void;
+}
+
+const TimelineRow: React.FC<TimelineRowProps> = React.memo(
+  ({
+    item,
+    sessionId,
+    workspace,
+    detailConfig,
+    expandedCalls,
+    expandedGroups,
+    isHighlighted,
+    onToggleCall,
+    onToggleGroup,
+    onOpenLightbox,
+    onOpenFile,
+    onOpenDiff,
+    onOpenJobs,
+    onTriggerPanel,
+    onForkAt,
+    onReuseUserText,
+    onPinSeq,
+    onFoldSeq,
+    onAskBtwAbout,
+  }) => {
+    const ringStyle = isHighlighted
+      ? { boxShadow: "0 0 0 2px var(--accent)", borderRadius: "6px" }
+      : undefined;
+
+    if (item.kind === "day") {
+      return (
+        <div className="my-3 flex items-center gap-3 text-[11px]" style={{ color: "var(--text-muted)" }}>
+          <div className="h-px flex-1" style={{ background: "var(--border-subtle)" }} />
+          <span className="shrink-0 font-medium">{item.label}</span>
+          <div className="h-px flex-1" style={{ background: "var(--border-subtle)" }} />
+        </div>
+      );
+    }
+
+    if (item.kind === "user") {
+      const shortTime = formatShortTime(item.at);
+      const fullTime = formatFullDateTime(item.at);
+      return (
+        <div
+          id={`seq-${sessionId}-${item.seq}`}
+          style={{ ...ringStyle, borderColor: "var(--user-bar)" }}
+          className="group rounded-md border-l-2 bg-[var(--bg-surface)] px-3.5 py-2.5"
+        >
+          <div className="mb-1 flex items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2">
+              <span className="font-semibold" style={{ color: "var(--user-bar)" }}>
+                你{item.origin ? ` · ${item.origin}` : ""}
+              </span>
+              {shortTime && (
+                <time
+                  dateTime={item.at}
+                  title={fullTime}
+                  className="tabular text-[11px]"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  {shortTime}
+                </time>
+              )}
+            </div>
+            <div className="flex items-center gap-0.5">
+              <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+                <CopyBtn text={item.text} title="复制提问" />
+                <button
+                  type="button"
+                  onClick={() => onReuseUserText(item.text)}
+                  className="rounded p-1 hover:bg-[var(--bg-hover)]"
+                  style={{ color: "var(--text-muted)" }}
+                  title="载入输入框重新编辑发送"
+                >
+                  <Pencil size={12} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onPinSeq(item.seq)}
+                  className="rounded p-1 hover:bg-[var(--bg-hover)]"
+                  style={{ color: "var(--text-muted)" }}
+                  title="置顶消息 (/pin)"
+                >
+                  <Pin size={12} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onFoldSeq(item.seq)}
+                  className="rounded p-1 hover:bg-[var(--bg-hover)]"
+                  style={{ color: "var(--text-muted)" }}
+                  title="折叠至此消息 (/fold)"
+                >
+                  <FoldVertical size={12} />
+                </button>
+                {item.turnId && (
+                  <button
+                    type="button"
+                    onClick={() => onForkAt(item.turnId, "before")}
+                    className="rounded p-1 hover:bg-[var(--bg-hover)]"
+                    style={{ color: "var(--text-muted)" }}
+                    title="从此回合之前分叉新会话"
+                  >
+                    <GitFork size={12} />
+                  </button>
+                )}
+              </div>
+              <span className="mono tabular ml-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                #{item.seq}
+              </span>
+            </div>
+          </div>
+          <div className="whitespace-pre-wrap break-words text-sm">{item.text}</div>
+          {item.images.length > 0 && (
+            <div className="mt-2 flex flex-wrap gap-2">
+              {item.images.map((img, i) => {
+                const url = blobImageUrl(sessionId, img.sha256);
+                return (
+                  <button
+                    key={`${img.sha256}-${i}`}
+                    type="button"
+                    onClick={() => onOpenLightbox(url)}
+                    className="overflow-hidden rounded border hover:opacity-90"
+                    style={{ borderColor: "var(--border-default)" }}
+                  >
+                    <img
+                      src={url}
+                      alt={img.name || `image #${i + 1}`}
+                      className="h-24 w-auto object-cover"
+                      loading="lazy"
+                    />
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    if (item.kind === "assistant") {
+      const showReasoning = Boolean(item.reasoning) && detailConfig.showThinking;
+      const shortTime = formatShortTime(item.at);
+      const fullTime = formatFullDateTime(item.at);
+      return (
+        <div
+          id={`seq-${sessionId}-${item.seq}`}
+          style={{ ...ringStyle, borderColor: "var(--assistant-bar)" }}
+          className="group border-l-2 py-1 pl-3.5"
+        >
+          <div className="mb-1 flex items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2">
+              <span className="font-semibold" style={{ color: "var(--assistant-bar)" }}>
+                Praxis
+              </span>
+              {shortTime && (
+                <time
+                  dateTime={item.at}
+                  title={fullTime}
+                  className="tabular text-[11px]"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  {shortTime}
+                </time>
+              )}
+            </div>
+            <div className="flex items-center gap-0.5">
+              <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+                {item.text && <CopyBtn text={item.text} title="复制 Markdown 回复" label="复制" />}
+                {item.turnId && (
+                  <button
+                    type="button"
+                    onClick={() => onForkAt(item.turnId, "after")}
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                    style={{ color: "var(--text-muted)" }}
+                    title="从此处之后分叉新会话"
+                  >
+                    <GitFork size={12} />
+                    <span>分叉</span>
+                  </button>
+                )}
+                {item.text && (
+                  <button
+                    type="button"
+                    onClick={() => onAskBtwAbout(item.text.slice(0, 240))}
+                    className="rounded p-1 hover:bg-[var(--bg-hover)]"
+                    style={{ color: "var(--text-muted)" }}
+                    title="在 BTW 旁路中针对此答复追问"
+                  >
+                    <MessageSquarePlus size={12} />
+                  </button>
+                )}
+              </div>
+              <span className="mono tabular ml-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                #{item.seq}
+              </span>
+            </div>
+          </div>
+          {showReasoning && (
+            <details
+              open={detailConfig.expandThinking}
+              className="mb-2 rounded border px-2.5 py-1.5 text-xs"
+              style={{
+                borderColor: "var(--border-subtle)",
+                background: "var(--bg-surface)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              <summary className="cursor-pointer select-none">
+                思考 · {item.reasoning!.length} 字
+              </summary>
+              <div className="mt-1.5 whitespace-pre-wrap leading-relaxed">{item.reasoning}</div>
+            </details>
+          )}
+          {item.text && (
+            <RichMarkdown
+              content={item.text}
+              workspace={workspace}
+              onOpenWorkspaceLink={onOpenFile}
+            />
+          )}
+        </div>
+      );
+    }
+
+    if (item.kind === "exec") {
+      const key = `${item.seq}:${item.callId}`;
+      return (
+        <div id={`seq-${sessionId}-${item.seq}`} style={ringStyle}>
+          <ExecCard
+            item={item}
+            sessionId={sessionId}
+            expandByDefault={detailConfig.expandToolDetails}
+            expanded={Boolean(expandedCalls[key])}
+            onToggle={() => onToggleCall(key)}
+          />
+        </div>
+      );
+    }
+
+    if (item.kind === "exec_group") {
+      const isOpen = Boolean(expandedGroups[item.seq]);
+      const totalMs = item.items.reduce((acc, x) => acc + (x.durationMs ?? 0), 0);
+      const last = item.items[item.items.length - 1];
+      return (
+        <div id={`seq-${sessionId}-${item.seq}`} style={ringStyle} className="my-1">
+          <button
+            type="button"
+            onClick={() => onToggleGroup(item.seq)}
+            className="flex w-full items-center gap-2 rounded-md border px-2.5 py-1.5 text-xs hover:bg-[var(--bg-hover)]"
+            style={{
+              borderColor: "var(--border-subtle)",
+              background: "var(--bg-surface)",
+              color: "var(--text-secondary)",
+            }}
+          >
+            {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+            <Terminal size={13} style={{ color: "var(--ok)" }} />
+            <span className="tabular font-medium" style={{ color: "var(--text-primary)" }}>
+              {item.items.length} 次调用
+            </span>
+            <span className="mono truncate">最近 {last.tool}</span>
+            <span
+              className="tabular ml-auto"
+              style={{ color: "var(--text-muted)" }}
+              title={formatFullDateTime(item.at)}
+            >
+              {totalMs >= 1000 ? `${(totalMs / 1000).toFixed(1)}s` : `${totalMs}ms`}
+              {item.at ? ` · ${formatShortTime(item.at)}` : ""}
+            </span>
+          </button>
+          {isOpen && (
+            <div className="mt-1 pl-2">
+              {item.items.map((sub) => {
+                const key = `${sub.seq}:${sub.callId}`;
+                return (
+                  <ExecCard
+                    key={key}
+                    item={sub}
+                    sessionId={sessionId}
+                    expandByDefault={detailConfig.expandToolDetails}
+                    expanded={Boolean(expandedCalls[key])}
+                    onToggle={() => onToggleCall(key)}
+                  />
+                );
+              })}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    if (item.kind === "workspace_changed") {
+      const added = item.files.reduce((a, f) => a + (f.added ?? 0), 0);
+      const removed = item.files.reduce((a, f) => a + (f.removed ?? 0), 0);
+      return (
+        <div
+          id={`seq-${sessionId}-${item.seq}`}
+          className="rounded-md border px-3 py-2 text-xs"
+          style={{
+            borderColor: "var(--border-default)",
+            background: "var(--bg-surface)",
+          }}
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <FileDiff size={14} style={{ color: "var(--accent)" }} />
+            <span className="font-medium">改动 {item.files.length} 个文件</span>
+            {(added > 0 || removed > 0) && (
+              <span className="mono tabular">
+                <span style={{ color: "var(--ok)" }}>+{added}</span>{" "}
+                <span style={{ color: "var(--danger)" }}>-{removed}</span>
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={onOpenDiff}
+              className="ml-auto rounded px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
+              style={{ color: "var(--accent)" }}
+            >
+              查看 Diff
+            </button>
+          </div>
+          {item.files.length > 0 && (
+            <div className="mt-1.5 flex flex-wrap gap-1.5">
+              {item.files.slice(0, 12).map((f) => (
+                <button
+                  key={f.path}
+                  type="button"
+                  onClick={() => onOpenFile(f.path)}
+                  className="mono rounded border px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                  style={{
+                    borderColor: "var(--border-subtle)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  {f.path}
+                </button>
+              ))}
+            </div>
+          )}
+          {item.diff && detailConfig.showInlineDiff && (
+            <div className="mt-2">
+              <DiffViewer diff={item.diff} maxHeight="280px" />
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    if (item.kind === "ui_table") {
+      return (
+        <div
+          className="rounded-md border p-3"
+          style={{
+            borderColor: "var(--border-default)",
+            background: "var(--bg-surface)",
+          }}
+        >
+          <div className="mb-1.5 text-xs font-semibold">{item.title}</div>
+          <RichMarkdown content={item.markdown} workspace={workspace} />
+        </div>
+      );
+    }
+
+    if (item.kind === "ui_panel") {
+      const p = item.panel;
+      return (
+        <div
+          className="rounded-md border p-3"
+          style={{
+            borderColor: "var(--accent-border)",
+            background: "var(--bg-surface)",
+          }}
+        >
+          <div className="mb-1.5 flex items-center justify-between text-xs">
+            <span className="font-semibold">{p.title || "面板"}</span>
+            <span className="mono tabular" style={{ color: "var(--text-muted)" }}>
+              r{p.revision}
+            </span>
+          </div>
+          <RichMarkdown content={p.body} workspace={workspace} />
+          {p.actions && p.actions.length > 0 && (
+            <div className="mt-2.5 flex flex-wrap gap-1.5">
+              {p.actions.map((act) => (
+                <button
+                  key={act.name}
+                  type="button"
+                  onClick={() => onTriggerPanel(p, act.name, act.label)}
+                  className="rounded-md border px-2.5 py-1 text-xs font-medium hover:bg-[var(--bg-hover)]"
+                  style={{
+                    borderColor:
+                      act.kind === "primary"
+                        ? "var(--accent)"
+                        : act.kind === "danger"
+                          ? "var(--danger)"
+                          : "var(--border-default)",
+                    color:
+                      act.kind === "primary"
+                        ? "var(--accent)"
+                        : act.kind === "danger"
+                          ? "var(--danger)"
+                          : "var(--text-primary)",
+                  }}
+                >
+                  {act.label}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    if (item.kind === "result_published") {
+      return (
+        <div
+          className="rounded-md border p-3"
+          style={{
+            borderColor: "var(--ok)",
+            background: "var(--ok-soft)",
+          }}
+        >
+          <div
+            className="mb-1 flex items-center gap-1.5 text-xs font-semibold"
+            style={{ color: "var(--ok)" }}
+          >
+            <Sparkles size={13} />
+            <span>{item.title}</span>
+          </div>
+          <RichMarkdown content={item.body} workspace={workspace} />
+          {item.artifacts.length > 0 && (
+            <div className="mt-2 flex flex-wrap gap-1.5 text-xs">
+              {item.artifacts.map((a) => (
+                <button
+                  key={a}
+                  type="button"
+                  onClick={onOpenJobs}
+                  className="mono rounded border px-1.5 py-0.5"
+                  style={{ borderColor: "var(--border-default)" }}
+                >
+                  artifact:{a.slice(0, 8)}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    const toneColor =
+      item.tone === "error"
+        ? "var(--danger)"
+        : item.tone === "warn"
+          ? "var(--warn)"
+          : "var(--text-secondary)";
+    return (
+      <div
+        id={`seq-${sessionId}-${item.seq}`}
+        style={{
+          ...ringStyle,
+          borderColor: item.tone === "error" ? "var(--danger)" : "var(--border-subtle)",
+          background: item.tone === "error" ? "var(--danger-soft)" : "var(--bg-surface)",
+        }}
+        className="rounded-md border px-3 py-2 text-xs"
+      >
+        <span className="mr-2 font-semibold" style={{ color: toneColor }}>
+          {item.label}
+        </span>
+        <span className="whitespace-pre-wrap break-words" style={{ color: "var(--text-primary)" }}>
+          {item.text}
+        </span>
+      </div>
+    );
+  },
+);
+TimelineRow.displayName = "TimelineRow";
 
 export interface TimelineProps {
   sessionId: string;
@@ -497,13 +1133,17 @@ export const Timeline: React.FC<TimelineProps> = ({
   onLoadOlder,
   onReloadLatest,
 }) => {
-  const detailLevel = useAppStore((s) => s.detailLevel);
+  const detailConfig = useAppStore((s) => s.detailConfig);
   const toggleCallExpanded = useAppStore((s) => s.toggleCallExpanded);
   const openWorkspaceFile = useAppStore((s) => s.openWorkspaceFile);
   const openRightTab = useAppStore((s) => s.openRightTab);
   const clearUnreadNew = useAppStore((s) => s.clearUnreadNew);
   const bumpUnreadNew = useAppStore((s) => s.bumpUnreadNew);
   const setHighlightSeq = useAppStore((s) => s.setHighlightSeq);
+  const selectSession = useAppStore((s) => s.selectSession);
+  const setDraftText = useAppStore((s) => s.setDraftText);
+  const setBtwOpen = useAppStore((s) => s.setBtwOpen);
+  const setBtwDraft = useAppStore((s) => s.setBtwDraft);
   const pushToast = useAppStore((s) => s.pushToast);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -512,13 +1152,31 @@ export const Timeline: React.FC<TimelineProps> = ({
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const [expandedGroups, setExpandedGroups] = useState<Record<number, boolean>>({});
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [showNavTools, setShowNavTools] = useState(false);
 
   const items = useMemo(
-    () => buildTimelineItems(live.events, detailLevel),
-    [live.events, detailLevel],
+    () => buildTimelineItems(live.events, detailConfig),
+    [live.events, detailConfig],
   );
 
-  // Tick retry countdown once per second while retrying.
+  // Defer rapid streaming Markdown updates so input typing stays instant.
+  const deferredStreamText = useDeferredValue(live.streamText);
+  const deferredStreamReasoning = useDeferredValue(live.streamReasoning);
+
+  const virtualizer = useVirtualizer({
+    count: items.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: (index) => {
+      const it = items[index];
+      if (!it) return 80;
+      if (it.kind === "day") return 34;
+      if (it.kind === "exec" || it.kind === "exec_group") return 44;
+      if (it.kind === "assistant") return 140;
+      return 92;
+    },
+    overscan: 8,
+  });
+
   const retryAt = live.progress?.retry?.retry_at ?? null;
   useEffect(() => {
     if (!retryAt) return;
@@ -526,7 +1184,6 @@ export const Timeline: React.FC<TimelineProps> = ({
     return () => clearInterval(t);
   }, [retryAt]);
 
-  // Auto-follow bottom when pinned; track unread count when user scrolled up.
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
@@ -536,18 +1193,17 @@ export const Timeline: React.FC<TimelineProps> = ({
       bumpUnreadNew(sessionId);
     }
     prevCountRef.current = items.length;
-  }, [items.length, live.streamText, live.streamReasoning, sessionId, bumpUnreadNew]);
+  }, [items.length, deferredStreamText, deferredStreamReasoning, sessionId, bumpUnreadNew]);
 
-  // Scroll to highlighted seq after search jump.
   useEffect(() => {
     if (!live.highlightSeq) return;
-    const el = document.getElementById(`seq-${sessionId}-${live.highlightSeq}`);
-    if (el) {
-      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    const idx = items.findIndex((it) => "seq" in it && it.seq === live.highlightSeq);
+    if (idx >= 0) {
+      virtualizer.scrollToIndex(idx, { align: "center" });
       const timer = setTimeout(() => setHighlightSeq(sessionId, null), 3000);
       return () => clearTimeout(timer);
     }
-  }, [live.highlightSeq, live.events.length, sessionId, setHighlightSeq]);
+  }, [live.highlightSeq, items, sessionId, setHighlightSeq, virtualizer]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -555,6 +1211,7 @@ export const Timeline: React.FC<TimelineProps> = ({
     const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     const atBottom = distFromBottom < 48;
     pinnedToBottomRef.current = atBottom;
+    setShowNavTools(el.scrollHeight > el.clientHeight + 240);
     if (atBottom && live.unreadNewWhileScrolled > 0) {
       clearUnreadNew(sessionId);
     }
@@ -568,28 +1225,148 @@ export const Timeline: React.FC<TimelineProps> = ({
     clearUnreadNew(sessionId);
   };
 
-  const triggerPanelAction = async (panel: UiPanelInfo, actionName: string, label: string) => {
-    try {
-      const msg = `[panel:${panel.id} action:${actionName}] ${label}`;
-      if (live.busy) {
-        await rpc.call("inbox/queue", {
-          session_id: sessionId,
-          text: msg,
-          client_msg_id: newClientMsgId(),
-        });
-      } else {
-        await rpc.call("turn/start", {
-          workspace,
-          session_id: sessionId,
-          turn: { message: msg },
-          client_msg_id: newClientMsgId(),
-        });
-      }
-      pushToast("ok", `已触发面板动作「${label}」`);
-    } catch (err) {
-      pushToast("error", err instanceof Error ? err.message : String(err));
+  const scrollToTop = () => {
+    pinnedToBottomRef.current = false;
+    if (items.length > 0) {
+      virtualizer.scrollToIndex(0, { align: "start" });
     }
   };
+
+  const jumpAssistant = (dir: -1 | 1) => {
+    const assistantIndices = items
+      .map((it, idx) => (it.kind === "assistant" ? idx : -1))
+      .filter((i) => i >= 0);
+    if (assistantIndices.length === 0) return;
+    const vItems = virtualizer.getVirtualItems();
+    const midIdx = vItems.length > 0 ? vItems[Math.floor(vItems.length / 2)].index : 0;
+    let target = assistantIndices[0];
+    if (dir < 0) {
+      const prev = assistantIndices.filter((i) => i < midIdx);
+      target = prev.length > 0 ? prev[prev.length - 1] : assistantIndices[0];
+    } else {
+      const next = assistantIndices.filter((i) => i > midIdx);
+      target = next.length > 0 ? next[0] : assistantIndices[assistantIndices.length - 1];
+    }
+    pinnedToBottomRef.current = false;
+    virtualizer.scrollToIndex(target, { align: "start" });
+  };
+
+  const handleToggleCall = useCallback(
+    (key: string) => toggleCallExpanded(sessionId, key),
+    [sessionId, toggleCallExpanded],
+  );
+  const handleToggleGroup = useCallback(
+    (seq: number) => setExpandedGroups((m) => ({ ...m, [seq]: !m[seq] })),
+    [],
+  );
+  const handleOpenFile = useCallback(
+    (rel: string) => openWorkspaceFile({ workspace, path: rel, mode: "preview" }),
+    [workspace, openWorkspaceFile],
+  );
+  const handleOpenDiff = useCallback(() => openRightTab("diff"), [openRightTab]);
+  const handleOpenJobs = useCallback(() => openRightTab("jobs"), [openRightTab]);
+
+  const handleTriggerPanel = useCallback(
+    async (panel: UiPanelInfo, actionName: string, label: string) => {
+      try {
+        const msg = `[panel:${panel.id} action:${actionName}] ${label}`;
+        if (live.busy) {
+          await rpc.call("inbox/queue", {
+            session_id: sessionId,
+            text: msg,
+            client_msg_id: newClientMsgId(),
+          });
+        } else {
+          await rpc.call("turn/start", {
+            workspace,
+            session_id: sessionId,
+            turn: { message: msg },
+            client_msg_id: newClientMsgId(),
+          });
+        }
+        pushToast("ok", `已触发面板动作「${label}」`);
+      } catch (err) {
+        pushToast("error", err instanceof Error ? err.message : String(err));
+      }
+    },
+    [live.busy, sessionId, workspace, pushToast],
+  );
+
+  const handleForkAt = useCallback(
+    async (turnId: string, boundary: "before" | "after") => {
+      try {
+        const res = await rpc.call("session/fork", {
+          session_id: sessionId,
+          workspace,
+          turn_id: turnId,
+          boundary,
+        });
+        selectSession(res.session_id);
+        if (boundary === "before" && res.draft?.content) {
+          setDraftText(res.session_id, res.draft.content);
+        }
+        pushToast(
+          "ok",
+          boundary === "before"
+            ? "已从该提问之前分叉新会话（原草稿已恢复）"
+            : "已从该回复之后分叉新会话",
+        );
+      } catch (err) {
+        pushToast("error", err instanceof Error ? err.message : String(err));
+      }
+    },
+    [sessionId, workspace, selectSession, setDraftText, pushToast],
+  );
+
+  const handleReuseUserText = useCallback(
+    (text: string) => {
+      setDraftText(sessionId, text);
+      pushToast("info", "已将提问内容载入输入框");
+    },
+    [sessionId, setDraftText, pushToast],
+  );
+
+  const handlePinSeq = useCallback(
+    async (seq: number) => {
+      try {
+        const res = await rpc.call("control/apply", {
+          session_id: sessionId,
+          workspace,
+          control: { pin: seq },
+        });
+        pushToast("ok", res.report || `已置顶 #${seq}`);
+      } catch (err) {
+        pushToast("error", err instanceof Error ? err.message : String(err));
+      }
+    },
+    [sessionId, workspace, pushToast],
+  );
+
+  const handleFoldSeq = useCallback(
+    async (seq: number) => {
+      try {
+        const res = await rpc.call("control/apply", {
+          session_id: sessionId,
+          workspace,
+          control: { fold: { through: seq } },
+        });
+        pushToast("ok", res.report || `已折叠至 #${seq}`);
+      } catch (err) {
+        pushToast("error", err instanceof Error ? err.message : String(err));
+      }
+    },
+    [sessionId, workspace, pushToast],
+  );
+
+  const handleAskBtwAbout = useCallback(
+    (snippet: string) => {
+      setBtwOpen(sessionId, true);
+      setBtwDraft(sessionId, `关于刚才这段内容，能否进一步解释：\n> ${snippet}\n\n`);
+    },
+    [sessionId, setBtwOpen, setBtwDraft],
+  );
+
+  const virtualRows = virtualizer.getVirtualItems();
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
@@ -598,9 +1375,9 @@ export const Timeline: React.FC<TimelineProps> = ({
         onScroll={handleScroll}
         className="flex-1 overflow-y-auto px-4 py-4 sm:px-6"
       >
-        <div className="mx-auto max-w-4xl space-y-3">
+        <div className="mx-auto max-w-4xl">
           {live.hasMore && (
-            <div className="flex justify-center pb-2">
+            <div className="flex justify-center pb-3">
               <button
                 type="button"
                 disabled={live.loadingMore}
@@ -639,367 +1416,64 @@ export const Timeline: React.FC<TimelineProps> = ({
                 <code className="mono">!py</code> 直接执行解释器。
               </p>
             </div>
-          ) : null}
-
-          {items.map((item) => {
-            const isHighlighted = live.highlightSeq === item.seq;
-            const ringStyle = isHighlighted
-              ? { boxShadow: "0 0 0 2px var(--accent)", borderRadius: "6px" }
-              : undefined;
-
-            if (item.kind === "user") {
-              return (
-                <div
-                  key={`u-${item.seq}`}
-                  id={`seq-${sessionId}-${item.seq}`}
-                  style={{ ...ringStyle, borderColor: "var(--user-bar)" }}
-                  className="rounded-md border-l-2 bg-[var(--bg-surface)] px-3.5 py-2.5"
-                >
-                  <div className="mb-1 flex items-center justify-between text-xs">
-                    <span className="font-semibold" style={{ color: "var(--user-bar)" }}>
-                      你{item.origin ? ` · ${item.origin}` : ""}
-                    </span>
-                    <span className="mono tabular" style={{ color: "var(--text-muted)" }}>
-                      #{item.seq}
-                    </span>
-                  </div>
-                  <div className="whitespace-pre-wrap break-words text-sm">{item.text}</div>
-                  {item.images.length > 0 && (
-                    <div className="mt-2 flex flex-wrap gap-2">
-                      {item.images.map((img, i) => {
-                        const url = blobImageUrl(sessionId, img.sha256);
-                        return (
-                          <button
-                            key={`${img.sha256}-${i}`}
-                            type="button"
-                            onClick={() => setLightboxUrl(url)}
-                            className="overflow-hidden rounded border hover:opacity-90"
-                            style={{ borderColor: "var(--border-default)" }}
-                          >
-                            <img
-                              src={url}
-                              alt={img.name || `image #${i + 1}`}
-                              className="h-24 w-auto object-cover"
-                              loading="lazy"
-                            />
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              );
-            }
-
-            if (item.kind === "assistant") {
-              const showReasoning = Boolean(item.reasoning) && detailLevel >= 1;
-              return (
-                <div
-                  key={`a-${item.seq}`}
-                  id={`seq-${sessionId}-${item.seq}`}
-                  style={{ ...ringStyle, borderColor: "var(--assistant-bar)" }}
-                  className="border-l-2 pl-3.5 py-1"
-                >
-                  <div className="mb-1 flex items-center justify-between text-xs">
-                    <span className="font-semibold" style={{ color: "var(--assistant-bar)" }}>
-                      Praxis
-                    </span>
-                    <span className="mono tabular" style={{ color: "var(--text-muted)" }}>
-                      #{item.seq}
-                    </span>
-                  </div>
-                  {showReasoning && (
-                    <details
-                      open={detailLevel >= 2}
-                      className="mb-2 rounded border px-2.5 py-1.5 text-xs"
-                      style={{
-                        borderColor: "var(--border-subtle)",
-                        background: "var(--bg-surface)",
-                        color: "var(--text-secondary)",
-                      }}
-                    >
-                      <summary className="cursor-pointer select-none">
-                        思考 · {item.reasoning!.length} 字
-                      </summary>
-                      <div className="mt-1.5 whitespace-pre-wrap leading-relaxed">
-                        {item.reasoning}
-                      </div>
-                    </details>
-                  )}
-                  {item.text && (
-                    <RichMarkdown
-                      content={item.text}
-                      workspace={workspace}
-                      onOpenWorkspaceLink={(rel) =>
-                        openWorkspaceFile({ workspace, path: rel, mode: "preview" })
-                      }
-                    />
-                  )}
-                </div>
-              );
-            }
-
-            if (item.kind === "exec") {
-              const key = `${item.seq}:${item.callId}`;
-              return (
-                <div key={`e-${key}`} id={`seq-${sessionId}-${item.seq}`} style={ringStyle}>
-                  <ExecCard
-                    item={item}
-                    sessionId={sessionId}
-                    detailLevel={detailLevel}
-                    expanded={Boolean(live.expandedCalls[key])}
-                    onToggle={() => toggleCallExpanded(sessionId, key)}
-                  />
-                </div>
-              );
-            }
-
-            if (item.kind === "exec_group") {
-              const isOpen = Boolean(expandedGroups[item.seq]);
-              const totalMs = item.items.reduce((acc, x) => acc + (x.durationMs ?? 0), 0);
-              const last = item.items[item.items.length - 1];
-              return (
-                <div
-                  key={`eg-${item.seq}`}
-                  id={`seq-${sessionId}-${item.seq}`}
-                  style={ringStyle}
-                  className="my-1"
-                >
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setExpandedGroups((m) => ({ ...m, [item.seq]: !isOpen }))
-                    }
-                    className="flex w-full items-center gap-2 rounded-md border px-2.5 py-1.5 text-xs hover:bg-[var(--bg-hover)]"
+          ) : (
+            <div
+              style={{
+                height: `${virtualizer.getTotalSize()}px`,
+                width: "100%",
+                position: "relative",
+              }}
+            >
+              {virtualRows.map((vRow) => {
+                const item = items[vRow.index];
+                const isHighlighted = Boolean(
+                  live.highlightSeq && "seq" in item && item.seq === live.highlightSeq,
+                );
+                return (
+                  <div
+                    key={vRow.key}
+                    data-index={vRow.index}
+                    ref={virtualizer.measureElement}
                     style={{
-                      borderColor: "var(--border-subtle)",
-                      background: "var(--bg-surface)",
-                      color: "var(--text-secondary)",
+                      position: "absolute",
+                      top: 0,
+                      left: 0,
+                      width: "100%",
+                      transform: `translateY(${vRow.start}px)`,
+                      paddingBottom: "10px",
                     }}
                   >
-                    {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                    <Terminal size={13} style={{ color: "var(--ok)" }} />
-                    <span className="tabular font-medium" style={{ color: "var(--text-primary)" }}>
-                      {item.items.length} 次调用
-                    </span>
-                    <span className="mono truncate">最近 {last.tool}</span>
-                    <span className="tabular ml-auto" style={{ color: "var(--text-muted)" }}>
-                      {totalMs >= 1000 ? `${(totalMs / 1000).toFixed(1)}s` : `${totalMs}ms`}
-                    </span>
-                  </button>
-                  {isOpen && (
-                    <div className="mt-1 pl-2">
-                      {item.items.map((sub) => {
-                        const key = `${sub.seq}:${sub.callId}`;
-                        return (
-                          <ExecCard
-                            key={key}
-                            item={sub}
-                            sessionId={sessionId}
-                            detailLevel={detailLevel}
-                            expanded={Boolean(live.expandedCalls[key])}
-                            onToggle={() => toggleCallExpanded(sessionId, key)}
-                          />
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              );
-            }
-
-            if (item.kind === "workspace_changed") {
-              const added = item.files.reduce((a, f) => a + (f.added ?? 0), 0);
-              const removed = item.files.reduce((a, f) => a + (f.removed ?? 0), 0);
-              return (
-                <div
-                  key={`wc-${item.seq}`}
-                  id={`seq-${sessionId}-${item.seq}`}
-                  className="rounded-md border px-3 py-2 text-xs"
-                  style={{
-                    borderColor: "var(--border-default)",
-                    background: "var(--bg-surface)",
-                  }}
-                >
-                  <div className="flex flex-wrap items-center gap-2">
-                    <FileDiff size={14} style={{ color: "var(--accent)" }} />
-                    <span className="font-medium">改动 {item.files.length} 个文件</span>
-                    {(added > 0 || removed > 0) && (
-                      <span className="mono tabular">
-                        <span style={{ color: "var(--ok)" }}>+{added}</span>{" "}
-                        <span style={{ color: "var(--danger)" }}>-{removed}</span>
-                      </span>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => openRightTab("diff")}
-                      className="ml-auto rounded px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
-                      style={{ color: "var(--accent)" }}
-                    >
-                      查看 Diff
-                    </button>
+                    <TimelineRow
+                      item={item}
+                      sessionId={sessionId}
+                      workspace={workspace}
+                      detailConfig={detailConfig}
+                      expandedCalls={live.expandedCalls}
+                      expandedGroups={expandedGroups}
+                      isHighlighted={isHighlighted}
+                      onToggleCall={handleToggleCall}
+                      onToggleGroup={handleToggleGroup}
+                      onOpenLightbox={setLightboxUrl}
+                      onOpenFile={handleOpenFile}
+                      onOpenDiff={handleOpenDiff}
+                      onOpenJobs={handleOpenJobs}
+                      onTriggerPanel={handleTriggerPanel}
+                      onForkAt={handleForkAt}
+                      onReuseUserText={handleReuseUserText}
+                      onPinSeq={handlePinSeq}
+                      onFoldSeq={handleFoldSeq}
+                      onAskBtwAbout={handleAskBtwAbout}
+                    />
                   </div>
-                  {item.files.length > 0 && (
-                    <div className="mt-1.5 flex flex-wrap gap-1.5">
-                      {item.files.slice(0, 12).map((f) => (
-                        <button
-                          key={f.path}
-                          type="button"
-                          onClick={() =>
-                            openWorkspaceFile({ workspace, path: f.path, mode: "preview" })
-                          }
-                          className="mono rounded border px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
-                          style={{
-                            borderColor: "var(--border-subtle)",
-                            color: "var(--text-secondary)",
-                          }}
-                        >
-                          {f.path}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                  {item.diff && detailLevel >= 2 && (
-                    <div className="mt-2">
-                      <DiffViewer diff={item.diff} maxHeight="280px" />
-                    </div>
-                  )}
-                </div>
-              );
-            }
+                );
+              })}
+            </div>
+          )}
 
-            if (item.kind === "ui_table") {
-              return (
-                <div
-                  key={`ut-${item.seq}`}
-                  className="rounded-md border p-3"
-                  style={{
-                    borderColor: "var(--border-default)",
-                    background: "var(--bg-surface)",
-                  }}
-                >
-                  <div className="mb-1.5 text-xs font-semibold">{item.title}</div>
-                  <RichMarkdown content={item.markdown} workspace={workspace} />
-                </div>
-              );
-            }
-
-            if (item.kind === "ui_panel") {
-              const p = item.panel;
-              return (
-                <div
-                  key={`up-${p.id}`}
-                  className="rounded-md border p-3"
-                  style={{
-                    borderColor: "var(--accent-border)",
-                    background: "var(--bg-surface)",
-                  }}
-                >
-                  <div className="mb-1.5 flex items-center justify-between text-xs">
-                    <span className="font-semibold">{p.title || "面板"}</span>
-                    <span className="mono tabular" style={{ color: "var(--text-muted)" }}>
-                      r{p.revision}
-                    </span>
-                  </div>
-                  <RichMarkdown content={p.body} workspace={workspace} />
-                  {p.actions && p.actions.length > 0 && (
-                    <div className="mt-2.5 flex flex-wrap gap-1.5">
-                      {p.actions.map((act) => (
-                        <button
-                          key={act.name}
-                          type="button"
-                          onClick={() => void triggerPanelAction(p, act.name, act.label)}
-                          className="rounded-md border px-2.5 py-1 text-xs font-medium hover:bg-[var(--bg-hover)]"
-                          style={{
-                            borderColor:
-                              act.kind === "primary"
-                                ? "var(--accent)"
-                                : act.kind === "danger"
-                                  ? "var(--danger)"
-                                  : "var(--border-default)",
-                            color:
-                              act.kind === "primary"
-                                ? "var(--accent)"
-                                : act.kind === "danger"
-                                  ? "var(--danger)"
-                                  : "var(--text-primary)",
-                          }}
-                        >
-                          {act.label}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              );
-            }
-
-            if (item.kind === "result_published") {
-              return (
-                <div
-                  key={`rp-${item.seq}`}
-                  className="rounded-md border p-3"
-                  style={{
-                    borderColor: "var(--ok)",
-                    background: "var(--ok-soft)",
-                  }}
-                >
-                  <div className="mb-1 flex items-center gap-1.5 text-xs font-semibold" style={{ color: "var(--ok)" }}>
-                    <Sparkles size={13} />
-                    <span>{item.title}</span>
-                  </div>
-                  <RichMarkdown content={item.body} workspace={workspace} />
-                  {item.artifacts.length > 0 && (
-                    <div className="mt-2 flex flex-wrap gap-1.5 text-xs">
-                      {item.artifacts.map((a) => (
-                        <button
-                          key={a}
-                          type="button"
-                          onClick={() => openRightTab("jobs")}
-                          className="mono rounded border px-1.5 py-0.5"
-                          style={{ borderColor: "var(--border-default)" }}
-                        >
-                          artifact:{a.slice(0, 8)}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              );
-            }
-
-            // Notice / Error / Cancelled
-            const toneColor =
-              item.tone === "error"
-                ? "var(--danger)"
-                : item.tone === "warn"
-                  ? "var(--warn)"
-                  : "var(--text-secondary)";
-            return (
-              <div
-                key={`n-${item.seq}`}
-                id={`seq-${sessionId}-${item.seq}`}
-                style={{
-                  ...ringStyle,
-                  borderColor: item.tone === "error" ? "var(--danger)" : "var(--border-subtle)",
-                  background: item.tone === "error" ? "var(--danger-soft)" : "var(--bg-surface)",
-                }}
-                className="rounded-md border px-3 py-2 text-xs"
-              >
-                <span className="mr-2 font-semibold" style={{ color: toneColor }}>
-                  {item.label}
-                </span>
-                <span className="whitespace-pre-wrap break-words" style={{ color: "var(--text-primary)" }}>
-                  {item.text}
-                </span>
-              </div>
-            );
-          })}
-
-          {/* Live streaming area (reasoning + text + active progress/retry) */}
-          {(live.busy || live.streamText || live.streamReasoning) && (
+          {/* Live streaming area (isolated from virtualized history rows) */}
+          {(live.busy || deferredStreamText || deferredStreamReasoning) && (
             <div
-              className="rounded-md border border-l-2 p-3"
+              className="mt-2 rounded-md border border-l-2 p-3"
               style={{
                 borderColor: "var(--border-default)",
                 borderLeftColor: "var(--warn)",
@@ -1017,7 +1491,7 @@ export const Timeline: React.FC<TimelineProps> = ({
                   </span>
                 )}
                 {live.progress?.command && (
-                  <span className="mono truncate max-w-md" style={{ color: "var(--text-muted)" }}>
+                  <span className="mono max-w-md truncate" style={{ color: "var(--text-muted)" }}>
                     {live.progress.command.split("\n")[0]}
                   </span>
                 )}
@@ -1040,8 +1514,8 @@ export const Timeline: React.FC<TimelineProps> = ({
                   <div className="flex items-center justify-between">
                     <span>{live.progress.progress.label}</span>
                     {live.progress.progress.current !== null &&
-                      live.progress.progress.current !== undefined &&
-                      live.progress.progress.total ? (
+                    live.progress.progress.current !== undefined &&
+                    live.progress.progress.total ? (
                       <span className="tabular">
                         {live.progress.progress.current}/{live.progress.progress.total}
                       </span>
@@ -1066,9 +1540,9 @@ export const Timeline: React.FC<TimelineProps> = ({
                 </div>
               )}
 
-              {live.streamReasoning && (
+              {deferredStreamReasoning && detailConfig.showThinking && (
                 <details
-                  open={!live.streamToolStarted && detailLevel >= 1}
+                  open={!live.streamToolStarted && detailConfig.expandThinking}
                   className="mb-2 rounded border px-2.5 py-1.5 text-xs"
                   style={{
                     borderColor: "var(--border-subtle)",
@@ -1077,16 +1551,16 @@ export const Timeline: React.FC<TimelineProps> = ({
                   }}
                 >
                   <summary className="cursor-pointer select-none">
-                    实时思考 · {live.streamReasoning.length} 字
+                    实时思考 · {deferredStreamReasoning.length} 字
                   </summary>
                   <div className="mt-1.5 whitespace-pre-wrap leading-relaxed">
-                    {live.streamReasoning}
+                    {deferredStreamReasoning}
                   </div>
                 </details>
               )}
 
-              {live.streamText && (
-                <RichMarkdown content={live.streamText} workspace={workspace} />
+              {deferredStreamText && (
+                <RichMarkdown content={deferredStreamText} workspace={workspace} streaming />
               )}
             </div>
           )}
@@ -1115,21 +1589,54 @@ export const Timeline: React.FC<TimelineProps> = ({
         </div>
       )}
 
-      {/* Unread jump-to-bottom pill */}
-      {live.unreadNewWhileScrolled > 0 && (
-        <button
-          type="button"
-          onClick={scrollToBottom}
-          className="absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium shadow-md"
+      {/* Compact navigation cluster (top / prev reply / next reply / bottom) */}
+      {(showNavTools || live.unreadNewWhileScrolled > 0) && (
+        <div
+          className="absolute bottom-3 right-4 flex items-center gap-1 rounded-full border p-1 shadow-md"
           style={{
-            background: "var(--bg-elevated)",
-            borderColor: "var(--accent-border)",
-            color: "var(--accent)",
+            background: "var(--bg-surface)",
+            borderColor: "var(--border-default)",
           }}
         >
-          <ArrowDown size={13} />
-          <span className="tabular">{live.unreadNewWhileScrolled} 条新内容 · 回到底部</span>
-        </button>
+          <button
+            type="button"
+            onClick={scrollToTop}
+            className="rounded-full p-1 hover:bg-[var(--bg-hover)]"
+            title="回到对话顶部"
+          >
+            <ArrowUp size={13} />
+          </button>
+          <button
+            type="button"
+            onClick={() => jumpAssistant(-1)}
+            className="rounded-full p-1 hover:bg-[var(--bg-hover)]"
+            title="上一条助手回复"
+          >
+            <ChevronUp size={13} />
+          </button>
+          <button
+            type="button"
+            onClick={() => jumpAssistant(1)}
+            className="rounded-full p-1 hover:bg-[var(--bg-hover)]"
+            title="下一条助手回复"
+          >
+            <ChevronDown size={13} />
+          </button>
+          <button
+            type="button"
+            onClick={scrollToBottom}
+            className="inline-flex items-center gap-1 rounded-full px-1.5 py-1 text-xs hover:bg-[var(--bg-hover)]"
+            style={{
+              color: live.unreadNewWhileScrolled > 0 ? "var(--accent)" : "var(--text-primary)",
+            }}
+            title="回到底部并跟随"
+          >
+            <ArrowDown size={13} />
+            {live.unreadNewWhileScrolled > 0 && (
+              <span className="tabular font-medium">{live.unreadNewWhileScrolled}</span>
+            )}
+          </button>
+        </div>
       )}
 
       {/* Image lightbox */}

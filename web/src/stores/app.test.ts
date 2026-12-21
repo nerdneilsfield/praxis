@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { useAppStore } from "./app";
+import { dateDayKey, formatDaySeparator, formatShortTime } from "../utils/time";
 
 describe("app store session synchronization invariants", () => {
   test("model_retry rollback truncates UTF-8 safely without splitting multibyte chars", () => {
@@ -125,5 +126,37 @@ describe("app store session synchronization invariants", () => {
     expect(panels).toHaveLength(1);
     expect(panels[0].revision).toBe(2);
     expect(panels[0].body).toBe("v2");
+  });
+
+  test("detail presets, granular patching, and cycling behave predictably", () => {
+    const store = useAppStore.getState();
+    store.setDetailPreset("text-only");
+    expect(useAppStore.getState().detailConfig.showTools).toBe(false);
+    expect(useAppStore.getState().detailConfig.showThinking).toBe(false);
+
+    store.cycleDetailLevel();
+    expect(useAppStore.getState().detailConfig.preset).toBe("compact");
+    expect(useAppStore.getState().detailConfig.groupSuccessTools).toBe(true);
+
+    store.patchDetailConfig({ showThinking: true });
+    expect(useAppStore.getState().detailConfig.preset).toBe("custom");
+    expect(useAppStore.getState().detailConfig.showThinking).toBe(true);
+    expect(useAppStore.getState().detailConfig.groupSuccessTools).toBe(true);
+
+    store.setDetailPreset("full");
+    expect(useAppStore.getState().detailConfig.showInlineDiff).toBe(true);
+    expect(useAppStore.getState().detailConfig.expandToolDetails).toBe(true);
+  });
+
+  test("time utilities format relative day headers and short HH:mm timestamps", () => {
+    const now = new Date(2026, 11, 21, 15, 30, 0);
+    const todayIso = new Date(2026, 11, 21, 9, 5, 0).toISOString();
+
+    expect(dateDayKey(todayIso)).toBe("2026-12-21");
+    expect(formatDaySeparator("2026-12-21", now)).toBe("今天");
+    expect(formatDaySeparator("2026-12-20", now)).toBe("昨天");
+    expect(formatDaySeparator("2026-12-19", now)).toBe("前天");
+    expect(formatDaySeparator("2026-12-10", now)).toBe("12月10日 周四");
+    expect(formatShortTime(todayIso)).toBe("09:05");
   });
 });

@@ -532,7 +532,9 @@ export const Modals: React.FC<{
             {[
               ["Cmd/Ctrl + K", "命令面板 (/palette)"],
               ["Cmd/Ctrl + Shift + F", "全局历史搜索 (/search)"],
-              ["Ctrl + O", "循环切换详情档位（精简/折叠/轻度/全量）"],
+              ["Cmd/Ctrl + B", "收起/展开左侧会话栏"],
+              ["Cmd/Ctrl + \\", "收起/展开右侧工作台"],
+              ["Ctrl + O", "循环切换详情档位（纯对话/精简/折叠/轻度/全量）"],
               ["Ctrl + G", "切换多会话看板 (/board)"],
               ["Escape", "关闭当前弹窗"],
             ].map(([k, desc]) => (

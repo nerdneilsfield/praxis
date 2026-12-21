@@ -4,17 +4,19 @@ import {
   Activity,
   AlertTriangle,
   Command,
-  Eye,
   FileCode2,
   FileDiff,
+  FolderGit2,
+  GitBranch,
   Globe,
   HelpCircle,
   LayoutGrid,
   ListTree,
   LogOut,
-  Menu,
   Moon,
+  PanelLeft,
   PanelRight,
+  PanelRightClose,
   SlidersHorizontal,
   Sun,
   Terminal,
@@ -26,6 +28,8 @@ import { rpc, newClientMsgId, type ActiveSubscription } from "./rpc/client";
 import { SessionSyncManager } from "./rpc/sync";
 import { createEmptyLiveSession, useAppStore, type RightDrawerTab } from "./stores/app";
 import { LoginView } from "./components/LoginView";
+import { DetailMenu } from "./components/DetailMenu";
+import { ResizeHandle } from "./components/ResizeHandle";
 import { Sidebar } from "./features/sessions/Sidebar";
 import { Timeline } from "./features/chat/Timeline";
 import { Composer } from "./features/chat/Composer";
@@ -40,7 +44,15 @@ import { WebHandoffPanel } from "./features/webtools/WebHandoffPanel";
 import { BoardView } from "./features/board/BoardView";
 import { Modals } from "./features/modals/Modals";
 
-const DETAIL_LABELS = ["精简", "折叠", "轻度", "全量"] as const;
+function shortDir(path: string): string {
+  const parts = path.replace(/\/+$/, "").split("/");
+  return parts[parts.length - 1] || path;
+}
+
+function formatCost(cost: number | null | undefined): string {
+  if (cost === null || cost === undefined || cost <= 0) return "";
+  return cost < 0.01 ? `$${cost.toFixed(4)}` : `$${cost.toFixed(2)}`;
+}
 
 export const App: React.FC = () => {
   const queryClient = useQueryClient();
@@ -52,15 +64,18 @@ export const App: React.FC = () => {
   const connectionState = useAppStore((s) => s.connectionState);
   const sidebarOpen = useAppStore((s) => s.sidebarOpen);
   const setSidebarOpen = useAppStore((s) => s.setSidebarOpen);
+  const sidebarWidth = useAppStore((s) => s.sidebarWidth);
+  const setSidebarWidth = useAppStore((s) => s.setSidebarWidth);
   const rightDrawerOpen = useAppStore((s) => s.rightDrawerOpen);
   const setRightDrawerOpen = useAppStore((s) => s.setRightDrawerOpen);
+  const rightDrawerWidth = useAppStore((s) => s.rightDrawerWidth);
+  const setRightDrawerWidth = useAppStore((s) => s.setRightDrawerWidth);
   const rightDrawerTab = useAppStore((s) => s.rightDrawerTab);
   const setRightDrawerTab = useAppStore((s) => s.setRightDrawerTab);
   const openRightTab = useAppStore((s) => s.openRightTab);
   const viewMode = useAppStore((s) => s.viewMode);
   const setViewMode = useAppStore((s) => s.setViewMode);
   const setActiveModal = useAppStore((s) => s.setActiveModal);
-  const detailLevel = useAppStore((s) => s.detailLevel);
   const cycleDetailLevel = useAppStore((s) => s.cycleDetailLevel);
   const openTabs = useAppStore((s) => s.openTabs);
   const activeSessionId = useAppStore((s) => s.activeSessionId);
@@ -167,15 +182,23 @@ export const App: React.FC = () => {
     }
   }, [activeSessionId, sessionsData, selectSession]);
 
-  // Global keyboard shortcuts aligned with TUI
+  // Global keyboard shortcuts aligned with TUI & modern desktop agents
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setActiveModal("palette");
       } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "f") {
         e.preventDefault();
         setActiveModal("search");
+      } else if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        const st = useAppStore.getState();
+        st.setSidebarOpen(!st.sidebarOpen);
+      } else if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === "\\") {
+        e.preventDefault();
+        const st = useAppStore.getState();
+        st.setRightDrawerOpen(!st.rightDrawerOpen);
       } else if (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "o") {
         e.preventDefault();
         cycleDetailLevel();
@@ -197,10 +220,36 @@ export const App: React.FC = () => {
     queryFn: () => rpc.call("session/show", { session_id: activeSessionId! }),
     enabled: Boolean(auth?.authenticated) && connectionState === "connected" && Boolean(activeSessionId),
   });
+  const { data: activeUsageRaw } = useQuery({
+    queryKey: ["session-usage", activeSessionId],
+    queryFn: () => rpc.call("session/usage", { session_id: activeSessionId! }),
+    enabled: Boolean(auth?.authenticated) && connectionState === "connected" && Boolean(activeSessionId),
+  });
+  const { data: activeGitInfo } = useQuery({
+    queryKey: ["workspace-git", activeWorkspace],
+    queryFn: () => rpc.call("workspace/git", { workspace: activeWorkspace }),
+    enabled: Boolean(auth?.authenticated) && connectionState === "connected" && Boolean(activeWorkspace),
+  });
+  const activeShow = (activeShowRaw ?? {}) as Record<string, unknown>;
+  const activeUsage = (activeUsageRaw ?? {}) as Record<string, unknown>;
   const activeMode =
-    activeShowRaw && typeof (activeShowRaw as Record<string, unknown>).mode === "string"
-      ? String((activeShowRaw as Record<string, unknown>).mode)
-      : undefined;
+    typeof activeShow.mode === "string" ? activeShow.mode : undefined;
+  const activeModel =
+    live?.model || (typeof activeShow.model === "string" ? activeShow.model : "");
+  const activeEffort =
+    live?.effort || (typeof activeShow.effort === "string" ? activeShow.effort : "");
+  const activePermPreset =
+    activeShow.permissions && typeof activeShow.permissions === "object"
+      ? String((activeShow.permissions as Record<string, unknown>).preset ?? "")
+      : "";
+  const ctxWindow = Number(activeShow.context_window ?? 0);
+  const ctxUsed = Number(
+    (activeShow.context as Record<string, unknown> | undefined)?.tokens ??
+      activeUsage.last_input_tokens ??
+      0,
+  );
+  const ctxPct = ctxWindow > 0 ? Math.min(100, Math.round((ctxUsed / ctxWindow) * 100)) : null;
+  const sessionCostLabel = formatCost(activeSummary?.own_cost_usd);
   const activeLive = useMemo(
     () => live ?? (activeSessionId ? createEmptyLiveSession(activeSessionId) : null),
     [live, activeSessionId],
@@ -371,9 +420,11 @@ export const App: React.FC = () => {
             type="button"
             onClick={() => setSidebarOpen(!sidebarOpen)}
             className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
-            title="切换侧栏"
+            style={{ color: sidebarOpen ? "var(--accent)" : "var(--text-secondary)" }}
+            title="收起/展开左侧栏 (Cmd/Ctrl+B)"
+            aria-label="切换左侧栏"
           >
-            <Menu size={15} />
+            <PanelLeft size={15} />
           </button>
 
           {/* Open session tabs */}
@@ -442,16 +493,7 @@ export const App: React.FC = () => {
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={cycleDetailLevel}
-            className="hidden h-7 items-center gap-1 rounded px-2 hover:bg-[var(--bg-hover)] sm:inline-flex"
-            style={{ color: "var(--text-secondary)" }}
-            title="循环切换详情档位 (Ctrl+O)"
-          >
-            <Eye size={13} />
-            <span>{DETAIL_LABELS[detailLevel]}</span>
-          </button>
+          <DetailMenu />
 
           {activeSessionId && (
             <button
@@ -517,7 +559,8 @@ export const App: React.FC = () => {
             onClick={() => setRightDrawerOpen(!rightDrawerOpen)}
             className="inline-flex h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
             style={{ color: rightDrawerOpen ? "var(--accent)" : "var(--text-secondary)" }}
-            title="开关右侧工作台"
+            title="收起/展开右侧工作台 (Cmd/Ctrl+\)"
+            aria-label="切换右侧工作台"
           >
             <PanelRight size={14} />
           </button>
@@ -540,16 +583,28 @@ export const App: React.FC = () => {
 
       {/* Main Workspace Area */}
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
-        {/* Left Sidebar (overlay on narrow screens) */}
+        {/* Left Sidebar (overlay on narrow screens, collapsible + resizable on desktop) */}
         {sidebarOpen && (
           <>
             <div
               className="fixed inset-0 z-20 bg-black/45 md:hidden"
               onClick={() => setSidebarOpen(false)}
             />
-            <div className="fixed inset-y-0 left-0 z-30 md:static md:z-auto">
+            <div
+              className="fixed inset-y-0 left-0 z-30 w-[272px] shrink-0 md:static md:z-auto md:w-[var(--sidebar-w)]"
+              style={{ ["--sidebar-w" as string]: `${sidebarWidth}px` }}
+            >
               <Sidebar />
             </div>
+            <ResizeHandle
+              side="left"
+              width={sidebarWidth}
+              min={210}
+              max={440}
+              defaultWidth={272}
+              onResize={setSidebarWidth}
+              label="调整左侧栏宽度"
+            />
           </>
         )}
 
@@ -588,6 +643,125 @@ export const App: React.FC = () => {
                   });
                 }}
               />
+              {/* Compact bottom status bar (remains visible when both panels are collapsed) */}
+              <footer
+                className="flex h-7 shrink-0 items-center justify-between gap-3 border-t px-3 text-[11px]"
+                style={{
+                  background: "var(--bg-surface)",
+                  borderColor: "var(--border-subtle)",
+                  color: "var(--text-muted)",
+                }}
+              >
+                <div className="flex min-w-0 items-center gap-2.5 overflow-hidden">
+                  {activeWorkspace && (
+                    <button
+                      type="button"
+                      onClick={() => openRightTab("files")}
+                      className="inline-flex min-w-0 items-center gap-1 truncate hover:text-[var(--text-primary)]"
+                      title={activeWorkspace}
+                    >
+                      <FolderGit2 size={11} className="shrink-0" />
+                      <span className="truncate">{shortDir(activeWorkspace)}</span>
+                    </button>
+                  )}
+                  {activeGitInfo?.branch && (
+                    <button
+                      type="button"
+                      onClick={() => openRightTab("diff")}
+                      className="mono inline-flex shrink-0 items-center gap-1 hover:text-[var(--text-primary)]"
+                      title="查看工作区 Diff"
+                    >
+                      <GitBranch size={11} />
+                      <span>{activeGitInfo.branch}</span>
+                    </button>
+                  )}
+                  {activeModel && (
+                    <button
+                      type="button"
+                      onClick={() => openRightTab("overview")}
+                      className="mono hidden min-w-0 truncate hover:text-[var(--text-primary)] sm:inline"
+                      title={`当前模型: ${activeModel}${activeEffort ? ` (${activeEffort})` : ""}`}
+                    >
+                      {activeModel}
+                      {activeEffort ? ` · ${activeEffort}` : ""}
+                    </button>
+                  )}
+                </div>
+                <div className="flex shrink-0 items-center gap-2.5">
+                  {activeMode && (
+                    <button
+                      type="button"
+                      onClick={() => openRightTab("overview")}
+                      className="rounded px-1.5 py-0.2 font-medium hover:bg-[var(--bg-hover)]"
+                      style={{
+                        background:
+                          activeMode === "plan" ? "var(--warn-soft)" : "var(--bg-elevated)",
+                        color:
+                          activeMode === "plan" ? "var(--warn)" : "var(--text-secondary)",
+                      }}
+                      title="点击切换 Build / Plan 模式"
+                    >
+                      {activeMode === "plan" ? "Plan" : "Build"}
+                    </button>
+                  )}
+                  {activePermPreset && (
+                    <button
+                      type="button"
+                      onClick={() => openRightTab("overview")}
+                      className="hidden hover:text-[var(--text-primary)] md:inline"
+                      title="点击调整权限预设"
+                    >
+                      权限:{activePermPreset}
+                    </button>
+                  )}
+                  {ctxPct !== null && (
+                    <button
+                      type="button"
+                      onClick={() => openRightTab("overview")}
+                      className="tabular inline-flex items-center gap-1.5 hover:text-[var(--text-primary)]"
+                      title={`上下文使用 ${ctxUsed.toLocaleString()} / ${ctxWindow.toLocaleString()} tokens`}
+                    >
+                      <span
+                        className="inline-block h-1.5 w-10 overflow-hidden rounded-full"
+                        style={{ background: "var(--bg-elevated)" }}
+                      >
+                        <span
+                          className="block h-full"
+                          style={{
+                            width: `${ctxPct}%`,
+                            background:
+                              ctxPct >= 85
+                                ? "var(--danger)"
+                                : ctxPct >= 65
+                                  ? "var(--warn)"
+                                  : "var(--accent)",
+                          }}
+                        />
+                      </span>
+                      <span>{ctxPct}%</span>
+                    </button>
+                  )}
+                  {sessionCostLabel && (
+                    <span className="tabular hidden sm:inline" title="本会话费用">
+                      {sessionCostLabel}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setActiveModal("status")}
+                    className="inline-flex items-center gap-1 hover:text-[var(--text-primary)]"
+                    title="连接与守护进程状态"
+                  >
+                    <span
+                      className="inline-block h-1.5 w-1.5 rounded-full"
+                      style={{ background: connColor }}
+                    />
+                    <span className="hidden sm:inline">
+                      {connectionState === "connected" ? "已连接" : connectionState}
+                    </span>
+                  </button>
+                </div>
+              </footer>
             </>
           ) : (
             <div className="flex flex-1 flex-col items-center justify-center p-6 text-center text-sm">
@@ -600,81 +774,100 @@ export const App: React.FC = () => {
           )}
         </main>
 
-        {/* Right Workbench Drawer */}
+        {/* Right Workbench Drawer (collapsible + resizable on desktop, overlay on mobile/tablet) */}
         {rightDrawerOpen && viewMode === "chat" && (
-          <aside
-            className="fixed inset-y-0 right-0 z-30 flex w-full max-w-[440px] flex-col border-l xl:static xl:z-auto xl:w-[400px] xl:shrink-0"
-            style={{
-              background: "var(--bg-surface)",
-              borderColor: "var(--border-subtle)",
-            }}
-          >
+          <>
             <div
-              className="flex items-center justify-between border-b px-2 py-1.5 text-xs"
-              style={{ borderColor: "var(--border-subtle)" }}
+              className="fixed inset-0 z-20 bg-black/35 lg:hidden"
+              onClick={() => setRightDrawerOpen(false)}
+            />
+            <div className="hidden lg:flex">
+              <ResizeHandle
+                side="right"
+                width={rightDrawerWidth}
+                min={320}
+                max={720}
+                defaultWidth={400}
+                onResize={setRightDrawerWidth}
+                label="调整右侧工作台宽度"
+              />
+            </div>
+            <aside
+              className="fixed inset-y-0 right-0 z-30 flex w-full max-w-[440px] flex-col border-l lg:static lg:z-auto lg:w-[var(--right-w)] lg:max-w-none lg:shrink-0 lg:border-l-0"
+              style={{
+                ["--right-w" as string]: `${rightDrawerWidth}px`,
+                background: "var(--bg-surface)",
+                borderColor: "var(--border-subtle)",
+              }}
             >
-              <div className="flex items-center gap-0.5 overflow-x-auto">
-                {drawerTabs.map((tab) => {
-                  const active = rightDrawerTab === tab.id;
-                  return (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      onClick={() => setRightDrawerTab(tab.id)}
-                      className="inline-flex shrink-0 items-center gap-1 rounded px-2 py-1"
-                      style={{
-                        background: active ? "var(--bg-active)" : "transparent",
-                        color: active ? "var(--text-primary)" : "var(--text-secondary)",
-                      }}
-                    >
-                      {tab.icon}
-                      <span>{tab.label}</span>
-                      {tab.badge ? (
-                        <span
-                          className="tabular rounded-full px-1.5 text-[10px]"
-                          style={{ background: "var(--warn)", color: "var(--text-inverse)" }}
-                        >
-                          {tab.badge}
-                        </span>
-                      ) : null}
-                    </button>
-                  );
-                })}
-              </div>
-              <button
-                type="button"
-                onClick={() => setRightDrawerOpen(false)}
-                className="rounded p-1 hover:bg-[var(--bg-hover)]"
-                aria-label="收起工作台"
+              <div
+                className="flex items-center justify-between border-b px-2 py-1.5 text-xs"
+                style={{ borderColor: "var(--border-subtle)" }}
               >
-                <X size={14} />
-              </button>
-            </div>
-
-            <div className="min-h-0 flex-1 overflow-y-auto">
-              {rightDrawerTab === "decisions" ? (
-                <DecisionPanel />
-              ) : !activeSessionId ? (
-                <div className="p-6 text-center text-xs" style={{ color: "var(--text-muted)" }}>
-                  请先选择一个会话。
+                <div className="flex items-center gap-0.5 overflow-x-auto">
+                  {drawerTabs.map((tab) => {
+                    const active = rightDrawerTab === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setRightDrawerTab(tab.id)}
+                        className="inline-flex shrink-0 items-center gap-1 rounded px-2 py-1"
+                        style={{
+                          background: active ? "var(--bg-active)" : "transparent",
+                          color: active ? "var(--text-primary)" : "var(--text-secondary)",
+                        }}
+                      >
+                        {tab.icon}
+                        <span>{tab.label}</span>
+                        {tab.badge ? (
+                          <span
+                            className="tabular rounded-full px-1.5 text-[10px]"
+                            style={{ background: "var(--warn)", color: "var(--text-inverse)" }}
+                          >
+                            {tab.badge}
+                          </span>
+                        ) : null}
+                      </button>
+                    );
+                  })}
                 </div>
-              ) : rightDrawerTab === "overview" ? (
-                <OverviewPanel sessionId={activeSessionId} workspace={activeWorkspace} />
-              ) : rightDrawerTab === "files" ? (
-                <FileWorkbenchPanel
-                  key={activeWorkspace}
-                  sessionId={activeSessionId}
-                  workspace={activeWorkspace}
-                />
-              ) : rightDrawerTab === "diff" ? (
-                <DiffPanel workspace={activeWorkspace} />
-              ) : rightDrawerTab === "jobs" ? (
-                <JobsArtifactsPanel sessionId={activeSessionId} />
-              ) : (
-                <WebHandoffPanel sessionId={activeSessionId} workspace={activeWorkspace} />
-              )}
-            </div>
-          </aside>
+                <button
+                  type="button"
+                  onClick={() => setRightDrawerOpen(false)}
+                  className="rounded p-1 hover:bg-[var(--bg-hover)]"
+                  title="收起右侧工作台 (Cmd/Ctrl+\)"
+                  aria-label="收起工作台"
+                >
+                  <PanelRightClose size={14} />
+                </button>
+              </div>
+
+              <div className="min-h-0 flex-1 overflow-y-auto">
+                {rightDrawerTab === "decisions" ? (
+                  <DecisionPanel />
+                ) : !activeSessionId ? (
+                  <div className="p-6 text-center text-xs" style={{ color: "var(--text-muted)" }}>
+                    请先选择一个会话。
+                  </div>
+                ) : rightDrawerTab === "overview" ? (
+                  <OverviewPanel sessionId={activeSessionId} workspace={activeWorkspace} />
+                ) : rightDrawerTab === "files" ? (
+                  <FileWorkbenchPanel
+                    key={activeWorkspace}
+                    sessionId={activeSessionId}
+                    workspace={activeWorkspace}
+                  />
+                ) : rightDrawerTab === "diff" ? (
+                  <DiffPanel workspace={activeWorkspace} />
+                ) : rightDrawerTab === "jobs" ? (
+                  <JobsArtifactsPanel sessionId={activeSessionId} />
+                ) : (
+                  <WebHandoffPanel sessionId={activeSessionId} workspace={activeWorkspace} />
+                )}
+              </div>
+            </aside>
+          </>
         )}
       </div>
 

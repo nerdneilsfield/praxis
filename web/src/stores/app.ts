@@ -10,9 +10,93 @@ import type {
 import type { ConnectionState } from "../rpc/client";
 
 export type ThemeMode = "dark" | "light";
-export type DetailLevel = 0 | 1 | 2 | 3; // 0: compact, 1: folded, 2: light, 3: full
+export type DetailLevel = 0 | 1 | 2 | 3; // kept for backward compat
+export type DetailPresetId = "text-only" | "compact" | "folded" | "light" | "full" | "custom";
 export type RightDrawerTab = "overview" | "decisions" | "files" | "diff" | "jobs" | "web";
 export type ActiveModal = null | "palette" | "search" | "status" | "help" | "new-acp" | "outline";
+
+export interface TimelineDetailConfig {
+  preset: DetailPresetId;
+  showThinking: boolean;
+  expandThinking: boolean;
+  showTools: boolean;
+  groupSuccessTools: boolean;
+  expandToolDetails: boolean;
+  showNotices: boolean;
+  showInlineDiff: boolean;
+}
+
+export const DETAIL_PRESETS: Record<Exclude<DetailPresetId, "custom">, TimelineDetailConfig> = {
+  "text-only": {
+    preset: "text-only",
+    showThinking: false,
+    expandThinking: false,
+    showTools: false,
+    groupSuccessTools: true,
+    expandToolDetails: false,
+    showNotices: false,
+    showInlineDiff: false,
+  },
+  compact: {
+    preset: "compact",
+    showThinking: false,
+    expandThinking: false,
+    showTools: true,
+    groupSuccessTools: true,
+    expandToolDetails: false,
+    showNotices: true,
+    showInlineDiff: false,
+  },
+  folded: {
+    preset: "folded",
+    showThinking: true,
+    expandThinking: false,
+    showTools: true,
+    groupSuccessTools: false,
+    expandToolDetails: false,
+    showNotices: true,
+    showInlineDiff: false,
+  },
+  light: {
+    preset: "light",
+    showThinking: true,
+    expandThinking: true,
+    showTools: true,
+    groupSuccessTools: false,
+    expandToolDetails: true,
+    showNotices: true,
+    showInlineDiff: true,
+  },
+  full: {
+    preset: "full",
+    showThinking: true,
+    expandThinking: true,
+    showTools: true,
+    groupSuccessTools: false,
+    expandToolDetails: true,
+    showNotices: true,
+    showInlineDiff: true,
+  },
+};
+
+export const DETAIL_PRESET_ORDER: Array<Exclude<DetailPresetId, "custom">> = [
+  "text-only",
+  "compact",
+  "folded",
+  "light",
+  "full",
+];
+
+export const DETAIL_PRESET_META: Record<
+  Exclude<DetailPresetId, "custom">,
+  { label: string; desc: string }
+> = {
+  "text-only": { label: "纯对话", desc: "仅显示提问与答复，隐藏工具与思考" },
+  compact: { label: "精简", desc: "合并连续成功调用，隐藏思考，保留失败详情" },
+  folded: { label: "折叠", desc: "逐条列出工具与思考摘要，按需点击展开" },
+  light: { label: "轻度", desc: "默认展开思考、执行结果与文件改动摘要" },
+  full: { label: "全量", desc: "完整展示所有思考、代码、输出与内联 Diff" },
+};
 
 export interface PendingDecisionItem {
   decision_id: string;
@@ -186,6 +270,50 @@ function loadSavedTabs(): string[] {
   return [];
 }
 
+function loadNumberPref(key: string, fallback: number, min: number, max: number): number {
+  try {
+    const v = Number(localStorage.getItem(key));
+    if (!Number.isNaN(v) && v >= min && v <= max) return v;
+  } catch {
+    // ignore
+  }
+  return fallback;
+}
+
+function loadBoolPref(key: string, fallback: boolean): boolean {
+  try {
+    const v = localStorage.getItem(key);
+    if (v === "1") return true;
+    if (v === "0") return false;
+  } catch {
+    // ignore
+  }
+  return fallback;
+}
+
+function loadDetailConfig(): TimelineDetailConfig {
+  try {
+    const raw = localStorage.getItem("praxis-detail-config");
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<TimelineDetailConfig>;
+      if (parsed && typeof parsed === "object") {
+        return { ...DETAIL_PRESETS.compact, ...parsed };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return { ...DETAIL_PRESETS.compact };
+}
+
+function saveDetailConfig(cfg: TimelineDetailConfig): void {
+  try {
+    localStorage.setItem("praxis-detail-config", JSON.stringify(cfg));
+  } catch {
+    // ignore
+  }
+}
+
 function saveTabs(tabs: string[]): void {
   try {
     localStorage.setItem("praxis-open-tabs", JSON.stringify(tabs.slice(0, 24)));
@@ -269,11 +397,14 @@ interface AppStore {
   allowDaemonStop: boolean;
 
   sidebarOpen: boolean;
+  sidebarWidth: number;
   rightDrawerOpen: boolean;
+  rightDrawerWidth: number;
   rightDrawerTab: RightDrawerTab;
   viewMode: "chat" | "board";
   activeModal: ActiveModal;
   detailLevel: DetailLevel;
+  detailConfig: TimelineDetailConfig;
 
   selectedWorkspace: string | null; // null means All workspaces
   openTabs: string[];
@@ -295,13 +426,17 @@ interface AppStore {
     allowDaemonStop: boolean;
   }) => void;
   setSidebarOpen: (open: boolean) => void;
+  setSidebarWidth: (width: number) => void;
   setRightDrawerOpen: (open: boolean) => void;
+  setRightDrawerWidth: (width: number) => void;
   setRightDrawerTab: (tab: RightDrawerTab) => void;
   openRightTab: (tab: RightDrawerTab) => void;
   setViewMode: (mode: "chat" | "board") => void;
   setActiveModal: (modal: ActiveModal) => void;
   cycleDetailLevel: () => void;
   setDetailLevel: (level: DetailLevel) => void;
+  setDetailPreset: (preset: Exclude<DetailPresetId, "custom">) => void;
+  patchDetailConfig: (patch: Partial<Omit<TimelineDetailConfig, "preset">>) => void;
   setSelectedWorkspace: (ws: string | null) => void;
 
   selectSession: (sessionId: string) => void;
@@ -377,12 +512,21 @@ export const useAppStore = create<AppStore>((set, get) => ({
   remoteHost: null,
   allowDaemonStop: false,
 
-  sidebarOpen: typeof window === "undefined" ? true : window.innerWidth >= 960,
-  rightDrawerOpen: typeof window === "undefined" ? true : window.innerWidth >= 1320,
+  sidebarOpen: loadBoolPref(
+    "praxis-sidebar-open",
+    typeof window === "undefined" ? true : window.innerWidth >= 960,
+  ),
+  sidebarWidth: loadNumberPref("praxis-sidebar-width", 272, 210, 440),
+  rightDrawerOpen: loadBoolPref(
+    "praxis-right-open",
+    typeof window === "undefined" ? true : window.innerWidth >= 1320,
+  ),
+  rightDrawerWidth: loadNumberPref("praxis-right-width", 400, 320, 720),
   rightDrawerTab: "overview",
   viewMode: "chat",
   activeModal: null,
   detailLevel: 0,
+  detailConfig: loadDetailConfig(),
 
   selectedWorkspace: null,
   openTabs: loadSavedTabs(),
@@ -410,15 +554,57 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
   setConnection: (connectionState, initInfo) => set({ connectionState, initInfo }),
   setGatewayMeta: (meta) => set(meta),
-  setSidebarOpen: (sidebarOpen) => set({ sidebarOpen }),
-  setRightDrawerOpen: (rightDrawerOpen) => set({ rightDrawerOpen }),
+  setSidebarOpen: (sidebarOpen) => {
+    try {
+      localStorage.setItem("praxis-sidebar-open", sidebarOpen ? "1" : "0");
+    } catch {
+      // ignore
+    }
+    set({ sidebarOpen });
+  },
+  setSidebarWidth: (sidebarWidth) => {
+    try {
+      localStorage.setItem("praxis-sidebar-width", String(sidebarWidth));
+    } catch {
+      // ignore
+    }
+    set({ sidebarWidth });
+  },
+  setRightDrawerOpen: (rightDrawerOpen) => {
+    try {
+      localStorage.setItem("praxis-right-open", rightDrawerOpen ? "1" : "0");
+    } catch {
+      // ignore
+    }
+    set({ rightDrawerOpen });
+  },
+  setRightDrawerWidth: (rightDrawerWidth) => {
+    try {
+      localStorage.setItem("praxis-right-width", String(rightDrawerWidth));
+    } catch {
+      // ignore
+    }
+    set({ rightDrawerWidth });
+  },
   setRightDrawerTab: (rightDrawerTab) => set({ rightDrawerTab }),
-  openRightTab: (rightDrawerTab) => set({ rightDrawerOpen: true, rightDrawerTab }),
+  openRightTab: (rightDrawerTab) => {
+    try {
+      localStorage.setItem("praxis-right-open", "1");
+    } catch {
+      // ignore
+    }
+    set({ rightDrawerOpen: true, rightDrawerTab });
+  },
   setViewMode: (viewMode) => set({ viewMode }),
   setActiveModal: (activeModal) => set({ activeModal }),
   cycleDetailLevel: () =>
     set((s) => {
-      const next = ((s.detailLevel + 1) % 4) as DetailLevel;
+      const idx = DETAIL_PRESET_ORDER.indexOf(
+        s.detailConfig.preset === "custom" ? "compact" : s.detailConfig.preset,
+      );
+      const nextPreset = DETAIL_PRESET_ORDER[(idx + 1) % DETAIL_PRESET_ORDER.length];
+      const nextCfg = { ...DETAIL_PRESETS[nextPreset] };
+      saveDetailConfig(nextCfg);
       const sessions = { ...s.sessions };
       if (s.activeSessionId && sessions[s.activeSessionId]) {
         sessions[s.activeSessionId] = {
@@ -426,9 +612,47 @@ export const useAppStore = create<AppStore>((set, get) => ({
           expandedCalls: {},
         };
       }
-      return { detailLevel: next, sessions };
+      return {
+        detailLevel: ((s.detailLevel + 1) % 4) as DetailLevel,
+        detailConfig: nextCfg,
+        sessions,
+      };
     }),
   setDetailLevel: (detailLevel) => set({ detailLevel }),
+  setDetailPreset: (preset) =>
+    set((s) => {
+      const nextCfg = { ...DETAIL_PRESETS[preset] };
+      saveDetailConfig(nextCfg);
+      const sessions = { ...s.sessions };
+      if (s.activeSessionId && sessions[s.activeSessionId]) {
+        sessions[s.activeSessionId] = {
+          ...sessions[s.activeSessionId],
+          expandedCalls: {},
+        };
+      }
+      return { detailConfig: nextCfg, sessions };
+    }),
+  patchDetailConfig: (patch) =>
+    set((s) => {
+      const merged: TimelineDetailConfig = { ...s.detailConfig, ...patch, preset: "custom" };
+      for (const preset of DETAIL_PRESET_ORDER) {
+        const ref = DETAIL_PRESETS[preset];
+        if (
+          merged.showThinking === ref.showThinking &&
+          merged.expandThinking === ref.expandThinking &&
+          merged.showTools === ref.showTools &&
+          merged.groupSuccessTools === ref.groupSuccessTools &&
+          merged.expandToolDetails === ref.expandToolDetails &&
+          merged.showNotices === ref.showNotices &&
+          merged.showInlineDiff === ref.showInlineDiff
+        ) {
+          merged.preset = preset;
+          break;
+        }
+      }
+      saveDetailConfig(merged);
+      return { detailConfig: merged };
+    }),
   setSelectedWorkspace: (selectedWorkspace) => set({ selectedWorkspace }),
 
   selectSession: (sessionId) =>
