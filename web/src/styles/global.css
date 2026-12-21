@@ -17,9 +17,11 @@ body {
   background-color: var(--bg-canvas);
   color: var(--text-primary);
   font-family: var(--font-sans);
-  font-size: 14px;
-  line-height: 1.55;
+  font-size: var(--prose-size);
+  line-height: 1.58;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
 }
 
 #root {
@@ -37,6 +39,14 @@ textarea {
   color: inherit;
 }
 
+button {
+  transition:
+    background-color var(--dur-micro) var(--ease-out),
+    border-color var(--dur-micro) var(--ease-out),
+    color var(--dur-micro) var(--ease-out),
+    opacity var(--dur-micro) var(--ease-out);
+}
+
 button:focus-visible,
 a:focus-visible,
 input:focus-visible,
@@ -47,6 +57,11 @@ textarea:focus-visible,
   outline-offset: 1px;
 }
 
+::selection {
+  background: var(--accent-soft);
+  color: var(--text-primary);
+}
+
 .tabular {
   font-variant-numeric: tabular-nums;
 }
@@ -55,10 +70,31 @@ textarea:focus-visible,
   font-family: var(--font-mono);
 }
 
+.glass-surface {
+  background: var(--bg-surface-glass);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+/* Hairline architectural active tab indicator (vermilion signal) */
+.praxis-tab-active {
+  position: relative;
+}
+.praxis-tab-active::after {
+  content: "";
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--signal);
+}
+
 /* Scrollbars */
 ::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
@@ -71,13 +107,48 @@ textarea:focus-visible,
   background: var(--border-strong);
 }
 
+/* Subtle cmdk palette styling */
+[cmdk-root] {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  overflow: hidden;
+}
+[cmdk-group-heading] {
+  padding: 6px 10px 4px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+[cmdk-item] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--radius-md);
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+  color: var(--text-primary);
+}
+[cmdk-item][data-selected="true"] {
+  background: var(--bg-active);
+}
+[cmdk-empty] {
+  padding: 24px 12px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
 /* Markdown prose inside chat & preview */
 .praxis-prose {
   min-width: 0;
   overflow-wrap: break-word;
   color: var(--text-primary);
-  font-size: 14px;
-  line-height: 1.65;
+  font-size: var(--prose-size);
+  line-height: 1.68;
 }
 .praxis-prose > *:first-child {
   margin-top: 0;
@@ -92,14 +163,18 @@ textarea:focus-visible,
 .praxis-prose h2,
 .praxis-prose h3,
 .praxis-prose h4 {
-  margin: 1em 0 0.45em;
+  font-family: var(--font-display);
+  margin: 1.05em 0 0.45em;
   font-weight: 600;
   line-height: 1.3;
+  letter-spacing: -0.01em;
   color: var(--text-primary);
   overflow-wrap: break-word;
 }
 .praxis-prose h1 {
   font-size: 1.35em;
+  padding-bottom: 0.25em;
+  border-bottom: 1px solid var(--border-subtle);
 }
 .praxis-prose h2 {
   font-size: 1.18em;
@@ -110,31 +185,35 @@ textarea:focus-visible,
 .praxis-prose ul,
 .praxis-prose ol {
   margin: 0.5em 0;
-  padding-left: 1.4em;
+  padding-left: 1.45em;
 }
 .praxis-prose li {
-  margin: 0.2em 0;
+  margin: 0.22em 0;
 }
 .praxis-prose blockquote {
-  margin: 0.6em 0;
-  padding: 0.25em 0.9em;
-  border-left: 3px solid var(--border-strong);
+  margin: 0.65em 0;
+  padding: 0.3em 0.95em;
+  border-left: 2px solid var(--signal);
+  background: var(--bg-elevated);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
   color: var(--text-secondary);
 }
 .praxis-prose a {
   color: var(--accent);
   text-decoration: underline;
-  text-underline-offset: 2px;
+  text-decoration-color: var(--accent-border);
+  text-underline-offset: 3px;
 }
 .praxis-prose a:hover {
   color: var(--accent-hover);
+  text-decoration-color: var(--accent-hover);
 }
 .praxis-prose code:not(pre code) {
   font-family: var(--font-mono);
-  font-size: 0.88em;
+  font-size: 0.87em;
   background: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
-  padding: 0.1em 0.35em;
+  padding: 0.1em 0.36em;
   border-radius: var(--radius-sm);
 }
 .praxis-prose table {
@@ -148,7 +227,7 @@ textarea:focus-visible,
 .praxis-prose th,
 .praxis-prose td {
   border: 1px solid var(--border-default);
-  padding: 0.4em 0.65em;
+  padding: 0.42em 0.7em;
   text-align: left;
 }
 .praxis-prose th {
@@ -158,7 +237,7 @@ textarea:focus-visible,
 .praxis-prose hr {
   border: none;
   border-top: 1px solid var(--border-subtle);
-  margin: 1em 0;
+  margin: 1.1em 0;
 }
 .praxis-prose img {
   max-width: 100%;
@@ -171,7 +250,7 @@ textarea:focus-visible,
   padding: 0.4em 0;
 }
 
-/* Highlight.js adaptive tokens */
+/* Highlight.js adaptive tokens aligned with Japanese pigment system */
 .hljs {
   background: transparent;
   color: var(--text-primary);
@@ -179,6 +258,7 @@ textarea:focus-visible,
 .hljs-comment,
 .hljs-quote {
   color: var(--text-muted);
+  font-style: italic;
 }
 .hljs-keyword,
 .hljs-selector-tag,
@@ -194,7 +274,7 @@ textarea:focus-visible,
 .hljs-number,
 .hljs-built_in,
 .hljs-type {
-  color: var(--warn);
+  color: var(--signal);
 }
 .hljs-title,
 .hljs-section,
@@ -206,6 +286,21 @@ textarea:focus-visible,
 }
 .hljs-addition {
   color: var(--ok);
+}
+
+@keyframes praxis-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.praxis-animate-in {
+  animation: praxis-fade-in var(--dur-short) var(--ease-out);
 }
 
 @media (prefers-reduced-motion: reduce) {

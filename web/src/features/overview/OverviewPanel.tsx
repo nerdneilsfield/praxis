@@ -4,11 +4,14 @@ import {
   CheckSquare,
   ChevronDown,
   ChevronRight,
+  Download,
+  Eye,
   GitBranch,
   Play,
   Plus,
   RefreshCw,
   Shield,
+  Sparkles,
   Square,
   Target,
   Trash2,
@@ -41,6 +44,9 @@ export const OverviewPanel: React.FC<{
   const liveTodos = useAppStore((s) => s.sessions[sessionId]?.todos);
 
   const [goalInput, setGoalInput] = useState("");
+  const [goalCheckInput, setGoalCheckInput] = useState("");
+  const [autoTurns, setAutoTurns] = useState("20");
+  const [autoCost, setAutoCost] = useState("");
   const [modelFilter, setModelFilter] = useState("");
   const [newTodoText, setNewTodoText] = useState("");
   const [newTodoPhase, setNewTodoPhase] = useState("");
@@ -70,6 +76,11 @@ export const OverviewPanel: React.FC<{
   const { data: worktreeRaw, refetch: refetchWorktree } = useQuery({
     queryKey: ["worktree", sessionId],
     queryFn: () => rpc.call("session/worktree", { session_id: sessionId }),
+  });
+
+  const { data: watchesData, refetch: refetchWatches } = useQuery({
+    queryKey: ["watches", sessionId],
+    queryFn: () => rpc.call("session/watches", { session_id: sessionId }),
   });
 
   const show = (showRaw ?? {}) as Record<string, unknown>;
@@ -149,9 +160,9 @@ export const OverviewPanel: React.FC<{
   };
 
   const cycleTodoStatus = (index: number) => {
-    const order = ["pending", "in_progress", "completed"];
+    const order = ["pending", "in_progress", "done"];
     const next = todos.slice();
-    const cur = next[index].status;
+    const cur = next[index].status === "completed" ? "done" : next[index].status;
     const nextStatus = order[(order.indexOf(cur) + 1) % order.length];
     next[index] = { ...next[index], status: nextStatus };
     void saveTodos(next);
@@ -209,6 +220,55 @@ export const OverviewPanel: React.FC<{
       await rpc.call("session/worktreeRemove", { session_id: sessionId, force });
       void refetchWorktree();
       pushToast("ok", "已清理 Worktree");
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const exportSessionJson = async () => {
+    try {
+      const [meta, hist] = await Promise.all([
+        rpc.call("session/show", { session_id: sessionId }),
+        rpc.call("session/history", { session_id: sessionId, after: 0 }),
+      ]);
+      const blob = new Blob(
+        [JSON.stringify({ session: meta, events: hist.events }, null, 2)],
+        { type: "application/json" },
+      );
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `praxis-session-${sessionId.slice(0, 8)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      pushToast("ok", `已导出会话历史 JSON (${hist.events.length} 条事件)`);
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const runRecap = async () => {
+    setBusyOp(true);
+    try {
+      const res = await rpc.call("session/recap", { session_id: sessionId });
+      const text =
+        typeof (res as Record<string, unknown>).summary === "string"
+          ? String((res as Record<string, unknown>).summary)
+          : JSON.stringify(res, null, 2);
+      await navigator.clipboard.writeText(text).catch(() => {});
+      pushToast("ok", "已生成阶段回顾并复制到剪贴板");
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyOp(false);
+    }
+  };
+
+  const removeWatch = async (watchId: string) => {
+    try {
+      await rpc.call("session/unwatch", { session_id: sessionId, watch: watchId });
+      void refetchWatches();
+      pushToast("ok", "已移除持久回调");
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : String(err));
     }
@@ -344,6 +404,44 @@ export const OverviewPanel: React.FC<{
                 );
               })}
             </div>
+            <div className="mt-1.5 flex items-center gap-2 text-[11px]">
+              <button
+                type="button"
+                disabled={busyOp}
+                onClick={() => {
+                  const ctrl = permissionsPresetControl(permObj?.preset ?? "default", {
+                    network: !permObj?.network,
+                  });
+                  if (ctrl) void applyControl(ctrl);
+                }}
+                className="rounded border px-2 py-0.5"
+                style={{
+                  borderColor: permObj?.network ? "var(--ok)" : "var(--border-subtle)",
+                  background: permObj?.network ? "var(--ok-soft)" : "transparent",
+                  color: permObj?.network ? "var(--ok)" : "var(--text-secondary)",
+                }}
+              >
+                网络: {permObj?.network ? "开" : "关"}
+              </button>
+              <button
+                type="button"
+                disabled={busyOp}
+                onClick={() => {
+                  const ctrl = permissionsPresetControl(permObj?.preset ?? "default", {
+                    gpu: !permObj?.gpu,
+                  });
+                  if (ctrl) void applyControl(ctrl);
+                }}
+                className="rounded border px-2 py-0.5"
+                style={{
+                  borderColor: permObj?.gpu ? "var(--ok)" : "var(--border-subtle)",
+                  background: permObj?.gpu ? "var(--ok-soft)" : "transparent",
+                  color: permObj?.gpu ? "var(--ok)" : "var(--text-secondary)",
+                }}
+              >
+                GPU: {permObj?.gpu ? "开" : "关"}
+              </button>
+            </div>
           </div>
         </div>
       </section>
@@ -419,6 +517,27 @@ export const OverviewPanel: React.FC<{
             <RefreshCw size={11} />
             重载配置
           </button>
+          <button
+            type="button"
+            disabled={busyOp}
+            onClick={() => void runRecap()}
+            className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+            style={{ borderColor: "var(--border-default)" }}
+            title="生成阶段性回顾摘要 (/recap)"
+          >
+            <Sparkles size={11} />
+            回顾
+          </button>
+          <button
+            type="button"
+            onClick={() => void exportSessionJson()}
+            className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+            style={{ borderColor: "var(--border-default)" }}
+            title="导出会话归档 JSON (session/export)"
+          >
+            <Download size={11} />
+            导出
+          </button>
         </div>
       </section>
 
@@ -437,7 +556,14 @@ export const OverviewPanel: React.FC<{
             disabled={busyOp}
             onClick={() =>
               void applyControl(
-                autoObj?.active ? { stop_auto: {} } : { start_auto: { turns: 20 } },
+                autoObj?.active
+                  ? { stop_auto: {} }
+                  : {
+                      start_auto: {
+                        turns: Number(autoTurns) > 0 ? Number(autoTurns) : 20,
+                        cost_usd: Number(autoCost) > 0 ? Number(autoCost) : null,
+                      },
+                    },
               )
             }
             className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px]"
@@ -454,46 +580,92 @@ export const OverviewPanel: React.FC<{
             </span>
           </button>
         </div>
+        {!autoObj?.active && (
+          <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+            <input
+              value={autoTurns}
+              onChange={(e) => setAutoTurns(e.target.value)}
+              placeholder="自主轮次 (如 20)"
+              className="tabular rounded border px-2 py-0.5"
+              style={{ background: "var(--bg-input)", borderColor: "var(--border-subtle)" }}
+            />
+            <input
+              value={autoCost}
+              onChange={(e) => setAutoCost(e.target.value)}
+              placeholder="预算上限 USD（可选）"
+              className="tabular rounded border px-2 py-0.5"
+              style={{ background: "var(--bg-input)", borderColor: "var(--border-subtle)" }}
+            />
+          </div>
+        )}
         {goalObj?.text ? (
-          <div className="flex items-start justify-between gap-2 rounded p-2" style={{ background: "var(--bg-surface)" }}>
-            <div className="break-words">{goalObj.text}</div>
-            <button
-              type="button"
-              onClick={() => void applyControl({ clear_goal: {} })}
-              className="shrink-0 text-[11px] hover:underline"
-              style={{ color: "var(--danger)" }}
-            >
-              清除
-            </button>
+          <div className="space-y-1 rounded p-2" style={{ background: "var(--bg-surface)" }}>
+            <div className="flex items-start justify-between gap-2">
+              <div className="break-words font-medium">{goalObj.text}</div>
+              <button
+                type="button"
+                onClick={() => void applyControl({ clear_goal: {} })}
+                className="shrink-0 text-[11px] hover:underline"
+                style={{ color: "var(--danger)" }}
+              >
+                清除
+              </button>
+            </div>
+            {goalObj.check && (
+              <div className="mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+                check: {goalObj.check}
+              </div>
+            )}
           </div>
         ) : (
-          <div className="flex gap-1.5">
-            <input
-              value={goalInput}
-              onChange={(e) => setGoalInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && goalInput.trim()) {
-                  void applyControl({ set_goal: { text: goalInput.trim() } });
+          <div className="space-y-1">
+            <div className="flex gap-1.5">
+              <input
+                value={goalInput}
+                onChange={(e) => setGoalInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && goalInput.trim()) {
+                    void applyControl({
+                      set_goal: {
+                        text: goalInput.trim(),
+                        check: goalCheckInput.trim() || null,
+                      },
+                    });
+                    setGoalInput("");
+                    setGoalCheckInput("");
+                  }
+                }}
+                placeholder="设定本会话目标..."
+                className="flex-1 rounded border px-2 py-1 text-xs"
+                style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
+              />
+              <button
+                type="button"
+                disabled={!goalInput.trim()}
+                onClick={() => {
+                  if (!goalInput.trim()) return;
+                  void applyControl({
+                    set_goal: {
+                      text: goalInput.trim(),
+                      check: goalCheckInput.trim() || null,
+                    },
+                  });
                   setGoalInput("");
-                }
-              }}
-              placeholder="设定本会话目标..."
-              className="flex-1 rounded border px-2 py-1 text-xs"
-              style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
+                  setGoalCheckInput("");
+                }}
+                className="rounded border px-2 py-1 text-xs hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                style={{ borderColor: "var(--border-default)" }}
+              >
+                设定
+              </button>
+            </div>
+            <input
+              value={goalCheckInput}
+              onChange={(e) => setGoalCheckInput(e.target.value)}
+              placeholder="可选 --check 验证命令（如 cargo test）"
+              className="mono w-full rounded border px-2 py-0.5 text-[11px]"
+              style={{ background: "var(--bg-input)", borderColor: "var(--border-subtle)" }}
             />
-            <button
-              type="button"
-              disabled={!goalInput.trim()}
-              onClick={() => {
-                if (!goalInput.trim()) return;
-                void applyControl({ set_goal: { text: goalInput.trim() } });
-                setGoalInput("");
-              }}
-              className="rounded border px-2 py-1 text-xs hover:bg-[var(--bg-hover)] disabled:opacity-40"
-              style={{ borderColor: "var(--border-default)" }}
-            >
-              设定
-            </button>
           </div>
         )}
       </section>
@@ -509,13 +681,15 @@ export const OverviewPanel: React.FC<{
             <span>待办清单</span>
           </span>
           <span className="tabular text-[11px]" style={{ color: "var(--text-muted)" }}>
-            {todos.filter((t) => t.status === "completed").length}/{todos.length}
+            {todos.filter((t) => t.status === "done" || t.status === "completed").length}/{todos.length}
           </span>
         </div>
 
         {todoByPhase.map(([phase, list]) => {
           const collapsed = Boolean(collapsedPhases[phase]);
-          const done = list.filter((x) => x.item.status === "completed").length;
+          const done = list.filter(
+            (x) => x.item.status === "done" || x.item.status === "completed",
+          ).length;
           return (
             <div key={phase} className="space-y-1">
               <button
@@ -531,7 +705,9 @@ export const OverviewPanel: React.FC<{
                 </span>
               </button>
               {!collapsed &&
-                list.map(({ item, index }) => (
+                list.map(({ item, index }) => {
+                  const isDone = item.status === "done" || item.status === "completed";
+                  return (
                   <div
                     key={index}
                     className="group flex items-start gap-1.5 rounded px-1.5 py-1 hover:bg-[var(--bg-hover)]"
@@ -541,29 +717,23 @@ export const OverviewPanel: React.FC<{
                       onClick={() => cycleTodoStatus(index)}
                       className="mt-0.5 shrink-0 rounded border px-1 text-[10px]"
                       style={{
-                        borderColor:
-                          item.status === "completed"
-                            ? "var(--ok)"
-                            : item.status === "in_progress"
-                              ? "var(--accent)"
-                              : "var(--border-strong)",
-                        color:
-                          item.status === "completed"
-                            ? "var(--ok)"
-                            : item.status === "in_progress"
-                              ? "var(--accent)"
-                              : "var(--text-muted)",
+                        borderColor: isDone
+                          ? "var(--ok)"
+                          : item.status === "in_progress"
+                            ? "var(--accent)"
+                            : "var(--border-strong)",
+                        color: isDone
+                          ? "var(--ok)"
+                          : item.status === "in_progress"
+                            ? "var(--accent)"
+                            : "var(--text-muted)",
                       }}
                       title="点击切换状态"
                     >
-                      {item.status === "completed"
-                        ? "✓"
-                        : item.status === "in_progress"
-                          ? "…"
-                          : "○"}
+                      {isDone ? "✓" : item.status === "in_progress" ? "…" : "○"}
                     </button>
                     <span
-                      className={`flex-1 break-words ${item.status === "completed" ? "line-through opacity-60" : ""}`}
+                      className={`flex-1 break-words ${isDone ? "line-through opacity-60" : ""}`}
                     >
                       {item.text}
                     </span>
@@ -577,7 +747,8 @@ export const OverviewPanel: React.FC<{
                       <Trash2 size={11} />
                     </button>
                   </div>
-                ))}
+                  );
+                })}
             </div>
           );
         })}
@@ -688,6 +859,53 @@ export const OverviewPanel: React.FC<{
           </div>
         )}
       </section>
+
+      {/* Active Persistent Watches */}
+      {(watchesData?.watches?.length ?? 0) > 0 && (
+        <section
+          className="space-y-2 rounded-md border p-2.5"
+          style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+        >
+          <div className="flex items-center justify-between">
+            <span className="inline-flex items-center gap-1 font-semibold">
+              <Eye size={12} />
+              <span>持久回调 (Watches)</span>
+            </span>
+            <span className="tabular text-[11px]" style={{ color: "var(--text-muted)" }}>
+              {watchesData!.watches.length}
+            </span>
+          </div>
+          <div className="space-y-1">
+            {watchesData!.watches.map((w) => (
+              <div
+                key={w.id}
+                className="flex items-start justify-between gap-2 rounded p-1.5"
+                style={{ background: "var(--bg-surface)" }}
+              >
+                <div className="min-w-0">
+                  <div className="mono truncate font-medium" style={{ color: "var(--accent)" }}>
+                    {w.target} · {w.on_kinds}
+                  </div>
+                  {w.prompt && (
+                    <div className="line-clamp-2 text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                      {w.prompt}
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void removeWatch(w.id)}
+                  className="shrink-0 rounded p-1 hover:bg-[var(--danger-soft)]"
+                  style={{ color: "var(--danger)" }}
+                  title="取消回调"
+                >
+                  <Trash2 size={11} />
+                </button>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
     </div>
   );
 };

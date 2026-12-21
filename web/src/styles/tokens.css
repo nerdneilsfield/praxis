@@ -1,98 +1,357 @@
-/* Hallmark · shape: app screen · genre: modern-minimal · theme: obsidian-paper (custom) · contrast: pass · v2.0.0 */
-/* Critique: high-density developer workbench with restrained semantic signals, strict tabular numerals, zero gradient noise. */
+/* Hallmark · shape: app screen · genre: modern-minimal · theme: japanese-avant-garde (custom) · contrast: pass · v2.0.0 */
+/* Critique: Japanese traditional pigment palette (kinari/sumi/ai/shu/tokiwa/edo-murasaki) with architectural hairline geometry, warm tonal depth, and crisp tabular telemetry. */
 
-:root,
-[data-theme="dark"] {
-  --bg-canvas: #0f1115;
-  --bg-surface: #15181e;
-  --bg-elevated: #1c2028;
-  --bg-hover: #232833;
-  --bg-active: #28303e;
-  --bg-code: #12151b;
-  --bg-input: #14171d;
-
-  --border-subtle: #232834;
-  --border-default: #2e3545;
-  --border-strong: #434d63;
-
-  --text-primary: #e8ecf4;
-  --text-secondary: #9ba5b8;
-  --text-muted: #6c7689;
-  --text-inverse: #0f1115;
-
-  --accent: #38bdf8;
-  --accent-hover: #7dd3fc;
-  --accent-soft: rgba(56, 189, 248, 0.14);
-  --accent-border: rgba(56, 189, 248, 0.36);
-
-  --user-bar: #a78bfa;
-  --assistant-bar: #38bdf8;
-  --ok: #34d399;
-  --ok-soft: rgba(52, 211, 153, 0.14);
-  --warn: #fbbf24;
-  --warn-soft: rgba(251, 191, 36, 0.14);
-  --danger: #f87171;
-  --danger-soft: rgba(248, 113, 113, 0.15);
-
-  --diff-add-bg: rgba(52, 211, 153, 0.12);
-  --diff-add-fg: #6ee7b7;
-  --diff-del-bg: rgba(248, 113, 113, 0.13);
-  --diff-del-fg: #fca5a5;
-  --diff-hunk-bg: rgba(56, 189, 248, 0.1);
-  --diff-hunk-fg: #7dd3fc;
-
-  --focus-ring: #38bdf8;
-  --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.45);
-
-  --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif;
-  --font-mono: "JetBrains Mono", "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+:root {
+  --font-sans: "Inter", "SF Pro Text", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Hiragino Kaku Gothic ProN", sans-serif;
+  --font-display: "Inter", "SF Pro Display", -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", sans-serif;
+  --font-mono: "JetBrains Mono", "SF Mono", "Fira Code", Menlo, Monaco, Consolas, monospace;
 
   --radius-sm: 4px;
-  --radius-md: 6px;
-  --radius-lg: 10px;
-  --dur-micro: 120ms;
-  --dur-short: 180ms;
+  --radius-md: 7px;
+  --radius-lg: 11px;
+  --dur-micro: 110ms;
+  --dur-short: 170ms;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+
+  --density-pad-y: 0.5rem;
+  --density-gap: 10px;
+  --prose-size: 14px;
 }
 
-[data-theme="light"] {
-  --bg-canvas: #f8f7f4;
-  --bg-surface: #ffffff;
-  --bg-elevated: #f1efe9;
-  --bg-hover: #eae7df;
-  --bg-active: #e2dfd5;
-  --bg-code: #f3f1ec;
+[data-density="compact"] {
+  --density-pad-y: 0.32rem;
+  --density-gap: 6px;
+}
+[data-density="comfortable"] {
+  --density-pad-y: 0.5rem;
+  --density-gap: 10px;
+}
+[data-density="spacious"] {
+  --density-pad-y: 0.72rem;
+  --density-gap: 14px;
+}
+
+[data-font-scale="sm"] {
+  --prose-size: 13px;
+}
+[data-font-scale="md"] {
+  --prose-size: 14px;
+}
+[data-font-scale="lg"] {
+  --prose-size: 15.5px;
+}
+
+/* ============================================================================
+   1. 墨夜・藍朱 (Sumi-Yoru) — Default Dark · 漆墨 × 浅縹 × 東雲朱
+   ============================================================================ */
+:root,
+[data-theme="dark"],
+[data-palette="sumi"] {
+  color-scheme: dark;
+  --bg-canvas: #131519;
+  --bg-surface: #181b21;
+  --bg-surface-glass: rgba(24, 27, 33, 0.84);
+  --bg-elevated: #21252e;
+  --bg-hover: #282d38;
+  --bg-active: #2d3442;
+  --bg-code: #14171c;
+  --bg-input: #15181e;
+
+  --border-subtle: #252a34;
+  --border-default: #323845;
+  --border-strong: #495264;
+
+  --text-primary: #f2f0ea;     /* 胡粉 Gofun */
+  --text-secondary: #b9b8b3;   /* 銀鼠 Gin-nezumi */
+  --text-muted: #7f838c;       /* 鈍色 Nibi-iro */
+  --text-inverse: #131519;
+
+  --accent: #6fb3d2;           /* 浅縹 Asahanada (light indigo) */
+  --accent-hover: #8fc8e2;
+  --accent-soft: rgba(111, 179, 210, 0.14);
+  --accent-border: rgba(111, 179, 210, 0.36);
+
+  --signal: #f08354;           /* 東雲・朱 Shinonome-Shu (vermilion highlight) */
+  --signal-soft: rgba(240, 131, 84, 0.15);
+  --signal-border: rgba(240, 131, 84, 0.38);
+
+  --user-bar: #b7a8d6;         /* 藤紫 Edo-murasaki light */
+  --assistant-bar: #6fb3d2;    /* 浅縹 Ai-iro light */
+  --ok: #68be8d;               /* 若竹 Wakatake */
+  --ok-soft: rgba(104, 190, 141, 0.14);
+  --warn: #e9b95a;             /* 山吹 Yamabuki */
+  --warn-soft: rgba(233, 185, 90, 0.15);
+  --danger: #f0778f;           /* 紅梅・珊瑚 Kurenai light */
+  --danger-soft: rgba(240, 119, 143, 0.15);
+
+  --diff-add-bg: rgba(104, 190, 141, 0.13);
+  --diff-add-fg: #8fd4ac;
+  --diff-del-bg: rgba(240, 119, 143, 0.14);
+  --diff-del-fg: #f7a3b4;
+  --diff-hunk-bg: rgba(111, 179, 210, 0.12);
+  --diff-hunk-fg: #99cee6;
+
+  --focus-ring: #f08354;
+  --shadow-popover: 0 16px 40px rgba(0, 0, 0, 0.52), 0 0 0 1px rgba(255, 255, 255, 0.04);
+}
+
+/* ============================================================================
+   2. 生成・藍朱 (Kinari & Ai-Shu) — Default Light · 生成和紙 × 藍色 × 朱色
+   ============================================================================ */
+[data-theme="light"],
+[data-palette="kinari"] {
+  color-scheme: light;
+  --bg-canvas: #fbfaf5;        /* 生成色 Kinari-iro */
+  --bg-surface: #ffffff;       /* 白練 Shironeri */
+  --bg-surface-glass: rgba(255, 255, 255, 0.86);
+  --bg-elevated: #f2f0e8;      /* 鳥の子 Torinoko */
+  --bg-hover: #ebe8de;
+  --bg-active: #e3ecf1;        /* 藍白淡 */
+  --bg-code: #f5f3ec;
   --bg-input: #ffffff;
 
-  --border-subtle: #e5e2d9;
-  --border-default: #d4d0c5;
-  --border-strong: #b4afa2;
+  --border-subtle: #e5e2d8;
+  --border-default: #d3cfc2;
+  --border-strong: #b1aba0;
 
-  --text-primary: #1a1d24;
-  --text-secondary: #525969;
-  --text-muted: #788092;
-  --text-inverse: #ffffff;
+  --text-primary: #262626;     /* 墨黒 Sumi */
+  --text-secondary: #545351;   /* 消炭 Keshizumi */
+  --text-muted: #7a7977;       /* 鉛色 Namari */
+  --text-inverse: #fbfaf5;
 
-  --accent: #0284c7;
-  --accent-hover: #0369a1;
-  --accent-soft: rgba(2, 132, 199, 0.1);
-  --accent-border: rgba(2, 132, 199, 0.34);
+  --accent: #165e83;           /* 藍色 Ai-iro */
+  --accent-hover: #0e4766;
+  --accent-soft: #e3ecf1;
+  --accent-border: rgba(22, 94, 131, 0.36);
 
-  --user-bar: #7c3aed;
-  --assistant-bar: #0284c7;
-  --ok: #059669;
-  --ok-soft: rgba(5, 150, 105, 0.1);
-  --warn: #d97706;
-  --warn-soft: rgba(217, 119, 6, 0.12);
-  --danger: #dc2626;
-  --danger-soft: rgba(220, 38, 38, 0.1);
+  --signal: #eb6101;           /* 朱色 Shu-iro */
+  --signal-soft: #fbe6d9;
+  --signal-border: rgba(235, 97, 1, 0.38);
 
-  --diff-add-bg: rgba(5, 150, 105, 0.1);
-  --diff-add-fg: #047857;
-  --diff-del-bg: rgba(220, 38, 38, 0.09);
-  --diff-del-fg: #b91c1c;
-  --diff-hunk-bg: rgba(2, 132, 199, 0.08);
-  --diff-hunk-fg: #0369a1;
+  --user-bar: #745399;         /* 江戸紫 Edo-murasaki */
+  --assistant-bar: #165e83;    /* 藍色 Ai-iro */
+  --ok: #006e54;               /* 萌黄・常磐 Moegi */
+  --ok-soft: #dfede8;
+  --warn: #b77712;             /* 黄蘗 Kihada */
+  --warn-soft: #f9eed9;
+  --danger: #d7003a;           /* 紅 Kurenai */
+  --danger-soft: #f9e0e6;
 
-  --focus-ring: #0284c7;
-  --shadow-popover: 0 10px 28px rgba(15, 23, 42, 0.14);
+  --diff-add-bg: #dfede8;
+  --diff-add-fg: #005842;
+  --diff-del-bg: #f9e0e6;
+  --diff-del-fg: #a9002d;
+  --diff-hunk-bg: #e3ecf1;
+  --diff-hunk-fg: #124b69;
+
+  --focus-ring: #eb6101;
+  --shadow-popover: 0 14px 36px rgba(38, 38, 38, 0.12), 0 1px 3px rgba(38, 38, 38, 0.06);
+}
+
+/* ============================================================================
+   3. 青磁・月白 (Seiji-Geppaku) — Light · 月白磁器 × 青磁 × 紅珊瑚
+   ============================================================================ */
+[data-palette="seiji"] {
+  color-scheme: light;
+  --bg-canvas: #f3f6f4;        /* 月白 Geppaku */
+  --bg-surface: #fbfdfc;
+  --bg-surface-glass: rgba(251, 253, 252, 0.86);
+  --bg-elevated: #e7eeea;
+  --bg-hover: #dde7e2;
+  --bg-active: #d5e6df;
+  --bg-code: #edf2ef;
+  --bg-input: #ffffff;
+
+  --border-subtle: #dae3de;
+  --border-default: #c3d0c9;
+  --border-strong: #9cb0a6;
+
+  --text-primary: #1c2421;
+  --text-secondary: #4a5751;
+  --text-muted: #707f78;
+  --text-inverse: #fbfdfc;
+
+  --accent: #1d6b62;           /* 青磁・深緑 Seiji */
+  --accent-hover: #14524b;
+  --accent-soft: #d9ece8;
+  --accent-border: rgba(29, 107, 98, 0.36);
+
+  --signal: #d14e38;           /* 茜・珊瑚 Akane */
+  --signal-soft: #fae4e0;
+  --signal-border: rgba(209, 78, 56, 0.38);
+
+  --user-bar: #5b508a;         /* 桔梗 Kikyo */
+  --assistant-bar: #1d6b62;
+  --ok: #1b7340;
+  --ok-soft: #ddf0e4;
+  --warn: #b07418;
+  --warn-soft: #f7ecd6;
+  --danger: #c42742;
+  --danger-soft: #f8dfe4;
+
+  --diff-add-bg: #ddf0e4;
+  --diff-add-fg: #12562e;
+  --diff-del-bg: #f8dfe4;
+  --diff-del-fg: #9c1d33;
+  --diff-hunk-bg: #d9ece8;
+  --diff-hunk-fg: #14524b;
+
+  --focus-ring: #d14e38;
+  --shadow-popover: 0 14px 36px rgba(28, 36, 33, 0.12);
+}
+
+/* ============================================================================
+   4. 利休・和紙 (Rikyu-Washi) — Light · 砂色和紙 × 利休茶 × 柿渋
+   ============================================================================ */
+[data-palette="rikyu"] {
+  color-scheme: light;
+  --bg-canvas: #f5f1e8;        /* 砂色 Suna-iro */
+  --bg-surface: #fdfbf6;
+  --bg-surface-glass: rgba(253, 251, 246, 0.88);
+  --bg-elevated: #ece6d9;
+  --bg-hover: #e4ddcd;
+  --bg-active: #e2e5d6;
+  --bg-code: #efeae0;
+  --bg-input: #ffffff;
+
+  --border-subtle: #e1daca;
+  --border-default: #cdc3ae;
+  --border-strong: #aaa089;
+
+  --text-primary: #29251f;     /* 焦茶墨 */
+  --text-secondary: #575046;
+  --text-muted: #7f776a;
+  --text-inverse: #fdfbf6;
+
+  --accent: #4a6242;           /* 利休茶・千歳緑 Rikyu */
+  --accent-hover: #384c31;
+  --accent-soft: #e1eadc;
+  --accent-border: rgba(74, 98, 66, 0.36);
+
+  --signal: #bd4b29;           /* 柿渋 Kakishibu */
+  --signal-soft: #f7e2da;
+  --signal-border: rgba(189, 75, 41, 0.38);
+
+  --user-bar: #72536e;         /* 葡萄茶 */
+  --assistant-bar: #4a6242;
+  --ok: #2d6b45;
+  --ok-soft: #dfece3;
+  --warn: #a66f14;
+  --warn-soft: #f6ebd5;
+  --danger: #b82935;
+  --danger-soft: #f7dfe1;
+
+  --diff-add-bg: #dfece3;
+  --diff-add-fg: #215234;
+  --diff-del-bg: #f7dfe1;
+  --diff-del-fg: #8f1d27;
+  --diff-hunk-bg: #e1eadc;
+  --diff-hunk-fg: #384c31;
+
+  --focus-ring: #bd4b29;
+  --shadow-popover: 0 14px 36px rgba(41, 37, 31, 0.13);
+}
+
+/* ============================================================================
+   5. 濃藍・銀鼠 (Kachi-iro) — Dark · 武士褐返藍 × 勿忘草 × 銀朱
+   ============================================================================ */
+[data-palette="kachi"] {
+  color-scheme: dark;
+  --bg-canvas: #0d121c;        /* 褐返 Kachikaeshi */
+  --bg-surface: #131a27;
+  --bg-surface-glass: rgba(19, 26, 39, 0.85);
+  --bg-elevated: #1b2436;
+  --bg-hover: #222e44;
+  --bg-active: #273752;
+  --bg-code: #0f1521;
+  --bg-input: #111824;
+
+  --border-subtle: #1e293d;
+  --border-default: #2b3a54;
+  --border-strong: #415577;
+
+  --text-primary: #edf1f7;
+  --text-secondary: #a8b5ca;
+  --text-muted: #707f99;
+  --text-inverse: #0d121c;
+
+  --accent: #7cc0eb;           /* 勿忘草 Wasurenagusa */
+  --accent-hover: #9fd2f2;
+  --accent-soft: rgba(124, 192, 235, 0.15);
+  --accent-border: rgba(124, 192, 235, 0.36);
+
+  --signal: #f48660;           /* 銀朱 Ginshu */
+  --signal-soft: rgba(244, 134, 96, 0.16);
+  --signal-border: rgba(244, 134, 96, 0.38);
+
+  --user-bar: #b3a4e8;
+  --assistant-bar: #7cc0eb;
+  --ok: #5ec499;
+  --ok-soft: rgba(94, 196, 153, 0.14);
+  --warn: #ecc062;
+  --warn-soft: rgba(236, 192, 98, 0.15);
+  --danger: #f2798f;
+  --danger-soft: rgba(242, 121, 143, 0.15);
+
+  --diff-add-bg: rgba(94, 196, 153, 0.13);
+  --diff-add-fg: #87d8b5;
+  --diff-del-bg: rgba(242, 121, 143, 0.14);
+  --diff-del-fg: #f8a2b2;
+  --diff-hunk-bg: rgba(124, 192, 235, 0.12);
+  --diff-hunk-fg: #a1d2f0;
+
+  --focus-ring: #f48660;
+  --shadow-popover: 0 18px 44px rgba(3, 8, 18, 0.62);
+}
+
+/* ============================================================================
+   6. 黒曜・金継ぎ (Kintsugi) — Dark · 黒漆 × 金継ぎ × 青竹
+   ============================================================================ */
+[data-palette="kintsugi"] {
+  color-scheme: dark;
+  --bg-canvas: #11100f;        /* 黒漆 Kuro-urushi */
+  --bg-surface: #181715;
+  --bg-surface-glass: rgba(24, 23, 21, 0.86);
+  --bg-elevated: #22201d;
+  --bg-hover: #2c2925;
+  --bg-active: #342f26;
+  --bg-code: #141311;
+  --bg-input: #161513;
+
+  --border-subtle: #282521;
+  --border-default: #38342d;
+  --border-strong: #534c41;
+
+  --text-primary: #f4efe6;     /* 象牙 Zoge */
+  --text-secondary: #bcb4a7;
+  --text-muted: #847c71;
+  --text-inverse: #11100f;
+
+  --accent: #dfa84c;           /* 金継ぎ Kin */
+  --accent-hover: #ecc071;
+  --accent-soft: rgba(223, 168, 76, 0.15);
+  --accent-border: rgba(223, 168, 76, 0.38);
+
+  --signal: #e86f4c;           /* 朱漆 Shu-urushi */
+  --signal-soft: rgba(232, 111, 76, 0.16);
+  --signal-border: rgba(232, 111, 76, 0.4);
+
+  --user-bar: #c4a4cf;         /* 古代紫 */
+  --assistant-bar: #dfa84c;
+  --ok: #6bbf91;               /* 青竹 */
+  --ok-soft: rgba(107, 191, 145, 0.14);
+  --warn: #ebbf65;
+  --warn-soft: rgba(235, 191, 101, 0.15);
+  --danger: #ec757f;
+  --danger-soft: rgba(236, 117, 127, 0.16);
+
+  --diff-add-bg: rgba(107, 191, 145, 0.13);
+  --diff-add-fg: #92d4af;
+  --diff-del-bg: rgba(236, 117, 127, 0.14);
+  --diff-del-fg: #f5a0a7;
+  --diff-hunk-bg: rgba(223, 168, 76, 0.12);
+  --diff-hunk-fg: #ecc071;
+
+  --focus-ring: #dfa84c;
+  --shadow-popover: 0 18px 44px rgba(0, 0, 0, 0.62);
 }

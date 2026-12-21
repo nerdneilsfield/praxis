@@ -3,7 +3,9 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Clock,
   Download,
+  Eye,
   FileBox,
+  History,
   Plus,
   RefreshCw,
   Square,
@@ -22,6 +24,14 @@ export const JobsArtifactsPanel: React.FC<{ sessionId: string }> = ({ sessionId 
   const [subTab, setSubTab] = useState<"jobs" | "artifacts" | "schedules">("jobs");
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [jobLog, setJobLog] = useState<string>("");
+  const [previewArtifact, setPreviewArtifact] = useState<{
+    id: string;
+    name: string;
+    mime: string;
+    text?: string;
+    imgUrl?: string;
+  } | null>(null);
+  const [scheduleRunsMap, setScheduleRunsMap] = useState<Record<string, unknown[]>>({});
 
   const [schedKind, setSchedKind] = useState<ScheduleKind>("every");
   const [schedSpec, setSchedSpec] = useState("30m");
@@ -79,6 +89,57 @@ export const JobsArtifactsPanel: React.FC<{ sessionId: string }> = ({ sessionId 
       const a = document.createElement("a");
       a.href = url;
       a.click();
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const togglePreviewArtifact = async (art: { id: string; name?: string | null; mime?: string | null }) => {
+    if (previewArtifact?.id === art.id) {
+      setPreviewArtifact(null);
+      return;
+    }
+    const mime = art.mime || "application/octet-stream";
+    try {
+      if (mime.startsWith("image/")) {
+        const url = await mintArtifactDownloadUrl(art.id, sessionId, true);
+        setPreviewArtifact({ id: art.id, name: art.name || art.id, mime, imgUrl: url });
+        return;
+      }
+      const res = await rpc.call("artifacts/read", {
+        session_id: sessionId,
+        ref: art.id,
+        offset: 0,
+        limit: 32768,
+      });
+      const b64 = (res as { bytes_base64?: string }).bytes_base64 ?? "";
+      let text = "";
+      try {
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      } catch {
+        text = "(二进制内容，请使用下载按钮获取)";
+      }
+      setPreviewArtifact({ id: art.id, name: art.name || art.id, mime, text });
+    } catch (err) {
+      pushToast("error", `预览产物失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const loadScheduleRuns = async (id: string) => {
+    if (scheduleRunsMap[id]) {
+      setScheduleRunsMap((m) => {
+        const next = { ...m };
+        delete next[id];
+        return next;
+      });
+      return;
+    }
+    try {
+      const res = await rpc.call("schedule/runs", { schedule_id: id, limit: 10 });
+      setScheduleRunsMap((m) => ({ ...m, [id]: res.items ?? [] }));
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : String(err));
     }
@@ -234,27 +295,58 @@ export const JobsArtifactsPanel: React.FC<{ sessionId: string }> = ({ sessionId 
               artifacts.map((art) => (
                 <div
                   key={art.id}
-                  className="flex items-center justify-between gap-2 rounded-md border px-2.5 py-2"
+                  className="space-y-2 rounded-md border px-2.5 py-2"
                   style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
                 >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5 font-medium">
-                      <FileBox size={13} style={{ color: "var(--accent)" }} />
-                      <span className="truncate">{art.name || art.id.slice(0, 12)}</span>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 font-medium">
+                        <FileBox size={13} style={{ color: "var(--accent)" }} />
+                        <span className="truncate">{art.name || art.id.slice(0, 12)}</span>
+                      </div>
+                      <div className="mono tabular text-[11px]" style={{ color: "var(--text-muted)" }}>
+                        {art.mime || "application/octet-stream"} · {(art.size / 1024).toFixed(1)} KiB
+                      </div>
                     </div>
-                    <div className="mono tabular text-[11px]" style={{ color: "var(--text-muted)" }}>
-                      {art.mime || "application/octet-stream"} · {(art.size / 1024).toFixed(1)} KiB
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => void togglePreviewArtifact(art)}
+                        className="inline-flex items-center gap-1 rounded border px-2 py-1 hover:bg-[var(--bg-hover)]"
+                        style={{ borderColor: "var(--border-default)", color: "var(--text-secondary)" }}
+                        title="只读预览产物"
+                      >
+                        <Eye size={12} />
+                        <span>{previewArtifact?.id === art.id ? "收起" : "预览"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void downloadArtifact(art.id)}
+                        className="inline-flex items-center gap-1 rounded border px-2 py-1 hover:bg-[var(--bg-hover)]"
+                        style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
+                      >
+                        <Download size={12} />
+                        <span>下载</span>
+                      </button>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => void downloadArtifact(art.id)}
-                    className="inline-flex shrink-0 items-center gap-1 rounded border px-2 py-1 hover:bg-[var(--bg-hover)]"
-                    style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
-                  >
-                    <Download size={12} />
-                    <span>下载</span>
-                  </button>
+                  {previewArtifact?.id === art.id && (
+                    previewArtifact.imgUrl ? (
+                      <img
+                        src={previewArtifact.imgUrl}
+                        alt={previewArtifact.name}
+                        className="max-h-64 rounded border object-contain"
+                        style={{ borderColor: "var(--border-subtle)" }}
+                      />
+                    ) : (
+                      <pre
+                        className="mono m-0 max-h-60 overflow-auto whitespace-pre-wrap rounded border p-2 text-[11px]"
+                        style={{ background: "var(--bg-code)", borderColor: "var(--border-subtle)" }}
+                      >
+                        {previewArtifact.text || "(空内容)"}
+                      </pre>
+                    )
+                  )}
                 </div>
               ))
             )}
@@ -311,29 +403,51 @@ export const JobsArtifactsPanel: React.FC<{ sessionId: string }> = ({ sessionId 
             {schedules.map((sc) => (
               <div
                 key={sc.id}
-                className="flex items-start justify-between gap-2 rounded-md border p-2.5"
+                className="space-y-1.5 rounded-md border p-2.5"
                 style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
               >
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5 font-medium">
-                    <Clock size={12} style={{ color: "var(--accent)" }} />
-                    <span className="mono">
-                      {sc.kind} {sc.spec}
-                    </span>
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 font-medium">
+                      <Clock size={12} style={{ color: "var(--accent)" }} />
+                      <span className="mono">
+                        {sc.kind} {sc.spec}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 break-words">{sc.prompt}</div>
+                    <div className="mono mt-0.5 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                      下次触发: {sc.next_at}
+                    </div>
                   </div>
-                  <div className="mt-0.5 break-words">{sc.prompt}</div>
-                  <div className="mono mt-0.5 text-[11px]" style={{ color: "var(--text-muted)" }}>
-                    下次触发: {sc.next_at}
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => void loadScheduleRuns(sc.id)}
+                      className="rounded p-1 hover:bg-[var(--bg-hover)]"
+                      title="查看历史运行记录"
+                    >
+                      <History size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void removeSchedule(sc.id)}
+                      className="rounded p-1 hover:bg-[var(--danger-soft)]"
+                      style={{ color: "var(--danger)" }}
+                    >
+                      <Trash2 size={12} />
+                    </button>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void removeSchedule(sc.id)}
-                  className="rounded p-1 hover:bg-[var(--danger-soft)]"
-                  style={{ color: "var(--danger)" }}
-                >
-                  <Trash2 size={12} />
-                </button>
+                {scheduleRunsMap[sc.id] && (
+                  <pre
+                    className="mono m-0 max-h-40 overflow-auto whitespace-pre-wrap rounded border p-2 text-[10px]"
+                    style={{ background: "var(--bg-code)", borderColor: "var(--border-subtle)" }}
+                  >
+                    {scheduleRunsMap[sc.id].length === 0
+                      ? "(尚无触发历史)"
+                      : JSON.stringify(scheduleRunsMap[sc.id], null, 2)}
+                  </pre>
+                )}
               </div>
             ))}
           </div>
@@ -342,3 +456,4 @@ export const JobsArtifactsPanel: React.FC<{ sessionId: string }> = ({ sessionId 
     </div>
   );
 };
+export default JobsArtifactsPanel;

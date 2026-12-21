@@ -255,7 +255,21 @@ export class SessionSyncManager {
         });
         // Only toast live decisions after initial backlog replay finishes.
         if (this.watchCaughtUp) {
+          const summary = String(payload.summary ?? payload.kind ?? "decision");
           store.pushToast("warn", `有新的待决定事项 (${String(payload.kind ?? "decision")})`);
+          if (
+            store.notificationsEnabled &&
+            typeof Notification !== "undefined" &&
+            Notification.permission === "granted" &&
+            document.visibilityState !== "visible"
+          ) {
+            const n = new Notification("Praxis · 待决定事项", { body: summary });
+            n.onclick = () => {
+              window.focus();
+              useAppStore.getState().selectSession(notif.session_id);
+              useAppStore.getState().openRightTab("decisions");
+            };
+          }
         }
       }
     } else if (notif.kind === "decision_resolved") {
@@ -342,6 +356,19 @@ export class SessionSyncManager {
           void rpc
             .call("session/markRead", { session_id: sessionId, through_seq: ev.seq })
             .catch(() => {});
+        } else if (
+          store.notificationsEnabled &&
+          typeof Notification !== "undefined" &&
+          Notification.permission === "granted" &&
+          document.visibilityState !== "visible"
+        ) {
+          const n = new Notification("Praxis · 回合已完成", {
+            body: `会话 ${sessionId.slice(0, 8)} 已完成当前回复`,
+          });
+          n.onclick = () => {
+            window.focus();
+            useAppStore.getState().selectSession(sessionId);
+          };
         }
       }
     } else if (notif.type === "delta") {

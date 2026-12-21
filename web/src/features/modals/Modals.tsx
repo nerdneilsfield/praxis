@@ -1,9 +1,35 @@
 import React, { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Bot, Command, GitFork, Loader2, Search, X } from "lucide-react";
+import { Command as Cmdk } from "cmdk";
+import {
+  Activity,
+  AlertTriangle,
+  Bot,
+  CheckCircle2,
+  Command,
+  Eye,
+  GitFork,
+  KeyRound,
+  Loader2,
+  Palette,
+  Power,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Server,
+  Sparkles,
+  Wrench,
+  X,
+} from "lucide-react";
 import { rpc } from "../../rpc/client";
-import type { SearchHit } from "../../rpc/types.generated";
-import { useAppStore } from "../../stores/app";
+import type { SearchHit, SearchSort } from "../../rpc/types.generated";
+import {
+  DETAIL_PRESET_META,
+  DETAIL_PRESET_ORDER,
+  JAPANESE_PALETTES,
+  useAppStore,
+  type StatusModalTab,
+} from "../../stores/app";
 import { SLASH_COMMANDS } from "../chat/slashCommands";
 
 const ModalShell: React.FC<{
@@ -13,12 +39,12 @@ const ModalShell: React.FC<{
   children: React.ReactNode;
 }> = ({ title, onClose, wide, children }) => (
   <div
-    className="fixed inset-0 z-40 flex items-start justify-center p-4 pt-14 sm:p-6 sm:pt-16"
-    style={{ background: "rgba(0,0,0,0.62)" }}
+    className="fixed inset-0 z-40 flex items-start justify-center p-4 pt-12 sm:p-6 sm:pt-14"
+    style={{ background: "rgba(10, 12, 16, 0.62)", backdropFilter: "blur(4px)" }}
     onClick={onClose}
   >
     <div
-      className={`flex max-h-[80vh] w-full flex-col overflow-hidden rounded-lg border ${wide ? "max-w-3xl" : "max-w-xl"}`}
+      className={`praxis-animate-in flex max-h-[82vh] w-full flex-col overflow-hidden rounded-xl border ${wide ? "max-w-4xl" : "max-w-xl"}`}
       style={{
         background: "var(--bg-surface)",
         borderColor: "var(--border-strong)",
@@ -45,6 +71,40 @@ const ModalShell: React.FC<{
   </div>
 );
 
+/** Render UTF-8 byte ranges highlighted cleanly inside a search snippet. */
+function renderHighlightedSnippet(snippet: string, ranges?: [unknown, unknown][]): React.ReactNode {
+  if (!ranges || ranges.length === 0) return snippet;
+  const bytes = new TextEncoder().encode(snippet);
+  const decoder = new TextDecoder();
+  const nodes: React.ReactNode[] = [];
+  let cursor = 0;
+
+  for (let i = 0; i < ranges.length; i++) {
+    const start = Number(ranges[i][0]);
+    const end = Number(ranges[i][1]);
+    if (Number.isNaN(start) || Number.isNaN(end) || start < cursor || end <= start || end > bytes.length) {
+      continue;
+    }
+    if (start > cursor) {
+      nodes.push(decoder.decode(bytes.subarray(cursor, start)));
+    }
+    nodes.push(
+      <mark
+        key={i}
+        className="rounded px-0.5 font-medium"
+        style={{ background: "var(--signal-soft)", color: "var(--signal)" }}
+      >
+        {decoder.decode(bytes.subarray(start, end))}
+      </mark>,
+    );
+    cursor = end;
+  }
+  if (cursor < bytes.length) {
+    nodes.push(decoder.decode(bytes.subarray(cursor)));
+  }
+  return nodes.length > 0 ? nodes : snippet;
+}
+
 export const Modals: React.FC<{
   onJumpToSeq: (sessionId: string, seq: number) => void;
   onRunSlashCommand: (cmdText: string) => void;
@@ -52,18 +112,39 @@ export const Modals: React.FC<{
   const queryClient = useQueryClient();
   const activeModal = useAppStore((s) => s.activeModal);
   const setActiveModal = useAppStore((s) => s.setActiveModal);
+  const statusTab = useAppStore((s) => s.statusModalTab);
+  const setStatusTab = useAppStore((s) => s.setStatusModalTab);
   const activeSessionId = useAppStore((s) => s.activeSessionId);
   const selectedWorkspace = useAppStore((s) => s.selectedWorkspace);
   const defaultWorkspace = useAppStore((s) => s.defaultWorkspace);
+  const allowDaemonStop = useAppStore((s) => s.allowDaemonStop);
   const selectSession = useAppStore((s) => s.selectSession);
+  const setPalette = useAppStore((s) => s.setPalette);
+  const setDetailPreset = useAppStore((s) => s.setDetailPreset);
+  const openRightTab = useAppStore((s) => s.openRightTab);
+  const setDraftText = useAppStore((s) => s.setDraftText);
   const pushToast = useAppStore((s) => s.pushToast);
 
-  const [paletteQuery, setPaletteQuery] = useState("");
+  // Search modal state
   const [searchQuery, setSearchQuery] = useState("");
+  const [searchScope, setSearchScope] = useState<"all" | "project" | "session">("all");
+  const [searchSort, setSearchSort] = useState<SearchSort>("relevance");
   const [searchKinds, setSearchKinds] = useState<string[]>([]);
   const [searchHits, setSearchHits] = useState<SearchHit[]>([]);
+  const [searchNextBefore, setSearchNextBefore] = useState<number | null>(null);
   const [searching, setSearching] = useState(false);
-  const [statusTab, setStatusTab] = useState<"daemon" | "doctor" | "mcp" | "skills" | "logs">("daemon");
+
+  // Outline filter
+  const [outlineFilter, setOutlineFilter] = useState("");
+
+  // Log filters
+  const [logLevel, setLogLevel] = useState("");
+  const [logGrep, setLogGrep] = useState("");
+  const [logExclude, setLogExclude] = useState("");
+  const [logStderr, setLogStderr] = useState(false);
+  const [logLines, setLogLines] = useState(200);
+
+  const effectiveWorkspace = selectedWorkspace ?? defaultWorkspace ?? undefined;
 
   const { data: sessionsData } = useQuery({
     queryKey: ["sessions"],
@@ -89,152 +170,277 @@ export const Modals: React.FC<{
       rpc.call("session/historyPage", {
         session_id: activeSessionId!,
         outline: true,
-        limit: 100,
+        limit: 200,
       }),
     enabled: activeModal === "outline" && Boolean(activeSessionId),
   });
 
-  const { data: daemonStatus } = useQuery({
+  const { data: daemonStatus, refetch: refetchDaemon } = useQuery({
     queryKey: ["daemon-status"],
     queryFn: () => rpc.call("daemon/status", {}),
     enabled: activeModal === "status" && statusTab === "daemon",
   });
 
-  const { data: doctorData } = useQuery({
-    queryKey: ["doctor", selectedWorkspace ?? defaultWorkspace],
+  const { data: doctorData, refetch: refetchDoctor } = useQuery({
+    queryKey: ["doctor", effectiveWorkspace],
     queryFn: () =>
       rpc.call("doctor/run", {
-        workspace: selectedWorkspace ?? defaultWorkspace ?? undefined,
+        workspace: effectiveWorkspace,
         session_id: activeSessionId ?? undefined,
       }),
     enabled: activeModal === "status" && statusTab === "doctor",
   });
 
   const { data: mcpData } = useQuery({
-    queryKey: ["mcp-list", selectedWorkspace ?? defaultWorkspace],
-    queryFn: () =>
-      rpc.call("mcp/list", { workspace: selectedWorkspace ?? defaultWorkspace ?? undefined }),
+    queryKey: ["mcp-list", effectiveWorkspace],
+    queryFn: () => rpc.call("mcp/list", { workspace: effectiveWorkspace }),
     enabled: activeModal === "status" && statusTab === "mcp",
   });
 
   const { data: skillsData } = useQuery({
-    queryKey: ["skills-list", selectedWorkspace ?? defaultWorkspace],
-    queryFn: () =>
-      rpc.call("skills/list", { workspace: selectedWorkspace ?? defaultWorkspace ?? undefined }),
+    queryKey: ["skills-list", effectiveWorkspace],
+    queryFn: () => rpc.call("skills/list", { workspace: effectiveWorkspace }),
     enabled: activeModal === "status" && statusTab === "skills",
   });
 
-  const { data: logsData } = useQuery({
-    queryKey: ["daemon-logs"],
-    queryFn: () => rpc.call("daemon/logs", { lines: 120 }),
+  const { data: configData } = useQuery({
+    queryKey: ["config-show", effectiveWorkspace],
+    queryFn: () => rpc.call("config/show", { workspace: effectiveWorkspace, sources: true }),
+    enabled: activeModal === "status" && statusTab === "config",
+  });
+
+  const { data: authData } = useQuery({
+    queryKey: ["auth-status"],
+    queryFn: () => rpc.call("auth/status", {}),
+    enabled: activeModal === "status" && statusTab === "auth",
+  });
+
+  const { data: logsData, refetch: refetchLogs, isFetching: logsFetching } = useQuery({
+    queryKey: ["daemon-logs", logLevel, logGrep, logExclude, logStderr, logLines],
+    queryFn: () =>
+      rpc.call("daemon/logs", {
+        lines: logLines,
+        level: logLevel || undefined,
+        grep: logGrep.trim() ? [logGrep.trim()] : undefined,
+        exclude: logExclude.trim() ? [logExclude.trim()] : undefined,
+        stderr: logStderr || undefined,
+      }),
     enabled: activeModal === "status" && statusTab === "logs",
   });
 
-  const paletteFiltered = useMemo(() => {
-    const q = paletteQuery.trim().toLowerCase();
-    const cmds = SLASH_COMMANDS.filter(
-      (c) => !q || c.name.includes(q) || c.desc.toLowerCase().includes(q),
-    );
-    const sessions = (sessionsData?.sessions ?? []).filter(
-      (s) =>
-        !q ||
-        (s.name || "").toLowerCase().includes(q) ||
-        s.title.toLowerCase().includes(q) ||
-        s.session_id.toLowerCase().includes(q),
-    );
-    return { cmds: cmds.slice(0, 12), sessions: sessions.slice(0, 8) };
-  }, [paletteQuery, sessionsData]);
+  const filteredOutline = useMemo(() => {
+    const events = outlineData?.events ?? [];
+    const q = outlineFilter.trim().toLowerCase();
+    if (!q) return events;
+    return events.filter((ev) => {
+      const p = (ev.payload ?? {}) as Record<string, unknown>;
+      return (
+        String(p.text ?? "").toLowerCase().includes(q) ||
+        String(ev.seq).includes(q) ||
+        ev.turn_id.toLowerCase().includes(q)
+      );
+    });
+  }, [outlineData, outlineFilter]);
 
   if (!activeModal) return null;
-
   const close = () => setActiveModal(null);
 
+  // ============================================================================
+  // 1. Raycast/Linear-grade Command Palette powered by `cmdk`
+  // ============================================================================
   if (activeModal === "palette") {
+    const sessions = sessionsData?.sessions ?? [];
     return (
-      <ModalShell title="命令面板 (Cmd+K)" onClose={close}>
-        <div className="border-b p-3" style={{ borderColor: "var(--border-subtle)" }}>
-          <div className="relative">
-            <Command
-              size={14}
-              className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2"
-              style={{ color: "var(--text-muted)" }}
-            />
-            <input
-              autoFocus
-              value={paletteQuery}
-              onChange={(e) => setPaletteQuery(e.target.value)}
-              placeholder="搜索命令或跳转会话..."
-              className="w-full rounded-md border py-1.5 pl-8 pr-3 text-sm"
-              style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
-            />
-          </div>
-        </div>
-        <div className="p-2 text-xs">
-          <div className="px-2 py-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
-            斜杠命令
-          </div>
-          {paletteFiltered.cmds.map((c) => (
-            <button
-              key={c.name}
-              type="button"
-              onClick={() => {
-                close();
-                if (c.needsArg && activeSessionId) {
-                  useAppStore.getState().setDraftText(activeSessionId, `${c.name} `);
-                } else {
-                  onRunSlashCommand(c.name);
-                }
-              }}
-              className="flex w-full items-center justify-between rounded px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+      <div
+        className="fixed inset-0 z-40 flex items-start justify-center p-4 pt-16"
+        style={{ background: "rgba(10, 12, 16, 0.62)", backdropFilter: "blur(4px)" }}
+        onClick={close}
+      >
+        <div
+          className="praxis-animate-in w-full max-w-2xl overflow-hidden rounded-xl border"
+          style={{
+            background: "var(--bg-surface)",
+            borderColor: "var(--border-strong)",
+            boxShadow: "var(--shadow-popover)",
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <Cmdk label="Praxis 命令面板">
+            <div
+              className="flex items-center gap-2 border-b px-3.5 py-2.5"
+              style={{ borderColor: "var(--border-subtle)" }}
             >
-              <span className="mono font-medium" style={{ color: "var(--accent)" }}>
-                {c.usage}
-              </span>
-              <span style={{ color: "var(--text-secondary)" }}>{c.desc}</span>
-            </button>
-          ))}
+              <Command size={15} style={{ color: "var(--signal)" }} />
+              <Cmdk.Input
+                autoFocus
+                placeholder="输入命令、会话名、和色主题或详细层次..."
+                className="w-full border-0 bg-transparent text-sm outline-none"
+              />
+              <kbd
+                className="mono rounded border px-1.5 py-0.5 text-[10px]"
+                style={{ borderColor: "var(--border-default)", color: "var(--text-muted)" }}
+              >
+                ESC
+              </kbd>
+            </div>
+            <Cmdk.List className="max-h-[60vh] overflow-y-auto p-2">
+              <Cmdk.Empty>没有匹配项，试试输入 /help 或会话名</Cmdk.Empty>
 
-          {paletteFiltered.sessions.length > 0 && (
-            <>
-              <div className="mt-2 px-2 py-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
-                切换会话
-              </div>
-              {paletteFiltered.sessions.map((s) => (
-                <button
-                  key={s.session_id}
-                  type="button"
-                  onClick={() => {
-                    selectSession(s.session_id);
-                    close();
-                  }}
-                  className="flex w-full items-center justify-between rounded px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
-                >
-                  <span className="truncate font-medium">
-                    {s.name || s.title || s.session_id.slice(0, 8)}
-                  </span>
-                  <span className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
-                    {s.state}
-                  </span>
-                </button>
-              ))}
-            </>
-          )}
+              <Cmdk.Group heading="斜杠命令">
+                {SLASH_COMMANDS.map((c) => (
+                  <Cmdk.Item
+                    key={c.name}
+                    value={`${c.name} ${c.usage} ${c.desc}`}
+                    onSelect={() => {
+                      close();
+                      if (c.needsArg && activeSessionId) {
+                        setDraftText(activeSessionId, `${c.name} `);
+                      } else {
+                        onRunSlashCommand(c.name);
+                      }
+                    }}
+                  >
+                    <span className="mono font-medium" style={{ color: "var(--accent)" }}>
+                      {c.usage}
+                    </span>
+                    <span className="truncate text-right" style={{ color: "var(--text-secondary)" }}>
+                      {c.desc}
+                    </span>
+                  </Cmdk.Item>
+                ))}
+              </Cmdk.Group>
+
+              {sessions.length > 0 && (
+                <Cmdk.Group heading="切换会话">
+                  {sessions.slice(0, 20).map((s) => (
+                    <Cmdk.Item
+                      key={s.session_id}
+                      value={`session ${s.name ?? ""} ${s.title} ${s.session_id} ${s.workspace}`}
+                      onSelect={() => {
+                        selectSession(s.session_id);
+                        close();
+                      }}
+                    >
+                      <span className="truncate font-medium">
+                        {s.name || s.title || s.session_id.slice(0, 8)}
+                      </span>
+                      <span className="mono shrink-0 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                        {s.state} · #{s.last_seq}
+                      </span>
+                    </Cmdk.Item>
+                  ))}
+                </Cmdk.Group>
+              )}
+
+              <Cmdk.Group heading="和色主题 · Japanese Palettes">
+                {JAPANESE_PALETTES.map((p) => (
+                  <Cmdk.Item
+                    key={p.id}
+                    value={`theme palette ${p.id} ${p.name} ${p.jp} ${p.desc}`}
+                    onSelect={() => {
+                      setPalette(p.id);
+                      close();
+                      pushToast("ok", `已切换至「${p.name}」`);
+                    }}
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <Palette size={12} style={{ color: "var(--signal)" }} />
+                      <span className="font-medium">{p.name}</span>
+                      <span className="inline-flex items-center gap-0.5">
+                        {p.swatches.map((hex, i) => (
+                          <span
+                            key={i}
+                            className="inline-block h-2.5 w-3.5 rounded-sm border"
+                            style={{ background: hex, borderColor: "var(--border-default)" }}
+                          />
+                        ))}
+                      </span>
+                    </span>
+                    <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                      {p.desc}
+                    </span>
+                  </Cmdk.Item>
+                ))}
+              </Cmdk.Group>
+
+              <Cmdk.Group heading="时间线详细层次">
+                {DETAIL_PRESET_ORDER.map((id) => (
+                  <Cmdk.Item
+                    key={id}
+                    value={`detail level ${id} ${DETAIL_PRESET_META[id].label} ${DETAIL_PRESET_META[id].desc}`}
+                    onSelect={() => {
+                      setDetailPreset(id);
+                      close();
+                    }}
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <Eye size={12} style={{ color: "var(--accent)" }} />
+                      <span className="font-medium">{DETAIL_PRESET_META[id].label}</span>
+                    </span>
+                    <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                      {DETAIL_PRESET_META[id].desc}
+                    </span>
+                  </Cmdk.Item>
+                ))}
+              </Cmdk.Group>
+
+              <Cmdk.Group heading="工作台面板">
+                {(
+                  [
+                    ["overview", "概览 · 模型 / 目标 / 待办"],
+                    ["decisions", "审批中心 · 待决定队列"],
+                    ["files", "文件工作台 · 多标签 / CSV 表格 / 图表"],
+                    ["diff", "Diff 对比 · Unified & Split"],
+                    ["jobs", "后台作业 / 产物预览 / 定时任务"],
+                    ["web", "交接 Handoff / 网络抓取与引用"],
+                  ] as const
+                ).map(([tab, label]) => (
+                  <Cmdk.Item
+                    key={tab}
+                    value={`panel workbench ${tab} ${label}`}
+                    onSelect={() => {
+                      openRightTab(tab);
+                      close();
+                    }}
+                  >
+                    <span>{label}</span>
+                    <span className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
+                      {tab}
+                    </span>
+                  </Cmdk.Item>
+                ))}
+              </Cmdk.Group>
+            </Cmdk.List>
+          </Cmdk>
         </div>
-      </ModalShell>
+      </div>
     );
   }
 
+  // ============================================================================
+  // 2. Full FTS5 History Search Modal (Scope, Sort, Match Highlight, Pagination)
+  // ============================================================================
   if (activeModal === "search") {
-    const runSearch = async () => {
+    const runSearch = async (append = false) => {
       if (!searchQuery.trim()) return;
       setSearching(true);
       try {
+        const scope =
+          searchScope === "session" && activeSessionId
+            ? { session_id: activeSessionId }
+            : searchScope === "project" && effectiveWorkspace
+              ? { project: effectiveWorkspace }
+              : undefined;
         const res = await rpc.call("session/search", {
           query: searchQuery.trim(),
+          scope,
+          sort: searchSort,
           kinds: searchKinds.length > 0 ? searchKinds : undefined,
-          limit: 40,
+          before: append ? (searchNextBefore ?? undefined) : undefined,
+          limit: 30,
         });
-        setSearchHits(res.items);
+        setSearchHits((prev) => (append ? [...prev, ...res.items] : res.items));
+        setSearchNextBefore(res.next_before ?? null);
       } catch (err) {
         pushToast("error", err instanceof Error ? err.message : String(err));
       } finally {
@@ -257,7 +463,7 @@ export const Modals: React.FC<{
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") void runSearch();
+                  if (e.key === "Enter") void runSearch(false);
                 }}
                 placeholder='支持中文分词、短语 "exact"、排除词 -noise...'
                 className="w-full rounded-md border py-1.5 pl-8 pr-3 text-sm"
@@ -267,74 +473,143 @@ export const Modals: React.FC<{
             <button
               type="button"
               disabled={searching}
-              onClick={() => void runSearch()}
-              className="inline-flex items-center gap-1 rounded-md px-3 py-1.5 text-xs font-medium"
+              onClick={() => void runSearch(false)}
+              className="inline-flex items-center gap-1 rounded-md px-3.5 py-1.5 text-xs font-medium"
               style={{ background: "var(--accent)", color: "var(--text-inverse)" }}
             >
               {searching && <Loader2 size={12} className="animate-spin" />}
               <span>搜索</span>
             </button>
           </div>
-          <div className="flex flex-wrap gap-1.5 text-xs">
-            {["question", "answer", "report", "error"].map((k) => {
-              const active = searchKinds.includes(k);
-              return (
+
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-1">
+              {(
+                [
+                  ["all", "全部会话"],
+                  ["project", "当前项目"],
+                  ["session", "当前会话"],
+                ] as const
+              ).map(([id, label]) => (
                 <button
-                  key={k}
+                  key={id}
                   type="button"
-                  onClick={() =>
-                    setSearchKinds((prev) =>
-                      active ? prev.filter((x) => x !== k) : [...prev, k],
-                    )
-                  }
+                  onClick={() => setSearchScope(id)}
                   className="rounded border px-2 py-0.5 text-[11px]"
                   style={{
-                    borderColor: active ? "var(--accent)" : "var(--border-subtle)",
-                    background: active ? "var(--accent-soft)" : "transparent",
-                    color: active ? "var(--accent)" : "var(--text-secondary)",
+                    borderColor: searchScope === id ? "var(--signal)" : "var(--border-subtle)",
+                    background: searchScope === id ? "var(--signal-soft)" : "transparent",
+                    color: searchScope === id ? "var(--signal)" : "var(--text-secondary)",
                   }}
                 >
-                  {k}
+                  {label}
                 </button>
-              );
-            })}
+              ))}
+              <span className="mx-1" style={{ color: "var(--border-strong)" }}>
+                |
+              </span>
+              {["question", "answer", "report", "error"].map((k) => {
+                const active = searchKinds.includes(k);
+                return (
+                  <button
+                    key={k}
+                    type="button"
+                    onClick={() =>
+                      setSearchKinds((prev) =>
+                        active ? prev.filter((x) => x !== k) : [...prev, k],
+                      )
+                    }
+                    className="rounded border px-2 py-0.5 text-[11px]"
+                    style={{
+                      borderColor: active ? "var(--accent)" : "var(--border-subtle)",
+                      background: active ? "var(--accent-soft)" : "transparent",
+                      color: active ? "var(--accent)" : "var(--text-secondary)",
+                    }}
+                  >
+                    {k}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center gap-1 text-[11px]">
+              <span style={{ color: "var(--text-muted)" }}>排序:</span>
+              {(
+                [
+                  ["relevance", "相关性"],
+                  ["recent", "最新"],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setSearchSort(id)}
+                  className="rounded px-2 py-0.5"
+                  style={{
+                    background: searchSort === id ? "var(--bg-active)" : "transparent",
+                    color: searchSort === id ? "var(--text-primary)" : "var(--text-secondary)",
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
+
         <div className="divide-y p-2 text-xs" style={{ borderColor: "var(--border-subtle)" }}>
           {searchHits.length === 0 ? (
             <div className="p-6 text-center" style={{ color: "var(--text-muted)" }}>
-              输入关键词后按 Enter 搜索历史事件，点击命中项按窗口跳转。
+              输入关键词后按 Enter 搜索历史事件，命中词将高亮显示，点击即可按窗口定位。
             </div>
           ) : (
-            searchHits.map((hit) => (
-              <button
-                key={`${hit.session_id}-${hit.seq}`}
-                type="button"
-                onClick={() => {
-                  close();
-                  onJumpToSeq(hit.session_id, hit.seq);
-                }}
-                className="block w-full rounded p-2.5 text-left hover:bg-[var(--bg-hover)]"
-              >
-                <div className="mb-1 flex items-center justify-between text-[11px]">
-                  <span className="font-semibold" style={{ color: "var(--accent)" }}>
-                    {hit.name || hit.session_id.slice(0, 8)} · {hit.kind}
-                  </span>
-                  <span className="mono tabular" style={{ color: "var(--text-muted)" }}>
-                    #{hit.seq} · {hit.at.slice(0, 19).replace("T", " ")}
-                  </span>
+            <>
+              {searchHits.map((hit) => (
+                <button
+                  key={`${hit.session_id}-${hit.seq}-${hit.cursor}`}
+                  type="button"
+                  onClick={() => {
+                    close();
+                    onJumpToSeq(hit.session_id, hit.seq);
+                  }}
+                  className="block w-full rounded p-2.5 text-left hover:bg-[var(--bg-hover)]"
+                >
+                  <div className="mb-1 flex items-center justify-between text-[11px]">
+                    <span className="font-semibold" style={{ color: "var(--accent)" }}>
+                      {hit.name || hit.session_id.slice(0, 8)} · {hit.kind}
+                    </span>
+                    <span className="mono tabular" style={{ color: "var(--text-muted)" }}>
+                      #{hit.seq} · {hit.at.slice(0, 19).replace("T", " ")}
+                    </span>
+                  </div>
+                  <div className="line-clamp-3 whitespace-pre-wrap leading-relaxed" style={{ color: "var(--text-primary)" }}>
+                    {renderHighlightedSnippet(hit.snippet, hit.match_ranges)}
+                  </div>
+                </button>
+              ))}
+              {searchNextBefore !== null && (
+                <div className="p-2 text-center">
+                  <button
+                    type="button"
+                    disabled={searching}
+                    onClick={() => void runSearch(true)}
+                    className="rounded border px-3 py-1 text-xs hover:bg-[var(--bg-hover)]"
+                    style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
+                  >
+                    {searching ? "加载中..." : "加载更多结果"}
+                  </button>
                 </div>
-                <div className="line-clamp-3 whitespace-pre-wrap" style={{ color: "var(--text-primary)" }}>
-                  {hit.snippet}
-                </div>
-              </button>
-            ))
+              )}
+            </>
           )}
         </div>
       </ModalShell>
     );
   }
 
+  // ============================================================================
+  // 3. New ACP Session Modal
+  // ============================================================================
   if (activeModal === "new-acp") {
     const profiles = profilesData?.profiles ?? [];
     const targetWs =
@@ -399,32 +674,57 @@ export const Modals: React.FC<{
     );
   }
 
+  // ============================================================================
+  // 4. Outline & Rewind Modal (Filter + Fork Before/After + Rewind to Composer)
+  // ============================================================================
   if (activeModal === "outline" && activeSessionId) {
-    const events = outlineData?.events ?? [];
-    const forkAtTurn = async (turnId: string) => {
+    const forkAtTurn = async (turnId: string, boundary: "before" | "after", rewind = false) => {
       try {
         const res = await rpc.call("session/fork", {
           session_id: activeSessionId,
           turn_id: turnId,
-          boundary: "after",
+          boundary,
         });
         selectSession(res.session_id);
+        if (rewind) {
+          // Locate original user message of that turn if present in local events
+          const evs = useAppStore.getState().sessions[activeSessionId]?.events ?? [];
+          const userEv = evs.find((e) => e.turn_id === turnId && e.kind === "user_message");
+          const p = (userEv?.payload ?? {}) as Record<string, unknown>;
+          const promptText = String(p.content ?? p.text ?? "");
+          if (promptText) setDraftText(res.session_id, promptText);
+        }
         close();
-        pushToast("ok", `已从回合 ${turnId} 分叉新会话`);
+        pushToast(
+          "ok",
+          rewind
+            ? `已回溯到回合 ${turnId} 之前，原提问已填入输入框`
+            : `已从回合 ${turnId} ${boundary === "before" ? "之前" : "之后"}分叉新会话`,
+        );
       } catch (err) {
         pushToast("error", err instanceof Error ? err.message : String(err));
       }
     };
 
     return (
-      <ModalShell title="会话回复大纲 (/outline)" onClose={close} wide>
+      <ModalShell title="会话回复大纲与回溯 (/outline · /rewind)" onClose={close} wide>
+        <div className="border-b p-2.5" style={{ borderColor: "var(--border-subtle)" }}>
+          <input
+            autoFocus
+            value={outlineFilter}
+            onChange={(e) => setOutlineFilter(e.target.value)}
+            placeholder="过滤回复内容、回合 ID 或事件序号..."
+            className="w-full rounded-md border px-2.5 py-1.5 text-xs"
+            style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
+          />
+        </div>
         <div className="divide-y p-2 text-xs" style={{ borderColor: "var(--border-subtle)" }}>
-          {events.length === 0 ? (
+          {filteredOutline.length === 0 ? (
             <div className="p-6 text-center" style={{ color: "var(--text-muted)" }}>
-              本会话暂无已完成回复。
+              本会话暂无匹配的已完成回复。
             </div>
           ) : (
-            events.map((ev) => {
+            filteredOutline.map((ev) => {
               const p = (ev.payload ?? {}) as Record<string, unknown>;
               const text = String(p.text ?? "").trim();
               return (
@@ -445,16 +745,28 @@ export const Modals: React.FC<{
                     </div>
                     <div className="line-clamp-2 whitespace-pre-wrap">{text || "(空回复)"}</div>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => void forkAtTurn(ev.turn_id)}
-                    className="inline-flex shrink-0 items-center gap-1 rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-elevated)]"
-                    style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
-                    title="从此处分叉会话"
-                  >
-                    <GitFork size={11} />
-                    分叉
-                  </button>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => void forkAtTurn(ev.turn_id, "before", true)}
+                      className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-elevated)]"
+                      style={{ borderColor: "var(--border-default)", color: "var(--signal)" }}
+                      title="回溯到该回合前并还原原提问"
+                    >
+                      <RotateCcw size={11} />
+                      回溯
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void forkAtTurn(ev.turn_id, "after", false)}
+                      className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-elevated)]"
+                      style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
+                      title="在此回复之后分叉新会话"
+                    >
+                      <GitFork size={11} />
+                      分叉
+                    </button>
+                  </div>
                 </div>
               );
             })
@@ -464,102 +776,468 @@ export const Modals: React.FC<{
     );
   }
 
+  // ============================================================================
+  // 5. Structured Observability Modal (Daemon / Doctor / MCP / Skills / Config / Auth / Logs)
+  // ============================================================================
   if (activeModal === "status") {
+    const statusTabs: Array<{ id: StatusModalTab; label: string }> = [
+      { id: "daemon", label: "Daemon" },
+      { id: "doctor", label: "Doctor" },
+      { id: "mcp", label: "MCP" },
+      { id: "skills", label: "Skills" },
+      { id: "config", label: "配置" },
+      { id: "auth", label: "认证" },
+      { id: "logs", label: "日志" },
+    ];
+
+    const stopDaemon = async () => {
+      if (!window.confirm("确认停止本地 Praxis Daemon？")) return;
+      try {
+        await rpc.call("daemon/stop", {});
+        pushToast("warn", "已发送 Daemon 停止请求");
+      } catch (err) {
+        pushToast("error", err instanceof Error ? err.message : String(err));
+      }
+    };
+
+    const ds = daemonStatus as Record<string, unknown> | undefined;
+    const doctorObj = doctorData as { checks?: Array<Record<string, unknown>> } | undefined;
+    const mcpObj = mcpData as { servers?: Array<Record<string, unknown>> } | undefined;
+    const skillsObj = skillsData as { skills?: Array<Record<string, unknown>> } | undefined;
+
     return (
-      <ModalShell title="系统状态与诊断 (/status · /doctor)" onClose={close} wide>
-        <div className="flex gap-1 border-b px-3 py-2 text-xs" style={{ borderColor: "var(--border-subtle)" }}>
-          {(
-            [
-              ["daemon", "Daemon"],
-              ["doctor", "Doctor"],
-              ["mcp", "MCP"],
-              ["skills", "Skills"],
-              ["logs", "日志"],
-            ] as const
-          ).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setStatusTab(id)}
-              className="rounded px-2.5 py-1"
-              style={{
-                background: statusTab === id ? "var(--accent-soft)" : "transparent",
-                color: statusTab === id ? "var(--accent)" : "var(--text-secondary)",
-              }}
-            >
-              {label}
-            </button>
-          ))}
+      <ModalShell title="系统状态、诊断、配置与日志" onClose={close} wide>
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2 text-xs"
+          style={{ borderColor: "var(--border-subtle)" }}
+        >
+          <div className="flex flex-wrap gap-1">
+            {statusTabs.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setStatusTab(t.id)}
+                className="rounded px-2.5 py-1 font-medium"
+                style={{
+                  background: statusTab === t.id ? "var(--accent-soft)" : "transparent",
+                  color: statusTab === t.id ? "var(--accent)" : "var(--text-secondary)",
+                }}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+          {statusTab === "daemon" && (
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => void refetchDaemon()}
+                className="inline-flex items-center gap-1 rounded border px-2 py-1 hover:bg-[var(--bg-hover)]"
+                style={{ borderColor: "var(--border-default)" }}
+              >
+                <RefreshCw size={11} />
+                刷新
+              </button>
+              {allowDaemonStop && (
+                <button
+                  type="button"
+                  onClick={() => void stopDaemon()}
+                  className="inline-flex items-center gap-1 rounded border px-2 py-1 hover:bg-[var(--danger-soft)]"
+                  style={{ borderColor: "var(--danger)", color: "var(--danger)" }}
+                >
+                  <Power size={11} />
+                  停止 Daemon
+                </button>
+              )}
+            </div>
+          )}
         </div>
-        <div className="p-3 text-xs">
-          {statusTab === "logs" ? (
+
+        <div className="p-3.5 text-xs">
+          {statusTab === "daemon" && (
+            <div className="space-y-3">
+              {ds ? (
+                <>
+                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                    {[
+                      ["PID", String(ds.pid ?? "-")],
+                      ["版本", String(ds.version ?? "-")],
+                      ["构建匹配", ds.build_match ? "一致" : "不一致"],
+                      ["活跃会话", String(ds.active_sessions ?? ds.active ?? 0)],
+                    ].map(([label, value]) => (
+                      <div
+                        key={label}
+                        className="rounded-md border p-2.5"
+                        style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+                      >
+                        <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                          {label}
+                        </div>
+                        <div className="mono tabular mt-0.5 text-sm font-semibold">{value}</div>
+                      </div>
+                    ))}
+                  </div>
+                  <details className="rounded-md border p-2.5" style={{ borderColor: "var(--border-subtle)" }}>
+                    <summary className="cursor-pointer font-medium" style={{ color: "var(--text-secondary)" }}>
+                      完整 Daemon 遥测 JSON
+                    </summary>
+                    <pre
+                      className="mono mt-2 max-h-72 overflow-auto whitespace-pre-wrap rounded p-2 text-[11px]"
+                      style={{ background: "var(--bg-code)" }}
+                    >
+                      {JSON.stringify(ds, null, 2)}
+                    </pre>
+                  </details>
+                </>
+              ) : (
+                <div className="p-6 text-center" style={{ color: "var(--text-muted)" }}>
+                  加载 Daemon 状态中...
+                </div>
+              )}
+            </div>
+          )}
+
+          {statusTab === "doctor" && (
+            <div className="space-y-2">
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => void refetchDoctor()}
+                  className="inline-flex items-center gap-1 rounded border px-2 py-1 hover:bg-[var(--bg-hover)]"
+                  style={{ borderColor: "var(--border-default)" }}
+                >
+                  <RefreshCw size={11} />
+                  重新诊断
+                </button>
+              </div>
+              {Array.isArray(doctorObj?.checks) ? (
+                <div className="space-y-1.5">
+                  {doctorObj.checks.map((c, idx) => {
+                    const status = String(c.status ?? c.level ?? "ok").toLowerCase();
+                    const isErr = status === "error" || status === "fail";
+                    const isWarn = status === "warn" || status === "warning";
+                    return (
+                      <div
+                        key={idx}
+                        className="flex items-start gap-2 rounded-md border p-2.5"
+                        style={{
+                          borderColor: isErr
+                            ? "var(--danger)"
+                            : isWarn
+                              ? "var(--warn)"
+                              : "var(--border-subtle)",
+                          background: "var(--bg-canvas)",
+                        }}
+                      >
+                        {isErr || isWarn ? (
+                          <AlertTriangle
+                            size={14}
+                            className="mt-0.5 shrink-0"
+                            style={{ color: isErr ? "var(--danger)" : "var(--warn)" }}
+                          />
+                        ) : (
+                          <CheckCircle2
+                            size={14}
+                            className="mt-0.5 shrink-0"
+                            style={{ color: "var(--ok)" }}
+                          />
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <div className="font-medium">{String(c.name ?? c.check ?? `Check #${idx + 1}`)}</div>
+                          {Boolean(c.message || c.detail) && (
+                            <div className="mt-0.5 whitespace-pre-wrap" style={{ color: "var(--text-secondary)" }}>
+                              {String(c.message ?? c.detail)}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <pre
+                  className="mono max-h-[55vh] overflow-auto whitespace-pre-wrap rounded border p-3 text-[11px]"
+                  style={{ background: "var(--bg-code)", borderColor: "var(--border-subtle)" }}
+                >
+                  {JSON.stringify(doctorData, null, 2) ?? "运行诊断中..."}
+                </pre>
+              )}
+            </div>
+          )}
+
+          {statusTab === "mcp" && (
+            <div className="space-y-2">
+              {Array.isArray(mcpObj?.servers) && mcpObj.servers.length > 0 ? (
+                mcpObj.servers.map((srv, idx) => (
+                  <div
+                    key={idx}
+                    className="rounded-md border p-2.5"
+                    style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="inline-flex items-center gap-1.5 font-semibold">
+                        <Server size={13} style={{ color: "var(--accent)" }} />
+                        {String(srv.name ?? `server-${idx}`)}
+                      </span>
+                      <span
+                        className="mono rounded px-1.5 py-0.5 text-[10px]"
+                        style={{ background: "var(--bg-elevated)", color: "var(--text-secondary)" }}
+                      >
+                        {String(srv.transport ?? srv.state ?? "configured")}
+                      </span>
+                    </div>
+                    {Array.isArray(srv.tools) && srv.tools.length > 0 && (
+                      <div className="mt-1.5 flex flex-wrap gap-1">
+                        {(srv.tools as Array<Record<string, unknown>>).slice(0, 20).map((t, i) => (
+                          <span
+                            key={i}
+                            className="mono rounded border px-1.5 py-0.5 text-[10px]"
+                            style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
+                          >
+                            {String(t.name ?? t)}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))
+              ) : (
+                <pre
+                  className="mono max-h-[55vh] overflow-auto whitespace-pre-wrap rounded border p-3 text-[11px]"
+                  style={{ background: "var(--bg-code)", borderColor: "var(--border-subtle)" }}
+                >
+                  {JSON.stringify(mcpData, null, 2) ?? "加载中..."}
+                </pre>
+              )}
+            </div>
+          )}
+
+          {statusTab === "skills" && (
+            <div className="space-y-2">
+              {Array.isArray(skillsObj?.skills) && skillsObj.skills.length > 0 ? (
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {skillsObj.skills.map((sk, idx) => (
+                    <div
+                      key={idx}
+                      className="rounded-md border p-2.5"
+                      style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 font-semibold" style={{ color: "var(--accent)" }}>
+                          <Sparkles size={12} />
+                          {String(sk.name ?? `skill-${idx}`)}
+                        </span>
+                        {Boolean(sk.source || sk.scope) && (
+                          <span className="mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+                            {String(sk.source ?? sk.scope)}
+                          </span>
+                        )}
+                      </div>
+                      {Boolean(sk.description) && (
+                        <div className="mt-1 line-clamp-3 text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                          {String(sk.description)}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <pre
+                  className="mono max-h-[55vh] overflow-auto whitespace-pre-wrap rounded border p-3 text-[11px]"
+                  style={{ background: "var(--bg-code)", borderColor: "var(--border-subtle)" }}
+                >
+                  {JSON.stringify(skillsData, null, 2) ?? "加载中..."}
+                </pre>
+              )}
+            </div>
+          )}
+
+          {statusTab === "config" && (
             <pre
-              className="mono m-0 max-h-[55vh] overflow-auto whitespace-pre-wrap rounded border p-3 text-[11px] leading-relaxed"
+              className="mono m-0 max-h-[58vh] overflow-auto whitespace-pre-wrap rounded border p-3 text-[11px] leading-relaxed"
               style={{ background: "var(--bg-code)", borderColor: "var(--border-subtle)" }}
             >
-              {(logsData?.lines ?? []).join("\n") || "暂无日志"}
+              {JSON.stringify(configData, null, 2) ?? "加载配置中..."}
             </pre>
-          ) : (
-            <pre
-              className="mono m-0 max-h-[55vh] overflow-auto whitespace-pre-wrap rounded border p-3 text-[11px] leading-relaxed"
-              style={{ background: "var(--bg-code)", borderColor: "var(--border-subtle)" }}
-            >
-              {JSON.stringify(
-                statusTab === "daemon"
-                  ? daemonStatus
-                  : statusTab === "doctor"
-                    ? doctorData
-                    : statusTab === "mcp"
-                      ? mcpData
-                      : skillsData,
-                null,
-                2,
-              ) ?? "加载中..."}
-            </pre>
+          )}
+
+          {statusTab === "auth" && (
+            <div className="space-y-2">
+              {(authData?.providers ?? []).length > 0 ? (
+                authData!.providers.map((p) => (
+                  <div
+                    key={p.id}
+                    className="flex items-center justify-between rounded-md border p-2.5"
+                    style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+                  >
+                    <div className="flex items-center gap-2">
+                      <KeyRound size={14} style={{ color: p.logged_in ? "var(--ok)" : "var(--text-muted)" }} />
+                      <div>
+                        <div className="font-semibold">{p.label || p.id}</div>
+                        <div className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
+                          {p.account_id || (p.accounts?.length ? `${p.accounts.length} 个账号` : p.id)}
+                        </div>
+                      </div>
+                    </div>
+                    <span
+                      className="rounded px-2 py-0.5 text-[11px] font-medium"
+                      style={{
+                        background: p.logged_in ? "var(--ok-soft)" : "var(--bg-elevated)",
+                        color: p.logged_in ? "var(--ok)" : "var(--text-muted)",
+                      }}
+                    >
+                      {p.logged_in ? "已登录" : "未登录"}
+                    </span>
+                  </div>
+                ))
+              ) : (
+                <div className="p-6 text-center" style={{ color: "var(--text-muted)" }}>
+                  加载认证状态中...
+                </div>
+              )}
+            </div>
+          )}
+
+          {statusTab === "logs" && (
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <select
+                  value={logLevel}
+                  onChange={(e) => setLogLevel(e.target.value)}
+                  className="rounded border px-2 py-1 text-xs"
+                  style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
+                >
+                  <option value="">全部级别</option>
+                  <option value="error">ERROR</option>
+                  <option value="warn">WARN</option>
+                  <option value="info">INFO</option>
+                  <option value="debug">DEBUG</option>
+                </select>
+                <input
+                  value={logGrep}
+                  onChange={(e) => setLogGrep(e.target.value)}
+                  placeholder="包含关键词 (grep)..."
+                  className="min-w-[140px] flex-1 rounded border px-2 py-1 text-xs"
+                  style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
+                />
+                <input
+                  value={logExclude}
+                  onChange={(e) => setLogExclude(e.target.value)}
+                  placeholder="排除关键词..."
+                  className="min-w-[120px] flex-1 rounded border px-2 py-1 text-xs"
+                  style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
+                />
+                <select
+                  value={logLines}
+                  onChange={(e) => setLogLines(Number(e.target.value))}
+                  className="tabular rounded border px-2 py-1 text-xs"
+                  style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
+                >
+                  <option value={100}>100 行</option>
+                  <option value={200}>200 行</option>
+                  <option value={500}>500 行</option>
+                  <option value={1000}>1000 行</option>
+                </select>
+                <label className="inline-flex cursor-pointer items-center gap-1 text-[11px]">
+                  <input
+                    type="checkbox"
+                    checked={logStderr}
+                    onChange={(e) => setLogStderr(e.target.checked)}
+                  />
+                  <span>stderr</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => void refetchLogs()}
+                  className="inline-flex items-center gap-1 rounded border px-2 py-1 hover:bg-[var(--bg-hover)]"
+                  style={{ borderColor: "var(--border-default)" }}
+                >
+                  <RefreshCw size={11} className={logsFetching ? "animate-spin" : ""} />
+                  刷新
+                </button>
+              </div>
+              <div
+                className="mono max-h-[54vh] overflow-auto rounded border p-2.5 text-[11px] leading-5"
+                style={{ background: "var(--bg-code)", borderColor: "var(--border-subtle)" }}
+              >
+                {(logsData?.lines ?? []).length === 0 ? (
+                  <div style={{ color: "var(--text-muted)" }}>暂无匹配日志</div>
+                ) : (
+                  (logsData?.lines ?? []).map((line, i) => {
+                    const color = /\bERROR\b/.test(line)
+                      ? "var(--danger)"
+                      : /\bWARN\b/.test(line)
+                        ? "var(--warn)"
+                        : /\bDEBUG\b|\bTRACE\b/.test(line)
+                          ? "var(--text-muted)"
+                          : "var(--text-primary)";
+                    return (
+                      <div key={i} className="whitespace-pre-wrap break-all" style={{ color }}>
+                        {line}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
           )}
         </div>
       </ModalShell>
     );
   }
 
-  // Help modal
+  // ============================================================================
+  // 6. Help Modal
+  // ============================================================================
   return (
-    <ModalShell title="快捷键与命令帮助" onClose={close}>
+    <ModalShell title="快捷键与命令帮助" onClose={close} wide>
       <div className="space-y-4 p-4 text-xs">
         <div>
-          <div className="mb-1.5 font-semibold">全局快捷键</div>
-          <div className="grid grid-cols-2 gap-1.5">
+          <div className="mb-1.5 flex items-center gap-1.5 font-semibold">
+            <Wrench size={13} style={{ color: "var(--signal)" }} />
+            <span>全局快捷键</span>
+          </div>
+          <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
             {[
-              ["Cmd/Ctrl + K", "命令面板 (/palette)"],
+              ["Cmd/Ctrl + K", "命令面板（命令 / 会话 / 和色主题 / 详细层次）"],
               ["Cmd/Ctrl + Shift + F", "全局历史搜索 (/search)"],
               ["Cmd/Ctrl + B", "收起/展开左侧会话栏"],
               ["Cmd/Ctrl + \\", "收起/展开右侧工作台"],
-              ["Ctrl + O", "循环切换详情档位（纯对话/精简/折叠/轻度/全量）"],
+              ["Ctrl + O", "循环切换时间线详细层次（5 档预设）"],
               ["Ctrl + G", "切换多会话看板 (/board)"],
+              ["Alt + 1..9", "快速切换顶部会话标签页"],
+              ["↑ / ↓ (空输入框)", "翻阅历史发送记录"],
               ["Escape", "关闭当前弹窗"],
             ].map(([k, desc]) => (
               <div
                 key={k}
-                className="flex items-center justify-between rounded border px-2 py-1.5"
-                style={{ borderColor: "var(--border-subtle)" }}
+                className="flex items-center justify-between gap-2 rounded border px-2.5 py-1.5"
+                style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
               >
-                <span className="mono font-medium" style={{ color: "var(--accent)" }}>
+                <span className="mono shrink-0 font-medium" style={{ color: "var(--accent)" }}>
                   {k}
                 </span>
-                <span style={{ color: "var(--text-secondary)" }}>{desc}</span>
+                <span className="text-right" style={{ color: "var(--text-secondary)" }}>
+                  {desc}
+                </span>
               </div>
             ))}
           </div>
         </div>
         <div>
-          <div className="mb-1.5 font-semibold">常用斜杠命令</div>
-          <div className="max-h-72 space-y-1 overflow-y-auto">
+          <div className="mb-1.5 flex items-center gap-1.5 font-semibold">
+            <Activity size={13} style={{ color: "var(--accent)" }} />
+            <span>全部斜杠命令（与 TUI 对齐）</span>
+          </div>
+          <div className="grid max-h-72 grid-cols-1 gap-x-4 gap-y-1 overflow-y-auto sm:grid-cols-2">
             {SLASH_COMMANDS.map((c) => (
-              <div key={c.name} className="flex justify-between gap-2 py-0.5">
-                <span className="mono" style={{ color: "var(--accent)" }}>
+              <div key={c.name} className="flex justify-between gap-2 border-b py-1" style={{ borderColor: "var(--border-subtle)" }}>
+                <span className="mono shrink-0" style={{ color: "var(--accent)" }}>
                   {c.usage}
                 </span>
-                <span style={{ color: "var(--text-secondary)" }}>{c.desc}</span>
+                <span className="truncate text-right" style={{ color: "var(--text-secondary)" }}>
+                  {c.desc}
+                </span>
               </div>
             ))}
           </div>

@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Toaster } from "sonner";
 import {
   Activity,
   AlertTriangle,
@@ -13,12 +14,10 @@ import {
   LayoutGrid,
   ListTree,
   LogOut,
-  Moon,
   PanelLeft,
   PanelRight,
   PanelRightClose,
   SlidersHorizontal,
-  Sun,
   Terminal,
   X,
 } from "lucide-react";
@@ -29,6 +28,7 @@ import { SessionSyncManager } from "./rpc/sync";
 import { createEmptyLiveSession, useAppStore, type RightDrawerTab } from "./stores/app";
 import { LoginView } from "./components/LoginView";
 import { DetailMenu } from "./components/DetailMenu";
+import { ThemeMenu } from "./components/ThemeMenu";
 import { ResizeHandle } from "./components/ResizeHandle";
 import { Sidebar } from "./features/sessions/Sidebar";
 import { Timeline } from "./features/chat/Timeline";
@@ -37,12 +37,20 @@ import { BtwDrawer } from "./features/chat/BtwDrawer";
 import { executeSlashOrBang } from "./features/chat/slashCommands";
 import { DecisionPanel } from "./features/decisions/DecisionPanel";
 import { OverviewPanel } from "./features/overview/OverviewPanel";
-import { FileWorkbenchPanel } from "./features/files/FileWorkbenchPanel";
-import { DiffPanel } from "./features/diff/DiffPanel";
-import { JobsArtifactsPanel } from "./features/jobs/JobsArtifactsPanel";
-import { WebHandoffPanel } from "./features/webtools/WebHandoffPanel";
-import { BoardView } from "./features/board/BoardView";
 import { Modals } from "./features/modals/Modals";
+
+// Lazy-load heavy secondary drawers & views for fast initial boot
+const FileWorkbenchPanel = lazy(() => import("./features/files/FileWorkbenchPanel"));
+const DiffPanel = lazy(() => import("./features/diff/DiffPanel"));
+const JobsArtifactsPanel = lazy(() => import("./features/jobs/JobsArtifactsPanel"));
+const WebHandoffPanel = lazy(() => import("./features/webtools/WebHandoffPanel"));
+const BoardView = lazy(() => import("./features/board/BoardView"));
+
+const PanelFallback: React.FC = () => (
+  <div className="flex h-full items-center justify-center p-6 text-xs" style={{ color: "var(--text-muted)" }}>
+    加载面板中...
+  </div>
+);
 
 function shortDir(path: string): string {
   const parts = path.replace(/\/+$/, "").split("/");
@@ -60,7 +68,6 @@ export const App: React.FC = () => {
   const [authLoading, setAuthLoading] = useState(true);
 
   const theme = useAppStore((s) => s.theme);
-  const toggleTheme = useAppStore((s) => s.toggleTheme);
   const connectionState = useAppStore((s) => s.connectionState);
   const sidebarOpen = useAppStore((s) => s.sidebarOpen);
   const setSidebarOpen = useAppStore((s) => s.setSidebarOpen);
@@ -82,8 +89,6 @@ export const App: React.FC = () => {
   const selectSession = useAppStore((s) => s.selectSession);
   const closeTab = useAppStore((s) => s.closeTab);
   const decisions = useAppStore((s) => s.decisions);
-  const toasts = useAppStore((s) => s.toasts);
-  const dismissToast = useAppStore((s) => s.dismissToast);
   const live = useAppStore((s) =>
     s.activeSessionId ? s.sessions[s.activeSessionId] : undefined,
   );
@@ -205,13 +210,20 @@ export const App: React.FC = () => {
       } else if (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "g") {
         e.preventDefault();
         setViewMode(useAppStore.getState().viewMode === "board" ? "chat" : "board");
+      } else if (e.altKey && !e.ctrlKey && !e.metaKey && /^[1-9]$/.test(e.key)) {
+        const idx = Number(e.key) - 1;
+        const tabs = useAppStore.getState().openTabs;
+        if (tabs[idx]) {
+          e.preventDefault();
+          selectSession(tabs[idx]);
+        }
       } else if (e.key === "Escape" && useAppStore.getState().activeModal) {
         setActiveModal(null);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [cycleDetailLevel, setActiveModal, setViewMode]);
+  }, [cycleDetailLevel, setActiveModal, setViewMode, selectSession]);
 
   const activeSummary = activeSessionId ? sessionsById.get(activeSessionId) : undefined;
   const activeWorkspace = activeSummary?.workspace || auth?.default_workspace || "";
@@ -361,6 +373,7 @@ export const App: React.FC = () => {
           void queryClient.invalidateQueries({ queryKey: ["sessions"] });
           void queryClient.invalidateQueries({ queryKey: ["session-show", activeSessionId] });
         },
+        onJumpToSeq: (sid, seq) => void syncRef.current?.jumpToSeq(sid, seq),
       });
     },
     [activeSessionId, activeLive, activeWorkspace, activeMode, startBtw, queryClient],
@@ -407,11 +420,10 @@ export const App: React.FC = () => {
 
   return (
     <div className="flex h-full min-h-0 w-full flex-col overflow-hidden">
-      {/* Top Bar */}
+      {/* Top Bar (translucent architectural hairline header) */}
       <header
-        className="flex h-11 shrink-0 items-center justify-between gap-2 border-b px-2.5 text-xs"
+        className="glass-surface flex h-11 shrink-0 items-center justify-between gap-2 border-b px-2.5 text-xs"
         style={{
-          background: "var(--bg-surface)",
           borderColor: "var(--border-subtle)",
         }}
       >
@@ -435,7 +447,7 @@ export const App: React.FC = () => {
               return (
                 <div
                   key={tid}
-                  className="group flex max-w-[190px] shrink-0 items-center gap-1 rounded-md border px-2 py-1"
+                  className={`group flex max-w-[196px] shrink-0 items-center gap-1 rounded-md border px-2 py-1 ${active ? "praxis-tab-active" : ""}`}
                   style={{
                     background: active ? "var(--bg-active)" : "transparent",
                     borderColor: active ? "var(--border-strong)" : "transparent",
@@ -536,14 +548,7 @@ export const App: React.FC = () => {
             <Activity size={14} style={{ color: connColor }} />
           </button>
 
-          <button
-            type="button"
-            onClick={toggleTheme}
-            className="inline-flex h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)]"
-            title="切换深色 / 浅色主题"
-          >
-            {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
-          </button>
+          <ThemeMenu />
 
           <button
             type="button"
@@ -611,7 +616,9 @@ export const App: React.FC = () => {
         {/* Center: Board OR Active Session Chat */}
         <main className="flex min-h-0 min-w-0 flex-1 flex-col">
           {viewMode === "board" ? (
-            <BoardView />
+            <Suspense fallback={<PanelFallback />}>
+              <BoardView />
+            </Suspense>
           ) : activeSessionId && activeLive ? (
             <>
               <Timeline
@@ -636,6 +643,7 @@ export const App: React.FC = () => {
                 currentMode={activeMode}
                 live={activeLive}
                 onStartBtw={(q) => void startBtw(q)}
+                onJumpToSeq={(sid, seq) => void syncRef.current?.jumpToSeq(sid, seq)}
                 onRefreshSession={() => {
                   void queryClient.invalidateQueries({ queryKey: ["sessions"] });
                   void queryClient.invalidateQueries({
@@ -844,27 +852,29 @@ export const App: React.FC = () => {
               </div>
 
               <div className="min-h-0 flex-1 overflow-y-auto">
-                {rightDrawerTab === "decisions" ? (
-                  <DecisionPanel />
-                ) : !activeSessionId ? (
-                  <div className="p-6 text-center text-xs" style={{ color: "var(--text-muted)" }}>
-                    请先选择一个会话。
-                  </div>
-                ) : rightDrawerTab === "overview" ? (
-                  <OverviewPanel sessionId={activeSessionId} workspace={activeWorkspace} />
-                ) : rightDrawerTab === "files" ? (
-                  <FileWorkbenchPanel
-                    key={activeWorkspace}
-                    sessionId={activeSessionId}
-                    workspace={activeWorkspace}
-                  />
-                ) : rightDrawerTab === "diff" ? (
-                  <DiffPanel workspace={activeWorkspace} />
-                ) : rightDrawerTab === "jobs" ? (
-                  <JobsArtifactsPanel sessionId={activeSessionId} />
-                ) : (
-                  <WebHandoffPanel sessionId={activeSessionId} workspace={activeWorkspace} />
-                )}
+                <Suspense fallback={<PanelFallback />}>
+                  {rightDrawerTab === "decisions" ? (
+                    <DecisionPanel />
+                  ) : !activeSessionId ? (
+                    <div className="p-6 text-center text-xs" style={{ color: "var(--text-muted)" }}>
+                      请先选择一个会话。
+                    </div>
+                  ) : rightDrawerTab === "overview" ? (
+                    <OverviewPanel sessionId={activeSessionId} workspace={activeWorkspace} />
+                  ) : rightDrawerTab === "files" ? (
+                    <FileWorkbenchPanel
+                      key={activeWorkspace}
+                      sessionId={activeSessionId}
+                      workspace={activeWorkspace}
+                    />
+                  ) : rightDrawerTab === "diff" ? (
+                    <DiffPanel workspace={activeWorkspace} sessionId={activeSessionId} />
+                  ) : rightDrawerTab === "jobs" ? (
+                    <JobsArtifactsPanel sessionId={activeSessionId} />
+                  ) : (
+                    <WebHandoffPanel sessionId={activeSessionId} workspace={activeWorkspace} />
+                  )}
+                </Suspense>
               </div>
             </aside>
           </>
@@ -877,37 +887,19 @@ export const App: React.FC = () => {
         onRunSlashCommand={runSlashFromPalette}
       />
 
-      {/* Toast stack */}
-      {toasts.length > 0 && (
-        <div className="fixed bottom-4 right-4 z-50 flex max-w-sm flex-col gap-1.5">
-          {toasts.map((t) => (
-            <div
-              key={t.id}
-              className="flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs shadow-md"
-              style={{
-                background: "var(--bg-elevated)",
-                borderColor:
-                  t.kind === "error"
-                    ? "var(--danger)"
-                    : t.kind === "warn"
-                      ? "var(--warn)"
-                      : t.kind === "ok"
-                        ? "var(--ok)"
-                        : "var(--border-strong)",
-              }}
-            >
-              <span>{t.text}</span>
-              <button
-                type="button"
-                onClick={() => dismissToast(t.id)}
-                className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
-              >
-                <X size={12} />
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
+      {/* Sonner stacked toast notifications */}
+      <Toaster
+        theme={theme}
+        position="bottom-right"
+        toastOptions={{
+          style: {
+            background: "var(--bg-elevated)",
+            color: "var(--text-primary)",
+            borderColor: "var(--border-strong)",
+            fontSize: "12px",
+          },
+        }}
+      />
     </div>
   );
 };

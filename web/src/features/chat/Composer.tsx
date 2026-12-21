@@ -27,6 +27,7 @@ export interface ComposerProps {
   live: LiveSessionState;
   onStartBtw: (question: string) => void;
   onRefreshSession: () => void;
+  onJumpToSeq?: (sessionId: string, seq: number) => void;
 }
 
 export const Composer: React.FC<ComposerProps> = ({
@@ -37,8 +38,11 @@ export const Composer: React.FC<ComposerProps> = ({
   live,
   onStartBtw,
   onRefreshSession,
+  onJumpToSeq,
 }) => {
   const draft = useAppStore((s) => s.drafts[sessionId]) ?? { text: "", images: [] };
+  const composerHistory = useAppStore((s) => s.composerHistory);
+  const pushComposerHistory = useAppStore((s) => s.pushComposerHistory);
   const setDraftText = useAppStore((s) => s.setDraftText);
   const addDraftImage = useAppStore((s) => s.addDraftImage);
   const removeDraftImage = useAppStore((s) => s.removeDraftImage);
@@ -54,6 +58,7 @@ export const Composer: React.FC<ComposerProps> = ({
   const [atFiles, setAtFiles] = useState<string[]>([]);
   const [atIndex, setAtIndex] = useState(0);
   const [editingQueueSeq, setEditingQueueSeq] = useState<number | null>(null);
+  const [historyIdx, setHistoryIdx] = useState<number | null>(null);
 
   // Reset per-session transient composer state when switching sessions.
   useEffect(() => {
@@ -159,8 +164,11 @@ export const Composer: React.FC<ComposerProps> = ({
           currentMode,
           onStartBtw,
           onRefreshSession,
+          onJumpToSeq,
         });
         if (handled) {
+          pushComposerHistory(text);
+          setHistoryIdx(null);
           clearDraft(sessionId);
           return;
         }
@@ -202,6 +210,8 @@ export const Composer: React.FC<ComposerProps> = ({
           client_msg_id,
         });
       }
+      if (text) pushComposerHistory(text);
+      setHistoryIdx(null);
       clearDraft(sessionId);
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : String(err));
@@ -253,6 +263,36 @@ export const Composer: React.FC<ComposerProps> = ({
         }
         return;
       }
+    }
+
+    // Input history recall (ArrowUp / ArrowDown when empty or browsing history)
+    if (
+      e.key === "ArrowUp" &&
+      !e.shiftKey &&
+      composerHistory.length > 0 &&
+      (draft.text === "" || historyIdx !== null)
+    ) {
+      const el = textareaRef.current;
+      if (!el || el.selectionStart === 0) {
+        e.preventDefault();
+        const nextIdx =
+          historyIdx === null ? composerHistory.length - 1 : Math.max(0, historyIdx - 1);
+        setHistoryIdx(nextIdx);
+        setDraftText(sessionId, composerHistory[nextIdx]);
+        return;
+      }
+    }
+    if (e.key === "ArrowDown" && !e.shiftKey && historyIdx !== null) {
+      e.preventDefault();
+      if (historyIdx >= composerHistory.length - 1) {
+        setHistoryIdx(null);
+        setDraftText(sessionId, "");
+      } else {
+        const nextIdx = historyIdx + 1;
+        setHistoryIdx(nextIdx);
+        setDraftText(sessionId, composerHistory[nextIdx]);
+      }
+      return;
     }
 
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {

@@ -35,25 +35,7 @@ export default defineConfig({
     outDir: "dist",
     emptyOutDir: true,
     sourcemap: false,
-    rollupOptions: {
-      output: {
-        manualChunks: {
-          react: ["react", "react-dom", "zustand", "@tanstack/react-query", "@tanstack/react-virtual"],
-          markdown: ["react-markdown", "remark-gfm", "remark-math", "rehype-katex", "katex", "highlight.js"],
-          mermaid: ["mermaid"],
-          codemirror: [
-            "@uiw/react-codemirror",
-            "@codemirror/lang-javascript",
-            "@codemirror/lang-python",
-            "@codemirror/lang-rust",
-            "@codemirror/lang-json",
-            "@codemirror/lang-markdown",
-            "@codemirror/lang-css",
-            "@codemirror/lang-html",
-            "@codemirror/theme-one-dark",
-          ],
-        },
-      },
-    },
+    // Let Rollup split React.lazy panels & dynamic import("mermaid") automatically
+    // without manualChunks cycles across React 19 CJS/ESM interop boundaries.
   },
 });

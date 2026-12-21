@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useState } from "react";
-import CodeMirror from "@uiw/react-codemirror";
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
+import CodeMirror, { type ReactCodeMirrorRef } from "@uiw/react-codemirror";
 import { oneDark } from "@codemirror/theme-one-dark";
 import { javascript } from "@codemirror/lang-javascript";
 import { python } from "@codemirror/lang-python";
@@ -8,24 +8,36 @@ import { json as jsonLang } from "@codemirror/lang-json";
 import { markdown as mdLang } from "@codemirror/lang-markdown";
 import { css as cssLang } from "@codemirror/lang-css";
 import { html as htmlLang } from "@codemirror/lang-html";
-import Papa from "papaparse";
+import { createTwoFilesPatch } from "diff";
 import {
   AlertTriangle,
   AtSign,
+  Braces,
+  ChevronDown,
   Code2,
+  Columns2,
   Eye,
+  FilePlus2,
   FileText,
+  FolderOpen,
+  List,
+  Radio,
   RefreshCw,
   Save,
   Search,
   Table2,
+  X,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
-import { rpc, RpcError } from "../../rpc/client";
+import { rpc, RpcError, newClientMsgId } from "../../rpc/client";
 import { rawWorkspaceFileUrl } from "../../rpc/auth";
 import { useAppStore } from "../../stores/app";
 import { RichMarkdown } from "../../components/RichMarkdown";
+import { DiffViewer } from "../../components/DiffViewer";
+import { JsonTreeViewer } from "./JsonTreeViewer";
+
+const CsvTableWorkbench = lazy(() => import("./CsvTableWorkbench"));
 
 function decodeBase64Utf8(b64: string): { ok: true; text: string } | { ok: false } {
   try {
@@ -67,6 +79,7 @@ function langExtensions(path: string) {
       return [jsonLang()];
     case "md":
     case "markdown":
+    case "mdx":
       return [mdLang()];
     case "css":
       return [cssLang()];
@@ -79,121 +92,67 @@ function langExtensions(path: string) {
   }
 }
 
-function isImagePath(path: string): boolean {
-  return /\.(png|jpe?g|gif|webp|svg)$/i.test(path);
+function isRasterImagePath(path: string): boolean {
+  return /\.(png|jpe?g|gif|webp)$/i.test(path);
 }
-
+function isSvgPath(path: string): boolean {
+  return /\.svg$/i.test(path);
+}
 function isMarkdownPath(path: string): boolean {
-  return /\.(md|markdown)$/i.test(path);
+  return /\.(md|markdown|mdx)$/i.test(path);
 }
-
 function isCsvPath(path: string): boolean {
   return /\.(csv|tsv)$/i.test(path);
 }
+function isJsonPath(path: string): boolean {
+  return /\.json$/i.test(path);
+}
+function isLogPath(path: string): boolean {
+  return /\.log$/i.test(path);
+}
 
-const CsvViewer: React.FC<{ content: string; isTsv: boolean }> = ({ content, isTsv }) => {
-  const [filter, setFilter] = useState("");
-  const [sortCol, setSortCol] = useState<number | null>(null);
-  const [sortAsc, setSortAsc] = useState(true);
+type FileViewMode = "preview" | "split" | "source" | "table" | "tree";
 
-  const parsed = useMemo(() => {
-    const res = Papa.parse<string[]>(content, {
-      delimiter: isTsv ? "\t" : ",",
-      skipEmptyLines: true,
-    });
-    const rows = res.data;
-    const header = rows[0] ?? [];
-    const body = rows.slice(1);
-    return { header, body };
-  }, [content, isTsv]);
+interface OpenFileTab {
+  path: string;
+  revision: string | null;
+  savedContent: string;
+  content: string;
+  isBinary: boolean;
+  mode: FileViewMode;
+  imgZoom: number;
+  logFilter: string;
+  logFollow: boolean;
+  conflictDiskContent: string | null;
+  conflictDiskRev: string | null;
+  pendingLine: number | null;
+}
 
-  const visibleRows = useMemo(() => {
-    const q = filter.trim().toLowerCase();
-    let rows = parsed.body;
-    if (q) {
-      rows = rows.filter((r) => r.some((cell) => String(cell ?? "").toLowerCase().includes(q)));
+function defaultModeForPath(path: string, requested?: "preview" | "source" | "table"): FileViewMode {
+  if (requested === "source") return "source";
+  if (requested === "table" && isCsvPath(path)) return "table";
+  if (isCsvPath(path)) return "table";
+  if (isJsonPath(path)) return "tree";
+  if (isMarkdownPath(path) || isSvgPath(path) || isRasterImagePath(path)) return "preview";
+  return "source";
+}
+
+function extractMarkdownHeadings(content: string): Array<{ level: number; text: string; line: number }> {
+  const headings: Array<{ level: number; text: string; line: number }> = [];
+  const lines = content.split("\n");
+  let inFence = false;
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (/^\s*(```|~~~)/.test(l)) {
+      inFence = !inFence;
+      continue;
     }
-    if (sortCol !== null) {
-      const col = sortCol;
-      rows = rows.slice().sort((a, b) => {
-        const av = String(a[col] ?? "");
-        const bv = String(b[col] ?? "");
-        const an = Number(av);
-        const bn = Number(bv);
-        const bothNum = av.trim() !== "" && bv.trim() !== "" && !Number.isNaN(an) && !Number.isNaN(bn);
-        const cmp = bothNum ? an - bn : av.localeCompare(bv);
-        return sortAsc ? cmp : -cmp;
-      });
-    }
-    return rows.slice(0, 500);
-  }, [parsed.body, filter, sortCol, sortAsc]);
-
-  return (
-    <div className="flex h-full flex-col">
-      <div className="mb-2 flex items-center justify-between gap-2 text-xs">
-        <input
-          value={filter}
-          onChange={(e) => setFilter(e.target.value)}
-          placeholder="筛选行..."
-          className="flex-1 rounded border px-2 py-1 text-xs"
-          style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
-        />
-        <span className="tabular shrink-0" style={{ color: "var(--text-muted)" }}>
-          显示 {visibleRows.length} / {parsed.body.length} 行
-        </span>
-      </div>
-      <div className="flex-1 overflow-auto rounded border" style={{ borderColor: "var(--border-subtle)" }}>
-        <table className="w-full border-collapse text-xs">
-          <thead>
-            <tr style={{ background: "var(--bg-elevated)" }}>
-              <th className="border-b border-r px-2 py-1 text-left" style={{ borderColor: "var(--border-subtle)" }}>
-                #
-              </th>
-              {parsed.header.map((col, idx) => (
-                <th
-                  key={idx}
-                  className="cursor-pointer border-b border-r px-2 py-1 text-left font-medium hover:bg-[var(--bg-hover)]"
-                  style={{ borderColor: "var(--border-subtle)" }}
-                  onClick={() => {
-                    if (sortCol === idx) setSortAsc((a) => !a);
-                    else {
-                      setSortCol(idx);
-                      setSortAsc(true);
-                    }
-                  }}
-                >
-                  {col || `C${idx + 1}`}
-                  {sortCol === idx ? (sortAsc ? " ↑" : " ↓") : ""}
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {visibleRows.map((row, rIdx) => (
-              <tr key={rIdx} className="hover:bg-[var(--bg-hover)]">
-                <td
-                  className="tabular border-b border-r px-2 py-1"
-                  style={{ borderColor: "var(--border-subtle)", color: "var(--text-muted)" }}
-                >
-                  {rIdx + 1}
-                </td>
-                {parsed.header.map((_, cIdx) => (
-                  <td
-                    key={cIdx}
-                    className="border-b border-r px-2 py-1"
-                    style={{ borderColor: "var(--border-subtle)" }}
-                  >
-                    {row[cIdx] ?? ""}
-                  </td>
-                ))}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  );
-};
+    if (inFence) continue;
+    const m = /^(#{1,4})\s+(.+?)\s*#*$/.exec(l);
+    if (m) headings.push({ level: m[1].length, text: m[2], line: i + 1 });
+  }
+  return headings;
+}
 
 export const FileWorkbenchPanel: React.FC<{
   sessionId: string;
@@ -202,23 +161,35 @@ export const FileWorkbenchPanel: React.FC<{
   const theme = useAppStore((s) => s.theme);
   const openFileTarget = useAppStore((s) => s.openFileTarget);
   const appendToDraft = useAppStore((s) => s.appendToDraft);
+  const setBtwOpen = useAppStore((s) => s.setBtwOpen);
+  const setBtwDraft = useAppStore((s) => s.setBtwDraft);
+  const selectSession = useAppStore((s) => s.selectSession);
+  const openRightTab = useAppStore((s) => s.openRightTab);
   const pushToast = useAppStore((s) => s.pushToast);
 
   const [prefix, setPrefix] = useState("");
   const [entries, setEntries] = useState<string[]>([]);
+  const [showBrowser, setShowBrowser] = useState(true);
+  const [tabs, setTabs] = useState<OpenFileTab[]>([]);
   const [activePath, setActivePath] = useState<string | null>(null);
-  const [revision, setRevision] = useState<string | null>(null);
-  const [savedContent, setSavedContent] = useState("");
-  const [content, setContent] = useState("");
-  const [isBinary, setIsBinary] = useState(false);
-  const [mode, setMode] = useState<"preview" | "source" | "table">("preview");
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [conflict, setConflict] = useState(false);
-  const [imgZoom, setImgZoom] = useState(100);
-  const [logFilter, setLogFilter] = useState("");
+  const [showToc, setShowToc] = useState(false);
+  const [handoffMenuOpen, setHandoffMenuOpen] = useState(false);
+  const [saveAsOpen, setSaveAsOpen] = useState(false);
+  const [saveAsPath, setSaveAsPath] = useState("");
 
-  const dirty = activePath !== null && !isBinary && content !== savedContent;
+  const cmRef = useRef<ReactCodeMirrorRef | null>(null);
+  const activeTab = useMemo(
+    () => tabs.find((t) => t.path === activePath) ?? null,
+    [tabs, activePath],
+  );
+  const dirty = Boolean(activeTab && !activeTab.isBinary && activeTab.content !== activeTab.savedContent);
+
+  const patchActiveTab = (patch: Partial<OpenFileTab>) => {
+    if (!activePath) return;
+    setTabs((prev) => prev.map((t) => (t.path === activePath ? { ...t, ...patch } : t)));
+  };
 
   // Query workspace files
   useEffect(() => {
@@ -228,56 +199,54 @@ export const FileWorkbenchPanel: React.FC<{
       void rpc
         .call("workspace/complete", { workspace, prefix, recursive: true })
         .then((res) => {
-          if (!cancelled) setEntries(res.entries.slice(0, 120));
+          if (!cancelled) setEntries(res.entries.slice(0, 160));
         })
         .catch(() => {
           if (!cancelled) setEntries([]);
         });
-    }, 140);
+    }, 120);
     return () => {
       cancelled = true;
       clearTimeout(t);
     };
   }, [workspace, prefix]);
 
-  const loadFile = async (relPath: string, requestedMode?: "preview" | "source" | "table") => {
+  const loadFile = async (
+    relPath: string,
+    requestedMode?: "preview" | "source" | "table",
+    line?: number | null,
+  ) => {
     setLoading(true);
-    setConflict(false);
     try {
-      const res = await rpc.call("workspace/fileRead", {
-        workspace,
+      const res = await rpc.call("workspace/fileRead", { workspace, path: relPath });
+      const raster = isRasterImagePath(relPath);
+      let isBinary = raster;
+      let text = "";
+      if (!raster) {
+        const decoded = decodeBase64Utf8(res.bytes_base64 ?? "");
+        if (decoded.ok) text = decoded.text;
+        else isBinary = true;
+      }
+      const nextTab: OpenFileTab = {
         path: relPath,
+        revision: res.revision,
+        savedContent: text,
+        content: text,
+        isBinary,
+        mode: isBinary ? "preview" : defaultModeForPath(relPath, requestedMode),
+        imgZoom: 100,
+        logFilter: "",
+        logFollow: false,
+        conflictDiskContent: null,
+        conflictDiskRev: null,
+        pendingLine: line ?? null,
+      };
+      setTabs((prev) => {
+        const exists = prev.some((t) => t.path === relPath);
+        return exists ? prev.map((t) => (t.path === relPath ? nextTab : t)) : [...prev, nextTab];
       });
       setActivePath(relPath);
-      setRevision(res.revision);
-      if (isImagePath(relPath)) {
-        setIsBinary(true);
-        setContent("");
-        setSavedContent("");
-        setMode("preview");
-        setImgZoom(100);
-      } else {
-        const decoded = decodeBase64Utf8(res.bytes_base64 ?? "");
-        if (!decoded.ok) {
-          setIsBinary(true);
-          setContent("");
-          setSavedContent("");
-          setMode("preview");
-        } else {
-          setIsBinary(false);
-          setContent(decoded.text);
-          setSavedContent(decoded.text);
-          if (requestedMode) {
-            setMode(requestedMode);
-          } else if (isMarkdownPath(relPath)) {
-            setMode("preview");
-          } else if (isCsvPath(relPath)) {
-            setMode("table");
-          } else {
-            setMode("source");
-          }
-        }
-      }
+      setShowBrowser(false);
     } catch (err) {
       pushToast("error", `读取文件失败: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -289,33 +258,80 @@ export const FileWorkbenchPanel: React.FC<{
   useEffect(() => {
     if (!openFileTarget) return;
     if (openFileTarget.workspace === workspace || !workspace) {
-      void loadFile(openFileTarget.path, openFileTarget.mode);
+      void loadFile(openFileTarget.path, openFileTarget.mode, openFileTarget.line);
     }
   }, [openFileTarget?.nonce]);
 
+  // Honor pendingLine jump in CodeMirror once source editor mounts
+  useEffect(() => {
+    if (!activeTab?.pendingLine) return;
+    if (activeTab.mode !== "source" && activeTab.mode !== "split") return;
+    const view = cmRef.current?.view;
+    if (!view) return;
+    const targetLine = Math.max(1, Math.min(activeTab.pendingLine, view.state.doc.lines));
+    const pos = view.state.doc.line(targetLine).from;
+    view.dispatch({
+      selection: { anchor: pos },
+      scrollIntoView: true,
+    });
+    patchActiveTab({ pendingLine: null });
+  }, [activeTab?.pendingLine, activeTab?.mode, activeTab?.path]);
+
+  // Log follow mode auto-refresh
+  useEffect(() => {
+    if (!activeTab || !activeTab.logFollow || !isLogPath(activeTab.path)) return;
+    const path = activeTab.path;
+    const timer = setInterval(() => {
+      void rpc
+        .call("workspace/fileRead", { workspace, path })
+        .then((res) => {
+          const decoded = decodeBase64Utf8(res.bytes_base64 ?? "");
+          if (!decoded.ok) return;
+          setTabs((prev) =>
+            prev.map((t) =>
+              t.path === path && t.content === t.savedContent
+                ? { ...t, revision: res.revision, content: decoded.text, savedContent: decoded.text }
+                : t,
+            ),
+          );
+        })
+        .catch(() => {});
+    }, 1500);
+    return () => clearInterval(timer);
+  }, [activeTab?.path, activeTab?.logFollow, workspace]);
+
   const saveFile = async (forceOverwrite = false) => {
-    if (!activePath || isBinary) return;
+    if (!activeTab || activeTab.isBinary) return;
     setSaving(true);
-    setConflict(false);
     try {
-      let expected = revision;
-      if (forceOverwrite) {
-        const latest = await rpc.call("workspace/fileRead", { workspace, path: activePath });
-        expected = latest.revision;
-      }
+      const expected = forceOverwrite ? activeTab.conflictDiskRev : activeTab.revision;
       const res = await rpc.call("workspace/fileWrite", {
         workspace,
-        path: activePath,
+        path: activeTab.path,
         expected_revision: expected,
-        bytes_base64: encodeUtf8Base64(content),
+        bytes_base64: encodeUtf8Base64(activeTab.content),
       });
-      setRevision(res.revision);
-      setSavedContent(content);
-      pushToast("ok", `已保存 ${activePath}`);
+      patchActiveTab({
+        revision: res.revision,
+        savedContent: activeTab.content,
+        conflictDiskContent: null,
+        conflictDiskRev: null,
+      });
+      pushToast("ok", `已保存 ${activeTab.path}`);
     } catch (err) {
       if (err instanceof RpcError && err.dataCode === "conflict") {
-        setConflict(true);
-        pushToast("warn", "文件已在磁盘上被修改，请选择重载或覆盖");
+        // Fetch disk copy so user can inspect real diff before overwriting
+        try {
+          const latest = await rpc.call("workspace/fileRead", { workspace, path: activeTab.path });
+          const decoded = decodeBase64Utf8(latest.bytes_base64 ?? "");
+          patchActiveTab({
+            conflictDiskContent: decoded.ok ? decoded.text : "(二进制内容)",
+            conflictDiskRev: latest.revision,
+          });
+        } catch {
+          patchActiveTab({ conflictDiskContent: "(无法读取磁盘版本)", conflictDiskRev: null });
+        }
+        pushToast("warn", "文件已在磁盘上变更，请查看下方对比后选择覆盖、重载或另存为");
       } else {
         pushToast("error", `保存失败: ${err instanceof Error ? err.message : String(err)}`);
       }
@@ -324,9 +340,54 @@ export const FileWorkbenchPanel: React.FC<{
     }
   };
 
+  const commitSaveAs = async () => {
+    if (!activeTab || !saveAsPath.trim()) return;
+    const nextPath = saveAsPath.trim();
+    setSaving(true);
+    try {
+      const res = await rpc.call("workspace/fileWrite", {
+        workspace,
+        path: nextPath,
+        expected_revision: null,
+        bytes_base64: encodeUtf8Base64(activeTab.content),
+      });
+      setSaveAsOpen(false);
+      setSaveAsPath("");
+      pushToast("ok", `已另存为 ${nextPath}`);
+      const newTab: OpenFileTab = {
+        ...activeTab,
+        path: nextPath,
+        revision: res.revision,
+        savedContent: activeTab.content,
+        conflictDiskContent: null,
+        conflictDiskRev: null,
+      };
+      setTabs((prev) => [...prev.filter((t) => t.path !== nextPath), newTab]);
+      setActivePath(nextPath);
+    } catch (err) {
+      pushToast("error", `另存为失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const closeFileTab = (path: string) => {
+    const target = tabs.find((t) => t.path === path);
+    if (target && !target.isBinary && target.content !== target.savedContent) {
+      if (!window.confirm(`文件 ${path} 有未保存修改，确定关闭？`)) return;
+    }
+    const next = tabs.filter((t) => t.path !== path);
+    setTabs(next);
+    if (activePath === path) {
+      setActivePath(next[next.length - 1]?.path ?? null);
+      if (next.length === 0) setShowBrowser(true);
+    }
+  };
+
   const toggleMdCheckbox = (targetIdx: number) => {
+    if (!activeTab) return;
     let seen = 0;
-    const lines = content.split("\n");
+    const lines = activeTab.content.split("\n");
     let inFence = false;
     const updated = lines.map((line) => {
       if (/^\s*(```|~~~)/.test(line)) {
@@ -346,46 +407,174 @@ export const FileWorkbenchPanel: React.FC<{
       }
       return line;
     });
-    setContent(updated.join("\n"));
+    patchActiveTab({ content: updated.join("\n") });
   };
 
-  const handoffToDraft = () => {
-    if (!activePath) return;
-    const revShort = revision ? ` (rev ${revision.slice(0, 8)})` : "";
-    appendToDraft(sessionId, `@${activePath}${revShort}`);
-    pushToast("ok", `已将 @${activePath} 加入输入框草稿`);
+  const runFileHandoff = async (
+    target: "draft" | "btw" | "new-analyze" | "new-clean" | "new-python" | "handoff-bundle",
+  ) => {
+    setHandoffMenuOpen(false);
+    if (!activeTab) return;
+    const revShort = activeTab.revision ? ` (rev ${activeTab.revision.slice(0, 8)})` : "";
+    const refStr = `@${activeTab.path}${revShort}`;
+
+    if (target === "draft") {
+      appendToDraft(sessionId, refStr);
+      pushToast("ok", `已将 ${refStr} 加入输入框草稿`);
+      return;
+    }
+    if (target === "btw") {
+      setBtwOpen(sessionId, true);
+      setBtwDraft(sessionId, `结合 ${refStr} 帮我说明：`);
+      pushToast("ok", "已填入 BTW 旁路追问输入框");
+      return;
+    }
+    if (target === "handoff-bundle") {
+      try {
+        const res = await rpc.call("session/handoff", {
+          session_id: sessionId,
+          format: "bundle",
+          files: [activeTab.path],
+        });
+        await navigator.clipboard.writeText(res.prompt).catch(() => {});
+        openRightTab("web");
+        pushToast("ok", `已附带 ${activeTab.path} 生成交接包 ${res.handoff_id.slice(0, 8)}（已复制）`);
+      } catch (err) {
+        pushToast("error", err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
+    // Create a new session with a tailored prompt
+    const promptMap = {
+      "new-analyze": `请阅读并分析 ${refStr}，总结核心结构与潜在问题。`,
+      "new-clean": `请检查并清洗数据文件 ${refStr}（处理缺失值、异常格式与重复项），先给出清洗方案。`,
+      "new-python": `请基于 ${refStr} 编写可复用的 Python 分析与可视化脚本，并运行验证结果。`,
+    };
+    try {
+      const created = await rpc.call("session/create", { workspace });
+      selectSession(created.session_id);
+      await rpc.call("turn/start", {
+        workspace,
+        session_id: created.session_id,
+        turn: { message: promptMap[target] },
+        client_msg_id: newClientMsgId(),
+      });
+      pushToast("ok", "已在新会话中启动文件分析");
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : String(err));
+    }
   };
 
-  const isLogFile = Boolean(activePath && /\.log$/i.test(activePath));
-  const filteredLogText = useMemo(() => {
-    if (!isLogFile || !logFilter.trim()) return content;
-    const q = logFilter.trim().toLowerCase();
-    return content
-      .split("\n")
-      .filter((l) => l.toLowerCase().includes(q))
-      .join("\n");
-  }, [isLogFile, logFilter, content]);
+  const mdHeadings = useMemo(
+    () => (activeTab && isMarkdownPath(activeTab.path) ? extractMarkdownHeadings(activeTab.content) : []),
+    [activeTab?.path, activeTab?.content],
+  );
+
+  const conflictPatch = useMemo(() => {
+    if (!activeTab?.conflictDiskContent) return null;
+    return createTwoFilesPatch(
+      `${activeTab.path} (磁盘版)`,
+      `${activeTab.path} (本地编辑)`,
+      activeTab.conflictDiskContent,
+      activeTab.content,
+    );
+  }, [activeTab?.path, activeTab?.conflictDiskContent, activeTab?.content]);
+
+  const filteredLogInfo = useMemo(() => {
+    if (!activeTab || !isLogPath(activeTab.path) || !activeTab.logFilter.trim()) {
+      return null;
+    }
+    const q = activeTab.logFilter.trim().toLowerCase();
+    const lines = activeTab.content.split("\n");
+    const matched = lines.filter((l) => l.toLowerCase().includes(q));
+    return { text: matched.join("\n"), count: matched.length, total: lines.length };
+  }, [activeTab?.path, activeTab?.logFilter, activeTab?.content]);
 
   return (
     <div className="flex h-full flex-col text-xs">
-      {/* File finder bar */}
-      <div className="border-b p-2.5" style={{ borderColor: "var(--border-subtle)" }}>
-        <div className="relative">
-          <Search
-            size={13}
-            className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2"
-            style={{ color: "var(--text-muted)" }}
-          />
-          <input
-            value={prefix}
-            onChange={(e) => setPrefix(e.target.value)}
-            placeholder="模糊搜索工作区文件..."
-            className="w-full rounded border py-1 pl-8 pr-2 text-xs"
-            style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
-          />
+      {/* Multi-file tab bar + finder toggle */}
+      <div
+        className="flex items-center gap-1 border-b px-2 py-1.5"
+        style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+      >
+        <button
+          type="button"
+          onClick={() => setShowBrowser((v) => !v)}
+          className="inline-flex shrink-0 items-center gap-1 rounded border px-2 py-1 hover:bg-[var(--bg-hover)]"
+          style={{
+            borderColor: showBrowser ? "var(--accent)" : "var(--border-subtle)",
+            background: showBrowser ? "var(--accent-soft)" : "transparent",
+            color: showBrowser ? "var(--accent)" : "var(--text-secondary)",
+          }}
+          title="切换工作区文件浏览"
+        >
+          <FolderOpen size={12} />
+          <span>目录</span>
+        </button>
+
+        <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+          {tabs.map((t) => {
+            const isAct = t.path === activePath && !showBrowser;
+            const isDirty = !t.isBinary && t.content !== t.savedContent;
+            const shortName = t.path.split("/").pop() || t.path;
+            return (
+              <div
+                key={t.path}
+                className={`flex max-w-[160px] shrink-0 items-center gap-1 rounded border px-2 py-0.5 ${isAct ? "praxis-tab-active" : ""}`}
+                style={{
+                  borderColor: isAct ? "var(--border-strong)" : "transparent",
+                  background: isAct ? "var(--bg-surface)" : "transparent",
+                }}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActivePath(t.path);
+                    setShowBrowser(false);
+                  }}
+                  className="mono flex min-w-0 items-center gap-1 truncate text-[11px]"
+                  title={t.path}
+                >
+                  {isDirty && (
+                    <span
+                      className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
+                      style={{ background: "var(--signal)" }}
+                    />
+                  )}
+                  <span className="truncate">{shortName}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => closeFileTab(t.path)}
+                  className="rounded p-0.5 opacity-60 hover:bg-[var(--bg-hover)] hover:opacity-100"
+                  aria-label={`关闭 ${shortName}`}
+                >
+                  <X size={10} />
+                </button>
+              </div>
+            );
+          })}
         </div>
-        {!activePath && (
-          <div className="mt-2 max-h-[65vh] space-y-0.5 overflow-y-auto">
+      </div>
+
+      {/* File browser overlay/panel */}
+      {showBrowser ? (
+        <div className="flex min-h-0 flex-1 flex-col p-2.5">
+          <div className="relative mb-2">
+            <Search
+              size={13}
+              className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2"
+              style={{ color: "var(--text-muted)" }}
+            />
+            <input
+              value={prefix}
+              onChange={(e) => setPrefix(e.target.value)}
+              placeholder="模糊搜索工作区文件..."
+              className="w-full rounded border py-1.5 pl-8 pr-2 text-xs"
+              style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
+            />
+          </div>
+          <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto">
             {entries.map((entry) => (
               <button
                 key={entry}
@@ -401,147 +590,343 @@ export const FileWorkbenchPanel: React.FC<{
               </button>
             ))}
           </div>
-        )}
-      </div>
-
-      {activePath && (
+        </div>
+      ) : activeTab ? (
         <div className="flex min-h-0 flex-1 flex-col">
-          {/* File toolbar */}
+          {/* Active file toolbar */}
           <div
             className="flex flex-wrap items-center justify-between gap-1.5 border-b px-2.5 py-1.5"
-            style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+            style={{ borderColor: "var(--border-subtle)", background: "var(--bg-surface)" }}
           >
             <div className="flex min-w-0 items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setActivePath(null)}
-                className="rounded px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
-                style={{ color: "var(--text-secondary)" }}
-              >
-                列表
-              </button>
-              <span className="mono truncate font-medium" title={activePath}>
-                {activePath}
+              <span className="mono truncate font-medium" title={activeTab.path}>
+                {activeTab.path}
               </span>
               {dirty && (
-                <span className="rounded px-1 text-[10px]" style={{ background: "var(--warn-soft)", color: "var(--warn)" }}>
+                <span
+                  className="rounded px-1 text-[10px]"
+                  style={{ background: "var(--signal-soft)", color: "var(--signal)" }}
+                >
                   未保存
                 </span>
               )}
             </div>
 
-            <div className="flex items-center gap-1">
-              {isMarkdownPath(activePath) && (
+            <div className="flex flex-wrap items-center gap-1">
+              {/* Format-specific view toggles */}
+              {isMarkdownPath(activeTab.path) && (
+                <>
+                  {(
+                    [
+                      ["preview", "预览", <Eye key="p" size={11} />],
+                      ["split", "分屏", <Columns2 key="sp" size={11} />],
+                      ["source", "源码", <Code2 key="s" size={11} />],
+                    ] as const
+                  ).map(([m, label, icon]) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => patchActiveTab({ mode: m })}
+                      className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5"
+                      style={{
+                        borderColor: activeTab.mode === m ? "var(--accent)" : "var(--border-subtle)",
+                        background: activeTab.mode === m ? "var(--accent-soft)" : "transparent",
+                        color: activeTab.mode === m ? "var(--accent)" : "var(--text-secondary)",
+                      }}
+                    >
+                      {icon}
+                      <span>{label}</span>
+                    </button>
+                  ))}
+                  {mdHeadings.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowToc((v) => !v)}
+                      className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
+                      style={{
+                        borderColor: showToc ? "var(--signal)" : "var(--border-subtle)",
+                        color: showToc ? "var(--signal)" : "var(--text-secondary)",
+                      }}
+                      title="切换目录大纲 (TOC)"
+                    >
+                      <List size={11} />
+                      <span>目录</span>
+                    </button>
+                  )}
+                </>
+              )}
+
+              {isCsvPath(activeTab.path) && (
                 <button
                   type="button"
-                  onClick={() => setMode((m) => (m === "preview" ? "source" : "preview"))}
+                  onClick={() =>
+                    patchActiveTab({ mode: activeTab.mode === "table" ? "source" : "table" })
+                  }
                   className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
                   style={{ borderColor: "var(--border-subtle)" }}
                 >
-                  {mode === "preview" ? <Code2 size={12} /> : <Eye size={12} />}
-                  <span>{mode === "preview" ? "源码" : "预览"}</span>
+                  {activeTab.mode === "table" ? <Code2 size={11} /> : <Table2 size={11} />}
+                  <span>{activeTab.mode === "table" ? "源码" : "表格/图表"}</span>
                 </button>
               )}
-              {isCsvPath(activePath) && (
+
+              {isJsonPath(activeTab.path) && (
                 <button
                   type="button"
-                  onClick={() => setMode((m) => (m === "table" ? "source" : "table"))}
+                  onClick={() =>
+                    patchActiveTab({ mode: activeTab.mode === "tree" ? "source" : "tree" })
+                  }
                   className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
                   style={{ borderColor: "var(--border-subtle)" }}
                 >
-                  {mode === "table" ? <Code2 size={12} /> : <Table2 size={12} />}
-                  <span>{mode === "table" ? "源码" : "表格"}</span>
+                  {activeTab.mode === "tree" ? <Code2 size={11} /> : <Braces size={11} />}
+                  <span>{activeTab.mode === "tree" ? "源码" : "JSON树"}</span>
                 </button>
               )}
+
+              {isSvgPath(activeTab.path) && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    patchActiveTab({ mode: activeTab.mode === "preview" ? "source" : "preview" })
+                  }
+                  className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
+                  style={{ borderColor: "var(--border-subtle)" }}
+                >
+                  {activeTab.mode === "preview" ? <Code2 size={11} /> : <Eye size={11} />}
+                  <span>{activeTab.mode === "preview" ? "SVG源码" : "矢量预览"}</span>
+                </button>
+              )}
+
+              {/* 6-Target File Handoff dropdown */}
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setHandoffMenuOpen((v) => !v)}
+                  className="inline-flex items-center gap-0.5 rounded border px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
+                  style={{ borderColor: "var(--border-subtle)", color: "var(--accent)" }}
+                  title="引用或交接此文件到会话"
+                >
+                  <AtSign size={11} />
+                  <span>引用</span>
+                  <ChevronDown size={10} />
+                </button>
+                {handoffMenuOpen && (
+                  <div
+                    className="praxis-animate-in absolute right-0 top-full z-30 mt-1 w-52 rounded-md border p-1 text-xs"
+                    style={{
+                      background: "var(--bg-surface)",
+                      borderColor: "var(--border-strong)",
+                      boxShadow: "var(--shadow-popover)",
+                    }}
+                  >
+                    {(
+                      [
+                        ["draft", "插入引用到当前输入框"],
+                        ["btw", "发送到 BTW 旁路提问"],
+                        ["new-analyze", "新会话：深度分析此文件"],
+                        ["new-clean", "新会话：清洗/整理数据"],
+                        ["new-python", "新会话：编写 Python 分析脚本"],
+                        ["handoff-bundle", "附带快照生成 Handoff 包"],
+                      ] as const
+                    ).map(([id, label]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => void runFileHandoff(id)}
+                        className="block w-full rounded px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
               <button
                 type="button"
-                onClick={handoffToDraft}
-                className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
-                style={{ borderColor: "var(--border-subtle)", color: "var(--accent)" }}
-                title="引用文件到输入框草稿"
-              >
-                <AtSign size={12} />
-                <span>引用</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => void loadFile(activePath, mode)}
+                onClick={() =>
+                  void loadFile(
+                    activeTab.path,
+                    activeTab.mode === "table"
+                      ? "table"
+                      : activeTab.mode === "source"
+                        ? "source"
+                        : "preview",
+                  )
+                }
                 className="rounded p-1 hover:bg-[var(--bg-hover)]"
-                title="刷新"
+                title="重新读取磁盘文件"
               >
                 <RefreshCw size={12} />
               </button>
-              {!isBinary && (
-                <button
-                  type="button"
-                  disabled={!dirty || saving}
-                  onClick={() => void saveFile(false)}
-                  className="inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium disabled:opacity-40"
-                  style={{ background: "var(--accent)", color: "var(--text-inverse)" }}
-                >
-                  <Save size={12} />
-                  <span>{saving ? "保存中" : "保存"}</span>
-                </button>
+
+              {!activeTab.isBinary && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSaveAsPath(activeTab.path);
+                      setSaveAsOpen((v) => !v);
+                    }}
+                    className="rounded p-1 hover:bg-[var(--bg-hover)]"
+                    title="另存为..."
+                  >
+                    <FilePlus2 size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!dirty || saving}
+                    onClick={() => void saveFile(false)}
+                    className="inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium disabled:opacity-40"
+                    style={{ background: "var(--accent)", color: "var(--text-inverse)" }}
+                  >
+                    <Save size={11} />
+                    <span>{saving ? "保存中" : "保存"}</span>
+                  </button>
+                </>
               )}
             </div>
           </div>
 
-          {conflict && (
+          {/* Save As bar */}
+          {saveAsOpen && (
             <div
-              className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2 text-xs"
-              style={{
-                borderColor: "var(--danger)",
-                background: "var(--danger-soft)",
-                color: "var(--danger)",
-              }}
+              className="flex items-center gap-1.5 border-b px-2.5 py-1.5"
+              style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
             >
-              <span className="inline-flex items-center gap-1">
-                <AlertTriangle size={13} />
-                磁盘版本已变更（保存冲突）
+              <span className="shrink-0" style={{ color: "var(--text-muted)" }}>
+                另存为:
               </span>
-              <div className="flex gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => void loadFile(activePath, mode)}
-                  className="rounded border px-2 py-0.5"
-                  style={{ borderColor: "var(--border-default)", color: "var(--text-primary)" }}
-                >
-                  重新读取磁盘版
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void saveFile(true)}
-                  className="rounded px-2 py-0.5 font-medium"
-                  style={{ background: "var(--danger)", color: "#fff" }}
-                >
-                  强制覆盖
-                </button>
-              </div>
+              <input
+                autoFocus
+                value={saveAsPath}
+                onChange={(e) => setSaveAsPath(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void commitSaveAs();
+                  if (e.key === "Escape") setSaveAsOpen(false);
+                }}
+                className="mono flex-1 rounded border px-2 py-0.5 text-xs"
+                style={{ background: "var(--bg-input)", borderColor: "var(--accent)" }}
+              />
+              <button
+                type="button"
+                disabled={saving || !saveAsPath.trim()}
+                onClick={() => void commitSaveAs()}
+                className="rounded px-2 py-0.5 font-medium"
+                style={{ background: "var(--accent)", color: "var(--text-inverse)" }}
+              >
+                确认
+              </button>
             </div>
           )}
 
-          {/* Body */}
+          {/* Conflict banner with real diff comparison */}
+          {activeTab.conflictDiskContent !== null && (
+            <div
+              className="space-y-2 border-b p-2.5 text-xs"
+              style={{
+                borderColor: "var(--danger)",
+                background: "var(--danger-soft)",
+              }}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1 font-medium" style={{ color: "var(--danger)" }}>
+                  <AlertTriangle size={13} />
+                  磁盘版本已变更（请对比后决定）
+                </span>
+                <div className="flex gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void loadFile(activeTab.path)}
+                    className="rounded border px-2 py-0.5"
+                    style={{
+                      background: "var(--bg-surface)",
+                      borderColor: "var(--border-default)",
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    采用磁盘版
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSaveAsPath(`${activeTab.path}.local`);
+                      setSaveAsOpen(true);
+                    }}
+                    className="rounded border px-2 py-0.5"
+                    style={{
+                      background: "var(--bg-surface)",
+                      borderColor: "var(--border-default)",
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    另存为新文件
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void saveFile(true)}
+                    className="rounded px-2 py-0.5 font-medium"
+                    style={{ background: "var(--danger)", color: "#fff" }}
+                  >
+                    强制覆盖磁盘
+                  </button>
+                </div>
+              </div>
+              {conflictPatch && <DiffViewer diff={conflictPatch} maxHeight="200px" title="磁盘版 vs 本地编辑" />}
+            </div>
+          )}
+
+          {/* Markdown TOC strip */}
+          {showToc && mdHeadings.length > 0 && isMarkdownPath(activeTab.path) && (
+            <div
+              className="max-h-36 overflow-y-auto border-b px-2.5 py-1.5"
+              style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+            >
+              {mdHeadings.map((h, i) => (
+                <button
+                  key={i}
+                  type="button"
+                  onClick={() => patchActiveTab({ mode: "source", pendingLine: h.line })}
+                  className="block w-full truncate rounded px-1.5 py-0.5 text-left text-[11px] hover:bg-[var(--bg-hover)]"
+                  style={{ paddingLeft: `${(h.level - 1) * 12 + 6}px`, color: "var(--text-secondary)" }}
+                >
+                  {h.text}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Main File Body */}
           <div className="min-h-0 flex-1 overflow-auto p-2.5">
             {loading ? (
               <div className="p-4 text-center" style={{ color: "var(--text-muted)" }}>
                 读取中...
               </div>
-            ) : isImagePath(activePath) ? (
+            ) : isRasterImagePath(activeTab.path) || (isSvgPath(activeTab.path) && activeTab.mode === "preview") ? (
               <div className="space-y-2">
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => setImgZoom((z) => Math.max(25, z - 25))}
-                    className="rounded border p-1"
+                    onClick={() => patchActiveTab({ imgZoom: Math.max(25, activeTab.imgZoom - 25) })}
+                    className="rounded border p-1 hover:bg-[var(--bg-hover)]"
                     style={{ borderColor: "var(--border-default)" }}
                   >
                     <ZoomOut size={12} />
                   </button>
-                  <span className="tabular">{imgZoom}%</span>
                   <button
                     type="button"
-                    onClick={() => setImgZoom((z) => Math.min(300, z + 25))}
-                    className="rounded border p-1"
+                    onClick={() => patchActiveTab({ imgZoom: 100 })}
+                    className="tabular rounded border px-2 py-0.5 hover:bg-[var(--bg-hover)]"
+                    style={{ borderColor: "var(--border-subtle)" }}
+                    title="重置为 100%"
+                  >
+                    {activeTab.imgZoom}%
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => patchActiveTab({ imgZoom: Math.min(300, activeTab.imgZoom + 25) })}
+                    className="rounded border p-1 hover:bg-[var(--bg-hover)]"
                     style={{ borderColor: "var(--border-default)" }}
                   >
                     <ZoomIn size={12} />
@@ -549,18 +934,18 @@ export const FileWorkbenchPanel: React.FC<{
                 </div>
                 <div className="overflow-auto rounded border p-3" style={{ borderColor: "var(--border-subtle)" }}>
                   <img
-                    src={rawWorkspaceFileUrl(workspace, activePath)}
-                    alt={activePath}
-                    style={{ width: `${imgZoom}%`, maxWidth: "none" }}
+                    src={rawWorkspaceFileUrl(workspace, activeTab.path)}
+                    alt={activeTab.path}
+                    style={{ width: `${activeTab.imgZoom}%`, maxWidth: "none" }}
                   />
                 </div>
               </div>
-            ) : isBinary ? (
+            ) : activeTab.isBinary ? (
               <div className="p-6 text-center" style={{ color: "var(--text-muted)" }}>
-                二进制文件暂不支持文本编辑，可使用原始链接下载查看。
+                二进制文件暂不支持文本编辑，可直接下载查看。
                 <div className="mt-2">
                   <a
-                    href={rawWorkspaceFileUrl(workspace, activePath)}
+                    href={rawWorkspaceFileUrl(workspace, activeTab.path)}
                     target="_blank"
                     rel="noreferrer"
                     className="underline"
@@ -570,35 +955,93 @@ export const FileWorkbenchPanel: React.FC<{
                   </a>
                 </div>
               </div>
-            ) : mode === "preview" && isMarkdownPath(activePath) ? (
+            ) : activeTab.mode === "preview" && isMarkdownPath(activeTab.path) ? (
               <RichMarkdown
-                content={content}
+                content={activeTab.content}
                 workspace={workspace}
-                filePath={activePath}
+                filePath={activeTab.path}
                 onOpenWorkspaceLink={(rel) => void loadFile(rel, "preview")}
                 onToggleCheckbox={toggleMdCheckbox}
               />
-            ) : mode === "table" && isCsvPath(activePath) ? (
-              <CsvViewer content={content} isTsv={activePath.toLowerCase().endsWith(".tsv")} />
+            ) : activeTab.mode === "split" && isMarkdownPath(activeTab.path) ? (
+              <div className="grid h-full min-h-0 grid-cols-1 gap-2 lg:grid-cols-2">
+                <div className="min-h-0 overflow-hidden rounded border" style={{ borderColor: "var(--border-subtle)" }}>
+                  <CodeMirror
+                    ref={cmRef}
+                    value={activeTab.content}
+                    theme={theme === "dark" ? oneDark : "light"}
+                    extensions={langExtensions(activeTab.path)}
+                    onChange={(val) => patchActiveTab({ content: val })}
+                    height="100%"
+                    basicSetup={{ lineNumbers: true, foldGutter: true, highlightActiveLine: true }}
+                  />
+                </div>
+                <div className="min-h-0 overflow-y-auto rounded border p-3" style={{ borderColor: "var(--border-subtle)" }}>
+                  <RichMarkdown
+                    content={activeTab.content}
+                    workspace={workspace}
+                    filePath={activeTab.path}
+                    onOpenWorkspaceLink={(rel) => void loadFile(rel, "preview")}
+                    onToggleCheckbox={toggleMdCheckbox}
+                  />
+                </div>
+              </div>
+            ) : activeTab.mode === "table" && isCsvPath(activeTab.path) ? (
+              <Suspense
+                fallback={
+                  <div className="p-6 text-center" style={{ color: "var(--text-muted)" }}>
+                    加载表格与图表引擎中...
+                  </div>
+                }
+              >
+                <CsvTableWorkbench
+                  content={activeTab.content}
+                  isTsv={activeTab.path.toLowerCase().endsWith(".tsv")}
+                  onChangeContent={(val) => patchActiveTab({ content: val })}
+                />
+              </Suspense>
+            ) : activeTab.mode === "tree" && isJsonPath(activeTab.path) ? (
+              <JsonTreeViewer content={activeTab.content} />
             ) : (
               <div className="flex h-full flex-col gap-2">
-                {isLogFile && (
-                  <input
-                    value={logFilter}
-                    onChange={(e) => setLogFilter(e.target.value)}
-                    placeholder="过滤日志行（不修改原文件）..."
-                    className="rounded border px-2 py-1 text-xs"
-                    style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
-                  />
+                {isLogPath(activeTab.path) && (
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      value={activeTab.logFilter}
+                      onChange={(e) => patchActiveTab({ logFilter: e.target.value })}
+                      placeholder="过滤日志行（不修改原文件）..."
+                      className="flex-1 rounded border px-2 py-1 text-xs"
+                      style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
+                    />
+                    {filteredLogInfo && (
+                      <span className="tabular shrink-0 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                        {filteredLogInfo.count}/{filteredLogInfo.total}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => patchActiveTab({ logFollow: !activeTab.logFollow })}
+                      className="inline-flex shrink-0 items-center gap-1 rounded border px-2 py-1 text-[11px]"
+                      style={{
+                        borderColor: activeTab.logFollow ? "var(--ok)" : "var(--border-default)",
+                        background: activeTab.logFollow ? "var(--ok-soft)" : "transparent",
+                        color: activeTab.logFollow ? "var(--ok)" : "var(--text-secondary)",
+                      }}
+                    >
+                      <Radio size={11} />
+                      <span>{activeTab.logFollow ? "追踪中" : "追踪"}</span>
+                    </button>
+                  </div>
                 )}
                 <div className="min-h-0 flex-1 overflow-hidden rounded border" style={{ borderColor: "var(--border-subtle)" }}>
                   <CodeMirror
-                    value={isLogFile && logFilter ? filteredLogText : content}
-                    readOnly={Boolean(isLogFile && logFilter)}
+                    ref={cmRef}
+                    value={filteredLogInfo ? filteredLogInfo.text : activeTab.content}
+                    readOnly={Boolean(filteredLogInfo)}
                     theme={theme === "dark" ? oneDark : "light"}
-                    extensions={langExtensions(activePath)}
+                    extensions={langExtensions(activeTab.path)}
                     onChange={(val) => {
-                      if (!(isLogFile && logFilter)) setContent(val);
+                      if (!filteredLogInfo) patchActiveTab({ content: val });
                     }}
                     height="100%"
                     basicSetup={{
@@ -612,7 +1055,13 @@ export const FileWorkbenchPanel: React.FC<{
             )}
           </div>
         </div>
+      ) : (
+        <div className="flex flex-1 flex-col items-center justify-center p-6 text-center" style={{ color: "var(--text-muted)" }}>
+          <FolderOpen size={24} className="mb-2 opacity-60" />
+          <div>点击左上角「目录」打开工作区文件，支持多标签、Markdown 分屏、CSV 编辑/图表、JSON 树与冲突 Diff。</div>
+        </div>
       )}
     </div>
   );
 };
+export default FileWorkbenchPanel;

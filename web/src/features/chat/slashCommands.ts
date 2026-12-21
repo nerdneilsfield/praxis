@@ -1,53 +1,105 @@
 import { rpc, newClientMsgId } from "../../rpc/client";
 import type { ControlOp } from "../../rpc/types.generated";
-import { useAppStore } from "../../stores/app";
+import { JAPANESE_PALETTES, useAppStore, type JapanesePaletteId } from "../../stores/app";
 
 export interface SlashCommandDef {
   name: string;
   usage: string;
   desc: string;
   needsArg?: boolean;
+  group?: "nav" | "session" | "model" | "context" | "tools" | "system";
 }
 
 export const SLASH_COMMANDS: SlashCommandDef[] = [
-  { name: "/help", usage: "/help", desc: "打开快捷键与命令帮助" },
-  { name: "/palette", usage: "/palette", desc: "打开命令面板 (Cmd+K)" },
-  { name: "/board", usage: "/board", desc: "打开多会话对比看板" },
-  { name: "/search", usage: "/search <关键词>", desc: "全文搜索会话历史 (FTS5)" },
-  { name: "/outline", usage: "/outline", desc: "查看本会话回复大纲" },
-  { name: "/status", usage: "/status", desc: "查看 Daemon、Bridge、MCP 与能力概览" },
-  { name: "/doctor", usage: "/doctor", desc: "运行环境与配置诊断" },
-  { name: "/model", usage: "/model <模型名>", desc: "切换当前会话模型", needsArg: true },
-  { name: "/effort", usage: "/effort <low|medium|high|max>", desc: "切换推理强度", needsArg: true },
-  { name: "/plan", usage: "/plan", desc: "在 build / plan 模式间切换" },
-  { name: "/permissions", usage: "/permissions <read-only|default|auto|full-access>", desc: "切换权限预设", needsArg: true },
-  { name: "/goal", usage: "/goal <目标 | clear>", desc: "设置或清除当前会话目标", needsArg: true },
-  { name: "/auto", usage: "/auto [turns=20] [off]", desc: "开启或关闭自主运行模式" },
-  { name: "/compact", usage: "/compact", desc: "压缩当前会话上下文" },
-  { name: "/refine", usage: "/refine [global]", desc: "提炼本次经验到记忆" },
-  { name: "/distill", usage: "/distill <目标>", desc: "围绕目标提炼技能或摘要", needsArg: true },
-  { name: "/fold", usage: "/fold [seq]", desc: "折叠指定或最近一段上下文" },
-  { name: "/unfold", usage: "/unfold", desc: "展开已折叠的上下文" },
-  { name: "/pin", usage: "/pin <seq>", desc: "置顶某条用户消息不被折叠", needsArg: true },
-  { name: "/unpin", usage: "/unpin <seq>", desc: "取消置顶消息", needsArg: true },
-  { name: "/reload", usage: "/reload", desc: "重新加载项目配置、技能与 MCP" },
-  { name: "/steer", usage: "/steer <补充内容>", desc: "向运行中的回合插入补充指令", needsArg: true },
-  { name: "/redirect", usage: "/redirect <新方向>", desc: "打断当前回合并转向新目标", needsArg: true },
-  { name: "/cancel", usage: "/cancel", desc: "取消当前运行中的回合" },
-  { name: "/btw", usage: "/btw [问题]", desc: "打开旁路多轮对话抽屉（不入主历史）" },
-  { name: "/fork", usage: "/fork [首条消息]", desc: "从当前会话派生新会话" },
-  { name: "/revert", usage: "/revert", desc: "撤销最近一次文件改动（需确认）" },
-  { name: "/name", usage: "/name <绰号>", desc: "设置当前会话绰号", needsArg: true },
-  { name: "/agent", usage: "/agent [profile]", desc: "创建或选择外部 ACP Agent 会话" },
-  { name: "/open", usage: "/open <相对路径[:行号]>", desc: "在右侧文件工作台打开文件", needsArg: true },
-  { name: "/edit", usage: "/edit <相对路径[:行号]>", desc: "在右侧文件工作台以编辑模式打开文件", needsArg: true },
-  { name: "/files", usage: "/files", desc: "打开右侧工作区文件工作台" },
-  { name: "/diff", usage: "/diff", desc: "打开右侧 Git / Turn Diff 面板" },
-  { name: "/jobs", usage: "/jobs", desc: "查看后台持久作业与实时日志" },
-  { name: "/artifacts", usage: "/artifacts", desc: "查看会话产物并下载" },
-  { name: "/handoff", usage: "/handoff [说明]", desc: "生成跨 Agent 交接摘要与纯 CLI 指针" },
-  { name: "!sh", usage: "!sh <命令>", desc: "直接在会话持久 Bash 解释器中执行", needsArg: true },
-  { name: "!py", usage: "!py <代码>", desc: "直接在会话持久 Python 解释器中执行", needsArg: true },
+  { name: "/new", usage: "/new [工作区]", desc: "创建新原生会话", group: "session" },
+  { name: "/close", usage: "/close", desc: "关闭当前会话标签页", group: "session" },
+  { name: "/sessions", usage: "/sessions", desc: "展开左侧会话列表", group: "nav" },
+  { name: "/help", usage: "/help", desc: "打开快捷键与命令帮助", group: "nav" },
+  { name: "/palette", usage: "/palette", desc: "打开命令面板 (Cmd+K)", group: "nav" },
+  { name: "/board", usage: "/board", desc: "打开多会话对比看板 (Ctrl+G)", group: "nav" },
+  { name: "/search", usage: "/search <关键词>", desc: "全文搜索会话历史 (FTS5)", group: "nav" },
+  { name: "/find", usage: "/find <关键词>", desc: "在当前会话历史中搜索", group: "nav" },
+  { name: "/jump", usage: "/jump <seq>", desc: "跳转到指定事件序号", needsArg: true, group: "nav" },
+  { name: "/outline", usage: "/outline", desc: "查看本会话回复大纲与分叉", group: "nav" },
+  { name: "/rewind", usage: "/rewind", desc: "回溯到某回合前重新编辑提问", group: "session" },
+  { name: "/copy", usage: "/copy", desc: "复制最新一条助手回复 (Markdown)", group: "session" },
+  { name: "/recap", usage: "/recap [deep]", desc: "生成当前会话阶段性回顾摘要", group: "context" },
+  { name: "/context", usage: "/context", desc: "查看当前上下文预算与占用明细", group: "context" },
+  { name: "/usage", usage: "/usage", desc: "查看当前会话 Token 与费用统计", group: "context" },
+  { name: "/watches", usage: "/watches", desc: "查看或管理会话持久回调 (watches)", group: "session" },
+  { name: "/todo", usage: "/todo", desc: "打开右侧待办清单", group: "session" },
+  { name: "/worktree", usage: "/worktree", desc: "查看或管理会话 Git Worktree", group: "session" },
+  { name: "/trust", usage: "/trust [on|off]", desc: "查看或切换当前工作区信任状态", group: "system" },
+  { name: "/status", usage: "/status", desc: "查看 Daemon、Bridge 与运行概览", group: "system" },
+  { name: "/doctor", usage: "/doctor", desc: "运行环境与配置诊断", group: "system" },
+  { name: "/config", usage: "/config", desc: "查看生效配置 (config/show)", group: "system" },
+  { name: "/skills", usage: "/skills", desc: "查看当前可用 Skills 列表", group: "system" },
+  { name: "/mcp", usage: "/mcp", desc: "查看 MCP 服务器与工具状态", group: "system" },
+  { name: "/auth", usage: "/auth", desc: "查看 Provider 认证状态", group: "system" },
+  { name: "/models", usage: "/models", desc: "查看或切换可用模型", group: "model" },
+  { name: "/model", usage: "/model <模型名>", desc: "切换当前会话模型", needsArg: true, group: "model" },
+  { name: "/effort", usage: "/effort <low|medium|high|max>", desc: "切换推理强度", needsArg: true, group: "model" },
+  { name: "/plan", usage: "/plan", desc: "在 Build / Plan 模式间切换", group: "model" },
+  {
+    name: "/permissions",
+    usage: "/permissions <read-only|default|auto|full-access> [--network] [--gpu]",
+    desc: "切换权限预设与网络/GPU授权",
+    needsArg: true,
+    group: "model",
+  },
+  {
+    name: "/goal",
+    usage: '/goal [--check "<cmd>"] <目标 | clear>',
+    desc: "设置或清除当前会话目标及验证命令",
+    needsArg: true,
+    group: "session",
+  },
+  {
+    name: "/auto",
+    usage: "/auto [turns=20] [time=10m] [cost=2] [unlimited] [off]",
+    desc: "开启或关闭自主运行模式",
+    group: "session",
+  },
+  { name: "/compact", usage: "/compact", desc: "压缩当前会话上下文", group: "context" },
+  { name: "/refine", usage: "/refine [global]", desc: "提炼本次经验到记忆", group: "context" },
+  { name: "/distill", usage: "/distill <目标>", desc: "围绕目标提炼技能或摘要", needsArg: true, group: "context" },
+  { name: "/fold", usage: "/fold [seq]", desc: "折叠指定或最近一段上下文", group: "context" },
+  { name: "/unfold", usage: "/unfold", desc: "展开已折叠的上下文", group: "context" },
+  { name: "/pin", usage: "/pin <seq>", desc: "置顶某条用户消息不被折叠", needsArg: true, group: "context" },
+  { name: "/unpin", usage: "/unpin <seq>", desc: "取消置顶消息", needsArg: true, group: "context" },
+  { name: "/reload", usage: "/reload", desc: "重新加载项目配置、技能与 MCP", group: "system" },
+  { name: "/steer", usage: "/steer [#seq] <补充内容>", desc: "向运行中的回合插入补充指令", needsArg: true, group: "session" },
+  { name: "/redirect", usage: "/redirect [#seq] <新方向>", desc: "打断当前回合并转向新目标", needsArg: true, group: "session" },
+  { name: "/cancel", usage: "/cancel", desc: "取消当前运行中的回合", group: "session" },
+  { name: "/btw", usage: "/btw [clear|new|fork|问题]", desc: "打开旁路多轮对话抽屉（不入主历史）", group: "session" },
+  { name: "/fork", usage: "/fork [首条消息]", desc: "从当前会话派生新会话", group: "session" },
+  { name: "/revert", usage: "/revert", desc: "撤销最近一次文件改动（需确认）", group: "session" },
+  { name: "/name", usage: "/name <绰号>", desc: "设置当前会话绰号", needsArg: true, group: "session" },
+  { name: "/agent", usage: "/agent [profile]", desc: "创建或选择外部 ACP Agent 会话", group: "session" },
+  { name: "/open", usage: "/open <相对路径[:行号]>", desc: "在右侧文件工作台打开文件", needsArg: true, group: "tools" },
+  { name: "/preview", usage: "/preview <相对路径>", desc: "在文件工作台以预览模式打开", needsArg: true, group: "tools" },
+  { name: "/edit", usage: "/edit <相对路径[:行号]>", desc: "在文件工作台以源码编辑模式打开", needsArg: true, group: "tools" },
+  { name: "/files", usage: "/files", desc: "打开右侧工作区文件工作台", group: "tools" },
+  { name: "/diff", usage: "/diff [head|staged|unstaged]", desc: "打开右侧 Git / Turn Diff 面板", group: "tools" },
+  { name: "/jobs", usage: "/jobs", desc: "查看后台持久作业与实时日志", group: "tools" },
+  { name: "/artifacts", usage: "/artifacts", desc: "查看与预览会话归档产物", group: "tools" },
+  { name: "/schedule", usage: "/schedule [every 30m 指令]", desc: "管理或添加会话定时任务", group: "tools" },
+  { name: "/sources", usage: "/sources", desc: "查看本会话网络检索与引用来源", group: "tools" },
+  {
+    name: "/handoff",
+    usage: "/handoff [--file a,b] [--through-seq N] [show ID] [说明]",
+    desc: "生成或读取跨 Agent 交接摘要与纯 CLI 指针",
+    group: "tools",
+  },
+  {
+    name: "/theme",
+    usage: "/theme <kinari|seiji|rikyu|sumi|kachi|kintsugi>",
+    desc: "切换日本传统色主题",
+    needsArg: true,
+    group: "system",
+  },
+  { name: "!sh", usage: "!sh <命令>", desc: "直接在会话持久 Bash 解释器中执行", needsArg: true, group: "tools" },
+  { name: "!py", usage: "!py <代码>", desc: "直接在会话持久 Python 解释器中执行", needsArg: true, group: "tools" },
 ];
 
 export interface SlashExecContext {
@@ -58,18 +110,25 @@ export interface SlashExecContext {
   currentMode?: string;
   onStartBtw: (question: string) => void;
   onRefreshSession: () => void;
+  onJumpToSeq?: (sessionId: string, seq: number) => void;
 }
 
-export function permissionsPresetControl(preset: string): ControlOp | null {
+export function permissionsPresetControl(
+  preset: string,
+  extra?: { network?: boolean | null; gpu?: boolean | null; writable_roots?: string[] | null },
+): ControlOp | null {
+  const network = extra?.network ?? null;
+  const gpu = extra?.gpu ?? null;
+  const writable_roots = extra?.writable_roots ?? null;
   switch (preset.trim().toLowerCase()) {
     case "read-only":
       return {
         set_permissions: {
           sandbox: "read-only",
           approval: "on-request",
-          network: null,
-          gpu: null,
-          writable_roots: null,
+          network,
+          gpu,
+          writable_roots,
         },
       };
     case "default":
@@ -77,9 +136,9 @@ export function permissionsPresetControl(preset: string): ControlOp | null {
         set_permissions: {
           sandbox: "workspace-write",
           approval: "on-request",
-          network: null,
-          gpu: null,
-          writable_roots: null,
+          network,
+          gpu,
+          writable_roots,
         },
       };
     case "auto":
@@ -87,9 +146,9 @@ export function permissionsPresetControl(preset: string): ControlOp | null {
         set_permissions: {
           sandbox: "workspace-write",
           approval: "never",
-          network: null,
-          gpu: null,
-          writable_roots: null,
+          network,
+          gpu,
+          writable_roots,
         },
       };
     case "full-access":
@@ -97,14 +156,25 @@ export function permissionsPresetControl(preset: string): ControlOp | null {
         set_permissions: {
           sandbox: "off",
           approval: "on-request",
-          network: null,
-          gpu: null,
-          writable_roots: null,
+          network,
+          gpu,
+          writable_roots,
         },
       };
     default:
       return null;
   }
+}
+
+function parseDurationMs(spec: string): number | null {
+  const m = /^(\d+)(s|m|h)$/i.exec(spec.trim());
+  if (!m) return null;
+  const n = Number(m[1]);
+  const unit = m[2].toLowerCase();
+  if (unit === "s") return n * 1000;
+  if (unit === "m") return n * 60_000;
+  if (unit === "h") return n * 3_600_000;
+  return null;
 }
 
 export async function executeSlashOrBang(
@@ -146,6 +216,25 @@ export async function executeSlashOrBang(
   };
 
   switch (cmd) {
+    case "/new": {
+      const ws = arg || ctx.workspace || store.selectedWorkspace || store.defaultWorkspace;
+      if (!ws) {
+        store.pushToast("warn", "没有可用工作区");
+        return true;
+      }
+      const created = await rpc.call("session/create", { workspace: ws });
+      store.selectSession(created.session_id);
+      ctx.onRefreshSession();
+      store.pushToast("ok", "已创建新会话");
+      return true;
+    }
+    case "/close":
+      store.closeTab(ctx.sessionId);
+      return true;
+    case "/sessions":
+    case "/resume":
+      store.setSidebarOpen(true);
+      return true;
     case "/help":
       store.setActiveModal("help");
       return true;
@@ -156,14 +245,51 @@ export async function executeSlashOrBang(
       store.setViewMode("board");
       return true;
     case "/search":
+    case "/find":
       store.setActiveModal("search");
       return true;
+    case "/jump": {
+      const seq = Number(arg.replace(/^#/, ""));
+      if (!seq || Number.isNaN(seq)) {
+        store.pushToast("warn", "用法: /jump <seq>");
+        return true;
+      }
+      ctx.onJumpToSeq?.(ctx.sessionId, seq);
+      return true;
+    }
     case "/outline":
+    case "/rewind":
       store.setActiveModal("outline");
       return true;
+    case "/copy": {
+      const res = await rpc.call("session/reply", { session_id: ctx.sessionId });
+      if (res.text) {
+        await navigator.clipboard.writeText(res.text).catch(() => {});
+        store.pushToast("ok", "已复制最新助手回复");
+      } else {
+        store.pushToast("info", "本会话暂无可复制的助手回复");
+      }
+      return true;
+    }
     case "/status":
+      store.openStatusTab("daemon");
+      return true;
     case "/doctor":
-      store.setActiveModal("status");
+      store.openStatusTab("doctor");
+      return true;
+    case "/mcp":
+      store.openStatusTab("mcp");
+      return true;
+    case "/skills":
+      store.openStatusTab("skills");
+      return true;
+    case "/config":
+      store.openStatusTab("config");
+      return true;
+    case "/auth":
+    case "/login":
+    case "/logout":
+      store.openStatusTab("auth");
       return true;
     case "/files":
       store.openRightTab("files");
@@ -173,24 +299,110 @@ export async function executeSlashOrBang(
       return true;
     case "/jobs":
     case "/artifacts":
+    case "/schedule": {
+      if (cmd === "/schedule" && arg) {
+        const parts = arg.split(/\s+/);
+        const kind = parts[0];
+        if ((kind === "every" || kind === "at" || kind === "cron") && parts.length >= 3) {
+          const spec = parts[1];
+          const prompt = parts.slice(2).join(" ");
+          await rpc.call("schedule/add", {
+            session_id: ctx.sessionId,
+            kind,
+            spec,
+            prompt,
+          });
+          store.pushToast("ok", `已添加定时任务 (${kind} ${spec})`);
+        }
+      }
       store.openRightTab("jobs");
       return true;
-    case "/handoff": {
+    }
+    case "/sources":
       store.openRightTab("web");
-      try {
-        const res = await rpc.call("session/handoff", {
-          session_id: ctx.sessionId,
-          format: "prompt",
-          note: arg || undefined,
-        });
-        await navigator.clipboard.writeText(res.prompt).catch(() => {});
-        store.pushToast("ok", `已生成交接 ${res.handoff_id.slice(0, 8)}（提示词已复制）`);
-      } catch (err) {
-        store.pushToast("error", err instanceof Error ? err.message : String(err));
+      return true;
+    case "/context":
+    case "/usage":
+    case "/todo":
+    case "/worktree":
+    case "/watches":
+    case "/models":
+      store.openRightTab("overview");
+      return true;
+    case "/recap": {
+      store.pushToast("info", "正在生成会话回顾...");
+      const res = await rpc.call("session/recap", {
+        session_id: ctx.sessionId,
+      });
+      const text =
+        typeof (res as Record<string, unknown>).summary === "string"
+          ? String((res as Record<string, unknown>).summary)
+          : JSON.stringify(res, null, 2);
+      await navigator.clipboard.writeText(text).catch(() => {});
+      store.pushToast("ok", `回顾已生成并复制 (${text.slice(0, 80)}${text.length > 80 ? "…" : ""})`);
+      return true;
+    }
+    case "/trust": {
+      if (arg === "on" || arg === "off") {
+        await rpc.call("workspace/trust", { workspace: ctx.workspace, set: arg === "on" });
+        store.pushToast("ok", arg === "on" ? "已信任工作区" : "已取消工作区信任");
+        ctx.onRefreshSession();
+      } else {
+        store.openRightTab("overview");
       }
       return true;
     }
+    case "/theme": {
+      const lower = arg.toLowerCase() as JapanesePaletteId;
+      const found = JAPANESE_PALETTES.find((p) => p.id === lower);
+      if (!found) {
+        store.pushToast(
+          "warn",
+          `可选主题: ${JAPANESE_PALETTES.map((p) => `${p.id}(${p.name})`).join(" / ")}`,
+        );
+        return true;
+      }
+      store.setPalette(found.id);
+      store.pushToast("ok", `已切换至「${found.name}」配色`);
+      return true;
+    }
+    case "/handoff": {
+      store.openRightTab("web");
+      if (arg.startsWith("show ")) {
+        const id = arg.slice(5).trim();
+        const res = await rpc.call("session/handoffRead", { handoff_id: id });
+        await navigator.clipboard.writeText(res.prompt).catch(() => {});
+        store.pushToast("ok", `已读取交接 ${res.handoff_id.slice(0, 8)} 并复制 Prompt`);
+        return true;
+      }
+      const files: string[] = [];
+      let throughSeq: number | undefined;
+      const noteParts: string[] = [];
+      const tokens = arg ? arg.split(/\s+/) : [];
+      for (let i = 0; i < tokens.length; i++) {
+        const t = tokens[i];
+        if (t === "--file" && tokens[i + 1]) {
+          files.push(...tokens[++i].split(",").filter(Boolean));
+        } else if (t === "--through-seq" && tokens[i + 1]) {
+          const n = Number(tokens[++i]);
+          if (!Number.isNaN(n)) throughSeq = n;
+        } else {
+          noteParts.push(t);
+        }
+      }
+      const res = await rpc.call("session/handoff", {
+        session_id: ctx.sessionId,
+        format: files.length > 0 ? "bundle" : "prompt",
+        files: files.length > 0 ? files : undefined,
+        through_seq: throughSeq,
+        note: noteParts.join(" ") || undefined,
+      });
+      await navigator.clipboard.writeText(res.prompt).catch(() => {});
+      store.pushToast("ok", `已生成交接 ${res.handoff_id.slice(0, 8)}（提示词已复制）`);
+      return true;
+    }
     case "/open":
+    case "/preview":
     case "/edit": {
       if (!arg) {
         store.openRightTab("files");
@@ -202,7 +414,7 @@ export async function executeSlashOrBang(
       store.openWorkspaceFile({
         workspace: ctx.workspace,
         path,
-        mode: cmd === "/edit" ? "source" : "preview",
+        mode: cmd === "/edit" ? "source" : cmd === "/preview" ? "preview" : undefined,
         line,
       });
       return true;
@@ -245,7 +457,23 @@ export async function executeSlashOrBang(
         store.openRightTab("overview");
         return true;
       }
-      const ctrl = permissionsPresetControl(arg);
+      const tokens = arg.split(/\s+/);
+      const preset = tokens[0];
+      const network = tokens.includes("--network")
+        ? true
+        : tokens.includes("--no-network")
+          ? false
+          : null;
+      const gpu = tokens.includes("--gpu") ? true : tokens.includes("--no-gpu") ? false : null;
+      const writable: string[] = [];
+      for (let i = 1; i < tokens.length; i++) {
+        if (tokens[i] === "--writable" && tokens[i + 1]) writable.push(tokens[++i]);
+      }
+      const ctrl = permissionsPresetControl(preset, {
+        network,
+        gpu,
+        writable_roots: writable.length > 0 ? writable : null,
+      });
       if (!ctrl) {
         store.pushToast("warn", "无效权限预设，可选: read-only, default, auto, full-access");
         return true;
@@ -253,30 +481,49 @@ export async function executeSlashOrBang(
       await applyControl(ctrl);
       return true;
     }
-    case "/goal":
+    case "/goal": {
       if (!arg) {
         store.openRightTab("overview");
         return true;
       }
       if (arg === "clear") {
         await applyControl({ clear_goal: {} });
-      } else {
-        await applyControl({ set_goal: { text: arg } });
+        return true;
       }
+      const checkMatch = /--check\s+(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(arg);
+      const check = checkMatch ? (checkMatch[1] ?? checkMatch[2] ?? checkMatch[3]) : null;
+      const goalText = checkMatch
+        ? (arg.slice(0, checkMatch.index) + arg.slice(checkMatch.index + checkMatch[0].length)).trim()
+        : arg;
+      await applyControl({ set_goal: { text: goalText || arg, check } });
       return true;
-    case "/auto":
+    }
+    case "/auto": {
       if (arg === "off") {
         await applyControl({ stop_auto: {} });
-      } else {
-        const turnsMatch = /turns=(\d+)/.exec(arg);
-        await applyControl({
-          start_auto: {
-            turns: turnsMatch ? Number(turnsMatch[1]) : 20,
-            unlimited: arg.includes("unlimited"),
-          },
-        });
+        return true;
       }
+      const turnsMatch = /turns=(\d+)/.exec(arg);
+      const timeMatch = /time=(\S+)/.exec(arg);
+      const costMatch = /cost=([\d.]+)/.exec(arg);
+      const unlimited = arg.includes("unlimited");
+      const leftoverGoal = arg
+        .replace(/turns=\d+/g, "")
+        .replace(/time=\S+/g, "")
+        .replace(/cost=[\d.]+/g, "")
+        .replace(/\bunlimited\b/g, "")
+        .trim();
+      await applyControl({
+        start_auto: {
+          turns: turnsMatch ? Number(turnsMatch[1]) : unlimited ? null : 20,
+          time_ms: timeMatch ? parseDurationMs(timeMatch[1]) : null,
+          cost_usd: costMatch ? Number(costMatch[1]) : null,
+          goal: leftoverGoal || null,
+          unlimited,
+        },
+      });
       return true;
+    }
     case "/compact":
       await rpc.call("turn/start", {
         workspace: ctx.workspace,
@@ -328,34 +575,60 @@ export async function executeSlashOrBang(
     case "/reload":
       await applyControl({ reload: {} });
       return true;
-    case "/steer":
+    case "/steer": {
       if (!arg) return true;
+      const m = /^#(\d+)(?:\s+([\s\S]+))?$/.exec(arg);
       await rpc.call("inbox/steer", {
         session_id: ctx.sessionId,
-        text: arg,
+        replaces: m ? Number(m[1]) : undefined,
+        text: m ? (m[2]?.trim() || "") : arg,
         turn_id: ctx.turnId,
         client_msg_id: newClientMsgId(),
       });
       store.pushToast("ok", "已提交补充指令 (steer)");
       return true;
-    case "/redirect":
+    }
+    case "/redirect": {
       if (!arg) return true;
+      const m = /^#(\d+)(?:\s+([\s\S]+))?$/.exec(arg);
       await rpc.call("inbox/redirect", {
         session_id: ctx.sessionId,
-        text: arg,
+        replaces: m ? Number(m[1]) : undefined,
+        text: m ? (m[2]?.trim() || "") : arg,
         turn_id: ctx.turnId,
         client_msg_id: newClientMsgId(),
       });
       store.pushToast("ok", "已提交改向指令 (redirect)");
       return true;
+    }
     case "/cancel":
+    case "/interrupt":
       await rpc.call("turn/cancel", { session_id: ctx.sessionId, turn_id: ctx.turnId });
       store.pushToast("info", "已请求取消当前回合");
       return true;
-    case "/btw":
+    case "/btw": {
+      if (arg === "clear" || arg === "new") {
+        store.clearBtw(ctx.sessionId);
+        store.setBtwOpen(ctx.sessionId, true);
+        store.pushToast("info", "已清空旁路对话");
+        return true;
+      }
+      if (arg === "fork") {
+        const turns = store.sessions[ctx.sessionId]?.btw.turns ?? [];
+        const summary = turns.map((t) => `Q: ${t.question}\nA: ${t.answer}`).join("\n\n");
+        const forked = await rpc.call("session/fork", {
+          session_id: ctx.sessionId,
+          workspace: ctx.workspace,
+          prompt: summary || undefined,
+        });
+        store.selectSession(forked.session_id);
+        store.pushToast("ok", "已将旁路讨论分叉为独立会话");
+        return true;
+      }
       store.setBtwOpen(ctx.sessionId, true);
       if (arg) ctx.onStartBtw(arg);
       return true;
+    }
     case "/fork": {
       const forked = await rpc.call("session/fork", {
         session_id: ctx.sessionId,

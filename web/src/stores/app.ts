@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { toast } from "sonner";
 import type {
   ImageInput,
   InboxEntry,
@@ -10,10 +11,83 @@ import type {
 import type { ConnectionState } from "../rpc/client";
 
 export type ThemeMode = "dark" | "light";
+export type JapanesePaletteId = "kinari" | "seiji" | "rikyu" | "sumi" | "kachi" | "kintsugi";
+export type DensityMode = "compact" | "comfortable" | "spacious";
+export type FontScale = "sm" | "md" | "lg";
+export type StatusModalTab = "daemon" | "doctor" | "mcp" | "skills" | "config" | "auth" | "logs";
 export type DetailLevel = 0 | 1 | 2 | 3; // kept for backward compat
 export type DetailPresetId = "text-only" | "compact" | "folded" | "light" | "full" | "custom";
 export type RightDrawerTab = "overview" | "decisions" | "files" | "diff" | "jobs" | "web";
 export type ActiveModal = null | "palette" | "search" | "status" | "help" | "new-acp" | "outline";
+
+export interface JapanesePaletteMeta {
+  id: JapanesePaletteId;
+  mode: ThemeMode;
+  name: string;
+  jp: string;
+  desc: string;
+  swatches: [string, string, string];
+}
+
+export const JAPANESE_PALETTES: JapanesePaletteMeta[] = [
+  {
+    id: "kinari",
+    mode: "light",
+    name: "生成 · 藍朱",
+    jp: "Kinari",
+    desc: "和纸生成底，日本蓝架构与朱色信号",
+    swatches: ["#fbfaf5", "#165e83", "#eb6101"],
+  },
+  {
+    id: "seiji",
+    mode: "light",
+    name: "青磁 · 月白",
+    jp: "Seiji",
+    desc: "月白瓷器感，青磁深绿与茜红点缀",
+    swatches: ["#f3f6f4", "#1d6b62", "#d14e38"],
+  },
+  {
+    id: "rikyu",
+    mode: "light",
+    name: "利休 · 和紙",
+    jp: "Rikyu",
+    desc: "砂色茶室和纸，利休茶绿与柿渋暖调",
+    swatches: ["#f5f1e8", "#4a6242", "#bd4b29"],
+  },
+  {
+    id: "sumi",
+    mode: "dark",
+    name: "墨夜 · 藍朱",
+    jp: "Sumi",
+    desc: "漆墨深夜，浅缥蓝与东云朱高对比",
+    swatches: ["#131519", "#6fb3d2", "#f08354"],
+  },
+  {
+    id: "kachi",
+    mode: "dark",
+    name: "濃藍 · 銀鼠",
+    jp: "Kachi-iro",
+    desc: "褐返深蓝武士夜色，勿忘草与银朱",
+    swatches: ["#0d121c", "#7cc0eb", "#f48660"],
+  },
+  {
+    id: "kintsugi",
+    mode: "dark",
+    name: "黒曜 · 金継ぎ",
+    jp: "Kintsugi",
+    desc: "黑漆曜石基底，温润金继与青竹绿",
+    swatches: ["#11100f", "#dfa84c", "#e86f4c"],
+  },
+];
+
+export const PALETTE_MODE_MAP: Record<JapanesePaletteId, ThemeMode> = {
+  kinari: "light",
+  seiji: "light",
+  rikyu: "light",
+  sumi: "dark",
+  kachi: "dark",
+  kintsugi: "dark",
+};
 
 export interface TimelineDetailConfig {
   preset: DetailPresetId;
@@ -244,6 +318,66 @@ export function createEmptyLiveSession(sessionId: string): LiveSessionState {
   };
 }
 
+function loadInitialPalette(): JapanesePaletteId {
+  try {
+    const saved = localStorage.getItem("praxis-palette") as JapanesePaletteId | null;
+    if (saved && saved in PALETTE_MODE_MAP) return saved;
+  } catch {
+    // ignore
+  }
+  if (typeof document !== "undefined") {
+    const ds = document.documentElement?.dataset?.palette as JapanesePaletteId | undefined;
+    if (ds && ds in PALETTE_MODE_MAP) return ds;
+  }
+  return loadInitialTheme() === "light" ? "kinari" : "sumi";
+}
+
+function loadInitialDensity(): DensityMode {
+  try {
+    const v = localStorage.getItem("praxis-density");
+    if (v === "compact" || v === "comfortable" || v === "spacious") return v;
+  } catch {
+    // ignore
+  }
+  return "comfortable";
+}
+
+function loadInitialFontScale(): FontScale {
+  try {
+    const v = localStorage.getItem("praxis-font-scale");
+    if (v === "sm" || v === "md" || v === "lg") return v;
+  } catch {
+    // ignore
+  }
+  return "md";
+}
+
+function loadStringArray(key: string): string[] {
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw) {
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr)) return arr.filter((x): x is string => typeof x === "string");
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+function loadSessionTags(): Record<string, string[]> {
+  try {
+    const raw = localStorage.getItem("praxis-session-tags");
+    if (raw) {
+      const obj = JSON.parse(raw);
+      if (obj && typeof obj === "object") return obj as Record<string, string[]>;
+    }
+  } catch {
+    // ignore
+  }
+  return {};
+}
+
 function loadInitialTheme(): ThemeMode {
   try {
     const saved = localStorage.getItem("praxis-theme");
@@ -390,6 +524,10 @@ function mergeEvents(existing: SessionEvent[], incoming: SessionEvent[]): Sessio
 
 interface AppStore {
   theme: ThemeMode;
+  palette: JapanesePaletteId;
+  density: DensityMode;
+  fontScale: FontScale;
+  notificationsEnabled: boolean;
   connectionState: ConnectionState;
   initInfo: InitializeResult | null;
   defaultWorkspace: string | null;
@@ -403,6 +541,7 @@ interface AppStore {
   rightDrawerTab: RightDrawerTab;
   viewMode: "chat" | "board";
   activeModal: ActiveModal;
+  statusModalTab: StatusModalTab;
   detailLevel: DetailLevel;
   detailConfig: TimelineDetailConfig;
 
@@ -410,6 +549,9 @@ interface AppStore {
   openTabs: string[];
   activeSessionId: string | null;
   lastGlobalCursor: number;
+  pinnedSessions: string[];
+  sessionTags: Record<string, string[]>;
+  composerHistory: string[];
 
   sessions: Record<string, LiveSessionState>;
   drafts: Record<string, SessionDraft>;
@@ -419,6 +561,15 @@ interface AppStore {
 
   setTheme: (theme: ThemeMode) => void;
   toggleTheme: () => void;
+  setPalette: (palette: JapanesePaletteId) => void;
+  setDensity: (density: DensityMode) => void;
+  setFontScale: (fontScale: FontScale) => void;
+  setNotificationsEnabled: (enabled: boolean) => void;
+  setStatusModalTab: (tab: StatusModalTab) => void;
+  openStatusTab: (tab: StatusModalTab) => void;
+  togglePinnedSession: (sessionId: string) => void;
+  setSessionTagsFor: (sessionId: string, tags: string[]) => void;
+  pushComposerHistory: (text: string) => void;
   setConnection: (state: ConnectionState, info: InitializeResult | null) => void;
   setGatewayMeta: (meta: {
     defaultWorkspace: string | null;
@@ -505,7 +656,11 @@ interface AppStore {
 let nextToastId = 1;
 
 export const useAppStore = create<AppStore>((set, get) => ({
-  theme: loadInitialTheme(),
+  theme: PALETTE_MODE_MAP[loadInitialPalette()],
+  palette: loadInitialPalette(),
+  density: loadInitialDensity(),
+  fontScale: loadInitialFontScale(),
+  notificationsEnabled: loadBoolPref("praxis-notify", false),
   connectionState: "disconnected",
   initInfo: null,
   defaultWorkspace: null,
@@ -521,10 +676,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
     "praxis-right-open",
     typeof window === "undefined" ? true : window.innerWidth >= 1320,
   ),
-  rightDrawerWidth: loadNumberPref("praxis-right-width", 400, 320, 720),
+  rightDrawerWidth: loadNumberPref("praxis-right-width", 420, 320, 760),
   rightDrawerTab: "overview",
   viewMode: "chat",
   activeModal: null,
+  statusModalTab: "daemon",
   detailLevel: 0,
   detailConfig: loadDetailConfig(),
 
@@ -532,6 +688,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
   openTabs: loadSavedTabs(),
   activeSessionId: loadSavedTabs()[0] ?? null,
   lastGlobalCursor: 0,
+  pinnedSessions: loadStringArray("praxis-pinned-sessions"),
+  sessionTags: loadSessionTags(),
+  composerHistory: loadStringArray("praxis-composer-history"),
 
   sessions: {},
   drafts: {},
@@ -540,18 +699,104 @@ export const useAppStore = create<AppStore>((set, get) => ({
   toasts: [],
 
   setTheme: (theme) => {
-    document.documentElement.dataset.theme = theme;
-    try {
-      localStorage.setItem("praxis-theme", theme);
-    } catch {
-      // ignore
-    }
-    set({ theme });
+    const nextPalette: JapanesePaletteId =
+      theme === "light"
+        ? PALETTE_MODE_MAP[get().palette] === "light"
+          ? get().palette
+          : "kinari"
+        : PALETTE_MODE_MAP[get().palette] === "dark"
+          ? get().palette
+          : "sumi";
+    get().setPalette(nextPalette);
   },
   toggleTheme: () => {
     const next: ThemeMode = get().theme === "dark" ? "light" : "dark";
     get().setTheme(next);
   },
+  setPalette: (palette) => {
+    const theme = PALETTE_MODE_MAP[palette];
+    if (typeof document !== "undefined") {
+      document.documentElement.dataset.theme = theme;
+      document.documentElement.dataset.palette = palette;
+    }
+    try {
+      localStorage.setItem("praxis-theme", theme);
+      localStorage.setItem("praxis-palette", palette);
+    } catch {
+      // ignore
+    }
+    set({ palette, theme });
+  },
+  setDensity: (density) => {
+    if (typeof document !== "undefined") {
+      document.documentElement.dataset.density = density;
+    }
+    try {
+      localStorage.setItem("praxis-density", density);
+    } catch {
+      // ignore
+    }
+    set({ density });
+  },
+  setFontScale: (fontScale) => {
+    if (typeof document !== "undefined") {
+      document.documentElement.dataset.fontScale = fontScale;
+    }
+    try {
+      localStorage.setItem("praxis-font-scale", fontScale);
+    } catch {
+      // ignore
+    }
+    set({ fontScale });
+  },
+  setNotificationsEnabled: (notificationsEnabled) => {
+    try {
+      localStorage.setItem("praxis-notify", notificationsEnabled ? "1" : "0");
+    } catch {
+      // ignore
+    }
+    set({ notificationsEnabled });
+  },
+  setStatusModalTab: (statusModalTab) => set({ statusModalTab }),
+  openStatusTab: (statusModalTab) => set({ statusModalTab, activeModal: "status" }),
+  togglePinnedSession: (sessionId) =>
+    set((s) => {
+      const next = s.pinnedSessions.includes(sessionId)
+        ? s.pinnedSessions.filter((id) => id !== sessionId)
+        : [sessionId, ...s.pinnedSessions];
+      try {
+        localStorage.setItem("praxis-pinned-sessions", JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return { pinnedSessions: next };
+    }),
+  setSessionTagsFor: (sessionId, tags) =>
+    set((s) => {
+      const clean = Array.from(new Set(tags.map((t) => t.trim()).filter(Boolean)));
+      const next = { ...s.sessionTags };
+      if (clean.length === 0) delete next[sessionId];
+      else next[sessionId] = clean;
+      try {
+        localStorage.setItem("praxis-session-tags", JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return { sessionTags: next };
+    }),
+  pushComposerHistory: (text) =>
+    set((s) => {
+      const trimmed = text.trim();
+      if (!trimmed) return s;
+      const filtered = s.composerHistory.filter((h) => h !== trimmed);
+      const next = [...filtered, trimmed].slice(-80);
+      try {
+        localStorage.setItem("praxis-composer-history", JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return { composerHistory: next };
+    }),
   setConnection: (connectionState, initInfo) => set({ connectionState, initInfo }),
   setGatewayMeta: (meta) => set(meta),
   setSidebarOpen: (sidebarOpen) => {
@@ -1250,6 +1495,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
   pushToast: (kind, text) => {
     const id = nextToastId++;
     set((s) => ({ toasts: [...s.toasts.slice(-4), { id, kind, text }] }));
+    if (typeof window !== "undefined") {
+      if (kind === "error") toast.error(text);
+      else if (kind === "warn") toast.warning(text);
+      else if (kind === "ok") toast.success(text);
+      else toast(text);
+    }
     setTimeout(() => {
       get().dismissToast(id);
     }, 4500);

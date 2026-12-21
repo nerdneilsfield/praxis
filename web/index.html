@@ -8,16 +8,38 @@
     <script>
       (function () {
         try {
-          var saved = localStorage.getItem("praxis-theme");
-          var theme =
-            saved === "light" || saved === "dark"
-              ? saved
-              : window.matchMedia("(prefers-color-scheme: light)").matches
-                ? "light"
-                : "dark";
+          var darkPalettes = { sumi: 1, kachi: 1, kintsugi: 1 };
+          var lightPalettes = { kinari: 1, seiji: 1, rikyu: 1 };
+          var savedPalette = localStorage.getItem("praxis-palette");
+          var savedTheme = localStorage.getItem("praxis-theme");
+          var palette = savedPalette;
+          var theme = savedTheme;
+          if (palette && darkPalettes[palette]) {
+            theme = "dark";
+          } else if (palette && lightPalettes[palette]) {
+            theme = "light";
+          } else {
+            theme =
+              savedTheme === "light" || savedTheme === "dark"
+                ? savedTheme
+                : window.matchMedia("(prefers-color-scheme: light)").matches
+                  ? "light"
+                  : "dark";
+            palette = theme === "light" ? "kinari" : "sumi";
+          }
           document.documentElement.dataset.theme = theme;
+          document.documentElement.dataset.palette = palette;
+          var density = localStorage.getItem("praxis-density");
+          if (density === "compact" || density === "comfortable" || density === "spacious") {
+            document.documentElement.dataset.density = density;
+          }
+          var fs = localStorage.getItem("praxis-font-scale");
+          if (fs === "sm" || fs === "md" || fs === "lg") {
+            document.documentElement.dataset.fontScale = fs;
+          }
         } catch (_) {
           document.documentElement.dataset.theme = "dark";
+          document.documentElement.dataset.palette = "sumi";
         }
       })();
     </script>

@@ -1,31 +1,62 @@
 import React, { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Check, Copy, ExternalLink, Globe, Loader2, Share2 } from "lucide-react";
+import {
+  AtSign,
+  Check,
+  Compass,
+  Copy,
+  ExternalLink,
+  FileSearch,
+  Globe,
+  Loader2,
+  Map as MapIcon,
+  Share2,
+} from "lucide-react";
 import { rpc } from "../../rpc/client";
-import type { HandoffResult, WebSearchRpcResult } from "../../rpc/types.generated";
+import type {
+  HandoffResult,
+  WebCrawlResult,
+  WebFetchResult,
+  WebMapResult,
+  WebScrapeResult,
+  WebSearchRpcResult,
+} from "../../rpc/types.generated";
 import { useAppStore } from "../../stores/app";
+import { RichMarkdown } from "../../components/RichMarkdown";
+
+type WebToolAction = "search" | "scrape" | "fetch" | "map" | "crawl";
 
 export const WebHandoffPanel: React.FC<{
   sessionId: string;
   workspace: string;
 }> = ({ sessionId, workspace }) => {
+  const appendToDraft = useAppStore((s) => s.appendToDraft);
   const pushToast = useAppStore((s) => s.pushToast);
 
-  const [subTab, setSubTab] = useState<"handoff" | "web">("handoff");
+  const [subTab, setSubTab] = useState<"handoff" | "web" | "sources">("handoff");
+
+  // Handoff create & read state
   const [note, setNote] = useState("");
   const [filesCsv, setFilesCsv] = useState("");
+  const [lookupId, setLookupId] = useState("");
   const [creatingHandoff, setCreatingHandoff] = useState(false);
   const [handoff, setHandoff] = useState<HandoffResult | null>(null);
   const [copiedPrompt, setCopiedPrompt] = useState(false);
 
-  const [searchQuery, setSearchQuery] = useState("");
-  const [searching, setSearching] = useState(false);
-  const [liveSearch, setLiveSearch] = useState<WebSearchRpcResult | null>(null);
+  // Web Research toolkit state
+  const [webTool, setWebTool] = useState<WebToolAction>("search");
+  const [webInput, setWebInput] = useState("");
+  const [runningWeb, setRunningWeb] = useState(false);
+  const [searchRes, setSearchRes] = useState<WebSearchRpcResult | null>(null);
+  const [scrapeRes, setScrapeRes] = useState<WebScrapeResult | null>(null);
+  const [fetchRes, setFetchRes] = useState<WebFetchResult | null>(null);
+  const [mapRes, setMapRes] = useState<WebMapResult | null>(null);
+  const [crawlRes, setCrawlRes] = useState<WebCrawlResult | null>(null);
 
   const { data: sessionWeb } = useQuery({
     queryKey: ["web-searches", sessionId],
-    queryFn: () => rpc.call("session/webSearches", { session_id: sessionId, limit: 30 }),
-    enabled: subTab === "web",
+    queryFn: () => rpc.call("session/webSearches", { session_id: sessionId, limit: 50 }),
+    enabled: subTab === "web" || subTab === "sources",
   });
 
   const createHandoff = async () => {
@@ -50,55 +81,88 @@ export const WebHandoffPanel: React.FC<{
     }
   };
 
-  const runWebSearch = async () => {
-    if (!searchQuery.trim()) return;
-    setSearching(true);
+  const readHandoffById = async () => {
+    if (!lookupId.trim()) return;
+    setCreatingHandoff(true);
     try {
-      const res = await rpc.call("web/search", {
-        workspace,
-        session_id: sessionId,
-        query: searchQuery.trim(),
-        limit: 8,
-      });
-      setLiveSearch(res);
+      const res = await rpc.call("session/handoffRead", { handoff_id: lookupId.trim() });
+      setHandoff(res);
+      pushToast("ok", `已读取交接 ${res.handoff_id.slice(0, 8)}`);
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : String(err));
     } finally {
-      setSearching(false);
+      setCreatingHandoff(false);
     }
+  };
+
+  const runWebTool = async () => {
+    const q = webInput.trim();
+    if (!q) return;
+    setRunningWeb(true);
+    try {
+      if (webTool === "search") {
+        setSearchRes(await rpc.call("web/search", { workspace, session_id: sessionId, query: q, limit: 8 }));
+      } else if (webTool === "scrape") {
+        setScrapeRes(await rpc.call("web/scrape", { workspace, session_id: sessionId, url: q }));
+      } else if (webTool === "fetch") {
+        setFetchRes(await rpc.call("web/fetch", { workspace, session_id: sessionId, url: q }));
+      } else if (webTool === "map") {
+        setMapRes(await rpc.call("web/map", { workspace, session_id: sessionId, url: q, limit: 40 }));
+      } else if (webTool === "crawl") {
+        const isUrl = /^https?:\/\//i.test(q);
+        setCrawlRes(
+          await rpc.call("web/crawl", {
+            workspace,
+            session_id: sessionId,
+            url: isUrl ? q : undefined,
+            job_id: isUrl ? undefined : q,
+            limit: 10,
+          }),
+        );
+      }
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setRunningWeb(false);
+    }
+  };
+
+  const clipToDraft = (label: string, url: string, snippet?: string | null) => {
+    appendToDraft(
+      sessionId,
+      `参考来源 [${label}](${url})${snippet ? `\n> ${snippet.slice(0, 240)}` : ""}`,
+    );
+    pushToast("ok", "已剪藏引用到输入框");
   };
 
   return (
     <div className="flex h-full flex-col text-xs">
       <div className="flex gap-1 border-b px-3 py-2" style={{ borderColor: "var(--border-subtle)" }}>
-        <button
-          type="button"
-          onClick={() => setSubTab("handoff")}
-          className="inline-flex items-center gap-1 rounded px-2.5 py-1"
-          style={{
-            background: subTab === "handoff" ? "var(--accent-soft)" : "transparent",
-            color: subTab === "handoff" ? "var(--accent)" : "var(--text-secondary)",
-          }}
-        >
-          <Share2 size={12} />
-          <span>交接 (Handoff)</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => setSubTab("web")}
-          className="inline-flex items-center gap-1 rounded px-2.5 py-1"
-          style={{
-            background: subTab === "web" ? "var(--accent-soft)" : "transparent",
-            color: subTab === "web" ? "var(--accent)" : "var(--text-secondary)",
-          }}
-        >
-          <Globe size={12} />
-          <span>网络检索</span>
-        </button>
+        {(
+          [
+            ["handoff", "交接 (Handoff)", <Share2 key="h" size={12} />],
+            ["web", "网络工具", <Globe key="w" size={12} />],
+            ["sources", `引用 (${sessionWeb?.items.length ?? 0})`, <FileSearch key="s" size={12} />],
+          ] as const
+        ).map(([id, label, icon]) => (
+          <button
+            key={id}
+            type="button"
+            onClick={() => setSubTab(id)}
+            className="inline-flex items-center gap-1 rounded px-2 py-1"
+            style={{
+              background: subTab === id ? "var(--accent-soft)" : "transparent",
+              color: subTab === id ? "var(--accent)" : "var(--text-secondary)",
+            }}
+          >
+            {icon}
+            <span>{label}</span>
+          </button>
+        ))}
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto p-3">
-        {subTab === "handoff" ? (
+        {subTab === "handoff" && (
           <div className="space-y-3">
             <div
               className="space-y-2 rounded-md border p-2.5"
@@ -118,7 +182,7 @@ export const WebHandoffPanel: React.FC<{
               <input
                 value={filesCsv}
                 onChange={(e) => setFilesCsv(e.target.value)}
-                placeholder="附带工作区文件快照，逗号分隔（可选，如 src/main.rs, README.md）"
+                placeholder="附带工作区文件快照，逗号分隔（如 src/main.rs, README.md）"
                 className="mono w-full rounded border px-2 py-1 text-xs"
                 style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
               />
@@ -131,6 +195,29 @@ export const WebHandoffPanel: React.FC<{
               >
                 {creatingHandoff && <Loader2 size={12} className="animate-spin" />}
                 <span>生成交接提示词</span>
+              </button>
+            </div>
+
+            {/* Read existing handoff by ID */}
+            <div className="flex gap-1.5">
+              <input
+                value={lookupId}
+                onChange={(e) => setLookupId(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void readHandoffById();
+                }}
+                placeholder="按 handoff_id 读取历史交接..."
+                className="mono flex-1 rounded border px-2 py-1 text-xs"
+                style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
+              />
+              <button
+                type="button"
+                disabled={creatingHandoff || !lookupId.trim()}
+                onClick={() => void readHandoffById()}
+                className="rounded border px-2.5 py-1 hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                style={{ borderColor: "var(--border-default)" }}
+              >
+                读取
               </button>
             </div>
 
@@ -166,101 +253,255 @@ export const WebHandoffPanel: React.FC<{
               </div>
             )}
           </div>
-        ) : (
+        )}
+
+        {subTab === "web" && (
           <div className="space-y-3">
+            <div className="flex flex-wrap gap-1">
+              {(
+                [
+                  ["search", "搜索", <Globe key="s" size={11} />],
+                  ["scrape", "抓取 Markdown", <FileSearch key="sc" size={11} />],
+                  ["fetch", "快速 Fetch", <ExternalLink key="f" size={11} />],
+                  ["map", "站点地图", <MapIcon key="m" size={11} />],
+                  ["crawl", "爬取 / 查进度", <Compass key="cr" size={11} />],
+                ] as const
+              ).map(([id, label, icon]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setWebTool(id)}
+                  className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px]"
+                  style={{
+                    borderColor: webTool === id ? "var(--signal)" : "var(--border-subtle)",
+                    background: webTool === id ? "var(--signal-soft)" : "transparent",
+                    color: webTool === id ? "var(--signal)" : "var(--text-secondary)",
+                  }}
+                >
+                  {icon}
+                  <span>{label}</span>
+                </button>
+              ))}
+            </div>
+
             <div className="flex gap-1.5">
               <input
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
+                value={webInput}
+                onChange={(e) => setWebInput(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") void runWebSearch();
+                  if (e.key === "Enter") void runWebTool();
                 }}
-                placeholder="调用宿主机 web/search..."
+                placeholder={
+                  webTool === "search"
+                    ? "输入搜索关键词..."
+                    : webTool === "crawl"
+                      ? "输入 URL 启动爬取，或输入 job_id 查询状态..."
+                      : "输入 https://... 网页地址..."
+                }
                 className="flex-1 rounded border px-2 py-1 text-xs"
                 style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
               />
               <button
                 type="button"
-                disabled={searching || !searchQuery.trim()}
-                onClick={() => void runWebSearch()}
+                disabled={runningWeb || !webInput.trim()}
+                onClick={() => void runWebTool()}
                 className="inline-flex items-center gap-1 rounded px-2.5 py-1 font-medium disabled:opacity-40"
                 style={{ background: "var(--accent)", color: "var(--text-inverse)" }}
               >
-                {searching && <Loader2 size={12} className="animate-spin" />}
-                搜索
+                {runningWeb && <Loader2 size={12} className="animate-spin" />}
+                执行
               </button>
             </div>
 
-            {liveSearch && (
+            {webTool === "search" && searchRes && (
               <div className="space-y-1.5">
                 <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                  即时结果 ({liveSearch.backend})
+                  后端: {searchRes.backend}
                 </div>
-                {liveSearch.error && (
+                {searchRes.error && (
                   <div className="rounded border p-2" style={{ borderColor: "var(--danger)", color: "var(--danger)" }}>
-                    {liveSearch.error}
+                    {searchRes.error}
                   </div>
                 )}
-                {(liveSearch.results ?? []).map((r, i) => (
-                  <a
+                {(searchRes.results ?? []).map((r, i) => (
+                  <div
                     key={i}
-                    href={r.url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="block rounded border p-2 hover:bg-[var(--bg-hover)]"
+                    className="rounded border p-2"
                     style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
                   >
-                    <div className="flex items-center justify-between font-medium" style={{ color: "var(--accent)" }}>
-                      <span className="truncate">{r.title || r.url}</span>
-                      <ExternalLink size={11} className="shrink-0" />
+                    <div className="flex items-center justify-between gap-2">
+                      <a
+                        href={r.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="truncate font-medium hover:underline"
+                        style={{ color: "var(--accent)" }}
+                      >
+                        {r.title || r.url}
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => clipToDraft(r.title || r.url, r.url, r.snippet)}
+                        className="inline-flex shrink-0 items-center gap-0.5 rounded border px-1.5 py-0.5 text-[10px] hover:bg-[var(--bg-hover)]"
+                        style={{ borderColor: "var(--border-subtle)" }}
+                        title="剪藏引用到输入框"
+                      >
+                        <AtSign size={10} />
+                        引用
+                      </button>
                     </div>
                     {r.snippet && (
                       <div className="mt-0.5 line-clamp-2" style={{ color: "var(--text-secondary)" }}>
                         {r.snippet}
                       </div>
                     )}
-                  </a>
+                  </div>
                 ))}
               </div>
             )}
 
-            <div className="space-y-2">
-              <div className="text-[11px] font-medium" style={{ color: "var(--text-muted)" }}>
-                本会话引用记录 ({sessionWeb?.items.length ?? 0})
+            {webTool === "scrape" && scrapeRes && (
+              <div className="space-y-2 rounded border p-2.5" style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate font-semibold">{scrapeRes.title || scrapeRes.final_url}</span>
+                  <button
+                    type="button"
+                    onClick={() => clipToDraft(scrapeRes.title || scrapeRes.final_url, scrapeRes.final_url, scrapeRes.markdown)}
+                    className="inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                    style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
+                  >
+                    <AtSign size={11} />
+                    剪藏
+                  </button>
+                </div>
+                {scrapeRes.error ? (
+                  <div style={{ color: "var(--danger)" }}>{scrapeRes.error}</div>
+                ) : (
+                  <div className="max-h-96 overflow-y-auto">
+                    <RichMarkdown content={scrapeRes.markdown || "(空正文)"} />
+                  </div>
+                )}
               </div>
-              {(sessionWeb?.items ?? []).map((item) => (
+            )}
+
+            {webTool === "fetch" && fetchRes && (
+              <div className="space-y-1.5 rounded border p-2.5" style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}>
+                <div className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
+                  HTTP {fetchRes.status ?? "-"} · {fetchRes.content_type || "text"}
+                </div>
+                {fetchRes.error ? (
+                  <div style={{ color: "var(--danger)" }}>{fetchRes.error}</div>
+                ) : (
+                  <pre className="mono m-0 max-h-96 overflow-auto whitespace-pre-wrap text-[11px]">
+                    {fetchRes.text || "(空响应)"}
+                  </pre>
+                )}
+              </div>
+            )}
+
+            {webTool === "map" && mapRes && (
+              <div className="space-y-1">
+                {mapRes.error && <div style={{ color: "var(--danger)" }}>{mapRes.error}</div>}
+                {(mapRes.links ?? []).map((l, i) => (
+                  <div
+                    key={i}
+                    className="flex items-center justify-between gap-2 rounded border px-2 py-1"
+                    style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+                  >
+                    <a
+                      href={l.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="mono truncate hover:underline"
+                      style={{ color: "var(--accent)" }}
+                    >
+                      {l.url}
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setWebTool("scrape");
+                        setWebInput(l.url);
+                      }}
+                      className="shrink-0 rounded border px-1.5 py-0.5 text-[10px] hover:bg-[var(--bg-hover)]"
+                      style={{ borderColor: "var(--border-subtle)" }}
+                    >
+                      抓取
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {webTool === "crawl" && crawlRes && (
+              <div className="space-y-2 rounded border p-2.5" style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}>
+                <div className="mono text-[11px]">
+                  job_id: {crawlRes.job_id || "-"} · 状态: {crawlRes.status || "-"} ({crawlRes.completed ?? 0}/{crawlRes.total ?? 0})
+                </div>
+                {crawlRes.error && <div style={{ color: "var(--danger)" }}>{crawlRes.error}</div>}
+                {(crawlRes.pages ?? []).map((p, idx) => (
+                  <div key={idx} className="rounded border p-2" style={{ borderColor: "var(--border-subtle)" }}>
+                    <div className="font-medium">{p.title || p.final_url}</div>
+                    <div className="mt-0.5 line-clamp-3 text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                      {p.markdown?.slice(0, 260)}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {subTab === "sources" && (
+          <div className="space-y-2">
+            {(sessionWeb?.items ?? []).length === 0 ? (
+              <div className="p-6 text-center" style={{ color: "var(--text-muted)" }}>
+                本会话暂无网络搜索引用记录。
+              </div>
+            ) : (
+              (sessionWeb?.items ?? []).map((item) => (
                 <div
                   key={item.seq}
-                  className="rounded border p-2"
+                  className="rounded-md border p-2.5"
                   style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
                 >
-                  <div className="mb-1 flex items-center justify-between text-[11px]">
-                    <span className="font-medium">{item.event.query}</span>
+                  <div className="mb-1.5 flex items-center justify-between text-[11px]">
+                    <span className="font-semibold">{item.event.query}</span>
                     <span className="mono" style={{ color: "var(--text-muted)" }}>
                       {item.event.backend}
                     </span>
                   </div>
                   <div className="space-y-1">
-                    {(item.event.citations ?? []).slice(0, 6).map((c, idx) => (
-                      <a
-                        key={idx}
-                        href={c.url}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="flex items-center gap-1 truncate hover:underline"
-                        style={{ color: "var(--accent)" }}
-                      >
-                        <ExternalLink size={10} className="shrink-0" />
-                        <span className="truncate">{c.title || c.url}</span>
-                      </a>
+                    {(item.event.citations ?? []).map((c, idx) => (
+                      <div key={idx} className="flex items-center justify-between gap-2">
+                        <a
+                          href={c.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="flex min-w-0 items-center gap-1 truncate hover:underline"
+                          style={{ color: "var(--accent)" }}
+                        >
+                          <ExternalLink size={10} className="shrink-0" />
+                          <span className="truncate">{c.title || c.url}</span>
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => clipToDraft(c.title || c.url, c.url)}
+                          className="shrink-0 rounded border px-1.5 py-0.5 text-[10px] hover:bg-[var(--bg-hover)]"
+                          style={{ borderColor: "var(--border-subtle)" }}
+                        >
+                          引用
+                        </button>
+                      </div>
                     ))}
                   </div>
                 </div>
-              ))}
-            </div>
+              ))
+            )}
           </div>
         )}
       </div>
     </div>
   );
 };
+export default WebHandoffPanel;

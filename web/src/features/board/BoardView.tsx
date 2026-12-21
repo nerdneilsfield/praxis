@@ -1,13 +1,16 @@
 import React, { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  AlertTriangle,
   ArrowLeft,
   Columns2,
   CornerDownLeft,
   ExternalLink,
+  Pin,
   Search,
   Send,
   Square,
+  Tag,
 } from "lucide-react";
 import { rpc, newClientMsgId } from "../../rpc/client";
 import type { SessionSummary } from "../../rpc/types.generated";
@@ -196,21 +199,38 @@ const SessionPreviewPane: React.FC<{
 export const BoardView: React.FC = () => {
   const setViewMode = useAppStore((s) => s.setViewMode);
   const selectSession = useAppStore((s) => s.selectSession);
+  const openRightTab = useAppStore((s) => s.openRightTab);
   const selectedWorkspace = useAppStore((s) => s.selectedWorkspace);
   const decisions = useAppStore((s) => s.decisions);
+  const pinnedSessions = useAppStore((s) => s.pinnedSessions);
+  const togglePinnedSession = useAppStore((s) => s.togglePinnedSession);
+  const sessionTags = useAppStore((s) => s.sessionTags);
+  const setSessionTagsFor = useAppStore((s) => s.setSessionTagsFor);
 
   const [query, setQuery] = useState("");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [tagFilter, setTagFilter] = useState<string | null>(null);
 
   const { data } = useQuery({
     queryKey: ["sessions"],
     queryFn: () => rpc.call("sessions/list", { all: true }),
   });
 
+  const allTags = useMemo(() => {
+    const set = new Set<string>();
+    for (const tags of Object.values(sessionTags)) {
+      for (const t of tags) set.add(t);
+    }
+    return Array.from(set).sort();
+  }, [sessionTags]);
+
   const sessions = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return (data?.sessions ?? []).filter((s) => {
+    const list = (data?.sessions ?? []).filter((s) => {
       if (selectedWorkspace && s.project !== selectedWorkspace && s.workspace !== selectedWorkspace) {
+        return false;
+      }
+      if (tagFilter && !(sessionTags[s.session_id] ?? []).includes(tagFilter)) {
         return false;
       }
       if (!q) return true;
@@ -218,10 +238,16 @@ export const BoardView: React.FC = () => {
         (s.name || "").toLowerCase().includes(q) ||
         s.title.toLowerCase().includes(q) ||
         s.session_id.toLowerCase().includes(q) ||
-        s.workspace.toLowerCase().includes(q)
+        s.workspace.toLowerCase().includes(q) ||
+        (sessionTags[s.session_id] ?? []).some((t) => t.toLowerCase().includes(q))
       );
     });
-  }, [data, selectedWorkspace, query]);
+    return list.slice().sort((a, b) => {
+      const ap = pinnedSessions.includes(a.session_id) ? 0 : 1;
+      const bp = pinnedSessions.includes(b.session_id) ? 0 : 1;
+      return ap - bp;
+    });
+  }, [data, selectedWorkspace, query, tagFilter, sessionTags, pinnedSessions]);
 
   const totalCost = useMemo(
     () => sessions.reduce((acc, s) => acc + (s.own_cost_usd ?? 0), 0),
@@ -296,9 +322,41 @@ export const BoardView: React.FC = () => {
               </button>
             )}
           </div>
+          {allTags.length > 0 && (
+            <div className="mb-2 flex flex-wrap gap-1 px-1">
+              <button
+                type="button"
+                onClick={() => setTagFilter(null)}
+                className="rounded border px-1.5 py-0.5 text-[10px]"
+                style={{
+                  borderColor: !tagFilter ? "var(--signal)" : "var(--border-subtle)",
+                  color: !tagFilter ? "var(--signal)" : "var(--text-muted)",
+                }}
+              >
+                全部
+              </button>
+              {allTags.map((t) => (
+                <button
+                  key={t}
+                  type="button"
+                  onClick={() => setTagFilter((cur) => (cur === t ? null : t))}
+                  className="rounded border px-1.5 py-0.5 text-[10px]"
+                  style={{
+                    borderColor: tagFilter === t ? "var(--signal)" : "var(--border-subtle)",
+                    background: tagFilter === t ? "var(--signal-soft)" : "transparent",
+                    color: tagFilter === t ? "var(--signal)" : "var(--text-secondary)",
+                  }}
+                >
+                  #{t}
+                </button>
+              ))}
+            </div>
+          )}
           <div className="space-y-1">
             {sessions.map((s) => {
               const checked = selectedIds.includes(s.session_id);
+              const pinned = pinnedSessions.includes(s.session_id);
+              const tags = sessionTags[s.session_id] ?? [];
               const waiting =
                 s.waiting || Object.values(decisions).some((d) => d.session_id === s.session_id);
               return (
@@ -308,7 +366,7 @@ export const BoardView: React.FC = () => {
                     paddingLeft: `${8 + Math.min(3, s.depth) * 12}px`,
                     background: checked ? "var(--bg-active)" : "transparent",
                   }}
-                  className="flex items-center gap-2 rounded px-2 py-1.5 text-xs hover:bg-[var(--bg-hover)]"
+                  className="group flex items-center gap-1.5 rounded px-2 py-1.5 text-xs hover:bg-[var(--bg-hover)]"
                 >
                   <input
                     type="checkbox"
@@ -320,24 +378,73 @@ export const BoardView: React.FC = () => {
                     onClick={() => toggleSelect(s.session_id)}
                     className="min-w-0 flex-1 text-left"
                   >
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-1">
+                      {pinned && <Pin size={10} style={{ color: "var(--signal)" }} className="shrink-0" />}
                       <span className="truncate font-medium">
                         {s.name || s.title || s.session_id.slice(0, 8)}
                       </span>
                       {waiting && (
                         <span
-                          className="rounded px-1 text-[10px]"
+                          className="inline-flex items-center gap-0.5 rounded px-1 text-[10px]"
                           style={{ background: "var(--warn-soft)", color: "var(--warn)" }}
                         >
-                          待决定
+                          <AlertTriangle size={9} />
+                          审批
                         </span>
                       )}
                     </div>
-                    <div className="tabular text-[11px]" style={{ color: "var(--text-muted)" }}>
-                      {s.state} · Q{s.pending}
-                      {s.own_cost_usd ? ` · $${s.own_cost_usd.toFixed(3)}` : ""}
+                    <div className="tabular flex flex-wrap items-center gap-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                      <span>
+                        {s.state} · Q{s.pending}
+                        {s.own_cost_usd ? ` · $${s.own_cost_usd.toFixed(3)}` : ""}
+                      </span>
+                      {tags.map((t) => (
+                        <span
+                          key={t}
+                          className="rounded px-1 text-[10px]"
+                          style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                        >
+                          #{t}
+                        </span>
+                      ))}
                     </div>
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => togglePinnedSession(s.session_id)}
+                    className="rounded p-1 opacity-0 hover:bg-[var(--bg-elevated)] group-hover:opacity-100"
+                    style={{ color: pinned ? "var(--signal)" : "var(--text-muted)" }}
+                    title={pinned ? "取消置顶" : "置顶会话"}
+                  >
+                    <Pin size={11} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const raw = window.prompt("设置会话标签（逗号分隔）", tags.join(", "));
+                      if (raw !== null) {
+                        setSessionTagsFor(s.session_id, raw.split(","));
+                      }
+                    }}
+                    className="rounded p-1 opacity-0 hover:bg-[var(--bg-elevated)] group-hover:opacity-100"
+                    title="编辑标签"
+                  >
+                    <Tag size={11} />
+                  </button>
+                  {waiting && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        selectSession(s.session_id);
+                        openRightTab("decisions");
+                      }}
+                      className="rounded p-1 hover:bg-[var(--warn-soft)]"
+                      style={{ color: "var(--warn)" }}
+                      title="处理此会话审批"
+                    >
+                      <AlertTriangle size={12} />
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => selectSession(s.session_id)}
@@ -384,3 +491,4 @@ export const BoardView: React.FC = () => {
     </div>
   );
 };
+export default BoardView;

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { useAppStore } from "./app";
+import { JAPANESE_PALETTES, useAppStore } from "./app";
 import { dateDayKey, formatDaySeparator, formatShortTime } from "../utils/time";
+import { splitMarkdownBlocks } from "../components/RichMarkdown";
 
 describe("app store session synchronization invariants", () => {
   test("model_retry rollback truncates UTF-8 safely without splitting multibyte chars", () => {
@@ -158,5 +159,46 @@ describe("app store session synchronization invariants", () => {
     expect(formatDaySeparator("2026-12-19", now)).toBe("前天");
     expect(formatDaySeparator("2026-12-10", now)).toBe("12月10日 周四");
     expect(formatShortTime(todayIso)).toBe("09:05");
+  });
+
+  test("Japanese palettes synchronize light/dark mode and density/font preferences", () => {
+    const store = useAppStore.getState();
+    expect(JAPANESE_PALETTES.length).toBe(6);
+
+    store.setPalette("kinari");
+    expect(useAppStore.getState().palette).toBe("kinari");
+    expect(useAppStore.getState().theme).toBe("light");
+
+    store.setPalette("kintsugi");
+    expect(useAppStore.getState().palette).toBe("kintsugi");
+    expect(useAppStore.getState().theme).toBe("dark");
+
+    store.setDensity("compact");
+    store.setFontScale("lg");
+    expect(useAppStore.getState().density).toBe("compact");
+    expect(useAppStore.getState().fontScale).toBe("lg");
+  });
+
+  test("splitMarkdownBlocks preserves fenced code blocks and splits paragraphs cleanly", () => {
+    const md = [
+      "# Title",
+      "",
+      "First paragraph.",
+      "",
+      "```rust",
+      "fn main() {",
+      "",
+      "    println!(\"hi\");",
+      "}",
+      "```",
+      "",
+      "Trailing active line",
+    ].join("\n");
+    const blocks = splitMarkdownBlocks(md);
+    expect(blocks).toHaveLength(4);
+    expect(blocks[0]).toBe("# Title");
+    expect(blocks[1]).toBe("First paragraph.");
+    expect(blocks[2]).toContain("println!");
+    expect(blocks[3]).toBe("Trailing active line");
   });
 });

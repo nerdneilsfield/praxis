@@ -6,10 +6,17 @@ import type { DiffScope } from "../../rpc/types.generated";
 import { useAppStore } from "../../stores/app";
 import { DiffViewer } from "../../components/DiffViewer";
 
-export const DiffPanel: React.FC<{ workspace: string }> = ({ workspace }) => {
+export const DiffPanel: React.FC<{ workspace: string; sessionId?: string | null }> = ({
+  workspace,
+  sessionId,
+}) => {
   const openWorkspaceFile = useAppStore((s) => s.openWorkspaceFile);
+  const [mode, setMode] = useState<"git" | "turn">("git");
   const [scope, setScope] = useState<DiffScope>("head");
+  const [commitRev, setCommitRev] = useState("");
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const [fromTurn, setFromTurn] = useState("");
+  const [toTurn, setToTurn] = useState("");
 
   const { data: gitInfo } = useQuery({
     queryKey: ["workspace-git", workspace],
@@ -18,9 +25,17 @@ export const DiffPanel: React.FC<{ workspace: string }> = ({ workspace }) => {
   });
 
   const { data: summaryRes, isFetching, refetch } = useQuery({
-    queryKey: ["workspace-diff", workspace, scope],
-    queryFn: () => rpc.call("workspace/diff", { workspace, scope }),
-    enabled: Boolean(workspace),
+    queryKey: ["workspace-diff", workspace, scope, commitRev],
+    queryFn: () =>
+      rpc.call("workspace/diff", {
+        workspace,
+        scope,
+        revision: scope === "commit" && commitRev.trim() ? commitRev.trim() : undefined,
+      }),
+    enabled:
+      mode === "git" &&
+      Boolean(workspace) &&
+      (scope !== "commit" || Boolean(commitRev.trim())),
   });
 
   const files = summaryRes?.files ?? [];
@@ -31,13 +46,30 @@ export const DiffPanel: React.FC<{ workspace: string }> = ({ workspace }) => {
 
   useEffect(() => {
     setSelectedPath(null);
-  }, [workspace, scope]);
+  }, [workspace, scope, commitRev]);
 
   const { data: fileDiffRes, refetch: refetchPatch } = useQuery({
-    queryKey: ["workspace-diff-file", workspace, scope, activePath],
+    queryKey: ["workspace-diff-file", workspace, scope, commitRev, activePath],
     queryFn: () =>
-      rpc.call("workspace/diff", { workspace, scope, path: activePath ?? undefined }),
-    enabled: Boolean(workspace) && Boolean(activePath),
+      rpc.call("workspace/diff", {
+        workspace,
+        scope,
+        revision: scope === "commit" && commitRev.trim() ? commitRev.trim() : undefined,
+        path: activePath ?? undefined,
+      }),
+    enabled: mode === "git" && Boolean(workspace) && Boolean(activePath),
+  });
+
+  const { data: turnDiffRes, isFetching: turnFetching, refetch: refetchTurn } = useQuery({
+    queryKey: ["session-diff", sessionId, fromTurn, toTurn],
+    queryFn: () =>
+      rpc.call("session/diff", {
+        session_id: sessionId!,
+        workspace,
+        from_turn: fromTurn.trim(),
+        to_turn: toTurn.trim() || undefined,
+      }),
+    enabled: mode === "turn" && Boolean(sessionId) && Boolean(fromTurn.trim()),
   });
 
   return (
@@ -45,103 +77,186 @@ export const DiffPanel: React.FC<{ workspace: string }> = ({ workspace }) => {
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5">
           <GitBranch size={13} style={{ color: "var(--accent)" }} />
-          <span className="mono font-medium">{gitInfo?.branch || summaryRes?.branch || "git"}</span>
+          <span className="mono font-medium">{gitInfo?.branch || "无 Git 分支"}</span>
           {gitInfo?.commit && (
             <span className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
               {gitInfo.commit.slice(0, 7)}
             </span>
           )}
         </div>
-        <button
-          type="button"
-          onClick={() => {
-            void refetch();
-            void refetchPatch();
-          }}
-          className="rounded p-1 hover:bg-[var(--bg-hover)]"
-          title="刷新 Diff"
-        >
-          <RefreshCw size={12} className={isFetching ? "animate-spin" : ""} />
-        </button>
-      </div>
-
-      <div className="mb-2.5 flex gap-1">
-        {(["head", "staged", "unstaged", "untracked"] as DiffScope[]).map((s) => (
+        <div className="flex items-center gap-1">
           <button
-            key={s}
             type="button"
-            onClick={() => setScope(s)}
-            className="rounded border px-2 py-0.5 text-[11px]"
+            onClick={() => setMode("git")}
+            className="rounded border px-2 py-0.5"
             style={{
-              borderColor: scope === s ? "var(--accent)" : "var(--border-subtle)",
-              background: scope === s ? "var(--accent-soft)" : "transparent",
-              color: scope === s ? "var(--accent)" : "var(--text-secondary)",
+              borderColor: mode === "git" ? "var(--signal)" : "var(--border-subtle)",
+              background: mode === "git" ? "var(--signal-soft)" : "transparent",
+              color: mode === "git" ? "var(--signal)" : "var(--text-secondary)",
             }}
           >
-            {s}
+            工作区 Git
           </button>
-        ))}
+          {sessionId && (
+            <button
+              type="button"
+              onClick={() => setMode("turn")}
+              className="rounded border px-2 py-0.5"
+              style={{
+                borderColor: mode === "turn" ? "var(--signal)" : "var(--border-subtle)",
+                background: mode === "turn" ? "var(--signal-soft)" : "transparent",
+                color: mode === "turn" ? "var(--signal)" : "var(--text-secondary)",
+              }}
+            >
+              回合净变动
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              if (mode === "git") {
+                void refetch();
+                if (activePath) void refetchPatch();
+              } else {
+                void refetchTurn();
+              }
+            }}
+            className="rounded p-1 hover:bg-[var(--bg-hover)]"
+            title="刷新 Diff"
+          >
+            <RefreshCw size={12} className={isFetching || turnFetching ? "animate-spin" : ""} />
+          </button>
+        </div>
       </div>
 
-      {files.length > 0 && (
-        <div className="mb-2.5 flex flex-wrap gap-1">
-          {files.map((f) => {
-            const active = f.path === activePath;
-            return (
-              <div
-                key={f.path}
-                className="inline-flex items-center rounded border text-[11px]"
+      {mode === "git" ? (
+        <>
+          <div className="mb-2 flex flex-wrap items-center gap-1">
+            {(
+              [
+                ["head", "相对 HEAD"],
+                ["staged", "已暂存"],
+                ["unstaged", "未暂存"],
+                ["commit", "指定 Commit"],
+              ] as Array<[DiffScope, string]>
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setScope(id)}
+                className="rounded border px-2 py-0.5"
                 style={{
-                  borderColor: active ? "var(--accent)" : "var(--border-subtle)",
-                  background: active ? "var(--accent-soft)" : "transparent",
+                  borderColor: scope === id ? "var(--accent)" : "var(--border-subtle)",
+                  background: scope === id ? "var(--accent-soft)" : "transparent",
+                  color: scope === id ? "var(--accent)" : "var(--text-secondary)",
                 }}
               >
-                <button
-                  type="button"
-                  onClick={() => setSelectedPath(f.path)}
-                  className="mono px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
-                  style={{ color: active ? "var(--text-primary)" : "var(--text-secondary)" }}
-                >
-                  {f.path}
-                  <span className="ml-1" style={{ color: "var(--ok)" }}>
-                    +{f.added}
-                  </span>
-                  <span className="ml-0.5" style={{ color: "var(--danger)" }}>
-                    -{f.removed}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => openWorkspaceFile({ workspace, path: f.path, mode: "source" })}
-                  className="border-l px-1 py-0.5 hover:bg-[var(--bg-hover)]"
-                  style={{ borderColor: "var(--border-subtle)", color: "var(--text-muted)" }}
-                  title="在文件工作台打开"
-                >
-                  <ExternalLink size={10} />
-                </button>
+                {label}
+              </button>
+            ))}
+            {scope === "commit" && (
+              <input
+                value={commitRev}
+                onChange={(e) => setCommitRev(e.target.value)}
+                placeholder="输入 commit SHA 或 HEAD~1..."
+                className="mono flex-1 rounded border px-2 py-0.5 text-xs"
+                style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
+              />
+            )}
+          </div>
+
+          {files.length === 0 ? (
+            <div className="p-6 text-center" style={{ color: "var(--text-muted)" }}>
+              {scope === "commit" && !commitRev.trim()
+                ? "请输入 commit SHA 或引用名（如 HEAD~1）查看改动。"
+                : "当前范围内没有文件改动。"}
+            </div>
+          ) : (
+            <div className="flex min-h-0 flex-1 flex-col gap-2">
+              <div
+                className="max-h-40 space-y-0.5 overflow-y-auto rounded border p-1.5"
+                style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+              >
+                {files.map((f) => {
+                  const active = f.path === activePath;
+                  return (
+                    <div
+                      key={f.path}
+                      className="flex items-center justify-between gap-2 rounded px-2 py-1"
+                      style={{ background: active ? "var(--bg-active)" : "transparent" }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setSelectedPath(f.path)}
+                        className="mono min-w-0 flex-1 truncate text-left text-[11px]"
+                      >
+                        {f.path}
+                      </button>
+                      <span className="mono tabular shrink-0 text-[11px]">
+                        <span style={{ color: "var(--ok)" }}>+{f.added ?? 0}</span>{" "}
+                        <span style={{ color: "var(--danger)" }}>-{f.removed ?? 0}</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openWorkspaceFile({ workspace, path: f.path, mode: "source" })
+                        }
+                        className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
+                        title="在文件工作台打开"
+                      >
+                        <ExternalLink size={11} />
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
-            );
-          })}
+
+              <div className="min-h-0 flex-1 overflow-auto">
+                {fileDiffRes?.diff ? (
+                  <DiffViewer diff={fileDiffRes.diff} title={activePath ?? undefined} maxHeight="100%" />
+                ) : (
+                  <div className="p-4 text-center" style={{ color: "var(--text-muted)" }}>
+                    {activePath ? "加载该文件补丁中..." : "无文本 Diff 可展示（可能是二进制文件）。"}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </>
+      ) : (
+        <div className="flex min-h-0 flex-1 flex-col gap-2">
+          <div className="grid grid-cols-2 gap-1.5">
+            <input
+              value={fromTurn}
+              onChange={(e) => setFromTurn(e.target.value)}
+              placeholder="起始 turn_id（必填）"
+              className="mono rounded border px-2 py-1 text-xs"
+              style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
+            />
+            <input
+              value={toTurn}
+              onChange={(e) => setToTurn(e.target.value)}
+              placeholder="结束 turn_id（可选）"
+              className="mono rounded border px-2 py-1 text-xs"
+              style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
+            />
+          </div>
+          <div className="min-h-0 flex-1 overflow-auto">
+            {turnDiffRes && typeof (turnDiffRes as Record<string, unknown>).diff === "string" ? (
+              <DiffViewer
+                diff={String((turnDiffRes as Record<string, unknown>).diff)}
+                title={`turn ${fromTurn}${toTurn ? `..${toTurn}` : ""}`}
+                maxHeight="100%"
+              />
+            ) : (
+              <div className="p-6 text-center" style={{ color: "var(--text-muted)" }}>
+                输入会话中的起始 turn_id（可在「回复大纲」查看），即可查看区间净变动。
+              </div>
+            )}
+          </div>
         </div>
       )}
-
-      <div className="min-h-0 flex-1 overflow-auto">
-        {summaryRes?.status === "clean" ? (
-          <div className="p-6 text-center" style={{ color: "var(--text-muted)" }}>
-            工作区干净，没有改动。
-          </div>
-        ) : summaryRes?.status === "not_repository" ? (
-          <div className="p-6 text-center" style={{ color: "var(--text-muted)" }}>
-            当前目录不是 Git 仓库。
-          </div>
-        ) : fileDiffRes?.diff ? (
-          <DiffViewer diff={fileDiffRes.diff} title={activePath ?? undefined} maxHeight="100%" />
-        ) : (
-          <div className="p-6 text-center" style={{ color: "var(--text-muted)" }}>
-            {activePath ? "正在加载文件 Diff..." : "暂无可展示 Diff。"}
-          </div>
-        )}
-      </div>
     </div>
   );
 };
+export default DiffPanel;
