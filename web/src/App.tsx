@@ -536,6 +536,7 @@ export const App: React.FC = () => {
         onRefreshSession: () => {
           void queryClient.invalidateQueries({ queryKey: ["sessions"] });
           void queryClient.invalidateQueries({ queryKey: ["session-show", activeSessionId] });
+          void queryClient.invalidateQueries({ queryKey: ["session-usage", activeSessionId] });
         },
         onJumpToSeq: (sid, seq) => void syncRef.current?.jumpToSeq(sid, seq),
       });
@@ -1016,6 +1017,9 @@ export const App: React.FC = () => {
                   void queryClient.invalidateQueries({ queryKey: ["sessions"] });
                   void queryClient.invalidateQueries({
                     queryKey: ["session-show", activeSessionId],
+                  });
+                  void queryClient.invalidateQueries({
+                    queryKey: ["session-usage", activeSessionId],
                   });
                 }}
               />

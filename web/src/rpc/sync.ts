@@ -296,6 +296,7 @@ export class SessionSyncManager {
         notif.kind === "goal_done" ||
         notif.kind === "goal_cleared" ||
         notif.kind === "mode_changed" ||
+        notif.kind === "acp_config_updated" ||
         notif.kind === "sandbox_changed" ||
         notif.kind === "auto_started" ||
         notif.kind === "auto_stopped"
@@ -340,6 +341,13 @@ export class SessionSyncManager {
           .call("session/pending", { session_id: sessionId })
           .then((res) => useAppStore.getState().setPendingQueue(sessionId, res.pending, res.paused))
           .catch(() => {});
+      }
+      if (ev.kind === "acp_config_updated") {
+        this.scheduleInvalidate([
+          "sessions",
+          `session-show:${sessionId}`,
+          `session-usage:${sessionId}`,
+        ]);
       }
       if (ev.kind === "workspace_changed") {
         this.scheduleInvalidate([

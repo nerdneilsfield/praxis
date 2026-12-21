@@ -117,6 +117,12 @@ export type ControlOp =
       set_mode: Mode;
     }
   | {
+      set_acp_config: {
+        config_id: string;
+        value: string;
+      };
+    }
+  | {
       set_permissions: {
         sandbox: SandboxMode;
         approval: Approval;

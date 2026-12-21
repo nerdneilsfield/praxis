@@ -1223,8 +1223,25 @@ pub(super) fn session_show(
     let mut value = session
         .show_for(access)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
-    if let Some(options) = daemon::acp_config_options(svc, &params.session_id) {
-        value["acp_config_options"] = json!(options);
+    if value["backend"] == "acp" {
+        let options = daemon::acp_config_options(svc, &params.session_id).or_else(|| {
+            crate::history::latest_acp_config_options(&svc.state, &params.session_id)
+                .ok()
+                .flatten()
+        });
+        if let Some(options) = options {
+            let (model, effort, mode) = daemon::acp_effective_fields(&options);
+            if let Some(model) = model {
+                value["model"] = json!(model);
+            }
+            if let Some(effort) = effort {
+                value["effort"] = json!(effort);
+            }
+            if let Some(mode) = mode {
+                value["mode"] = json!(mode);
+            }
+            value["acp_config_options"] = json!(options);
+        }
     }
     Ok(value)
 }

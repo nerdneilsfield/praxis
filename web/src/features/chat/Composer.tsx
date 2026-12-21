@@ -30,6 +30,13 @@ import { useAppStore } from "../../stores/app";
 import { SLASH_COMMANDS, executeSlashOrBang } from "./slashCommands";
 import { ContextRing } from "./ContextRing";
 import { InlineDecisionDock } from "./InlineDecisionDock";
+import {
+  applyAcpConfigOption,
+  findAcpChoiceName,
+  parseAcpConfigOptions,
+  type AcpConfigChoice,
+  type AcpConfigOption,
+} from "./acpConfig";
 
 interface CatalogModel {
   key?: string;
@@ -175,6 +182,7 @@ export const Composer: React.FC<ComposerProps> = ({
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const modelSearchRef = useRef<HTMLInputElement | null>(null);
   const effortMenuRef = useRef<HTMLDivElement | null>(null);
+  const modeMenuRef = useRef<HTMLDivElement | null>(null);
   const dragDepthRef = useRef(0);
   const [submitting, setSubmitting] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
@@ -193,6 +201,8 @@ export const Composer: React.FC<ComposerProps> = ({
   const [modelBusy, setModelBusy] = useState(false);
   const [effortMenuOpen, setEffortMenuOpen] = useState(false);
   const [effortBusy, setEffortBusy] = useState(false);
+  const [modeMenuOpen, setModeMenuOpen] = useState(false);
+  const [modeBusy, setModeBusy] = useState(false);
 
   const { data: modelsData } = useQuery({
     queryKey: ["models", workspace],
@@ -205,6 +215,31 @@ export const Composer: React.FC<ComposerProps> = ({
     live.model || (typeof activeShow?.model === "string" ? activeShow.model : "");
   const currentEffort =
     live.effort || (typeof activeShow?.effort === "string" ? activeShow.effort : "");
+
+  const acpConfig = useMemo(
+    () => (isAcp ? parseAcpConfigOptions(activeShow) : null),
+    [isAcp, activeShow],
+  );
+  const acpModelOpt = acpConfig?.modelOpt ?? null;
+  const acpEffortOpt = acpConfig?.effortOpt ?? null;
+  const acpModeOpt = acpConfig?.modeOpt ?? null;
+
+  const acpModelMatches = useMemo(() => {
+    if (!acpModelOpt) return { items: [] as AcpConfigChoice[], total: 0 };
+    const q = modelSearch.trim().toLowerCase();
+    const filtered = q
+      ? acpModelOpt.options.filter(
+          (opt) =>
+            opt.name.toLowerCase().includes(q) ||
+            opt.value.toLowerCase().includes(q) ||
+            (opt.description || "").toLowerCase().includes(q),
+        )
+      : acpModelOpt.options;
+    return {
+      items: filtered.slice(0, 80),
+      total: filtered.length,
+    };
+  }, [acpModelOpt, modelSearch]);
 
   const catalogModels = useMemo(() => {
     const raw = (modelsData as { models?: CatalogModel[] } | undefined)?.models ?? [];
@@ -247,12 +282,13 @@ export const Composer: React.FC<ComposerProps> = ({
     setModelMenuOpen(false);
     setModelSearch("");
     setEffortMenuOpen(false);
+    setModeMenuOpen(false);
     clearCancelArm();
   }, [sessionId, clearCancelArm]);
 
-  // Close inline Model / Effort popovers on outside click or Escape.
+  // Close inline Model / Effort / Mode popovers on outside click or Escape.
   useEffect(() => {
-    if (!modelMenuOpen && !effortMenuOpen) return;
+    if (!modelMenuOpen && !effortMenuOpen && !modeMenuOpen) return;
     if (modelMenuOpen) {
       requestAnimationFrame(() => modelSearchRef.current?.focus());
     }
@@ -264,6 +300,9 @@ export const Composer: React.FC<ComposerProps> = ({
       if (effortMenuOpen && effortMenuRef.current && !effortMenuRef.current.contains(target)) {
         setEffortMenuOpen(false);
       }
+      if (modeMenuOpen && modeMenuRef.current && !modeMenuRef.current.contains(target)) {
+        setModeMenuOpen(false);
+      }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -271,6 +310,7 @@ export const Composer: React.FC<ComposerProps> = ({
         e.stopPropagation();
         setModelMenuOpen(false);
         setEffortMenuOpen(false);
+        setModeMenuOpen(false);
       }
     };
     document.addEventListener("mousedown", onMouseDown);
@@ -279,7 +319,7 @@ export const Composer: React.FC<ComposerProps> = ({
       document.removeEventListener("mousedown", onMouseDown);
       window.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [modelMenuOpen, effortMenuOpen]);
+  }, [modelMenuOpen, effortMenuOpen, modeMenuOpen]);
 
   useEffect(() => {
     if (!live.busy) clearCancelArm();
@@ -424,6 +464,42 @@ export const Composer: React.FC<ComposerProps> = ({
       pushToast("error", err instanceof Error ? err.message : String(err));
     } finally {
       setEffortBusy(false);
+    }
+  };
+
+  const selectAcpConfig = async (
+    opt: AcpConfigOption,
+    choice: AcpConfigChoice,
+    kind: "model" | "effort" | "mode",
+  ) => {
+    const busy =
+      kind === "model" ? modelBusy : kind === "effort" ? effortBusy : modeBusy;
+    if (busy) return;
+    const setBusy =
+      kind === "model"
+        ? setModelBusy
+        : kind === "effort"
+          ? setEffortBusy
+          : setModeBusy;
+    setBusy(true);
+    try {
+      const res = await applyAcpConfigOption(sessionId, opt.id, choice.value);
+      const kindLabel =
+        opt.name || (kind === "model" ? "模型" : kind === "effort" ? "推理强度" : "工作模式");
+      pushToast("ok", res.report || `已切换${kindLabel}至 ${choice.name}`);
+      onRefreshSession();
+      if (kind === "model") {
+        setModelMenuOpen(false);
+        setModelSearch("");
+      } else if (kind === "effort") {
+        setEffortMenuOpen(false);
+      } else {
+        setModeMenuOpen(false);
+      }
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -1221,7 +1297,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 </button>
               )}
 
-              {/* Inline Model Picker */}
+              {/* Inline Model Picker (Native) */}
               {!isAcp && (
                 <div ref={modelMenuRef} className="relative inline-flex items-center">
                   <button
@@ -1229,6 +1305,7 @@ export const Composer: React.FC<ComposerProps> = ({
                     disabled={modelBusy}
                     onClick={() => {
                       setEffortMenuOpen(false);
+                      setModeMenuOpen(false);
                       setModelMenuOpen((v) => !v);
                     }}
                     className="inline-flex h-6 max-w-[170px] items-center gap-1 rounded-full border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50"
@@ -1324,7 +1401,129 @@ export const Composer: React.FC<ComposerProps> = ({
                 </div>
               )}
 
-              {/* Inline Effort Picker */}
+              {/* Inline Model Picker (ACP) */}
+              {isAcp && acpModelOpt && acpModelOpt.options.length > 0 && (
+                <div ref={modelMenuRef} className="relative inline-flex items-center">
+                  <button
+                    type="button"
+                    disabled={modelBusy}
+                    onClick={() => {
+                      setEffortMenuOpen(false);
+                      setModeMenuOpen(false);
+                      setModelMenuOpen((v) => !v);
+                    }}
+                    className="inline-flex h-6 max-w-[180px] items-center gap-1 rounded-full border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                    style={{
+                      borderColor: modelMenuOpen ? "var(--accent-border)" : "var(--border-subtle)",
+                      background: modelMenuOpen ? "var(--accent-soft)" : "var(--bg-elevated)",
+                      color: modelMenuOpen ? "var(--accent)" : "var(--text-secondary)",
+                    }}
+                    title={`当前模型: ${acpModelOpt.current_value || currentModel || "默认"}（点击切换）`}
+                    aria-expanded={modelMenuOpen}
+                  >
+                    <Cpu size={11} className="shrink-0" style={{ color: "var(--accent)" }} />
+                    <span className="mono truncate">
+                      {shortModelName(
+                        findAcpChoiceName(acpModelOpt, acpModelOpt.current_value || currentModel),
+                      )}
+                    </span>
+                    <ChevronDown size={11} className="shrink-0 opacity-70" />
+                  </button>
+
+                  {modelMenuOpen && (
+                    <div
+                      className="praxis-animate-in absolute bottom-full left-0 z-40 mb-2 w-80 overflow-hidden rounded-xl border text-xs"
+                      style={{
+                        background: "var(--bg-surface)",
+                        borderColor: "var(--border-default)",
+                        boxShadow: "var(--shadow-popover)",
+                      }}
+                    >
+                      <div
+                        className="flex items-center gap-1.5 border-b px-2.5 py-2"
+                        style={{ borderColor: "var(--border-subtle)" }}
+                      >
+                        <Search size={12} style={{ color: "var(--text-muted)" }} />
+                        <input
+                          ref={modelSearchRef}
+                          type="text"
+                          value={modelSearch}
+                          onChange={(e) => setModelSearch(e.target.value)}
+                          placeholder={`搜索 ${acpModelOpt.options.length} 个模型...`}
+                          className="w-full bg-transparent text-xs focus:outline-none"
+                          style={{ color: "var(--text-primary)" }}
+                        />
+                        {modelSearch && (
+                          <button
+                            type="button"
+                            onClick={() => setModelSearch("")}
+                            className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
+                            style={{ color: "var(--text-muted)" }}
+                          >
+                            <X size={11} />
+                          </button>
+                        )}
+                      </div>
+                      <div className="max-h-60 overflow-y-auto p-1">
+                        {acpModelMatches.items.length === 0 ? (
+                          <div
+                            className="px-3 py-4 text-center text-[11px]"
+                            style={{ color: "var(--text-muted)" }}
+                          >
+                            未找到匹配模型
+                          </div>
+                        ) : (
+                          acpModelMatches.items.map((choice) => {
+                            const active = choice.value === acpModelOpt.current_value;
+                            return (
+                              <button
+                                key={choice.value}
+                                type="button"
+                                disabled={modelBusy}
+                                onClick={() => void selectAcpConfig(acpModelOpt, choice, "model")}
+                                className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                                style={{
+                                  background: active ? "var(--accent-soft)" : "transparent",
+                                  color: active ? "var(--accent)" : "var(--text-primary)",
+                                }}
+                                title={choice.description || choice.value}
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <div className="truncate text-[11px] font-medium">
+                                    {choice.name}
+                                  </div>
+                                  {choice.name !== choice.value && (
+                                    <div
+                                      className="mono truncate text-[10px]"
+                                      style={{ color: "var(--text-muted)" }}
+                                    >
+                                      {choice.value}
+                                    </div>
+                                  )}
+                                </div>
+                                {active && <Check size={12} className="shrink-0" />}
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                      {acpModelMatches.total > acpModelMatches.items.length && (
+                        <div
+                          className="border-t px-2.5 py-1.5 text-[10px]"
+                          style={{
+                            borderColor: "var(--border-subtle)",
+                            color: "var(--text-muted)",
+                          }}
+                        >
+                          显示前 {acpModelMatches.items.length} / 共 {acpModelMatches.total} 个模型，输入关键词筛选
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Inline Effort Picker (Native) */}
               {!isAcp && (
                 <div ref={effortMenuRef} className="relative inline-flex items-center">
                   <button
@@ -1332,6 +1531,7 @@ export const Composer: React.FC<ComposerProps> = ({
                     disabled={effortBusy}
                     onClick={() => {
                       setModelMenuOpen(false);
+                      setModeMenuOpen(false);
                       setEffortMenuOpen((v) => !v);
                     }}
                     className="inline-flex h-6 items-center gap-1 rounded-full border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50"
@@ -1391,7 +1591,86 @@ export const Composer: React.FC<ComposerProps> = ({
                 </div>
               )}
 
-              {currentMode && (
+              {/* Inline Effort Picker (ACP) */}
+              {isAcp && acpEffortOpt && acpEffortOpt.options.length > 0 && (
+                <div ref={effortMenuRef} className="relative inline-flex items-center">
+                  <button
+                    type="button"
+                    disabled={effortBusy}
+                    onClick={() => {
+                      setModelMenuOpen(false);
+                      setModeMenuOpen(false);
+                      setEffortMenuOpen((v) => !v);
+                    }}
+                    className="inline-flex h-6 items-center gap-1 rounded-full border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                    style={{
+                      borderColor: effortMenuOpen ? "var(--accent-border)" : "var(--border-subtle)",
+                      background: effortMenuOpen ? "var(--accent-soft)" : "var(--bg-elevated)",
+                      color: effortMenuOpen ? "var(--accent)" : "var(--text-secondary)",
+                    }}
+                    title={`${acpEffortOpt.name || "推理强度"}: ${acpEffortOpt.current_value || "默认"}（点击切换）`}
+                    aria-expanded={effortMenuOpen}
+                  >
+                    <Gauge size={11} className="shrink-0" style={{ color: "var(--text-muted)" }} />
+                    <span className="mono">
+                      {findAcpChoiceName(acpEffortOpt, acpEffortOpt.current_value || currentEffort) ||
+                        "effort"}
+                    </span>
+                    <ChevronDown size={11} className="shrink-0 opacity-70" />
+                  </button>
+
+                  {effortMenuOpen && (
+                    <div
+                      className="praxis-animate-in absolute bottom-full left-0 z-40 mb-2 w-44 overflow-hidden rounded-xl border p-1 text-xs"
+                      style={{
+                        background: "var(--bg-surface)",
+                        borderColor: "var(--border-default)",
+                        boxShadow: "var(--shadow-popover)",
+                      }}
+                    >
+                      <div
+                        className="px-2 py-1 text-[10px] font-medium"
+                        style={{ color: "var(--text-muted)" }}
+                      >
+                        {acpEffortOpt.name || "推理强度"}
+                      </div>
+                      {acpEffortOpt.options.map((choice) => {
+                        const active = choice.value === acpEffortOpt.current_value;
+                        return (
+                          <button
+                            key={choice.value}
+                            type="button"
+                            disabled={effortBusy}
+                            onClick={() => void selectAcpConfig(acpEffortOpt, choice, "effort")}
+                            className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                            style={{
+                              background: active ? "var(--accent-soft)" : "transparent",
+                              color: active ? "var(--accent)" : "var(--text-primary)",
+                            }}
+                            title={choice.description || choice.value}
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate text-[11px]">{choice.name}</div>
+                              {choice.description && (
+                                <div
+                                  className="truncate text-[10px]"
+                                  style={{ color: "var(--text-muted)" }}
+                                >
+                                  {choice.description}
+                                </div>
+                              )}
+                            </div>
+                            {active && <Check size={11} className="shrink-0" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Inline Mode Picker (Native) */}
+              {!isAcp && currentMode && (
                 <button
                   type="button"
                   onClick={() =>
@@ -1419,6 +1698,120 @@ export const Composer: React.FC<ComposerProps> = ({
                 >
                   <span>{currentMode === "plan" ? "Plan" : "Build"}</span>
                 </button>
+              )}
+
+              {/* Inline Mode Picker (ACP) */}
+              {isAcp && acpModeOpt && acpModeOpt.options.length > 0 && (
+                acpModeOpt.options.length === 2 ? (
+                  <button
+                    type="button"
+                    disabled={modeBusy}
+                    onClick={() => {
+                      const nextChoice =
+                        acpModeOpt.options.find((o) => o.value !== acpModeOpt.current_value) ??
+                        acpModeOpt.options[0];
+                      if (nextChoice) void selectAcpConfig(acpModeOpt, nextChoice, "mode");
+                    }}
+                    className="inline-flex h-6 items-center gap-1 rounded-full border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                    style={{
+                      borderColor:
+                        acpModeOpt.current_value === "plan"
+                          ? "var(--signal)"
+                          : "var(--border-subtle)",
+                      background:
+                        acpModeOpt.current_value === "plan"
+                          ? "var(--signal-soft)"
+                          : "var(--bg-elevated)",
+                      color:
+                        acpModeOpt.current_value === "plan"
+                          ? "var(--signal)"
+                          : "var(--text-secondary)",
+                    }}
+                    title={`${acpModeOpt.name || "工作模式"}: ${findAcpChoiceName(acpModeOpt)}（点击切换）`}
+                  >
+                    <span>{findAcpChoiceName(acpModeOpt)}</span>
+                  </button>
+                ) : (
+                  <div ref={modeMenuRef} className="relative inline-flex items-center">
+                    <button
+                      type="button"
+                      disabled={modeBusy}
+                      onClick={() => {
+                        setModelMenuOpen(false);
+                        setEffortMenuOpen(false);
+                        setModeMenuOpen((v) => !v);
+                      }}
+                      className="inline-flex h-6 items-center gap-1 rounded-full border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                      style={{
+                        borderColor:
+                          modeMenuOpen || acpModeOpt.current_value === "plan"
+                            ? "var(--signal)"
+                            : "var(--border-subtle)",
+                        background:
+                          modeMenuOpen || acpModeOpt.current_value === "plan"
+                            ? "var(--signal-soft)"
+                            : "var(--bg-elevated)",
+                        color:
+                          modeMenuOpen || acpModeOpt.current_value === "plan"
+                            ? "var(--signal)"
+                            : "var(--text-secondary)",
+                      }}
+                      title={`${acpModeOpt.name || "工作模式"}: ${findAcpChoiceName(acpModeOpt)}（点击切换）`}
+                      aria-expanded={modeMenuOpen}
+                    >
+                      <span>{findAcpChoiceName(acpModeOpt)}</span>
+                      <ChevronDown size={11} className="shrink-0 opacity-70" />
+                    </button>
+
+                    {modeMenuOpen && (
+                      <div
+                        className="praxis-animate-in absolute bottom-full left-0 z-40 mb-2 w-48 overflow-hidden rounded-xl border p-1 text-xs"
+                        style={{
+                          background: "var(--bg-surface)",
+                          borderColor: "var(--border-default)",
+                          boxShadow: "var(--shadow-popover)",
+                        }}
+                      >
+                        <div
+                          className="px-2 py-1 text-[10px] font-medium"
+                          style={{ color: "var(--text-muted)" }}
+                        >
+                          {acpModeOpt.name || "工作模式"}
+                        </div>
+                        {acpModeOpt.options.map((choice) => {
+                          const active = choice.value === acpModeOpt.current_value;
+                          return (
+                            <button
+                              key={choice.value}
+                              type="button"
+                              disabled={modeBusy}
+                              onClick={() => void selectAcpConfig(acpModeOpt, choice, "mode")}
+                              className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                              style={{
+                                background: active ? "var(--accent-soft)" : "transparent",
+                                color: active ? "var(--accent)" : "var(--text-primary)",
+                              }}
+                              title={choice.description || choice.value}
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="truncate text-[11px]">{choice.name}</div>
+                                {choice.description && (
+                                  <div
+                                    className="truncate text-[10px]"
+                                    style={{ color: "var(--text-muted)" }}
+                                  >
+                                    {choice.description}
+                                  </div>
+                                )}
+                              </div>
+                              {active && <Check size={11} className="shrink-0" />}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )
               )}
 
               <ContextRing

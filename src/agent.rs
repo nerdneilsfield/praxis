@@ -865,6 +865,9 @@ impl Session {
                 Ok(todo::report(&items))
             }
             ControlOp::SetMode(mode) => self.set_mode(mode),
+            ControlOp::SetAcpConfig { .. } => {
+                Err("set_acp_config is only supported on ACP sessions".into())
+            }
             ControlOp::SetPermissions {
                 sandbox,
                 approval,
@@ -1346,6 +1349,8 @@ impl Session {
         let web_caps = crate::host::web_capabilities(&effective.web, &self.mcp, None);
         let (backend, backend_profile, _) =
             crate::history::session_backend(&self.history.state, self.id())?;
+        let latest_usage = self.latest_model_usage_payload(backend == "acp")?;
+        let context_window = self.effective_context_window(latest_usage.as_ref());
         let mut out = json!({
             "session_id": self.id(),
             "name": name,
@@ -1353,7 +1358,7 @@ impl Session {
             "backend": backend,
             "model": self.fixed.model.name,
             "effort": self.fixed.model.effort,
-            "context_window": self.fixed.model.context_window,
+            "context_window": context_window,
             "mode": self.history.mode()?.as_str(),
             "sandbox": effective.sandbox.mode.as_str(),
             "permissions": effective.sandbox.permissions(),
@@ -1783,28 +1788,77 @@ impl Session {
         Ok(context::report(&cached.snapshot))
     }
 
+    fn latest_model_usage_payload(&self, is_acp: bool) -> Result<Option<Value>> {
+        let after_seq = if is_acp { 0 } else { self.context_epoch()? };
+        let row = self.history.db.query_row(
+            "SELECT payload FROM events WHERE session_id=?1 AND kind='model_usage'
+             AND seq>?2 AND COALESCE(json_extract(payload,'$.purpose'),'turn')='turn'
+             ORDER BY seq DESC LIMIT 1",
+            rusqlite::params![self.id(), after_seq],
+            |row| row.get::<_, String>(0),
+        );
+        match row {
+            Ok(raw) => Ok(serde_json::from_str::<Value>(&raw).ok()),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn effective_context_window(&self, latest_usage: Option<&Value>) -> usize {
+        latest_usage
+            .and_then(|payload| payload["context_window"].as_u64())
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(self.fixed.model.context_window)
+    }
+
     pub fn context_stats(&self) -> Result<ContextStats> {
         let cached = self.cached_snapshot()?;
         let history = self.restore()?;
         let items = self.view(&history)?;
-        let budget = self.context_budget();
         let estimated_tokens =
             context_budget::estimate(&cached.instructions, &cached.tools, &items);
-        let (measured_input_tokens, budget_input, budget_estimated) =
+        let (backend, _, _) = crate::history::session_backend(&self.history.state, self.id())?;
+        let is_acp = backend == "acp";
+        let latest_usage = self.latest_model_usage_payload(is_acp)?;
+        let reported_window = latest_usage
+            .as_ref()
+            .and_then(|payload| payload["context_window"].as_u64())
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n > 0);
+        let context_window = reported_window.unwrap_or(self.fixed.model.context_window);
+        let budget = if let Some(window) = reported_window {
+            window.saturating_sub(self.fixed.model.reserve_output_tokens)
+        } else {
+            self.context_budget()
+        };
+        let (mut measured_input_tokens, mut budget_input, mut budget_estimated) =
             self.input_for_budget(estimated_tokens)?;
-        let auto_compact_at = context_budget::auto_compact_threshold(
-            self.fixed.model.context_window,
-            self.fixed.context.auto_compact,
-        );
+        if measured_input_tokens.is_none()
+            && let Some(payload) = latest_usage.as_ref()
+        {
+            let persisted_measured = payload["context_used"]
+                .as_u64()
+                .filter(|&n| n > 0)
+                .or_else(|| payload["input_tokens"].as_u64().filter(|&n| n > 0))
+                .and_then(|n| usize::try_from(n).ok());
+            if let Some(measured) = persisted_measured {
+                measured_input_tokens = Some(measured);
+                budget_input = measured;
+                budget_estimated = false;
+            }
+        }
+        let auto_compact_at =
+            context_budget::auto_compact_threshold(context_window, self.fixed.context.auto_compact);
         let current_output_budget = context_budget::dynamic_output_budget(
-            self.fixed.model.context_window,
+            context_window,
             self.fixed.model.reserve_output_tokens,
             budget_input,
             budget_estimated,
         );
         let latest = self.history.latest_context_compact()?;
         Ok(ContextStats {
-            context_window: self.fixed.model.context_window,
+            context_window,
             reserve_output_tokens: self.fixed.model.reserve_output_tokens,
             input_budget: budget,
             estimated_tokens,

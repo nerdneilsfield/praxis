@@ -1501,6 +1501,32 @@ pub(crate) fn set_acp_session_id(
     Ok(())
 }
 
+pub(crate) fn latest_acp_config_options(
+    state: &Path,
+    session_id: &str,
+) -> Result<Option<Vec<crate::acp_client::AcpConfigOption>>> {
+    if !state.join("history.db").exists() {
+        return Ok(None);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT payload FROM events WHERE session_id=?1 AND kind='acp_config_updated'
+             ORDER BY seq DESC LIMIT 1",
+            [session_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let payload: Value = serde_json::from_str(&raw)?;
+    let Some(options) = payload.get("options").cloned() else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_value(options).ok())
+}
+
 /// The owner and name of a session, when the session exists.
 pub fn identity(state: &Path, session: &str) -> Result<Option<(Option<String>, Option<String>)>> {
     if !state.join("history.db").exists() {
@@ -3897,7 +3923,7 @@ impl History {
     /// to no turn.
     pub fn peek_turn(&self) -> Result<String> {
         let turns: i64 = self.db.query_row(
-            "SELECT COUNT(DISTINCT turn_id) FROM events WHERE session_id=?1 AND turn_id NOT IN ('context-fold','context-pin','inbox','undo','goal','auto','mode','sandbox','btw') AND turn_id NOT LIKE 'compact-%' AND kind NOT IN ('inbox_steered','inbox_redirected','turn_started','group_changed','question_asked')",
+            "SELECT COUNT(DISTINCT turn_id) FROM events WHERE session_id=?1 AND turn_id NOT IN ('context-fold','context-pin','inbox','undo','goal','auto','mode','sandbox','btw') AND turn_id NOT LIKE 'compact-%' AND kind NOT IN ('inbox_steered','inbox_redirected','turn_started','group_changed','question_asked','acp_config_updated')",
             [&self.session],
             |r| r.get(0),
         )?;

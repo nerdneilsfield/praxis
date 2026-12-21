@@ -20,6 +20,12 @@ import { rpc, newClientMsgId } from "../../rpc/client";
 import type { Approval, ControlOp, SandboxMode } from "../../rpc/types.generated";
 import { useAppStore } from "../../stores/app";
 import { permissionsPresetControl } from "../chat/slashCommands";
+import {
+  applyAcpConfigOption,
+  findAcpChoiceName,
+  parseAcpConfigOptions,
+  type AcpConfigOption,
+} from "../chat/acpConfig";
 
 interface ShowPermissions {
   mode?: SandboxMode;
@@ -103,6 +109,7 @@ export const OverviewPanel: React.FC<{
   const [autoTurns, setAutoTurns] = useState("20");
   const [autoCost, setAutoCost] = useState("");
   const [modelFilter, setModelFilter] = useState("");
+  const [acpFilters, setAcpFilters] = useState<Record<string, string>>({});
   const [newTodoText, setNewTodoText] = useState("");
   const [newTodoPhase, setNewTodoPhase] = useState("");
   const [collapsedPhases, setCollapsedPhases] = useState<Record<string, boolean>>({});
@@ -115,6 +122,10 @@ export const OverviewPanel: React.FC<{
     queryFn: () => rpc.call("session/show", { session_id: sessionId }),
   });
 
+  const show = (showRaw ?? {}) as Record<string, unknown>;
+  const backend = String(show.backend ?? "native");
+  const isAcp = backend === "acp";
+
   const { data: usageRaw } = useQuery({
     queryKey: ["session-usage", sessionId],
     queryFn: () => rpc.call("session/usage", { session_id: sessionId }),
@@ -123,6 +134,7 @@ export const OverviewPanel: React.FC<{
   const { data: modelsData } = useQuery({
     queryKey: ["models", workspace],
     queryFn: () => rpc.call("models/list", { workspace }),
+    enabled: Boolean(showRaw) && !isAcp,
   });
 
   const { data: trustData, refetch: refetchTrust } = useQuery({
@@ -140,15 +152,17 @@ export const OverviewPanel: React.FC<{
     queryFn: () => rpc.call("session/watches", { session_id: sessionId }),
   });
 
-  const show = (showRaw ?? {}) as Record<string, unknown>;
   const usage = (usageRaw ?? {}) as Record<string, unknown>;
   const worktree = (worktreeRaw ?? null) as Record<string, unknown> | null;
 
   const currentModel = String(show.model ?? "");
   const currentEffort = String(show.effort ?? "medium");
   const currentMode = String(show.mode ?? "build");
-  const backend = String(show.backend ?? "native");
   const backendProfile = show.backend_profile ? String(show.backend_profile) : null;
+  const acpConfig = useMemo(
+    () => (isAcp ? parseAcpConfigOptions(show) : null),
+    [isAcp, show],
+  );
   const goalObj = show.goal as { text?: string; check?: string; done?: boolean } | null | undefined;
   const autoObj = (show.auto ?? null) as ShowAutoState | null;
   const autoActive = autoObj != null;
@@ -199,6 +213,22 @@ export const OverviewPanel: React.FC<{
       });
       if (res.report) pushToast("ok", res.report);
       void refetchShow();
+      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyOp(false);
+    }
+  };
+
+  const applyAcpConfig = async (opt: AcpConfigOption, nextVal: string) => {
+    setBusyOp(true);
+    try {
+      const res = await applyAcpConfigOption(sessionId, opt.id, nextVal);
+      const label = findAcpChoiceName(opt, nextVal);
+      pushToast("ok", res.report || `已更新 ${opt.name || opt.id}: ${label}`);
+      void queryClient.invalidateQueries({ queryKey: ["session-show", sessionId] });
+      void queryClient.invalidateQueries({ queryKey: ["session-usage", sessionId] });
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : String(err));
@@ -338,190 +368,285 @@ export const OverviewPanel: React.FC<{
 
   return (
     <div className="space-y-4 p-3 text-xs">
-      {/* Backend / Model / Effort */}
-      <section
-        className="space-y-2.5 rounded-md border p-2.5"
-        style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
-      >
-        <div className="flex items-center justify-between">
-          <span className="font-semibold">模型与运行参数</span>
-          {backend === "acp" && (
+      {/* Backend / Model / Effort (Native) or External ACP Config */}
+      {isAcp ? (
+        <section
+          className="space-y-2.5 rounded-md border p-2.5"
+          style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+        >
+          <div className="flex items-center justify-between">
+            <span className="font-semibold">外部 ACP 配置</span>
             <span
               className="mono rounded px-1.5 py-0.5 text-[10px]"
               style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
             >
               acp:{backendProfile || "agent"}
             </span>
-          )}
-        </div>
-
-        <div className="space-y-2">
-          <div>
-            <label className="mb-1 block text-[11px]" style={{ color: "var(--text-secondary)" }}>
-              模型
-            </label>
-            <input
-              value={modelFilter}
-              onChange={(e) => setModelFilter(e.target.value)}
-              disabled={busyOp || backend === "acp"}
-              placeholder="筛选模型（如 claude / gpt / deepseek）..."
-              className="mb-1 w-full rounded border px-2 py-1 text-[11px]"
-              style={{ background: "var(--bg-input)", borderColor: "var(--border-subtle)" }}
-            />
-            <select
-              disabled={busyOp || backend === "acp"}
-              value={currentModel}
-              onChange={(e) => void applyControl({ set_model: e.target.value })}
-              className="w-full rounded border px-2 py-1 text-xs"
-              style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
-            >
-              {currentModel && <option value={currentModel}>{currentModel}</option>}
-              {catalogModels.map((m) => (
-                <option key={m.key} value={m.key}>
-                  {m.key}
-                  {m.context_window ? ` (${Math.round(m.context_window / 1000)}K)` : ""}
-                </option>
-              ))}
-            </select>
           </div>
 
-          <div className="grid grid-cols-2 gap-2">
+          {acpConfig && acpConfig.all.length > 0 ? (
+            <div className="space-y-2.5">
+              {acpConfig.all.map((opt) => {
+                const isLarge = opt.options.length > 20;
+                const query = (acpFilters[opt.id] ?? "").trim().toLowerCase();
+                const filtered =
+                  isLarge && query
+                    ? opt.options.filter(
+                        (c) =>
+                          c.name.toLowerCase().includes(query) ||
+                          c.value.toLowerCase().includes(query) ||
+                          (c.description || "").toLowerCase().includes(query),
+                      )
+                    : opt.options;
+                const visible = isLarge ? filtered.slice(0, 150) : filtered;
+                const hasCurrentInVisible = visible.some((c) => c.value === opt.current_value);
+                const currentChoice = opt.options.find((c) => c.value === opt.current_value);
+
+                return (
+                  <div key={opt.id}>
+                    <label
+                      className="mb-1 flex items-center justify-between text-[11px]"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      <span>{opt.name || opt.id}</span>
+                      {isLarge && (
+                        <span className="mono tabular text-[10px]" style={{ color: "var(--text-muted)" }}>
+                          {filtered.length} / {opt.options.length}
+                        </span>
+                      )}
+                    </label>
+                    {isLarge && (
+                      <input
+                        value={acpFilters[opt.id] ?? ""}
+                        onChange={(e) =>
+                          setAcpFilters((prev) => ({ ...prev, [opt.id]: e.target.value }))
+                        }
+                        disabled={busyOp}
+                        placeholder={`筛选 ${opt.name || opt.id}...`}
+                        className="mb-1 w-full rounded border px-2 py-1 text-[11px]"
+                        style={{ background: "var(--bg-input)", borderColor: "var(--border-subtle)" }}
+                      />
+                    )}
+                    <select
+                      disabled={busyOp || opt.options.length === 0}
+                      value={opt.current_value}
+                      onChange={(e) => void applyAcpConfig(opt, e.target.value)}
+                      className="w-full rounded border px-2 py-1 text-xs"
+                      style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
+                    >
+                      {!hasCurrentInVisible && opt.current_value && (
+                        <option value={opt.current_value}>
+                          {currentChoice?.name || opt.current_value}
+                        </option>
+                      )}
+                      {visible.map((choice) => (
+                        <option key={choice.value} value={choice.value}>
+                          {choice.name}
+                          {choice.name !== choice.value && isLarge ? ` (${choice.value})` : ""}
+                        </option>
+                      ))}
+                    </select>
+                    {currentChoice?.description && (
+                      <div
+                        className="mt-0.5 text-[10px] leading-snug"
+                        style={{ color: "var(--text-muted)" }}
+                      >
+                        {currentChoice.description}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="space-y-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
+              {currentModel ? (
+                <div className="mono truncate" style={{ color: "var(--text-secondary)" }}>
+                  模型: {currentModel}
+                </div>
+              ) : (
+                <div>当前 ACP 代理未公布可调配置项。</div>
+              )}
+            </div>
+          )}
+        </section>
+      ) : (
+        <section
+          className="space-y-2.5 rounded-md border p-2.5"
+          style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+        >
+          <div className="flex items-center justify-between">
+            <span className="font-semibold">模型与运行参数</span>
+          </div>
+
+          <div className="space-y-2">
             <div>
               <label className="mb-1 block text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                推理强度
+                模型
               </label>
+              <input
+                value={modelFilter}
+                onChange={(e) => setModelFilter(e.target.value)}
+                disabled={busyOp}
+                placeholder="筛选模型（如 claude / gpt / deepseek）..."
+                className="mb-1 w-full rounded border px-2 py-1 text-[11px]"
+                style={{ background: "var(--bg-input)", borderColor: "var(--border-subtle)" }}
+              />
               <select
-                disabled={busyOp || backend === "acp"}
-                value={currentEffort}
-                onChange={(e) => void applyControl({ set_effort: e.target.value })}
+                disabled={busyOp}
+                value={currentModel}
+                onChange={(e) => void applyControl({ set_model: e.target.value })}
                 className="w-full rounded border px-2 py-1 text-xs"
                 style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
               >
-                {["low", "medium", "high", "max"].map((lvl) => (
-                  <option key={lvl} value={lvl}>
-                    {lvl}
+                {currentModel && <option value={currentModel}>{currentModel}</option>}
+                {catalogModels.map((m) => (
+                  <option key={m.key} value={m.key}>
+                    {m.key}
+                    {m.context_window ? ` (${Math.round(m.context_window / 1000)}K)` : ""}
                   </option>
                 ))}
               </select>
             </div>
-            <div>
-              <label className="mb-1 block text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                工作模式
-              </label>
-              <button
-                type="button"
-                disabled={busyOp}
-                onClick={() =>
-                  void applyControl({ set_mode: currentMode === "plan" ? "build" : "plan" })
-                }
-                className="w-full rounded border px-2 py-1 text-xs font-medium hover:bg-[var(--bg-hover)]"
-                style={{
-                  borderColor: currentMode === "plan" ? "var(--accent)" : "var(--border-default)",
-                  color: currentMode === "plan" ? "var(--accent)" : "var(--text-primary)",
-                }}
-              >
-                {currentMode === "plan" ? "Plan 模式" : "Build 模式"}
-              </button>
-            </div>
-          </div>
 
-          {/* Permissions preset */}
-          <div>
-            <label className="mb-1 flex items-center gap-1 text-[11px]" style={{ color: "var(--text-secondary)" }}>
-              <Shield size={11} />
-              <span>权限预设</span>
-              {permObj?.mode && !activePreset && (
-                <span className="mono ml-auto text-[10px]" style={{ color: "var(--text-muted)" }}>
-                  {permObj.mode} · {permObj.approval}
-                </span>
-              )}
-            </label>
-            <div className="grid grid-cols-4 gap-1">
-              {[
-                { id: "read-only", label: "只读" },
-                { id: "default", label: "默认" },
-                { id: "auto", label: "自动" },
-                { id: "full-access", label: "完全" },
-              ].map((p) => {
-                const active = activePreset === p.id;
-                return (
-                  <button
-                    key={p.id}
-                    type="button"
-                    disabled={busyOp}
-                    onClick={() => {
-                      const ctrl = permissionsPresetControl(p.id, {
-                        network: permObj?.network ?? null,
-                        gpu: permObj?.gpu ?? null,
-                        writable_roots: permObj?.writable_roots ?? null,
-                      });
-                      if (ctrl) void applyControl(ctrl);
-                    }}
-                    className="rounded border py-1 text-[11px]"
-                    style={{
-                      borderColor: active ? "var(--accent)" : "var(--border-subtle)",
-                      background: active ? "var(--accent-soft)" : "transparent",
-                      color: active ? "var(--accent)" : "var(--text-secondary)",
-                    }}
-                  >
-                    {p.label}
-                  </button>
-                );
-              })}
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="mb-1 block text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                  推理强度
+                </label>
+                <select
+                  disabled={busyOp}
+                  value={currentEffort}
+                  onChange={(e) => void applyControl({ set_effort: e.target.value })}
+                  className="w-full rounded border px-2 py-1 text-xs"
+                  style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
+                >
+                  {["low", "medium", "high", "max"].map((lvl) => (
+                    <option key={lvl} value={lvl}>
+                      {lvl}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                  工作模式
+                </label>
+                <button
+                  type="button"
+                  disabled={busyOp}
+                  onClick={() =>
+                    void applyControl({ set_mode: currentMode === "plan" ? "build" : "plan" })
+                  }
+                  className="w-full rounded border px-2 py-1 text-xs font-medium hover:bg-[var(--bg-hover)]"
+                  style={{
+                    borderColor: currentMode === "plan" ? "var(--accent)" : "var(--border-default)",
+                    color: currentMode === "plan" ? "var(--accent)" : "var(--text-primary)",
+                  }}
+                >
+                  {currentMode === "plan" ? "Plan 模式" : "Build 模式"}
+                </button>
+              </div>
             </div>
-            <div className="mt-1.5 flex items-center gap-2 text-[11px]">
-              <button
-                type="button"
-                disabled={busyOp || !permObj?.mode || !permObj?.approval}
-                onClick={() => {
-                  if (!permObj?.mode || !permObj?.approval) return;
-                  void applyControl({
-                    set_permissions: {
-                      sandbox: permObj.mode,
-                      approval: permObj.approval,
-                      network: !permObj.network,
-                      gpu: permObj.gpu ?? null,
-                      writable_roots: permObj.writable_roots ?? null,
-                    },
-                  });
-                }}
-                className="rounded border px-2 py-0.5 disabled:opacity-40"
-                style={{
-                  borderColor: permObj?.network ? "var(--ok)" : "var(--border-subtle)",
-                  background: permObj?.network ? "var(--ok-soft)" : "transparent",
-                  color: permObj?.network ? "var(--ok)" : "var(--text-secondary)",
-                }}
-              >
-                网络: {permObj?.network ? "开" : "关"}
-              </button>
-              <button
-                type="button"
-                disabled={busyOp || !permObj?.mode || !permObj?.approval}
-                onClick={() => {
-                  if (!permObj?.mode || !permObj?.approval) return;
-                  void applyControl({
-                    set_permissions: {
-                      sandbox: permObj.mode,
-                      approval: permObj.approval,
-                      network: permObj.network ?? null,
-                      gpu: !permObj.gpu,
-                      writable_roots: permObj.writable_roots ?? null,
-                    },
-                  });
-                }}
-                className="rounded border px-2 py-0.5 disabled:opacity-40"
-                style={{
-                  borderColor: permObj?.gpu ? "var(--ok)" : "var(--border-subtle)",
-                  background: permObj?.gpu ? "var(--ok-soft)" : "transparent",
-                  color: permObj?.gpu ? "var(--ok)" : "var(--text-secondary)",
-                }}
-              >
-                GPU: {permObj?.gpu ? "开" : "关"}
-              </button>
+
+            {/* Permissions preset */}
+            <div>
+              <label className="mb-1 flex items-center gap-1 text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                <Shield size={11} />
+                <span>权限预设</span>
+                {permObj?.mode && !activePreset && (
+                  <span className="mono ml-auto text-[10px]" style={{ color: "var(--text-muted)" }}>
+                    {permObj.mode} · {permObj.approval}
+                  </span>
+                )}
+              </label>
+              <div className="grid grid-cols-4 gap-1">
+                {[
+                  { id: "read-only", label: "只读" },
+                  { id: "default", label: "默认" },
+                  { id: "auto", label: "自动" },
+                  { id: "full-access", label: "完全" },
+                ].map((p) => {
+                  const active = activePreset === p.id;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      disabled={busyOp}
+                      onClick={() => {
+                        const ctrl = permissionsPresetControl(p.id, {
+                          network: permObj?.network ?? null,
+                          gpu: permObj?.gpu ?? null,
+                          writable_roots: permObj?.writable_roots ?? null,
+                        });
+                        if (ctrl) void applyControl(ctrl);
+                      }}
+                      className="rounded border py-1 text-[11px]"
+                      style={{
+                        borderColor: active ? "var(--accent)" : "var(--border-subtle)",
+                        background: active ? "var(--accent-soft)" : "transparent",
+                        color: active ? "var(--accent)" : "var(--text-secondary)",
+                      }}
+                    >
+                      {p.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="mt-1.5 flex items-center gap-2 text-[11px]">
+                <button
+                  type="button"
+                  disabled={busyOp || !permObj?.mode || !permObj?.approval}
+                  onClick={() => {
+                    if (!permObj?.mode || !permObj?.approval) return;
+                    void applyControl({
+                      set_permissions: {
+                        sandbox: permObj.mode,
+                        approval: permObj.approval,
+                        network: !permObj.network,
+                        gpu: permObj.gpu ?? null,
+                        writable_roots: permObj.writable_roots ?? null,
+                      },
+                    });
+                  }}
+                  className="rounded border px-2 py-0.5 disabled:opacity-40"
+                  style={{
+                    borderColor: permObj?.network ? "var(--ok)" : "var(--border-subtle)",
+                    background: permObj?.network ? "var(--ok-soft)" : "transparent",
+                    color: permObj?.network ? "var(--ok)" : "var(--text-secondary)",
+                  }}
+                >
+                  网络: {permObj?.network ? "开" : "关"}
+                </button>
+                <button
+                  type="button"
+                  disabled={busyOp || !permObj?.mode || !permObj?.approval}
+                  onClick={() => {
+                    if (!permObj?.mode || !permObj?.approval) return;
+                    void applyControl({
+                      set_permissions: {
+                        sandbox: permObj.mode,
+                        approval: permObj.approval,
+                        network: permObj.network ?? null,
+                        gpu: !permObj.gpu,
+                        writable_roots: permObj.writable_roots ?? null,
+                      },
+                    });
+                  }}
+                  className="rounded border px-2 py-0.5 disabled:opacity-40"
+                  style={{
+                    borderColor: permObj?.gpu ? "var(--ok)" : "var(--border-subtle)",
+                    background: permObj?.gpu ? "var(--ok-soft)" : "transparent",
+                    color: permObj?.gpu ? "var(--ok)" : "var(--text-secondary)",
+                  }}
+                >
+                  GPU: {permObj?.gpu ? "开" : "关"}
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      </section>
+        </section>
+      )}
 
       {/* Context & Usage */}
       <section
@@ -566,34 +691,38 @@ export const OverviewPanel: React.FC<{
           </div>
         </div>
         <div className="flex flex-wrap gap-1.5 pt-1">
-          <button
-            type="button"
-            disabled={busyOp}
-            onClick={() => void triggerCompact()}
-            className="rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
-            style={{ borderColor: "var(--border-default)" }}
-          >
-            压缩上下文
-          </button>
-          <button
-            type="button"
-            disabled={busyOp}
-            onClick={() => void applyControl({ unfold: {} })}
-            className="rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
-            style={{ borderColor: "var(--border-default)" }}
-          >
-            展开折叠
-          </button>
-          <button
-            type="button"
-            disabled={busyOp}
-            onClick={() => void applyControl({ reload: {} })}
-            className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
-            style={{ borderColor: "var(--border-default)" }}
-          >
-            <RefreshCw size={11} />
-            重载配置
-          </button>
+          {!isAcp && (
+            <>
+              <button
+                type="button"
+                disabled={busyOp}
+                onClick={() => void triggerCompact()}
+                className="rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+                style={{ borderColor: "var(--border-default)" }}
+              >
+                压缩上下文
+              </button>
+              <button
+                type="button"
+                disabled={busyOp}
+                onClick={() => void applyControl({ unfold: {} })}
+                className="rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+                style={{ borderColor: "var(--border-default)" }}
+              >
+                展开折叠
+              </button>
+              <button
+                type="button"
+                disabled={busyOp}
+                onClick={() => void applyControl({ reload: {} })}
+                className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+                style={{ borderColor: "var(--border-default)" }}
+              >
+                <RefreshCw size={11} />
+                重载配置
+              </button>
+            </>
+          )}
           <button
             type="button"
             disabled={busyOp}
@@ -641,7 +770,8 @@ export const OverviewPanel: React.FC<{
         )}
       </section>
 
-      {/* Goal & Autonomous mode */}
+      {/* Goal & Autonomous mode (Native only) */}
+      {!isAcp && (
       <section
         className="space-y-2 rounded-md border p-2.5"
         style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
@@ -783,6 +913,7 @@ export const OverviewPanel: React.FC<{
           </div>
         )}
       </section>
+      )}
 
       {/* Phased Todo List */}
       <section

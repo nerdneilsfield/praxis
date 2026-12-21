@@ -1163,6 +1163,45 @@ pub(crate) fn acp_config_options(
     handle.is_alive().then(|| handle.config_options())
 }
 
+pub(crate) fn acp_effective_fields(
+    options: &[crate::acp_client::AcpConfigOption],
+) -> (Option<String>, Option<String>, Option<String>) {
+    let find = |category: &str, ids: &[&str]| {
+        options
+            .iter()
+            .find(|opt| opt.category.as_deref() == Some(category))
+            .or_else(|| {
+                options
+                    .iter()
+                    .find(|opt| ids.iter().any(|id| opt.id.eq_ignore_ascii_case(id)))
+            })
+            .map(|opt| opt.current_value.clone())
+            .filter(|v| !v.is_empty())
+    };
+    (
+        find("model", &["model"]),
+        find("thought_level", &["effort", "thought_level"]),
+        find("mode", &["mode"]),
+    )
+}
+
+fn persist_acp_config_if_changed(
+    state: &Path,
+    session: &mut Session,
+    turn: &str,
+    options: &[crate::acp_client::AcpConfigOption],
+) {
+    if options.is_empty() {
+        return;
+    }
+    if let Ok(Some(existing)) = history::latest_acp_config_options(state, session.id())
+        && existing == options
+    {
+        return;
+    }
+    let _ = session.record_event_in(turn, "acp_config_updated", &json!({ "options": options }));
+}
+
 pub(crate) fn attach_session_worktree(
     state: &Path,
     parent_ws: &Path,
@@ -1273,6 +1312,8 @@ pub(crate) fn create_acp_session_op(
         cleanup(session, created_wt);
         return Err(OpError::classify(err));
     }
+    let initial_opts = handle.config_options();
+    persist_acp_config_if_changed(&svc.state, &mut session, "control", &initial_opts);
     svc.acp_sessions
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1315,6 +1356,14 @@ fn ensure_acp_handle(
             cancel.cloned(),
         ))
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    if let Ok(usage) = history::usage_value(&svc.state, session_id)
+        && let Some(cost) = usage["cost_usd"].as_f64()
+    {
+        handle.seed_cost_usd(cost);
+    }
+    if let Some((_, _, Some(replay_cost))) = handle.last_usage() {
+        handle.seed_cost_usd(replay_cost);
+    }
     let handle = Arc::new(handle);
     history::set_acp_session_id(&svc.state, session_id, handle.acp_session_id())?;
     svc.acp_sessions
@@ -1390,9 +1439,10 @@ fn run_acp_control(
                     format!("ACP profile `{profile}` does not support mode `{wanted}`"),
                 )
             })?;
-            acp_runtime()
+            let updated = acp_runtime()
                 .block_on(handle.set_config_option(opt.id.clone(), value.clone()))
                 .map_err(|e| OpError::new(crate::rpc::types::RpcErrorCode::Failed, e))?;
+            persist_acp_config_if_changed(&svc.state, session, "control", &updated);
             let _ = session.record_event_in("control", "mode_changed", &json!({"mode": wanted}));
             Ok(format!("mode set to {value}"))
         }
@@ -1409,9 +1459,10 @@ fn run_acp_control(
                     format!("ACP profile `{profile}` does not support model `{model}`"),
                 )
             })?;
-            acp_runtime()
+            let updated = acp_runtime()
                 .block_on(handle.set_config_option(opt.id.clone(), value.clone()))
                 .map_err(|e| OpError::new(crate::rpc::types::RpcErrorCode::Failed, e))?;
+            persist_acp_config_if_changed(&svc.state, session, "control", &updated);
             let _ = session.record_event_in(
                 "control",
                 "session_notice",
@@ -1436,15 +1487,47 @@ fn run_acp_control(
                     format!("ACP profile `{profile}` does not support effort `{effort}`"),
                 )
             })?;
-            acp_runtime()
+            let updated = acp_runtime()
                 .block_on(handle.set_config_option(opt.id.clone(), value.clone()))
                 .map_err(|e| OpError::new(crate::rpc::types::RpcErrorCode::Failed, e))?;
+            persist_acp_config_if_changed(&svc.state, session, "control", &updated);
             let _ = session.record_event_in(
                 "control",
                 "session_notice",
                 &json!({"text": format!("ACP effort set to {value}"), "level": "info"}),
             );
             Ok(format!("effort set to {value}"))
+        }
+        ControlOp::SetAcpConfig { config_id, value } => {
+            let opt = options
+                .iter()
+                .find(|opt| opt.id == config_id)
+                .ok_or_else(|| {
+                    OpError::new(
+                        crate::rpc::types::RpcErrorCode::Invalid,
+                        format!(
+                            "ACP profile `{profile}` does not advertise config option `{config_id}`"
+                        ),
+                    )
+                })?;
+            let resolved = resolve_choice(opt, &value).ok_or_else(|| {
+                OpError::new(
+                    crate::rpc::types::RpcErrorCode::Invalid,
+                    format!(
+                        "ACP profile `{profile}` does not support value `{value}` for `{config_id}`"
+                    ),
+                )
+            })?;
+            let updated = acp_runtime()
+                .block_on(handle.set_config_option(opt.id.clone(), resolved.clone()))
+                .map_err(|e| OpError::new(crate::rpc::types::RpcErrorCode::Failed, e))?;
+            persist_acp_config_if_changed(&svc.state, session, "control", &updated);
+            let _ = session.record_event_in(
+                "control",
+                "session_notice",
+                &json!({"text": format!("ACP {} set to {resolved}", opt.name), "level": "info"}),
+            );
+            Ok(format!("{} set to {resolved}", opt.id))
         }
         other => Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Invalid,
@@ -1517,6 +1600,8 @@ fn drive_acp_turn(
         acp_session_id,
         Some(&turn.cancellation),
     )?;
+    let live_opts = handle.config_options();
+    persist_acp_config_if_changed(&svc.state, active, &turn.id, &live_opts);
 
     let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
@@ -1538,6 +1623,7 @@ fn drive_acp_turn(
     let mut full_text = String::new();
     let mut full_reasoning = String::new();
     let mut started_tools: HashSet<String> = HashSet::new();
+    let mut started_tool_order: Vec<String> = Vec::new();
     let mut finished_tools: HashSet<String> = HashSet::new();
     let mut tool_meta: HashMap<String, (String, String)> = HashMap::new();
     let mut latest_usage: Option<(u64, u64, Option<f64>)> = None;
@@ -1589,6 +1675,7 @@ fn drive_acp_turn(
                 }
                 let (title, kind) = entry.clone();
                 if started_tools.insert(tool.id.clone()) {
+                    started_tool_order.push(tool.id.clone());
                     emit_delta(Delta::ToolCall);
                     let _ = active.record_event_in(
                         &turn.id,
@@ -1655,6 +1742,8 @@ fn drive_acp_turn(
                 latest_usage = Some((used, size, cost_usd));
             }
             crate::acp_client::AcpEvent::ConfigOptions(opts) => {
+                let current_opts = handle.config_options();
+                persist_acp_config_if_changed(&svc.state, active, &turn.id, &current_opts);
                 let summary: Vec<String> = opts
                     .iter()
                     .map(|o| format!("{}={}", o.id, o.current_value))
@@ -1667,6 +1756,17 @@ fn drive_acp_turn(
                             "text": format!("ACP config: {}", summary.join(", ")),
                             "level": "info",
                         }),
+                    );
+                }
+            }
+            crate::acp_client::AcpEvent::ModeChanged(mode_id) => {
+                let current_opts = handle.config_options();
+                persist_acp_config_if_changed(&svc.state, active, &turn.id, &current_opts);
+                if !mode_id.trim().is_empty() {
+                    let _ = active.record_event_in(
+                        &turn.id,
+                        "session_notice",
+                        &json!({"text": format!("ACP mode: {mode_id}"), "level": "info"}),
                     );
                 }
             }
@@ -1683,7 +1783,6 @@ fn drive_acp_turn(
                 let decision = if !handle.is_alive() || turn.cancellation.is_cancelled() {
                     crate::acp_client::AcpPermissionReply::Cancelled
                 } else {
-                    let _ = &decider;
                     let gone = || !handle.is_alive();
                     let mut perm_decider = Decider {
                         svc,
@@ -1691,7 +1790,7 @@ fn drive_acp_turn(
                         turn: &turn.id,
                         cancellation: Some(active.cancellation().clone()),
                         gone: Some(&gone),
-                        rule: Decision::default(),
+                        rule: decider.rule,
                     };
                     let reply = perm_decider.ask(
                         "acp_permission",
@@ -1707,7 +1806,9 @@ fn drive_acp_turn(
                         Ok(ans) if ans.accepted => perm
                             .options
                             .iter()
-                            .find(|opt| opt.allows)
+                            .find(|opt| opt.kind == "allow_once")
+                            .or_else(|| perm.options.iter().find(|opt| opt.kind == "allow_always"))
+                            .or_else(|| perm.options.iter().find(|opt| opt.allows))
                             .map(|opt| {
                                 crate::acp_client::AcpPermissionReply::Selected(opt.id.clone())
                             })
@@ -1715,7 +1816,9 @@ fn drive_acp_turn(
                         Ok(_) => perm
                             .options
                             .iter()
-                            .find(|opt| !opt.allows)
+                            .find(|opt| opt.kind == "reject_once")
+                            .or_else(|| perm.options.iter().find(|opt| opt.kind == "reject_always"))
+                            .or_else(|| perm.options.iter().find(|opt| !opt.allows))
                             .map(|opt| {
                                 crate::acp_client::AcpPermissionReply::Selected(opt.id.clone())
                             })
@@ -1741,33 +1844,101 @@ fn drive_acp_turn(
         evict_acp_handle(svc, active.id(), &handle);
     }
 
+    let finish_orphaned_tools = |active: &mut Session, error: &str| {
+        for call_id in &started_tool_order {
+            if finished_tools.contains(call_id) {
+                continue;
+            }
+            let (title, kind) = tool_meta
+                .get(call_id)
+                .cloned()
+                .unwrap_or_else(|| (call_id.clone(), "acp".to_owned()));
+            let _ = active.record_event_in(
+                &turn.id,
+                "execution_finished",
+                &json!({
+                    "call_id": call_id,
+                    "execution_id": call_id,
+                    "tool": kind,
+                    "python": false,
+                    "command": title,
+                    "output": "",
+                    "error": error,
+                    "acp": true,
+                }),
+            );
+        }
+    };
+
+    let record_usage =
+        |active: &mut Session, prompt_usage: Option<crate::acp_client::AcpTurnUsage>| {
+            if latest_usage.is_none() && prompt_usage.is_none() {
+                return;
+            }
+            let input_tokens = prompt_usage
+                .as_ref()
+                .and_then(|u| u.input_tokens)
+                .or_else(|| latest_usage.map(|(used, _, _)| used))
+                .unwrap_or(0);
+            let output_tokens = prompt_usage
+                .as_ref()
+                .and_then(|u| u.output_tokens)
+                .unwrap_or(0);
+            let mut payload = json!({
+                "at": crate::schedule::now_millis(),
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "purpose": "turn",
+            });
+            if let Some((used, size, cost_usd)) = latest_usage {
+                payload["context_used"] = json!(used);
+                if size > 0 {
+                    payload["context_window"] = json!(size);
+                }
+                if let Some(cost) = cost_usd.and_then(|c| handle.take_cost_delta(c))
+                    && cost > 0.0
+                {
+                    payload["cost_usd"] = json!(cost);
+                }
+            }
+            if let Some(cached) = prompt_usage.and_then(|u| u.cached_read_tokens) {
+                payload["cached_input_tokens"] = json!(cached);
+            }
+            let opts = handle.config_options();
+            if let (Some(model), _, _) = acp_effective_fields(&opts) {
+                payload["model"] = json!(model);
+            }
+            let _ = active.record_event_in(&turn.id, "model_usage", &payload);
+        };
+
     match result {
-        Ok(crate::acp_client::AcpStopReason::Cancelled) => {
+        Ok((crate::acp_client::AcpStopReason::Cancelled, prompt_usage)) => {
+            finish_orphaned_tools(active, "cancelled");
+            record_usage(active, prompt_usage);
             turn.cancellation.cancel();
             Err("turn cancelled".into())
         }
-        Ok(_) if turn.cancellation.is_cancelled() => Err("turn cancelled".into()),
-        Ok(_) => {
-            if let Some((used, size, cost_usd)) = latest_usage {
-                let mut payload = json!({
-                    "at": crate::schedule::now_millis(),
-                    "input_tokens": used,
-                    "output_tokens": 0,
-                    "context_window": size,
-                    "purpose": "turn",
-                });
-                if let Some(cost) = cost_usd.and_then(|c| handle.take_cost_delta(c)) {
-                    payload["cost_usd"] = json!(cost);
-                }
-                let _ = active.record_event_in(&turn.id, "model_usage", &payload);
-            }
+        Ok((_, prompt_usage)) if turn.cancellation.is_cancelled() => {
+            finish_orphaned_tools(active, "cancelled");
+            record_usage(active, prompt_usage);
+            Err("turn cancelled".into())
+        }
+        Ok((_, prompt_usage)) => {
+            record_usage(active, prompt_usage);
             active.finish_acp_turn(&turn.id, &full_text, &full_reasoning)?;
             Ok(full_text)
         }
-        Err(_) if turn.cancellation.is_cancelled() => Err("turn cancelled".into()),
+        Err(_) if turn.cancellation.is_cancelled() => {
+            finish_orphaned_tools(active, "cancelled");
+            record_usage(active, None);
+            Err("turn cancelled".into())
+        }
         Err(err) => {
+            let msg = disconnect_err.unwrap_or(err);
+            finish_orphaned_tools(active, &msg);
+            record_usage(active, None);
             evict_acp_handle(svc, active.id(), &handle);
-            Err(disconnect_err.unwrap_or(err).into())
+            Err(msg.into())
         }
     }
 }
@@ -2367,6 +2538,7 @@ impl OpError {
             || message.contains("unknown effort")
             || message.contains("already in use")
             || message.contains("is not a user message")
+            || message.contains("only supported on ACP sessions")
             || message.starts_with("auto ")
         {
             RpcErrorCode::Invalid
@@ -2491,11 +2663,29 @@ pub(crate) fn start_turn_op(
     let _ = history::set_unattended(&svc.state, &session_id, 0);
     drop(lifecycle);
     observe(&mut session, &session_slot, svc);
+    let (model, effort) = if is_acp_session(&svc.state, &session_id) {
+        let opts = acp_config_options(svc, &session_id).or_else(|| {
+            history::latest_acp_config_options(&svc.state, &session_id)
+                .ok()
+                .flatten()
+        });
+        if let Some(opts) = opts {
+            let (m, e, _) = acp_effective_fields(&opts);
+            (m, e)
+        } else {
+            (None, None)
+        }
+    } else {
+        (
+            session.fixed().model.name.clone(),
+            session.fixed().model.effort.clone(),
+        )
+    };
     let info = StartedTurnInfo {
         session_id,
         turn_id: turn.id.clone(),
-        model: session.fixed().model.name.clone(),
-        effort: session.fixed().model.effort.clone(),
+        model,
+        effort,
         created,
         name,
     };

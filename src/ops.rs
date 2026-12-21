@@ -84,6 +84,10 @@ pub enum ControlOp {
     Reload {},
     SetTodo(Vec<TodoInput>),
     SetMode(Mode),
+    SetAcpConfig {
+        config_id: String,
+        value: String,
+    },
     SetPermissions {
         sandbox: SandboxMode,
         approval: Approval,
