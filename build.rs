@@ -5,6 +5,8 @@ fn main() {
     println!("cargo:rerun-if-changed=migrations");
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=Cargo.lock");
+    let _ = fs::create_dir_all("web/dist");
+    println!("cargo:rerun-if-changed=web/dist");
     watch_git_path("HEAD");
     if let Some(branch_ref) = git(&["symbolic-ref", "-q", "HEAD"]) {
         watch_git_path(&branch_ref);

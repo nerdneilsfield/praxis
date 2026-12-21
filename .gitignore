@@ -30,3 +30,5 @@ rustc-ice-*.txt
 __pycache__/
 *.pyc
 /.cw/
+/web/node_modules/
+/web/dist/

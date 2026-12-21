@@ -501,6 +501,9 @@ enum Action {
     },
     /// Serve the Agent Client Protocol on stdio for an editor
     Acp,
+    /// Serve the embedded Web UI over HTTP and WebSocket
+    #[cfg(feature = "web")]
+    Web(praxis::web_ui::WebArgs),
     /// Operations for a program that runs inside a turn
     #[cfg(feature = "local")]
     #[command(subcommand)]
@@ -1334,7 +1337,18 @@ fn cli() -> Result<ExitCode> {
     if !is_host && std::env::var_os("PRAXIS_HOST").is_none() {
         let local_cfg = global.config.as_deref().filter(|_| !target.is_remote());
         let log_cfg = praxis::config::Log::load(local_cfg).unwrap_or_default();
-        #[cfg(feature = "local")]
+        #[cfg(all(feature = "local", feature = "web"))]
+        let default_stderr_level = if matches!(
+            action,
+            Some(Action::Daemon(DaemonAction::Run | DaemonAction::Proxy))
+                | Some(Action::Acp)
+                | Some(Action::Web(_))
+        ) {
+            "warn"
+        } else {
+            "off"
+        };
+        #[cfg(all(feature = "local", not(feature = "web")))]
         let default_stderr_level = if matches!(
             action,
             Some(Action::Daemon(DaemonAction::Run | DaemonAction::Proxy)) | Some(Action::Acp)
@@ -1343,7 +1357,13 @@ fn cli() -> Result<ExitCode> {
         } else {
             "off"
         };
-        #[cfg(not(feature = "local"))]
+        #[cfg(all(not(feature = "local"), feature = "web"))]
+        let default_stderr_level = if matches!(action, Some(Action::Acp) | Some(Action::Web(_))) {
+            "warn"
+        } else {
+            "off"
+        };
+        #[cfg(all(not(feature = "local"), not(feature = "web")))]
         let default_stderr_level = if matches!(action, Some(Action::Acp)) {
             "warn"
         } else {
@@ -2206,6 +2226,23 @@ fn cli() -> Result<ExitCode> {
             }
         }
         Action::Acp => praxis::acp::run(target, opts)?,
+        #[cfg(feature = "web")]
+        Action::Web(args) => {
+            let default_workspace = global
+                .workspace
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .or_else(|| {
+                    (!target.is_remote())
+                        .then(|| {
+                            std::env::current_dir()
+                                .ok()
+                                .map(|p| p.display().to_string())
+                        })
+                        .flatten()
+                });
+            runtime()?.block_on(praxis::web_ui::run(args, target, default_workspace))?;
+        }
         #[cfg(feature = "local")]
         Action::Host(action) => praxis::host::run(action)?,
         #[cfg(feature = "local")]

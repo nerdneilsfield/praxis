@@ -1,0 +1,266 @@
+//! 1:1 WebSocket <-> Daemon NDJSON JSON-RPC 2.0 relay.
+
+use super::AppState;
+use axum::{
+    extract::{
+        State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    sync::mpsc,
+};
+
+const MAX_WS_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+const OUTBOUND_QUEUE_CAP: usize = 4096;
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(60);
+
+pub async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    if !state.auth.check_origin(&headers) {
+        return (StatusCode::FORBIDDEN, "cross-origin WebSocket rejected").into_response();
+    }
+    if !state.auth.is_authenticated(&headers) {
+        return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+    }
+    ws.max_message_size(MAX_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_WS_MESSAGE_BYTES)
+        .on_upgrade(move |socket| handle_socket(socket, state))
+}
+
+async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
+    let upstream = match state.upstream.open_raw_stream().await {
+        Ok(u) => u,
+        Err(err) => {
+            tracing::warn!(error = %err, "web ws failed to open upstream daemon stream");
+            let mut socket = socket;
+            let _ = socket
+                .send(Message::Text(
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": null,
+                        "error": {
+                            "code": -32000,
+                            "message": err,
+                            "data": { "code": "failed" }
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await;
+            let _ = socket.close().await;
+            return;
+        }
+    };
+
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (out_tx, mut out_rx) = mpsc::channel::<Message>(OUTBOUND_QUEUE_CAP);
+
+    let writer_task = tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            if ws_tx.send(msg).await.is_err() {
+                break;
+            }
+        }
+        let _ = ws_tx.close().await;
+    });
+
+    let mut upstream_writer = upstream.writer;
+    let upstream_reader = upstream.reader;
+    let _child_guard = upstream._child;
+
+    // Task 1: Upstream NDJSON -> Browser WS.
+    let out_tx_up = out_tx.clone();
+    let mut from_upstream = tokio::spawn(async move {
+        let mut lines = BufReader::new(upstream_reader);
+        let mut buf = String::new();
+        let mut started = false;
+        loop {
+            buf.clear();
+            match lines.read_line(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let trimmed = buf.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                continue;
+            }
+            let frame = if !started {
+                let Some(pos) = trimmed.find("{\"jsonrpc\"") else {
+                    continue;
+                };
+                started = true;
+                &trimmed[pos..]
+            } else {
+                trimmed
+            };
+            if out_tx_up
+                .send(Message::Text(frame.to_owned().into()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    // Task 2: Browser WS -> Upstream NDJSON + Ping/Pong liveness.
+    let allow_stop = state.allow_daemon_stop;
+    let out_tx_in = out_tx.clone();
+    let mut from_browser = tokio::spawn(async move {
+        let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_activity = Instant::now();
+        let mut write_buf = Vec::with_capacity(1024);
+
+        loop {
+            tokio::select! {
+                _ = heartbeat.tick() => {
+                    if last_activity.elapsed() > HEARTBEAT_TIMEOUT {
+                        tracing::debug!("closing idle web ws after heartbeat timeout");
+                        break;
+                    }
+                    if out_tx_in.try_send(Message::Ping(Vec::new().into())).is_err() {
+                        break;
+                    }
+                }
+                maybe_msg = ws_rx.next() => {
+                    let Some(Ok(msg)) = maybe_msg else {
+                        break;
+                    };
+                    last_activity = Instant::now();
+                    match msg {
+                        Message::Text(text) => {
+                            let line = match sanitize_client_frame(&text, allow_stop) {
+                                SanitizedFrame::Forward(serialized) => serialized,
+                                SanitizedFrame::Reject(err_frame) => {
+                                    if out_tx_in.send(Message::Text(err_frame.into())).await.is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                SanitizedFrame::Ignore => continue,
+                            };
+                            write_buf.clear();
+                            write_buf.extend_from_slice(line.as_bytes());
+                            write_buf.push(b'\n');
+                            if upstream_writer.write_all(&write_buf).await.is_err() {
+                                break;
+                            }
+                            if upstream_writer.flush().await.is_err() {
+                                break;
+                            }
+                        }
+                        Message::Pong(_) => {}
+                        Message::Ping(payload) => {
+                            let _ = out_tx_in.try_send(Message::Pong(payload));
+                        }
+                        Message::Close(_) => break,
+                        Message::Binary(_) => {
+                            // JSON-RPC 2.0 frames must be UTF-8 text; binary uploads use HTTP.
+                            let err = json!({
+                                "jsonrpc": "2.0",
+                                "id": null,
+                                "error": {
+                                    "code": -32600,
+                                    "message": "binary WebSocket frames are not supported; send JSON-RPC text"
+                                }
+                            });
+                            let _ = out_tx_in.send(Message::Text(err.to_string().into())).await;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = upstream_writer.shutdown().await;
+    });
+
+    tokio::select! {
+        _ = &mut from_upstream => {
+            from_browser.abort();
+        }
+        _ = &mut from_browser => {
+            from_upstream.abort();
+        }
+    }
+
+    drop(out_tx);
+    let _ = writer_task.await;
+}
+
+enum SanitizedFrame {
+    Forward(String),
+    Reject(String),
+    Ignore,
+}
+
+/// Sanitize an incoming browser JSON-RPC frame before sending it to the Daemon:
+/// 1. Strip any client-supplied `params.origin` (owner gateway enforces owner identity).
+/// 2. Block `daemon/stop` unless `--allow-daemon-stop` was explicitly enabled.
+/// 3. Normalize `initialize` client metadata to `praxis-web`.
+fn sanitize_client_frame(raw: &str, allow_daemon_stop: bool) -> SanitizedFrame {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return SanitizedFrame::Ignore;
+    }
+    let Ok(mut value) = serde_json::from_str::<Value>(trimmed) else {
+        return SanitizedFrame::Forward(trimmed.to_owned());
+    };
+    let Some(obj) = value.as_object_mut() else {
+        return SanitizedFrame::Forward(trimmed.to_owned());
+    };
+
+    let method = obj
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+
+    if method == "daemon/stop" && !allow_daemon_stop {
+        let id = obj.get("id").cloned().unwrap_or(Value::Null);
+        let err = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32000,
+                "message": "daemon/stop is disabled on praxis web (restart with --allow-daemon-stop to enable)",
+                "data": { "code": "denied" }
+            }
+        });
+        return SanitizedFrame::Reject(err.to_string());
+    }
+
+    if let Some(params) = obj.get_mut("params").and_then(Value::as_object_mut) {
+        // Owner gateway never lets the browser forge or inject `origin`.
+        params.remove("origin");
+        if method == "initialize" {
+            let client = params.entry("client").or_insert_with(
+                || json!({ "name": "praxis-web", "version": env!("CARGO_PKG_VERSION") }),
+            );
+            if let Some(c) = client.as_object_mut() {
+                c.insert("name".to_owned(), Value::String("praxis-web".to_owned()));
+                c.entry("version".to_owned())
+                    .or_insert_with(|| Value::String(env!("CARGO_PKG_VERSION").to_owned()));
+            }
+        }
+    }
+
+    match serde_json::to_string(&value) {
+        Ok(s) => SanitizedFrame::Forward(s),
+        Err(_) => SanitizedFrame::Forward(trimmed.to_owned()),
+    }
+}

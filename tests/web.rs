@@ -1,0 +1,450 @@
+#![cfg(all(feature = "local", feature = "web"))]
+
+mod common;
+
+use futures_util::{SinkExt, StreamExt};
+use praxis::{
+    Result,
+    rpc::client::RpcTarget,
+    web_ui::{self, WebArgs},
+};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Message as WsMessage, client::IntoClientRequest, http::HeaderValue},
+};
+
+struct DaemonGuard {
+    state: PathBuf,
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        common::stop_daemons(&self.state);
+    }
+}
+
+fn spawn_daemon(state: &Path, config: &Path) -> Result<DaemonGuard> {
+    let output = Command::new(env!("CARGO_BIN_EXE_praxis"))
+        .arg("--state-dir")
+        .arg(state)
+        .arg("--config")
+        .arg(config)
+        .args(["daemon", "start"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "daemon start failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(DaemonGuard {
+        state: state.to_path_buf(),
+    })
+}
+
+fn default_web_args(bind: SocketAddr) -> WebArgs {
+    WebArgs {
+        bind,
+        token: None,
+        no_auth: false,
+        open: false,
+        trust_proxy: false,
+        allowed_origin: Vec::new(),
+        dev_origin: None,
+        allow_daemon_stop: false,
+        no_qr: true,
+    }
+}
+
+#[tokio::test]
+async fn web_gateway_rejects_no_auth_on_non_loopback() {
+    let scratch = common::Scratch::new("prx-web-noauth-");
+    let state = scratch.path().join("state");
+    fs::create_dir_all(&state).unwrap();
+    let mut args = default_web_args("0.0.0.0:0".parse().unwrap());
+    args.no_auth = true;
+
+    let target = RpcTarget::Local {
+        state_dir: state,
+        config: None,
+    };
+    let err = web_ui::prepare(&args, target, None)
+        .await
+        .err()
+        .expect("non-loopback --no-auth must fail");
+    assert!(
+        err.to_string().contains("loopback"),
+        "unexpected error: {err}"
+    );
+}
+
+#[tokio::test]
+async fn web_gateway_auth_origin_ws_relay_and_media_endpoints() -> Result<()> {
+    let scratch = common::Scratch::new("prx-web-e2e-");
+    let workspace = scratch.path().join("ws");
+    let state = scratch.path().join("state");
+    let config_path = scratch.path().join("config.toml");
+    fs::create_dir_all(&workspace)?;
+    fs::create_dir_all(&state)?;
+    fs::write(&config_path, "")?;
+    fs::write(workspace.join("hello.txt"), "hello praxis web\n")?;
+
+    let _daemon = spawn_daemon(&state, &config_path)?;
+
+    let mut args = default_web_args("127.0.0.1:0".parse().unwrap());
+    args.token = Some("secret-owner-token".to_owned());
+
+    let target = RpcTarget::Local {
+        state_dir: state.clone(),
+        config: Some(config_path.clone()),
+    };
+    let (listener, router, info) =
+        web_ui::prepare(&args, target, Some(workspace.display().to_string())).await?;
+    let addr = info.local_addr;
+    let pair_code = info.pair_code.expect("pair code generated");
+
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::builder().no_proxy().build()?;
+
+    // 1. Health check is public; auth status reports unauthenticated initially.
+    assert_eq!(
+        http.get(format!("{base}/healthz")).send().await?.status(),
+        200
+    );
+    let status: Value = http
+        .get(format!("{base}/api/auth/status"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(status["authenticated"], false);
+
+    // 2. Unauthenticated media & WS endpoints return 401.
+    assert_eq!(
+        http.get(format!(
+            "{base}/api/files/raw?workspace={}&path=hello.txt",
+            urlencoding(&workspace.display().to_string())
+        ))
+        .send()
+        .await?
+        .status(),
+        401
+    );
+    let ws_unauth_req = format!("ws://{addr}/ws").into_client_request()?;
+    let ws_unauth_err = connect_async(ws_unauth_req)
+        .await
+        .expect_err("unauthenticated WS must fail");
+    assert!(
+        ws_unauth_err.to_string().contains("401"),
+        "expected 401 on unauthenticated WS, got: {ws_unauth_err}"
+    );
+
+    // 3. Cross-origin POST /api/auth/login and /ws must be rejected with 403 (CSWSH / CSRF).
+    assert_eq!(
+        http.post(format!("{base}/api/auth/login"))
+            .header("Origin", "https://evil.example")
+            .json(&json!({ "token": "secret-owner-token" }))
+            .send()
+            .await?
+            .status(),
+        403
+    );
+    let mut evil_ws_req = format!("ws://{addr}/ws").into_client_request()?;
+    evil_ws_req
+        .headers_mut()
+        .insert("Origin", HeaderValue::from_static("https://evil.example"));
+    evil_ws_req.headers_mut().insert(
+        "Authorization",
+        HeaderValue::from_static("Bearer secret-owner-token"),
+    );
+    let evil_ws_err = connect_async(evil_ws_req)
+        .await
+        .expect_err("cross-origin WS must be rejected");
+    assert!(
+        evil_ws_err.to_string().contains("403"),
+        "expected 403 on cross-origin WS, got: {evil_ws_err}"
+    );
+
+    // 4. Pairing code succeeds once, issues HttpOnly cookie, and cannot be reused.
+    let pair_resp = http
+        .post(format!("{base}/api/auth/pair"))
+        .header("Origin", &base)
+        .json(&json!({ "code": pair_code }))
+        .send()
+        .await?;
+    assert_eq!(pair_resp.status(), 200);
+    let set_cookie = pair_resp
+        .headers()
+        .get("set-cookie")
+        .expect("set-cookie header")
+        .to_str()?
+        .to_owned();
+    assert!(set_cookie.contains("HttpOnly"));
+    let cookie_kv = set_cookie
+        .split(';')
+        .next()
+        .expect("cookie key=val")
+        .to_owned();
+
+    // Second use of the same pairing code must fail.
+    assert_eq!(
+        http.post(format!("{base}/api/auth/pair"))
+            .header("Origin", &base)
+            .json(&json!({ "code": pair_code }))
+            .send()
+            .await?
+            .status(),
+        401
+    );
+
+    // Cookie authenticates /api/auth/status and /api/files/raw with ETag / 304.
+    let auth_status: Value = http
+        .get(format!("{base}/api/auth/status"))
+        .header("Cookie", &cookie_kv)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(auth_status["authenticated"], true);
+
+    let file_url = format!(
+        "{base}/api/files/raw?workspace={}&path=hello.txt",
+        urlencoding(&workspace.display().to_string())
+    );
+    let file_resp = http
+        .get(&file_url)
+        .header("Cookie", &cookie_kv)
+        .send()
+        .await?;
+    assert_eq!(file_resp.status(), 200);
+    let etag = file_resp
+        .headers()
+        .get("etag")
+        .expect("etag header")
+        .to_str()?
+        .to_owned();
+    assert_eq!(file_resp.text().await?, "hello praxis web\n");
+
+    let not_mod = http
+        .get(&file_url)
+        .header("Cookie", &cookie_kv)
+        .header("If-None-Match", &etag)
+        .send()
+        .await?;
+    assert_eq!(not_mod.status(), 304);
+
+    // 5. Connect WS with cookie + same-origin Origin header, run JSON-RPC lifecycle.
+    let mut ws_req = format!("ws://{addr}/ws").into_client_request()?;
+    ws_req
+        .headers_mut()
+        .insert("Origin", HeaderValue::from_str(&base)?);
+    ws_req
+        .headers_mut()
+        .insert("Cookie", HeaderValue::from_str(&cookie_kv)?);
+    let (mut ws, _) = connect_async(ws_req).await?;
+
+    // initialize
+    ws.send(WsMessage::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "client": { "name": "browser-test", "version": "0.1.0" } }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await?;
+    let init_resp = recv_json(&mut ws).await?;
+    assert_eq!(init_resp["id"], 1);
+    assert_eq!(
+        init_resp["result"]["protocol"],
+        praxis::rpc::PROTOCOL_VERSION
+    );
+
+    // daemon/stop is blocked by default on praxis web
+    ws.send(WsMessage::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "daemon/stop",
+            "params": {}
+        })
+        .to_string()
+        .into(),
+    ))
+    .await?;
+    let stop_resp = recv_json(&mut ws).await?;
+    assert_eq!(stop_resp["id"], 2);
+    assert_eq!(stop_resp["error"]["data"]["code"], "denied");
+
+    // Client-injected `origin` is stripped by owner gateway, so owner-only calls succeed.
+    ws.send(WsMessage::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/create",
+            "params": {
+                "workspace": workspace.display().to_string(),
+                "origin": { "channel": "fake", "user": "attacker" }
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await?;
+    let create_resp = recv_json(&mut ws).await?;
+    assert_eq!(create_resp["id"], 3);
+    let session_id = create_resp["result"]["session_id"]
+        .as_str()
+        .expect("session_id")
+        .to_owned();
+
+    // Subscribe to the session and verify state caught_up arrives over WS.
+    ws.send(WsMessage::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "session/subscribe",
+            "params": { "session_id": session_id, "after": 0 }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await?;
+    let mut got_sub_id = false;
+    let mut got_caught_up = false;
+    for _ in 0..8 {
+        let msg = recv_json(&mut ws).await?;
+        if msg["id"] == 4 && msg.get("result").is_some() {
+            got_sub_id = true;
+        }
+        if msg["method"] == "session/notification"
+            && msg["params"]["result"]["type"] == "state"
+            && msg["params"]["result"]["caught_up"] == true
+        {
+            got_caught_up = true;
+        }
+        if got_sub_id && got_caught_up {
+            break;
+        }
+    }
+    assert!(
+        got_sub_id && got_caught_up,
+        "expected subscription ack and caught_up"
+    );
+
+    // Create a handoff bundle with hello.txt and download the artifact via single-use token.
+    ws.send(WsMessage::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "session/handoff",
+            "params": {
+                "session_id": session_id,
+                "format": "bundle",
+                "files": ["hello.txt"]
+            }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await?;
+    let handoff_resp = recv_until_id(&mut ws, 5).await?;
+    let artifact_id = handoff_resp["result"]["artifacts"][0]["id"]
+        .as_str()
+        .expect("artifact id")
+        .to_owned();
+
+    let tok_resp: Value = http
+        .post(format!("{base}/api/artifacts/token"))
+        .header("Origin", &base)
+        .header("Cookie", &cookie_kv)
+        .json(&json!({ "ref": artifact_id, "session_id": session_id }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let dl_url = format!("{base}{}", tok_resp["url"].as_str().expect("download url"));
+    let dl_resp = http
+        .get(&dl_url)
+        .header("Cookie", &cookie_kv)
+        .send()
+        .await?;
+    assert_eq!(dl_resp.status(), 200);
+    assert_eq!(dl_resp.text().await?, "hello praxis web\n");
+
+    // Download token is single-use.
+    assert_eq!(
+        http.get(&dl_url)
+            .header("Cookie", &cookie_kv)
+            .send()
+            .await?
+            .status(),
+        404
+    );
+
+    ws.close(None).await?;
+    server_task.abort();
+    Ok(())
+}
+
+async fn recv_json<S>(ws: &mut S) -> Result<Value>
+where
+    S: StreamExt<Item = std::result::Result<WsMessage, tokio_tungstenite::tungstenite::Error>>
+        + Unpin,
+{
+    let timeout = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(msg) = ws.next().await {
+            match msg? {
+                WsMessage::Text(text) => {
+                    return Ok::<Value, Box<dyn std::error::Error>>(serde_json::from_str(&text)?);
+                }
+                WsMessage::Ping(_) | WsMessage::Pong(_) => continue,
+                WsMessage::Close(_) => return Err("ws closed unexpectedly".into()),
+                _ => continue,
+            }
+        }
+        Err("ws stream ended".into())
+    })
+    .await
+    .map_err(|_| "timed out waiting for ws frame")??;
+    Ok(timeout)
+}
+
+async fn recv_until_id<S>(ws: &mut S, target_id: i64) -> Result<Value>
+where
+    S: StreamExt<Item = std::result::Result<WsMessage, tokio_tungstenite::tungstenite::Error>>
+        + Unpin,
+{
+    for _ in 0..32 {
+        let msg = recv_json(ws).await?;
+        if msg["id"] == target_id {
+            return Ok(msg);
+        }
+    }
+    Err(format!("never received response for id {target_id}").into())
+}
+
+fn urlencoding(input: &str) -> String {
+    url::form_urlencoded::byte_serialize(input.as_bytes()).collect()
+}
