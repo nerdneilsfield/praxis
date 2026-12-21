@@ -877,11 +877,11 @@ export const App: React.FC = () => {
             <Suspense fallback={<PanelFallback />}>
               <BoardView />
             </Suspense>
-          ) : viewMode === "files" && activeSessionId ? (
+          ) : viewMode === "files" ? (
             <Suspense fallback={<PanelFallback />}>
               <FileWorkbenchPanel
                 key={`fs-${activeWorkspace}`}
-                sessionId={activeSessionId}
+                sessionId={activeSessionId ?? ""}
                 workspace={activeWorkspace}
                 fullScreen
                 onToggleFullScreen={() => toggleStudioFullscreen("files")}
