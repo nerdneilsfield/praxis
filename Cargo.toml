@@ -10,6 +10,7 @@ web = [
     "dep:rust-embed",
     "dep:mime_guess",
     "dep:qrcode",
+    "dep:rand",
 ]
 local = [
     "dep:rusqlite",

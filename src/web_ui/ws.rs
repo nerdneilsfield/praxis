@@ -209,19 +209,39 @@ enum SanitizedFrame {
 }
 
 /// Sanitize an incoming browser JSON-RPC frame before sending it to the Daemon:
-/// 1. Strip any client-supplied `params.origin` (owner gateway enforces owner identity).
-/// 2. Block `daemon/stop` unless `--allow-daemon-stop` was explicitly enabled.
-/// 3. Normalize `initialize` client metadata to `praxis-web`.
+/// 1. Require a single valid JSON object (never forward raw text or arrays that could smuggle NDJSON newlines).
+/// 2. Strip any client-supplied `params.origin` (owner gateway enforces owner identity).
+/// 3. Block `daemon/stop` unless `--allow-daemon-stop` was explicitly enabled.
+/// 4. Normalize `initialize` client metadata to `praxis-web`.
 fn sanitize_client_frame(raw: &str, allow_daemon_stop: bool) -> SanitizedFrame {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return SanitizedFrame::Ignore;
     }
-    let Ok(mut value) = serde_json::from_str::<Value>(trimmed) else {
-        return SanitizedFrame::Forward(trimmed.to_owned());
+    let mut value = match serde_json::from_str::<Value>(trimmed) {
+        Ok(val) => val,
+        Err(_) => {
+            let err = json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": {
+                    "code": -32700,
+                    "message": "parse error: expected a single JSON-RPC object per WebSocket frame"
+                }
+            });
+            return SanitizedFrame::Reject(err.to_string());
+        }
     };
     let Some(obj) = value.as_object_mut() else {
-        return SanitizedFrame::Forward(trimmed.to_owned());
+        let err = json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": {
+                "code": -32600,
+                "message": "invalid request: batch arrays and non-object frames are not allowed"
+            }
+        });
+        return SanitizedFrame::Reject(err.to_string());
     };
 
     let method = obj
@@ -261,6 +281,13 @@ fn sanitize_client_frame(raw: &str, allow_daemon_stop: bool) -> SanitizedFrame {
 
     match serde_json::to_string(&value) {
         Ok(s) => SanitizedFrame::Forward(s),
-        Err(_) => SanitizedFrame::Forward(trimmed.to_owned()),
+        Err(_) => {
+            let err = json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32603, "message": "failed to serialize sanitized request" }
+            });
+            SanitizedFrame::Reject(err.to_string())
+        }
     }
 }

@@ -130,6 +130,19 @@ async fn web_gateway_auth_origin_ws_relay_and_media_endpoints() -> Result<()> {
         http.get(format!("{base}/healthz")).send().await?.status(),
         200
     );
+    let index_resp = http.get(format!("{base}/")).send().await?;
+    assert!(
+        index_resp.status() == 200 || index_resp.status() == 503,
+        "unexpected index status: {}",
+        index_resp.status()
+    );
+    if index_resp.status() == 200 {
+        let html = index_resp.text().await?;
+        assert!(
+            html.contains("Praxis"),
+            "embedded index.html should contain Praxis"
+        );
+    }
     let status: Value = http
         .get(format!("{base}/api/auth/status"))
         .send()
@@ -296,6 +309,58 @@ async fn web_gateway_auth_origin_ws_relay_and_media_endpoints() -> Result<()> {
     let stop_resp = recv_json(&mut ws).await?;
     assert_eq!(stop_resp["id"], 2);
     assert_eq!(stop_resp["error"]["data"]["code"], "denied");
+
+    // NDJSON newline smuggling and batch array frames must be rejected without reaching the daemon.
+    ws.send(WsMessage::Text(
+        "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"daemon/stop\",\"params\":{}}\n{}".into(),
+    ))
+    .await?;
+    let smuggle_resp = recv_json(&mut ws).await?;
+    assert_eq!(smuggle_resp["error"]["code"], -32700);
+
+    ws.send(WsMessage::Text(
+        "[{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"daemon/stop\",\"params\":{}}]".into(),
+    ))
+    .await?;
+    let batch_resp = recv_json(&mut ws).await?;
+    assert_eq!(batch_resp["error"]["code"], -32600);
+
+    // Cross-scheme Origin mismatch under --trust-proxy must be rejected.
+    {
+        let (proxy_auth, _, _) =
+            praxis::web_ui::auth::AuthManager::new(praxis::web_ui::auth::AuthConfig {
+                port: 443,
+                token: Some("tok".to_owned()),
+                no_auth: false,
+                trust_proxy: true,
+                allowed_origins: Vec::new(),
+            });
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(
+            axum::http::header::ORIGIN,
+            axum::http::HeaderValue::from_static("http://praxis.example.com"),
+        );
+        h.insert(
+            "x-forwarded-host",
+            axum::http::HeaderValue::from_static("praxis.example.com"),
+        );
+        h.insert(
+            "x-forwarded-proto",
+            axum::http::HeaderValue::from_static("https"),
+        );
+        assert!(
+            !proxy_auth.check_origin(&h),
+            "http origin must be rejected when proxied request is https"
+        );
+        h.insert(
+            axum::http::header::ORIGIN,
+            axum::http::HeaderValue::from_static("https://praxis.example.com"),
+        );
+        assert!(
+            proxy_auth.check_origin(&h),
+            "matching https origin must be accepted"
+        );
+    }
 
     // Client-injected `origin` is stripped by owner gateway, so owner-only calls succeed.
     ws.send(WsMessage::Text(

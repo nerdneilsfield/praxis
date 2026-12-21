@@ -2,7 +2,7 @@
 //! - `open_raw_stream()` opens a dedicated 1:1 NDJSON byte stream for each browser WebSocket
 //! - `media_request()` reuses a persistent `RpcClient` for HTTP blob/artifact/file endpoints
 
-use crate::rpc::client::{RpcClient, RpcTarget};
+use crate::rpc::client::{REMOTE_PROXY_COMMAND, RpcClient, RpcTarget};
 use serde::{Serialize, de::DeserializeOwned};
 use std::process::Stdio;
 use tokio::{
@@ -10,8 +10,6 @@ use tokio::{
     process::{Child, Command},
     sync::Mutex,
 };
-
-const REMOTE_PROXY_COMMAND: &str = "exec praxis daemon proxy";
 
 pub struct RawUpstream {
     pub reader: Box<dyn AsyncRead + Unpin + Send>,

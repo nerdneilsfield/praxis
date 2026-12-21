@@ -141,6 +141,14 @@ impl AuthManager {
         let Ok(origin_url) = Url::parse(normalized) else {
             return false;
         };
+        let expected_scheme = if self.is_https(headers) {
+            "https"
+        } else {
+            "http"
+        };
+        if !origin_url.scheme().eq_ignore_ascii_case(expected_scheme) {
+            return false;
+        }
         let Some(origin_host) = origin_url.host_str() else {
             return false;
         };
@@ -539,28 +547,9 @@ fn random_bytes_32() -> [u8; 32] {
     buf
 }
 
-#[cfg(feature = "local")]
 fn fill_random(buf: &mut [u8]) {
     use rand::Rng;
     rand::rng().fill_bytes(buf);
-}
-
-#[cfg(not(feature = "local"))]
-fn fill_random(buf: &mut [u8]) {
-    use std::io::Read;
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom")
-        && f.read_exact(buf).is_ok()
-    {
-        return;
-    }
-    let seed = unix_now_secs().to_le_bytes();
-    let mut h = Sha256::new();
-    h.update(seed);
-    h.update(std::process::id().to_le_bytes());
-    let digest = h.finalize();
-    for (i, b) in buf.iter_mut().enumerate() {
-        *b = digest[i % digest.len()];
-    }
 }
 
 /// Render a compact UTF-8 half-block QR code suitable for dark and light terminals.
