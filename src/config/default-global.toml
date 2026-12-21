@@ -16,6 +16,16 @@ env_exclude = []
 # 输入预算只剩这个比例时，Core 在下一次模型请求前自动压缩上下文。0 表示不自动压缩。
 auto_compact = 0.1
 
+[web]
+# 联网搜索与抓取模式：auto（优先托管/MCP 再回退本地）、hosted、mcp、praxis、off。
+mode = "auto"
+# 回退后端（如 tavily、brave、serper）、自定义地址、密钥环境变量与首选 MCP 服务名。
+# backend = "tavily"
+# endpoint = "https://api.tavily.com/search"
+# api_key_env = "TAVILY_API_KEY"
+# mcp_server = "magpie"
+# user_agent = "Mozilla/5.0 ..."
+
 [sandbox]
 mode = "workspace-write"
 network = false
@@ -27,6 +37,8 @@ approval = "on-request"
 fullscreen = true
 # 配色：auto 在启动时查询终端背景色，无法判断时用深色；也可设为 dark 或 light。
 theme = "auto"
+# 图片渲染协议：auto 自动探测终端，也可设为 halfblocks、kitty、sixel、iterm2 或 off。
+images = "auto"
 # 对话的最大宽度（列，40-200）；0 不限制，对话占满终端，左右各留 2 列。
 max_width = 0
 # 留白：compact 输入框与消息之间不留空行；normal 输入框在文字上下各留一行。auto 在不超过 24 行的终端用 compact。

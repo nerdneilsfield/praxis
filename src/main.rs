@@ -492,12 +492,15 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
-    /// Create the configuration files that are not already there
+    /// Create or update the configuration files
     #[cfg(feature = "local")]
     Init {
-        /// Create the global files instead of this project's
+        /// Create or update the global files instead of this project's
         #[arg(long)]
         global: bool,
+        /// Merge newly added default config sections/keys into existing files without overwriting your edits
+        #[arg(long)]
+        update: bool,
     },
     /// Serve the Agent Client Protocol on stdio for an editor
     Acp,
@@ -976,24 +979,30 @@ fn user_mutation() -> Result<()> {
 }
 
 #[cfg(feature = "local")]
-fn init_files(global: &Global, for_global: bool) -> Result<ExitCode> {
+fn init_files(global: &Global, for_global: bool, update: bool) -> Result<ExitCode> {
+    use praxis::config::InitFileStatus;
     let files = if for_global {
-        praxis::config::create_global_files(global.config.as_deref())?
+        praxis::config::init_global_files(global.config.as_deref(), update)?
     } else {
         let workspace = match global.workspace.as_deref() {
             Some(path) => absolutize(path)?,
             None => std::env::current_dir()?,
         };
-        praxis::config::create_project_files(&workspace)?
+        praxis::config::init_project_files(&workspace, update)?
     };
     let s = cli_style::Style::stdout();
-    for (path, created) in files {
-        let state = if created {
-            s.ok("已创建")
-        } else {
-            s.dim("已存在，未改动")
+    for report in files {
+        let state = match report.status {
+            InitFileStatus::Created => s.ok("已创建"),
+            InitFileStatus::Updated(added) => s.ok(&format!(
+                "已更新（新增 {} 项：{}）",
+                added.len(),
+                added.join(", ")
+            )),
+            InitFileStatus::Unchanged if update => s.dim("已是最新，未改动"),
+            InitFileStatus::Unchanged => s.dim("已存在，未改动"),
         };
-        out(format!("{} {state}", path.display()))?;
+        out(format!("{} {state}", report.path.display()))?;
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -1327,8 +1336,12 @@ fn cli() -> Result<ExitCode> {
     }
     let target = resolve_target(&global)?;
     #[cfg(feature = "local")]
-    if let Some(Action::Init { global: for_global }) = &action {
-        return init_files(&global, *for_global);
+    if let Some(Action::Init {
+        global: for_global,
+        update,
+    }) = &action
+    {
+        return init_files(&global, *for_global, *update);
     }
     #[cfg(feature = "local")]
     let is_host = matches!(action, Some(Action::Host(_)));

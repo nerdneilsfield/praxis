@@ -83,6 +83,31 @@ const PROJECT_CONFIG: &str = include_str!("config/default-project.toml");
 #[cfg(feature = "local")]
 const PROJECT_AGENTS: &str = include_str!("config/default-project-agents.md");
 
+#[cfg(feature = "local")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum InitFileStatus {
+    Created,
+    Updated(Vec<String>),
+    Unchanged,
+}
+
+#[cfg(feature = "local")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InitFileReport {
+    pub path: PathBuf,
+    pub status: InitFileStatus,
+}
+
+#[cfg(feature = "local")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct DetectedAcpProfile {
+    id: &'static str,
+    name: &'static str,
+    command: String,
+    args: Vec<&'static str>,
+    env: Vec<(&'static str, String)>,
+}
+
 /// Write the global files that are not already there. Each entry is the path
 /// and whether this call created it. An existing file is left as it is.
 #[cfg(feature = "local")]
@@ -108,6 +133,65 @@ pub fn create_global_files(config: Option<&Path>) -> Result<Vec<(PathBuf, bool)>
     ])
 }
 
+/// Initialize global config files (`praxis init --global [--update]`).
+/// On creation, appends detected installed external ACP agent profiles.
+/// When `update` is true, losslessly merges newly added default sections/keys
+/// and newly detected ACP profiles into an existing `config.toml` while
+/// preserving all user edits and comments.
+#[cfg(feature = "local")]
+pub fn init_global_files(config: Option<&Path>, update: bool) -> Result<Vec<InitFileReport>> {
+    let config_path = global_config_path(config)?;
+    let dir = config_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    let agents = dir.join("AGENTS.md");
+    let skills = dir.join("skills");
+    let detected = detect_installed_acp_profiles();
+
+    let cfg_status = if !config_path.exists() {
+        let (initial, _) = append_missing_acp_profiles(GLOBAL_CONFIG, &detected)?;
+        let _: Global = toml::from_str(&initial)?;
+        if create_new(&config_path, initial.as_bytes())? {
+            InitFileStatus::Created
+        } else if update {
+            update_toml_file::<Global>(&config_path, GLOBAL_CONFIG, &detected)?
+        } else {
+            InitFileStatus::Unchanged
+        }
+    } else if update {
+        update_toml_file::<Global>(&config_path, GLOBAL_CONFIG, &detected)?
+    } else {
+        InitFileStatus::Unchanged
+    };
+
+    let agents_status = if create_new(&agents, GLOBAL_AGENTS.as_bytes())? {
+        InitFileStatus::Created
+    } else {
+        InitFileStatus::Unchanged
+    };
+    let skills_status = if create_new_dir(&skills)? {
+        InitFileStatus::Created
+    } else {
+        InitFileStatus::Unchanged
+    };
+    Ok(vec![
+        InitFileReport {
+            path: config_path,
+            status: cfg_status,
+        },
+        InitFileReport {
+            path: agents,
+            status: agents_status,
+        },
+        InitFileReport {
+            path: skills,
+            status: skills_status,
+        },
+    ])
+}
+
 /// Write the project files that are not already there. A git worktree uses
 /// the main checkout, as `project_root` does.
 #[cfg(feature = "local")]
@@ -127,6 +211,457 @@ pub fn create_project_files(workspace: &Path) -> Result<Vec<(PathBuf, bool)>> {
             create_new(&agents, PROJECT_AGENTS.as_bytes())?,
         ),
     ])
+}
+
+/// Initialize project config files (`praxis init [--update]`).
+/// When `update` is true, losslessly merges newly added default sections/keys
+/// into an existing `.praxis/project.toml` while preserving user edits and comments.
+#[cfg(feature = "local")]
+pub fn init_project_files(workspace: &Path, update: bool) -> Result<Vec<InitFileReport>> {
+    let root = project_root(workspace)?;
+    let praxis = root.join(".praxis");
+    fs::create_dir_all(&praxis).map_err(|error| format!("{}: {error}", praxis.display()))?;
+    let project = praxis.join("project.toml");
+    let agents = root.join("AGENTS.md");
+
+    let proj_status = if !project.exists() {
+        if create_new(&project, PROJECT_CONFIG.as_bytes())? {
+            InitFileStatus::Created
+        } else if update {
+            update_toml_file::<Project>(&project, PROJECT_CONFIG, &[])?
+        } else {
+            InitFileStatus::Unchanged
+        }
+    } else if update {
+        update_toml_file::<Project>(&project, PROJECT_CONFIG, &[])?
+    } else {
+        InitFileStatus::Unchanged
+    };
+
+    let agents_status = if create_new(&agents, PROJECT_AGENTS.as_bytes())? {
+        InitFileStatus::Created
+    } else {
+        InitFileStatus::Unchanged
+    };
+    Ok(vec![
+        InitFileReport {
+            path: project,
+            status: proj_status,
+        },
+        InitFileReport {
+            path: agents,
+            status: agents_status,
+        },
+    ])
+}
+
+#[cfg(feature = "local")]
+fn update_toml_file<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    template: &str,
+    detected_acp: &[DetectedAcpProfile],
+) -> Result<InitFileStatus> {
+    let existing =
+        fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let (merged, mut added) = merge_toml_template(&existing, template)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let (merged, added_acp) = append_missing_acp_profiles(&merged, detected_acp)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    added.extend(added_acp);
+    if added.is_empty() {
+        return Ok(InitFileStatus::Unchanged);
+    }
+    // Validate against the real config schema before touching disk.
+    let _: T = toml::from_str(&merged).map_err(|error| {
+        format!(
+            "{}: merged config failed validation: {error}",
+            path.display()
+        )
+    })?;
+    write_atomic(path, merged.as_bytes())?;
+    Ok(InitFileStatus::Updated(added))
+}
+
+#[cfg(feature = "local")]
+#[derive(Debug)]
+struct TemplateKey {
+    name: String,
+    block: String,
+}
+
+#[cfg(feature = "local")]
+#[derive(Debug)]
+struct TemplateSection {
+    header: String,
+    path: Vec<String>,
+    raw_block: String,
+    keys: Vec<TemplateKey>,
+}
+
+#[cfg(feature = "local")]
+fn parse_table_header(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('[') || trimmed.starts_with("[[") {
+        return None;
+    }
+    let inner = trimmed.strip_prefix('[')?;
+    let end = inner.find(']')?;
+    let after = inner[end + 1..].trim();
+    if !after.is_empty() && !after.starts_with('#') {
+        return None;
+    }
+    let name = inner[..end].trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+#[cfg(feature = "local")]
+fn split_table_path(header: &str) -> Vec<String> {
+    header
+        .split('.')
+        .map(|part| part.trim().trim_matches('"').trim_matches('\'').to_owned())
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
+#[cfg(feature = "local")]
+fn parse_key_name(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
+        return None;
+    }
+    let (lhs, _) = trimmed.split_once('=')?;
+    let key = lhs.trim();
+    if key.is_empty() || key.contains('.') {
+        return None;
+    }
+    Some(key.trim_matches('"').trim_matches('\'').to_owned())
+}
+
+#[cfg(feature = "local")]
+fn parse_template_sections(template: &str) -> Vec<TemplateSection> {
+    type SectionBuilder = (String, Vec<String>, Vec<String>, Vec<TemplateKey>);
+    let mut sections = Vec::new();
+    let mut current: Option<SectionBuilder> = None;
+    let mut pending_comments: Vec<String> = Vec::new();
+
+    let flush_section = |current: &mut Option<SectionBuilder>,
+                         sections: &mut Vec<TemplateSection>| {
+        if let Some((header, path, mut raw_lines, keys)) = current.take() {
+            while raw_lines.last().is_some_and(|l| l.trim().is_empty()) {
+                raw_lines.pop();
+            }
+            if !keys.is_empty() {
+                sections.push(TemplateSection {
+                    header,
+                    path,
+                    raw_block: raw_lines.join("\n"),
+                    keys,
+                });
+            }
+        }
+    };
+
+    for line in template.lines() {
+        let trimmed = line.trim();
+        if let Some(header) = parse_table_header(line) {
+            flush_section(&mut current, &mut sections);
+            let mut raw = Vec::new();
+            raw.push(format!("[{header}]"));
+            current = Some((header.clone(), split_table_path(&header), raw, Vec::new()));
+            pending_comments.clear();
+            continue;
+        }
+        // A commented-out `[...]` header starts a standalone optional doc block; stop attaching
+        // subsequent lines to the previous active section.
+        if let Some(rest) = trimmed.strip_prefix('#')
+            && rest.trim_start().starts_with('[')
+        {
+            flush_section(&mut current, &mut sections);
+            pending_comments.clear();
+            continue;
+        }
+        let Some((_, _, raw_lines, keys)) = current.as_mut() else {
+            continue;
+        };
+        if trimmed.is_empty() {
+            pending_comments.clear();
+            raw_lines.push(String::new());
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            pending_comments.push(line.to_owned());
+            raw_lines.push(line.to_owned());
+            continue;
+        }
+        if let Some(key) = parse_key_name(line) {
+            let mut block_lines = std::mem::take(&mut pending_comments);
+            block_lines.push(line.to_owned());
+            keys.push(TemplateKey {
+                name: key,
+                block: block_lines.join("\n"),
+            });
+            raw_lines.push(line.to_owned());
+        } else {
+            pending_comments.clear();
+            raw_lines.push(line.to_owned());
+        }
+    }
+    flush_section(&mut current, &mut sections);
+    sections
+}
+
+#[cfg(feature = "local")]
+fn lookup_table<'a>(root: &'a toml::Table, path: &[String]) -> Option<&'a toml::Table> {
+    let mut cur = root;
+    for part in path {
+        cur = cur.get(part)?.as_table()?;
+    }
+    Some(cur)
+}
+
+#[cfg(feature = "local")]
+fn insert_into_section(text: &str, header: &str, snippet: &str) -> Option<String> {
+    let target_path = split_table_path(header);
+    let lines: Vec<&str> = text.lines().collect();
+    let mut section_start: Option<usize> = None;
+    let mut in_triple_double = false;
+    let mut in_triple_single = false;
+
+    for (idx, line) in lines.iter().enumerate() {
+        if !in_triple_double
+            && !in_triple_single
+            && let Some(found) = parse_table_header(line)
+            && split_table_path(&found) == target_path
+        {
+            section_start = Some(idx);
+            break;
+        }
+        if line.contains("\"\"\"") && line.matches("\"\"\"").count() % 2 == 1 {
+            in_triple_double = !in_triple_double;
+        }
+        if line.contains("'''") && line.matches("'''").count() % 2 == 1 {
+            in_triple_single = !in_triple_single;
+        }
+    }
+
+    let start = section_start?;
+    let mut end = lines.len();
+    in_triple_double = false;
+    in_triple_single = false;
+    for (idx, line) in lines.iter().enumerate().skip(start + 1) {
+        if !in_triple_double && !in_triple_single {
+            let t = line.trim();
+            if t.starts_with('[') && (parse_table_header(line).is_some() || t.starts_with("[[")) {
+                end = idx;
+                break;
+            }
+        }
+        if line.contains("\"\"\"") && line.matches("\"\"\"").count() % 2 == 1 {
+            in_triple_double = !in_triple_double;
+        }
+        if line.contains("'''") && line.matches("'''").count() % 2 == 1 {
+            in_triple_single = !in_triple_single;
+        }
+    }
+
+    // Walk back over trailing blank lines and standalone commented `[...]` headers so we insert
+    // directly at the end of the active section.
+    let mut insert_at = end;
+    while insert_at > start + 1 && lines[insert_at - 1].trim().is_empty() {
+        insert_at -= 1;
+    }
+
+    let mut out = String::with_capacity(text.len() + snippet.len() + 8);
+    for line in &lines[..insert_at] {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str(snippet);
+    if !snippet.ends_with('\n') {
+        out.push('\n');
+    }
+    for line in &lines[insert_at..] {
+        out.push_str(line);
+        out.push('\n');
+    }
+    Some(out)
+}
+
+#[cfg(feature = "local")]
+fn append_block(text: &mut String, block: &str) {
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    if !text.is_empty() && !text.ends_with("\n\n") {
+        text.push('\n');
+    }
+    text.push_str(block.trim_end());
+    text.push('\n');
+}
+
+/// Losslessly merge missing default sections and keys from `template` into `existing`,
+/// preserving all user values, comments, and formatting.
+#[cfg(feature = "local")]
+fn merge_toml_template(existing: &str, template: &str) -> Result<(String, Vec<String>)> {
+    let user_table: toml::Table = toml::from_str(existing)
+        .map_err(|error| format!("existing config is not valid TOML: {error}"))?;
+    let sections = parse_template_sections(template);
+    let mut out = existing.to_owned();
+    let mut added = Vec::new();
+
+    for section in &sections {
+        match lookup_table(&user_table, &section.path) {
+            None => {
+                append_block(&mut out, &section.raw_block);
+                added.push(format!("[{}]", section.header));
+            }
+            Some(existing_sec) => {
+                let missing: Vec<&TemplateKey> = section
+                    .keys
+                    .iter()
+                    .filter(|k| !existing_sec.contains_key(&k.name))
+                    .collect();
+                if missing.is_empty() {
+                    continue;
+                }
+                let snippet = missing
+                    .iter()
+                    .map(|k| k.block.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if let Some(updated) = insert_into_section(&out, &section.header, &snippet) {
+                    out = updated;
+                } else {
+                    append_block(&mut out, &format!("[{}]\n{snippet}", section.header));
+                }
+                for k in missing {
+                    added.push(format!("{}.{}", section.header, k.name));
+                }
+            }
+        }
+    }
+
+    Ok((out, added))
+}
+
+#[cfg(feature = "local")]
+fn find_in_path(binary: &str) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        let candidate = dir.join(binary);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(feature = "local")]
+fn find_executable(binary: &str, extra_home_rel: &[&str]) -> Option<PathBuf> {
+    if let Some(found) = find_in_path(binary) {
+        return Some(found);
+    }
+    if let Ok(home) = home_dir() {
+        for rel in extra_home_rel {
+            let candidate = home.join(rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(feature = "local")]
+fn detect_installed_acp_profiles() -> Vec<DetectedAcpProfile> {
+    let mut found = Vec::new();
+    let candidates: [(&str, &str, &str, &[&str]); 4] = [
+        (
+            "opencode",
+            "OpenCode",
+            "opencode",
+            &[".opencode/bin/opencode"],
+        ),
+        ("kimi", "Kimi Code", "kimi", &[".kimi-code/bin/kimi"]),
+        ("command-code", "Command Code", "command-code", &[]),
+        ("agy", "Antigravity", "agy", &[".local/bin/agy"]),
+    ];
+    for (id, name, bin, extras) in candidates {
+        if let Some(path) = find_executable(bin, extras) {
+            found.push(DetectedAcpProfile {
+                id,
+                name,
+                command: path.display().to_string(),
+                args: vec!["acp"],
+                env: Vec::new(),
+            });
+        }
+    }
+    if let (Some(codex_path), Some(_npx)) = (find_executable("codex", &[]), find_in_path("npx")) {
+        found.push(DetectedAcpProfile {
+            id: "codex",
+            name: "Codex",
+            command: "npx".to_owned(),
+            args: vec!["-y", "@agentclientprotocol/codex-acp"],
+            env: vec![("CODEX_PATH", codex_path.display().to_string())],
+        });
+    }
+    found
+}
+
+#[cfg(feature = "local")]
+fn format_acp_profile_block(p: &DetectedAcpProfile) -> String {
+    let name_lit = toml::Value::String(p.name.to_owned());
+    let cmd_lit = toml::Value::String(p.command.clone());
+    let args_lit = toml::Value::Array(
+        p.args
+            .iter()
+            .map(|a| toml::Value::String((*a).to_owned()))
+            .collect(),
+    );
+    let mut lines = vec![
+        format!("[agents.profiles.{}]", p.id),
+        format!("name = {name_lit}"),
+        format!("command = {cmd_lit}"),
+        format!("args = {args_lit}"),
+    ];
+    if !p.env.is_empty() {
+        let pairs: Vec<String> = p
+            .env
+            .iter()
+            .map(|(k, v)| format!("{k} = {}", toml::Value::String(v.clone())))
+            .collect();
+        lines.push(format!("env = {{ {} }}", pairs.join(", ")));
+    }
+    lines.join("\n")
+}
+
+#[cfg(feature = "local")]
+fn append_missing_acp_profiles(
+    existing: &str,
+    detected: &[DetectedAcpProfile],
+) -> Result<(String, Vec<String>)> {
+    if detected.is_empty() {
+        return Ok((existing.to_owned(), Vec::new()));
+    }
+    let user_table: toml::Table = toml::from_str(existing)
+        .map_err(|error| format!("existing config is not valid TOML: {error}"))?;
+    let existing_profiles = user_table
+        .get("agents")
+        .and_then(|v| v.as_table())
+        .and_then(|t| t.get("profiles"))
+        .and_then(|v| v.as_table());
+
+    let mut out = existing.to_owned();
+    let mut added = Vec::new();
+    for profile in detected {
+        if existing_profiles.is_some_and(|m| m.contains_key(profile.id)) {
+            continue;
+        }
+        append_block(&mut out, &format_acp_profile_block(profile));
+        added.push(format!("[agents.profiles.{}]", profile.id));
+    }
+    Ok((out, added))
 }
 
 #[cfg(feature = "local")]
@@ -4773,5 +5308,136 @@ mod tests {
                 .map(String::as_str),
             Some("{session_id}")
         );
+    }
+
+    #[test]
+    fn merge_toml_template_preserves_user_edits_and_comments_while_adding_missing_keys() {
+        use super::{Density, GLOBAL_CONFIG, Global, ImageMode, merge_toml_template};
+
+        let old_user_cfg = r#"# 我的自定义注释
+[execution]
+shell = "/bin/zsh"
+result_bytes = 32768
+env_exclude = ["SECRET_*"]
+
+[context]
+auto_compact = 0.15
+
+[sandbox]
+mode = "workspace-write"
+network = true
+writable_roots = []
+approval = "on-request"
+
+[tui]
+fullscreen = true
+max_width = 120
+
+[agents]
+max_running = 8
+max_wake_depth = 3
+max_unattended_wakes = 20
+
+[decisions.write]
+on_timeout = "deny"
+
+[decisions.undo]
+on_timeout = "deny"
+
+[model]
+name = "magpie/group/night-work"
+"#;
+
+        let (merged, added) = merge_toml_template(old_user_cfg, GLOBAL_CONFIG).unwrap();
+        assert!(merged.contains("# 我的自定义注释"));
+        assert!(merged.contains("shell = \"/bin/zsh\""));
+        assert!(merged.contains("network = true"));
+        assert!(merged.contains("max_width = 120"));
+        assert!(merged.contains("max_running = 8"));
+        assert!(merged.contains("name = \"magpie/group/night-work\""));
+
+        assert!(added.contains(&"sandbox.gpu".to_owned()), "added={added:?}");
+        assert!(added.contains(&"tui.theme".to_owned()), "added={added:?}");
+        assert!(added.contains(&"tui.images".to_owned()), "added={added:?}");
+        assert!(added.contains(&"tui.density".to_owned()), "added={added:?}");
+        assert!(added.contains(&"[web]".to_owned()), "added={added:?}");
+        assert!(added.contains(&"[log]".to_owned()), "added={added:?}");
+        assert!(
+            added.contains(&"[decisions.auto]".to_owned()),
+            "added={added:?}"
+        );
+
+        let parsed: Global = toml::from_str(&merged).expect("merged config must deserialize");
+        assert_eq!(parsed.execution.shell, "/bin/zsh");
+        assert!(parsed.sandbox.network);
+        assert!(!parsed.sandbox.gpu);
+        assert_eq!(parsed.tui.max_width, 120);
+        assert_eq!(parsed.tui.images, ImageMode::Auto);
+        assert_eq!(parsed.tui.density, Density::Auto);
+        assert_eq!(parsed.agents.max_running, 8);
+        assert_eq!(
+            parsed.model.name.as_deref(),
+            Some("magpie/group/night-work")
+        );
+
+        // Running merge a second time must be a complete no-op.
+        let (second, added2) = merge_toml_template(&merged, GLOBAL_CONFIG).unwrap();
+        assert!(
+            added2.is_empty(),
+            "expected idempotent merge, got {added2:?}"
+        );
+        assert_eq!(second, merged);
+    }
+
+    #[test]
+    fn append_missing_acp_profiles_preserves_custom_and_is_idempotent() {
+        use super::{DetectedAcpProfile, Global, append_missing_acp_profiles};
+
+        let base = r#"[agents]
+max_running = 4
+
+[agents.profiles.opencode]
+name = "My Custom OpenCode"
+command = "/custom/opencode"
+args = ["acp", "--print-logs"]
+"#;
+        let detected = vec![
+            DetectedAcpProfile {
+                id: "opencode",
+                name: "OpenCode",
+                command: "/opt/homebrew/bin/opencode".into(),
+                args: vec!["acp"],
+                env: vec![],
+            },
+            DetectedAcpProfile {
+                id: "codex",
+                name: "Codex",
+                command: "npx".into(),
+                args: vec!["-y", "@agentclientprotocol/codex-acp"],
+                env: vec![("CODEX_PATH", "/opt/homebrew/bin/codex".into())],
+            },
+        ];
+
+        let (merged, added) = append_missing_acp_profiles(base, &detected).unwrap();
+        assert_eq!(added, vec!["[agents.profiles.codex]".to_owned()]);
+        assert!(merged.contains("name = \"My Custom OpenCode\""));
+        assert!(merged.contains("command = \"/custom/opencode\""));
+        let parsed: Global = toml::from_str(&merged).unwrap();
+        assert_eq!(
+            parsed.agents.profiles["opencode"].command,
+            "/custom/opencode"
+        );
+        assert_eq!(parsed.agents.profiles["codex"].command, "npx");
+        assert_eq!(
+            parsed.agents.profiles["codex"]
+                .env
+                .get("CODEX_PATH")
+                .map(String::as_str),
+            Some("/opt/homebrew/bin/codex")
+        );
+
+        let (second, added2) = append_missing_acp_profiles(&merged, &detected).unwrap();
+        assert!(added2.is_empty());
+        assert_eq!(second, merged);
     }
 }
