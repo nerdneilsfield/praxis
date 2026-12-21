@@ -46,7 +46,11 @@ fn the_scrollback_is_written_again_at_the_new_width() {
 
     ui.resize(40, 30);
     let screen = ui.wait_for(
-        |screen| rows(screen) > 4 && screen.lines().all(|row| row.chars().count() <= 40),
+        |screen| {
+            rows(screen) > 4
+                && screen.contains("word39")
+                && screen.lines().all(|row| row.chars().count() <= 40)
+        },
         "the answer wrapped at 40 columns",
     );
     assert_eq!(screen.matches("word39").count(), 1, "{screen}");
