@@ -41,7 +41,7 @@ use std::{
 };
 use tokio::sync::{mpsc::Sender, watch};
 
-pub(crate) const SUBSCRIBER_CHANNEL_CAP: usize = 2048;
+pub(crate) const SUBSCRIBER_CHANNEL_CAP: usize = 8192;
 
 /// What a connection is sent, in the order the session produced it.
 #[derive(Clone)]
@@ -5203,7 +5203,7 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
             return retain_send(svc, &slot, &mut guard, send, depth);
         }
         ensure_not_foreground(&svc.state, id, &guard)?;
-        if guard.working || guard.queue_paused {
+        if guard.working || (!is_quota_park && guard.queue_paused) {
             return queue_busy_send(svc, &slot, &mut guard, id, send, depth);
         }
     }
@@ -5236,14 +5236,14 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
         return retain_send(svc, &slot, &mut guard, send, depth);
     }
     ensure_not_foreground(&svc.state, id, &guard)?;
-    if guard.working || guard.queue_paused {
+    if guard.working || (!is_quota_park && guard.queue_paused) {
         return queue_busy_send(svc, &slot, &mut guard, id, send, depth);
     }
     if full {
         return Err(format!("max_running {} reached", svc.settings.agents.max_running).into());
     }
     let mut session = Session::resume(&config, id)?;
-    let unattended = if !auto {
+    let unattended = if !auto && !is_quota_park {
         Some(history::unattended_wakes(&svc.state, &slot.id)?)
     } else {
         None
@@ -6630,7 +6630,6 @@ fn start_scheduler(svc: Service) -> thread::JoinHandle<()> {
                             .created_by
                             .as_deref()
                             .is_none_or(|creator| creator == job.session_id);
-                    let is_at = matches!(job.kind, crate::schedule::ScheduleKind::At);
                     match post_message(
                         &svc,
                         &job.session_id,
@@ -6657,7 +6656,7 @@ fn start_scheduler(svc: Service) -> thread::JoinHandle<()> {
                         Err(_) if svc.stopping.load(Ordering::Acquire) => return,
                         Err(err) => {
                             tracing::warn!("schedule {} delivery failed: {err}", job.id);
-                            if is_at && schedule_error_is_permanent(&err) {
+                            if schedule_error_is_permanent(&err) {
                                 let _ =
                                     history::delete_due_schedule(&svc.state, &job.id, job.next_at);
                             } else {
@@ -8531,19 +8530,33 @@ pub(crate) fn slot(registry: &Registry, state: &Path, id: &str) -> Result<Sessio
         }
     }
     let meta = history::slot_meta(state, id)?.ok_or_else(|| format!("unknown session {id}"))?;
+    let pending = history::pending_inbox_messages(state, id)?;
     let mut guard = registry.lock().unwrap();
     Ok(guard
         .entry(id.to_owned())
-        .or_insert_with(|| SessionSlot {
-            entry: Arc::new(Mutex::new(Entry {
-                queue_paused: meta.queue_paused,
+        .or_insert_with(|| {
+            let mut queue = VecDeque::new();
+            let mut redirect = None;
+            for msg in pending {
+                match msg.how.as_str() {
+                    "queue" => queue.push_back(msg),
+                    "redirect" => redirect = Some(msg),
+                    _ => {}
+                }
+            }
+            SessionSlot {
+                entry: Arc::new(Mutex::new(Entry {
+                    queue,
+                    redirect,
+                    queue_paused: meta.queue_paused,
+                    ..Default::default()
+                })),
+                id: id.to_owned(),
+                workspace: meta.workspace,
+                project: meta.project,
+                parent: meta.parent,
                 ..Default::default()
-            })),
-            id: id.to_owned(),
-            workspace: meta.workspace,
-            project: meta.project,
-            parent: meta.parent,
-            ..Default::default()
+            }
         })
         .clone())
 }
@@ -9464,5 +9477,266 @@ mod tests {
         assert_eq!(stream.view.phase, "finished");
         assert!(stream.view.progress.is_none());
         assert!(stream.view.retry.is_none());
+    }
+
+    #[test]
+    fn slot_restores_pending_queue_and_redirect_only() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+        let ws = root.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let h = crate::history::History::create(
+            &ws,
+            &state,
+            &crate::config::SessionConfig::default(),
+            &json!({}),
+            None,
+        )
+        .unwrap();
+        let id = h.session.clone();
+        drop(h);
+
+        let delivered = crate::history::publish(
+            &state,
+            &id,
+            "inbox",
+            "inbox_queued",
+            &json!({"text": "already-delivered"}),
+            |_| {},
+        )
+        .unwrap();
+        crate::history::publish(
+            &state,
+            &id,
+            "t1",
+            "user_message",
+            &json!({"text": "already-delivered", "source_seq": delivered.seq}),
+            |_| {},
+        )
+        .unwrap();
+        let q1 = crate::history::publish(
+            &state,
+            &id,
+            "inbox",
+            "inbox_queued",
+            &json!({
+                "text": "second-by-order",
+                "from": "worker",
+                "from_name": "Worker",
+                "depth": 2,
+                "origin": {"channel": "cli"},
+                "order_seq": 20,
+            }),
+            |_| {},
+        )
+        .unwrap();
+        let q2 = crate::history::publish(
+            &state,
+            &id,
+            "inbox",
+            "inbox_queued",
+            &json!({"text": "first-by-order", "order_seq": 10}),
+            |_| {},
+        )
+        .unwrap();
+        crate::history::publish(
+            &state,
+            &id,
+            "inbox",
+            "inbox_queued",
+            &json!({"text": "retained", "paused": true}),
+            |_| {},
+        )
+        .unwrap();
+        crate::history::publish(
+            &state,
+            &id,
+            "inbox",
+            "inbox_steered",
+            &json!({"text": "stale-steer"}),
+            |_| {},
+        )
+        .unwrap();
+        let redir = crate::history::publish(
+            &state,
+            &id,
+            "inbox",
+            "inbox_redirected",
+            &json!({"text": "latest-redirect", "from": "parent", "depth": 1}),
+            |_| {},
+        )
+        .unwrap();
+        crate::history::publish(
+            &state,
+            &id,
+            "inbox",
+            "inbox_pause",
+            &json!({"paused": true}),
+            |_| {},
+        )
+        .unwrap();
+
+        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let loaded = slot(&registry, &state, &id).unwrap();
+        let guard = loaded.entry.lock().unwrap();
+        assert!(guard.queue_paused);
+        let queued: Vec<_> = guard.queue.iter().collect();
+        assert_eq!(queued.len(), 2);
+        assert_eq!(queued[0].seq, q2.seq);
+        assert_eq!(queued[0].text, "first-by-order");
+        assert_eq!(queued[1].seq, q1.seq);
+        assert_eq!(queued[1].text, "second-by-order");
+        assert_eq!(queued[1].from.as_deref(), Some("worker"));
+        assert_eq!(queued[1].from_name.as_deref(), Some("Worker"));
+        assert_eq!(queued[1].depth, 2);
+        assert_eq!(queued[1].origin, Some(json!({"channel": "cli"})));
+        assert_eq!(queued[1].how, "queue");
+        let redirect = guard.redirect.as_ref().expect("restored redirect");
+        assert_eq!(redirect.seq, redir.seq);
+        assert_eq!(redirect.text, "latest-redirect");
+        assert_eq!(redirect.from.as_deref(), Some("parent"));
+        assert_eq!(redirect.depth, 1);
+        assert_eq!(redirect.how, "redirect");
+    }
+
+    #[test]
+    fn quota_park_bypasses_queue_pause_and_scheduler_deletes_permanent_every() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+        let ws = root.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let h = crate::history::History::create(
+            &ws,
+            &state,
+            &crate::config::SessionConfig {
+                config_path: Some(root.path().join("missing.toml")),
+                ..Default::default()
+            },
+            &json!({}),
+            None,
+        )
+        .unwrap();
+        let id = h.session.clone();
+        drop(h);
+
+        let svc = Service {
+            state: state.clone(),
+            settings: Arc::new(Settings::default()),
+            registry: Arc::new(Mutex::new(HashMap::new())),
+            watchers: Arc::new(Mutex::new(Vec::new())),
+            lifecycle: Arc::new(Mutex::new(())),
+            stopping: Arc::new(AtomicBool::new(false)),
+            spawned: Arc::new(Mutex::new(Vec::new())),
+            bridges: Arc::new(Mutex::new(Vec::new())),
+            config: None,
+            jobs: Arc::new(Mutex::new(JobsState::default())),
+            btw_cancels: Arc::new(Mutex::new(HashMap::new())),
+            acp_sessions: Arc::new(Mutex::new(HashMap::new())),
+            pty: Arc::new(crate::pty::PtyManager::new()),
+            started: Instant::now(),
+            started_at: 0,
+            listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
+            scheduler_wake: Arc::new((Mutex::new(false), Condvar::new())),
+            turn_notify: watch::channel(0).0,
+            question_notify: watch::channel(0).0,
+            group_notify: watch::channel(0).0,
+        };
+
+        let s = slot(&svc.registry, &svc.state, &id).unwrap();
+        s.entry.lock().unwrap().queue_paused = true;
+
+        let due = crate::history::insert_schedule(
+            &state,
+            &id,
+            "resume",
+            crate::schedule::ScheduleKind::At,
+            "1",
+            1,
+            Some(crate::history::QUOTA_PARK_CREATOR),
+            1,
+        )
+        .unwrap();
+        let res = post_queue(
+            &svc,
+            &id,
+            &AgentSend {
+                text: "resume",
+                how: "queue",
+                from: "schedule:park",
+                from_name: None,
+                sender_depth: 0,
+                sender_turn: "",
+                callback: true,
+                retain_when_idle: false,
+                notify: Some(false),
+                question_id: None,
+                origin: None,
+                claim_due_schedule: Some(&due),
+            },
+        );
+        // Missing config error proves quota_park bypassed queue_paused instead of queuing.
+        assert!(res.is_err());
+        assert!(s.entry.lock().unwrap().queue.is_empty());
+
+        let normal = post_queue(
+            &svc,
+            &id,
+            &AgentSend {
+                text: "normal",
+                how: "queue",
+                from: "child",
+                from_name: None,
+                sender_depth: 0,
+                sender_turn: "t0",
+                callback: false,
+                retain_when_idle: false,
+                notify: Some(false),
+                question_id: None,
+                origin: None,
+                claim_due_schedule: None,
+            },
+        )
+        .unwrap();
+        assert!(normal.seq > 0);
+        assert_eq!(s.entry.lock().unwrap().queue.len(), 1);
+
+        let recurring = crate::history::insert_schedule(
+            &state,
+            "missing-session",
+            "ping",
+            crate::schedule::ScheduleKind::Every,
+            "60s",
+            1,
+            None,
+            1,
+        )
+        .unwrap();
+        let handle = start_scheduler(svc.clone());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if crate::history::due_schedules(&state, 10)
+                .unwrap()
+                .iter()
+                .all(|j| j.id != recurring.id)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        svc.stopping.store(true, Ordering::Release);
+        {
+            let (lock, cvar) = &*svc.scheduler_wake;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        handle.join().unwrap();
+        assert!(
+            crate::history::due_schedules(&state, 10)
+                .unwrap()
+                .iter()
+                .all(|j| j.id != recurring.id)
+        );
     }
 }

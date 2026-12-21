@@ -877,10 +877,12 @@ pub(crate) fn queue_paused(state: &Path, session: &str) -> Result<bool> {
         .unwrap_or(false))
 }
 
-/// Undelivered and undismissed messages in the latest queue order.
-pub fn pending_inbox(state: &Path, session: &str) -> Result<Vec<InboxEntry>> {
+fn pending_inbox_events(
+    state: &Path,
+    session: &str,
+) -> Result<(Vec<Event>, std::collections::HashMap<i64, i64>)> {
     if !state.join("history.db").exists() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), std::collections::HashMap::new()));
     }
     let db = connect(&state.canonicalize()?)?;
     let events = query_events(
@@ -907,6 +909,12 @@ pub fn pending_inbox(state: &Path, session: &str) -> Result<Vec<InboxEntry>> {
         .optional()?;
     let ranks: std::collections::HashMap<i64, i64> =
         serde_json::from_str(order.as_deref().unwrap_or("{}"))?;
+    Ok((events, ranks))
+}
+
+/// Undelivered and undismissed messages in the latest queue order.
+pub fn pending_inbox(state: &Path, session: &str) -> Result<Vec<InboxEntry>> {
+    let (events, ranks) = pending_inbox_events(state, session)?;
     let mut pending = events
         .into_iter()
         .map(|event| {
@@ -940,6 +948,58 @@ pub fn pending_inbox(state: &Path, session: &str) -> Result<Vec<InboxEntry>> {
         .collect::<Vec<_>>();
     pending.sort_by_key(|m| (m.order_seq, m.seq));
     Ok(pending)
+}
+
+/// Non-retained queued and redirected inbox messages in queue order, used to
+/// repopulate daemon memory after a restart.
+pub(crate) fn pending_inbox_messages(
+    state: &Path,
+    session: &str,
+) -> Result<Vec<crate::agent::InboxMessage>> {
+    let (events, ranks) = pending_inbox_events(state, session)?;
+    let mut items = events
+        .into_iter()
+        .filter(|event| !event.payload["paused"].as_bool().unwrap_or(false))
+        .filter_map(|event| {
+            let how = match event.kind.as_str() {
+                "inbox_queued" => "queue",
+                "inbox_redirected" => "redirect",
+                _ => return None,
+            }
+            .to_owned();
+            let order_seq = ranks
+                .get(&event.seq)
+                .copied()
+                .or_else(|| event.payload["order_seq"].as_i64())
+                .unwrap_or(event.seq);
+            let msg = crate::agent::InboxMessage {
+                seq: event.seq,
+                text: event.payload["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                images: serde_json::from_value(event.payload["images"].clone()).unwrap_or_default(),
+                origin: event
+                    .payload
+                    .get("origin")
+                    .cloned()
+                    .filter(|v| !v.is_null()),
+                from: event.payload["from"].as_str().map(str::to_owned),
+                from_name: event.payload["from_name"].as_str().map(str::to_owned),
+                depth: event.payload["depth"]
+                    .as_u64()
+                    .and_then(|d| u32::try_from(d).ok())
+                    .unwrap_or(0),
+                how,
+                todo: None,
+                mode: None,
+                sandbox: None,
+            };
+            Some((order_seq, msg))
+        })
+        .collect::<Vec<_>>();
+    items.sort_by_key(|(order_seq, msg)| (*order_seq, msg.seq));
+    Ok(items.into_iter().map(|(_, msg)| msg).collect())
 }
 
 /// The image of the given hash that an event of the session refers to: a
@@ -3383,6 +3443,33 @@ pub fn recover(state: &Path) -> Result<Vec<String>> {
                         OR MAX(CASE WHEN e.kind = 'process_started' THEN e.seq END)
                            > MAX(CASE WHEN e.kind = 'process_exited' THEN e.seq END)
                     )
+             ) OR EXISTS (
+                 SELECT 1
+                 FROM events e
+                 WHERE e.session_id = s.id
+                   AND e.kind IN ('decision_opened', 'decision_resolved')
+                   AND json_type(e.payload, '$.decision_id') = 'text'
+                   AND json_extract(e.payload, '$.decision_id') != ''
+                 GROUP BY json_extract(e.payload, '$.decision_id')
+                 HAVING MAX(CASE WHEN e.kind = 'decision_opened' THEN e.seq END) IS NOT NULL
+                    AND (
+                        MAX(CASE WHEN e.kind = 'decision_resolved' THEN e.seq END) IS NULL
+                        OR MAX(CASE WHEN e.kind = 'decision_opened' THEN e.seq END)
+                           > MAX(CASE WHEN e.kind = 'decision_resolved' THEN e.seq END)
+                    )
+             ) OR EXISTS (
+                 SELECT 1
+                 FROM events e
+                 WHERE e.session_id = s.id
+                   AND e.kind IN ('turn_started', 'turn_finished', 'turn_failed', 'turn_cancelled')
+                   AND e.turn_id != ''
+                 GROUP BY e.turn_id
+                 HAVING MAX(CASE WHEN e.kind = 'turn_started' THEN e.seq END) IS NOT NULL
+                    AND (
+                        MAX(CASE WHEN e.kind IN ('turn_finished', 'turn_failed', 'turn_cancelled') THEN e.seq END) IS NULL
+                        OR MAX(CASE WHEN e.kind = 'turn_started' THEN e.seq END)
+                           > MAX(CASE WHEN e.kind IN ('turn_finished', 'turn_failed', 'turn_cancelled') THEN e.seq END)
+                    )
              )
              ORDER BY s.rowid",
         )?;
@@ -3398,17 +3485,19 @@ pub fn recover(state: &Path) -> Result<Vec<String>> {
         let events = query_events(
             &db,
             "SELECT rowid,seq,turn_id,kind,payload,at FROM events \
-             WHERE session_id=?1 AND kind IN ('execution_started','execution_finished','process_started','process_exited') \
+             WHERE session_id=?1 AND kind IN ('execution_started','execution_finished','process_started','process_exited','decision_opened','decision_resolved','turn_started','turn_finished','turn_failed','turn_cancelled') \
              ORDER BY seq",
             [&id],
         )?;
         let execs = unfinished_executions(&events);
         let procs = unfinished_processes(&events);
-        if execs.is_empty() && procs.is_empty() {
+        let decisions = unfinished_decisions(&events);
+        let turns = unfinished_turns(&events);
+        if execs.is_empty() && procs.is_empty() && decisions.is_empty() && turns.is_empty() {
             continue;
         }
         locks.push(lock);
-        pending.push((id, execs, procs));
+        pending.push((id, execs, procs, decisions, turns));
     }
     if pending.is_empty() {
         return Ok(Vec::new());
@@ -3416,7 +3505,7 @@ pub fn recover(state: &Path) -> Result<Vec<String>> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let ts = now();
     let mut marked = Vec::with_capacity(pending.len());
-    for (id, execs, procs) in pending {
+    for (id, execs, procs, decisions, turns) in pending {
         let mut seq: i64 = tx.query_row(
             "SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id=?1",
             [&id],
@@ -3441,6 +3530,20 @@ pub fn recover(state: &Path) -> Result<Vec<String>> {
             tx.execute(
                 "INSERT INTO events(session_id,seq,turn_id,kind,payload,at) VALUES (?1,?2,?3,?4,?5,?6)",
                 params![id, seq, turn, "process_exited", payload.to_string(), ts],
+            )?;
+        }
+        for (turn, payload) in decisions {
+            seq += 1;
+            tx.execute(
+                "INSERT INTO events(session_id,seq,turn_id,kind,payload,at) VALUES (?1,?2,?3,?4,?5,?6)",
+                params![id, seq, turn, "decision_resolved", payload.to_string(), ts],
+            )?;
+        }
+        for (turn, payload) in turns {
+            seq += 1;
+            tx.execute(
+                "INSERT INTO events(session_id,seq,turn_id,kind,payload,at) VALUES (?1,?2,?3,?4,?5,?6)",
+                params![id, seq, turn, "turn_failed", payload.to_string(), ts],
             )?;
         }
         marked.push(id);
@@ -4302,6 +4405,68 @@ pub(crate) fn unfinished_processes(events: &[Event]) -> Vec<(String, Value)> {
                     "ended_at": ended_at,
                     "unknown": true,
                 }),
+            )
+        })
+        .collect()
+}
+
+/// The `decision_resolved` records, as (turn, payload), for decisions whose
+/// `decision_opened` never saw a `decision_resolved`.
+fn unfinished_decisions(events: &[Event]) -> Vec<(String, Value)> {
+    let mut pending: Vec<&Event> = Vec::new();
+    for event in events {
+        match event.kind.as_str() {
+            "decision_opened"
+                if event.payload["decision_id"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty()) =>
+            {
+                pending.push(event);
+            }
+            "decision_resolved" => {
+                if let Some(id) = event.payload["decision_id"].as_str() {
+                    pending.retain(|opened| opened.payload["decision_id"] != id);
+                }
+            }
+            _ => {}
+        }
+    }
+    pending
+        .into_iter()
+        .map(|opened| {
+            (
+                opened.turn.clone(),
+                json!({
+                    "decision_id": opened.payload["decision_id"],
+                    "accepted": false,
+                    "reason": "interrupted by daemon restart",
+                }),
+            )
+        })
+        .collect()
+}
+
+/// The `turn_failed` records, as (turn, payload), for turns whose
+/// `turn_started` never saw a terminal turn event.
+fn unfinished_turns(events: &[Event]) -> Vec<(String, Value)> {
+    let mut pending: Vec<&Event> = Vec::new();
+    for event in events {
+        match event.kind.as_str() {
+            "turn_started" if !event.turn.is_empty() => {
+                pending.push(event);
+            }
+            "turn_finished" | "turn_failed" | "turn_cancelled" => {
+                pending.retain(|started| started.turn != event.turn);
+            }
+            _ => {}
+        }
+    }
+    pending
+        .into_iter()
+        .map(|started| {
+            (
+                started.turn.clone(),
+                json!({"reason": "interrupted by daemon restart"}),
             )
         })
         .collect()
@@ -5852,6 +6017,50 @@ mod tests {
         assert_eq!(events[0].payload["call_id"], "c2");
         assert_eq!(events[0].payload["unknown"], true);
         assert_eq!(events[0].payload["output"], UNKNOWN);
+        assert!(recover(&state).unwrap().is_empty());
+    }
+
+    #[test]
+    fn recover_closes_unpaired_decisions_and_turns() {
+        let mut fx = fixture();
+        let id = fx.history.session.clone();
+        let h = &mut fx.history;
+        h.event_in("t1", "turn_started", &json!({})).unwrap();
+        h.event_in("t1", "turn_finished", &json!({})).unwrap();
+        h.event_in(
+            "t1",
+            "decision_opened",
+            &json!({"decision_id": "d1", "summary": "done"}),
+        )
+        .unwrap();
+        h.event_in(
+            "t1",
+            "decision_resolved",
+            &json!({"decision_id": "d1", "accepted": true}),
+        )
+        .unwrap();
+        h.event_in("t2", "turn_started", &json!({})).unwrap();
+        h.event_in(
+            "t2",
+            "decision_opened",
+            &json!({"decision_id": "d2", "summary": "pending"}),
+        )
+        .unwrap();
+        let before = h.written_seq();
+        let state = fx.state.clone();
+        drop(fx.history);
+
+        assert_eq!(recover(&state).unwrap(), std::slice::from_ref(&id));
+        let events = read(&state, &id, before).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].kind, "decision_resolved");
+        assert_eq!(events[0].turn, "t2");
+        assert_eq!(events[0].payload["decision_id"], "d2");
+        assert_eq!(events[0].payload["accepted"], false);
+        assert_eq!(events[0].payload["reason"], "interrupted by daemon restart");
+        assert_eq!(events[1].kind, "turn_failed");
+        assert_eq!(events[1].turn, "t2");
+        assert_eq!(events[1].payload["reason"], "interrupted by daemon restart");
         assert!(recover(&state).unwrap().is_empty());
     }
 

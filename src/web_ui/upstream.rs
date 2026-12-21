@@ -4,12 +4,14 @@
 
 use crate::rpc::client::{REMOTE_PROXY_COMMAND, RpcClient, RpcTarget};
 use serde::{Serialize, de::DeserializeOwned};
-use std::process::Stdio;
+use std::{process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     process::{Child, Command},
     sync::Mutex,
 };
+
+const MEDIA_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct RawUpstream {
     pub reader: Box<dyn AsyncRead + Unpin + Send>,
@@ -72,11 +74,22 @@ impl Upstream {
             }
             RpcTarget::Remote { host } => {
                 let mut cmd = Command::new("ssh");
-                cmd.args(["-T", "--", host, REMOTE_PROXY_COMMAND])
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .kill_on_drop(true);
+                cmd.args([
+                    "-T",
+                    "-o",
+                    "ConnectTimeout=15",
+                    "-o",
+                    "ServerAliveInterval=15",
+                    "-o",
+                    "ServerAliveCountMax=3",
+                    "--",
+                    host,
+                    REMOTE_PROXY_COMMAND,
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
                 let mut child = cmd
                     .spawn()
                     .map_err(|err| format!("failed to spawn ssh proxy to {host}: {err}"))?;
@@ -118,9 +131,14 @@ impl Upstream {
                 *guard = Some(client);
             }
             let client = guard.as_ref().expect("connected media client");
-            match client.request(method, params.clone()).await {
-                Ok(val) => return Ok(val),
-                Err(err) => {
+            match tokio::time::timeout(
+                MEDIA_REQUEST_TIMEOUT,
+                client.request(method, params.clone()),
+            )
+            .await
+            {
+                Ok(Ok(val)) => return Ok(val),
+                Ok(Err(err)) => {
                     let msg = err.to_string();
                     let transport_lost = matches!(
                         err,
@@ -132,6 +150,13 @@ impl Upstream {
                         continue;
                     }
                     return Err(msg);
+                }
+                Err(_) => {
+                    *guard = None;
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err(format!("media RPC request timed out: {method}"));
                 }
             }
         }

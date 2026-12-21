@@ -62,6 +62,7 @@ struct ConnectionState {
     initialized: AtomicBool,
     build_match: AtomicBool,
     client: std::sync::Mutex<Option<ClientInfo>>,
+    lagged: tokio::sync::Notify,
 }
 
 /// Build the `RpcModule` with Stage 1 methods and subscriptions.
@@ -324,7 +325,8 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
             "session/subscribe",
             "session/notification",
             "session/unsubscribe",
-            |params, pending, svc, _| async move {
+            |params, pending, svc, ext| async move {
+                let conn = ext.get::<Arc<ConnectionState>>().cloned();
                 let params: SessionSubscribeParams = match params.parse() {
                     Ok(params) => params,
                     Err(err) => {
@@ -356,7 +358,7 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                     }
                 })
                 .await;
-                accept_session_subscription(pending, setup).await;
+                accept_session_subscription(pending, setup, conn).await;
             },
         )
         .expect("register session/subscribe");
@@ -498,7 +500,8 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
             "agent/events",
             "agent/events/notification",
             "agent/events/unwatch",
-            |params, pending, svc, _| async move {
+            |params, pending, svc, ext| async move {
+                let conn = ext.get::<Arc<ConnectionState>>().cloned();
                 let params: PeerEventsParams = match params.parse() {
                     Ok(params) => params,
                     Err(err) => {
@@ -526,7 +529,7 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                     }
                 })
                 .await;
-                accept_session_subscription(pending, setup).await;
+                accept_session_subscription(pending, setup, conn).await;
             },
         )
         .expect("register agent/events");
@@ -536,7 +539,8 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
             "session/events",
             "session/events/notification",
             "session/events/unwatch",
-            |params, pending, svc, _| async move {
+            |params, pending, svc, ext| async move {
+                let conn = ext.get::<Arc<ConnectionState>>().cloned();
                 let params: PeerEventsParams = match params.parse() {
                     Ok(params) => params,
                     Err(err) => {
@@ -565,7 +569,7 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                     }
                 })
                 .await;
-                accept_session_subscription(pending, setup).await;
+                accept_session_subscription(pending, setup, conn).await;
             },
         )
         .expect("register session/events");
@@ -960,7 +964,8 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
             "events/watch",
             "events/notification",
             "events/unwatch",
-            |params, pending, svc, _| async move {
+            |params, pending, svc, ext| async move {
+                let conn = ext.get::<Arc<ConnectionState>>().cloned();
                 let params: EventsWatchParams = match parse_default(params) {
                     Ok(params) => params,
                     Err(err) => {
@@ -1054,7 +1059,12 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                                     break;
                                 }
                             }
-                            None => break,
+                            None => {
+                                if let Some(conn) = &conn {
+                                    conn.lagged.notify_one();
+                                }
+                                break;
+                            }
                         }
                     }
                 }
@@ -1230,6 +1240,7 @@ async fn accept_session_subscription(
         std::result::Result<SubscribeSetup, ErrorObjectOwned>,
         tokio::task::JoinError,
     >,
+    conn: Option<Arc<ConnectionState>>,
 ) {
     let (subscription, mut rx, events, progress, busy, turn_id, model, effort) = match setup {
         Ok(Ok(data)) => data,
@@ -1293,7 +1304,12 @@ async fn accept_session_subscription(
                         break;
                     }
                 }
-                None => break,
+                None => {
+                    if let Some(conn) = &conn {
+                        conn.lagged.notify_one();
+                    }
+                    break;
+                }
             }
         }
     }
@@ -1538,7 +1554,11 @@ where
 
     loop {
         buf.clear();
-        match lines.read_line(&mut buf).await {
+        let read = tokio::select! {
+            _ = conn_state.lagged.notified() => break,
+            res = lines.read_line(&mut buf) => res,
+        };
+        match read {
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }

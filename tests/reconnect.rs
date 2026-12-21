@@ -1487,7 +1487,7 @@ fn restart_marks_execution_unknown() -> Result<()> {
     );
     let text = std::str::from_utf8(&output.stdout)?;
     let seqs = event_seqs(text.lines())?;
-    assert_eq!(seqs, (1..=6).collect::<Vec<_>>());
+    assert_eq!(seqs, (1..=7).collect::<Vec<_>>());
     let events: Vec<Value> = text
         .lines()
         .map(serde_json::from_str)

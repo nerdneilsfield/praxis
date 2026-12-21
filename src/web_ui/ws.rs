@@ -134,8 +134,9 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                         tracing::debug!("closing idle web ws after heartbeat timeout");
                         break;
                     }
-                    if out_tx_in.try_send(Message::Ping(Vec::new().into())).is_err() {
-                        break;
+                    match out_tx_in.try_send(Message::Ping(Vec::new().into())) {
+                        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
                     }
                 }
                 maybe_msg = ws_rx.next() => {
