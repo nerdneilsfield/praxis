@@ -12,11 +12,13 @@ import {
   Command,
   Copy,
   Eye,
+  Filter,
   GitFork,
   KeyRound,
   Loader2,
   MessageSquareText,
   Palette,
+  Pin,
   Power,
   RefreshCw,
   RotateCcw,
@@ -25,6 +27,7 @@ import {
   Settings,
   Sparkles,
   Terminal as TerminalIcon,
+  Trash2,
   Wrench,
   X,
 } from "lucide-react";
@@ -40,9 +43,14 @@ import {
   DETAIL_PRESET_META,
   DETAIL_PRESET_ORDER,
   JAPANESE_PALETTES,
+  parseTabKey,
+  sessionTabKey,
+  terminalTabKey,
   useAppStore,
   type StatusModalTab,
+  type TabKey,
 } from "../../stores/app";
+import { collectBusyOrWaitingSessionIds, workspaceDotColor } from "../../components/TabBar";
 import { SLASH_COMMANDS } from "../chat/slashCommands";
 import { copyText } from "@/utils/clipboard";
 
@@ -259,11 +267,20 @@ export const Modals: React.FC<{
   const statusTab = useAppStore((s) => s.statusModalTab);
   const setStatusTab = useAppStore((s) => s.setStatusModalTab);
   const activeSessionId = useAppStore((s) => s.activeSessionId);
+  const activeTerminalTabId = useAppStore((s) => s.activeTerminalTabId);
+  const openTabs = useAppStore((s) => s.openTabs);
+  const openTerminalTabs = useAppStore((s) => s.openTerminalTabs);
+  const tabMru = useAppStore((s) => s.tabMru);
+  const pinnedTabs = useAppStore((s) => s.pinnedTabs);
+  const workspaceScopedTabs = useAppStore((s) => s.workspaceScopedTabs);
   const selectedWorkspace = useAppStore((s) => s.selectedWorkspace);
   const defaultWorkspace = useAppStore((s) => s.defaultWorkspace);
   const allowDaemonStop = useAppStore((s) => s.allowDaemonStop);
   const selectSession = useAppStore((s) => s.selectSession);
+  const selectTerminalTab = useAppStore((s) => s.selectTerminalTab);
   const closeTab = useAppStore((s) => s.closeTab);
+  const setWorkspaceScopedTabs = useAppStore((s) => s.setWorkspaceScopedTabs);
+  const closeIdleSessionTabs = useAppStore((s) => s.closeIdleSessionTabs);
   const setPalette = useAppStore((s) => s.setPalette);
   const setDetailPreset = useAppStore((s) => s.setDetailPreset);
   const openRightTab = useAppStore((s) => s.openRightTab);
@@ -465,9 +482,45 @@ export const Modals: React.FC<{
       "sessions",
       "with-archived",
     ]);
-    const activeSessionSummary = activeSessionId
-      ? cachedWithArchived?.sessions?.find((s) => s.session_id === activeSessionId)
-      : undefined;
+    const sessionMap = new Map(
+      (cachedWithArchived?.sessions ?? sessions).map((s) => [s.session_id, s]),
+    );
+    for (const s of sessions) {
+      sessionMap.set(s.session_id, s);
+    }
+    const terminalMap = new Map(openTerminalTabs.map((t) => [t.id, t]));
+    const openSessionSet = new Set(openTabs);
+    const openTerminalSet = new Set(openTerminalTabs.map((t) => t.id));
+    const pinnedSet = new Set(pinnedTabs);
+    const mruOrderedKeys: TabKey[] = [];
+    const seenMru = new Set<string>();
+    for (const key of tabMru) {
+      const parsed = parseTabKey(key);
+      if (!parsed || seenMru.has(key)) continue;
+      if (
+        (parsed.kind === "session" && openSessionSet.has(parsed.id)) ||
+        (parsed.kind === "terminal" && openTerminalSet.has(parsed.id))
+      ) {
+        seenMru.add(key);
+        mruOrderedKeys.push(key as TabKey);
+      }
+    }
+    for (const sid of openTabs) {
+      const key = sessionTabKey(sid);
+      if (!seenMru.has(key)) {
+        seenMru.add(key);
+        mruOrderedKeys.push(key);
+      }
+    }
+    for (const term of openTerminalTabs) {
+      const key = terminalTabKey(term.id);
+      if (!seenMru.has(key)) {
+        seenMru.add(key);
+        mruOrderedKeys.push(key);
+      }
+    }
+
+    const activeSessionSummary = activeSessionId ? sessionMap.get(activeSessionId) : undefined;
     const isActiveArchived = activeSessionSummary?.archived_at != null;
     return (
       <div
@@ -513,6 +566,123 @@ export const Modals: React.FC<{
             </div>
             <Cmdk.List className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-2">
               <Cmdk.Empty>没有匹配项，试试输入 /help 或会话名</Cmdk.Empty>
+
+              {mruOrderedKeys.length > 0 && (
+                <Cmdk.Group heading="已打开标签 (MRU)">
+                  {mruOrderedKeys.map((key) => {
+                    const parsed = parseTabKey(key);
+                    if (!parsed) return null;
+                    const pinned = pinnedSet.has(key);
+                    if (parsed.kind === "terminal") {
+                      const term = terminalMap.get(parsed.id);
+                      if (!term) return null;
+                      const isActive = activeTerminalTabId === term.id;
+                      const wsShort = term.workspace.replace(/\/+$/, "").split("/").pop() || term.workspace;
+                      return (
+                        <Cmdk.Item
+                          key={key}
+                          value={`mru tab terminal ${term.title} ${term.workspace} ${term.id}`}
+                          onSelect={() => {
+                            selectTerminalTab(term.id);
+                            close();
+                          }}
+                        >
+                          <span className="inline-flex min-w-0 flex-1 items-center gap-2">
+                            <span
+                              className="h-2 w-2 shrink-0 rounded-full"
+                              style={{ background: workspaceDotColor(term.workspace) }}
+                            />
+                            <TerminalIcon size={12} className="shrink-0" style={{ color: "var(--accent)" }} />
+                            {pinned && <Pin size={10} className="shrink-0" style={{ color: "var(--signal)" }} />}
+                            <span className="mono truncate font-medium">{term.title}</span>
+                          </span>
+                          <span className="mono shrink-0 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                            {isActive ? "当前 · " : ""}终端 · {wsShort}
+                          </span>
+                        </Cmdk.Item>
+                      );
+                    }
+                    const s = sessionMap.get(parsed.id);
+                    const isActive = activeTerminalTabId === null && activeSessionId === parsed.id;
+                    const title = s?.name || s?.title || parsed.id.slice(0, 8);
+                    const ws = s?.workspace || "";
+                    const wsShort = ws ? ws.replace(/\/+$/, "").split("/").pop() || ws : "";
+                    return (
+                      <Cmdk.Item
+                        key={key}
+                        value={`mru tab session ${s?.name ?? ""} ${s?.title ?? ""} ${ws} ${parsed.id}`}
+                        onSelect={() => {
+                          selectSession(parsed.id);
+                          close();
+                        }}
+                      >
+                        <span className="inline-flex min-w-0 flex-1 items-center gap-2">
+                          <span
+                            className="h-2 w-2 shrink-0 rounded-full"
+                            style={{ background: workspaceDotColor(ws) }}
+                          />
+                          {pinned && <Pin size={10} className="shrink-0" style={{ color: "var(--signal)" }} />}
+                          <span className="truncate font-medium">{title}</span>
+                        </span>
+                        <span className="mono shrink-0 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                          {isActive ? "当前 · " : ""}
+                          {s?.backend === "acp" ? s.backend_profile || "acp" : "会话"}
+                          {wsShort ? ` · ${wsShort}` : ""}
+                        </span>
+                      </Cmdk.Item>
+                    );
+                  })}
+                </Cmdk.Group>
+              )}
+
+              <Cmdk.Group heading="标签管理">
+                <Cmdk.Item
+                  value="close idle tabs 清理空闲标签 批量关闭空闲会话"
+                  onSelect={() => {
+                    const st = useAppStore.getState();
+                    const liveMetaEncoded: Record<string, string> = {};
+                    for (const sid of st.openTabs) {
+                      const ls = st.sessions[sid];
+                      if (ls) liveMetaEncoded[sid] = `${ls.busy ? 1 : 0}|${ls.blocked ? 1 : 0}|${ls.model ?? ""}`;
+                    }
+                    const busyOrWaiting = collectBusyOrWaitingSessionIds(
+                      sessionMap,
+                      liveMetaEncoded,
+                      st.decisions,
+                    );
+                    const before = st.openTabs.length;
+                    closeIdleSessionTabs(busyOrWaiting, true);
+                    const closed = before - useAppStore.getState().openTabs.length;
+                    pushToast("info", closed > 0 ? `已清理 ${closed} 个空闲标签` : "没有可清理的空闲标签");
+                    close();
+                  }}
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Trash2 size={12} style={{ color: "var(--signal)" }} />
+                    <span className="font-medium">清理空闲标签</span>
+                  </span>
+                  <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    保留已置顶、运行中、待审批与当前标签
+                  </span>
+                </Cmdk.Item>
+                <Cmdk.Item
+                  value="workspace scoped tabs 切换仅看当前工作区标签 filter tabs"
+                  onSelect={() => {
+                    const next = !workspaceScopedTabs;
+                    setWorkspaceScopedTabs(next);
+                    pushToast("info", next ? "顶栏已开启「仅当前工作区标签」" : "顶栏已恢复显示全部工作区标签");
+                    close();
+                  }}
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Filter size={12} style={{ color: "var(--accent)" }} />
+                    <span className="font-medium">切换仅看当前工作区标签</span>
+                  </span>
+                  <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    {workspaceScopedTabs ? "当前：已开启" : "当前：已关闭"}
+                  </span>
+                </Cmdk.Item>
+              </Cmdk.Group>
 
               {activeSessionId && (
                 <Cmdk.Group heading="当前会话">

@@ -24,12 +24,10 @@ import {
   PanelLeft,
   PanelRight,
   PanelRightClose,
-  Plus,
   Search,
   Settings,
   SlidersHorizontal,
   Terminal,
-  X,
 } from "lucide-react";
 import { fetchAuthStatus, logout, type AuthStatus } from "./rpc/auth";
 import type { InboxEntry, SessionSummary } from "./rpc/types.generated";
@@ -47,6 +45,7 @@ import { DetailMenu } from "./components/DetailMenu";
 import { NotificationCenter } from "./components/NotificationCenter";
 import { ThemeMenu } from "./components/ThemeMenu";
 import { ResizeHandle } from "./components/ResizeHandle";
+import { TabBar, computeVisibleTabs } from "./components/TabBar";
 import { Sidebar } from "./features/sessions/Sidebar";
 import { Timeline } from "./features/chat/Timeline";
 import { Composer } from "./features/chat/Composer";
@@ -266,10 +265,8 @@ export const App: React.FC = () => {
   const selectedWorkspace = useAppStore((s) => s.selectedWorkspace);
   const defaultWorkspace = useAppStore((s) => s.defaultWorkspace);
   const storeRemoteHost = useAppStore((s) => s.remoteHost);
-  const openTabs = useAppStore((s) => s.openTabs);
   const activeSessionId = useAppStore((s) => s.activeSessionId);
   const selectSession = useAppStore((s) => s.selectSession);
-  const closeTab = useAppStore((s) => s.closeTab);
   const openTerminalTabs = useAppStore((s) => s.openTerminalTabs);
   const activeTerminalTabId = useAppStore((s) => s.activeTerminalTabId);
   const openTerminalTab = useAppStore((s) => s.openTerminalTab);
@@ -297,14 +294,9 @@ export const App: React.FC = () => {
   );
 
   const syncRef = useRef<SessionSyncManager | null>(null);
-  const activeTabRef = useRef<HTMLDivElement | null>(null);
   const btwSubsRef = useRef<Map<string, { sub: ActiveSubscription | null; gen: number }>>(
     new Map(),
   );
-
-  useEffect(() => {
-    activeTabRef.current?.scrollIntoView({ inline: "end", block: "nearest" });
-  }, [activeSessionId, activeTerminalTabId, openTabs.length, openTerminalTabs.length]);
 
   const checkAuth = useCallback(async () => {
     setAuthLoading(true);
@@ -388,6 +380,9 @@ export const App: React.FC = () => {
     return map;
   }, [sessionsData]);
 
+  const sessionsByIdRef = useRef(sessionsById);
+  sessionsByIdRef.current = sessionsById;
+
   // Auto-select most recent active session if none active
   useEffect(() => {
     if (activeSessionId || activeTerminalTabId !== null || !sessionsData?.sessions?.length) return;
@@ -445,7 +440,16 @@ export const App: React.FC = () => {
       } else if (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "g") {
         e.preventDefault();
         setViewMode(useAppStore.getState().viewMode === "board" ? "chat" : "board");
-      } else if (e.altKey && !e.ctrlKey && !e.metaKey && /^[1-9]$/.test(e.key)) {
+      } else if (
+        e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        (e.key === "/" || e.code === "Slash")
+      ) {
+        e.preventDefault();
+        useAppStore.getState().switchMruTab(1);
+      } else if (e.altKey && !e.ctrlKey && !e.metaKey && (/^[1-9]$/.test(e.key) || /^Digit[1-9]$/.test(e.code))) {
         const activeEl = document.activeElement as HTMLElement | null;
         const isEditable =
           activeEl &&
@@ -454,16 +458,26 @@ export const App: React.FC = () => {
             activeEl.isContentEditable ||
             Boolean(activeEl.closest(".cm-editor")));
         if (!isEditable) {
-          const idx = Number(e.key) - 1;
+          const digit = /^[1-9]$/.test(e.key) ? e.key : e.code.slice("Digit".length);
+          const idx = Number(digit) - 1;
           const st = useAppStore.getState();
-          if (idx < st.openTabs.length) {
+          const { visible } = computeVisibleTabs({
+            openTabs: st.openTabs,
+            openTerminalTabs: st.openTerminalTabs,
+            pinnedTabs: st.pinnedTabs,
+            activeSessionId: st.activeSessionId,
+            activeTerminalTabId: st.activeTerminalTabId,
+            workspaceScopedTabs: st.workspaceScopedTabs,
+            selectedWorkspace: st.selectedWorkspace,
+            sessionsById: sessionsByIdRef.current,
+          });
+          const target = visible[idx];
+          if (target) {
             e.preventDefault();
-            selectSession(st.openTabs[idx]);
-          } else {
-            const termTab = st.openTerminalTabs[idx - st.openTabs.length];
-            if (termTab) {
-              e.preventDefault();
-              st.selectTerminalTab(termTab.id);
+            if (target.kind === "session") {
+              st.selectSession(target.id);
+            } else {
+              st.selectTerminalTab(target.id);
             }
           }
         }
@@ -899,108 +913,12 @@ export const App: React.FC = () => {
             <PanelLeft size={15} />
           </button>
 
-          {/* Open session & standalone terminal tabs */}
-          <div className="praxis-no-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
-            {openTabs.map((tid) => {
-              const s = sessionsById.get(tid);
-              const active = tid === activeSessionId && !activeTerminalTabId;
-              return (
-                <div
-                  key={tid}
-                  ref={active ? activeTabRef : undefined}
-                  className={`group flex h-8 max-w-[132px] shrink-0 items-center gap-1 rounded-md border px-2 py-0.5 sm:h-auto sm:max-w-[196px] sm:py-1 ${active ? "praxis-tab-active" : ""}`}
-                  style={{
-                    background: active ? "var(--bg-surface)" : "transparent",
-                    borderColor: active ? "var(--border-default)" : "transparent",
-                  }}
-                >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      selectSession(tid);
-                      if (viewMode === "board" || viewMode === "forum") setViewMode("chat");
-                    }}
-                    className="flex min-w-0 items-center gap-1.5 truncate text-left"
-                  >
-                    <span className="truncate font-medium">
-                      {s?.name || s?.title || tid.slice(0, 8)}
-                    </span>
-                    {s?.backend === "acp" && (
-                      <span
-                        className="mono shrink-0 rounded px-1 text-[10px]"
-                        style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
-                      >
-                        {s.backend_profile || "acp"}
-                      </span>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      closeTab(tid);
-                    }}
-                    className="-mr-1 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded opacity-70 hover:bg-[var(--bg-hover)] hover:opacity-100 sm:mr-0 sm:h-5 sm:w-5 sm:opacity-60"
-                    aria-label="关闭标签页"
-                  >
-                    <X size={11} />
-                  </button>
-                </div>
-              );
-            })}
-
-            {openTerminalTabs.map((t) => {
-              const active = t.id === activeTerminalTabId;
-              return (
-                <div
-                  key={t.id}
-                  ref={active ? activeTabRef : undefined}
-                  className={`group flex h-8 max-w-[132px] shrink-0 items-center gap-1 rounded-md border px-2 py-0.5 sm:h-auto sm:max-w-[160px] sm:py-1 ${active ? "praxis-tab-active" : ""}`}
-                  style={{
-                    background: active ? "var(--bg-surface)" : "transparent",
-                    borderColor: active ? "var(--border-default)" : "transparent",
-                  }}
-                >
-                  <button
-                    type="button"
-                    onClick={() => selectTerminalTab(t.id)}
-                    className="flex min-w-0 items-center gap-1.5 truncate text-left"
-                    title={`${t.title} · ${t.workspace}`}
-                  >
-                    <Terminal
-                      size={12}
-                      className="shrink-0"
-                      style={{ color: active ? "var(--signal)" : "var(--accent)" }}
-                    />
-                    <span className="mono truncate font-medium">{t.title}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleCloseTerminalTab(t.id);
-                    }}
-                    className="-mr-1 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded opacity-70 hover:bg-[var(--bg-hover)] hover:opacity-100 sm:mr-0 sm:h-5 sm:w-5 sm:opacity-60"
-                    aria-label="关闭终端标签页"
-                  >
-                    <X size={11} />
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-
-          <button
-            type="button"
-            onClick={() => void createStandaloneTerminal()}
-            className="inline-flex h-8 shrink-0 items-center justify-center gap-0.5 rounded-md px-1.5 hover:bg-[var(--bg-hover)] sm:h-7"
-            style={{ color: "var(--accent)" }}
-            title="新建独立终端标签页"
-            aria-label="新建独立终端标签页"
-          >
-            <Terminal size={12} />
-            <Plus size={10} />
-          </button>
+          <TabBar
+            sessionsById={sessionsById}
+            decisions={decisions}
+            onCreateTerminal={() => void createStandaloneTerminal()}
+            onCloseTerminalTab={handleCloseTerminalTab}
+          />
         </div>
 
         {/* Center Segmented Workspace Stage Switcher (Chat | Files | Git | Board) */}

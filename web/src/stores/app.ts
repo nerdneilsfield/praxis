@@ -22,6 +22,29 @@ export type ViewMode = "chat" | "forum" | "files" | "git" | "board" | "terminal"
 export type RightDrawerTab = "overview" | "decisions" | "files" | "diff" | "jobs" | "web";
 export type ActiveModal = null | "palette" | "search" | "status" | "help" | "new-acp" | "outline";
 export type SidebarSessionFilter = "all" | "active" | "pinned" | "archived";
+export type TabKey = `session:${string}` | `terminal:${string}`;
+
+export function sessionTabKey(sessionId: string): TabKey {
+  return `session:${sessionId}`;
+}
+
+export function terminalTabKey(terminalId: string): TabKey {
+  return `terminal:${terminalId}`;
+}
+
+export function parseTabKey(
+  key: string,
+): { kind: "session"; id: string } | { kind: "terminal"; id: string } | null {
+  if (key.startsWith("session:")) {
+    const id = key.slice("session:".length);
+    return id ? { kind: "session", id } : null;
+  }
+  if (key.startsWith("terminal:")) {
+    const id = key.slice("terminal:".length);
+    return id ? { kind: "terminal", id } : null;
+  }
+  return null;
+}
 
 export interface StandaloneTerminalTab {
   id: string;
@@ -493,9 +516,65 @@ function saveDetailConfig(cfg: TimelineDetailConfig): void {
   }
 }
 
+const PINNED_TABS_KEY = "praxis-pinned-tabs";
+const WORKSPACE_SCOPED_TABS_KEY = "praxis-workspace-scoped-tabs";
+const TAB_MRU_KEY = "praxis-tab-mru";
+const MAX_TAB_MRU = 100;
+
+function isTabKeyString(value: string): value is TabKey {
+  return parseTabKey(value) !== null;
+}
+
+function loadSavedTabKeys(storageKey: string, maxItems?: number): string[] {
+  const arr = loadStringArray(storageKey).filter(isTabKeyString);
+  const deduped = Array.from(new Set(arr));
+  return maxItems ? deduped.slice(0, maxItems) : deduped;
+}
+
+function saveStringArrayPref(storageKey: string, values: string[], maxItems?: number): void {
+  try {
+    const slice = maxItems ? values.slice(0, maxItems) : values;
+    localStorage.setItem(storageKey, JSON.stringify(slice));
+  } catch {
+    // ignore
+  }
+}
+
+function moveTabMruFront(mru: string[], key: TabKey): string[] {
+  const next = [key, ...mru.filter((k) => k !== key)].slice(0, MAX_TAB_MRU);
+  saveStringArrayPref(TAB_MRU_KEY, next, MAX_TAB_MRU);
+  return next;
+}
+
+function removeTabKeys(list: string[], removeKeys: Set<string>, storageKey: string, maxItems?: number): string[] {
+  if (removeKeys.size === 0) return list;
+  const next = list.filter((k) => !removeKeys.has(k));
+  if (next.length !== list.length) {
+    saveStringArrayPref(storageKey, next, maxItems);
+  }
+  return next;
+}
+
+function replaceTabKey(list: string[], oldKey: TabKey, newKey: TabKey, storageKey: string, maxItems?: number): string[] {
+  if (!list.includes(oldKey)) return list;
+  const next = Array.from(new Set(list.map((k) => (k === oldKey ? newKey : k))));
+  saveStringArrayPref(storageKey, next, maxItems);
+  return next;
+}
+
+function loadInitialTabMru(openTabs: string[], openTerminalTabs: StandaloneTerminalTab[]): string[] {
+  const saved = loadSavedTabKeys(TAB_MRU_KEY, MAX_TAB_MRU);
+  if (saved.length > 0) return saved;
+  const seeded = [
+    ...openTabs.map(sessionTabKey),
+    ...openTerminalTabs.map((t) => terminalTabKey(t.id)),
+  ].slice(0, MAX_TAB_MRU);
+  return seeded;
+}
+
 function saveTabs(tabs: string[]): void {
   try {
-    localStorage.setItem("praxis-open-tabs", JSON.stringify(tabs.slice(0, 24)));
+    localStorage.setItem("praxis-open-tabs", JSON.stringify(tabs.slice(0, MAX_TAB_MRU)));
   } catch {
     // ignore
   }
@@ -526,7 +605,7 @@ function loadSavedTerminalTabs(): StandaloneTerminalTab[] {
 
 function saveTerminalTabs(tabs: StandaloneTerminalTab[]): void {
   try {
-    localStorage.setItem("praxis-open-terminal-tabs", JSON.stringify(tabs.slice(0, 24)));
+    localStorage.setItem("praxis-open-terminal-tabs", JSON.stringify(tabs.slice(0, MAX_TAB_MRU)));
   } catch {
     // ignore
   }
@@ -666,6 +745,9 @@ interface AppStore {
   activeSessionId: string | null;
   openTerminalTabs: StandaloneTerminalTab[];
   activeTerminalTabId: string | null;
+  pinnedTabs: string[];
+  workspaceScopedTabs: boolean;
+  tabMru: string[];
   lastGlobalCursor: number;
   pinnedSessions: string[];
   sessionTags: Record<string, string[]>;
@@ -730,6 +812,13 @@ interface AppStore {
   closeTerminalTab: (terminalId: string) => void;
   replaceTerminalTab: (oldId: string, nextTab: StandaloneTerminalTab) => boolean;
   pruneTerminalTabs: (liveIds: Set<string>, eligibleIds?: Set<string>) => void;
+  togglePinTab: (key: TabKey) => void;
+  setWorkspaceScopedTabs: (scoped: boolean) => void;
+  closeOtherTabs: (keepKey: TabKey) => { closedTerminalIds: string[] };
+  closeTabsToRight: (orderedKeys: TabKey[], pivotKey: TabKey) => { closedTerminalIds: string[] };
+  closeIdleSessionTabs: (busyOrWaitingIds: Set<string>, keepActive?: boolean) => void;
+  closeAllUnpinnedTabs: () => { closedTerminalIds: string[] };
+  switchMruTab: (step?: number) => void;
   setLastGlobalCursor: (cursor: number) => void;
 
   // Session state mutators
@@ -797,7 +886,104 @@ let nextToastId = 1;
 let nextOpenFileNonce = 1;
 let nextNotificationSeq = 1;
 
-export const useAppStore = create<AppStore>((set, get) => ({
+export const useAppStore = create<AppStore>((set, get) => {
+  const initialOpenTabs = loadSavedTabs();
+  const initialOpenTerminalTabs = loadSavedTerminalTabs();
+
+  const closeTabsMatching = (
+    shouldClose: (key: TabKey, s: AppStore) => boolean,
+    fallbackKeepKey?: TabKey,
+  ): { closedTerminalIds: string[] } => {
+    const s = get();
+    const closedKeys = new Set<string>();
+    const closedTerminalIds: string[] = [];
+
+    const openTabs = s.openTabs.filter((id) => {
+      const key = sessionTabKey(id);
+      if (shouldClose(key, s)) {
+        closedKeys.add(key);
+        return false;
+      }
+      return true;
+    });
+
+    const openTerminalTabs = s.openTerminalTabs.filter((t) => {
+      const key = terminalTabKey(t.id);
+      if (shouldClose(key, s)) {
+        closedKeys.add(key);
+        closedTerminalIds.push(t.id);
+        return false;
+      }
+      return true;
+    });
+
+    if (closedKeys.size === 0) {
+      return { closedTerminalIds: [] };
+    }
+
+    saveTabs(openTabs);
+    saveTerminalTabs(openTerminalTabs);
+    const tabMru = removeTabKeys(s.tabMru, closedKeys, TAB_MRU_KEY, MAX_TAB_MRU);
+
+    const openSessionSet = new Set(openTabs);
+    const openTermSet = new Set(openTerminalTabs.map((t) => t.id));
+    let activeSessionId = s.activeSessionId;
+    let activeTerminalTabId = s.activeTerminalTabId;
+
+    const activeTerminalClosed =
+      activeTerminalTabId !== null && !openTermSet.has(activeTerminalTabId);
+    const activeSessionClosed =
+      activeSessionId !== null && !openSessionSet.has(activeSessionId);
+
+    if (activeTerminalClosed) {
+      activeTerminalTabId = null;
+    }
+    if (activeSessionClosed) {
+      const nextSessionFromMru = tabMru
+        .map(parseTabKey)
+        .find((p): p is { kind: "session"; id: string } => p?.kind === "session" && openSessionSet.has(p.id));
+      activeSessionId = nextSessionFromMru?.id ?? openTabs[openTabs.length - 1] ?? null;
+    }
+
+    // If the currently visible tab was closed, focus the requested pivot/keep tab or top MRU open tab.
+    if (activeTerminalClosed || (s.activeTerminalTabId === null && activeSessionClosed)) {
+      const parsedFallback = fallbackKeepKey ? parseTabKey(fallbackKeepKey) : null;
+      if (parsedFallback?.kind === "terminal" && openTermSet.has(parsedFallback.id)) {
+        activeTerminalTabId = parsedFallback.id;
+      } else if (parsedFallback?.kind === "session" && openSessionSet.has(parsedFallback.id)) {
+        activeSessionId = parsedFallback.id;
+        activeTerminalTabId = null;
+      } else {
+        const topMru = tabMru
+          .map(parseTabKey)
+          .find(
+            (p) =>
+              (p?.kind === "session" && openSessionSet.has(p.id)) ||
+              (p?.kind === "terminal" && openTermSet.has(p.id)),
+          );
+        if (topMru?.kind === "terminal") {
+          activeTerminalTabId = topMru.id;
+        } else if (topMru?.kind === "session") {
+          activeSessionId = topMru.id;
+          activeTerminalTabId = null;
+        } else if (openTerminalTabs.length > 0 && !activeSessionId) {
+          activeTerminalTabId = openTerminalTabs[openTerminalTabs.length - 1].id;
+        }
+      }
+    }
+
+    set({
+      openTabs,
+      openTerminalTabs,
+      tabMru,
+      activeSessionId,
+      activeTerminalTabId,
+    });
+
+    return { closedTerminalIds };
+  };
+
+  return {
   theme: PALETTE_MODE_MAP[loadInitialPalette()],
   palette: loadInitialPalette(),
   density: loadInitialDensity(),
@@ -840,10 +1026,13 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   selectedWorkspace: null,
   sidebarFilter: loadInitialSidebarFilter(),
-  openTabs: loadSavedTabs(),
-  activeSessionId: loadSavedTabs()[0] ?? null,
-  openTerminalTabs: loadSavedTerminalTabs(),
+  openTabs: initialOpenTabs,
+  activeSessionId: initialOpenTabs[0] ?? null,
+  openTerminalTabs: initialOpenTerminalTabs,
   activeTerminalTabId: null,
+  pinnedTabs: loadSavedTabKeys(PINNED_TABS_KEY),
+  workspaceScopedTabs: loadBoolPref(WORKSPACE_SCOPED_TABS_KEY, false),
+  tabMru: loadInitialTabMru(initialOpenTabs, initialOpenTerminalTabs),
   lastGlobalCursor: 0,
   pinnedSessions: loadStringArray("praxis-pinned-sessions"),
   sessionTags: loadSessionTags(),
@@ -1166,11 +1355,13 @@ export const useAppStore = create<AppStore>((set, get) => ({
     set((s) => {
       const openTabs = s.openTabs.includes(sessionId) ? s.openTabs : [...s.openTabs, sessionId];
       saveTabs(openTabs);
+      const tabMru = moveTabMruFront(s.tabMru, sessionTabKey(sessionId));
       const sessions = s.sessions[sessionId]
         ? s.sessions
         : { ...s.sessions, [sessionId]: createEmptyLiveSession(sessionId) };
       return {
         openTabs,
+        tabMru,
         activeSessionId: sessionId,
         activeTerminalTabId: null,
         viewMode: "chat",
@@ -1182,11 +1373,18 @@ export const useAppStore = create<AppStore>((set, get) => ({
     set((s) => {
       const openTabs = s.openTabs.filter((id) => id !== sessionId);
       saveTabs(openTabs);
+      const removeSet = new Set([sessionTabKey(sessionId)]);
+      const tabMru = removeTabKeys(s.tabMru, removeSet, TAB_MRU_KEY, MAX_TAB_MRU);
+      const pinnedTabs = removeTabKeys(s.pinnedTabs, removeSet, PINNED_TABS_KEY);
       let activeSessionId = s.activeSessionId;
       if (activeSessionId === sessionId) {
-        activeSessionId = openTabs[openTabs.length - 1] ?? null;
+        const openSet = new Set(openTabs);
+        const nextMru = tabMru
+          .map(parseTabKey)
+          .find((p): p is { kind: "session"; id: string } => p?.kind === "session" && openSet.has(p.id));
+        activeSessionId = nextMru?.id ?? openTabs[openTabs.length - 1] ?? null;
       }
-      return { openTabs, activeSessionId };
+      return { openTabs, tabMru, pinnedTabs, activeSessionId };
     }),
 
   openTerminalTab: (tab) =>
@@ -1196,14 +1394,20 @@ export const useAppStore = create<AppStore>((set, get) => ({
         ? s.openTerminalTabs.map((t) => (t.id === tab.id ? { ...t, ...tab } : t))
         : [...s.openTerminalTabs, tab];
       saveTerminalTabs(openTerminalTabs);
+      const tabMru = moveTabMruFront(s.tabMru, terminalTabKey(tab.id));
       return {
         openTerminalTabs,
+        tabMru,
         activeTerminalTabId: tab.id,
         ...(isMobileViewport() ? { sidebarOpen: false } : {}),
       };
     }),
 
-  selectTerminalTab: (terminalId) => set({ activeTerminalTabId: terminalId }),
+  selectTerminalTab: (terminalId) =>
+    set((s) => ({
+      activeTerminalTabId: terminalId,
+      tabMru: moveTabMruFront(s.tabMru, terminalTabKey(terminalId)),
+    })),
 
   updateTerminalTabTitle: (terminalId, title) =>
     set((s) => {
@@ -1224,11 +1428,14 @@ export const useAppStore = create<AppStore>((set, get) => ({
     set((s) => {
       const openTerminalTabs = s.openTerminalTabs.filter((t) => t.id !== terminalId);
       saveTerminalTabs(openTerminalTabs);
+      const removeSet = new Set([terminalTabKey(terminalId)]);
+      const tabMru = removeTabKeys(s.tabMru, removeSet, TAB_MRU_KEY, MAX_TAB_MRU);
+      const pinnedTabs = removeTabKeys(s.pinnedTabs, removeSet, PINNED_TABS_KEY);
       let activeTerminalTabId = s.activeTerminalTabId;
       if (activeTerminalTabId === terminalId) {
         activeTerminalTabId = openTerminalTabs[openTerminalTabs.length - 1]?.id ?? null;
       }
-      return { openTerminalTabs, activeTerminalTabId };
+      return { openTerminalTabs, tabMru, pinnedTabs, activeTerminalTabId };
     }),
 
   replaceTerminalTab: (oldId, nextTab) => {
@@ -1241,8 +1448,14 @@ export const useAppStore = create<AppStore>((set, get) => ({
       const withoutDup = s.openTerminalTabs.filter((t) => t.id !== nextTab.id || t.id === oldId);
       const openTerminalTabs = withoutDup.map((t) => (t.id === oldId ? nextTab : t));
       saveTerminalTabs(openTerminalTabs);
+      const oldKey = terminalTabKey(oldId);
+      const newKey = terminalTabKey(nextTab.id);
+      const tabMru = replaceTabKey(s.tabMru, oldKey, newKey, TAB_MRU_KEY, MAX_TAB_MRU);
+      const pinnedTabs = replaceTabKey(s.pinnedTabs, oldKey, newKey, PINNED_TABS_KEY);
       return {
         openTerminalTabs,
+        tabMru,
+        pinnedTabs,
         activeTerminalTabId: s.activeTerminalTabId === oldId ? nextTab.id : s.activeTerminalTabId,
       };
     });
@@ -1251,21 +1464,116 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   pruneTerminalTabs: (liveIds, eligibleIds) =>
     set((s) => {
-      const openTerminalTabs = s.openTerminalTabs.filter(
-        (t) => liveIds.has(t.id) || (eligibleIds !== undefined && !eligibleIds.has(t.id)),
-      );
+      const removedKeys = new Set<string>();
+      const openTerminalTabs = s.openTerminalTabs.filter((t) => {
+        const keep = liveIds.has(t.id) || (eligibleIds !== undefined && !eligibleIds.has(t.id));
+        if (!keep) removedKeys.add(terminalTabKey(t.id));
+        return keep;
+      });
       if (openTerminalTabs.length === s.openTerminalTabs.length) return s;
       saveTerminalTabs(openTerminalTabs);
+      const tabMru = removeTabKeys(s.tabMru, removedKeys, TAB_MRU_KEY, MAX_TAB_MRU);
+      const pinnedTabs = removeTabKeys(s.pinnedTabs, removedKeys, PINNED_TABS_KEY);
       const activeStillAlive =
         s.activeTerminalTabId !== null &&
         openTerminalTabs.some((t) => t.id === s.activeTerminalTabId);
       return {
         openTerminalTabs,
+        tabMru,
+        pinnedTabs,
         activeTerminalTabId: activeStillAlive
           ? s.activeTerminalTabId
           : (openTerminalTabs[openTerminalTabs.length - 1]?.id ?? null),
       };
     }),
+
+  togglePinTab: (key) =>
+    set((s) => {
+      const pinnedTabs = s.pinnedTabs.includes(key)
+        ? s.pinnedTabs.filter((k) => k !== key)
+        : [...s.pinnedTabs, key];
+      saveStringArrayPref(PINNED_TABS_KEY, pinnedTabs);
+      return { pinnedTabs };
+    }),
+
+  setWorkspaceScopedTabs: (workspaceScopedTabs) => {
+    try {
+      localStorage.setItem(WORKSPACE_SCOPED_TABS_KEY, workspaceScopedTabs ? "1" : "0");
+    } catch {
+      // ignore
+    }
+    set({ workspaceScopedTabs });
+  },
+
+  closeOtherTabs: (keepKey) => {
+    const pinnedSet = new Set(get().pinnedTabs);
+    return closeTabsMatching((key) => key !== keepKey && !pinnedSet.has(key), keepKey);
+  },
+
+  closeTabsToRight: (orderedKeys, pivotKey) => {
+    const pivotIdx = orderedKeys.indexOf(pivotKey);
+    if (pivotIdx < 0) return { closedTerminalIds: [] };
+    const rightSet = new Set(orderedKeys.slice(pivotIdx + 1));
+    const pinnedSet = new Set(get().pinnedTabs);
+    return closeTabsMatching((key) => rightSet.has(key) && !pinnedSet.has(key), pivotKey);
+  },
+
+  closeIdleSessionTabs: (busyOrWaitingIds, keepActive = true) => {
+    const pinnedSet = new Set(get().pinnedTabs);
+    closeTabsMatching((key, s) => {
+      const parsed = parseTabKey(key);
+      if (!parsed || parsed.kind !== "session") return false;
+      if (pinnedSet.has(key)) return false;
+      if (busyOrWaitingIds.has(parsed.id)) return false;
+      if (keepActive && parsed.id === s.activeSessionId) return false;
+      return true;
+    });
+  },
+
+  closeAllUnpinnedTabs: () => {
+    const pinnedSet = new Set(get().pinnedTabs);
+    return closeTabsMatching((key) => !pinnedSet.has(key));
+  },
+
+  switchMruTab: (step = 1) => {
+    const s = get();
+    const allOpenKeys = [
+      ...s.openTabs.map(sessionTabKey),
+      ...s.openTerminalTabs.map((t) => terminalTabKey(t.id)),
+    ];
+    if (allOpenKeys.length <= 1) return;
+    const openSet = new Set<string>(allOpenKeys);
+    const ordered: TabKey[] = [];
+    const seen = new Set<string>();
+    for (const key of s.tabMru) {
+      if (openSet.has(key) && !seen.has(key) && isTabKeyString(key)) {
+        seen.add(key);
+        ordered.push(key);
+      }
+    }
+    for (const key of allOpenKeys) {
+      if (!seen.has(key)) {
+        seen.add(key);
+        ordered.push(key);
+      }
+    }
+    if (ordered.length <= 1) return;
+    const activeKey: TabKey | null = s.activeTerminalTabId
+      ? terminalTabKey(s.activeTerminalTabId)
+      : s.activeSessionId
+        ? sessionTabKey(s.activeSessionId)
+        : null;
+    const curIdx = activeKey ? ordered.indexOf(activeKey) : -1;
+    const targetIdx =
+      curIdx >= 0 ? (((curIdx + step) % ordered.length) + ordered.length) % ordered.length : 0;
+    const parsed = parseTabKey(ordered[targetIdx]);
+    if (!parsed) return;
+    if (parsed.kind === "session") {
+      get().selectSession(parsed.id);
+    } else {
+      get().selectTerminalTab(parsed.id);
+    }
+  },
 
   setLastGlobalCursor: (cursor) =>
     set((s) => (cursor > s.lastGlobalCursor ? { lastGlobalCursor: cursor } : s)),
@@ -1898,4 +2206,5 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
   dismissToast: (id) =>
     set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
-}));
+  };
+});
