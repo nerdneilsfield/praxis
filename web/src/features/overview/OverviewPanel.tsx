@@ -21,7 +21,12 @@ import {
   Trash2,
 } from "lucide-react";
 import { rpc, newClientMsgId } from "../../rpc/client";
-import type { Approval, ControlOp, GoalBlock, SandboxMode } from "../../rpc/types.generated";
+import type {
+  Approval,
+  ControlOp,
+  GoalBlockInfo as GoalBlock,
+  SandboxMode,
+} from "../../rpc/types.generated";
 import { useAppStore } from "../../stores/app";
 import { copyText } from "@/utils/clipboard";
 import { permissionsPresetControl } from "../chat/slashCommands";

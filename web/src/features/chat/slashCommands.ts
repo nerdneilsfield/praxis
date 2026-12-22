@@ -78,6 +78,8 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   { name: "/fork", usage: "/fork [首条消息]", desc: "从当前会话派生新会话", group: "session" },
   { name: "/revert", usage: "/revert", desc: "撤销最近一次文件改动（需确认）", group: "session" },
   { name: "/name", usage: "/name <绰号>", desc: "设置当前会话绰号", needsArg: true, group: "session" },
+  { name: "/archive", usage: "/archive", desc: "归档当前会话", group: "session" },
+  { name: "/unarchive", usage: "/unarchive", desc: "取消归档当前会话", group: "session" },
   { name: "/agent", usage: "/agent [profile]", desc: "创建或选择外部 ACP Agent 会话", group: "session" },
   { name: "/open", usage: "/open <相对路径[:行号]>", desc: "在右侧文件工作台打开文件", needsArg: true, group: "tools" },
   { name: "/preview", usage: "/preview <相对路径>", desc: "在文件工作台以预览模式打开", needsArg: true, group: "tools" },
@@ -112,7 +114,7 @@ export interface SlashExecContext {
   turnId: string | null;
   currentMode?: string;
   onStartBtw: (question: string) => void;
-  onRefreshSession: () => void;
+  onRefreshSession: () => void | Promise<unknown>;
   onJumpToSeq?: (sessionId: string, seq: number) => void;
 }
 
@@ -676,6 +678,17 @@ export async function executeSlashOrBang(
       await rpc.call("session/name", { session_id: ctx.sessionId, name: arg });
       store.pushToast("ok", `会话已命名为 ${arg}`);
       ctx.onRefreshSession();
+      return true;
+    case "/archive":
+      await rpc.call("session/archive", { session_id: ctx.sessionId, archived: true });
+      await Promise.resolve(ctx.onRefreshSession());
+      store.closeTab(ctx.sessionId);
+      store.pushToast("ok", "已归档当前会话");
+      return true;
+    case "/unarchive":
+      await rpc.call("session/archive", { session_id: ctx.sessionId, archived: false });
+      await Promise.resolve(ctx.onRefreshSession());
+      store.pushToast("ok", "已取消归档");
       return true;
     default:
       store.pushToast("warn", `未知命令 ${cmd}，输入 /help 查看可用命令`);

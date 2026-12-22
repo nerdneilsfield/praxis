@@ -4,6 +4,8 @@ import { Command as Cmdk } from "cmdk";
 import {
   Activity,
   AlertTriangle,
+  Archive,
+  ArchiveRestore,
   ArrowRight,
   Bot,
   CheckCircle2,
@@ -30,6 +32,7 @@ import type {
   QuotaWindow,
   SearchHit,
   SearchSort,
+  SessionsListResult,
 } from "../../rpc/types.generated";
 import {
   DETAIL_PRESET_META,
@@ -258,6 +261,7 @@ export const Modals: React.FC<{
   const defaultWorkspace = useAppStore((s) => s.defaultWorkspace);
   const allowDaemonStop = useAppStore((s) => s.allowDaemonStop);
   const selectSession = useAppStore((s) => s.selectSession);
+  const closeTab = useAppStore((s) => s.closeTab);
   const setPalette = useAppStore((s) => s.setPalette);
   const setDetailPreset = useAppStore((s) => s.setDetailPreset);
   const openRightTab = useAppStore((s) => s.openRightTab);
@@ -455,6 +459,14 @@ export const Modals: React.FC<{
   // ============================================================================
   if (activeModal === "palette") {
     const sessions = sessionsData?.sessions ?? [];
+    const cachedWithArchived = queryClient.getQueryData<SessionsListResult>([
+      "sessions",
+      "with-archived",
+    ]);
+    const activeSessionSummary = activeSessionId
+      ? cachedWithArchived?.sessions?.find((s) => s.session_id === activeSessionId)
+      : undefined;
+    const isActiveArchived = activeSessionSummary?.archived_at != null;
     return (
       <div
         className="fixed inset-0 z-40 flex items-start justify-center p-3 pt-3 sm:p-4 sm:pt-16"
@@ -499,6 +511,54 @@ export const Modals: React.FC<{
             </div>
             <Cmdk.List className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-2">
               <Cmdk.Empty>没有匹配项，试试输入 /help 或会话名</Cmdk.Empty>
+
+              {activeSessionId && (
+                <Cmdk.Group heading="当前会话">
+                  <Cmdk.Item
+                    value={
+                      isActiveArchived
+                        ? "unarchive 取消归档当前会话 restore session"
+                        : "archive 归档当前会话 session"
+                    }
+                    onSelect={() => {
+                      const targetSessionId = activeSessionId;
+                      const nextArchived = !isActiveArchived;
+                      close();
+                      void rpc
+                        .call("session/archive", {
+                          session_id: targetSessionId,
+                          archived: nextArchived,
+                        })
+                        .then(async () => {
+                          await queryClient.invalidateQueries({ queryKey: ["sessions"] });
+                          if (nextArchived) {
+                            closeTab(targetSessionId);
+                            pushToast("ok", "已归档当前会话");
+                          } else {
+                            pushToast("ok", "已取消归档");
+                          }
+                        })
+                        .catch((err) => {
+                          pushToast("error", err instanceof Error ? err.message : String(err));
+                        });
+                    }}
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      {isActiveArchived ? (
+                        <ArchiveRestore size={12} style={{ color: "var(--accent)" }} />
+                      ) : (
+                        <Archive size={12} style={{ color: "var(--accent)" }} />
+                      )}
+                      <span className="font-medium">
+                        {isActiveArchived ? "取消归档当前会话" : "归档当前会话"}
+                      </span>
+                    </span>
+                    <span className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
+                      {isActiveArchived ? "/unarchive" : "/archive"}
+                    </span>
+                  </Cmdk.Item>
+                </Cmdk.Group>
+              )}
 
               <Cmdk.Group heading="斜杠命令">
                 {SLASH_COMMANDS.map((c) => (

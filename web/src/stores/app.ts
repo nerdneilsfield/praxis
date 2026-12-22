@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { toast } from "sonner";
 import type {
-  GoalBlock,
+  GoalBlockInfo as GoalBlock,
   ImageInput,
   InboxEntry,
   InitializeResult,
@@ -21,7 +21,7 @@ export type DetailPresetId = "text-only" | "compact" | "folded" | "light" | "ful
 export type ViewMode = "chat" | "files" | "git" | "board" | "terminal";
 export type RightDrawerTab = "overview" | "decisions" | "files" | "diff" | "jobs" | "web";
 export type ActiveModal = null | "palette" | "search" | "status" | "help" | "new-acp" | "outline";
-export type SidebarSessionFilter = "all" | "active" | "pinned";
+export type SidebarSessionFilter = "all" | "active" | "pinned" | "archived";
 
 export interface JapanesePaletteMeta {
   id: JapanesePaletteId;
@@ -363,7 +363,7 @@ function loadInitialDensity(): DensityMode {
 function loadInitialSidebarFilter(): SidebarSessionFilter {
   try {
     const v = localStorage.getItem("praxis-sidebar-filter");
-    if (v === "all" || v === "active" || v === "pinned") return v;
+    if (v === "all" || v === "active" || v === "pinned" || v === "archived") return v;
   } catch {
     // ignore
   }

@@ -417,6 +417,7 @@ export type RpcErrorCode =
 export interface InitializeParams {
   client: ClientInfo;
   build?: string | null;
+  surface?: ClientSurfaceInfo | null;
 }
 /**
  * Identifying information sent by the client in `initialize`.
@@ -427,6 +428,16 @@ export interface InitializeParams {
 export interface ClientInfo {
   name: string;
   version: string;
+}
+/**
+ * Transient metadata describing the client surface attached to a connection.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "ClientSurfaceInfo".
+ */
+export interface ClientSurfaceInfo {
+  kind: string;
+  url?: string | null;
 }
 /**
  * Result for `initialize`.
@@ -1224,6 +1235,10 @@ export interface SessionsListParams {
   all?: boolean | null;
   config?: string | null;
   origin?: Origin | null;
+  /**
+   * Include archived sessions in the returned list (defaults to false).
+   */
+  include_archived?: boolean | null;
 }
 /**
  * Result for `sessions/list`.
@@ -1233,10 +1248,6 @@ export interface SessionsListParams {
  */
 export interface SessionsListResult {
   sessions: SessionSummary[];
-}
-export interface GoalBlock {
-  reason: string;
-  category?: string | null;
 }
 /**
  * Summary row for a session in `sessions/list`.
@@ -1281,6 +1292,10 @@ export interface SessionSummary {
    */
   limited: boolean;
   /**
+   * Active goal block reason if the session's goal is currently blocked.
+   */
+  blocked?: GoalBlockInfo | null;
+  /**
    * Session execution backend (`acp` for external ACP agent sessions; omitted for native).
    */
   backend?: string | null;
@@ -1289,9 +1304,19 @@ export interface SessionSummary {
    */
   backend_profile?: string | null;
   /**
-   * Goal blocked reason & category when `/auto` or `praxis.goal.block` paused progress.
+   * Unix epoch seconds when this session was archived, if archived.
    */
-  blocked?: GoalBlock | null;
+  archived_at?: number | null;
+}
+/**
+ * Active goal block reason reported for a session.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "GoalBlockInfo".
+ */
+export interface GoalBlockInfo {
+  reason: string;
+  category?: string | null;
 }
 /**
  * Parameters for session-scoped queries and actions.
@@ -1997,21 +2022,6 @@ export interface AuthStatusParams {
   config?: string | null;
   origin?: Origin | null;
 }
-export interface QuotaWindow {
-  label: string;
-  used_percent?: number | null;
-  remaining?: number | null;
-  limit?: number | null;
-  resets_at?: number | null;
-}
-export interface QuotaSnapshot {
-  provider: string;
-  account?: string | null;
-  windows: QuotaWindow[];
-  updated_at: number;
-  cooled_until?: number | null;
-  reason?: string | null;
-}
 /**
  * Result for `auth/status`.
  *
@@ -2045,6 +2055,44 @@ export interface AuthAccountStatus {
   name?: string | null;
   active: boolean;
   account_id?: string | null;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "QuotaSnapshot".
+ */
+export interface QuotaSnapshot {
+  provider: string;
+  account?: string | null;
+  windows: QuotaWindow[];
+  /**
+   * Last update timestamp in Unix epoch milliseconds.
+   */
+  updated_at: number;
+  /**
+   * Active cooldown expiry in Unix epoch milliseconds.
+   */
+  cooled_until?: number | null;
+  reason?: string | null;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "QuotaWindow".
+ */
+export interface QuotaWindow {
+  /**
+   * Window label such as `"5h"`, `"7d"`, `"requests"`, `"tokens"`, or `"unified"`.
+   */
+  label: string;
+  /**
+   * Percentage of the window consumed, clamped to `0.0..=100.0`.
+   */
+  used_percent?: number | null;
+  remaining?: number | null;
+  limit?: number | null;
+  /**
+   * Window reset timestamp in Unix epoch milliseconds.
+   */
+  resets_at?: number | null;
 }
 /**
  * Parameters for `session/resolve`.
@@ -2084,6 +2132,30 @@ export interface SessionNameParams {
  */
 export interface SessionNameResult {
   name: string;
+}
+/**
+ * Parameters for `session/archive`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "SessionArchiveParams".
+ */
+export interface SessionArchiveParams {
+  session_id: string;
+  /**
+   * True to archive the session, false to unarchive it.
+   */
+  archived: boolean;
+  origin?: Origin | null;
+}
+/**
+ * Result for `session/archive`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "SessionArchiveResult".
+ */
+export interface SessionArchiveResult {
+  archived: boolean;
+  archived_at?: number | null;
 }
 /**
  * Result for `session/discard`.
@@ -2131,6 +2203,7 @@ export interface SessionWatchInfo {
   source_id?: string | null;
   prompt?: string | null;
   scoped?: boolean;
+  inject?: boolean;
 }
 /**
  * Parameters for `session/unwatch`.
@@ -2519,6 +2592,7 @@ export interface SessionWatchParams {
   once?: boolean | null;
   source_id?: string | null;
   prompt?: string | null;
+  inject?: boolean;
 }
 /**
  * Result for `session/watch`.
@@ -3280,8 +3354,8 @@ export interface TerminalCreateParams {
  */
 export interface TerminalInfo {
   terminal_id: string;
-  workspace: string;
   session_id?: string | null;
+  workspace: string;
   title: string;
   shell: string;
   cols: number;
@@ -3509,6 +3583,7 @@ export interface RpcMethodMap {
   "turn/start": { params: TurnStartParams; result: TurnStartResult };
   "turn/cancel": { params: TurnCancelParams; result: TurnCancelResult };
   "inbox/queue": { params: InboxQueueParams; result: InboxQueueResult };
+  "inbox/inject": { params: InboxQueueParams; result: InboxQueueResult };
   "session/inbox": { params: SenderInboxParams; result: SessionPendingResult };
   "inbox/move": { params: InboxMoveParams; result: SessionPendingResult };
   "inbox/resume": { params: SessionIdParams; result: SessionPendingResult };
@@ -3564,6 +3639,7 @@ export interface RpcMethodMap {
   "auth/status": { params: AuthStatusParams; result: AuthStatusResult };
   "session/resolve": { params: SessionResolveParams; result: SessionResolveResult };
   "session/name": { params: SessionNameParams; result: SessionNameResult };
+  "session/archive": { params: SessionArchiveParams; result: SessionArchiveResult };
   "session/discard": { params: SessionIdParams; result: SessionDiscardResult };
   "session/watches": { params: SessionWatchesParams; result: SessionWatchesResult };
   "session/unwatch": { params: SessionUnwatchParams; result: EmptyResult };

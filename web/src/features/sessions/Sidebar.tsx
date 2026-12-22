@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  Archive,
+  ArchiveRestore,
   Bot,
   ChevronDown,
   ChevronRight,
@@ -100,8 +102,8 @@ export const Sidebar: React.FC = () => {
   });
 
   const { data: sessionsData, isLoading } = useQuery({
-    queryKey: ["sessions"],
-    queryFn: () => rpc.call("sessions/list", { all: true }),
+    queryKey: ["sessions", "with-archived"],
+    queryFn: () => rpc.call("sessions/list", { all: true, include_archived: true }),
   });
 
   const { data: profilesData } = useQuery({
@@ -157,6 +159,7 @@ export const Sidebar: React.FC = () => {
     grouped,
     activeCount,
     pinnedCount,
+    archivedCount,
     totalBaseCount,
   } = useMemo(() => {
     const q = filter.trim().toLowerCase();
@@ -173,6 +176,9 @@ export const Sidebar: React.FC = () => {
       );
     });
 
+    const unarchivedBase = baseFiltered.filter((s) => !s.archived_at);
+    const archivedBase = baseFiltered.filter((s) => Boolean(s.archived_at));
+
     const isActiveSession = (s: SessionSummary): boolean => {
       const live = liveSessions[s.session_id];
       const blocked = live?.blocked !== undefined ? live.blocked : (s.blocked ?? null);
@@ -188,12 +194,12 @@ export const Sidebar: React.FC = () => {
     };
 
     const byId = new Map<string, SessionSummary>();
-    for (const s of baseFiltered) byId.set(s.session_id, s);
+    for (const s of unarchivedBase) byId.set(s.session_id, s);
 
     const activeIds = new Set<string>();
     let activeDirectCount = 0;
     let pinnedDirectCount = 0;
-    for (const s of baseFiltered) {
+    for (const s of unarchivedBase) {
       if (pinnedSet.has(s.session_id)) pinnedDirectCount += 1;
       if (isActiveSession(s)) {
         activeDirectCount += 1;
@@ -207,40 +213,44 @@ export const Sidebar: React.FC = () => {
     }
 
     const visible =
-      sidebarFilter === "active"
-        ? baseFiltered.filter((s) => activeIds.has(s.session_id))
-        : sidebarFilter === "pinned"
-          ? baseFiltered.filter((s) => pinnedSet.has(s.session_id))
-          : baseFiltered;
+      sidebarFilter === "archived"
+        ? archivedBase
+        : sidebarFilter === "active"
+          ? unarchivedBase.filter((s) => activeIds.has(s.session_id))
+          : sidebarFilter === "pinned"
+            ? unarchivedBase.filter((s) => pinnedSet.has(s.session_id))
+            : unarchivedBase;
 
     const visibleIds = new Set(visible.map((s) => s.session_id));
     const pinnedRootsList: SessionSummary[] = [];
     const pinnedChildren = new Map<string, SessionSummary[]>();
     const pinnedHandled = new Set<string>();
 
-    const pinnedVisible = visible
-      .filter((s) => pinnedSet.has(s.session_id))
-      .sort((a, b) => pinnedSessions.indexOf(a.session_id) - pinnedSessions.indexOf(b.session_id));
+    if (sidebarFilter !== "archived") {
+      const pinnedVisible = visible
+        .filter((s) => pinnedSet.has(s.session_id))
+        .sort((a, b) => pinnedSessions.indexOf(a.session_id) - pinnedSessions.indexOf(b.session_id));
 
-    for (const s of pinnedVisible) {
-      pinnedRootsList.push(s);
-      pinnedHandled.add(s.session_id);
-    }
-
-    // Attach descendants of pinned roots into the pinned tree so they stay nested and non-duplicated.
-    const attachChildren = (parentId: string) => {
-      for (const s of visible) {
-        if (s.parent === parentId && !pinnedHandled.has(s.session_id)) {
-          pinnedHandled.add(s.session_id);
-          const list = pinnedChildren.get(parentId) ?? [];
-          list.push(s);
-          pinnedChildren.set(parentId, list);
-          attachChildren(s.session_id);
-        }
+      for (const s of pinnedVisible) {
+        pinnedRootsList.push(s);
+        pinnedHandled.add(s.session_id);
       }
-    };
-    for (const root of pinnedRootsList) {
-      attachChildren(root.session_id);
+
+      // Attach descendants of pinned roots into the pinned tree so they stay nested and non-duplicated.
+      const attachChildren = (parentId: string) => {
+        for (const s of visible) {
+          if (s.parent === parentId && !pinnedHandled.has(s.session_id)) {
+            pinnedHandled.add(s.session_id);
+            const list = pinnedChildren.get(parentId) ?? [];
+            list.push(s);
+            pinnedChildren.set(parentId, list);
+            attachChildren(s.session_id);
+          }
+        }
+      };
+      for (const root of pinnedRootsList) {
+        attachChildren(root.session_id);
+      }
     }
 
     const byProject = new Map<
@@ -256,7 +266,12 @@ export const Sidebar: React.FC = () => {
         bucket = { roots: [], childrenByParent: new Map() };
         byProject.set(proj, bucket);
       }
-      if (s.parent && visibleIds.has(s.parent) && !pinnedHandled.has(s.parent)) {
+      if (
+        sidebarFilter !== "archived" &&
+        s.parent &&
+        visibleIds.has(s.parent) &&
+        !pinnedHandled.has(s.parent)
+      ) {
         const list = bucket.childrenByParent.get(s.parent) ?? [];
         list.push(s);
         bucket.childrenByParent.set(s.parent, list);
@@ -271,7 +286,8 @@ export const Sidebar: React.FC = () => {
       grouped: Array.from(byProject.entries()),
       activeCount: activeDirectCount,
       pinnedCount: pinnedDirectCount,
-      totalBaseCount: baseFiltered.length,
+      archivedCount: archivedBase.length,
+      totalBaseCount: unarchivedBase.length,
     };
   }, [
     allSessions,
@@ -385,6 +401,25 @@ export const Sidebar: React.FC = () => {
     }
   };
 
+  const archiveSession = async (sessionId: string, archived: boolean) => {
+    try {
+      await rpc.call("session/archive", { session_id: sessionId, archived });
+      if (archived) {
+        const state = useAppStore.getState();
+        if (state.activeSessionId === sessionId || state.openTabs.includes(sessionId)) {
+          state.closeTab(sessionId);
+        }
+      }
+      await queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      pushToast("info", archived ? "已归档会话" : "已取消归档");
+    } catch (err) {
+      pushToast(
+        "error",
+        `${archived ? "归档" : "取消归档"}失败: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  };
+
   const renderSessionRow = (
     s: SessionSummary,
     depth: number,
@@ -398,6 +433,7 @@ export const Sidebar: React.FC = () => {
     const expanded = Boolean(expandedParents[s.session_id]) || hasWaitingDescendant;
     const isActive = s.session_id === activeSessionId;
     const isPinned = pinnedSet.has(s.session_id);
+    const isArchived = Boolean(s.archived_at);
     const isAcp = s.backend === "acp";
     const isWaiting = s.waiting || (waitingBySession.get(s.session_id) ?? 0) > 0;
     const live = liveSessions[s.session_id];
@@ -414,6 +450,7 @@ export const Sidebar: React.FC = () => {
             paddingLeft: `${8 + depth * 14}px`,
             background: isActive ? "var(--bg-active)" : "transparent",
             color: isActive ? "var(--text-primary)" : "var(--text-secondary)",
+            opacity: isArchived && !isActive ? 0.82 : 1,
           }}
         >
           {kids.length > 0 ? (
@@ -461,18 +498,23 @@ export const Sidebar: React.FC = () => {
               <span
                 className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
                 style={{
-                  background: blocked
-                    ? "var(--danger)"
-                    : isWaiting
-                      ? "var(--warn)"
-                      : s.failed
-                        ? "var(--danger)"
-                        : isRunning
-                          ? "var(--accent)"
-                          : "var(--border-strong)",
+                  background: isArchived
+                    ? "var(--text-muted)"
+                    : blocked
+                      ? "var(--danger)"
+                      : isWaiting
+                        ? "var(--warn)"
+                        : s.failed
+                          ? "var(--danger)"
+                          : isRunning
+                            ? "var(--accent)"
+                            : "var(--border-strong)",
                 }}
               />
-              <span className="truncate font-medium" style={{ color: "var(--text-primary)" }}>
+              <span
+                className="truncate font-medium"
+                style={{ color: isArchived && !isActive ? "var(--text-secondary)" : "var(--text-primary)" }}
+              >
                 {sessionLabel(s)}
               </span>
               {showWorkspaceBadge && !selectedWorkspace && (s.project || s.workspace) && (
@@ -558,46 +600,76 @@ export const Sidebar: React.FC = () => {
                   : "hidden group-hover:flex group-focus-within:flex [@media(hover:none)]:flex"
               } items-center gap-0.5`}
             >
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  togglePinnedSession(s.session_id);
-                }}
-                className="inline-flex min-h-7 min-w-7 items-center justify-center rounded p-1 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:min-w-0 sm:p-0.5"
-                style={{ color: isPinned ? "var(--signal)" : undefined }}
-                title={isPinned ? "取消置顶" : "置顶对话"}
-                aria-label={isPinned ? "取消置顶对话" : "置顶对话"}
-              >
-                <Pin size={11} />
-              </button>
-              {s.last_seq > 0 && (
+              {!isArchived && (
+                <>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      togglePinnedSession(s.session_id);
+                    }}
+                    className="inline-flex min-h-7 min-w-7 items-center justify-center rounded p-1 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:min-w-0 sm:p-0.5"
+                    style={{ color: isPinned ? "var(--signal)" : undefined }}
+                    title={isPinned ? "取消置顶" : "置顶对话"}
+                    aria-label={isPinned ? "取消置顶对话" : "置顶对话"}
+                  >
+                    <Pin size={11} />
+                  </button>
+                  {s.last_seq > 0 && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void forkSession(s.session_id);
+                      }}
+                      className="inline-flex min-h-7 min-w-7 items-center justify-center rounded p-1 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:min-w-0 sm:p-0.5"
+                      title="从该会话分叉新会话"
+                      aria-label="从该会话分叉新会话"
+                    >
+                      <GitFork size={11} />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setRenamingId(s.session_id);
+                      setRenameText(s.name || "");
+                    }}
+                    className="inline-flex min-h-7 min-w-7 items-center justify-center rounded p-1 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:min-w-0 sm:p-0.5"
+                    title="重命名"
+                    aria-label="重命名会话"
+                  >
+                    <Pencil size={11} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void archiveSession(s.session_id, true);
+                    }}
+                    className="inline-flex min-h-7 min-w-7 items-center justify-center rounded p-1 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:min-w-0 sm:p-0.5"
+                    title="归档会话"
+                    aria-label="归档会话"
+                  >
+                    <Archive size={11} />
+                  </button>
+                </>
+              )}
+              {isArchived && (
                 <button
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
-                    void forkSession(s.session_id);
+                    void archiveSession(s.session_id, false);
                   }}
                   className="inline-flex min-h-7 min-w-7 items-center justify-center rounded p-1 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:min-w-0 sm:p-0.5"
-                  title="从该会话分叉新会话"
-                  aria-label="从该会话分叉新会话"
+                  title="取消归档"
+                  aria-label="取消归档"
                 >
-                  <GitFork size={11} />
+                  <ArchiveRestore size={11} />
                 </button>
               )}
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setRenamingId(s.session_id);
-                  setRenameText(s.name || "");
-                }}
-                className="inline-flex min-h-7 min-w-7 items-center justify-center rounded p-1 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:min-w-0 sm:p-0.5"
-                title="重命名"
-                aria-label="重命名会话"
-              >
-                <Pencil size={11} />
-              </button>
               {s.last_seq === 0 && (
                 <button
                   type="button"
@@ -915,7 +987,7 @@ export const Sidebar: React.FC = () => {
         </div>
 
         <div
-          className="grid grid-cols-3 gap-1 rounded-md border p-0.5 text-[11px]"
+          className="grid grid-cols-4 gap-0.5 rounded-md border p-0.5 text-[11px]"
           style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
           role="tablist"
           aria-label="会话状态过滤"
@@ -925,6 +997,7 @@ export const Sidebar: React.FC = () => {
               ["all", "全部", totalBaseCount],
               ["active", "活跃", activeCount],
               ["pinned", "置顶", pinnedCount],
+              ["archived", "归档", archivedCount],
             ] as Array<[SidebarSessionFilter, string, number]>
           ).map(([mode, label, count]) => {
             const selected = sidebarFilter === mode;
@@ -935,7 +1008,7 @@ export const Sidebar: React.FC = () => {
                 role="tab"
                 aria-selected={selected}
                 onClick={() => setSidebarFilter(mode)}
-                className="flex items-center justify-center gap-1 rounded px-1.5 py-1 font-medium transition-colors"
+                className="flex min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded px-1 py-1 font-medium transition-colors"
                 style={{
                   background: selected ? "var(--bg-active)" : "transparent",
                   color: selected
@@ -945,10 +1018,10 @@ export const Sidebar: React.FC = () => {
                     : "var(--text-muted)",
                 }}
               >
-                <span>{label}</span>
+                <span className="truncate">{label}</span>
                 {count > 0 && (
                   <span
-                    className="tabular rounded px-1 text-[10px]"
+                    className="tabular shrink-0 rounded px-1 text-[10px]"
                     style={{
                       background:
                         mode === "active" && count > 0
@@ -1038,6 +1111,18 @@ export const Sidebar: React.FC = () => {
                   style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
                 >
                   显示全部会话
+                </button>
+              </>
+            ) : sidebarFilter === "archived" ? (
+              <>
+                <div>暂无已归档会话。</div>
+                <button
+                  type="button"
+                  onClick={() => setSidebarFilter("all")}
+                  className="rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+                  style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
+                >
+                  返回全部会话
                 </button>
               </>
             ) : (

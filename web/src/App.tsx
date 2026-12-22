@@ -5,6 +5,8 @@ import { Toaster } from "sonner";
 import {
   Activity,
   AlertTriangle,
+  Archive,
+  ArchiveRestore,
   ArrowDownToLine,
   ArrowUpFromLine,
   Command,
@@ -332,8 +334,8 @@ export const App: React.FC = () => {
   }, [auth?.authenticated, activeSessionId]);
 
   const { data: sessionsData } = useQuery({
-    queryKey: ["sessions"],
-    queryFn: () => rpc.call("sessions/list", { all: true }),
+    queryKey: ["sessions", "with-archived"],
+    queryFn: () => rpc.call("sessions/list", { all: true, include_archived: true }),
     enabled: Boolean(auth?.authenticated) && connectionState === "connected",
   });
 
@@ -345,10 +347,12 @@ export const App: React.FC = () => {
     return map;
   }, [sessionsData]);
 
-  // Auto-select most recent session if none active
+  // Auto-select most recent active session if none active
   useEffect(() => {
-    if (!activeSessionId && sessionsData?.sessions?.length) {
-      selectSession(sessionsData.sessions[0].session_id);
+    if (activeSessionId || !sessionsData?.sessions?.length) return;
+    const firstActive = sessionsData.sessions.find((s) => !s.archived_at);
+    if (firstActive) {
+      selectSession(firstActive.session_id);
     }
   }, [activeSessionId, sessionsData, selectSession]);
 
@@ -450,6 +454,26 @@ export const App: React.FC = () => {
     enabled: Boolean(auth?.authenticated) && connectionState === "connected" && Boolean(activeWorkspace),
   });
   const [gitMenuBusy, setGitMenuBusy] = useState(false);
+  const [unarchiveBusy, setUnarchiveBusy] = useState(false);
+
+  const handleUnarchiveActive = useCallback(async () => {
+    if (!activeSessionId || unarchiveBusy) return;
+    setUnarchiveBusy(true);
+    try {
+      await rpc.call("session/archive", {
+        session_id: activeSessionId,
+        archived: false,
+      });
+      await queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      useAppStore.getState().pushToast("ok", "已取消归档");
+    } catch (err) {
+      useAppStore
+        .getState()
+        .pushToast("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setUnarchiveBusy(false);
+    }
+  }, [activeSessionId, unarchiveBusy, queryClient]);
 
   const quickGitOp = useCallback(
     async (kind: "pull" | "push") => {
@@ -626,12 +650,17 @@ export const App: React.FC = () => {
         turnId: activeLive.turnId,
         currentMode: activeMode,
         onStartBtw: (q) => void startBtw(q),
-        onRefreshSession: () => {
-          void queryClient.invalidateQueries({ queryKey: ["sessions"] });
-          void queryClient.invalidateQueries({ queryKey: ["session-show", activeSessionId] });
-          void queryClient.invalidateQueries({ queryKey: ["session-usage", activeSessionId] });
-        },
+        onRefreshSession: () =>
+          Promise.all([
+            queryClient.invalidateQueries({ queryKey: ["sessions"] }),
+            queryClient.invalidateQueries({ queryKey: ["session-show", activeSessionId] }),
+            queryClient.invalidateQueries({ queryKey: ["session-usage", activeSessionId] }),
+          ]),
         onJumpToSeq: (sid, seq) => void syncRef.current?.jumpToSeq(sid, seq),
+      }).catch((err) => {
+        useAppStore
+          .getState()
+          .pushToast("error", err instanceof Error ? err.message : String(err));
       });
     },
     [activeSessionId, activeLive, activeWorkspace, activeMode, startBtw, queryClient],
@@ -1139,6 +1168,43 @@ export const App: React.FC = () => {
                     </button>
                   </div>
                 </div>
+                {viewMode === "chat" && activeSummary?.archived_at != null && (
+                  <div
+                    className="flex min-w-0 items-center justify-between gap-2 border-y px-3 py-1.5 text-xs sm:px-6"
+                    style={{
+                      background: "var(--bg-elevated)",
+                      borderColor: "var(--border-subtle)",
+                      color: "var(--text-secondary)",
+                    }}
+                  >
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <Archive size={13} className="shrink-0" style={{ color: "var(--accent)" }} />
+                      <span className="shrink-0 font-medium" style={{ color: "var(--text-primary)" }}>
+                        此会话已归档
+                      </span>
+                      <span
+                        className="hidden truncate text-[11px] sm:inline"
+                        style={{ color: "var(--text-secondary)" }}
+                      >
+                        · 不会出现在默认会话列表中
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={unarchiveBusy}
+                      onClick={() => void handleUnarchiveActive()}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                      style={{
+                        background: "var(--bg-surface)",
+                        borderColor: "var(--accent-border)",
+                        color: "var(--accent)",
+                      }}
+                    >
+                      <ArchiveRestore size={12} className="shrink-0" />
+                      <span>取消归档</span>
+                    </button>
+                  </div>
+                )}
                 <div className="praxis-scroll-fade pointer-events-none absolute inset-x-0 -bottom-3 h-3" />
               </div>
 
@@ -1167,15 +1233,17 @@ export const App: React.FC = () => {
                 activeUsage={activeUsage as Record<string, unknown> | null}
                 onStartBtw={(q) => void startBtw(q)}
                 onJumpToSeq={(sid, seq) => void syncRef.current?.jumpToSeq(sid, seq)}
-                onRefreshSession={() => {
-                  void queryClient.invalidateQueries({ queryKey: ["sessions"] });
-                  void queryClient.invalidateQueries({
-                    queryKey: ["session-show", activeSessionId],
-                  });
-                  void queryClient.invalidateQueries({
-                    queryKey: ["session-usage", activeSessionId],
-                  });
-                }}
+                onRefreshSession={() =>
+                  Promise.all([
+                    queryClient.invalidateQueries({ queryKey: ["sessions"] }),
+                    queryClient.invalidateQueries({
+                      queryKey: ["session-show", activeSessionId],
+                    }),
+                    queryClient.invalidateQueries({
+                      queryKey: ["session-usage", activeSessionId],
+                    }),
+                  ])
+                }
               />
               {/* Dockable Bottom PTY Terminal */}
               {terminalDockOpen && (
