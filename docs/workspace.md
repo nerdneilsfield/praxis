@@ -12,7 +12,7 @@ praxis trust deny
 
 > 警示：执行 `praxis trust allow` 后，Praxis 会在创建或重载会话时自动加载项目目录下的 `AGENTS.md`、`AGENTS.local.md`、记忆、`.agents/skills/`、`.praxis/hooks/` 下的钩子以及 `.praxis/mcp.json` 中配置的本地 `stdio` MCP 启动命令。模型调用的本地命令和钩子在 `[sandbox]` 设定的 sandbox 里以当前用户权限运行，MCP 启动命令不经过 sandbox，项目信任本身也不改变隔离程度，授权不可信仓库可能导致任意本地命令被执行；授权前先检查上述项目文件。
 
-信任状态按项目记录在状态目录的 `trust.toml` 中，同时记录信任时项目配置的 SHA-256 摘要。摘要覆盖 `.praxis/project.toml`、`.praxis/mcp.json`、`.praxis/hooks/` 和 `.agents/skills/` 下的所有文件；这些文件改动后状态变为 `changed`，按未信任处理，直到重新执行 `praxis trust allow`、在启动提示中确认，或在 TUI 中输入 `/trust`。`AGENTS.md` 和记忆不参与摘要。旧的 `projects.toml` 不再读取，需要重新信任一次。Git 仓库的项目是主检出：git common dir 设了 `core.worktree`（submodule 就是这样）时按它解析，否则取 `git worktree list` 的第一项。工作区必须位于这个主检出或它列出的某个 worktree 之内，否则工作区自成一个项目，所以一个目录不能靠自己的 `.git` 文件或 `core.worktree` 冒充别的项目。主检出和它的所有 worktree 共用同一条记录；非 Git 目录的项目就是该目录。执行 `praxis trust deny` 撤销项目信任后，之前创建的会话在下一次打开、运行或重载之前需要重新执行 `praxis trust allow` 才能继续以受信任状态访问扩展配置。
+信任状态按项目记录在状态目录的 `trust.toml` 中（仅记录允许或拒绝，不再对项目配置文件做 SHA-256 哈希校验，修改 `.praxis/project.toml`、技能或钩子时不会反复失效或弹出重新信任提示）。旧的 `projects.toml` 不再读取，需要重新信任一次。Git 仓库的项目是主检出：git common dir 设了 `core.worktree`（submodule 就是这样）时按它解析，否则取 `git worktree list` 的第一项。工作区必须位于这个主检出或它列出的某个 worktree 之内，否则工作区自成一个项目，所以一个目录不能靠自己的 `.git` 文件或 `core.worktree` 冒充别的项目。主检出和它的所有 worktree 共用同一条记录；非 Git 目录的项目就是该目录。执行 `praxis trust deny` 撤销项目信任后，之前创建的会话在下一次打开、运行或重载之前需要重新执行 `praxis trust allow` 才能继续以受信任状态访问扩展配置。
 
 ## 指令文件与记忆
 
@@ -23,7 +23,16 @@ Praxis 在创建会话时把下列入口文件内容固定为上下文快照，�
 
 `/context` 与 `reload` 报告会列出快照中非空的入口文档及其路径。
 
-修改上述文件或切换项目信任后，可在 TUI 输入 `/reload` 或运行 `praxis session <ID> reload` 重新加载入口快照、项目信任、技能与 MCP 配置。需要整理经验时，运行 `/refine` 或 `praxis session <ID> refine [--yes]` 整理项目记忆，运行 `/refine global` 或 `praxis session <ID> refine --global [--yes]` 整理全局记忆；需要提炼可复用技能或脚本时，运行 `/distill <goal>` 或 `praxis session <ID> distill [--yes] <goal>` 写入项目 `.agents/skills/`（需项目受信任），或传入 `global` / `--global`（`/distill global <goal>`、`praxis session <ID> distill --global [--yes] <goal>`）直接写入全局 `<config_dir>/skills/<skill-name>/SKILL.md` 及辅助脚本，无需项目信任即可被 `Skills::from_config` 自动发现。模型生成待变更文件后，Praxis 先展示完整 diff，等待终端确认 `y`、`yes` 或命令行传入 `--yes` 后再写入磁盘。记忆整理只调整记忆文件，不修改 `AGENTS.md`。
+修改上述文件或切换项目信任后，可在 TUI 输入 `/reload` 或运行 `praxis session <ID> reload` 重新加载入口快照、项目信任、技能与 MCP 配置。
+
+除 `MEMORY.md` 概览文件外，Praxis 采用 Markdown 单一事实来源 + SQLite FTS5 自动同步索引的持久记忆模式（Route A）：
+
+- **磁盘文件即真相**：全局记忆卡片存放在 `<config_dir>/memories/*.md`，受信任项目的记忆卡片存放在 `<memory_dir>/*.md`（默认 `.praxis/memories/`），每条卡片使用 YAML front matter 记录 `id`、`kind`（`fact` / `preference` / `decision` / `lesson` / `episode`）、`title`、`tags`、`importance`、`pinned` 与 `auto_inject`；可直接用任意编辑器修改或纳入 Git，Praxis 会在访问前按文件 mtime/size 自动同步到 SQLite `memories` / `memories_fts` 索引。
+- **统一展示、不重复注入**：`MEMORY.md` 概览卡也会出现在记忆面板与列表中供检索和编辑，但不会在系统提示之外再次作为动态记忆重复注入。
+- **召回模式**：通过 `praxis memory mode auto|pinned|off`、TUI `/memory mode ...` 或 Web「记忆」面板切换：`auto` 自动结合置顶卡片与当前提问的 FTS5 关键词召回注入上下文，`pinned` 仅注入置顶卡片，`off` 关闭动态注入。
+- **提炼与管理**：通过 `praxis memory list|search|add|pin|unpin|delete|digest`、TUI `/memory` / `/digest`、Web 右侧抽屉「记忆」面板，以及模型侧 `praxis.memory`（Python SDK）、`praxis host memory` 与 MCP `praxis_memory_*` 读写；`/digest` 可从当前会话已提交历史自动提炼可编辑的阶段摘要卡片。
+
+需要整理经验时，运行 `/refine` 或 `praxis session <ID> refine [--yes]` 整理项目记忆，运行 `/refine global` 或 `praxis session <ID> refine --global [--yes]` 整理全局记忆；需要提炼可复用技能或脚本时，运行 `/distill <goal>` 或 `praxis session <ID> distill [--yes] <goal>` 写入项目 `.agents/skills/`（需项目受信任），或传入 `global` / `--global`（`/distill global <goal>`、`praxis session <ID> distill --global [--yes] <goal>`）直接写入全局 `<config_dir>/skills/<skill-name>/SKILL.md` 及辅助脚本，无需项目信任即可被 `Skills::from_config` 自动发现。模型生成待变更文件后，Praxis 先展示完整 diff，等待终端确认 `y`、`yes` 或命令行传入 `--yes` 后再写入磁盘。记忆整理只调整记忆文件，不修改 `AGENTS.md`。
 
 ## 自定义技能
 
@@ -105,3 +114,5 @@ MCP 服务器定义在 Pi 兼容的 `mcp.json` 中，顶层字段为 `mcpServers
 ```
 
 需要将 `--model`、`--base-url` 或 `--remote` 等选项应用于编辑器建立的会话时，将参数写在 `acp` 之前（例如 `"args": ["--model", "gpt-5.4", "acp"]`）。编辑器的会话配置里可以直接切换模型、模式（`build` / `plan`）、推理强度（`default` 表示回到配置默认值）与权限预设（`permissions`：`read-only` / `default` / `auto` / `full-access`），效果等同 TUI 的 `/model`、`/plan`、`/effort` 与 `/permissions`。`praxis acp` 作为 Daemon 客户端运行，不会自动弹出登录或项目信任交互，需先在终端完成对应项目的 `praxis trust allow` 与 `praxis auth login`。
+
+作为 ACP 客户端调用外部 Agent（`[agents.profiles.<name>]`）时，Praxis 深度适配了 `codex`、`claude`、`opencode`、`pi`、`cursor`、`kilo` 等 Agent：自动识别 `opencode` / `pi`（含 `pi-acp` / `pi-agent`）配置项与子代理状态，双向同步 `Plan`/`Build` 模式与权限预设，并在 Daemon 重启或外部子进程重建重连时自动恢复已持久化的会话权限与模式。

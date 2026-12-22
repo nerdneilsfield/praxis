@@ -22,7 +22,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: oven-sh/setup-bun@v2
-      - uses: actions/cache@v4
+      - uses: actions/cache@v5
         with:
           path: ~/.bun/install/cache
           key: bun-web-${{ runner.os }}-${{ hashFiles('web/bun.lock') }}
@@ -44,48 +44,39 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
-            variant: full
             os: ubuntu-latest
+            use_zig: true
             desktop_target: linux-x64
             builder_args: --linux --x64
             electron_cache: |
               ~/.cache/electron
               ~/.cache/electron-builder
               ~/.bun/install/cache
-          - target: x86_64-unknown-linux-musl
-            variant: remote
-            os: ubuntu-latest
           - target: aarch64-unknown-linux-musl
-            variant: full
             os: ubuntu-latest
-          - target: aarch64-unknown-linux-musl
-            variant: remote
-            os: ubuntu-latest
+            use_zig: true
           - target: x86_64-apple-darwin
-            variant: full
             os: macos-latest
+            use_zig: false
             desktop_target: darwin-x64
             builder_args: --mac --x64
             electron_cache: |
               ~/Library/Caches/electron
               ~/Library/Caches/electron-builder
               ~/.bun/install/cache
-          - target: x86_64-apple-darwin
-            variant: remote
-            os: macos-latest
           - target: aarch64-apple-darwin
-            variant: full
             os: macos-latest
+            use_zig: false
             desktop_target: darwin-arm64
             builder_args: --mac --arm64
             electron_cache: |
               ~/Library/Caches/electron
               ~/Library/Caches/electron-builder
               ~/.bun/install/cache
-          - target: aarch64-apple-darwin
-            variant: remote
-            os: macos-latest
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -105,14 +96,16 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}-${{ matrix.variant }}
+          key: ${{ matrix.target }}-full
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - uses: mlugg/setup-zig@v2
+        if: matrix.use_zig
         with:
           version: 0.17.1
 
       - uses: taiki-e/install-action@v2
+        if: matrix.use_zig
         with:
           tool: cargo-zigbuild@0.25.0
 
@@ -121,27 +114,36 @@ jobs:
           name: web-dist
           path: web/dist
 
-      - name: Build and package CLI
+      - name: Build and package CLI (full + remote)
         run: |
-          if [ "${{ matrix.variant }}" = remote ]; then
-            cargo zigbuild --release --locked --no-default-features --features web --target ${{ matrix.target }}
-            ./scripts/package-release.sh --remote ${{ matrix.target }}
+          if [ "${{ matrix.use_zig }}" = "true" ]; then
+            build_cmd="cargo zigbuild"
           else
-            cargo zigbuild --release --locked --target ${{ matrix.target }}
+            build_cmd="cargo build"
+          fi
+
+          $build_cmd --release --locked --target ${{ matrix.target }}
+          cp "target/${{ matrix.target }}/release/praxis" "target/${{ matrix.target }}/release/praxis-full"
+          if [ "${{ github.ref_type }}" = "tag" ]; then
             ./scripts/package-release.sh ${{ matrix.target }}
+          fi
+
+          $build_cmd --release --locked --no-default-features --features web --target ${{ matrix.target }}
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            ./scripts/package-release.sh --remote ${{ matrix.target }}
           fi
 
       - uses: actions/upload-artifact@v7
         if: github.ref_type == 'tag'
         with:
-          name: praxis-${{ matrix.target }}-${{ matrix.variant }}
+          name: praxis-${{ matrix.target }}
           path: praxis-*${{ env.VERSION }}-*.tar.gz
           if-no-files-found: error
 
       - uses: oven-sh/setup-bun@v2
         if: github.ref_type == 'tag' && matrix.desktop_target != ''
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@v5
         if: github.ref_type == 'tag' && matrix.desktop_target != ''
         with:
           path: ${{ matrix.electron_cache }}
@@ -154,7 +156,7 @@ jobs:
         working-directory: desktop
         run: |
           bun install --frozen-lockfile || bun install
-          bun run stage:bin -- --target "${{ matrix.desktop_target }}" --from "../target/${{ matrix.target }}/release/praxis" --force
+          bun run stage:bin -- --target "${{ matrix.desktop_target }}" --from "../target/${{ matrix.target }}/release/praxis-full" --force
           bun run build
           bun run electron-builder ${{ matrix.builder_args }} "-c.extraMetadata.version=${{ env.VERSION }}" --publish never
 
@@ -172,6 +174,8 @@ jobs:
     if: github.ref_type == 'tag' || github.ref == 'refs/heads/master'
     needs: web-dist
     runs-on: windows-latest
+    env:
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -201,7 +205,9 @@ jobs:
         shell: bash
         run: |
           cargo build --release --locked --no-default-features --features web --target x86_64-pc-windows-msvc
-          ./scripts/package-release.sh --remote x86_64-pc-windows-msvc
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            ./scripts/package-release.sh --remote x86_64-pc-windows-msvc
+          fi
 
       - uses: actions/upload-artifact@v7
         if: github.ref_type == 'tag'
@@ -213,7 +219,7 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         if: github.ref_type == 'tag'
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@v5
         if: github.ref_type == 'tag'
         with:
           path: |

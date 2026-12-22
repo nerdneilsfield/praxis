@@ -105,6 +105,22 @@ Web 网关（`praxis web`）额外读取以下环境变量（命令行同名参�
 | `volcengine-coding-plan` | Volcengine Ark Coding Plan | `openai-completions` | `ark-code-latest` | `VOLCENGINE_CODING_PLAN_API_KEY` |
 | `scnet-token-plan` | SCNet Token Plan | `openai-completions` | `Kimi-K2.7-Code` | `SCNET_API_KEY` |
 
+### 本地模型平台自动发现（免 API Key）
+
+除云端 provider 外，Praxis 支持常见本机回环（`127.0.0.1` / `localhost`）推理平台的零配置探测与免 API Key 直连。探测结果缓存在 `catalog.cache` 中，运行 `praxis models --refresh` 或 `/models refresh` 可立即刷新；访问本机回环端点（探测、刷新与模型对话请求）会自动绕过系统 `HTTP_PROXY` / `ALL_PROXY` 代理环境变量，无需手工配置 `NO_PROXY`。
+
+| 平台标识 | 显示名称 | 默认端点 | 探测与上下文窗口提取 |
+| --- | --- | --- | --- |
+| `ollama` | Ollama | `http://127.0.0.1:11434/v1` | 查询 `/api/tags` + `/v1/models` 并按 `/api/show` 提取真实 `num_ctx` |
+| `lmstudio` | LM Studio | `http://127.0.0.1:1234/v1` | 查询 `/api/v0/models`（读取 `max_context_length`）与 `/v1/models` |
+| `llama-cpp` | llama.cpp | `http://127.0.0.1:8080/v1` | 查询 `/props`（读取 `n_ctx`）与 `/v1/models` |
+| `omlx` | oMLX | `http://127.0.0.1:8000/v1` | 单次 `:8000` 探测按响应特征自动区分 `omlx` / `splash` / `vllm` / `sglang` |
+| `splash` | Splash | `http://127.0.0.1:8000/v1` | 同上 `:8000` 自动识别 |
+| `vllm` | vLLM | `http://127.0.0.1:8000/v1` | 同上 `:8000` 自动识别（提取 `max_model_len`） |
+| `sglang` | SGLang | `http://127.0.0.1:30000/v1` | 查询 `/v1/models` 与服务特征 |
+
+如需修改本地端口、指定自定义局域网地址或固定 `:8000` 归属平台（如明确使用 `omlx` 或 `splash`），在 `models.json` 中声明对应 provider 的 `baseUrl` 即可覆盖自动探测结果；本机回环端点无需填写 `apiKey`。
+
 ### 模型重试、故障切换与配额停靠
 
 模型请求链路内置了单路由重试、被动配额跟踪、多账户/备用模型故障切换以及长限流自动停靠恢复（`quota_park`）：
