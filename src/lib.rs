@@ -20,6 +20,8 @@ pub mod daemon;
 pub mod diagnostics;
 pub mod exec;
 #[cfg(feature = "local")]
+pub mod forum;
+#[cfg(feature = "local")]
 mod history;
 mod history_types;
 #[cfg(not(feature = "local"))]
@@ -73,7 +75,7 @@ pub use agent::{Session, run_configured};
 pub use ops::{ControlOp, TurnOp, parse_auto_budget};
 
 /// Embedded built-in skills available in both `local` and `--no-default-features` builds.
-pub const BUILTIN_SKILLS: [(&str, &str); 9] = [
+pub const BUILTIN_SKILLS: [(&str, &str); 10] = [
     (
         "praxis-python",
         include_str!("skills/builtin/praxis-python/SKILL.md"),
@@ -114,6 +116,10 @@ pub const BUILTIN_SKILLS: [(&str, &str); 9] = [
     (
         "praxis-acp",
         include_str!("skills/builtin/praxis-acp/SKILL.md"),
+    ),
+    (
+        "praxis-forum",
+        include_str!("skills/builtin/praxis-forum/SKILL.md"),
     ),
 ];
 

@@ -358,6 +358,12 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
     register_blocking(&mut module, "terminal/write", handlers::terminal_write);
     register_blocking(&mut module, "terminal/resize", handlers::terminal_resize);
     register_blocking(&mut module, "terminal/close", handlers::terminal_close);
+    register_blocking_default(&mut module, "forum/list", handlers::forum_list);
+    register_blocking(&mut module, "forum/get", handlers::forum_get);
+    register_blocking(&mut module, "forum/post", handlers::forum_post);
+    register_blocking(&mut module, "forum/reply", handlers::forum_reply);
+    register_blocking(&mut module, "forum/update", handlers::forum_update);
+    register_blocking(&mut module, "forum/delete", handlers::forum_delete);
 
     module
         .register_subscription(

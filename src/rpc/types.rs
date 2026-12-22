@@ -2895,3 +2895,191 @@ pub struct SkillsReadResult {
     pub source: String,
     pub content: String,
 }
+
+/// Summary row for a global forum post returned by `forum/list`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ForumPostSummary {
+    pub id: String,
+    pub title: String,
+    /// Short plain/markdown excerpt of the body (bounded).
+    pub excerpt: String,
+    pub author_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_session_id: Option<String>,
+    pub author_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    pub category: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub pinned: bool,
+    pub status: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub reply_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reply_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reply_by: Option<String>,
+}
+
+/// Full forum post returned by `forum/get`, `forum/post`, and `forum/update`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ForumPostDetail {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    pub author_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_session_id: Option<String>,
+    pub author_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    pub category: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub pinned: bool,
+    pub status: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub reply_count: usize,
+}
+
+/// A reply on a global forum post.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ForumReply {
+    pub id: String,
+    pub post_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_reply_id: Option<String>,
+    pub body: String,
+    pub author_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_session_id: Option<String>,
+    pub author_name: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ForumListParams {
+    #[serde(default)]
+    pub category: Option<String>,
+    /// Filter by status (`open`, `resolved`, `archived`, or `all`). Defaults to non-archived posts.
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub search: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub offset: Option<usize>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ForumListResult {
+    pub posts: Vec<ForumPostSummary>,
+    pub total: usize,
+    pub categories: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ForumGetParams {
+    pub post_id: String,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ForumGetResult {
+    pub post: ForumPostDetail,
+    pub replies: Vec<ForumReply>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ForumCreatePostParams {
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    /// `user`, `agent`, or `system` (defaults to `user` for direct RPC unless `author_session_id` is set, then `agent`).
+    #[serde(default)]
+    pub author_kind: Option<String>,
+    #[serde(default)]
+    pub author_session_id: Option<String>,
+    #[serde(default)]
+    pub author_name: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ForumCreatePostResult {
+    pub post: ForumPostDetail,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ForumCreateReplyParams {
+    pub post_id: String,
+    pub body: String,
+    #[serde(default)]
+    pub parent_reply_id: Option<String>,
+    #[serde(default)]
+    pub author_kind: Option<String>,
+    #[serde(default)]
+    pub author_session_id: Option<String>,
+    #[serde(default)]
+    pub author_name: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ForumCreateReplyResult {
+    pub reply: ForumReply,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ForumUpdatePostParams {
+    pub post_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ForumUpdatePostResult {
+    pub post: ForumPostDetail,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ForumDeletePostParams {
+    pub post_id: String,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ForumDeletePostResult {
+    pub deleted: bool,
+}

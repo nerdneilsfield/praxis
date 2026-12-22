@@ -36,12 +36,16 @@ use praxis::{
         types::{
             AgentsProfilesParams, AgentsProfilesResult, ConfigShowParams, ControlApplyParams,
             ControlApplyResult, DaemonLogsParams, DaemonLogsResult, DaemonStatusResult,
-            HandoffFormat, HandoffResult, SearchScope, SearchSort, SessionCreateParams,
-            SessionCreateResult, SessionHandoffParams, SessionHandoffReadParams,
-            SessionHistoryAroundParams, SessionHistoryAroundResult, SessionIdParams,
-            SessionResolveParams, SessionResolveResult, SessionSearchParams, SessionSearchResult,
-            SessionSummary, SessionsListParams, SessionsListResult, TrustStatusKind,
-            WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams, WorkspaceTrustResult,
+            ForumCreatePostParams, ForumCreatePostResult, ForumCreateReplyParams,
+            ForumCreateReplyResult, ForumDeletePostParams, ForumDeletePostResult, ForumGetParams,
+            ForumGetResult, ForumListParams, ForumListResult, ForumUpdatePostParams,
+            ForumUpdatePostResult, HandoffFormat, HandoffResult, SearchScope, SearchSort,
+            SessionCreateParams, SessionCreateResult, SessionHandoffParams,
+            SessionHandoffReadParams, SessionHistoryAroundParams, SessionHistoryAroundResult,
+            SessionIdParams, SessionResolveParams, SessionResolveResult, SessionSearchParams,
+            SessionSearchResult, SessionSummary, SessionsListParams, SessionsListResult,
+            TrustStatusKind, WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams,
+            WorkspaceTrustResult,
         },
     },
     tui::{RemoteChoice, WorkerConfig, pick_remote_target, resume_command, run as run_tui},
@@ -459,6 +463,11 @@ enum Action {
     Artifacts {
         #[command(subcommand)]
         op: ArtifactsOp,
+    },
+    /// Read and post on the global multi-agent forum
+    Forum {
+        #[command(subcommand)]
+        op: ForumOp,
     },
     /// Show and filter recent log entries
     #[command(visible_alias = "log")]
@@ -1355,6 +1364,14 @@ fn action_forbids_stdout_logs(action: Option<&Action>, is_tui: bool) -> bool {
         Some(Action::Artifacts {
             op: ArtifactsOp::Read { json, .. },
         }) => *json,
+        Some(Action::Forum { op }) => match op {
+            ForumOp::List { json, .. }
+            | ForumOp::Show { json, .. }
+            | ForumOp::Post { json, .. }
+            | ForumOp::Reply { json, .. }
+            | ForumOp::Update { json, .. }
+            | ForumOp::Delete { json, .. } => *json,
+        },
         Some(Action::Logs { .. } | Action::Acp | Action::Open { .. }) => true,
         Some(Action::Daemon(DaemonAction::Status { json })) => *json,
         #[cfg(feature = "local")]
@@ -2316,6 +2333,7 @@ fn cli() -> Result<ExitCode> {
                 json,
             )?,
         },
+        Action::Forum { op } => forum_command(&global, &target, op)?,
         Action::Logs {
             lines,
             follow,
@@ -2704,6 +2722,81 @@ enum ArtifactsOp {
         session: Option<String>,
         #[arg(long)]
         output: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ForumOp {
+    /// List posts on the global forum
+    List {
+        #[arg(long)]
+        category: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
+        #[arg(long)]
+        search: Option<String>,
+        #[arg(short = 'n', long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show a forum post and its replies
+    Show {
+        post_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a new forum post (reads stdin if --body and --body-file are omitted)
+    Post {
+        title: String,
+        #[arg(long, conflicts_with = "body_file")]
+        body: Option<String>,
+        #[arg(long, value_name = "PATH", conflicts_with = "body")]
+        body_file: Option<PathBuf>,
+        #[arg(long)]
+        category: Option<String>,
+        #[arg(long = "tag", value_name = "TAG")]
+        tag: Vec<String>,
+        #[arg(long)]
+        author_name: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reply to a forum post (reads stdin if --body and --body-file are omitted)
+    Reply {
+        post_id: String,
+        #[arg(long, conflicts_with = "body_file")]
+        body: Option<String>,
+        #[arg(long, value_name = "PATH", conflicts_with = "body")]
+        body_file: Option<PathBuf>,
+        #[arg(long)]
+        parent: Option<String>,
+        #[arg(long)]
+        author_name: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update a forum post's status, pin state, or category
+    Update {
+        post_id: String,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long, conflicts_with = "unpin")]
+        pin: bool,
+        #[arg(long, conflicts_with = "pin")]
+        unpin: bool,
+        #[arg(long)]
+        category: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a forum post
+    Delete {
+        post_id: String,
         #[arg(long)]
         json: bool,
     },
@@ -3109,6 +3202,285 @@ fn artifacts_read_command(
     stdout.write_all(content.as_bytes())?;
     if json && !content.ends_with('\n') {
         stdout.write_all(b"\n")?;
+    }
+    Ok(())
+}
+
+fn read_forum_body(body: Option<String>, body_file: Option<PathBuf>) -> Result<String> {
+    if let Some(path) = body_file {
+        return Ok(std::fs::read_to_string(&path)?);
+    }
+    match body {
+        Some(text) if text != "-" => Ok(text),
+        _ => {
+            let mut text = String::new();
+            io::stdin().read_to_string(&mut text)?;
+            Ok(text)
+        }
+    }
+}
+
+fn forum_cli_author() -> (&'static str, Option<String>) {
+    match std::env::var("PRAXIS_SESSION") {
+        Ok(id) if !id.trim().is_empty() => ("agent", Some(id.trim().to_owned())),
+        _ => ("user", None),
+    }
+}
+
+fn forum_author_label(author_name: &str, author_session_id: Option<&str>) -> String {
+    match author_session_id.filter(|s| !s.is_empty()) {
+        Some(sid) if author_name != sid => format!("{author_name} ({sid})"),
+        _ => author_name.to_owned(),
+    }
+}
+
+fn forum_command(global: &Global, target: &RpcTarget, op: ForumOp) -> Result<()> {
+    let style = cli_style::Style::stdout();
+    match op {
+        ForumOp::List {
+            category,
+            status,
+            tag,
+            search,
+            limit,
+            json,
+        } => {
+            let res: ForumListResult = runtime()?.block_on(async {
+                let client = connect_required_rpc(target, true).await?;
+                client
+                    .forum_list(ForumListParams {
+                        category,
+                        status,
+                        tag,
+                        workspace: None,
+                        search,
+                        limit,
+                        offset: None,
+                        origin: None,
+                    })
+                    .await
+                    .map_err(rpc_error)
+            })?;
+            if json {
+                return out_json(&serde_json::to_value(&res)?);
+            }
+            if res.posts.is_empty() {
+                out(style.dim("no forum posts"))?;
+                return Ok(());
+            }
+            if style.enabled() {
+                let rows: Vec<Vec<cli_style::TableCell>> = res
+                    .posts
+                    .iter()
+                    .map(|p| {
+                        let author =
+                            forum_author_label(&p.author_name, p.author_session_id.as_deref());
+                        let title = if p.pinned {
+                            format!("[pin] {}", p.title)
+                        } else {
+                            p.title.clone()
+                        };
+                        vec![
+                            (
+                                p.id.clone(),
+                                cli_style::accent_cell as fn(cli_style::Style, &str) -> String,
+                            ),
+                            (p.category.clone(), cli_style::dim_cell),
+                            (p.status.clone(), cli_style::status_cell),
+                            (p.reply_count.to_string(), cli_style::dim_cell),
+                            (author, cli_style::dim_cell),
+                            (title, cli_style::plain_cell),
+                        ]
+                    })
+                    .collect();
+                out(cli_style::table_lines(
+                    &["ID", "CATEGORY", "STATUS", "REPLIES", "AUTHOR", "TITLE"],
+                    &rows,
+                    style,
+                ))?;
+            } else {
+                for p in &res.posts {
+                    let author = forum_author_label(&p.author_name, p.author_session_id.as_deref());
+                    out(format!(
+                        "{}\t{}\t{}\t{}\t{}\t{}",
+                        p.id, p.category, p.status, p.reply_count, author, p.title
+                    ))?;
+                }
+            }
+        }
+        ForumOp::Show { post_id, json } => {
+            let res: ForumGetResult = runtime()?.block_on(async {
+                let client = connect_required_rpc(target, true).await?;
+                client
+                    .forum_get(ForumGetParams {
+                        post_id,
+                        origin: None,
+                    })
+                    .await
+                    .map_err(rpc_error)
+            })?;
+            if json {
+                return out_json(&serde_json::to_value(&res)?);
+            }
+            let post = &res.post;
+            let author = forum_author_label(&post.author_name, post.author_session_id.as_deref());
+            out(format!(
+                "{} {}",
+                style.bold(&post.title),
+                style.dim(&format!("({})", post.id))
+            ))?;
+            out(format!(
+                "category: {}  status: {}  author: {author}",
+                post.category,
+                style.status(&post.status)
+            ))?;
+            if !post.tags.is_empty() {
+                out(format!("tags: {}", post.tags.join(", ")))?;
+            }
+            if let Some(ws) = post.workspace.as_deref().filter(|s| !s.is_empty()) {
+                out(format!("workspace: {ws}"))?;
+            }
+            if !post.body.is_empty() {
+                out(format!("\n{}", post.body))?;
+            }
+            if !res.replies.is_empty() {
+                out(format!("\n--- Replies ({}) ---", res.replies.len()))?;
+                for r in &res.replies {
+                    let r_author =
+                        forum_author_label(&r.author_name, r.author_session_id.as_deref());
+                    let parent = r
+                        .parent_reply_id
+                        .as_deref()
+                        .map(|p| format!(" -> {p}"))
+                        .unwrap_or_default();
+                    out(format!(
+                        "\n[{}] {r_author}{parent}:\n{}",
+                        style.accent(&r.id),
+                        r.body
+                    ))?;
+                }
+            }
+        }
+        ForumOp::Post {
+            title,
+            body,
+            body_file,
+            category,
+            tag,
+            author_name,
+            json,
+        } => {
+            let body = read_forum_body(body, body_file)?;
+            let (author_kind, author_session_id) = forum_cli_author();
+            let workspace = workspace_arg(global, target, false)?;
+            let res: ForumCreatePostResult = runtime()?.block_on(async {
+                let client = connect_required_rpc(target, true).await?;
+                client
+                    .forum_post(ForumCreatePostParams {
+                        title,
+                        body,
+                        category,
+                        tags: tag,
+                        workspace,
+                        author_kind: Some(author_kind.to_owned()),
+                        author_session_id,
+                        author_name,
+                        origin: None,
+                    })
+                    .await
+                    .map_err(rpc_error)
+            })?;
+            if json {
+                return out_json(&serde_json::to_value(&res)?);
+            }
+            out(&res.post.id)?;
+        }
+        ForumOp::Reply {
+            post_id,
+            body,
+            body_file,
+            parent,
+            author_name,
+            json,
+        } => {
+            let body = read_forum_body(body, body_file)?;
+            let (author_kind, author_session_id) = forum_cli_author();
+            let res: ForumCreateReplyResult = runtime()?.block_on(async {
+                let client = connect_required_rpc(target, true).await?;
+                client
+                    .forum_reply(ForumCreateReplyParams {
+                        post_id,
+                        body,
+                        parent_reply_id: parent,
+                        author_kind: Some(author_kind.to_owned()),
+                        author_session_id,
+                        author_name,
+                        origin: None,
+                    })
+                    .await
+                    .map_err(rpc_error)
+            })?;
+            if json {
+                return out_json(&serde_json::to_value(&res)?);
+            }
+            out(&res.reply.id)?;
+        }
+        ForumOp::Update {
+            post_id,
+            status,
+            pin,
+            unpin,
+            category,
+            json,
+        } => {
+            let pinned = if pin {
+                Some(true)
+            } else if unpin {
+                Some(false)
+            } else {
+                None
+            };
+            let res: ForumUpdatePostResult = runtime()?.block_on(async {
+                let client = connect_required_rpc(target, true).await?;
+                client
+                    .forum_update(ForumUpdatePostParams {
+                        post_id,
+                        title: None,
+                        body: None,
+                        category,
+                        tags: None,
+                        pinned,
+                        status,
+                        origin: None,
+                    })
+                    .await
+                    .map_err(rpc_error)
+            })?;
+            if json {
+                return out_json(&serde_json::to_value(&res)?);
+            }
+            out(format!("updated {} ({})", res.post.id, res.post.status))?;
+        }
+        ForumOp::Delete { post_id, json } => {
+            let res: ForumDeletePostResult = runtime()?.block_on(async {
+                let client = connect_required_rpc(target, true).await?;
+                client
+                    .forum_delete(ForumDeletePostParams {
+                        post_id: post_id.clone(),
+                        origin: None,
+                    })
+                    .await
+                    .map_err(rpc_error)
+            })?;
+            if json {
+                return out_json(&serde_json::to_value(&res)?);
+            }
+            if res.deleted {
+                out(format!("deleted {post_id}"))?;
+            } else {
+                out(format!("not found: {post_id}"))?;
+            }
+        }
     }
     Ok(())
 }

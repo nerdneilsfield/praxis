@@ -866,6 +866,53 @@ pub(crate) enum Request {
         #[serde(default)]
         backend: Option<String>,
     },
+    #[serde(rename = "forum_list")]
+    ForumList {
+        #[serde(default)]
+        category: Option<String>,
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        tag: Option<String>,
+        #[serde(default)]
+        workspace: Option<String>,
+        #[serde(default)]
+        search: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+        #[serde(default)]
+        offset: Option<usize>,
+    },
+    #[serde(rename = "forum_get")]
+    ForumGet { post_id: String },
+    #[serde(rename = "forum_post")]
+    ForumPost {
+        title: String,
+        body: String,
+        #[serde(default)]
+        category: Option<String>,
+        #[serde(default)]
+        tags: Vec<String>,
+    },
+    #[serde(rename = "forum_reply")]
+    ForumReply {
+        post_id: String,
+        body: String,
+        #[serde(default)]
+        parent_reply_id: Option<String>,
+    },
+    #[serde(rename = "forum_update")]
+    ForumUpdate {
+        post_id: String,
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        pinned: Option<bool>,
+        #[serde(default)]
+        category: Option<String>,
+        #[serde(default)]
+        tags: Option<Vec<String>>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1344,6 +1391,7 @@ pub(crate) fn code_of(message: &str) -> &'static str {
         || message.starts_with("unknown watch ")
         || message.starts_with("unknown MCP server ")
         || message.starts_with("unknown todo id ")
+        || message.starts_with("unknown forum ")
         || message == "Query returned no rows"
     {
         "not_found"
@@ -1361,6 +1409,8 @@ pub(crate) fn code_of(message: &str) -> &'static str {
         || message.starts_with("ui ")
         || message.starts_with("invalid form ")
         || message.starts_with("ambiguous artifact id ")
+        || message.starts_with("ambiguous forum ")
+        || message.starts_with("invalid forum ")
         || message.starts_with("progress ")
         || message.starts_with("notify ")
         || message.starts_with("ambiguous job name ")
@@ -2294,6 +2344,64 @@ mod tests {
             handoff_read,
             super::Request::HandoffRead { handoff_id, session_id: Some(sid) }
             if handoff_id == "h1" && sid == "s1"
+        ));
+
+        let forum_list: super::Request = serde_json::from_value(serde_json::json!({
+            "op": "forum_list",
+            "category": "findings",
+            "limit": 10
+        }))
+        .unwrap();
+        assert!(matches!(
+            forum_list,
+            super::Request::ForumList {
+                category: Some(cat),
+                limit: Some(10),
+                offset: None,
+                ..
+            } if cat == "findings"
+        ));
+
+        let forum_post: super::Request = serde_json::from_value(serde_json::json!({
+            "op": "forum_post",
+            "title": "hello",
+            "body": "world"
+        }))
+        .unwrap();
+        assert!(matches!(
+            forum_post,
+            super::Request::ForumPost { title, body, category: None, tags }
+            if title == "hello" && body == "world" && tags.is_empty()
+        ));
+
+        let forum_reply: super::Request = serde_json::from_value(serde_json::json!({
+            "op": "forum_reply",
+            "post_id": "p1",
+            "body": "reply body",
+            "parent_reply_id": "r0"
+        }))
+        .unwrap();
+        assert!(matches!(
+            forum_reply,
+            super::Request::ForumReply { post_id, body, parent_reply_id: Some(p) }
+            if post_id == "p1" && body == "reply body" && p == "r0"
+        ));
+
+        let forum_update: super::Request = serde_json::from_value(serde_json::json!({
+            "op": "forum_update",
+            "post_id": "p1",
+            "status": "resolved",
+            "pinned": true
+        }))
+        .unwrap();
+        assert!(matches!(
+            forum_update,
+            super::Request::ForumUpdate {
+                post_id,
+                status: Some(st),
+                pinned: Some(true),
+                ..
+            } if post_id == "p1" && st == "resolved"
         ));
     }
 }

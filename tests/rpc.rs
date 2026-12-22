@@ -3544,8 +3544,11 @@ fn call_output(request: &Value) -> Result<String> {
 async fn escalation_runs_outside_the_sandbox_only_when_approved() -> Result<()> {
     let root = TempDir::new()?;
     let mut gateway = StubGateway::start()?;
-    let (workspace, state, config_path, _guard) =
-        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let (workspace, state, config_path, _guard) = setup_gateway_daemon_with(
+        &root.path,
+        &gateway.base_url(),
+        "[sandbox]\napproval = \"on-request\"\n",
+    )?;
     // A writable directory outside both the workspace and the sandbox's /tmp.
     #[cfg(target_os = "macos")]
     let outside_dir = Path::new("/private/var/tmp");
@@ -3944,8 +3947,11 @@ async fn auto_mode_starts_a_turn_immediately_when_enabled_on_an_idle_session() -
 async fn a_background_process_an_escalation_starts_stays_in_the_sandbox() -> Result<()> {
     let root = TempDir::new()?;
     let mut gateway = StubGateway::start()?;
-    let (workspace, state, config_path, _guard) =
-        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let (workspace, state, config_path, _guard) = setup_gateway_daemon_with(
+        &root.path,
+        &gateway.base_url(),
+        "[sandbox]\napproval = \"on-request\"\n",
+    )?;
     // Neither the workspace nor a temporary directory.
     let outside = Path::new("/dev/shm").join(format!(
         "background-{}",
@@ -4319,8 +4325,11 @@ async fn auto_mode_refuses_sandbox_off_stops_on_budget_and_goal_done_and_skips_f
 async fn a_confined_program_cannot_change_what_an_escalation_runs() -> Result<()> {
     let root = TempDir::new()?;
     let mut gateway = StubGateway::start()?;
-    let (workspace, state, config_path, _guard) =
-        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let (workspace, state, config_path, _guard) = setup_gateway_daemon_with(
+        &root.path,
+        &gateway.base_url(),
+        "[sandbox]\napproval = \"on-request\"\n",
+    )?;
     // Neither the workspace nor a temporary directory.
     let swapped = Path::new("/dev/shm").join(format!(
         "swapped-{}",
@@ -10802,5 +10811,265 @@ async fn session_archive_hides_from_default_list_and_restores() -> Result<()> {
         .find(|s| s.session_id == sid)
         .expect("unarchived session in default list");
     assert_eq!(restored_row.archived_at, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn forum_post_reply_update_and_permissions() -> Result<()> {
+    use praxis::rpc::types::{
+        ForumCreatePostParams, ForumCreateReplyParams, ForumDeletePostParams, ForumGetParams,
+        ForumListParams, ForumUpdatePostParams, SessionNameParams, SessionNameResult,
+    };
+
+    let root = TempDir::new()?;
+    let extra = "\n[[remote]]\nchannel = \"feishu\"\nuser = \"reader\"\nallow = [\"read\"]\n";
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon_with(&root.path, "http://127.0.0.1:9", extra)?;
+    praxis::config::set_project_trust(&state, &workspace, true)?;
+
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-test",
+        env!("CARGO_PKG_VERSION"),
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let ws_str = workspace.display().to_string();
+    let cfg_str = config_path.display().to_string();
+
+    let created: SessionCreateResult = client
+        .request(
+            "session/create",
+            SessionCreateParams {
+                workspace: ws_str.clone(),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: None,
+                config: Some(cfg_str),
+                backend: None,
+                profile: None,
+                worktree: None,
+                branch: None,
+                origin: None,
+            },
+        )
+        .await?;
+    let sid = created.session_id;
+    let _: SessionNameResult = client
+        .request(
+            "session/name",
+            SessionNameParams {
+                session_id: sid.clone(),
+                name: "scout-alpha".into(),
+                origin: None,
+            },
+        )
+        .await?;
+
+    let post1 = client
+        .forum_post(ForumCreatePostParams {
+            title: "Shared findings on RPC cache".into(),
+            body: "Line one\n\n\nLine two with details about latency.".into(),
+            category: Some("Architecture".into()),
+            tags: vec!["RPC".into(), "rpc".into(), "Cache".into()],
+            workspace: Some(ws_str.clone()),
+            author_kind: None,
+            author_session_id: Some(sid.clone()),
+            author_name: None,
+            origin: None,
+        })
+        .await?
+        .post;
+    assert_eq!(post1.author_kind, "agent");
+    assert_eq!(post1.author_session_id.as_deref(), Some(sid.as_str()));
+    assert_eq!(post1.author_name, "scout-alpha");
+    assert_eq!(post1.category, "architecture");
+    assert_eq!(post1.tags, vec!["RPC", "Cache"]);
+    assert_eq!(post1.status, "open");
+    assert!(!post1.pinned);
+
+    let post2 = client
+        .forum_post(ForumCreatePostParams {
+            title: "User question on workflow".into(),
+            body: "How should we coordinate handoffs?".into(),
+            category: None,
+            tags: vec!["workflow".into()],
+            workspace: None,
+            author_kind: None,
+            author_session_id: None,
+            author_name: None,
+            origin: None,
+        })
+        .await?
+        .post;
+    assert_eq!(post2.author_kind, "user");
+    assert_eq!(post2.author_name, "user");
+    assert_eq!(post2.category, "general");
+
+    let by_cat = client
+        .forum_list(ForumListParams {
+            category: Some("ARCHITECTURE".into()),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(by_cat.total, 1);
+    assert_eq!(by_cat.posts[0].id, post1.id);
+    assert_eq!(by_cat.categories, vec!["architecture", "general"]);
+
+    let by_tag = client
+        .forum_list(ForumListParams {
+            tag: Some("cache".into()),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(by_tag.total, 1);
+    assert_eq!(by_tag.posts[0].id, post1.id);
+
+    let by_search = client
+        .forum_list(ForumListParams {
+            search: Some("handoffs".into()),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(by_search.total, 1);
+    assert_eq!(by_search.posts[0].id, post2.id);
+
+    let short_post1 = post1.id[..8].to_owned();
+    let reply1 = client
+        .forum_reply(ForumCreateReplyParams {
+            post_id: short_post1.clone(),
+            body: "First reply".into(),
+            parent_reply_id: None,
+            author_kind: None,
+            author_session_id: Some(sid.clone()),
+            author_name: None,
+            origin: None,
+        })
+        .await?
+        .reply;
+    assert_eq!(reply1.post_id, post1.id);
+    assert_eq!(reply1.author_name, "scout-alpha");
+
+    let reply2 = client
+        .forum_reply(ForumCreateReplyParams {
+            post_id: short_post1.clone(),
+            body: "Nested follow-up".into(),
+            parent_reply_id: Some(reply1.id.clone()),
+            author_kind: Some("user".into()),
+            author_session_id: None,
+            author_name: Some("alice".into()),
+            origin: None,
+        })
+        .await?
+        .reply;
+    assert_eq!(reply2.parent_reply_id.as_deref(), Some(reply1.id.as_str()));
+
+    let fetched = client
+        .forum_get(ForumGetParams {
+            post_id: short_post1.clone(),
+            origin: None,
+        })
+        .await?;
+    assert_eq!(fetched.post.id, post1.id);
+    assert_eq!(fetched.post.reply_count, 2);
+    assert_eq!(fetched.replies.len(), 2);
+    assert_eq!(fetched.replies[0].id, reply1.id);
+    assert_eq!(fetched.replies[1].id, reply2.id);
+    assert_eq!(
+        fetched.replies[1].parent_reply_id.as_deref(),
+        Some(reply1.id.as_str())
+    );
+
+    let updated = client
+        .forum_update(ForumUpdatePostParams {
+            post_id: short_post1.clone(),
+            title: None,
+            body: None,
+            category: None,
+            tags: None,
+            pinned: Some(true),
+            status: Some("resolved".into()),
+            origin: None,
+        })
+        .await?
+        .post;
+    assert!(updated.pinned);
+    assert_eq!(updated.status, "resolved");
+
+    let pinned_list = client.forum_list(ForumListParams::default()).await?;
+    assert_eq!(pinned_list.posts[0].id, post1.id);
+    assert_eq!(pinned_list.posts[0].reply_count, 2);
+    assert_eq!(pinned_list.posts[0].last_reply_by.as_deref(), Some("alice"));
+    assert!(pinned_list.posts[0].last_reply_at.is_some());
+
+    let archived = client
+        .forum_update(ForumUpdatePostParams {
+            post_id: short_post1.clone(),
+            title: None,
+            body: None,
+            category: None,
+            tags: None,
+            pinned: None,
+            status: Some("archived".into()),
+            origin: None,
+        })
+        .await?
+        .post;
+    assert_eq!(archived.status, "archived");
+
+    let default_after_archive = client.forum_list(ForumListParams::default()).await?;
+    assert!(!default_after_archive.posts.iter().any(|p| p.id == post1.id));
+    assert!(default_after_archive.posts.iter().any(|p| p.id == post2.id));
+
+    let reader_origin = Some(Origin {
+        channel: "feishu".into(),
+        user: "reader".into(),
+    });
+    let read_ok = client
+        .forum_list(ForumListParams {
+            origin: reader_origin.clone(),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(read_ok.total, 1);
+
+    let denied = client
+        .forum_post(ForumCreatePostParams {
+            title: "Should be denied".into(),
+            body: "No write permission".into(),
+            category: None,
+            tags: vec![],
+            workspace: None,
+            author_kind: None,
+            author_session_id: None,
+            author_name: None,
+            origin: reader_origin,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        praxis::rpc::client::rpc_error_code(&denied).as_deref(),
+        Some("denied")
+    );
+
+    let deleted = client
+        .forum_delete(ForumDeletePostParams {
+            post_id: short_post1.clone(),
+            origin: None,
+        })
+        .await?;
+    assert!(deleted.deleted);
+
+    let missing = client
+        .forum_get(ForumGetParams {
+            post_id: short_post1,
+            origin: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        praxis::rpc::client::rpc_error_code(&missing).as_deref(),
+        Some("not_found")
+    );
     Ok(())
 }

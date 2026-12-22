@@ -837,6 +837,54 @@ pub fn document() -> Value {
     let r = generator.subschema_for::<types::EmptyResult>().to_value();
     add("terminal/close", p, r);
 
+    let p = generator
+        .subschema_for::<types::ForumListParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::ForumListResult>()
+        .to_value();
+    add("forum/list", p, r);
+
+    let p = generator
+        .subschema_for::<types::ForumGetParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::ForumGetResult>()
+        .to_value();
+    add("forum/get", p, r);
+
+    let p = generator
+        .subschema_for::<types::ForumCreatePostParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::ForumCreatePostResult>()
+        .to_value();
+    add("forum/post", p, r);
+
+    let p = generator
+        .subschema_for::<types::ForumCreateReplyParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::ForumCreateReplyResult>()
+        .to_value();
+    add("forum/reply", p, r);
+
+    let p = generator
+        .subschema_for::<types::ForumUpdatePostParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::ForumUpdatePostResult>()
+        .to_value();
+    add("forum/update", p, r);
+
+    let p = generator
+        .subschema_for::<types::ForumDeletePostParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::ForumDeletePostResult>()
+        .to_value();
+    add("forum/delete", p, r);
+
     let subscriptions = json!({
         "session/subscribe": {
             "unsubscribe": "session/unsubscribe",

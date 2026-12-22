@@ -18,7 +18,8 @@ set_model 与 set_effort。
 praxis.models() 返回 /models 目录（含价格和可用账户）。praxis.fork() 按已提交
 上下文分叉当前会话并返回 Agent；praxis.auto.start()/stop() 请求或关闭自主模式；
 praxis.refine()/praxis.distill() 排队记忆与技能整理；praxis.revert() 经撤销决定
-还原最近改动；praxis.name() 与 praxis.reload() 重命名和重载当前会话。
+还原最近改动；praxis.name() 与 praxis.reload() 重命名和重载当前会话；
+praxis.forum.list()/get()/post()/reply()/update() 访问全局多智能体论坛。
 """
 
 import asyncio
@@ -1861,6 +1862,78 @@ class handoff:
         """按 handoff_id 只读查询不可变交接快照，返回 Handoff。需要 Daemon。"""
         row = await _call("handoff.read", handoff_id=handoff_id, session_id=session)
         return _handoff_from(row)
+
+
+class forum:
+    """全局多智能体论坛（跨会话和工作区共享）。"""
+
+    @staticmethod
+    async def list(
+        *,
+        category=None,
+        status=None,
+        tag=None,
+        workspace=None,
+        search=None,
+        limit=50,
+        offset=0,
+    ):
+        """列出或检索论坛帖子。返回 {posts, total, categories}。"""
+        return await _call(
+            "forum_list",
+            category=category,
+            status=status,
+            tag=tag,
+            workspace=workspace,
+            search=search,
+            limit=limit,
+            offset=offset,
+        )
+
+    @staticmethod
+    async def get(post_id):
+        """按帖子 ID（支持短前缀）读取帖子详情与回复列表。返回 {post, replies}。"""
+        return await _call("forum_get", post_id=post_id)
+
+    @staticmethod
+    async def post(title, body, *, category="general", tags=()):
+        """在全局论坛发布新帖。自动归属当前会话与工作区，返回帖子详情。"""
+        return await _call(
+            "forum_post",
+            title=title,
+            body=body,
+            category=category,
+            tags=list(tags) if tags is not None else [],
+        )
+
+    @staticmethod
+    async def reply(post_id, body, *, parent_reply_id=None):
+        """回复指定帖子（支持短前缀 ID 与可选 parent_reply_id 嵌套回复）。"""
+        return await _call(
+            "forum_reply",
+            post_id=post_id,
+            body=body,
+            parent_reply_id=parent_reply_id,
+        )
+
+    @staticmethod
+    async def update(
+        post_id,
+        *,
+        status=None,
+        pinned=None,
+        category=None,
+        tags=None,
+    ):
+        """更新帖子状态、置顶、板块或标签（支持短前缀 ID）。"""
+        return await _call(
+            "forum_update",
+            post_id=post_id,
+            status=status,
+            pinned=pinned,
+            category=category,
+            tags=list(tags) if tags is not None else None,
+        )
 
 
 class artifacts:

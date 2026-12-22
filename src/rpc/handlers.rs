@@ -10,41 +10,45 @@ use super::{
         AuthProviderStatus, AuthStatusParams, AuthStatusResult, ClientSurfaceInfo,
         ConfigShowParams, ControlApplyParams, ControlApplyResult, DaemonLogsParams,
         DaemonLogsResult, DaemonStopResult, DecisionAnswerParams, DecisionAnswerResult,
-        DoctorRunParams, EmptyResult, GitAction, GitLogCommit, GitStatusEntry, GoalBlockInfo,
-        GroupAddParams, GroupCancelResult, GroupGetResult, GroupListParams, GroupListResult,
-        GroupMembersResult, GroupNameParams, GroupSendParams, GroupSendResult, GroupSent,
-        HandoffFormat, HandoffResult, InboxDismissParams, InboxDismissResult, InboxQueueParams,
-        InboxQueueResult, InboxRedirectParams, InboxRedirectResult, InboxSteerParams,
-        InboxSteerResult, JobInfo, JobsGetParams, JobsListParams, JobsListResult, JobsReadParams,
-        JobsReadResult, JobsStartParams, JobsStopParams, MAX_FILE_RPC_BYTES, ModelsListParams,
-        Origin, RpcErrorCode, RpcErrorData, ScheduleAddParams, ScheduleInfo, ScheduleListParams,
-        ScheduleListResult, ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult,
-        SessionArchiveParams, SessionArchiveResult, SessionAskUserParams, SessionAskUserResult,
-        SessionBlobParams, SessionBlobResult, SessionBtwCancelParams, SessionBtwParams,
-        SessionBtwResult, SessionCreateParams, SessionCreateResult, SessionDiscardResult,
-        SessionEnqueueParams, SessionEvent, SessionExportParams, SessionExportResult,
-        SessionForkParams, SessionForkResult, SessionHandoffParams, SessionHandoffReadParams,
-        SessionHistoryAroundParams, SessionHistoryAroundResult, SessionHistoryPageParams,
-        SessionHistoryPageResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
-        SessionImportParams, SessionImportPreviewParams, SessionImportPreviewResult,
-        SessionImportResult, SessionNameParams, SessionNameResult, SessionPeerControlParams,
-        SessionPeerStatusResult, SessionPeersResult, SessionPendingResult,
-        SessionQuestionReplyParams, SessionReplyResult, SessionResolveParams, SessionResolveResult,
-        SessionRevertResult, SessionRunState, SessionSummary, SessionUnwatchParams,
-        SessionWatchInfo, SessionWatchParams, SessionWatchResult, SessionWatchesParams,
-        SessionWatchesResult, SessionWebSearchesParams, SessionWebSearchesResult,
-        SessionWorktreeRemoveParams, SessionsListParams, SessionsListResult, SkillsReadParams,
-        SkillsReadResult, TerminalCloseParams, TerminalCreateParams, TerminalInfo,
-        TerminalListParams, TerminalListResult, TerminalResizeParams, TerminalSubscribeParams,
-        TerminalWriteParams, TrustStatusKind, TurnCancelParams, TurnCancelResult, TurnStartParams,
-        TurnStartResult, UiPanelInfo, UiPanelsParams, UiPanelsResult, WebCrawlParams,
-        WebFetchParams, WebFetchResult, WebMapParams, WebScrapeParams, WebSearchParams,
-        WebSearchRecord, WebSearchRpcResult, WorkspaceCompleteParams, WorkspaceCompleteResult,
-        WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceFileReadParams,
-        WorkspaceFileReadResult, WorkspaceFileWriteParams, WorkspaceFileWriteResult,
-        WorkspaceGitActionParams, WorkspaceGitActionResult, WorkspaceGitResult,
-        WorkspaceGitStatusParams, WorkspaceGitStatusResult, WorkspaceListParams,
-        WorkspaceListResult, WorkspaceTrustParams, WorkspaceTrustResult,
+        DoctorRunParams, EmptyResult, ForumCreatePostParams, ForumCreatePostResult,
+        ForumCreateReplyParams, ForumCreateReplyResult, ForumDeletePostParams,
+        ForumDeletePostResult, ForumGetParams, ForumGetResult, ForumListParams, ForumListResult,
+        ForumUpdatePostParams, ForumUpdatePostResult, GitAction, GitLogCommit, GitStatusEntry,
+        GoalBlockInfo, GroupAddParams, GroupCancelResult, GroupGetResult, GroupListParams,
+        GroupListResult, GroupMembersResult, GroupNameParams, GroupSendParams, GroupSendResult,
+        GroupSent, HandoffFormat, HandoffResult, InboxDismissParams, InboxDismissResult,
+        InboxQueueParams, InboxQueueResult, InboxRedirectParams, InboxRedirectResult,
+        InboxSteerParams, InboxSteerResult, JobInfo, JobsGetParams, JobsListParams, JobsListResult,
+        JobsReadParams, JobsReadResult, JobsStartParams, JobsStopParams, MAX_FILE_RPC_BYTES,
+        ModelsListParams, Origin, RpcErrorCode, RpcErrorData, ScheduleAddParams, ScheduleInfo,
+        ScheduleListParams, ScheduleListResult, ScheduleRemoveParams, ScheduleRunsParams,
+        ScheduleRunsResult, SessionArchiveParams, SessionArchiveResult, SessionAskUserParams,
+        SessionAskUserResult, SessionBlobParams, SessionBlobResult, SessionBtwCancelParams,
+        SessionBtwParams, SessionBtwResult, SessionCreateParams, SessionCreateResult,
+        SessionDiscardResult, SessionEnqueueParams, SessionEvent, SessionExportParams,
+        SessionExportResult, SessionForkParams, SessionForkResult, SessionHandoffParams,
+        SessionHandoffReadParams, SessionHistoryAroundParams, SessionHistoryAroundResult,
+        SessionHistoryPageParams, SessionHistoryPageResult, SessionHistoryParams,
+        SessionHistoryResult, SessionIdParams, SessionImportParams, SessionImportPreviewParams,
+        SessionImportPreviewResult, SessionImportResult, SessionNameParams, SessionNameResult,
+        SessionPeerControlParams, SessionPeerStatusResult, SessionPeersResult,
+        SessionPendingResult, SessionQuestionReplyParams, SessionReplyResult, SessionResolveParams,
+        SessionResolveResult, SessionRevertResult, SessionRunState, SessionSummary,
+        SessionUnwatchParams, SessionWatchInfo, SessionWatchParams, SessionWatchResult,
+        SessionWatchesParams, SessionWatchesResult, SessionWebSearchesParams,
+        SessionWebSearchesResult, SessionWorktreeRemoveParams, SessionsListParams,
+        SessionsListResult, SkillsReadParams, SkillsReadResult, TerminalCloseParams,
+        TerminalCreateParams, TerminalInfo, TerminalListParams, TerminalListResult,
+        TerminalResizeParams, TerminalSubscribeParams, TerminalWriteParams, TrustStatusKind,
+        TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult, UiPanelInfo,
+        UiPanelsParams, UiPanelsResult, WebCrawlParams, WebFetchParams, WebFetchResult,
+        WebMapParams, WebScrapeParams, WebSearchParams, WebSearchRecord, WebSearchRpcResult,
+        WorkspaceCompleteParams, WorkspaceCompleteResult, WorkspaceConfigParams,
+        WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceFileReadParams, WorkspaceFileReadResult,
+        WorkspaceFileWriteParams, WorkspaceFileWriteResult, WorkspaceGitActionParams,
+        WorkspaceGitActionResult, WorkspaceGitResult, WorkspaceGitStatusParams,
+        WorkspaceGitStatusResult, WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams,
+        WorkspaceTrustResult,
     },
 };
 use crate::{
@@ -5647,6 +5651,85 @@ pub(super) fn prepare_terminal_subscribe(
 ) -> std::result::Result<crate::pty::PtySubscribeSnapshot, ErrorObjectOwned> {
     reject_remote(params.origin.as_ref(), "terminal/subscribe")?;
     svc.pty.subscribe(&params.terminal_id).map_err(map_pty_err)
+}
+
+fn map_forum_err(err: Box<dyn std::error::Error>) -> ErrorObjectOwned {
+    let msg = err.to_string();
+    let code = if msg.starts_with("unknown forum post") || msg.starts_with("unknown parent reply") {
+        RpcErrorCode::NotFound
+    } else if msg.contains("cannot be empty")
+        || msg.contains("must be at most")
+        || msg.contains("exceeds maximum")
+        || msg.contains("too many tags")
+        || msg.starts_with("invalid ")
+        || msg.starts_with("ambiguous forum post")
+        || msg.contains("belongs to another post")
+    {
+        RpcErrorCode::Invalid
+    } else {
+        RpcErrorCode::Failed
+    };
+    rpc_error(code, msg)
+}
+
+pub(super) fn forum_list(
+    svc: &Service,
+    params: ForumListParams,
+) -> std::result::Result<ForumListResult, ErrorObjectOwned> {
+    check_origin(svc, params.origin.as_ref(), Permission::Read, None)?;
+    crate::forum::list_posts(&svc.state, &params).map_err(map_forum_err)
+}
+
+pub(super) fn forum_get(
+    svc: &Service,
+    params: ForumGetParams,
+) -> std::result::Result<ForumGetResult, ErrorObjectOwned> {
+    check_origin(svc, params.origin.as_ref(), Permission::Read, None)?;
+    let post_id =
+        crate::forum::resolve_post_id(&svc.state, &params.post_id).map_err(map_forum_err)?;
+    crate::forum::get_post(&svc.state, &post_id).map_err(map_forum_err)
+}
+
+pub(super) fn forum_post(
+    svc: &Service,
+    params: ForumCreatePostParams,
+) -> std::result::Result<ForumCreatePostResult, ErrorObjectOwned> {
+    check_origin(svc, params.origin.as_ref(), Permission::Message, None)?;
+    let post = crate::forum::create_post(&svc.state, &params).map_err(map_forum_err)?;
+    Ok(ForumCreatePostResult { post })
+}
+
+pub(super) fn forum_reply(
+    svc: &Service,
+    mut params: ForumCreateReplyParams,
+) -> std::result::Result<ForumCreateReplyResult, ErrorObjectOwned> {
+    check_origin(svc, params.origin.as_ref(), Permission::Message, None)?;
+    params.post_id =
+        crate::forum::resolve_post_id(&svc.state, &params.post_id).map_err(map_forum_err)?;
+    let reply = crate::forum::create_reply(&svc.state, &params).map_err(map_forum_err)?;
+    Ok(ForumCreateReplyResult { reply })
+}
+
+pub(super) fn forum_update(
+    svc: &Service,
+    mut params: ForumUpdatePostParams,
+) -> std::result::Result<ForumUpdatePostResult, ErrorObjectOwned> {
+    check_origin(svc, params.origin.as_ref(), Permission::Control, None)?;
+    params.post_id =
+        crate::forum::resolve_post_id(&svc.state, &params.post_id).map_err(map_forum_err)?;
+    let post = crate::forum::update_post(&svc.state, &params).map_err(map_forum_err)?;
+    Ok(ForumUpdatePostResult { post })
+}
+
+pub(super) fn forum_delete(
+    svc: &Service,
+    params: ForumDeletePostParams,
+) -> std::result::Result<ForumDeletePostResult, ErrorObjectOwned> {
+    check_origin(svc, params.origin.as_ref(), Permission::Control, None)?;
+    let post_id =
+        crate::forum::resolve_post_id(&svc.state, &params.post_id).map_err(map_forum_err)?;
+    let deleted = crate::forum::delete_post(&svc.state, &post_id).map_err(map_forum_err)?;
+    Ok(ForumDeletePostResult { deleted })
 }
 
 #[cfg(test)]

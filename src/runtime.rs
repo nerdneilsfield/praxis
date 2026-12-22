@@ -1707,6 +1707,107 @@ impl Kernels {
                                         let turn = history.turn_id().to_owned();
                                         json!(history.update_todo(&turn, id, status, text)?)
                                     }
+                                    Request::ForumList {
+                                        category,
+                                        status,
+                                        tag,
+                                        workspace,
+                                        search,
+                                        limit,
+                                        offset,
+                                    } => {
+                                        let params = crate::rpc::types::ForumListParams {
+                                            category,
+                                            status,
+                                            tag,
+                                            workspace,
+                                            search,
+                                            limit,
+                                            offset,
+                                            origin: None,
+                                        };
+                                        serde_json::to_value(crate::forum::list_posts(
+                                            &history.state,
+                                            &params,
+                                        )?)?
+                                    }
+                                    Request::ForumGet { post_id } => {
+                                        let resolved_id =
+                                            crate::forum::resolve_post_id(&history.state, &post_id)?;
+                                        serde_json::to_value(crate::forum::get_post(
+                                            &history.state,
+                                            &resolved_id,
+                                        )?)?
+                                    }
+                                    Request::ForumPost {
+                                        title,
+                                        body,
+                                        category,
+                                        tags,
+                                    } => {
+                                        let params = crate::rpc::types::ForumCreatePostParams {
+                                            title,
+                                            body,
+                                            category,
+                                            tags,
+                                            workspace: Some(
+                                                history.workspace.to_string_lossy().into_owned(),
+                                            ),
+                                            author_kind: Some("agent".into()),
+                                            author_session_id: Some(history.session.clone()),
+                                            author_name: None,
+                                            origin: None,
+                                        };
+                                        serde_json::to_value(crate::forum::create_post(
+                                            &history.state,
+                                            &params,
+                                        )?)?
+                                    }
+                                    Request::ForumReply {
+                                        post_id,
+                                        body,
+                                        parent_reply_id,
+                                    } => {
+                                        let resolved_id =
+                                            crate::forum::resolve_post_id(&history.state, &post_id)?;
+                                        let params = crate::rpc::types::ForumCreateReplyParams {
+                                            post_id: resolved_id,
+                                            body,
+                                            parent_reply_id,
+                                            author_kind: Some("agent".into()),
+                                            author_session_id: Some(history.session.clone()),
+                                            author_name: None,
+                                            origin: None,
+                                        };
+                                        serde_json::to_value(crate::forum::create_reply(
+                                            &history.state,
+                                            &params,
+                                        )?)?
+                                    }
+                                    Request::ForumUpdate {
+                                        post_id,
+                                        status,
+                                        pinned,
+                                        category,
+                                        tags,
+                                    } => {
+                                        let resolved_id =
+                                            crate::forum::resolve_post_id(&history.state, &post_id)?;
+                                        let params = crate::rpc::types::ForumUpdatePostParams {
+                                            post_id: resolved_id,
+                                            title: None,
+                                            body: None,
+                                            category,
+                                            tags,
+                                            pinned,
+                                            status,
+                                            origin: None,
+                                        };
+                                        serde_json::to_value(crate::forum::update_post(
+                                            &history.state,
+                                            &params,
+                                        )?)?
+                                    }
                                     Request::AgentSpawn { .. }
                                     | Request::AgentList
                                     | Request::AgentStatus { .. }

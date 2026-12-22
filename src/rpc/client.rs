@@ -3,9 +3,13 @@
 use super::{
     PROTOCOL_VERSION, build_id,
     types::{
-        ClientInfo, DaemonStatusResult, DaemonStopResult, EventsWatchParams, InitializeParams,
-        InitializeResult, SessionArchiveParams, SessionArchiveResult, SessionNotification,
-        SessionSubscribeParams, SessionsListParams, SessionsListResult, WatchNotification,
+        ClientInfo, DaemonStatusResult, DaemonStopResult, EventsWatchParams, ForumCreatePostParams,
+        ForumCreatePostResult, ForumCreateReplyParams, ForumCreateReplyResult,
+        ForumDeletePostParams, ForumDeletePostResult, ForumGetParams, ForumGetResult,
+        ForumListParams, ForumListResult, ForumUpdatePostParams, ForumUpdatePostResult,
+        InitializeParams, InitializeResult, SessionArchiveParams, SessionArchiveResult,
+        SessionNotification, SessionSubscribeParams, SessionsListParams, SessionsListResult,
+        WatchNotification,
     },
 };
 #[cfg(feature = "local")]
@@ -400,6 +404,52 @@ impl RpcClient {
                     origin: None,
                 }),
             )
+            .await
+    }
+
+    pub async fn forum_list(
+        &self,
+        params: ForumListParams,
+    ) -> std::result::Result<ForumListResult, RpcClientError> {
+        self.inner.request("forum/list", NamedParams(params)).await
+    }
+
+    pub async fn forum_get(
+        &self,
+        params: ForumGetParams,
+    ) -> std::result::Result<ForumGetResult, RpcClientError> {
+        self.inner.request("forum/get", NamedParams(params)).await
+    }
+
+    pub async fn forum_post(
+        &self,
+        params: ForumCreatePostParams,
+    ) -> std::result::Result<ForumCreatePostResult, RpcClientError> {
+        self.inner.request("forum/post", NamedParams(params)).await
+    }
+
+    pub async fn forum_reply(
+        &self,
+        params: ForumCreateReplyParams,
+    ) -> std::result::Result<ForumCreateReplyResult, RpcClientError> {
+        self.inner.request("forum/reply", NamedParams(params)).await
+    }
+
+    pub async fn forum_update(
+        &self,
+        params: ForumUpdatePostParams,
+    ) -> std::result::Result<ForumUpdatePostResult, RpcClientError> {
+        self.inner
+            .request("forum/update", NamedParams(params))
+            .await
+    }
+
+    pub async fn forum_delete(
+        &self,
+        params: ForumDeletePostParams,
+    ) -> std::result::Result<ForumDeletePostResult, RpcClientError> {
+        self.inner
+            .request("forum/delete", NamedParams(params))
             .await
     }
 

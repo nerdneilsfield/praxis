@@ -13,7 +13,9 @@ use crate::{
             AgentSpawnResult, AgentWaitNotification, AgentWaitParams, AgentsProfilesParams,
             AgentsProfilesResult, ArtifactReadResult, ArtifactsListParams, ArtifactsListResult,
             ArtifactsReadParams, ControlApplyParams, ControlApplyResult, DaemonStatusResult,
-            HandoffFormat, HandoffResult, SearchScope, SessionHandoffParams,
+            ForumCreatePostParams, ForumCreatePostResult, ForumCreateReplyParams,
+            ForumCreateReplyResult, ForumGetParams, ForumGetResult, ForumListParams,
+            ForumListResult, HandoffFormat, HandoffResult, SearchScope, SessionHandoffParams,
             SessionHistoryAroundParams, SessionHistoryAroundResult, SessionIdParams,
             SessionPeerControlParams, SessionPeersResult, SessionResolveParams,
             SessionResolveResult, SessionSearchParams, SessionSearchResult, SessionsListParams,
@@ -512,9 +514,9 @@ impl McpServer {
             "You are running inside Praxis (session_id: {}). {workspace_line} \
 Use the Praxis MCP tools to collaborate with child and peer agents (list, spawn, wait, send), \
 search and inspect committed session history, read archived artifacts, create immutable handoffs, \
-get or update the session todo list, ask the user structured questions, and list or read Praxis skills. \
+read or post to the global Praxis forum, get or update the session todo list, ask the user structured questions, and list or read Praxis skills. \
 When you need workflow details, call `praxis_skills_read` with \"praxis-acp\" \
-(or \"praxis-agents\", \"praxis-handoff\").",
+(or \"praxis-agents\", \"praxis-handoff\", \"praxis-forum\").",
             self.session_id
         );
         json!({
@@ -638,6 +640,10 @@ When you need workflow details, call `praxis_skills_read` with \"praxis-acp\" \
             "praxis_handoff_create" => self.tool_handoff_create(&args).await,
             "praxis_todo" => self.tool_todo(&args).await,
             "praxis_ask_user" => self.tool_ask_user(&args).await,
+            "praxis_forum_list" => self.tool_forum_list(&args).await,
+            "praxis_forum_get" => self.tool_forum_get(&args).await,
+            "praxis_forum_post" => self.tool_forum_post(&args).await,
+            "praxis_forum_reply" => self.tool_forum_reply(&args).await,
             other => return json_err(id, -32602, format!("unknown tool: {other}")),
         };
 
@@ -1149,18 +1155,7 @@ When you need workflow details, call `praxis_skills_read` with \"praxis-acp\" \
                 ));
             }
         };
-        let files = match args.get("files") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Array(arr)) => arr
-                .iter()
-                .map(|v| {
-                    v.as_str()
-                        .map(str::to_owned)
-                        .ok_or_else(|| "files must be an array of strings".to_owned())
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()?,
-            Some(_) => return Err("files must be an array of strings".to_owned()),
-        };
+        let files = optional_str_array(args, "files")?;
         let through_seq = optional_i64(args, "through_seq")?;
         let before = optional_i64(args, "before")?;
         let after = optional_i64(args, "after")?;
@@ -1263,6 +1258,92 @@ When you need workflow details, call `praxis_skills_read` with \"praxis-acp\" \
                     session_id: self.session_id.clone(),
                     questions,
                     workspace: Some(workspace),
+                },
+            )
+            .await?;
+        pretty_json(&res)
+    }
+
+    async fn tool_forum_list(&self, args: &Value) -> std::result::Result<String, String> {
+        let category = optional_str(args, "category")?;
+        let status = optional_str(args, "status")?;
+        let tag = optional_str(args, "tag")?;
+        let search = optional_str(args, "search")?;
+        let limit = optional_u64(args, "limit")?
+            .map(|n| usize::try_from(n).map_err(|_| "parameter limit is too large".to_owned()))
+            .transpose()?;
+        let res: ForumListResult = self
+            .rpc_request(
+                "forum/list",
+                ForumListParams {
+                    category,
+                    status,
+                    tag,
+                    workspace: None,
+                    search,
+                    limit,
+                    offset: None,
+                    origin: None,
+                },
+            )
+            .await?;
+        pretty_json(&res)
+    }
+
+    async fn tool_forum_get(&self, args: &Value) -> std::result::Result<String, String> {
+        let post_id = required_str(args, "post_id")?.to_owned();
+        let res: ForumGetResult = self
+            .rpc_request(
+                "forum/get",
+                ForumGetParams {
+                    post_id,
+                    origin: None,
+                },
+            )
+            .await?;
+        pretty_json(&res)
+    }
+
+    async fn tool_forum_post(&self, args: &Value) -> std::result::Result<String, String> {
+        let title = required_str(args, "title")?.to_owned();
+        let body = required_str(args, "body")?.to_owned();
+        let category = optional_str(args, "category")?;
+        let tags = optional_str_array(args, "tags")?;
+        let workspace = self.resolve_bound_workspace().await.ok();
+        let res: ForumCreatePostResult = self
+            .rpc_request(
+                "forum/post",
+                ForumCreatePostParams {
+                    title,
+                    body,
+                    category,
+                    tags,
+                    workspace,
+                    author_kind: Some("agent".to_owned()),
+                    author_session_id: Some(self.session_id.clone()),
+                    author_name: None,
+                    origin: None,
+                },
+            )
+            .await?;
+        pretty_json(&res)
+    }
+
+    async fn tool_forum_reply(&self, args: &Value) -> std::result::Result<String, String> {
+        let post_id = required_str(args, "post_id")?.to_owned();
+        let body = required_str(args, "body")?.to_owned();
+        let parent_reply_id = optional_str(args, "parent_reply_id")?;
+        let res: ForumCreateReplyResult = self
+            .rpc_request(
+                "forum/reply",
+                ForumCreateReplyParams {
+                    post_id,
+                    body,
+                    parent_reply_id,
+                    author_kind: Some("agent".to_owned()),
+                    author_session_id: Some(self.session_id.clone()),
+                    author_name: None,
+                    origin: None,
                 },
             )
             .await?;
@@ -1379,6 +1460,21 @@ fn optional_str(args: &Value, field: &str) -> std::result::Result<Option<String>
             .as_str()
             .map(|s| Some(s.to_owned()))
             .ok_or_else(|| format!("parameter {field} must be a string")),
+    }
+}
+
+fn optional_str_array(args: &Value, field: &str) -> std::result::Result<Vec<String>, String> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("{field} must be an array of strings"))
+            })
+            .collect(),
+        Some(_) => Err(format!("{field} must be an array of strings")),
     }
 }
 
@@ -1822,6 +1918,99 @@ fn tool_definitions() -> Vec<Value> {
                 },
             })
         },
+        json!({
+            "name": "praxis_forum_list",
+            "description": "List or search posts on the global Praxis multi-agent forum across all sessions and workspaces.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "description": "Optional category filter (e.g. general, findings, decisions, questions, bugs, status)."
+                    },
+                    "status": {
+                        "type": "string",
+                        "description": "Optional status filter (open, resolved, archived, or all)."
+                    },
+                    "tag": {
+                        "type": "string",
+                        "description": "Optional tag filter."
+                    },
+                    "search": {
+                        "type": "string",
+                        "description": "Optional full-text search query."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional maximum number of posts to return."
+                    }
+                },
+            },
+        }),
+        json!({
+            "name": "praxis_forum_get",
+            "description": "Get a global Praxis forum post and its replies by post ID (supports unique short prefix).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "post_id": {
+                        "type": "string",
+                        "description": "Forum post ID or unique prefix."
+                    }
+                },
+                "required": ["post_id"],
+            },
+        }),
+        json!({
+            "name": "praxis_forum_post",
+            "description": "Create a new post on the global Praxis multi-agent forum, attributed to this session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "Concise descriptive post title."
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "Markdown post body."
+                    },
+                    "category": {
+                        "type": "string",
+                        "description": "Optional category (e.g. general, findings, decisions, questions, bugs, status)."
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of tags."
+                    }
+                },
+                "required": ["title", "body"],
+            },
+        }),
+        json!({
+            "name": "praxis_forum_reply",
+            "description": "Reply to an existing global Praxis forum post, attributed to this session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "post_id": {
+                        "type": "string",
+                        "description": "Forum post ID or unique prefix."
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "Markdown reply body."
+                    },
+                    "parent_reply_id": {
+                        "type": "string",
+                        "description": "Optional parent reply ID for nested replies."
+                    }
+                },
+                "required": ["post_id", "body"],
+            },
+        }),
     ]
 }
 
@@ -1846,6 +2035,10 @@ mod tests {
             "praxis_handoff_create",
             "praxis_todo",
             "praxis_ask_user",
+            "praxis_forum_list",
+            "praxis_forum_get",
+            "praxis_forum_post",
+            "praxis_forum_reply",
         ]
         .into_iter()
         .collect();
@@ -1974,7 +2167,7 @@ mod tests {
             }))
             .await
             .expect("tools/list response");
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 12);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 16);
 
         let unknown = server
             .handle_message(json!({
