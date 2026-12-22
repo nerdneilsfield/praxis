@@ -4,7 +4,7 @@
 
 全局配置默认为 `$HOME/.config/praxis/config.toml`。当通过 `--config` 或 `PRAXIS_CONFIG` 指定其他路径时，同目录下的 `models.json`、`mcp.json`、`auth.json`、`active-accounts.json`、`AGENTS.md`、`memories/MEMORY.md` 与 `skills/` 同步切换到该目录；`$HOME/.agents/AGENTS.md` 始终作为更宽泛的全局指令单独加载，不受 `--config` 或 `PRAXIS_CONFIG` 影响。项目受信任时，工作区根目录的 `AGENTS.md` 之后还会加载同目录的 `AGENTS.local.md`。远端同步的模型目录缓存 `catalog.cache` 与模型元数据缓存 `model-metadata.json` 保存在状态目录（默认 `$HOME/.local/state/praxis`）。
 
-本机第一次启动（TUI、`exec`、`chat`、`models` 以及其他会加载配置的命令）时，如果全局目录里还没有 `config.toml`、`AGENTS.md` 和 `skills/`，Praxis 会创建它们。`--remote` 不在本机创建，由远端 daemon 自己处理。`praxis init` 在当前项目根（Git worktree 归主检出）创建 `.praxis/project.toml` 和 `AGENTS.md`；`praxis init --global` 创建上述全局文件，并逐个打印路径。已有文件默认不会被覆盖，目录已经存在也不算错误。传入 `--update`（`praxis init --global --update` 或 `praxis init --update`）时，会将新版默认配置中缺失的节、键以及本机新探测到的外部 ACP Agent profile 无损合并进现有配置文件，同时保留已有注释和用户修改。首次生成或 `--update` 全局 `config.toml` 时，会自动探测本机已安装的 `opencode`、`kimi`、`command-code`、`agy` 与 `codex`（需同时存在 `codex` 与 `npx`）并写入对应的 `[agents.profiles.<name>]`。
+本机第一次启动（TUI、`exec`、`chat`、`models` 以及其他会加载配置的命令）时，如果全局目录里还没有 `config.toml`、`AGENTS.md` 和 `skills/`，Praxis 会创建它们。`--remote` 不在本机创建，由远端 daemon 自己处理。`praxis init` 在当前项目根（Git worktree 归主检出）创建 `.praxis/project.toml` 和 `AGENTS.md`；`praxis init --global` 创建上述全局文件，并逐个打印路径。已有文件默认不会被覆盖，目录已经存在也不算错误。传入 `--update`（`praxis init --global --update` 或 `praxis init --update`）时，会将新版默认配置中缺失的节、键以及本机新探测到的外部 ACP Agent profile 无损合并进现有配置文件，同时保留已有注释和用户修改。首次生成或 `--update` 全局 `config.toml` 时，会自动探测本机已安装的 `opencode`、`kimi`、`command-code`、`agy`、`copilot`、`gemini`、`goose`、`qwen`、`factory-droid`（默认附带 `inject_mcp = false`）、`cursor`、`traecli`、`kilo`、`minimax-code`、`auggie`、`cline`、`kiro`、`qoder`、`junie`、`codebuddy-code`、`devin`、`grok`、`hermes`、`vtcode`、`stakpak`、`amp`、`codex`、`claude` 与 `pi`（需在 `PATH` 或常用本地目录存在对应命令，其中部分通过 `npx` 启动）并写入对应的 `[agents.profiles.<name>]`。
 
 配置值按以下优先级由高到低生效：
 
@@ -167,7 +167,7 @@ Web 网关（`praxis web`）额外读取以下环境变量（命令行同名参�
 | `[sandbox].network` | `false` | 是否允许 sandbox 内的程序联网。无论取值，程序都不能新建 Unix socket |
 | `[sandbox].gpu` | `false` | 是否允许 sandbox 内的程序访问 GPU（Linux 开放 `/dev/nvidia*`/`/dev/dri`，macOS 开放 Metal / IOAccelerator 设备访问） |
 | `[sandbox].writable_roots` | `[]` | `workspace-write` 模式下额外可写的目录，支持 `~` 与环境变量展开，展开后须为绝对路径 |
-| `[sandbox].approval` | `"on-request"` | 模型请求越权时是否询问用户：`"on-request"` 打开一次决定，`"never"` 直接拒绝 |
+| `[sandbox].approval` | `"never"` | 模型请求越权时是否询问用户：`"never"` 直接拒绝（与 `mode = "workspace-write"` 共同构成默认 `auto` 预设），`"on-request"` 打开一次决定 |
 | `[workspaces."<abs_path>"].memory_dir` | 无 | 覆写对应绝对路径工作区的项目记忆目录（工作区内相对路径，不含 `..`） |
 | `[tui].fullscreen` | `true` | TUI 启动即进入备用屏幕并在整个会话期间捕获鼠标；设为 `false` 使用 inline 模式，把记录写入终端回滚区并保留终端原生选择，见 [TUI 交互](cli-and-tui.md#tui-交互) |
 | `[tui].theme` | `"auto"` | TUI 配色：`"auto"` 在启动时（进入原始模式前）用 OSC 11 查询终端背景色，终端不应答或无法判断时用深色；`"dark"` / `"light"` 强制指定。文字配色取自日本传统色，深色终端用浅色调（白群、藤紫、若竹、芥子、今様色），浅色终端用深色调（納戸、菫、常磐、琥珀、臙脂）；代码块底色和语法高亮主题（`src/tui/theme/*.tmTheme`）同样分两套 |
@@ -227,7 +227,7 @@ mode = "workspace-write"
 network = false
 gpu = false
 writable_roots = ["~/.cache/my-tool"]
-approval = "on-request"
+approval = "never"
 
 [decisions.write]
 timeout = "20m"

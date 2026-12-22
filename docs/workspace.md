@@ -23,11 +23,11 @@ Praxis 在创建会话时把下列入口文件内容固定为上下文快照，�
 
 `/context` 与 `reload` 报告会列出快照中非空的入口文档及其路径。
 
-修改上述文件或切换项目信任后，可在 TUI 输入 `/reload` 或运行 `praxis session <ID> reload` 重新加载入口快照、项目信任、技能与 MCP 配置。需要整理经验时，运行 `/refine` 或 `praxis session <ID> refine [--yes]` 整理项目记忆，运行 `/refine global` 或 `praxis session <ID> refine --global [--yes]` 整理全局记忆；模型生成待变更文件后，Praxis 先展示完整 diff，等待终端确认 `y`、`yes` 或命令行传入 `--yes` 后再写入磁盘。记忆整理只调整记忆文件，不修改 `AGENTS.md`。
+修改上述文件或切换项目信任后，可在 TUI 输入 `/reload` 或运行 `praxis session <ID> reload` 重新加载入口快照、项目信任、技能与 MCP 配置。需要整理经验时，运行 `/refine` 或 `praxis session <ID> refine [--yes]` 整理项目记忆，运行 `/refine global` 或 `praxis session <ID> refine --global [--yes]` 整理全局记忆；需要提炼可复用技能或脚本时，运行 `/distill <goal>` 或 `praxis session <ID> distill [--yes] <goal>` 写入项目 `.agents/skills/`（需项目受信任），或传入 `global` / `--global`（`/distill global <goal>`、`praxis session <ID> distill --global [--yes] <goal>`）直接写入全局 `<config_dir>/skills/<skill-name>/SKILL.md` 及辅助脚本，无需项目信任即可被 `Skills::from_config` 自动发现。模型生成待变更文件后，Praxis 先展示完整 diff，等待终端确认 `y`、`yes` 或命令行传入 `--yes` 后再写入磁盘。记忆整理只调整记忆文件，不修改 `AGENTS.md`。
 
 ## 自定义技能
 
-每个技能对应一个包含 `SKILL.md` 的目录，文件顶部通过 YAML front matter 声明名称与用途。二进制内置九个技能（`praxis-python`、`praxis-agents`、`praxis-host`、`praxis-interpreters`、`praxis-charts`、`praxis-handoff`、`web-search`、`praxis-workflow`、`praxis-acp`，范围 `builtin`，路径显示为 `builtin:<名字>`），它们在所有技能列表中固定排在最前，其余技能按名称排序。Praxis 先载入内置技能，再按以下顺序扫描并加载其余技能，同名时后者覆盖前者（覆盖内置技能的同名技能沿用其位置）：
+每个技能对应一个包含 `SKILL.md` 的目录，文件顶部通过 YAML front matter 声明名称与用途。二进制内置十个技能（`praxis-python`、`praxis-agents`、`praxis-host`、`praxis-interpreters`、`praxis-charts`、`praxis-handoff`、`web-search`、`praxis-workflow`、`praxis-acp`、`praxis-forum`，范围 `builtin`，路径显示为 `builtin:<名字>`），它们在所有技能列表中固定排在最前，其余技能按名称排序。Praxis 先载入内置技能，再按以下顺序扫描并加载其余技能，同名时后者覆盖前者（覆盖内置技能的同名技能沿用其位置）：
 
 1. 全局 `$HOME/.agents/skills/`
 2. 全局配置目录下的 `skills/`
@@ -104,4 +104,4 @@ MCP 服务器定义在 Pi 兼容的 `mcp.json` 中，顶层字段为 `mcpServers
 }
 ```
 
-需要将 `--model`、`--base-url` 或 `--remote` 等选项应用于编辑器建立的会话时，将参数写在 `acp` 之前（例如 `"args": ["--model", "gpt-5.4", "acp"]`）。编辑器的会话配置里可以直接切换模型、模式（`build` / `plan`）与推理强度（`default` 表示回到配置默认值），效果等同 TUI 的 `/model`、`/plan`、`/effort`；权限预设不能经 ACP 修改。`praxis acp` 作为 Daemon 客户端运行，不会自动弹出登录或项目信任交互，需先在终端完成对应项目的 `praxis trust allow` 与 `praxis auth login`。
+需要将 `--model`、`--base-url` 或 `--remote` 等选项应用于编辑器建立的会话时，将参数写在 `acp` 之前（例如 `"args": ["--model", "gpt-5.4", "acp"]`）。编辑器的会话配置里可以直接切换模型、模式（`build` / `plan`）、推理强度（`default` 表示回到配置默认值）与权限预设（`permissions`：`read-only` / `default` / `auto` / `full-access`），效果等同 TUI 的 `/model`、`/plan`、`/effort` 与 `/permissions`。`praxis acp` 作为 Daemon 客户端运行，不会自动弹出登录或项目信任交互，需先在终端完成对应项目的 `praxis trust allow` 与 `praxis auth login`。

@@ -68,7 +68,7 @@ async def fork(prompt: str | None = None, *, name: str | None = None, turn_id: s
 auto.start(goal: str | None = None, *, check: str | None = None, turns: int | None = None, time: str | float | None = None, cost: float | None = None) -> str
 auto.stop() -> str
 async def refine(global_: bool = False) -> str
-async def distill(goal: str) -> str
+async def distill(goal: str, global_: bool = False) -> str
 async def revert() -> str
 async def name(text: str) -> str
 async def reload() -> str
@@ -156,6 +156,13 @@ output.lines(id: str, *, offset: int = 0, contains: str | None = None, limit: in
 # 交接（可选补充 API，接手方无需 Python）
 handoff.create(*, through_seq: int | None = None, before: int | None = None, after: int | None = None, files: Sequence[str] = (), format: str | None = None, note: str | None = None) -> Handoff
 handoff.read(handoff_id: str, *, session: str | None = None) -> Handoff
+
+# 全局多智能体论坛（跨会话和工作区共享）
+forum.list(*, category: str | None = None, status: str | None = None, tag: str | None = None, workspace: str | None = None, search: str | None = None, limit: int = 50, offset: int = 0) -> dict[str, Any]
+forum.get(post_id: str) -> dict[str, Any]
+forum.post(title: str, body: str, *, category: str = "general", tags: Sequence[str] = ()) -> dict[str, Any]
+forum.reply(post_id: str, body: str, *, parent_reply_id: str | None = None) -> dict[str, Any]
+forum.update(post_id: str, *, status: str | None = None, pinned: bool | None = None, category: str | None = None, tags: Sequence[str] | None = None) -> dict[str, Any]
 
 # 后台进程（本回合持有）
 process.start(command: str) -> Process
@@ -306,7 +313,7 @@ sleep(seconds: float) -> {"elapsed": float, "woken": bool}
 
 `praxis.auto.start(goal=None, *, check=None, turns=None, time=None, cost=None)` 请求用户批准为当前会话开启自主模式，对应 `kind="auto"` 待决定事项，受 `[decisions.auto]` 的超时规则约束（默认到期拒绝）。`goal` 省略时使用当前未完成目标；提供时先校验非空并可在批准后覆盖目标，`check` 可覆盖该目标的检查命令；预算默认 `turns=20`、`time=1h`，`time` 可用 `humantime` 字符串或秒数，`cost` 为正的美元上限。目标、sandbox、预算和是否已在自主模式都在打开决定前检查。只有用户接受后才写入 `goal_set`（如有覆盖）与 `auto_started`，本回合结束后由 Daemon 按正常自主模式续跑；拒绝、超时或回合取消抛出 `Declined`。`await praxis.auto.stop()` 无需批准，写入 `auto_stopped`（`reason="stopped by model"`）；`auto.start` 需要 Daemon（`exec --foreground` 下返回 `denied`），`auto.stop` 不需要。
 
-`praxis.refine(global_=False)` 与 `praxis.distill(goal)` 把与 `/refine [global]`、`/distill <goal>` 相同的独立回合排到当前回合之后：当前会话写入者在当前回合正常结束后把 `turn_started` 的 kind 记为 `refine` 或 `distill` 并运行原有流程，模型提议的记忆或脚本、技能文件差异仍分别经 `[decisions.write]` 的 `kind="write"` 决定由用户逐个接受；当前回合取消、失败或被重定向时排队请求丢弃。调用立即返回 `"queued refine"` 或 `"queued distill"`，需要 Daemon，`exec --foreground` 下返回 `denied`；`distill` 的空目标返回 `invalid`。
+`praxis.refine(global_=False)` 与 `praxis.distill(goal, global_=False)` 把与 `/refine [global]`、`/distill [global] <goal>` 相同的独立回合排到当前回合之后：当前会话写入者在当前回合正常结束后把 `turn_started` 的 kind 记为 `refine` 或 `distill` 并运行原有流程，模型提议的记忆或脚本、技能文件差异仍分别经 `[decisions.write]` 的 `kind="write"` 决定由用户逐个接受（`distill(..., global_=True)` 将技能文件写入全局 `<config_dir>/skills/`，无需项目信任）；当前回合取消、失败或被重定向时排队请求丢弃。调用立即返回 `"queued refine"` 或 `"queued distill"`，需要 Daemon，`exec --foreground` 下返回 `denied`；`distill` 的空目标返回 `invalid`。
 
 `praxis.revert()` 通过现有 `undo::undo` 路径还原本会话最近一个有文件变更的已完成回合，先写入 `kind="undo"` 决定并受 `[decisions.undo]` 超时规则约束，用户接受后再次检查冲突、原子还原字节与权限并返回 `"undid ..."`，拒绝则返回 `"undo cancelled; no files were changed"`。撤销对象是最近一个有文件变更的已完成普通回合，不会撤销当前回合。该接口需要 Daemon，`exec --foreground` 下返回 `denied`。
 
@@ -381,7 +388,7 @@ def after_execution(event):
 
 ## 系统提示
 
-系统提示很短：说明两个常驻解释器，建议优先用 code mode（一段异步 Python 程序完成整个多步任务，用 `asyncio.gather` 并发、`asyncio.create_subprocess_exec` 跑命令，只打印下一步决策所需的内容），区分生命周期——本回合内短任务用 turn-scoped 的 `process`（回合结束终止），跨回合长任务用 Daemon 托管的持久 `job`；重型子代理应后台派生，按任务复杂度设定等待超时；主动用 `await praxis.context.status()` 管理上下文压力并适时折叠或带指令压缩，同时告知模型 `praxis` 模块的各项能力要先读内置技能。API 的签名与示例不放在系统前缀里，而放在随二进制发布的 9 个内置技能 `praxis-python`、`praxis-agents`、`praxis-host`、`praxis-interpreters`、`praxis-charts`、`praxis-handoff`、`web-search`、`praxis-workflow`、`praxis-acp`（源文件在 `src/skills/builtin/`）中，由模型按需 `await praxis.skills.read(name)` 读取；可用操作先通过 `await praxis.capabilities()` 查询，完整参数与文档仍由 `help(praxis)` 提供，MCP 工具结构由 `mcp.tools(server)` 按需取得。
+系统提示很短：说明两个常驻解释器，建议优先用 code mode（一段异步 Python 程序完成整个多步任务，用 `asyncio.gather` 并发、`asyncio.create_subprocess_exec` 跑命令，只打印下一步决策所需的内容），区分生命周期——本回合内短任务用 turn-scoped 的 `process`（回合结束终止），跨回合长任务用 Daemon 托管的持久 `job`；重型子代理应后台派生，按任务复杂度设定等待超时；主动用 `await praxis.context.status()` 管理上下文压力并适时折叠或带指令压缩，并提示可通过 `praxis.forum.*` / `praxis_forum_*` / `praxis forum` 访问跨会话共享的全局多智能体论坛，同时告知模型 `praxis` 模块的各项能力要先读内置技能。API 的签名与示例不放在系统前缀里，而放在随二进制发布的 10 个内置技能 `praxis-python`、`praxis-agents`、`praxis-host`、`praxis-interpreters`、`praxis-charts`、`praxis-handoff`、`web-search`、`praxis-workflow`、`praxis-acp`、`praxis-forum`（源文件在 `src/skills/builtin/`）中，由模型按需 `await praxis.skills.read(name)` 读取；可用操作先通过 `await praxis.capabilities()` 查询（同步暴露 `forum.list`、`forum.get`、`forum.post`、`forum.reply`、`forum.update`），完整参数与文档仍由 `help(praxis)` 提供，MCP 工具结构由 `mcp.tools(server)` 按需取得。
 
 ## 权限
 

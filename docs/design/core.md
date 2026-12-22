@@ -31,7 +31,7 @@ Core 不解析文本命令。斜杠命令属于 [TUI](tui.md) 输入框的语法
 
 | 类别 | 操作 | 由谁执行 |
 | --- | --- | --- |
-| 回合 (`TurnOp`) | `Message`、`Compact`、`Refine`、`Distill`、`Execute`（用户直接运行的程序，不调用模型） | 会话写入者，持锁执行并产生 `turn_id` |
+| 回合 (`TurnOp`) | `Message`、`Compact`、`Refine`、`Distill`（含 `global` 开关）、`Execute`（用户直接运行的程序，不调用模型） | 会话写入者，持锁执行并产生 `turn_id` |
 | 控制 (`ControlOp`) | `SetModel`、`SetEffort`、`SetGoal`、`ClearGoal`、`StartAuto`、`StopAuto`、`Fold`、`Unfold`、`Pin`、`Unpin`、`Reload`、`SetTodo`、`SetMode`、`SetAcpConfig`、`SetPermissions` | 会话写入者，持锁修改状态或写事件，不产生 `turn_id` |
 | 查询 | `show`、`context`、`usage`、`reply`、`pending`、`diff`、`recap`、`compactions`、`search`、`worktree`、`artifacts`、`panels`、`schedule/runs` | 通过 SQLite WAL 只读连接直接返回，不等待写入者 |
 | 分叉 (`fork`) | 复制已提交事件流创建新会话（支持按 `turn_id` 与 `before`/`after` 边界分叉） | 独立写入新会话记录，排除未结束回合、收件箱待办、用量与运行态作业/进程事件 |
@@ -89,9 +89,9 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 | `web scrape / map / crawl / search` | 结构化抓取、同源站点地图、MCP 多页爬取与统一搜索结果（`ok`/`error`） | 宿主 HTTP / MCP（CRW/Firecrawl/Magpie） |
 | `handoff create \| show <ID>` | 回合内可选补充接口，经 Daemon 创建或只读查询不可变交接快照（独立接手方无需 Python，优先使用 CLI `praxis handoff show`、`praxis history around`、`praxis search`、`praxis artifacts read` 与内置技能 `praxis-handoff`） | Daemon SQLite `handoffs`（v22）与产物目录 |
 
-内部请求枚举还包含用于跨会话协作与组编排的 `session.list`、`session.status`、`session.history`、`session.callOutput`、`session.events`、`session.send`、`session.ask`、`session.reply`、`session.inbox`、`session.delivery`、`session.control`、`session.cancel`、`session.watch`（支持 `source_id`、`prompt`、`inject` 及 `job_exited`、`agent_report`、`result_published`）、`session.unwatch`、`session.watches` 与 `group.get`、`group.add`、`group.members`、`group.send`、`group.wait`、`group.cancel`，目标的 `goal.get`、`goal.set`、`goal.done`、`goal.block`，Todo 的 `todo.get`、`todo.set`、`todo.update`，模式与计划审批的 `mode.get`、`plan.propose`，定时任务 `schedule.add`、`schedule.list`、`schedule.runs`、`schedule.remove`，持久作业 `jobs.start`、`jobs.list`、`jobs.get`、`jobs.read`、`jobs.stop`，命名产物与结果发布的 `artifacts.add`、`artifacts.list`、`artifacts.get`、`artifacts.read`、`publish`，报告/进度/通知/面板/文件提示/图片展示的 `report.submit`、`progress`、`notify`、`ui.table`、`ui.panel`、`ui.open_file`、`image.show`，能力探测与模型列表的 `capabilities`、`models.list`，以及只读检索 `history.search`（仅检索已提交的用户可见字段，不触发对端完成确认）与 `history.around`，语义见 [Agents](agents.md)、[Orchestration](orchestration.md)、[Daemon](daemon.md) 与 [Python 库](python.md)。`user.ask {questions}` 向用户提结构化问题（含 `type="form"` 表单字段校验：`text`、`number`、`select`）：Daemon 托管时打开 `kind="question"` 的待决定事项，在独立线程上等待回答，不阻塞同一执行的其他宿主请求；本地 foreground 回合返回 `denied`。`plan.propose` 用同一套问题机制提交计划：只在 plan 模式可用，三个选项为“批准并执行”“继续修改”“留在 plan”；选“批准并执行”时立即写入切回 build 的 `mode_changed` 并返回“已批准，开始执行”，同一回合继续执行，下一次执行按新 sandbox 策略重建解释器，其他选择返回用户选择与自由文本。
+内部请求枚举还包含用于跨会话协作与组编排的 `session.list`、`session.status`、`session.history`、`session.callOutput`、`session.events`、`session.send`、`session.ask`、`session.reply`、`session.inbox`、`session.delivery`、`session.control`、`session.cancel`、`session.watch`（支持 `source_id`、`prompt`、`inject` 及 `job_exited`、`agent_report`、`result_published`）、`session.unwatch`、`session.watches` 与 `group.get`、`group.add`、`group.members`、`group.send`、`group.wait`、`group.cancel`，目标的 `goal.get`、`goal.set`、`goal.done`、`goal.block`，Todo 的 `todo.get`、`todo.set`、`todo.update`，模式与计划审批的 `mode.get`、`plan.propose`，全局多智能体论坛的 `forum.list`、`forum.get`、`forum.post`、`forum.reply`、`forum.update`，定时任务 `schedule.add`、`schedule.list`、`schedule.runs`、`schedule.remove`，持久作业 `jobs.start`、`jobs.list`、`jobs.get`、`jobs.read`、`jobs.stop`，命名产物与结果发布的 `artifacts.add`、`artifacts.list`、`artifacts.get`、`artifacts.read`、`publish`，报告/进度/通知/面板/文件提示/图片展示的 `report.submit`、`progress`、`notify`、`ui.table`、`ui.panel`、`ui.open_file`、`image.show`，能力探测与模型列表的 `capabilities`、`models.list`，以及只读检索 `history.search`（仅检索已提交的用户可见字段，不触发对端完成确认）与 `history.around`，语义见 [Agents](agents.md)、[Orchestration](orchestration.md)、[Daemon](daemon.md) 与 [Python 库](python.md)。`user.ask {questions}` 向用户提结构化问题（含 `type="form"` 表单字段校验：`text`、`number`、`select`）：Daemon 托管时打开 `kind="question"` 的待决定事项，在独立线程上等待回答，不阻塞同一执行的其他宿主请求；本地 foreground 回合返回 `denied`。`plan.propose` 用同一套问题机制提交计划：只在 plan 模式可用，三个选项为“批准并执行”“继续修改”“留在 plan”；选“批准并执行”时立即写入切回 build 的 `mode_changed` 并返回“已批准，开始执行”，同一回合继续执行，下一次执行按新 sandbox 策略重建解释器，其他选择返回用户选择与自由文本。
 
-面向模型的会话命令复用上述宿主路径：`session.control` 以 `session="self"` 定向自己的会话时由当前回合写入者直接更新保存的模型或推理强度（与用户 `/model`、`/effort` 同一配置路径），下一次模型请求前重配模型客户端；`models.list` 返回带价格、可用账户与当前标记的模型目录；`mode.set {mode}` 只允许进入 `plan`（写 `mode_changed`），离开仍需 `plan.propose` 批准；`session.name {name}` 走 `history::rename_session`；`session.reload` 重新读取配置、信任、入口快照与技能并更新保存的 sandbox，下一次模型请求和执行即采用；当前回合不会加载新的项目级 `mcp.json` 与钩子，它们在会话下一次从空闲开始回合时按项目配置重新加载（同一批排队回合沿用已加载的钩子，用户 `/reload` 立即生效）。`session.fork {prompt?, name?}` 通过 Daemon 的 `session/fork` 复制已提交历史（与 `/fork` 相同），可选命名并把 `prompt` 作为分叉的第一条消息启动回合；分叉仍是顶层会话；只有模型发起的分叉才另记父子关系（`session_forks`），供调用方用 `agent.*` 等待和控制，用户 `/fork` 不记。模型发起的分叉一律检查子会话不可嵌套；带 `prompt` 时再应用与 `agent.spawn` 相同的 `max_running`（运行中的模型分叉也计入）与 `max_wake_depth`，再经跨会话投递路径排队，第一条消息保留发送者与深度。`session.refine {global}`、`session.distill {goal}` 把对应 `TurnOp` 排入 Daemon 会话写者队列，在当前回合正常结束后按顺序运行；`auto.start` 在检查目标、sandbox 与预算后打开 `kind="auto"` 决定（受 `[decisions.auto]` 约束），仅用户接受后写 `goal_set`（如有覆盖）与 `auto_started`（`started_at` 在批准之后取，并为活动回合挂上时间预算截止计时器），有效 sandbox 按最新会话模式、sandbox 覆盖与保存配置计算，`auto.stop` 无需批准直接写 `auto_stopped`；`session.revert` 在当前回合内经 `kind="undo"` 决定（受 `[decisions.undo]` 约束）调用现有 `undo::undo`。这些需要人工决定的命令在 `exec --foreground` 下返回 `denied`。
+面向模型的会话命令复用上述宿主路径：`session.control` 以 `session="self"` 定向自己的会话时由当前回合写入者直接更新保存的模型或推理强度（与用户 `/model`、`/effort` 同一配置路径），下一次模型请求前重配模型客户端；`models.list` 返回带价格、可用账户与当前标记的模型目录；`mode.set {mode}` 只允许进入 `plan`（写 `mode_changed`），离开仍需 `plan.propose` 批准；`session.name {name}` 走 `history::rename_session`；`session.reload` 重新读取配置、信任、入口快照与技能并更新保存的 sandbox，下一次模型请求和执行即采用；当前回合不会加载新的项目级 `mcp.json` 与钩子，它们在会话下一次从空闲开始回合时按项目配置重新加载（同一批排队回合沿用已加载的钩子，用户 `/reload` 立即生效）。`session.fork {prompt?, name?}` 通过 Daemon 的 `session/fork` 复制已提交历史（与 `/fork` 相同），可选命名并把 `prompt` 作为分叉的第一条消息启动回合；分叉仍是顶层会话；只有模型发起的分叉才另记父子关系（`session_forks`），供调用方用 `agent.*` 等待和控制，用户 `/fork` 不记。模型发起的分叉一律检查子会话不可嵌套；带 `prompt` 时再应用与 `agent.spawn` 相同的 `max_running`（运行中的模型分叉也计入）与 `max_wake_depth`，再经跨会话投递路径排队，第一条消息保留发送者与深度。`session.refine {global}`、`session.distill {goal, global}` 把对应 `TurnOp` 排入 Daemon 会话写者队列，在当前回合正常结束后按顺序运行；`auto.start` 在检查目标、sandbox 与预算后打开 `kind="auto"` 决定（受 `[decisions.auto]` 约束），仅用户接受后写 `goal_set`（如有覆盖）与 `auto_started`（`started_at` 在批准之后取，并为活动回合挂上时间预算截止计时器），有效 sandbox 按最新会话模式、sandbox 覆盖与保存配置计算，`auto.stop` 无需批准直接写 `auto_stopped`；`session.revert` 在当前回合内经 `kind="undo"` 决定（受 `[decisions.undo]` 约束）调用现有 `undo::undo`。这些需要人工决定的命令在 `exec --foreground` 下返回 `denied`。
 
 网页抓取由宿主直接发出 HTTP 请求：只发 GET，跟随重定向，30 秒超时，只接受 http 和 https。请求不经过解释器所在的进程，所以不受解释器的网络限制。正文最多读取 `[execution].result_bytes` 的 256 倍（默认 4 MiB），余下部分丢弃；`Content-Type` 不是文本类（`text/*`、JSON、XML、JavaScript、YAML）时返回 `invalid`，不做有损解码。HTML 用 htmd 转成 Markdown，正文写入产物存储；返回值里的 `text` 只带前 `[execution].result_bytes` 字节，完整内容用 `output lines <outputId>` 读取，页面被截断或被丢弃时 `truncated` 为真。
 
@@ -175,7 +175,7 @@ printf 'bytes before=%d after=%d delta=%d\n' "$before" "$after" "$((after-before
 
 父任务的总用量可以展开到各个子会话，按产生请求的会话分别记账；并行委派的费用相加，墙钟时间从父任务起止时间计算。是否委派、交给谁、如何使用答复由调用方决定。
 
-`refine` 整理经验，`distill` 把本次工作中值得复用的程序提取为独立脚本或技能。二者复用当前会话，在写入前展示 diff 预览并等待用户选择。用户可以只留下打包测量脚本，下一次在 CI 中直接调用；需要说明适用场景时再附上 `SKILL.md`。普通回合结束时不产生额外推理，脚本的版本与维护沿用仓库本身。
+`refine` 整理经验，`distill` 把本次工作中值得复用的程序提取为独立脚本或技能。二者复用当前会话，在写入前展示 diff 预览并等待用户选择。用户可以只留下打包测量脚本，下一次在 CI 中直接调用；需要说明适用场景时再附上 `SKILL.md`。`distill` 传入 `global = true`（CLI `--global`、TUI/Web `/distill global`、Python `global_=True`）时写入全局 `<config_dir>/skills/<skill-name>/SKILL.md` 及辅助脚本，无需项目信任即可被 `Skills::from_config` 自动发现。普通回合结束时不产生额外推理，脚本的版本与维护沿用仓库本身。
 
 ## 同一份工作，三种视图
 
@@ -286,9 +286,9 @@ G2 变更对比与冲突预览（`src/undo.rs`，服务于 `session/diff` 与 `s
 | `workspace_snapshot_unavailable` | 撤销异常 | `error` |
 | `hook_output` | 钩子 | `event`、`text`；回合结束时钩子的输出，或没有模型读取的钩子输出，只展示给用户 |
 
-### 状态库结构（v23）
+### 状态库结构（v25）
 
-`history::connect` 将 `history.db` 经 `migrations/001.sql`–`021.sql` 迁移至 `PRAGMA user_version = 23`，并在连接期幂等补齐运行期扩展列（如 `watches.inject`）。近期迁移 `migrations/012.sql`–`021.sql` 对应的表与列变更如下：
+`history::connect` 将 `history.db` 经 `migrations/001.sql`–`023.sql` 迁移至 `PRAGMA user_version = 25`，并在连接期幂等补齐运行期扩展列（如 `watches.inject`）。近期迁移 `migrations/012.sql`–`023.sql` 对应的表与列变更如下：
 
 | 版本 | 迁移文件 | 变更 |
 | --- | --- | --- |
@@ -302,8 +302,10 @@ G2 变更对比与冲突预览（`src/undo.rs`，服务于 `session/diff` 与 `s
 | 21 | `019.sql` | 新增 FTS5 虚拟表 `events_fts`（`tokenize='unicode61 remove_diacritics 2'`）与删除触发器 `events_fts_ad`，迁移时回填历史可检索事件 |
 | 22 | `020.sql` | 新增 `handoffs` 表及 `idx_handoffs_session_created` 索引，保存不可变交接快照 |
 | 23 | `021.sql` | `sessions` 新增 `backend`（默认 `'native'`）、`backend_profile` 与 `acp_session_id` 列；`history::connect` 另经 `ensure_watches_inject_column` 在运行期按需为 `watches` 幂等补齐 `inject` 列（`INTEGER NOT NULL DEFAULT 0`） |
+| 24 | `022.sql` | `sessions` 新增 `archived_at` 列（可空 Unix 秒时间戳），用于会话归档并在默认 `sessions/list` 中隐藏 |
+| 25 | `023.sql` | 新增全局多智能体论坛表 `forum_posts` 与 `forum_replies`（含 `parent_reply_id` 级联删除及 `idx_forum_posts_updated`、`idx_forum_posts_category`、`idx_forum_replies_post` 索引） |
 
-`src/history/recap.rs` 提供只读视图 `recap`（目标、Todo、各关键事件最新一条与最近活动时间）与 `compactions`（按 `seq < before` 取最近 `limit` 条 `context_compact`、`compact_failed`、`compact_skipped` 并按正序返回，`limit` 限 `1..=100`）；`src/history/search.rs` 基于 `events_fts`（`unicode61 remove_diacritics 2` + `tokenize_for_fts`）在 `user_message`（`question`）、`turn_finished`（`answer`）、`agent_report`（`report`）、`turn_failed` 与 `execution_finished` 错误前 512 字符（`error`）上做全文检索，支持多词/短语/`-exclude`/行内过滤、BM25 相关性排序（`relevance`）与时间倒序（`recent`）及命中片段高亮，排除 `compact-*`，且不触发对端完成确认。
+`src/forum.rs` 提供跨会话、跨工作区共享的全局论坛存储层：支持 `open` / `resolved` / `archived` 状态流转、置顶、分类与标签过滤、关键词检索、唯一短前缀 ID 解析及楼层引用回复（`parent_reply_id`），作者类型区分 `user`、`agent` 与 `system`。`src/history/recap.rs` 提供只读视图 `recap`（目标、Todo、各关键事件最新一条与最近活动时间）与 `compactions`（按 `seq < before` 取最近 `limit` 条 `context_compact`、`compact_failed`、`compact_skipped` 并按正序返回，`limit` 限 `1..=100`）；`src/history/search.rs` 基于 `events_fts`（`unicode61 remove_diacritics 2` + `tokenize_for_fts`）在 `user_message`（`question`）、`turn_finished`（`answer`）、`agent_report`（`report`）、`turn_failed` 与 `execution_finished` 错误前 512 字符（`error`）上做全文检索，支持多词/短语/`-exclude`/行内过滤、BM25 相关性排序（`relevance`）与时间倒序（`recent`）及命中片段高亮，排除 `compact-*`，且不触发对端完成确认。
 
 ### 标识约定
 
