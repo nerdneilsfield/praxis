@@ -541,13 +541,33 @@ async fn resolve_owner_raw_file(
         .await
         .map_err(|err| (StatusCode::BAD_REQUEST, format!("invalid workspace: {err}")))?;
 
-    let expanded_cow = if path_raw == "~"
-        || path_raw.starts_with("~/")
-        || (cfg!(windows) && path_raw.starts_with("~\\"))
+    let file_url_decoded = if path_raw
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
     {
-        shellexpand::tilde(path_raw)
+        let trimmed = path_raw.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("file:///~/")
+            .or_else(|| trimmed.strip_prefix("file://localhost/~/"))
+        {
+            Some(format!("~/{rest}"))
+        } else {
+            url::Url::parse(trimmed)
+                .ok()
+                .and_then(|u| u.to_file_path().ok())
+                .map(|p| p.to_string_lossy().into_owned())
+        }
     } else {
-        std::borrow::Cow::Borrowed(path_raw)
+        None
+    };
+    let effective_raw = file_url_decoded.as_deref().unwrap_or(path_raw);
+    let expanded_cow = if effective_raw == "~"
+        || effective_raw.starts_with("~/")
+        || (cfg!(windows) && effective_raw.starts_with("~\\"))
+    {
+        shellexpand::tilde(effective_raw)
+    } else {
+        std::borrow::Cow::Borrowed(effective_raw)
     };
     let raw_path = Path::new(expanded_cow.as_ref());
 
@@ -843,6 +863,12 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(resolved_abs, ext.join("log.txt").canonicalize().unwrap());
+
+        let file_url = format!("file://{}#L3", ext.join("log.txt").display());
+        let resolved_url = resolve_owner_raw_file(&ws.display().to_string(), &file_url)
+            .await
+            .unwrap();
+        assert_eq!(resolved_url, ext.join("log.txt").canonicalize().unwrap());
 
         let err = resolve_owner_raw_file(&ws.display().to_string(), "../ext/log.txt")
             .await

@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useMemo, useState } from "react";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { Check, Code2, Copy, Download, Eye, Maximize2, X } from "lucide-react";
@@ -9,7 +9,88 @@ import { copyText } from "@/utils/clipboard";
 import { hljs } from "@/utils/hljs";
 import { normalizeWorkspacePath, parseWorkspaceLinkTarget } from "../utils/workspacePath";
 
-const REMARK_PLUGINS = [remarkGfm, remarkMath];
+const BARE_FILE_URL_RE = /file:\/\/(?:localhost)?\/[^\s<>[\]"`'，。、；：！？（）【】《》]+/gi;
+
+function trimTrailingFileUrlPunct(raw: string): string {
+  let out = raw;
+  while (out.length > 0) {
+    const last = out[out.length - 1];
+    if (last === "." || last === "," || last === ";" || last === "!" || last === "?") {
+      out = out.slice(0, -1);
+      continue;
+    }
+    if (last === ")") {
+      const opens = (out.match(/\(/g) ?? []).length;
+      const closes = (out.match(/\)/g) ?? []).length;
+      if (closes > opens) {
+        out = out.slice(0, -1);
+        continue;
+      }
+    }
+    break;
+  }
+  return out;
+}
+
+/** Auto-link bare `file:///...` paths in plain text nodes (remark-gfm only links http/https). */
+function remarkFileLinks() {
+  return (tree: any) => {
+    const visit = (node: any) => {
+      if (!node || !Array.isArray(node.children)) return;
+      if (node.type === "link" || node.type === "linkReference" || node.type === "code" || node.type === "inlineCode") {
+        return;
+      }
+      const nextChildren: any[] = [];
+      let changed = false;
+      for (const child of node.children) {
+        if (child?.type === "text" && typeof child.value === "string" && /file:\/\//i.test(child.value)) {
+          const text: string = child.value;
+          BARE_FILE_URL_RE.lastIndex = 0;
+          let lastIdx = 0;
+          let matchedAny = false;
+          let m: RegExpExecArray | null;
+          while ((m = BARE_FILE_URL_RE.exec(text)) !== null) {
+            const cleaned = trimTrailingFileUrlPunct(m[0]);
+            if (cleaned.length <= "file:///".length) continue;
+            matchedAny = true;
+            if (m.index > lastIdx) {
+              nextChildren.push({ type: "text", value: text.slice(lastIdx, m.index) });
+            }
+            nextChildren.push({
+              type: "link",
+              url: cleaned,
+              children: [{ type: "text", value: cleaned }],
+            });
+            lastIdx = m.index + cleaned.length;
+          }
+          if (matchedAny) {
+            changed = true;
+            if (lastIdx < text.length) {
+              nextChildren.push({ type: "text", value: text.slice(lastIdx) });
+            }
+            continue;
+          }
+        }
+        visit(child);
+        nextChildren.push(child);
+      }
+      if (changed) {
+        node.children = nextChildren;
+      }
+    };
+    visit(tree);
+  };
+}
+
+function praxisUrlTransform(url: string): string {
+  const trimmed = url.trim();
+  if (/^file:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+  return defaultUrlTransform(url);
+}
+
+const REMARK_PLUGINS = [remarkGfm, remarkMath, remarkFileLinks];
 const EMPTY_REHYPE_PLUGINS: Array<any> = [];
 
 let katexLoadPromise: Promise<void> | null = null;
@@ -397,10 +478,30 @@ const SingleMarkdownBlock: React.FC<{
       ? katexRehypePlugins
       : EMPTY_REHYPE_PLUGINS;
 
+  const openFileTarget = (rawTarget: string) => {
+    const target = parseWorkspaceLinkTarget(rawTarget, workspace, baseDir, true);
+    if (!target.path) return;
+    if (onOpenWorkspaceLink) {
+      onOpenWorkspaceLink(target.path, target.line);
+      return;
+    }
+    const st = useAppStore.getState();
+    const targetWs = workspace || st.selectedWorkspace || "";
+    if (targetWs) {
+      st.openWorkspaceFile({
+        workspace: targetWs,
+        path: target.path,
+        mode: target.line ? "source" : "preview",
+        line: target.line,
+      });
+    }
+  };
+
   return (
     <ReactMarkdown
       remarkPlugins={REMARK_PLUGINS}
       rehypePlugins={rehypePlugins}
+      urlTransform={praxisUrlTransform}
       components={{
         code({ className, children, ...props }) {
           const isInlineMath = Boolean(className && /\bmath-inline\b/.test(className));
@@ -408,6 +509,24 @@ const SingleMarkdownBlock: React.FC<{
           const raw = String(children).replace(/\n$/, "");
           const isBlock = !isInlineMath && (Boolean(match) || raw.includes("\n"));
           if (!isBlock) {
+            const trimmedCode = raw.trim();
+            if (/^file:\/\/(?:localhost)?\/\S+$/i.test(trimmedCode)) {
+              return (
+                <a
+                  href={trimmedCode}
+                  onClick={(e) => {
+                    e.preventDefault();
+                    openFileTarget(trimmedCode);
+                  }}
+                  className="cursor-pointer underline decoration-dotted underline-offset-2 hover:decoration-solid"
+                  title="在文件工作台中打开"
+                >
+                  <code className={className} {...props}>
+                    {children}
+                  </code>
+                </a>
+              );
+            }
             return (
               <code className={className} {...props}>
                 {children}
@@ -437,14 +556,14 @@ const SingleMarkdownBlock: React.FC<{
           return <img src={resolvedSrc} alt={alt ?? ""} loading="lazy" {...props} />;
         },
         a({ href, children, ...props }) {
-          if (href && onOpenWorkspaceLink && !/^(https?:|mailto:|#)/i.test(href)) {
+          const isFileLink = Boolean(href && /^file:\/\//i.test(href));
+          if (href && (isFileLink || (onOpenWorkspaceLink && !/^(https?:|mailto:|#)/i.test(href)))) {
             return (
               <a
                 href={href}
                 onClick={(e) => {
                   e.preventDefault();
-                  const target = parseWorkspaceLinkTarget(href, workspace, baseDir, true);
-                  if (target.path) onOpenWorkspaceLink(target.path, target.line);
+                  openFileTarget(href);
                 }}
                 {...props}
               >

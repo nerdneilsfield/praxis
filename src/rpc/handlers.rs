@@ -2468,6 +2468,25 @@ fn normalize_rel_display(path: &Path) -> String {
         .join("/")
 }
 
+fn parse_owner_file_url(raw: &str) -> Option<String> {
+    if !raw
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+    {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("file:///~/")
+        .or_else(|| trimmed.strip_prefix("file://localhost/~/"))
+    {
+        return Some(format!("~/{rest}"));
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    let path = parsed.to_file_path().ok()?;
+    Some(path.to_string_lossy().into_owned())
+}
+
 pub(super) fn resolve_workspace_file(
     root: &Path,
     raw: &str,
@@ -2481,12 +2500,20 @@ pub(super) fn resolve_workspace_file(
             "file path is empty or invalid",
         ));
     }
-    let expanded_cow = if allow_external_abs
-        && (raw == "~" || raw.starts_with("~/") || (cfg!(windows) && raw.starts_with("~\\")))
-    {
-        shellexpand::tilde(raw)
+    let normalized_file_url = if allow_external_abs {
+        parse_owner_file_url(raw)
     } else {
-        std::borrow::Cow::Borrowed(raw)
+        None
+    };
+    let effective_raw = normalized_file_url.as_deref().unwrap_or(raw);
+    let expanded_cow = if allow_external_abs
+        && (effective_raw == "~"
+            || effective_raw.starts_with("~/")
+            || (cfg!(windows) && effective_raw.starts_with("~\\")))
+    {
+        shellexpand::tilde(effective_raw)
+    } else {
+        std::borrow::Cow::Borrowed(effective_raw)
     };
     let raw_path = Path::new(expanded_cow.as_ref());
     let rel = if raw_path.is_absolute() {
@@ -6189,6 +6216,13 @@ mod tests {
         .unwrap();
         assert_eq!(ext_resolved, ext.join("shared.txt").canonicalize().unwrap());
         assert!(ext_rel.ends_with("/ext/shared.txt"));
+
+        // Owner also accepts `file:///` URLs (including `#L...` fragments), while remote denies them.
+        let file_url = format!("file://{}#L10-L20", ext.join("shared.txt").display());
+        let (url_resolved, _) =
+            super::resolve_workspace_file(&root, &file_url, true, true).unwrap();
+        assert_eq!(url_resolved, ext.join("shared.txt").canonicalize().unwrap());
+        assert!(super::resolve_workspace_file(&root, &file_url, false, false).is_err());
 
         // Owner relative `..` escaping workspace is still rejected.
         assert!(super::resolve_workspace_file(&root, "../ext/shared.txt", true, true).is_err());

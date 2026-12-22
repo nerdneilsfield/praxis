@@ -430,6 +430,19 @@ describe("app store session synchronization invariants", () => {
       path: "src/main.rs",
       line: 42,
     });
+    expect(
+      parseWorkspaceLinkTarget("file://localhost/mnt/xxx/my%20dir/%E7%AC%94%E8%AE%B0.md#L18C4", "/mnt/xxx", "", true),
+    ).toEqual({
+      path: "my dir/笔记.md",
+      line: 18,
+    });
+    expect(
+      parseWorkspaceLinkTarget("file:///Users/demo/outside.rs:77:3", "/mnt/xxx", "", true),
+    ).toEqual({
+      path: "/Users/demo/outside.rs",
+      line: 77,
+    });
+    expect(normalizeWorkspacePath("file:///~/notes/a.md", "/mnt/xxx")).toBe("~/notes/a.md");
     expect(parseWorkspaceLinkTarget('"/mnt/xxx/my dir/a.md":18', "/mnt/xxx")).toEqual({
       path: "my dir/a.md",
       line: 18,

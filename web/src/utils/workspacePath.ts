@@ -17,10 +17,12 @@ function normalizeSlashes(raw: string): string {
 
 function stripFileScheme(raw: string): string {
   if (/^file:\/\/localhost\//i.test(raw)) {
-    return raw.slice("file://localhost".length);
+    const rest = raw.slice("file://localhost".length);
+    return rest.startsWith("/~/") ? rest.slice(1) : rest;
   }
   if (/^file:\/\//i.test(raw)) {
-    return raw.slice("file://".length);
+    const rest = raw.slice("file://".length);
+    return rest.startsWith("/~/") ? rest.slice(1) : rest;
   }
   return raw;
 }
@@ -135,11 +137,11 @@ export function parseWorkspaceLinkTarget(
     }
   }
 
-  // Extract `#L12` or `#L12-L34` before stripping hash/query.
+  // Extract `#L12`, `#L12-L34`, `#L12C5`, or `#12` before stripping hash/query.
   const hashIdx = trimmed.indexOf("#");
   if (hashIdx >= 0) {
     const hash = trimmed.slice(hashIdx + 1);
-    const m = /^L(\d+)(?:-L?\d+)?$/i.exec(hash);
+    const m = /^L?(\d+)(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/i.exec(hash);
     if (m && line === null) line = Number(m[1]);
     trimmed = trimmed.slice(0, hashIdx);
   }
