@@ -154,13 +154,24 @@ pub enum AcpAgentKind {
     Generic,
 }
 
-fn has_exact_word_or_basename(text: &str, target: &str) -> bool {
-    text.split([
-        '/', '\\', ' ', '\t', '\r', '\n', ':', '(', ')', ',', ';', '-', '_',
-    ])
-    .any(|token| {
-        let clean = token.trim().trim_end_matches(".exe");
-        clean == target
+fn matches_pi_name(text: &str) -> bool {
+    text.split_whitespace().any(|part| {
+        let lower = part.to_ascii_lowercase();
+        if lower.contains("pi-acp")
+            || lower.contains("@openma/pi-acp")
+            || lower.contains("pi-coding-agent")
+            || lower.contains("pi-agent")
+            || lower.contains("pi_acp")
+        {
+            return true;
+        }
+        let base = lower
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&lower)
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        let stem = base.strip_suffix(".exe").unwrap_or(base);
+        stem == "pi"
     })
 }
 
@@ -283,11 +294,7 @@ impl AcpAgentKind {
             Self::Auggie
         } else if p_low == "amp" || p_low == "amp-acp" || hay.contains("ampcode") {
             Self::Amp
-        } else if hay.contains("pi-acp")
-            || hay.contains("@openma/pi-acp")
-            || hay.contains("pi-coding-agent")
-            || has_exact_word_or_basename(&hay, "pi")
-        {
+        } else if agent_name.is_some_and(matches_pi_name) || profile.is_some_and(matches_pi_name) {
             Self::Pi
         } else if hay.contains("praxis") {
             Self::Praxis
@@ -1046,6 +1053,11 @@ impl AcpAgentKind {
     ) -> bool {
         if effective_perms.sandbox == crate::config::SandboxMode::Off {
             return true;
+        }
+        if effective_perms.sandbox == crate::config::SandboxMode::ReadOnly
+            || effective_perms.approval == crate::config::Approval::OnRequest
+        {
+            return false;
         }
         // Only treat Praxis `auto` (WorkspaceWrite + Never) as blanket auto-approve
         // when the agent lacks native security levels. Agents with native tiers
@@ -3824,6 +3836,37 @@ mod tests {
         assert!(pi.should_auto_approve(&pi_native_auto, &auto_perms));
         assert!(!pi.should_auto_approve(&pi_native_auto, &default_perms));
         assert!(!pi.should_auto_approve(&pi_native_auto, &read_only));
+
+        // Directory segment named "pi" must not misclassify another agent as Pi.
+        assert_eq!(
+            AcpAgentKind::detect(None, Some("/Users/pi/bin/custom-agent")),
+            AcpAgentKind::Generic
+        );
+        assert_eq!(
+            AcpAgentKind::detect(Some("Custom Agent"), Some("/opt/pi/my-bot")),
+            AcpAgentKind::Generic
+        );
+
+        // Restricted Praxis effective permissions (read-only / Plan / on-request) block auto-approve
+        // even when native ACP options are set to full-access/yolo.
+        let plan_ro = crate::config::Permissions {
+            sandbox: crate::config::SandboxMode::ReadOnly,
+            approval: crate::config::Approval::Never,
+            network: None,
+            gpu: None,
+            writable_roots: None,
+        };
+        let yolo_mode = vec![mk_opt(
+            "mode",
+            Some("mode"),
+            "yolo",
+            &["default", "auto_edit", "yolo", "plan"],
+        )];
+        let gemini = AcpAgentKind::Gemini;
+        assert!(gemini.should_auto_approve(&yolo_mode, &full_perms));
+        assert!(!gemini.should_auto_approve(&yolo_mode, &read_only));
+        assert!(!gemini.should_auto_approve(&yolo_mode, &plan_ro));
+        assert!(!gemini.should_auto_approve(&yolo_mode, &default_perms));
 
         // OpenCode `task` subagent extraction (spawn & resume) + Pi `subagent` extraction.
         let oc_task = serde_json::json!({

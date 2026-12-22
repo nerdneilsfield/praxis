@@ -6144,9 +6144,17 @@ async fn run_memory_command(
                 )
                 .await
                 .map_err(|e| rpc_error(e).to_string())?;
+            if res.pinned != pinned {
+                return Err(format!(
+                    "{} ({}) 保持置顶状态，未能切换为{}",
+                    res.id,
+                    res.title,
+                    if pinned { "置顶" } else { "取消置顶" }
+                ));
+            }
             Ok(format!(
                 "{} {} ({}) — {}",
-                if pinned {
+                if res.pinned {
                     "已置顶"
                 } else {
                     "已取消置顶"
@@ -6320,11 +6328,49 @@ async fn resolve_target_spec(
             (!rest.is_empty()).then(|| rest.to_owned()),
         );
     }
-    if first.contains('/') {
-        return (
-            ResolvedTarget::Model(first.to_owned()),
-            (!rest.is_empty()).then(|| rest.to_owned()),
-        );
+    if first.contains('/')
+        && !first.starts_with('/')
+        && !first.starts_with("./")
+        && !first.starts_with("../")
+        && !first.ends_with('/')
+    {
+        let is_model = match client
+            .request::<_, serde_json::Value>(
+                "models/list",
+                ModelsListParams {
+                    refresh: Some(false),
+                    workspace: Some(ws.to_owned()),
+                    config: cfg_file.clone(),
+                    origin: None,
+                },
+            )
+            .await
+        {
+            Ok(models_val) => {
+                let models = models_val["models"].as_array();
+                let exact = models
+                    .is_some_and(|list| list.iter().any(|m| m["key"].as_str() == Some(first)));
+                if exact {
+                    true
+                } else if std::path::Path::new(ws).join(first).exists() {
+                    false
+                } else if let Some((provider, _)) = first.split_once('/') {
+                    models.is_some_and(|list| {
+                        list.iter()
+                            .any(|m| m["provider"].as_str() == Some(provider))
+                    })
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        };
+        if is_model {
+            return (
+                ResolvedTarget::Model(first.to_owned()),
+                (!rest.is_empty()).then(|| rest.to_owned()),
+            );
+        }
     }
     let profiles = fetch_profiles().await;
     if let Some(found) = profiles
@@ -6440,7 +6486,7 @@ async fn open_handoff_session(
         .map_err(|e| rpc_error(e).to_string())?;
 
     if is_advisor {
-        let _ = client
+        let mode_res = client
             .request::<_, ControlApplyResult>(
                 "control/apply",
                 ControlApplyParams {
@@ -6453,6 +6499,13 @@ async fn open_handoff_session(
                 },
             )
             .await;
+        if let Err(err) = mode_res {
+            let allow_acp_readonly_fallback =
+                acp_profile.is_some() && rpc_error_code(&err).as_deref() == Some("invalid");
+            if !allow_acp_readonly_fallback {
+                return Err(format!("无法切换顾问会话为只读模式：{}", rpc_error(err)));
+            }
+        }
         if acp_profile.is_some() {
             client
                 .request::<_, ControlApplyResult>(
@@ -6473,7 +6526,7 @@ async fn open_handoff_session(
                     },
                 )
                 .await
-                .map_err(|e| rpc_error(e).to_string())?;
+                .map_err(|e| format!("无法切换顾问会话为只读模式：{}", rpc_error(e)))?;
         }
     }
 

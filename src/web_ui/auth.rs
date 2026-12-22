@@ -486,6 +486,17 @@ impl AuthManager {
         constant_time_eq(&actual, expected)
     }
 
+    pub fn is_praxis_authorization(&self, raw_header: &str) -> bool {
+        let Some(expected) = &self.token_hash else {
+            return false;
+        };
+        let Some(tok) = parse_bearer_header(raw_header) else {
+            return false;
+        };
+        let actual = sha256_bytes(tok);
+        constant_time_eq(&actual, expected)
+    }
+
     pub fn consume_pair_code(&self, code: &str) -> bool {
         if self.no_auth {
             return true;
@@ -802,8 +813,7 @@ pub async fn logout_handler(
     resp
 }
 
-fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
-    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+fn parse_bearer_header(raw: &str) -> Option<&str> {
     let (scheme, tok) = raw.trim().split_once(char::is_whitespace)?;
     if scheme.eq_ignore_ascii_case("bearer") {
         let tok = tok.trim();
@@ -811,6 +821,11 @@ fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
     } else {
         None
     }
+}
+
+fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    parse_bearer_header(raw)
 }
 
 fn format_host_port(host: &str, port: u16) -> String {

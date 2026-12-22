@@ -420,6 +420,7 @@ async fn handle_http_proxy(
         info.port,
         &parts.headers,
         &body_bytes,
+        &state.auth,
     );
     if let Err(err) = upstream.write_all(&wire).await {
         return (
@@ -463,6 +464,7 @@ fn build_http_request_bytes(
     port: u16,
     headers: &HeaderMap,
     body: &[u8],
+    auth: &super::auth::AuthManager,
 ) -> Vec<u8> {
     let conn_tokens = connection_header_tokens(headers);
     let mut wire = Vec::with_capacity(512 + body.len());
@@ -484,6 +486,9 @@ fn build_http_request_bytes(
             continue;
         };
         if val_str.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            continue;
+        }
+        if name_str.eq_ignore_ascii_case("authorization") && auth.is_praxis_authorization(val_str) {
             continue;
         }
         if name_str.eq_ignore_ascii_case("cookie") {
@@ -870,7 +875,13 @@ async fn handle_websocket_proxy(
 
     let ws_nonce: [u8; 16] = rand::random();
     let ws_key = STANDARD.encode(ws_nonce);
-    let wire = build_ws_upgrade_request(&upstream_target, info.port, &parts.headers, &ws_key);
+    let wire = build_ws_upgrade_request(
+        &upstream_target,
+        info.port,
+        &parts.headers,
+        &ws_key,
+        &state.auth,
+    );
     if let Err(err) = upstream.write_all(&wire).await {
         return (
             StatusCode::BAD_GATEWAY,
@@ -942,7 +953,13 @@ async fn handle_websocket_proxy(
         .on_upgrade(move |socket| bridge_websocket(socket, upstream, remainder))
 }
 
-fn build_ws_upgrade_request(target: &str, port: u16, headers: &HeaderMap, ws_key: &str) -> Vec<u8> {
+fn build_ws_upgrade_request(
+    target: &str,
+    port: u16,
+    headers: &HeaderMap,
+    ws_key: &str,
+    auth: &super::auth::AuthManager,
+) -> Vec<u8> {
     let conn_tokens = connection_header_tokens(headers);
     let mut wire = Vec::with_capacity(512);
     wire.extend_from_slice(format!("GET {target} HTTP/1.1\r\n").as_bytes());
@@ -977,6 +994,9 @@ fn build_ws_upgrade_request(target: &str, port: u16, headers: &HeaderMap, ws_key
             || name_str.eq_ignore_ascii_case("sec-websocket-version")
             || name_str.eq_ignore_ascii_case("sec-websocket-extensions")
         {
+            continue;
+        }
+        if name_str.eq_ignore_ascii_case("authorization") && auth.is_praxis_authorization(val_str) {
             continue;
         }
         if name_str.eq_ignore_ascii_case("cookie") {
@@ -1473,5 +1493,93 @@ mod tests {
             .filter_map(|v| v.to_str().ok())
             .collect();
         assert_eq!(cookies, vec!["session=ok; Path=/"]);
+    }
+
+    #[test]
+    fn proxy_strips_only_praxis_authorization_token() {
+        let (auth, _, _) = super::super::auth::AuthManager::new(super::super::auth::AuthConfig {
+            port: 3847,
+            token: Some("praxis-secret".to_owned()),
+            no_auth: false,
+            trusted_proxies: Vec::new(),
+            trusted_clients: Vec::new(),
+            allowed_origins: Vec::new(),
+        });
+        let (no_auth, _, _) =
+            super::super::auth::AuthManager::new(super::super::auth::AuthConfig {
+                port: 3847,
+                token: None,
+                no_auth: true,
+                trusted_proxies: Vec::new(),
+                trusted_clients: Vec::new(),
+                allowed_origins: Vec::new(),
+            });
+
+        let mut praxis_headers = HeaderMap::new();
+        praxis_headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer praxis-secret"),
+        );
+        let http_praxis = String::from_utf8(build_http_request_bytes(
+            &Method::GET,
+            "/",
+            3000,
+            &praxis_headers,
+            b"",
+            &auth,
+        ))
+        .unwrap();
+        assert!(!http_praxis.to_ascii_lowercase().contains("authorization:"));
+        let ws_praxis = String::from_utf8(build_ws_upgrade_request(
+            "/",
+            3000,
+            &praxis_headers,
+            "k",
+            &auth,
+        ))
+        .unwrap();
+        assert!(!ws_praxis.to_ascii_lowercase().contains("authorization:"));
+
+        let mut upstream_headers = HeaderMap::new();
+        upstream_headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Basic dXNlcjpwYXNz"),
+        );
+        let http_basic = String::from_utf8(build_http_request_bytes(
+            &Method::GET,
+            "/",
+            3000,
+            &upstream_headers,
+            b"",
+            &auth,
+        ))
+        .unwrap();
+        assert!(http_basic.contains("authorization: Basic dXNlcjpwYXNz\r\n"));
+
+        let mut upstream_bearer = HeaderMap::new();
+        upstream_bearer.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer other-app-token"),
+        );
+        let ws_bearer = String::from_utf8(build_ws_upgrade_request(
+            "/",
+            3000,
+            &upstream_bearer,
+            "k",
+            &auth,
+        ))
+        .unwrap();
+        assert!(ws_bearer.contains("authorization: Bearer other-app-token\r\n"));
+
+        let http_no_auth = String::from_utf8(build_http_request_bytes(
+            &Method::GET,
+            "/",
+            3000,
+            &upstream_bearer,
+            b"",
+            &no_auth,
+        ))
+        .unwrap();
+        assert!(http_no_auth.contains("authorization: Bearer other-app-token\r\n"));
     }
 }

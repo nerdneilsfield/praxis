@@ -6670,12 +6670,15 @@ pub(super) fn memory_update(
             .filter(|s| !s.is_empty())
             .map(|w| expand_path(w).to_string_lossy().into_owned())
     };
+    let content = params
+        .content
+        .filter(|c| c.trim() != existing.content.trim());
     let input = crate::memory::UpdateMemoryInput {
         scope: parsed_scope,
         workspace,
         kind: parsed_kind,
         title: params.title,
-        content: params.content,
+        content,
         tags: params.tags,
         importance: params.importance,
         pinned: params.pinned,
@@ -6827,12 +6830,12 @@ fn build_notify_payload(
     title: Option<&str>,
     text: &str,
     parsed_url: &url::Url,
-) -> serde_json::Value {
+) -> std::result::Result<serde_json::Value, ErrorObjectOwned> {
     let combined = match title {
         Some(t) => format!("**{t}**\n\n{text}"),
         None => text.to_owned(),
     };
-    match kind {
+    let payload = match kind {
         "feishu" => json!({
             "msg_type": "post",
             "content": {
@@ -6852,27 +6855,30 @@ fn build_notify_payload(
             "content": combined.chars().take(1950).collect::<String>()
         }),
         "telegram" => {
-            let mut obj = serde_json::Map::new();
-            if let Some(chat_id) = parsed_url
+            let chat_id = parsed_url
                 .query_pairs()
                 .find(|(k, _)| k == "chat_id")
                 .map(|(_, v)| v.trim().to_owned())
                 .filter(|v| !v.is_empty())
-            {
-                obj.insert("chat_id".to_owned(), serde_json::Value::String(chat_id));
-            }
-            obj.insert(
-                "text".to_owned(),
-                serde_json::Value::String(combined.chars().take(4096).collect()),
-            );
-            obj.insert(
-                "disable_web_page_preview".to_owned(),
-                serde_json::Value::Bool(true),
-            );
-            serde_json::Value::Object(obj)
+                .ok_or_else(|| {
+                    rpc_error(
+                        RpcErrorCode::Invalid,
+                        "telegram webhook url must include ?chat_id=...",
+                    )
+                })?;
+            let tg_text = match title {
+                Some(t) => format!("{t}\n\n{text}"),
+                None => text.to_owned(),
+            };
+            json!({
+                "chat_id": chat_id,
+                "text": tg_text.chars().take(4096).collect::<String>(),
+                "disable_web_page_preview": true,
+            })
         }
         _ => json!({ "text": combined }),
-    }
+    };
+    Ok(payload)
 }
 
 fn redact_telegram_bot_token(msg: &str) -> String {
@@ -6984,7 +6990,7 @@ pub(super) async fn notify_send(
         .filter(|s| !s.is_empty());
 
     let kind = resolve_notify_kind(params.kind.as_deref(), &parsed_url);
-    let payload = build_notify_payload(kind, title, text, &parsed_url);
+    let payload = build_notify_payload(kind, title, text, &parsed_url)?;
 
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -6997,7 +7003,7 @@ pub(super) async fn notify_send(
         .send()
         .await
         .map_err(|e| {
-            let msg = e.to_string();
+            let msg = e.without_url().to_string();
             let safe_msg = if kind == "telegram"
                 || parsed_url
                     .host_str()
@@ -7412,8 +7418,8 @@ mod tests {
 
     #[test]
     fn notify_telegram_kind_payload_and_token_redaction() {
-        let tg_url = url::Url::parse("https://api.telegram.org/bot123:abc/sendMessage?chat_id=42")
-            .unwrap();
+        let tg_url =
+            url::Url::parse("https://api.telegram.org/bot123:abc/sendMessage?chat_id=42").unwrap();
         assert_eq!(super::resolve_notify_kind(None, &tg_url), "telegram");
         assert_eq!(
             super::resolve_notify_kind(Some("telegram"), &tg_url),
@@ -7421,18 +7427,22 @@ mod tests {
         );
         assert_eq!(super::resolve_notify_kind(Some("tg"), &tg_url), "telegram");
 
-        let payload = super::build_notify_payload("telegram", Some("Build"), "Passed", &tg_url);
+        let payload =
+            super::build_notify_payload("telegram", Some("Build"), "Passed", &tg_url).unwrap();
         assert_eq!(payload["chat_id"], "42");
-        assert_eq!(payload["text"], "**Build**\n\nPassed");
+        assert_eq!(payload["text"], "Build\n\nPassed");
         assert_eq!(payload["disable_web_page_preview"], true);
 
         let long_text = "a".repeat(4500);
-        let no_chat_url =
-            url::Url::parse("https://api.telegram.org/bot123:abc/sendMessage").unwrap();
-        let long_payload = super::build_notify_payload("telegram", None, &long_text, &no_chat_url);
-        assert!(long_payload.get("chat_id").is_none());
+        let long_payload =
+            super::build_notify_payload("telegram", None, &long_text, &tg_url).unwrap();
+        assert_eq!(long_payload["chat_id"], "42");
         assert_eq!(long_payload["text"].as_str().unwrap().chars().count(), 4096);
         assert_eq!(long_payload["disable_web_page_preview"], true);
+
+        let no_chat_url =
+            url::Url::parse("https://api.telegram.org/bot123:abc/sendMessage").unwrap();
+        assert!(super::build_notify_payload("telegram", None, "hi", &no_chat_url).is_err());
 
         let raw_err = "error sending request for url (https://api.telegram.org/bot123456:SECRET_TOKEN/sendMessage?chat_id=42): connection closed";
         let redacted = super::redact_telegram_bot_token(raw_err);

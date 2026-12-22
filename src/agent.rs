@@ -2336,7 +2336,7 @@ impl Session {
                 self.history.turn_id(),
             ));
         }
-        if let Some(note) = self.memory_note(&view)? {
+        if let Some(note) = self.memory_note(&view) {
             view.to_mut().push(note_item(
                 note,
                 self.history.last_seq(),
@@ -2377,7 +2377,21 @@ impl Session {
         }))
     }
 
-    fn memory_note(&self, items: &[PromptItem]) -> Result<Option<String>> {
+    fn memory_note(&self, items: &[PromptItem]) -> Option<String> {
+        match self.try_memory_note(items) {
+            Ok(note) => note,
+            Err(err) => {
+                tracing::warn!(
+                    session_id = %self.id(),
+                    error = %err,
+                    "failed to recall memories for turn"
+                );
+                None
+            }
+        }
+    }
+
+    fn try_memory_note(&self, items: &[PromptItem]) -> Result<Option<String>> {
         let config_dir = self.fixed.config_path.as_deref().and_then(Path::parent);
         let project_memory_dir = if self.project_trusted {
             self.cached_snapshot()

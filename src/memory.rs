@@ -339,6 +339,10 @@ fn ensure_memory_columns(db: &Connection) -> Result<()> {
             "ALTER TABLE memories ADD COLUMN file_mtime_ms INTEGER NOT NULL DEFAULT 0",
         ),
         (
+            "file_mtime_ns",
+            "ALTER TABLE memories ADD COLUMN file_mtime_ns INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
             "file_size",
             "ALTER TABLE memories ADD COLUMN file_size INTEGER NOT NULL DEFAULT 0",
         ),
@@ -738,18 +742,33 @@ fn atomic_write_file(path: &Path, text: &str) -> Result<()> {
     Ok(())
 }
 
-fn file_stat(meta: &fs::Metadata) -> (i64, i64) {
-    let mtime_ms = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .and_then(|d| i64::try_from(d.as_millis()).ok())
-        .unwrap_or(0);
-    let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
-    (mtime_ms, size)
+#[derive(Clone, Copy)]
+struct FileStat {
+    mtime_ms: i64,
+    mtime_ns: i64,
+    size: i64,
 }
 
-fn stat_regular_file(path: &Path) -> Result<(i64, i64)> {
+fn file_stat(meta: &fs::Metadata) -> FileStat {
+    let dur = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+    let mtime_ms = dur
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0);
+    let mtime_ns = dur
+        .and_then(|d| i64::try_from(d.as_nanos()).ok())
+        .unwrap_or(0);
+    let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+    FileStat {
+        mtime_ms,
+        mtime_ns,
+        size,
+    }
+}
+
+fn stat_regular_file(path: &Path) -> Result<FileStat> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(format!("invalid memory file {}", path.display()).into());
@@ -837,6 +856,7 @@ struct ScannedFile {
     workspace: Option<String>,
     is_overview: bool,
     mtime_ms: i64,
+    mtime_ns: i64,
     size: i64,
 }
 
@@ -846,26 +866,57 @@ fn collect_markdown_dir(
     scope: MemoryScope,
     workspace: Option<&str>,
     out: &mut Vec<ScannedFile>,
-) -> Result<()> {
+    incomplete_dirs: &mut Vec<PathBuf>,
+) {
     let entries = match fs::read_dir(current) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err.into()),
+        Err(err) if err.kind() == ErrorKind::NotFound => return,
+        Err(err) => {
+            tracing::warn!(
+                path = %current.display(),
+                error = %err,
+                "failed to read memory directory; keeping existing index entries"
+            );
+            incomplete_dirs.push(current.to_path_buf());
+            return;
+        }
     };
     for item in entries {
-        let entry = item?;
+        let entry = match item {
+            Ok(entry) => entry,
+            Err(err) => {
+                tracing::warn!(
+                    path = %current.display(),
+                    error = %err,
+                    "failed to read memory directory entry; marking subtree incomplete"
+                );
+                incomplete_dirs.push(current.to_path_buf());
+                continue;
+            }
+        };
         let name_os = entry.file_name();
         let name = name_os.to_string_lossy();
         if name.starts_with('.') {
             continue;
         }
-        let ft = entry.file_type()?;
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(err) => {
+                tracing::warn!(
+                    path = %entry.path().display(),
+                    error = %err,
+                    "failed to inspect memory entry; marking subtree incomplete"
+                );
+                incomplete_dirs.push(current.to_path_buf());
+                continue;
+            }
+        };
         if ft.is_symlink() {
             continue;
         }
         let path = entry.path();
         if ft.is_dir() {
-            collect_markdown_dir(root, &path, scope, workspace, out)?;
+            collect_markdown_dir(root, &path, scope, workspace, out, incomplete_dirs);
             continue;
         }
         if !ft.is_file() {
@@ -888,8 +939,19 @@ fn collect_markdown_dir(
         let Some(path_str) = path.to_str().map(str::to_owned) else {
             continue;
         };
-        let meta = entry.metadata()?;
-        let (mtime_ms, size) = file_stat(&meta);
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to stat memory file; keeping existing index entry"
+                );
+                incomplete_dirs.push(path);
+                continue;
+            }
+        };
+        let stat = file_stat(&meta);
         let is_overview = current == root && name == "MEMORY.md";
         out.push(ScannedFile {
             abs_path: path,
@@ -898,16 +960,24 @@ fn collect_markdown_dir(
             scope,
             workspace: workspace.map(str::to_owned),
             is_overview,
-            mtime_ms,
-            size,
+            mtime_ms: stat.mtime_ms,
+            mtime_ns: stat.mtime_ns,
+            size: stat.size,
         });
     }
-    Ok(())
 }
 
 fn dir_has_markdown_files(dir: &Path) -> bool {
     let mut dummy = Vec::new();
-    let _ = collect_markdown_dir(dir, dir, MemoryScope::Global, None, &mut dummy);
+    let mut incomplete = Vec::new();
+    collect_markdown_dir(
+        dir,
+        dir,
+        MemoryScope::Global,
+        None,
+        &mut dummy,
+        &mut incomplete,
+    );
     !dummy.is_empty()
 }
 
@@ -934,17 +1004,31 @@ fn stem_title(path: &Path) -> String {
     truncate_chars(raw, MAX_TITLE_CHARS)
 }
 
-fn parse_scanned_file(scanned: &ScannedFile) -> Result<Option<MemoryRecord>> {
+#[allow(clippy::large_enum_variant)]
+enum ParsedScan {
+    Record(MemoryRecord),
+    MissingOrEmpty,
+    Unreadable,
+}
+
+fn parse_scanned_file(scanned: &ScannedFile) -> ParsedScan {
     let raw = match fs::read_to_string(&scanned.abs_path) {
         Ok(text) => text,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err.into()),
+        Err(err) if err.kind() == ErrorKind::NotFound => return ParsedScan::MissingOrEmpty,
+        Err(err) => {
+            tracing::warn!(
+                path = %scanned.abs_path.display(),
+                error = %err,
+                "skipping unreadable memory file"
+            );
+            return ParsedScan::Unreadable;
+        }
     };
 
     if scanned.is_overview {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Ok(None);
+            return ParsedScan::MissingOrEmpty;
         }
         let (id, title) = match scanned.scope {
             MemoryScope::Global => (GLOBAL_OVERVIEW_ID.to_owned(), "Global MEMORY.md".to_owned()),
@@ -957,7 +1041,7 @@ fn parse_scanned_file(scanned: &ScannedFile) -> Result<Option<MemoryRecord>> {
                 (id, "Project MEMORY.md".to_owned())
             }
         };
-        return Ok(Some(MemoryRecord {
+        return ParsedScan::Record(MemoryRecord {
             id,
             scope: scanned.scope,
             workspace: scanned.workspace.clone(),
@@ -975,7 +1059,7 @@ fn parse_scanned_file(scanned: &ScannedFile) -> Result<Option<MemoryRecord>> {
             access_count: 0,
             file_path: scanned.path_str.clone(),
             is_overview: true,
-        }));
+        });
     }
 
     let parsed_fm = split_frontmatter(&raw).and_then(|(yaml, body)| {
@@ -998,7 +1082,7 @@ fn parse_scanned_file(scanned: &ScannedFile) -> Result<Option<MemoryRecord>> {
     if let Some((fm, body)) = parsed_fm {
         let body_trimmed = body.trim();
         if body_trimmed.is_empty() {
-            return Ok(None);
+            return ParsedScan::MissingOrEmpty;
         }
         let id = fm
             .id
@@ -1034,7 +1118,7 @@ fn parse_scanned_file(scanned: &ScannedFile) -> Result<Option<MemoryRecord>> {
             .map(str::to_owned);
         let created_at = fm.created_at.unwrap_or(scanned.mtime_ms);
         let updated_at = fm.updated_at.unwrap_or(scanned.mtime_ms);
-        return Ok(Some(MemoryRecord {
+        return ParsedScan::Record(MemoryRecord {
             id,
             scope: scanned.scope,
             workspace: scanned.workspace.clone(),
@@ -1052,14 +1136,14 @@ fn parse_scanned_file(scanned: &ScannedFile) -> Result<Option<MemoryRecord>> {
             access_count: 0,
             file_path: scanned.path_str.clone(),
             is_overview: false,
-        }));
+        });
     }
 
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Ok(None);
+        return ParsedScan::MissingOrEmpty;
     }
-    Ok(Some(MemoryRecord {
+    ParsedScan::Record(MemoryRecord {
         id: deterministic_card_id(scanned.scope, &scanned.rel_path),
         scope: scanned.scope,
         workspace: scanned.workspace.clone(),
@@ -1077,7 +1161,7 @@ fn parse_scanned_file(scanned: &ScannedFile) -> Result<Option<MemoryRecord>> {
         access_count: 0,
         file_path: scanned.path_str.clone(),
         is_overview: false,
-    }))
+    })
 }
 
 #[derive(Clone)]
@@ -1085,19 +1169,22 @@ struct CachedFileMeta {
     id: String,
     file_path: String,
     file_mtime_ms: i64,
+    file_mtime_ns: i64,
     file_size: i64,
 }
 
 fn sync_context(ctx: &MemoryContext, db: &mut Connection) -> Result<()> {
     let ws_str = ctx_workspace_str(ctx)?;
     let mut scanned = Vec::new();
+    let mut incomplete_dirs = Vec::new();
     collect_markdown_dir(
         &ctx.global_dir,
         &ctx.global_dir,
         MemoryScope::Global,
         None,
         &mut scanned,
-    )?;
+        &mut incomplete_dirs,
+    );
     let sync_project = ctx.project_trusted && ctx.project_dir.is_some() && ws_str.is_some();
     if sync_project && let (Some(project_dir), Some(ws)) = (&ctx.project_dir, ws_str.as_deref()) {
         collect_markdown_dir(
@@ -1106,12 +1193,13 @@ fn sync_context(ctx: &MemoryContext, db: &mut Connection) -> Result<()> {
             MemoryScope::Project,
             Some(ws),
             &mut scanned,
-        )?;
+            &mut incomplete_dirs,
+        );
     }
 
     let existing_rows: Vec<CachedFileMeta> = if sync_project {
         let mut stmt = db.prepare(
-            "SELECT id, file_path, file_mtime_ms, file_size FROM memories
+            "SELECT id, file_path, file_mtime_ms, file_mtime_ns, file_size FROM memories
              WHERE scope = 'global' OR (scope = 'project' AND workspace = ?1)",
         )?;
         stmt.query_map([ws_str.as_deref().unwrap_or_default()], |row| {
@@ -1119,20 +1207,22 @@ fn sync_context(ctx: &MemoryContext, db: &mut Connection) -> Result<()> {
                 id: row.get(0)?,
                 file_path: row.get(1)?,
                 file_mtime_ms: row.get(2)?,
-                file_size: row.get(3)?,
+                file_mtime_ns: row.get(3)?,
+                file_size: row.get(4)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?
     } else {
         let mut stmt = db.prepare(
-            "SELECT id, file_path, file_mtime_ms, file_size FROM memories WHERE scope = 'global'",
+            "SELECT id, file_path, file_mtime_ms, file_mtime_ns, file_size FROM memories WHERE scope = 'global'",
         )?;
         stmt.query_map([], |row| {
             Ok(CachedFileMeta {
                 id: row.get(0)?,
                 file_path: row.get(1)?,
                 file_mtime_ms: row.get(2)?,
-                file_size: row.get(3)?,
+                file_mtime_ns: row.get(3)?,
+                file_size: row.get(4)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?
@@ -1142,31 +1232,46 @@ fn sync_context(ctx: &MemoryContext, db: &mut Connection) -> Result<()> {
     let mut by_path: HashMap<&str, &CachedFileMeta> = HashMap::new();
     let mut to_delete_ids = Vec::new();
     for row in &existing_rows {
-        if row.file_path.is_empty() || !disk_paths.contains(row.file_path.as_str()) {
+        let covered_by_incomplete = incomplete_dirs.iter().any(|dir| {
+            let row_path = Path::new(&row.file_path);
+            row_path == dir || row_path.starts_with(dir)
+        });
+        if row.file_path.is_empty()
+            || (!disk_paths.contains(row.file_path.as_str()) && !covered_by_incomplete)
+        {
             to_delete_ids.push(row.id.clone());
         } else {
             by_path.insert(row.file_path.as_str(), row);
         }
     }
 
-    let mut to_upsert: Vec<(MemoryRecord, i64, i64, Option<String>)> = Vec::new();
+    let mut to_upsert: Vec<(MemoryRecord, i64, i64, i64, Option<String>)> = Vec::new();
     for item in &scanned {
         let unchanged = by_path.get(item.path_str.as_str()).is_some_and(|cached| {
-            cached.file_mtime_ms == item.mtime_ms && cached.file_size == item.size
+            cached.file_mtime_ns == item.mtime_ns
+                && cached.file_mtime_ms == item.mtime_ms
+                && cached.file_size == item.size
         });
         if unchanged {
             continue;
         }
         let old_id_at_path = by_path.get(item.path_str.as_str()).map(|c| c.id.clone());
-        match parse_scanned_file(item)? {
-            Some(record) => {
-                to_upsert.push((record, item.mtime_ms, item.size, old_id_at_path));
+        match parse_scanned_file(item) {
+            ParsedScan::Record(record) => {
+                to_upsert.push((
+                    record,
+                    item.mtime_ms,
+                    item.mtime_ns,
+                    item.size,
+                    old_id_at_path,
+                ));
             }
-            None => {
+            ParsedScan::MissingOrEmpty => {
                 if let Some(old_id) = old_id_at_path {
                     to_delete_ids.push(old_id);
                 }
             }
+            ParsedScan::Unreadable => {}
         }
     }
 
@@ -1178,7 +1283,7 @@ fn sync_context(ctx: &MemoryContext, db: &mut Connection) -> Result<()> {
     for id in to_delete_ids {
         tx.execute("DELETE FROM memories WHERE id = ?1", [&id])?;
     }
-    for (mut record, mtime_ms, size, old_id_at_path) in to_upsert {
+    for (mut record, mtime_ms, mtime_ns, size, old_id_at_path) in to_upsert {
         if !record.is_overview {
             let mut attempt = 0u32;
             loop {
@@ -1215,8 +1320,8 @@ fn sync_context(ctx: &MemoryContext, db: &mut Connection) -> Result<()> {
             "INSERT INTO memories
                 (id, scope, workspace, kind, title, content, tags, importance, pinned, auto_inject,
                  source_session_id, created_at, updated_at, last_accessed_at, access_count,
-                 file_path, file_mtime_ms, file_size, is_overview)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, 0, ?14, ?15, ?16, ?17)
+                 file_path, file_mtime_ms, file_mtime_ns, file_size, is_overview)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, 0, ?14, ?15, ?16, ?17, ?18)
              ON CONFLICT(id) DO UPDATE SET
                 scope = excluded.scope,
                 workspace = excluded.workspace,
@@ -1232,6 +1337,7 @@ fn sync_context(ctx: &MemoryContext, db: &mut Connection) -> Result<()> {
                 updated_at = excluded.updated_at,
                 file_path = excluded.file_path,
                 file_mtime_ms = excluded.file_mtime_ms,
+                file_mtime_ns = excluded.file_mtime_ns,
                 file_size = excluded.file_size,
                 is_overview = excluded.is_overview",
             params![
@@ -1250,6 +1356,7 @@ fn sync_context(ctx: &MemoryContext, db: &mut Connection) -> Result<()> {
                 record.updated_at,
                 record.file_path,
                 mtime_ms,
+                mtime_ns,
                 size,
                 i64::from(record.is_overview),
             ],
@@ -1287,7 +1394,12 @@ fn context_allows_record(ctx: &MemoryContext, ctx_ws: Option<&str>, record: &Mem
     }
 }
 
-fn resolve_memory_id_in(db: &Connection, ctx_ws: Option<&str>, reference: &str) -> Result<String> {
+fn resolve_memory_id_in(
+    db: &Connection,
+    ctx: &MemoryContext,
+    ctx_ws: Option<&str>,
+    reference: &str,
+) -> Result<String> {
     let trimmed = reference.trim();
     if trimmed.is_empty() {
         return Err(format!("unknown memory {trimmed}").into());
@@ -1299,14 +1411,26 @@ fn resolve_memory_id_in(db: &Connection, ctx_ws: Option<&str>, reference: &str) 
     } else {
         Cow::Borrowed(trimmed)
     };
-    if let Some(id) = db
-        .query_row(
-            "SELECT id FROM memories WHERE id=?1",
-            [effective.as_ref()],
-            |row| row.get(0),
-        )
-        .optional()?
+    let scope_clause = if !ctx.project_trusted {
+        " AND scope = 'global'"
+    } else if ctx_ws.is_some() {
+        " AND (scope = 'global' OR (scope = 'project' AND workspace = ?2))"
+    } else {
+        ""
+    };
+    let exact_sql = format!("SELECT id FROM memories WHERE id = ?1{scope_clause}");
+    let exact: Option<String> = if ctx.project_trusted
+        && let Some(ws) = ctx_ws
     {
+        db.query_row(&exact_sql, params![effective.as_ref(), ws], |row| {
+            row.get(0)
+        })
+        .optional()?
+    } else {
+        db.query_row(&exact_sql, [effective.as_ref()], |row| row.get(0))
+            .optional()?
+    };
+    if let Some(id) = exact {
         return Ok(id);
     }
     let pattern = format!(
@@ -1316,10 +1440,17 @@ fn resolve_memory_id_in(db: &Connection, ctx_ws: Option<&str>, reference: &str) 
             .replace('%', "\\%")
             .replace('_', "\\_")
     );
-    let mut stmt = db.prepare("SELECT id FROM memories WHERE id LIKE ?1 ESCAPE '\\'")?;
-    let ids: Vec<String> = stmt
-        .query_map([pattern], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+    let prefix_sql = format!("SELECT id FROM memories WHERE id LIKE ?1 ESCAPE '\\'{scope_clause}");
+    let mut stmt = db.prepare(&prefix_sql)?;
+    let ids: Vec<String> = if ctx.project_trusted
+        && let Some(ws) = ctx_ws
+    {
+        stmt.query_map(params![pattern, ws], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+    } else {
+        stmt.query_map([pattern], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+    };
     match ids.as_slice() {
         [id] => Ok(id.clone()),
         [] => Err(format!("unknown memory {trimmed}").into()),
@@ -1333,7 +1464,7 @@ pub fn resolve_memory_id(ctx: &MemoryContext, reference: &str) -> Result<String>
         return Err(format!("unknown memory {}", reference.trim()).into());
     };
     let ctx_ws = ctx_workspace_str(ctx)?;
-    let id = resolve_memory_id_in(&db, ctx_ws.as_deref(), reference)?;
+    let id = resolve_memory_id_in(&db, ctx, ctx_ws.as_deref(), reference)?;
     let record = load_memory_by_id(&db, &id)?
         .ok_or_else(|| format!("unknown memory {}", reference.trim()))?;
     if !context_allows_record(ctx, ctx_ws.as_deref(), &record) {
@@ -1411,7 +1542,7 @@ pub fn get_memory(ctx: &MemoryContext, id_or_prefix: &str) -> Result<MemoryRecor
         return Err(format!("unknown memory {}", id_or_prefix.trim()).into());
     };
     let ctx_ws = ctx_workspace_str(ctx)?;
-    let id = resolve_memory_id_in(&db, ctx_ws.as_deref(), id_or_prefix)?;
+    let id = resolve_memory_id_in(&db, ctx, ctx_ws.as_deref(), id_or_prefix)?;
     let record =
         load_memory_by_id(&db, &id)?.ok_or_else(|| format!("unknown memory {id_or_prefix}"))?;
     if !context_allows_record(ctx, ctx_ws.as_deref(), &record) {
@@ -1518,14 +1649,15 @@ pub fn create_memory(ctx: &MemoryContext, input: &CreateMemoryInput) -> Result<M
 
     let markdown = render_card_markdown(&record);
     atomic_write_file(&path, &markdown)?;
-    let (mtime_ms, size) = stat_regular_file(&path)?;
+    let stat = stat_regular_file(&path)?;
 
-    db.execute(
+    let inserted = db.execute(
         "INSERT INTO memories
             (id, scope, workspace, kind, title, content, tags, importance, pinned, auto_inject,
              source_session_id, created_at, updated_at, last_accessed_at, access_count,
-             file_path, file_mtime_ms, file_size, is_overview)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, NULL, 0, ?13, ?14, ?15, 0)",
+             file_path, file_mtime_ms, file_mtime_ns, file_size, is_overview)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, NULL, 0, ?13, ?14, ?15, ?16, 0)
+         ON CONFLICT(id) DO NOTHING",
         params![
             id,
             input.scope.as_str(),
@@ -1540,10 +1672,27 @@ pub fn create_memory(ctx: &MemoryContext, input: &CreateMemoryInput) -> Result<M
             source_session_id,
             now,
             file_path,
-            mtime_ms,
-            size
+            stat.mtime_ms,
+            stat.mtime_ns,
+            stat.size
         ],
     )?;
+
+    if inserted == 0 {
+        if let Some(existing) = load_memory_by_id(&db, &id)?
+            && existing.file_path == file_path
+        {
+            return Ok(existing);
+        }
+        let by_path_sql = format!("SELECT {MEMORY_COLUMNS} FROM memories WHERE file_path = ?1");
+        if let Some(existing) = db
+            .query_row(&by_path_sql, [&file_path], row_to_memory)
+            .optional()?
+        {
+            return Ok(existing);
+        }
+        return Err(format!("memory id conflict for {id}").into());
+    }
 
     load_memory_by_id(&db, &id)?.ok_or_else(|| "failed to load newly created memory".into())
 }
@@ -1580,7 +1729,7 @@ pub fn update_memory(
         return Err(format!("unknown memory {}", id_or_prefix.trim()).into());
     };
     let ctx_ws = ctx_workspace_str(ctx)?;
-    let id = resolve_memory_id_in(&db, ctx_ws.as_deref(), id_or_prefix)?;
+    let id = resolve_memory_id_in(&db, ctx, ctx_ws.as_deref(), id_or_prefix)?;
     let existing =
         load_memory_by_id(&db, &id)?.ok_or_else(|| format!("unknown memory {id_or_prefix}"))?;
     if !context_allows_record(ctx, ctx_ws.as_deref(), &existing) {
@@ -1605,19 +1754,22 @@ pub fn update_memory(
         if existing.scope == MemoryScope::Project && !ctx.project_trusted {
             return Err("invalid memory scope: project memories require project trust".into());
         }
+        if input.pinned == Some(false) {
+            return Err("invalid memory: cannot unpin overview MEMORY.md".into());
+        }
         let now = crate::schedule::now_millis().max(existing.updated_at);
         if let Some(raw_content) = input.content.as_deref() {
             let content = validate_content(raw_content)?;
             let path = PathBuf::from(&existing.file_path);
             let plain = format!("{}\n", content.trim());
             atomic_write_file(&path, &plain)?;
-            let (mtime_ms, size) = stat_regular_file(&path)?;
+            let stat = stat_regular_file(&path)?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute(
                 "UPDATE memories
-                 SET content=?2, updated_at=?3, file_mtime_ms=?4, file_size=?5
+                 SET content=?2, updated_at=?3, file_mtime_ms=?4, file_mtime_ns=?5, file_size=?6
                  WHERE id=?1",
-                params![id, content, now, mtime_ms, size],
+                params![id, content, now, stat.mtime_ms, stat.mtime_ns, stat.size],
             )?;
             tx.commit()?;
         } else {
@@ -1718,7 +1870,7 @@ pub fn update_memory(
 
     let markdown = render_card_markdown(&updated_record);
     atomic_write_file(&target_path, &markdown)?;
-    let (mtime_ms, size) = stat_regular_file(&target_path)?;
+    let stat = stat_regular_file(&target_path)?;
     if target_path != old_path && !existing.file_path.is_empty() {
         match fs::remove_file(&old_path) {
             Ok(()) => {}
@@ -1732,7 +1884,7 @@ pub fn update_memory(
         "UPDATE memories
          SET scope=?2, workspace=?3, kind=?4, title=?5, content=?6, tags=?7,
              importance=?8, pinned=?9, auto_inject=?10, updated_at=?11,
-             file_path=?12, file_mtime_ms=?13, file_size=?14
+             file_path=?12, file_mtime_ms=?13, file_mtime_ns=?14, file_size=?15
          WHERE id=?1",
         params![
             id,
@@ -1747,8 +1899,9 @@ pub fn update_memory(
             i64::from(auto_inject),
             now,
             file_path,
-            mtime_ms,
-            size
+            stat.mtime_ms,
+            stat.mtime_ns,
+            stat.size
         ],
     )?;
     tx.commit()?;
@@ -1762,7 +1915,7 @@ pub fn delete_memory(ctx: &MemoryContext, id_or_prefix: &str) -> Result<bool> {
         return Ok(false);
     };
     let ctx_ws = ctx_workspace_str(ctx)?;
-    let id = match resolve_memory_id_in(&db, ctx_ws.as_deref(), id_or_prefix) {
+    let id = match resolve_memory_id_in(&db, ctx, ctx_ws.as_deref(), id_or_prefix) {
         Ok(id) => id,
         Err(err) if err.to_string().starts_with("unknown memory ") => return Ok(false),
         Err(err) => return Err(err),
@@ -3613,5 +3766,64 @@ mod tests {
         assert!(!inner.to_ascii_lowercase().contains("</praxis-memory>"));
         assert!(inner.contains("Line1 [/praxis-memory] Line2"));
         assert!(inner.contains("[praxis-memory]"));
+    }
+
+    #[test]
+    fn non_utf8_file_skipped_and_prefix_lookup_scoped_to_workspace() {
+        let (dir, state, cfg, _ws1, ctx1) = setup();
+        let ws2 = dir.path().join("ws2");
+        fs::create_dir_all(&ws2).unwrap();
+        let ctx2 = MemoryContext::from_paths(&state, Some(&cfg), Some(&ws2), None, true);
+
+        fs::create_dir_all(&ctx1.global_dir).unwrap();
+        fs::write(ctx1.global_dir.join("broken.md"), [0xff, 0xfe, 0x00]).unwrap();
+        let valid = create_memory(
+            &ctx1,
+            &make_input(
+                MemoryScope::Global,
+                None,
+                MemoryKind::Fact,
+                "Valid card",
+                "Still indexed alongside broken file.",
+            ),
+        )
+        .unwrap();
+        let listed = list_memories(&ctx1, &MemoryListFilter::default()).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, valid.id);
+
+        fs::create_dir_all(ctx1.project_dir.as_ref().unwrap()).unwrap();
+        fs::create_dir_all(ctx2.project_dir.as_ref().unwrap()).unwrap();
+        fs::write(
+            ctx1.project_dir.as_ref().unwrap().join("c1.md"),
+            "---\nid: mem_aabb11110000\ntitle: WS1\n---\nws1 body\n",
+        )
+        .unwrap();
+        fs::write(
+            ctx2.project_dir.as_ref().unwrap().join("c2.md"),
+            "---\nid: mem_aabb22220000\ntitle: WS2\n---\nws2 body\n",
+        )
+        .unwrap();
+
+        let got1 = get_memory(&ctx1, "mem_aabb").unwrap();
+        assert_eq!(got1.id, "mem_aabb11110000");
+        assert!(get_memory(&ctx1, "mem_aabb22220000").is_err());
+
+        fs::write(
+            ctx1.global_dir.join("MEMORY.md"),
+            "# Overview\nAlways pinned.",
+        )
+        .unwrap();
+        assert!(
+            update_memory(
+                &ctx1,
+                GLOBAL_OVERVIEW_ID,
+                &UpdateMemoryInput {
+                    pinned: Some(false),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
     }
 }

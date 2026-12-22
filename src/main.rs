@@ -3890,6 +3890,11 @@ fn memory_command(global: &Global, target: &RpcTarget, op: MemoryOp) -> Result<(
             json,
         } => {
             let scope = if is_global { "global" } else { "project" }.to_owned();
+            let digest_workspace = if !is_global && global.workspace.is_none() {
+                None
+            } else {
+                workspace
+            };
             let res: MemoryDigestResult = runtime()?.block_on(async {
                 let client = connect_required_rpc(target, true).await?;
                 let session_id = resolve_session_arg(&client, &session_id)
@@ -3902,7 +3907,7 @@ fn memory_command(global: &Global, target: &RpcTarget, op: MemoryOp) -> Result<(
                             session_id,
                             scope: Some(scope),
                             save: Some(!preview),
-                            workspace,
+                            workspace: digest_workspace,
                             origin: None,
                         },
                     )

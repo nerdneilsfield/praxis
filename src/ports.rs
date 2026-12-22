@@ -428,7 +428,7 @@ impl PortManager {
             .map_err(|_| PortError::Failed(format!("port tunnel {conn_id} is closed")))
     }
 
-    /// Close an active tunnel, dropping its writer channel and aborting its reader task.
+    /// Close an active tunnel, aborting its reader task and draining or aborting its writer task.
     pub fn close_tunnel(&self, conn_id: &str) -> PortResult<()> {
         let entry = {
             let mut tunnels = self.tunnels.lock().unwrap_or_else(|e| e.into_inner());
@@ -438,6 +438,19 @@ impl PortManager {
         };
         entry.reader_task.abort();
         drop(entry.write_tx);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let mut writer_task = entry.writer_task;
+            handle.spawn(async move {
+                if tokio::time::timeout(Duration::from_secs(2), &mut writer_task)
+                    .await
+                    .is_err()
+                {
+                    writer_task.abort();
+                }
+            });
+        } else {
+            entry.writer_task.abort();
+        }
         Ok(())
     }
 
