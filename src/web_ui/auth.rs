@@ -319,6 +319,13 @@ impl AuthManager {
             .any(|rule| rule.matches(peer_ip))
     }
 
+    /// Loopback peers (local Tailscale Serve / Caddy / Nginx) are implicitly trusted for
+    /// `Host` / `Proto` Origin checks and `Secure` cookie attributes, without trusting
+    /// `X-Forwarded-For` for `--trust-clients` or rate-limit keys.
+    pub fn is_trusted_origin_proxy(&self, peer_ip: IpAddr) -> bool {
+        peer_ip.to_canonical().is_loopback() || self.is_trusted_proxy(peer_ip)
+    }
+
     /// Resolve effective client IP. Only honors `X-Forwarded-For` when the direct TCP
     /// peer matches `--trust-proxy`; otherwise always uses the raw TCP peer IP.
     pub fn effective_client_ip(&self, headers: &HeaderMap, peer_ip: IpAddr) -> IpAddr {
@@ -342,10 +349,10 @@ impl AuthManager {
         canonical_peer
     }
 
-    /// Verify browser `Origin` header against the request `Host` (or `X-Forwarded-Host`
-    /// when `peer_ip` matches `--trust-proxy`) and configured allowlist.
-    /// Requests without an `Origin` header are allowed (non-browser CLI/test callers),
-    /// while any cross-origin browser request is rejected.
+    /// Verify browser `Origin` header against the request `Host` (or `X-Forwarded-Host`/
+    /// `X-Forwarded-Proto` when `peer_ip` is loopback or matches `--trust-proxy`) and
+    /// configured allowlist. Requests without an `Origin` header are allowed (non-browser
+    /// CLI/test callers), while any cross-origin browser request is rejected.
     pub fn check_origin(&self, headers: &HeaderMap, peer_ip: IpAddr) -> bool {
         self.verify_origin(headers, peer_ip).is_ok()
     }
@@ -367,7 +374,7 @@ impl AuthManager {
             return Ok(());
         }
 
-        let trust_proxy = self.is_trusted_proxy(peer_ip);
+        let trust_proxy = self.is_trusted_origin_proxy(peer_ip);
         let Some(request_host) = self.request_host(headers, trust_proxy) else {
             tracing::warn!(origin = %normalized, peer = %peer_ip, reason = "missing_host", "rejected web request origin");
             return Err("cross-origin request rejected: missing Host header".to_owned());
@@ -514,7 +521,7 @@ impl AuthManager {
         let nonce = random_b64(12);
         let payload = format!("{exp}.{nonce}");
         let sig = hmac_sha256_b64(&self.signing_key, payload.as_bytes());
-        let secure = if self.is_https(headers, self.is_trusted_proxy(peer_ip)) {
+        let secure = if self.is_https(headers, self.is_trusted_origin_proxy(peer_ip)) {
             "; Secure"
         } else {
             ""
@@ -527,7 +534,7 @@ impl AuthManager {
     }
 
     pub fn clear_session_cookie(&self, headers: &HeaderMap, peer_ip: IpAddr) -> HeaderValue {
-        let secure = if self.is_https(headers, self.is_trusted_proxy(peer_ip)) {
+        let secure = if self.is_https(headers, self.is_trusted_origin_proxy(peer_ip)) {
             "; Secure"
         } else {
             ""
@@ -1196,5 +1203,61 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("--trust-proxy"));
         assert!(err.contains("--trust-proxies"));
+    }
+
+    #[test]
+    fn loopback_without_trust_proxy_blocks_xff_spoofing_but_honors_origin_proto() {
+        let (auth, _, _) = AuthManager::new(AuthConfig {
+            port: 3847,
+            token: Some("tok".to_owned()),
+            no_auth: false,
+            trusted_proxies: Vec::new(),
+            trusted_clients: vec![IpRule::parse("192.168.14.0/24").unwrap()],
+            allowed_origins: Vec::new(),
+        });
+
+        for loopback in ["127.0.0.1", "::1"] {
+            let peer: IpAddr = loopback.parse().unwrap();
+
+            // Spoofed X-Forwarded-For from loopback cannot bypass --trust-clients without --trust-proxy.
+            let mut spoof = HeaderMap::new();
+            spoof.insert("x-forwarded-for", HeaderValue::from_static("192.168.14.88"));
+            assert!(!auth.is_authenticated(&spoof, peer));
+            assert_eq!(auth.effective_client_ip(&spoof, peer), peer);
+
+            // Local reverse proxy Origin / X-Forwarded-Proto: https is still honored on loopback.
+            let mut https_headers = HeaderMap::new();
+            https_headers.insert(
+                header::ORIGIN,
+                HeaderValue::from_static("https://praxis.tailnet.ts.net"),
+            );
+            https_headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:3847"));
+            https_headers.insert(
+                "x-forwarded-host",
+                HeaderValue::from_static("praxis.tailnet.ts.net"),
+            );
+            https_headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+            assert_eq!(auth.verify_origin(&https_headers, peer), Ok(()));
+            assert!(
+                auth.issue_session_cookie(&https_headers, peer)
+                    .to_str()
+                    .unwrap()
+                    .contains("; Secure")
+            );
+        }
+
+        // Rotating X-Forwarded-For from 127.0.0.1 cannot bypass the 20/min rate limit.
+        let v4_loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        for i in 0..RATE_LIMIT_MAX_FAILURES {
+            let mut h = HeaderMap::new();
+            let ip_str = format!("203.0.113.{}", i + 1);
+            h.insert("x-forwarded-for", HeaderValue::from_str(&ip_str).unwrap());
+            let client_ip = auth.effective_client_ip(&h, v4_loopback);
+            assert_eq!(client_ip, v4_loopback);
+            auth.record_failure(client_ip);
+        }
+        let mut next = HeaderMap::new();
+        next.insert("x-forwarded-for", HeaderValue::from_static("203.0.113.200"));
+        assert!(!auth.check_rate_limit(auth.effective_client_ip(&next, v4_loopback)));
     }
 }

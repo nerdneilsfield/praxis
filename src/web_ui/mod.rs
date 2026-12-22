@@ -145,17 +145,8 @@ pub async fn prepare(
         proxy_specs.push(val);
     }
     let mut trusted_proxies = parse_ip_rules(&proxy_specs)?;
-    if trust_proxy_all {
-        if !trusted_proxies.contains(&IpRule::Any) {
-            trusted_proxies.insert(0, IpRule::Any);
-        }
-    } else {
-        for loopback in ["127.0.0.1", "::1"] {
-            let rule = IpRule::parse(loopback).expect("valid loopback IP rule");
-            if !trusted_proxies.contains(&rule) {
-                trusted_proxies.push(rule);
-            }
-        }
+    if trust_proxy_all && !trusted_proxies.contains(&IpRule::Any) {
+        trusted_proxies.insert(0, IpRule::Any);
     }
 
     let mut client_specs = args.trust_clients.clone();
@@ -234,7 +225,7 @@ pub async fn prepare(
     upstream.ensure_ready().await?;
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let local_url = format!("http://127.0.0.1:{}", local_addr.port());
+    let local_url = format_local_url(local_addr);
     let state = Arc::new(AppState {
         auth: Arc::new(auth_manager),
         upstream,
@@ -300,7 +291,7 @@ pub async fn run(
         use std::io::Write as _;
         let payload = serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
-            "url": format!("http://127.0.0.1:{}", info.local_addr.port()),
+            "url": format_local_url(info.local_addr),
             "port": info.local_addr.port(),
             "pair_code": info.pair_code,
             "no_auth": info.no_auth,
@@ -383,6 +374,14 @@ async fn shutdown_signal(exit_on_stdin_eof: bool) {
     }
 }
 
+fn format_local_url(addr: SocketAddr) -> String {
+    if addr.ip().is_ipv6() && addr.ip().is_loopback() {
+        format!("http://[::1]:{}", addr.port())
+    } else {
+        format!("http://127.0.0.1:{}", addr.port())
+    }
+}
+
 fn display_host(ip: IpAddr) -> String {
     if ip.is_unspecified() {
         detect_lan_ipv4().unwrap_or_else(|| "127.0.0.1".to_owned())
@@ -408,7 +407,7 @@ fn detect_lan_ipv4() -> Option<String> {
 fn print_startup_banner(args: &WebArgs, info: &PreparedInfo) -> String {
     let s = cli_style::Style::stderr();
     let port = info.local_addr.port();
-    let local_base = format!("http://127.0.0.1:{port}");
+    let local_base = format_local_url(info.local_addr);
     let pair_suffix = info
         .pair_code
         .as_deref()
@@ -564,5 +563,25 @@ mod tests {
         let parsed_clients = parse_ip_rules(&multi.web.trust_clients).unwrap();
         assert_eq!(parsed_clients.len(), 3);
         assert!(multi.web.unsafe_no_auth);
+    }
+
+    #[test]
+    fn format_local_url_handles_ipv4_and_ipv6_loopback() {
+        assert_eq!(
+            format_local_url("127.0.0.1:3847".parse().unwrap()),
+            "http://127.0.0.1:3847"
+        );
+        assert_eq!(
+            format_local_url("0.0.0.0:3847".parse().unwrap()),
+            "http://127.0.0.1:3847"
+        );
+        assert_eq!(
+            format_local_url("[::1]:3847".parse().unwrap()),
+            "http://[::1]:3847"
+        );
+        assert_eq!(
+            format_local_url("[::]:3847".parse().unwrap()),
+            "http://127.0.0.1:3847"
+        );
     }
 }

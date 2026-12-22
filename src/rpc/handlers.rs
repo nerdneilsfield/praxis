@@ -890,6 +890,7 @@ pub(super) fn session_revert(
     let (slot, flag) = daemon::acquire_undo(svc, &params.session_id).map_err(map_op_err)?;
     let result = daemon::execute_undo(svc, &slot, &params.session_id, options);
     drop(flag);
+    crate::daemon::flush_pending_idle_reload(svc, &slot);
     let text = result.map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     Ok(SessionRevertResult { text })
 }
@@ -969,6 +970,7 @@ pub(super) fn session_fork(
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     let view = Session::read_only(&config, &params.session_id)
         .map_err(|e| rpc_error(RpcErrorCode::NotFound, e.to_string()))?;
+    ensure_session_trust_not_revoked(&config, &view, &params.session_id)?;
     let result = view
         .fork_at(
             params.by_model.then_some(params.session_id.as_str()),
@@ -1051,7 +1053,7 @@ pub(super) fn prepare_btw(
         config: config.map(str::to_owned),
         origin: origin.cloned(),
     };
-    let mut view = open_read_only(svc, &ids)?;
+    let (config, mut view) = open_read_only_with_config(svc, &ids)?;
     authorize_session(
         svc,
         ids.origin.as_ref(),
@@ -1059,6 +1061,7 @@ pub(super) fn prepare_btw(
         &ids.session_id,
         ids.workspace.as_deref(),
     )?;
+    ensure_session_trust_not_revoked(&config, &view, &ids.session_id)?;
     if history::session_backend(&svc.state, &ids.session_id)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
         .0
@@ -1257,10 +1260,26 @@ pub(super) fn sessions_list(
     Ok(SessionsListResult { sessions })
 }
 
-fn open_read_only(
+fn ensure_session_trust_not_revoked(
+    config: &Config,
+    view: &Session,
+    session_id: &str,
+) -> std::result::Result<(), ErrorObjectOwned> {
+    if !config.project_trusted && view.snapshot_project_trusted() {
+        return Err(rpc_error(
+            RpcErrorCode::Denied,
+            format!(
+                "session {session_id} was created while this project was trusted, but that trust is now revoked or unset; re-trust or reload the project first"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn open_read_only_with_config(
     svc: &Service,
     params: &SessionIdParams,
-) -> std::result::Result<Session, ErrorObjectOwned> {
+) -> std::result::Result<(Config, Session), ErrorObjectOwned> {
     let ws = authorize_session(
         svc,
         params.origin.as_ref(),
@@ -1279,7 +1298,7 @@ fn open_read_only(
     )?;
     let config =
         Config::load(options).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
-    Session::read_only(&config, &params.session_id).map_err(|e| {
+    let session = Session::read_only(&config, &params.session_id).map_err(|e| {
         let msg = e.to_string();
         if msg.contains("unknown session") {
             rpc_error(RpcErrorCode::NotFound, msg)
@@ -1288,7 +1307,15 @@ fn open_read_only(
         } else {
             rpc_error(RpcErrorCode::Failed, msg)
         }
-    })
+    })?;
+    Ok((config, session))
+}
+
+fn open_read_only(
+    svc: &Service,
+    params: &SessionIdParams,
+) -> std::result::Result<Session, ErrorObjectOwned> {
+    open_read_only_with_config(svc, params).map(|(_, session)| session)
 }
 
 pub(super) fn session_show(
@@ -2468,21 +2495,56 @@ fn normalize_rel_display(path: &Path) -> String {
         .join("/")
 }
 
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
 fn parse_owner_file_url(raw: &str) -> Option<String> {
-    if !raw
+    let trimmed = raw.trim();
+    if !trimmed
         .get(..7)
         .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
     {
         return None;
     }
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed
-        .strip_prefix("file:///~/")
-        .or_else(|| trimmed.strip_prefix("file://localhost/~/"))
-    {
-        return Some(format!("~/{rest}"));
-    }
     let parsed = url::Url::parse(trimmed).ok()?;
+    let host_ok = parsed
+        .host_str()
+        .is_none_or(|h| h.eq_ignore_ascii_case("localhost"));
+    if host_ok {
+        let path = parsed.path();
+        if path == "/~" {
+            return Some("~".to_owned());
+        }
+        if let Some(rest) = path.strip_prefix("/~/") {
+            let decoded = percent_decode_utf8(rest)?;
+            return Some(format!("~/{decoded}"));
+        }
+    }
     let path = parsed.to_file_path().ok()?;
     Some(path.to_string_lossy().into_owned())
 }
@@ -2506,6 +2568,12 @@ pub(super) fn resolve_workspace_file(
         None
     };
     let effective_raw = normalized_file_url.as_deref().unwrap_or(raw);
+    if effective_raw.is_empty() || effective_raw.contains('\0') {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            "file path is empty or invalid",
+        ));
+    }
     let expanded_cow = if allow_external_abs
         && (effective_raw == "~"
             || effective_raw.starts_with("~/")
@@ -6223,6 +6291,30 @@ mod tests {
             super::resolve_workspace_file(&root, &file_url, true, true).unwrap();
         assert_eq!(url_resolved, ext.join("shared.txt").canonicalize().unwrap());
         assert!(super::resolve_workspace_file(&root, &file_url, false, false).is_err());
+
+        // `FILE:///~/...` strips `#fragment` / `?query` and percent-decodes UTF-8 paths.
+        assert_eq!(
+            super::parse_owner_file_url("FILE:///~/docs/my%20note.md#L10-L20").as_deref(),
+            Some("~/docs/my note.md")
+        );
+        assert_eq!(
+            super::parse_owner_file_url("file://localhost/~/docs/%E4%B8%AD%E6%96%87.md?raw=1#L5")
+                .as_deref(),
+            Some("~/docs/中文.md")
+        );
+        assert_eq!(
+            super::parse_owner_file_url("FILE:///~#L1").as_deref(),
+            Some("~")
+        );
+        let spaced_file = ext.join("my note.md");
+        std::fs::write(&spaced_file, "note").unwrap();
+        let spaced_url = format!(
+            "FILE://{}#L10-L20",
+            spaced_file.display().to_string().replace(' ', "%20")
+        );
+        let (spaced_resolved, _) =
+            super::resolve_workspace_file(&root, &spaced_url, true, true).unwrap();
+        assert_eq!(spaced_resolved, spaced_file.canonicalize().unwrap());
 
         // Owner relative `..` escaping workspace is still rejected.
         assert!(super::resolve_workspace_file(&root, "../ext/shared.txt", true, true).is_err());

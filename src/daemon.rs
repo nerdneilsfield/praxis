@@ -438,10 +438,26 @@ struct JobsState {
     wake_in_flight: HashSet<String>,
 }
 
+#[cfg(unix)]
+type SettingsStamp = (Option<SystemTime>, u64, u64);
+#[cfg(not(unix))]
+type SettingsStamp = (Option<SystemTime>, u64);
+
+#[cfg(unix)]
+fn settings_stamp(meta: &fs::Metadata) -> SettingsStamp {
+    use std::os::unix::fs::MetadataExt;
+    (meta.modified().ok(), meta.len(), meta.ino())
+}
+
+#[cfg(not(unix))]
+fn settings_stamp(meta: &fs::Metadata) -> SettingsStamp {
+    (meta.modified().ok(), meta.len())
+}
+
 #[derive(Default)]
 struct HotSettings {
     path: Option<PathBuf>,
-    stamp: Option<(Option<SystemTime>, u64)>,
+    stamp: Option<SettingsStamp>,
     loaded: bool,
     agents: crate::config::Agents,
     decisions: crate::config::Decisions,
@@ -505,9 +521,7 @@ impl Service {
             Some(path) => path.clone(),
             None => return (self.settings.agents.clone(), self.settings.decisions),
         };
-        let stamp = fs::metadata(&path)
-            .ok()
-            .map(|meta| (meta.modified().ok(), meta.len()));
+        let stamp = fs::metadata(&path).ok().map(|meta| settings_stamp(&meta));
         if guard.loaded && stamp == guard.stamp {
             return (guard.agents.clone(), guard.decisions);
         }
@@ -1056,7 +1070,7 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
     })?;
     let hot_stamp = fs::metadata(&hot_path)
         .ok()
-        .map(|meta| (meta.modified().ok(), meta.len()));
+        .map(|meta| settings_stamp(&meta));
     let hot_settings = Arc::new(Mutex::new(HotSettings {
         path: Some(hot_path),
         stamp: hot_stamp,
@@ -3202,7 +3216,6 @@ pub(crate) fn start_turn_op(
             "this turn needs a session",
         ));
     }
-    let config = Config::load_for(options, Some(CatalogUse::Turn)).map_err(OpError::classify)?;
     let lifecycle = svc.lifecycle.lock().unwrap();
     if svc.stopping.load(Ordering::Relaxed) {
         return Err(OpError::new(
@@ -3226,6 +3239,7 @@ pub(crate) fn start_turn_op(
             ));
         }
     }
+    let config = Config::load_for(options, Some(CatalogUse::Turn)).map_err(OpError::classify)?;
     let mut session = match id {
         Some(id) => Session::resume(&config, id).map_err(OpError::classify)?,
         None => Session::create(&config).map_err(OpError::classify)?,
@@ -3367,17 +3381,7 @@ pub(crate) fn run_control_op(
                 queue_user_todo(svc, &session_slot, inputs).map_err(OpError::classify)
             }
             ControlOp::SetMode(mode) => {
-                let report =
-                    queue_user_mode(svc, &session_slot, mode).map_err(OpError::classify)?;
-                if is_acp {
-                    session_slot
-                        .entry
-                        .lock()
-                        .unwrap()
-                        .pending_acp_controls
-                        .push_back(ControlOp::SetMode(mode));
-                }
-                Ok(report)
+                queue_user_mode(svc, &session_slot, mode, is_acp).map_err(OpError::classify)
             }
             ControlOp::SetPermissions {
                 sandbox,
@@ -3394,17 +3398,8 @@ pub(crate) fn run_control_op(
                     writable_roots,
                 };
                 permissions.normalize().map_err(OpError::classify)?;
-                let report = queue_user_permissions(svc, &session_slot, permissions.clone())
-                    .map_err(OpError::classify)?;
-                if is_acp {
-                    session_slot
-                        .entry
-                        .lock()
-                        .unwrap()
-                        .pending_acp_controls
-                        .push_back(permissions.into());
-                }
-                Ok(report)
+                queue_user_permissions(svc, &session_slot, permissions, is_acp)
+                    .map_err(OpError::classify)
             }
             ControlOp::SetGoal { text, check } => {
                 set_goal_while_working(svc, &session_slot, text, check).map_err(OpError::classify)
@@ -3840,7 +3835,12 @@ fn stop_auto_while_working(svc: &Service, slot: &SessionSlot) -> Result<String> 
 
 /// Queue the user's mode switch for the active turn. The turn writes
 /// `mode_changed` before its next model request.
-fn queue_user_mode(svc: &Service, slot: &SessionSlot, mode: crate::mode::Mode) -> Result<String> {
+fn queue_user_mode(
+    svc: &Service,
+    slot: &SessionSlot,
+    mode: crate::mode::Mode,
+    is_acp: bool,
+) -> Result<String> {
     let _events = slot.event_lock.lock().unwrap();
     let mut guard = slot.entry.lock().unwrap();
     let accepting = guard
@@ -3871,6 +3871,11 @@ fn queue_user_mode(svc: &Service, slot: &SessionSlot, mode: crate::mode::Mode) -
             &json!({"mode": mode.as_str()}),
         )?;
     }
+    if is_acp {
+        guard
+            .pending_acp_controls
+            .push_back(ControlOp::SetMode(mode));
+    }
     Ok(format!("mode {}", mode.as_str()))
 }
 
@@ -3880,8 +3885,10 @@ fn queue_user_permissions(
     svc: &Service,
     slot: &SessionSlot,
     permissions: Permissions,
+    is_acp: bool,
 ) -> Result<String> {
     let report = permissions.report();
+    let acp_op = is_acp.then(|| ControlOp::from(permissions.clone()));
     let _events = slot.event_lock.lock().unwrap();
     let mut guard = slot.entry.lock().unwrap();
     let accepting = guard
@@ -3920,6 +3927,9 @@ fn queue_user_permissions(
             },
         )?;
         send_event(&mut guard, &event);
+    }
+    if let Some(op) = acp_op {
+        guard.pending_acp_controls.push_back(op);
     }
     Ok(report)
 }
@@ -4796,7 +4806,7 @@ fn reload_idle_slot(svc: &Service, slot: &SessionSlot) {
     }
 }
 
-fn flush_pending_idle_reload(svc: &Service, slot: &SessionSlot) {
+pub(crate) fn flush_pending_idle_reload(svc: &Service, slot: &SessionSlot) {
     let lifecycle = svc.lifecycle.lock().unwrap();
     if svc.stopping.load(Ordering::Relaxed) {
         return;
@@ -4900,15 +4910,23 @@ fn flush_pending_acp_controls(
     for op in queued {
         match op {
             ControlOp::SetMode(mode) => {
-                if let Err(err) = apply_acp_handle_mode(&handle, &profile, &slot.id, kind, mode) {
-                    tracing::warn!(
-                        session_id = %slot.id,
-                        profile = %profile,
-                        error = %err.message,
-                        "failed to apply queued ACP mode"
-                    );
-                } else {
-                    persist_acp_config_if_changed(&svc.state, session, "control", &handle);
+                match apply_acp_handle_mode(&handle, &profile, &slot.id, kind, mode) {
+                    Err(err) => {
+                        tracing::warn!(
+                            session_id = %slot.id,
+                            profile = %profile,
+                            error = %err.message,
+                            "failed to apply queued ACP mode"
+                        );
+                    }
+                    Ok((_, synced)) => {
+                        persist_acp_config_if_changed(&svc.state, session, "control", &handle);
+                        if let Some(preset) = synced
+                            && let Ok(perms) = Permissions::parse(&preset)
+                        {
+                            let _ = session.run_control(config, perms.into());
+                        }
+                    }
                 }
             }
             ControlOp::SetPermissions {
@@ -4974,11 +4992,23 @@ pub(crate) fn refresh_sessions_for_project_root(svc: &Service, root: &std::path:
         };
         drop(lifecycle);
         if reload_now {
-            let _flag = UndoFlag {
-                entry: Arc::clone(&session_slot.entry),
-                turn_notify: svc.turn_notify.clone(),
-            };
-            reload_idle_slot(svc, &session_slot);
+            {
+                let _flag = UndoFlag {
+                    entry: Arc::clone(&session_slot.entry),
+                    turn_notify: svc.turn_notify.clone(),
+                };
+                reload_idle_slot(svc, &session_slot);
+            }
+            for _ in 0..4 {
+                let pending = {
+                    let guard = session_slot.entry.lock().unwrap();
+                    guard.pending_reload && !guard.working && !guard.undoing
+                };
+                if !pending {
+                    break;
+                }
+                flush_pending_idle_reload(svc, &session_slot);
+            }
         }
     }
 }
@@ -5092,61 +5122,68 @@ pub(crate) fn worktree_remove_op(
     force: bool,
 ) -> std::result::Result<(), OpError> {
     use crate::rpc::types::RpcErrorCode;
-    let (session_slot, _flag) = acquire_undo(svc, session)?;
-    let record = history::worktree_record(&svc.state, session)
-        .map_err(OpError::classify)?
-        .ok_or_else(|| {
-            OpError::new(RpcErrorCode::NotFound, format!("unknown session {session}"))
-        })?;
-    let Some(branch) = record.branch else {
-        return Err(OpError::new(
-            RpcErrorCode::Invalid,
-            "session has no worktree",
-        ));
-    };
-    let parent = record
-        .parent
-        .ok_or_else(|| OpError::new(RpcErrorCode::Invalid, "worktree session has no parent"))?;
-    let parent_ws = history::workspace(&svc.state, &parent)
-        .map_err(OpError::classify)?
-        .ok_or_else(|| OpError::new(RpcErrorCode::NotFound, format!("unknown session {parent}")))?;
-    let dest = PathBuf::from(&record.workspace);
-    let parent_path = Path::new(&parent_ws);
-    let jobs = crate::worktree::occupants(&svc.state, &dest).map_err(OpError::classify)?;
-    if !jobs.is_empty() {
-        return Err(OpError::new(
-            RpcErrorCode::Busy,
-            format!("worktree in use by jobs {}", serde_json::Value::Array(jobs)),
-        ));
-    }
-    if !force {
-        if crate::worktree::dirty(&dest)
-            .map_err(|error| OpError::new(RpcErrorCode::Invalid, error.to_string()))?
-        {
+    let (session_slot, flag) = acquire_undo(svc, session)?;
+    let result: std::result::Result<(), OpError> = (|| {
+        let record = history::worktree_record(&svc.state, session)
+            .map_err(OpError::classify)?
+            .ok_or_else(|| {
+                OpError::new(RpcErrorCode::NotFound, format!("unknown session {session}"))
+            })?;
+        let Some(branch) = record.branch else {
             return Err(OpError::new(
                 RpcErrorCode::Invalid,
-                "worktree has uncommitted changes",
+                "session has no worktree",
             ));
-        }
-        let ahead = crate::worktree::commits_ahead(parent_path, &branch)
-            .map_err(|error| OpError::new(RpcErrorCode::Invalid, error.to_string()))?;
-        if ahead > 0 {
+        };
+        let parent = record
+            .parent
+            .ok_or_else(|| OpError::new(RpcErrorCode::Invalid, "worktree session has no parent"))?;
+        let parent_ws = history::workspace(&svc.state, &parent)
+            .map_err(OpError::classify)?
+            .ok_or_else(|| {
+                OpError::new(RpcErrorCode::NotFound, format!("unknown session {parent}"))
+            })?;
+        let dest = PathBuf::from(&record.workspace);
+        let parent_path = Path::new(&parent_ws);
+        let jobs = crate::worktree::occupants(&svc.state, &dest).map_err(OpError::classify)?;
+        if !jobs.is_empty() {
             return Err(OpError::new(
-                RpcErrorCode::Invalid,
-                "branch has commits not in the parent workspace",
+                RpcErrorCode::Busy,
+                format!("worktree in use by jobs {}", serde_json::Value::Array(jobs)),
             ));
         }
-    }
-    session_slot.kernels.lock().unwrap().clear();
-    close_acp_session(svc, session);
-    crate::worktree::remove(parent_path, &dest, force)
-        .map_err(|error| OpError::new(RpcErrorCode::Failed, error.to_string()))?;
-    history::clear_worktree(&svc.state, &record.workspace, &parent_ws)
-        .map_err(OpError::classify)?;
-    if let Some(slot) = svc.registry.lock().unwrap().get_mut(session) {
-        slot.workspace = parent_ws;
-    }
-    Ok(())
+        if !force {
+            if crate::worktree::dirty(&dest)
+                .map_err(|error| OpError::new(RpcErrorCode::Invalid, error.to_string()))?
+            {
+                return Err(OpError::new(
+                    RpcErrorCode::Invalid,
+                    "worktree has uncommitted changes",
+                ));
+            }
+            let ahead = crate::worktree::commits_ahead(parent_path, &branch)
+                .map_err(|error| OpError::new(RpcErrorCode::Invalid, error.to_string()))?;
+            if ahead > 0 {
+                return Err(OpError::new(
+                    RpcErrorCode::Invalid,
+                    "branch has commits not in the parent workspace",
+                ));
+            }
+        }
+        session_slot.kernels.lock().unwrap().clear();
+        close_acp_session(svc, session);
+        crate::worktree::remove(parent_path, &dest, force)
+            .map_err(|error| OpError::new(RpcErrorCode::Failed, error.to_string()))?;
+        history::clear_worktree(&svc.state, &record.workspace, &parent_ws)
+            .map_err(OpError::classify)?;
+        if let Some(slot) = svc.registry.lock().unwrap().get_mut(session) {
+            slot.workspace = parent_ws;
+        }
+        Ok(())
+    })();
+    drop(flag);
+    flush_pending_idle_reload(svc, &session_slot);
+    result
 }
 
 /// The limits `agent.spawn` applies to a model fork; `starts_work` is true when it has a prompt.
@@ -6397,44 +6434,6 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
     let full = !auto
         && child
         && running_children(svc, &slot.project).map_err(|e| e.message)? >= agents.max_running;
-    {
-        let _lifecycle = svc.lifecycle.lock().unwrap();
-        if svc.stopping.load(Ordering::Relaxed) {
-            return Err("daemon is stopping".into());
-        }
-        let _events = slot.event_lock.lock().unwrap();
-        let mut guard = slot.entry.lock().unwrap();
-        if guard.undoing {
-            return Err(format!("session {id} has an undo in progress").into());
-        }
-        if is_quota_park && guard.working {
-            tracing::debug!(
-                session_id = %id,
-                "quota_park wake skipped; session already working"
-            );
-            if let Some(due) = send.claim_due_schedule {
-                let _ = history::delete_due_schedule(&svc.state, &due.id, due.next_at)?;
-            }
-            return Ok(noop_posted());
-        }
-        if (!is_quota_park && guard.user_paused) || (!auto && depth_blocked(svc, send)) {
-            return retain_send(svc, &slot, &mut guard, send, depth);
-        }
-        ensure_not_foreground(&svc.state, id, &guard)?;
-        if guard.working || (!is_quota_park && guard.queue_paused) {
-            return queue_busy_send(svc, &slot, &mut guard, id, send, depth);
-        }
-    }
-    let stored = history::stored_config(&svc.state, id)?;
-    let config = Config::load_for(
-        Options {
-            workspace: Some(PathBuf::from(&slot.workspace)),
-            state_dir: Some(svc.state.clone()),
-            config: stored.config_path,
-            ..Default::default()
-        },
-        Some(CatalogUse::Turn),
-    )?;
     let lifecycle = svc.lifecycle.lock().unwrap();
     if svc.stopping.load(Ordering::Relaxed) {
         return Err("daemon is stopping".into());
@@ -6445,6 +6444,10 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
         return Err(format!("session {id} has an undo in progress").into());
     }
     if is_quota_park && guard.working {
+        tracing::debug!(
+            session_id = %id,
+            "quota_park wake skipped; session already working"
+        );
         if let Some(due) = send.claim_due_schedule {
             let _ = history::delete_due_schedule(&svc.state, &due.id, due.next_at)?;
         }
@@ -6460,6 +6463,16 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
     if full {
         return Err(format!("max_running {} reached", agents.max_running).into());
     }
+    let stored = history::stored_config(&svc.state, id)?;
+    let config = Config::load_for(
+        Options {
+            workspace: Some(PathBuf::from(&slot.workspace)),
+            state_dir: Some(svc.state.clone()),
+            config: stored.config_path,
+            ..Default::default()
+        },
+        Some(CatalogUse::Turn),
+    )?;
     let mut session = Session::resume(&config, id)?;
     let unattended = if !auto && !is_quota_park {
         Some(history::unattended_wakes(&svc.state, &slot.id)?)
@@ -8581,6 +8594,7 @@ pub(crate) fn session_peer_control_op(
         session.run_control(&config, op)
     })();
     drop(flag);
+    flush_pending_idle_reload(svc, &slot);
     let report = result.map_err(OpError::classify)?;
     if is_set_model {
         let _ = history::delete_quota_park_schedules(&svc.state, &target);

@@ -795,6 +795,38 @@ fn run_inner(
     }
     drop(_enter);
     let outcome = runtime.block_on(driver.run());
+    let open_terminals: Vec<String> = driver
+        .app
+        .terminals
+        .iter()
+        .filter_map(|t| t.terminal_id.clone())
+        .collect();
+    if !open_terminals.is_empty() {
+        let (target, client) = driver.rpc_slot();
+        runtime.block_on(async move {
+            let _ = tokio::time::timeout(Duration::from_millis(1500), async move {
+                if let Ok(client) = rpc_connect(&target, client).await {
+                    let mut set = tokio::task::JoinSet::new();
+                    for terminal_id in open_terminals {
+                        let client = Arc::clone(&client);
+                        set.spawn(async move {
+                            let _ = client
+                                .request::<_, crate::rpc::types::EmptyResult>(
+                                    "terminal/close",
+                                    TerminalCloseParams {
+                                        terminal_id,
+                                        origin: None,
+                                    },
+                                )
+                                .await;
+                        });
+                    }
+                    while set.join_next().await.is_some() {}
+                }
+            })
+            .await;
+        });
+    }
     if let Some(handle) = watch_handle {
         handle.abort();
     }
@@ -2266,9 +2298,12 @@ impl Driver {
             }
             Msg::TerminalOpened { tab_id, info } => {
                 let terminal_id = info.terminal_id.clone();
-                let effects = self.app.terminal_opened(tab_id, info);
+                let mut effects = self.app.terminal_opened(tab_id, info);
                 if self.app.terminal(tab_id).is_some() {
                     self.ensure_terminal_subscribed(tab_id, &terminal_id);
+                    if let Some(size) = self.alt.as_ref().and_then(|alt| alt.size().ok()) {
+                        effects.extend(self.app.sync_terminal_size(size));
+                    }
                 }
                 effects
             }

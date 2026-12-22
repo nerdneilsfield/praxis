@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, sync::Arc};
 
 const ARTIFACT_CHUNK_LIMIT: u64 = 64 * 1024;
-const SANDBOX_CSP: &str = "default-src 'none'; img-src 'self' data: blob:; media-src 'self' data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline' 'unsafe-eval'; font-src 'self' data:; sandbox allow-scripts allow-downloads allow-popups";
+const SANDBOX_CSP: &str = "default-src 'none'; img-src 'self' data: blob:; media-src 'self' data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline' 'unsafe-eval'; font-src 'self' data:; sandbox allow-scripts allow-downloads";
 const MEDIA_CSP: &str = "default-src 'none'; img-src 'self' data: blob:; media-src 'self' data: blob:; style-src 'unsafe-inline'; object-src 'self' blob:";
 
 /// `GET /api/blobs/{session_id}/{sha256}` — immutable image blob proxy.
@@ -318,8 +318,18 @@ async fn serve_remote_raw_file(
     let if_revision = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
-        .map(|s| s.trim().trim_matches('"').to_owned())
-        .filter(|s| !s.is_empty());
+        .and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed == "*" || trimmed.contains(',') {
+                return None;
+            }
+            let inner = trimmed
+                .strip_prefix("W/")
+                .unwrap_or(trimmed)
+                .trim()
+                .trim_matches('"');
+            (!inner.is_empty()).then(|| inner.to_owned())
+        });
 
     let target = format!("{}:{}", query.workspace, redacted_path);
     let res: WorkspaceFileReadResult = match state
@@ -342,7 +352,7 @@ async fn serve_remote_raw_file(
     let etag = HeaderValue::from_str(&format!("\"{}\"", res.revision))
         .unwrap_or_else(|_| HeaderValue::from_static("\"0\""));
 
-    if res.unchanged {
+    if res.unchanged || (!res.revision.is_empty() && if_none_match_hits(headers, &res.revision)) {
         return (StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response();
     }
 
@@ -457,9 +467,11 @@ async fn serve_local_raw_file(
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
     let csp = csp_for_mime(&mime);
 
+    let allow_range = if_range_matches(headers, &etag_inner);
     let (status, content_len, content_range) = match headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
+        .filter(|_| allow_range)
     {
         Some(range_raw) if range_raw.trim().starts_with("bytes=") && !range_raw.contains(',') => {
             match parse_byte_range(range_raw, total_len) {
@@ -541,26 +553,14 @@ async fn resolve_owner_raw_file(
         .await
         .map_err(|err| (StatusCode::BAD_REQUEST, format!("invalid workspace: {err}")))?;
 
-    let file_url_decoded = if path_raw
-        .get(..7)
-        .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
-    {
-        let trimmed = path_raw.trim();
-        if let Some(rest) = trimmed
-            .strip_prefix("file:///~/")
-            .or_else(|| trimmed.strip_prefix("file://localhost/~/"))
-        {
-            Some(format!("~/{rest}"))
-        } else {
-            url::Url::parse(trimmed)
-                .ok()
-                .and_then(|u| u.to_file_path().ok())
-                .map(|p| p.to_string_lossy().into_owned())
-        }
-    } else {
-        None
-    };
+    let file_url_decoded = parse_owner_file_url(path_raw);
     let effective_raw = file_url_decoded.as_deref().unwrap_or(path_raw);
+    if effective_raw.is_empty() || effective_raw.contains('\0') {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "file path is empty or invalid".to_owned(),
+        ));
+    }
     let expanded_cow = if effective_raw == "~"
         || effective_raw.starts_with("~/")
         || (cfg!(windows) && effective_raw.starts_with("~\\"))
@@ -587,6 +587,63 @@ async fn resolve_owner_raw_file(
         let status = io_error_status(&err);
         (status, format!("cannot open {path_raw}: {err}"))
     })
+}
+
+#[cfg(feature = "local")]
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "local")]
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+#[cfg(feature = "local")]
+fn parse_owner_file_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("file://"))
+    {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    let host_ok = parsed
+        .host_str()
+        .is_none_or(|h| h.eq_ignore_ascii_case("localhost"));
+    if host_ok {
+        let path = parsed.path();
+        if path == "/~" {
+            return Some("~".to_owned());
+        }
+        if let Some(rest) = path.strip_prefix("/~/") {
+            let decoded = percent_decode_utf8(rest)?;
+            return Some(format!("~/{decoded}"));
+        }
+    }
+    let path = parsed.to_file_path().ok()?;
+    Some(path.to_string_lossy().into_owned())
 }
 
 #[cfg(feature = "local")]
@@ -655,12 +712,12 @@ fn metadata_etag(meta: &std::fs::Metadata) -> String {
     digest[..12].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-#[cfg(feature = "local")]
 fn if_none_match_hits(headers: &HeaderMap, etag_inner: &str) -> bool {
     headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|raw| {
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|raw| {
             raw.split(',').any(|item| {
                 let t = item.trim();
                 if t == "*" {
@@ -670,6 +727,24 @@ fn if_none_match_hits(headers: &HeaderMap, etag_inner: &str) -> bool {
                 t == etag_inner
             })
         })
+}
+
+#[cfg(feature = "local")]
+fn if_range_matches(headers: &HeaderMap, etag_inner: &str) -> bool {
+    let Some(raw) = headers.get(header::IF_RANGE) else {
+        return true;
+    };
+    let Ok(s) = raw.to_str() else {
+        return false;
+    };
+    let trimmed = s.trim();
+    if trimmed.starts_with("W/") || trimmed.starts_with("w/") {
+        return false;
+    }
+    trimmed
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .is_some_and(|v| v == etag_inner)
 }
 
 #[cfg(feature = "local")]
@@ -821,7 +896,7 @@ mod tests {
         let html_csp = csp_for_mime("text/html; charset=utf-8");
         assert!(html_csp.contains("allow-scripts"));
         assert!(html_csp.contains("allow-downloads"));
-        assert!(html_csp.contains("allow-popups"));
+        assert!(!html_csp.contains("allow-popups"));
         assert!(!html_csp.contains("allow-same-origin"));
 
         let pdf_csp = csp_for_mime("application/pdf");
@@ -870,9 +945,93 @@ mod tests {
             .unwrap();
         assert_eq!(resolved_url, ext.join("log.txt").canonicalize().unwrap());
 
+        assert_eq!(
+            parse_owner_file_url("FILE:///~/docs/my%20note.md#L10-L20").as_deref(),
+            Some("~/docs/my note.md")
+        );
+        assert_eq!(
+            parse_owner_file_url("file://localhost/~/docs/%E4%B8%AD%E6%96%87.md?raw=1#L5")
+                .as_deref(),
+            Some("~/docs/中文.md")
+        );
+        assert_eq!(parse_owner_file_url("FILE:///~#L1").as_deref(), Some("~"));
+        let spaced = ext.join("my note.md");
+        std::fs::write(&spaced, "note").unwrap();
+        let spaced_url = format!(
+            "FILE://{}#L10-L20",
+            spaced.display().to_string().replace(' ', "%20")
+        );
+        let resolved_spaced = resolve_owner_raw_file(&ws.display().to_string(), &spaced_url)
+            .await
+            .unwrap();
+        assert_eq!(resolved_spaced, spaced.canonicalize().unwrap());
+
         let err = resolve_owner_raw_file(&ws.display().to_string(), "../ext/log.txt")
             .await
             .unwrap_err();
         assert_eq!(err.0, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn if_none_match_hits_supports_weak_and_multi_value_etags() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_static(r#""other", W/"abc123""#),
+        );
+        assert!(if_none_match_hits(&h, "abc123"));
+        assert!(!if_none_match_hits(&h, "zzz"));
+
+        let mut wildcard = HeaderMap::new();
+        wildcard.insert(header::IF_NONE_MATCH, HeaderValue::from_static("*"));
+        assert!(if_none_match_hits(&wildcard, "anything"));
+    }
+
+    #[cfg(feature = "local")]
+    #[tokio::test]
+    async fn serve_local_raw_file_honors_if_range_and_falls_back_to_200_on_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let file_path = ws.join("sample.txt");
+        std::fs::write(&file_path, b"0123456789").unwrap();
+        let etag_inner = metadata_etag(&std::fs::metadata(&file_path).unwrap());
+
+        let query = RawFileQuery {
+            workspace: ws.display().to_string(),
+            path: "sample.txt".to_owned(),
+        };
+
+        let mut matching = HeaderMap::new();
+        matching.insert(header::RANGE, HeaderValue::from_static("bytes=0-3"));
+        matching.insert(
+            header::IF_RANGE,
+            HeaderValue::from_str(&format!("\"{etag_inner}\"")).unwrap(),
+        );
+        let resp_match = serve_local_raw_file(&matching, &query, "sample.txt").await;
+        assert_eq!(resp_match.status(), StatusCode::PARTIAL_CONTENT);
+        let body_match = axum::body::to_bytes(resp_match.into_body(), 64)
+            .await
+            .unwrap();
+        assert_eq!(&body_match[..], b"0123");
+
+        let mut mismatched = HeaderMap::new();
+        mismatched.insert(header::RANGE, HeaderValue::from_static("bytes=0-3"));
+        mismatched.insert(header::IF_RANGE, HeaderValue::from_static("\"stale\""));
+        let resp_mismatch = serve_local_raw_file(&mismatched, &query, "sample.txt").await;
+        assert_eq!(resp_mismatch.status(), StatusCode::OK);
+        let body_mismatch = axum::body::to_bytes(resp_mismatch.into_body(), 64)
+            .await
+            .unwrap();
+        assert_eq!(&body_mismatch[..], b"0123456789");
+
+        let mut weak = HeaderMap::new();
+        weak.insert(header::RANGE, HeaderValue::from_static("bytes=0-3"));
+        weak.insert(
+            header::IF_RANGE,
+            HeaderValue::from_str(&format!("W/\"{etag_inner}\"")).unwrap(),
+        );
+        let resp_weak = serve_local_raw_file(&weak, &query, "sample.txt").await;
+        assert_eq!(resp_weak.status(), StatusCode::OK);
     }
 }

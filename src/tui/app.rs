@@ -824,6 +824,7 @@ impl App {
         term.alive = info.alive;
         term.exit_code = info.exit_code;
         term.error = None;
+        let _ = term.resize(info.rows, info.cols);
         if term.cols != info.cols || term.rows != info.rows {
             vec![(
                 tab_id,

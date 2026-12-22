@@ -12,8 +12,10 @@ use ratatui::{
 use std::{num::NonZeroU16, path::PathBuf};
 
 const DEFAULT_SCROLLBACK: usize = 2000;
-pub const MIN_TERMINAL_ROWS: u16 = 2;
-pub const MIN_TERMINAL_COLS: u16 = 4;
+pub const MIN_TERMINAL_ROWS: u16 = 4;
+pub const MAX_TERMINAL_ROWS: u16 = 200;
+pub const MIN_TERMINAL_COLS: u16 = 10;
+pub const MAX_TERMINAL_COLS: u16 = 400;
 
 pub struct TerminalTab {
     pub id: u64,
@@ -32,8 +34,8 @@ pub struct TerminalTab {
 
 impl TerminalTab {
     pub fn new(id: u64, workspace: PathBuf, rows: u16, cols: u16) -> Self {
-        let rows = rows.max(MIN_TERMINAL_ROWS);
-        let cols = cols.max(MIN_TERMINAL_COLS);
+        let rows = rows.clamp(MIN_TERMINAL_ROWS, MAX_TERMINAL_ROWS);
+        let cols = cols.clamp(MIN_TERMINAL_COLS, MAX_TERMINAL_COLS);
         let ws_name = workspace
             .file_name()
             .and_then(|n| n.to_str())
@@ -70,10 +72,9 @@ impl TerminalTab {
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) -> bool {
-        if rows < MIN_TERMINAL_ROWS
-            || cols < MIN_TERMINAL_COLS
-            || (rows == self.rows && cols == self.cols)
-        {
+        let rows = rows.clamp(MIN_TERMINAL_ROWS, MAX_TERMINAL_ROWS);
+        let cols = cols.clamp(MIN_TERMINAL_COLS, MAX_TERMINAL_COLS);
+        if rows == self.rows && cols == self.cols {
             return false;
         }
         self.rows = rows;
@@ -253,8 +254,10 @@ impl TerminalTab {
 }
 
 fn new_parser(rows: u16, cols: u16) -> vt100::Parser {
-    let r = NonZeroU16::new(rows.max(MIN_TERMINAL_ROWS)).expect("non-zero rows");
-    let c = NonZeroU16::new(cols.max(MIN_TERMINAL_COLS)).expect("non-zero cols");
+    let r =
+        NonZeroU16::new(rows.clamp(MIN_TERMINAL_ROWS, MAX_TERMINAL_ROWS)).expect("non-zero rows");
+    let c =
+        NonZeroU16::new(cols.clamp(MIN_TERMINAL_COLS, MAX_TERMINAL_COLS)).expect("non-zero cols");
     vt100::Parser::new(r, c, DEFAULT_SCROLLBACK)
 }
 

@@ -1876,21 +1876,39 @@ impl Session {
         self.history.peek_turn()
     }
 
+    pub(crate) fn snapshot_project_trusted(&self) -> bool {
+        self.cached_snapshot()
+            .map(|cached| cached.snapshot.project_trusted)
+            .unwrap_or(self.project_trusted)
+    }
+
     /// Re-read the entry files between turns. A new snapshot is recorded only
     /// when a path or the content changed.
     pub fn reload(&mut self, config: &Config) -> Result<String> {
-        let models_path = config.config_path.with_file_name("models.json");
-        match ModelCatalog::load(&models_path, &config.state_dir) {
-            Ok((catalog, _)) => {
-                catalog.add_env_references(&mut self.fixed.model.env_references);
-                self.catalog = catalog;
-            }
-            Err(error) => {
-                tracing::warn!(
-                    path = %models_path.display(),
-                    error = %error,
-                    "failed to reload model catalog; keeping previous catalog"
-                );
+        let has_base_url_override = config
+            .show_json()
+            .get("model.base_url")
+            .and_then(|entry| entry.get("source"))
+            .and_then(Value::as_str)
+            .is_some_and(|source| source == "CLI" || source == "PRAXIS_BASE_URL");
+        if has_base_url_override {
+            let catalog = config.model_catalog();
+            catalog.add_env_references(&mut self.fixed.model.env_references);
+            self.catalog = catalog;
+        } else {
+            let models_path = config.config_path.with_file_name("models.json");
+            match ModelCatalog::load(&models_path, &config.state_dir) {
+                Ok((catalog, _)) => {
+                    catalog.add_env_references(&mut self.fixed.model.env_references);
+                    self.catalog = catalog;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        path = %models_path.display(),
+                        error = %error,
+                        "failed to reload model catalog; keeping previous catalog"
+                    );
+                }
             }
         }
         self.fixed.mcp_env_references = config.mcp_env_references.clone();
