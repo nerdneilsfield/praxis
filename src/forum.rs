@@ -8,7 +8,7 @@ use crate::{
         ForumListResult, ForumPostDetail, ForumPostSummary, ForumReply, ForumUpdatePostParams,
     },
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{collections::HashSet, path::Path};
 
 const MAX_TITLE_CHARS: usize = 240;
@@ -526,7 +526,7 @@ pub fn create_reply(state: &Path, params: &ForumCreateReplyParams) -> Result<For
     let Some(mut db) = open_existing_db(state)? else {
         return Err(format!("unknown forum post {}", params.post_id).into());
     };
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let exists: Option<i64> = tx
         .query_row(
             "SELECT 1 FROM forum_posts WHERE id=?1",
@@ -602,7 +602,7 @@ pub fn update_post(state: &Path, params: &ForumUpdatePostParams) -> Result<Forum
     let Some(mut db) = open_existing_db(state)? else {
         return Err(format!("unknown forum post {}", params.post_id).into());
     };
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let Some(existing) = load_post_detail(&tx, &params.post_id)? else {
         return Err(format!("unknown forum post {}", params.post_id).into());
     };
@@ -657,7 +657,7 @@ pub fn delete_post(state: &Path, post_id: &str) -> Result<bool> {
     let Some(mut db) = open_existing_db(state)? else {
         return Ok(false);
     };
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute("DELETE FROM forum_replies WHERE post_id=?1", [post_id])?;
     let deleted = tx.execute("DELETE FROM forum_posts WHERE id=?1", [post_id])?;
     tx.commit()?;

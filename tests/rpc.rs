@@ -9865,6 +9865,7 @@ async fn rpc_acp_root_session_lifecycle_permissions_control_cancel_and_reconnect
     let ws = tmp.path.join("ws");
     fs::create_dir_all(&state)?;
     fs::create_dir_all(&ws)?;
+    praxis::config::set_project_trust(&state, &ws, true)?;
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp_echo.py");
     let cfg_path = tmp.path.join("config.toml");
     fs::write(
@@ -9882,6 +9883,11 @@ name = "NoLoad ACP"
 command = "python3"
 args = [{fixture:?}]
 env = {{ ACP_NO_LOAD = "1" }}
+
+[[remote]]
+channel = "feishu"
+user = "messenger"
+allow = ["read", "message"]
 "#
         ),
     )?;
@@ -9938,6 +9944,33 @@ env = {{ ACP_NO_LOAD = "1" }}
             .to_string()
             .contains("unknown ACP agent profile"),
         "unexpected error: {missing_err}"
+    );
+
+    // 2b. Remote origin without Control permission is denied when creating an ACP session.
+    let remote_acp_err = client
+        .request::<_, SessionCreateResult>(
+            "session/create",
+            SessionCreateParams {
+                workspace: ws_str.clone(),
+                model: None,
+                effort: None,
+                base_url: None,
+                config: Some(cfg_str.clone()),
+                backend: None,
+                profile: Some("echo".into()),
+                worktree: None,
+                branch: None,
+                origin: Some(Origin {
+                    channel: "feishu".into(),
+                    user: "messenger".into(),
+                }),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        praxis::rpc::client::rpc_error_code(&remote_acp_err).as_deref(),
+        Some("denied")
     );
 
     // 3. Create root ACP session: normal Praxis session_id + nickname + backend metadata.
@@ -10144,13 +10177,118 @@ env = {{ ACP_NO_LOAD = "1" }}
     }
     assert!(t2_text.contains("echo[2|plan]: second turn"), "{t2_text}");
 
-    // 7. Permission flow: new ACP sessions default to full-access (auto-approves without prompting),
-    //    and switching to `default` opens decision_opened and waits for decision/answer.
-    let t3_auto: TurnStartResult = client
+    // 6b. In Plan mode, ACP permissions sync to read-only and permission prompts do NOT auto-approve.
+    let plan_show: Value = client
+        .request(
+            "session/show",
+            SessionIdParams {
+                session_id: sid.clone(),
+                workspace: Some(ws_str.clone()),
+                config: Some(cfg_str.clone()),
+                origin: None,
+            },
+        )
+        .await?;
+    assert_eq!(plan_show["permissions"]["mode"], "read-only");
+    let t2_plan_perm: TurnStartResult = client
         .request(
             "turn/start",
             TurnStartParams {
                 session_id: Some(sid.clone()),
+                turn: TurnOp::Message("ASK_PERM plan_edit".into()),
+                images: Vec::new(),
+                workspace: ws_str.clone(),
+                model: None,
+                effort: None,
+                base_url: None,
+                config: Some(cfg_str.clone()),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    let mut plan_decision = false;
+    while let Some(Ok(notif)) = tokio::time::timeout(Duration::from_secs(5), sub.next())
+        .await
+        .expect("t2_plan_perm timeout")
+    {
+        if let SessionNotification::Event {
+            turn_id,
+            kind,
+            payload,
+            ..
+        } = notif
+            && turn_id == t2_plan_perm.turn_id
+        {
+            if kind == "decision_opened" {
+                plan_decision = true;
+                let did = payload["decision_id"]
+                    .as_str()
+                    .expect("decision_id")
+                    .to_owned();
+                let _: DecisionAnswerResult = client
+                    .request(
+                        "decision/answer",
+                        DecisionAnswerParams {
+                            session_id: sid.clone(),
+                            decision_id: did,
+                            accepted: false,
+                            answers: None,
+                            origin: None,
+                        },
+                    )
+                    .await?;
+            } else if kind == "turn_finished" {
+                break;
+            }
+        }
+    }
+    assert!(
+        plan_decision,
+        "Plan mode ACP session must not auto-approve permission requests"
+    );
+
+    let _: ControlApplyResult = client
+        .request(
+            "control/apply",
+            ControlApplyParams {
+                session_id: sid.clone(),
+                control: ControlOp::SetMode(Mode::Build),
+                workspace: Some(ws_str.clone()),
+                base_url: None,
+                config: Some(cfg_str.clone()),
+                origin: None,
+            },
+        )
+        .await?;
+
+    // 7. Permission flow: new ACP sessions default to full-access (auto-approves without prompting),
+    //    and switching to `default` opens decision_opened and waits for decision/answer.
+    let auto_created: SessionCreateResult = client
+        .request(
+            "session/create",
+            SessionCreateParams {
+                workspace: ws_str.clone(),
+                model: None,
+                effort: None,
+                base_url: None,
+                config: Some(cfg_str.clone()),
+                backend: Some("acp".into()),
+                profile: Some("echo".into()),
+                worktree: None,
+                branch: None,
+                origin: None,
+            },
+        )
+        .await?;
+    let mut auto_sub = client
+        .subscribe_session(&auto_created.session_id, 0)
+        .await?;
+    let t3_auto: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                session_id: Some(auto_created.session_id.clone()),
                 turn: TurnOp::Message("ASK_PERM auto_edit".into()),
                 images: Vec::new(),
                 workspace: ws_str.clone(),
@@ -10165,7 +10303,7 @@ env = {{ ACP_NO_LOAD = "1" }}
         .await?;
     let mut t3_auto_decision = false;
     let mut t3_auto_text = String::new();
-    while let Some(Ok(notif)) = tokio::time::timeout(Duration::from_secs(5), sub.next())
+    while let Some(Ok(notif)) = tokio::time::timeout(Duration::from_secs(5), auto_sub.next())
         .await
         .expect("t3_auto timeout")
     {
@@ -10308,6 +10446,30 @@ env = {{ ACP_NO_LOAD = "1" }}
     assert!(
         !steer_err.to_string().is_empty(),
         "steer on ACP turn must fail explicitly"
+    );
+    let busy_perm_err = client
+        .request::<_, ControlApplyResult>(
+            "control/apply",
+            ControlApplyParams {
+                session_id: sid.clone(),
+                control: ControlOp::SetPermissions {
+                    sandbox: praxis::config::SandboxMode::Off,
+                    approval: praxis::config::Approval::OnRequest,
+                    network: None,
+                    gpu: None,
+                    writable_roots: None,
+                },
+                workspace: Some(ws_str.clone()),
+                base_url: None,
+                config: Some(cfg_str.clone()),
+                origin: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        praxis::rpc::client::rpc_error_code(&busy_perm_err).as_deref(),
+        Some("busy")
     );
     let _: TurnCancelResult = client
         .request(
@@ -10771,16 +10933,70 @@ args = [{fixture:?}]
         turn2_text.contains("echo[2|build]: child follow up"),
         "{turn2_text}"
     );
+
+    // Switching parent to Plan mode syncs `plan` mode onto newly spawned ACP children.
+    let _: praxis::rpc::types::ControlApplyResult = client
+        .request(
+            "control/apply",
+            praxis::rpc::types::ControlApplyParams {
+                session_id: parent.session_id.clone(),
+                control: praxis::ControlOp::SetMode(praxis::mode::Mode::Plan),
+                workspace: Some(ws_str.clone()),
+                base_url: None,
+                config: Some(cfg_str.clone()),
+                origin: None,
+            },
+        )
+        .await?;
+    let plan_spawned: AgentSpawnResult = client
+        .request(
+            "agent/spawn",
+            AgentSpawnParams {
+                session_id: parent.session_id.clone(),
+                turn_id: "t-parent-2".into(),
+                prompt: "plan child task".into(),
+                name: Some("worker-acp-plan".into()),
+                model: None,
+                effort: None,
+                profile: Some("echo".into()),
+                detach: Some(true),
+                notify: Some(false),
+                worktree: Some(false),
+                group: None,
+            },
+        )
+        .await?;
+    let mut plan_sub = client
+        .subscribe_session(&plan_spawned.session_id, 0)
+        .await?;
+    let mut plan_turn1_text = String::new();
+    while let Some(Ok(notif)) = tokio::time::timeout(Duration::from_secs(5), plan_sub.next())
+        .await
+        .expect("plan child t1 timeout")
+    {
+        if let SessionNotification::Event { kind, payload, .. } = notif
+            && kind == "turn_finished"
+        {
+            plan_turn1_text = payload["text"].as_str().unwrap_or_default().to_owned();
+            break;
+        }
+    }
+    assert!(
+        plan_turn1_text.contains("echo[1|plan]: plan child task"),
+        "{plan_turn1_text}"
+    );
     Ok(())
 }
 
 #[tokio::test]
 async fn session_archive_hides_from_default_list_and_restores() -> Result<()> {
     let root = TempDir::new()?;
-    let extra = "\n[[remote]]\nchannel = \"feishu\"\nuser = \"reader\"\nallow = [\"read\"]\n";
+    let extra = "\n[[remote]]\nchannel = \"feishu\"\nuser = \"reader\"\nallow = [\"read\"]\n\n[[remote]]\nchannel = \"feishu\"\nuser = \"messenger\"\nallow = [\"read\", \"message\"]\n";
     let (workspace, state, config_path, _guard) =
         setup_gateway_daemon_with(&root.path, "http://127.0.0.1:9", extra)?;
     praxis::config::set_project_trust(&state, &workspace, true)?;
+    let unadmitted_ws = root.path.join("unadmitted-ws");
+    fs::create_dir_all(&unadmitted_ws)?;
 
     let client = RpcClient::connect_unix(
         &daemon::socket_path(&state),
@@ -10887,10 +11103,12 @@ async fn forum_post_reply_update_and_permissions() -> Result<()> {
     };
 
     let root = TempDir::new()?;
-    let extra = "\n[[remote]]\nchannel = \"feishu\"\nuser = \"reader\"\nallow = [\"read\"]\n";
+    let extra = "\n[[remote]]\nchannel = \"feishu\"\nuser = \"reader\"\nallow = [\"read\"]\n\n[[remote]]\nchannel = \"feishu\"\nuser = \"messenger\"\nallow = [\"read\", \"message\"]\n";
     let (workspace, state, config_path, _guard) =
         setup_gateway_daemon_with(&root.path, "http://127.0.0.1:9", extra)?;
     praxis::config::set_project_trust(&state, &workspace, true)?;
+    let unadmitted_ws = root.path.join("unadmitted-ws");
+    fs::create_dir_all(&unadmitted_ws)?;
 
     let client = RpcClient::connect_unix(
         &daemon::socket_path(&state),
@@ -11108,7 +11326,7 @@ async fn forum_post_reply_update_and_permissions() -> Result<()> {
             author_kind: None,
             author_session_id: None,
             author_name: None,
-            origin: reader_origin,
+            origin: reader_origin.clone(),
         })
         .await
         .unwrap_err();
@@ -11116,6 +11334,121 @@ async fn forum_post_reply_update_and_permissions() -> Result<()> {
         praxis::rpc::client::rpc_error_code(&denied).as_deref(),
         Some("denied")
     );
+
+    let messenger_origin = Some(Origin {
+        channel: "feishu".into(),
+        user: "messenger".into(),
+    });
+    let remote_post = client
+        .forum_post(ForumCreatePostParams {
+            title: "Remote post".into(),
+            body: "Spoof attempt".into(),
+            category: None,
+            tags: vec![],
+            workspace: Some(ws_str.clone()),
+            author_kind: Some("system".into()),
+            author_session_id: Some(sid.clone()),
+            author_name: Some("spoofed".into()),
+            origin: messenger_origin.clone(),
+        })
+        .await?
+        .post;
+    assert_eq!(remote_post.author_kind, "user");
+    assert_eq!(remote_post.author_session_id, None);
+    assert_eq!(remote_post.author_name, "feishu:messenger");
+    assert_eq!(
+        remote_post.workspace.as_deref(),
+        Some(workspace.canonicalize()?.display().to_string().as_str())
+    );
+
+    let remote_reply = client
+        .forum_reply(ForumCreateReplyParams {
+            post_id: remote_post.id.clone(),
+            body: "Remote reply".into(),
+            parent_reply_id: None,
+            author_kind: Some("system".into()),
+            author_session_id: Some(sid.clone()),
+            author_name: Some("spoofed".into()),
+            origin: messenger_origin.clone(),
+        })
+        .await?
+        .reply;
+    assert_eq!(remote_reply.author_kind, "user");
+    assert_eq!(remote_reply.author_session_id, None);
+    assert_eq!(remote_reply.author_name, "feishu:messenger");
+
+    let unadmitted_post_err = client
+        .forum_post(ForumCreatePostParams {
+            title: "Unadmitted ws post".into(),
+            body: "Should be denied".into(),
+            category: None,
+            tags: vec![],
+            workspace: Some(unadmitted_ws.display().to_string()),
+            author_kind: None,
+            author_session_id: None,
+            author_name: None,
+            origin: messenger_origin.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        praxis::rpc::client::rpc_error_code(&unadmitted_post_err).as_deref(),
+        Some("denied")
+    );
+
+    let secret_post = client
+        .forum_post(ForumCreatePostParams {
+            title: "Local unadmitted post".into(),
+            body: "Private workspace details".into(),
+            category: None,
+            tags: vec![],
+            workspace: Some(unadmitted_ws.display().to_string()),
+            author_kind: None,
+            author_session_id: None,
+            author_name: None,
+            origin: None,
+        })
+        .await?
+        .post;
+
+    let denied_get = client
+        .forum_get(ForumGetParams {
+            post_id: secret_post.id.clone(),
+            origin: reader_origin.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        praxis::rpc::client::rpc_error_code(&denied_get).as_deref(),
+        Some("denied")
+    );
+
+    let denied_reply = client
+        .forum_reply(ForumCreateReplyParams {
+            post_id: secret_post.id.clone(),
+            body: "Cross-workspace reply".into(),
+            parent_reply_id: None,
+            author_kind: None,
+            author_session_id: None,
+            author_name: None,
+            origin: messenger_origin,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        praxis::rpc::client::rpc_error_code(&denied_reply).as_deref(),
+        Some("denied")
+    );
+
+    let remote_list = client
+        .forum_list(ForumListParams {
+            origin: reader_origin,
+            ..Default::default()
+        })
+        .await?;
+    assert!(!remote_list.posts.iter().any(|p| p.id == secret_post.id));
+    assert!(remote_list.posts.iter().any(|p| p.id == remote_post.id));
+    assert_eq!(remote_list.total, 2);
 
     let deleted = client
         .forum_delete(ForumDeletePostParams {

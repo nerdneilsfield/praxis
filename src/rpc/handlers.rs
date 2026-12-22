@@ -738,7 +738,22 @@ pub(super) fn session_create(
     params: SessionCreateParams,
 ) -> std::result::Result<SessionCreateResult, ErrorObjectOwned> {
     let ws = expand_path(&params.workspace);
-    check_origin(svc, params.origin.as_ref(), Permission::Message, Some(&ws))?;
+    let requested_backend = params
+        .backend
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let requested_profile = params
+        .profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let needed = if requested_backend == Some("acp") || requested_profile.is_some() {
+        Permission::Control
+    } else {
+        Permission::Message
+    };
+    check_origin(svc, params.origin.as_ref(), needed, Some(&ws))?;
     let create_worktree = params.worktree.unwrap_or(false);
     let requested_branch = if create_worktree {
         match params.branch.as_deref() {
@@ -779,16 +794,6 @@ pub(super) fn session_create(
     };
     let config = Config::load_for(options, Some(CatalogUse::Turn))
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
-    let requested_backend = params
-        .backend
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let requested_profile = params
-        .profile
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
     match (requested_backend, requested_profile) {
         (None | Some("native"), None) => {
             let mut session = Session::create(&config)
@@ -5680,12 +5685,74 @@ fn map_forum_err(err: Box<dyn std::error::Error>) -> ErrorObjectOwned {
     rpc_error(code, msg)
 }
 
+fn forum_workspace_admitted(ws: &str, admitted: &[String]) -> bool {
+    let trimmed = ws.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let Some(canon) = expand_path(trimmed).canonicalize().ok() else {
+        return false;
+    };
+    let Some(project) = config::project_root(&canon).ok() else {
+        return false;
+    };
+    admitted
+        .iter()
+        .any(|allowed| Path::new(allowed) == project.as_path())
+}
+
 pub(super) fn forum_list(
     svc: &Service,
     params: ForumListParams,
 ) -> std::result::Result<ForumListResult, ErrorObjectOwned> {
-    check_origin(svc, params.origin.as_ref(), Permission::Read, None)?;
-    crate::forum::list_posts(&svc.state, &params).map_err(map_forum_err)
+    let Some(origin) = params.origin.as_ref() else {
+        return crate::forum::list_posts(&svc.state, &params).map_err(map_forum_err);
+    };
+    check_origin(svc, Some(origin), Permission::Read, None)?;
+    if let Some(ws) = params
+        .workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        check_origin(svc, Some(origin), Permission::Read, Some(&expand_path(ws)))?;
+    }
+    let admitted = daemon::admitted(svc);
+    let limit = params.limit.unwrap_or(50).min(200);
+    let offset = params.offset.unwrap_or(0);
+    let mut scan = params.clone();
+    scan.limit = Some(200);
+    let mut scan_offset = 0usize;
+    let mut categories = Vec::new();
+    let mut filtered = Vec::new();
+    loop {
+        scan.offset = Some(scan_offset);
+        let page = crate::forum::list_posts(&svc.state, &scan).map_err(map_forum_err)?;
+        if scan_offset == 0 {
+            categories = page.categories;
+        }
+        let page_len = page.posts.len();
+        for post in page.posts {
+            let allowed = post
+                .workspace
+                .as_deref()
+                .is_none_or(|ws| forum_workspace_admitted(ws, &admitted));
+            if allowed {
+                filtered.push(post);
+            }
+        }
+        scan_offset += page_len;
+        if page_len == 0 || scan_offset >= page.total {
+            break;
+        }
+    }
+    let total = filtered.len();
+    let posts = filtered.into_iter().skip(offset).take(limit).collect();
+    Ok(ForumListResult {
+        posts,
+        total,
+        categories,
+    })
 }
 
 pub(super) fn forum_get(
@@ -5695,14 +5762,43 @@ pub(super) fn forum_get(
     check_origin(svc, params.origin.as_ref(), Permission::Read, None)?;
     let post_id =
         crate::forum::resolve_post_id(&svc.state, &params.post_id).map_err(map_forum_err)?;
-    crate::forum::get_post(&svc.state, &post_id).map_err(map_forum_err)
+    let res = crate::forum::get_post(&svc.state, &post_id).map_err(map_forum_err)?;
+    if let Some(origin) = params.origin.as_ref()
+        && let Some(ws) = res
+            .post
+            .workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        check_origin(svc, Some(origin), Permission::Read, Some(&expand_path(ws)))?;
+    }
+    Ok(res)
 }
 
 pub(super) fn forum_post(
     svc: &Service,
-    params: ForumCreatePostParams,
+    mut params: ForumCreatePostParams,
 ) -> std::result::Result<ForumCreatePostResult, ErrorObjectOwned> {
     check_origin(svc, params.origin.as_ref(), Permission::Message, None)?;
+    if let Some(origin) = params.origin.as_ref() {
+        if let Some(ws) = params
+            .workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let expanded = expand_path(ws);
+            check_origin(svc, Some(origin), Permission::Message, Some(&expanded))?;
+            let canon = expanded
+                .canonicalize()
+                .map_err(|e| rpc_error(RpcErrorCode::Invalid, format!("workspace {ws}: {e}")))?;
+            params.workspace = Some(canon.to_string_lossy().into_owned());
+        }
+        params.author_kind = Some("user".into());
+        params.author_session_id = None;
+        params.author_name = Some(format!("{}:{}", origin.channel, origin.user));
+    }
     let post = crate::forum::create_post(&svc.state, &params).map_err(map_forum_err)?;
     Ok(ForumCreatePostResult { post })
 }
@@ -5714,6 +5810,26 @@ pub(super) fn forum_reply(
     check_origin(svc, params.origin.as_ref(), Permission::Message, None)?;
     params.post_id =
         crate::forum::resolve_post_id(&svc.state, &params.post_id).map_err(map_forum_err)?;
+    if let Some(origin) = params.origin.as_ref() {
+        let detail = crate::forum::get_post(&svc.state, &params.post_id).map_err(map_forum_err)?;
+        if let Some(ws) = detail
+            .post
+            .workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            check_origin(
+                svc,
+                Some(origin),
+                Permission::Message,
+                Some(&expand_path(ws)),
+            )?;
+        }
+        params.author_kind = Some("user".into());
+        params.author_session_id = None;
+        params.author_name = Some(format!("{}:{}", origin.channel, origin.user));
+    }
     let reply = crate::forum::create_reply(&svc.state, &params).map_err(map_forum_err)?;
     Ok(ForumCreateReplyResult { reply })
 }

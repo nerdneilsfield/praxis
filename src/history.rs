@@ -1527,7 +1527,7 @@ pub(crate) fn list_summaries(
         }
         let unattended = unattended.max(0) as u32;
         let pending = pending_inbox_count_on(&db, &id)?;
-        let brief = brief_on(&db, &id)?;
+        let brief = brief_on(&db, &id, include_archived)?;
         let depth = turn_depth_on(&db, &id)?;
         let limited = unattended >= max_unattended_wakes && unattended_blocked_on(&db, &id)?;
         out.push(ListSummary {
@@ -3607,7 +3607,7 @@ pub(crate) fn mark_read(state: &Path, session: &str, through: i64) -> Result<(Op
     Ok(result)
 }
 
-fn brief_on(db: &Connection, session: &str) -> Result<Brief> {
+fn brief_on(db: &Connection, session: &str, include_archived: bool) -> Result<Brief> {
     let first = db
         .prepare_cached(
             "SELECT json_extract(payload,'$.content') FROM events
@@ -3627,9 +3627,15 @@ fn brief_on(db: &Connection, session: &str) -> Result<Brief> {
         )?
         .query_row([session], |row| row.get(0))
         .ok();
-    let children: i64 = db
-        .prepare_cached("SELECT COUNT(*) FROM sessions WHERE parent_session=?1")?
-        .query_row([session], |row| row.get(0))?;
+    let children: i64 = if include_archived {
+        db.prepare_cached("SELECT COUNT(*) FROM sessions WHERE parent_session=?1")?
+            .query_row([session], |row| row.get(0))?
+    } else {
+        db.prepare_cached(
+            "SELECT COUNT(*) FROM sessions WHERE parent_session=?1 AND archived_at IS NULL",
+        )?
+        .query_row([session], |row| row.get(0))?
+    };
     // Count only this session's requests. A single unpriced request makes the total unknown.
     let own_cost_usd = db
         .prepare_cached(
@@ -3656,7 +3662,7 @@ fn brief_on(db: &Connection, session: &str) -> Result<Brief> {
 #[cfg(test)]
 pub(crate) fn brief(state: &Path, session: &str) -> Result<Brief> {
     let db = connect(&state.canonicalize()?)?;
-    brief_on(&db, session)
+    brief_on(&db, session, false)
 }
 
 /// Whether another process holds the write lock of this session.

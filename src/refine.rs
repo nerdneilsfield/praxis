@@ -348,7 +348,10 @@ fn distill_target(dir: &Path, relative: &str) -> Result<PathBuf> {
         let Component::Normal(name) = part else {
             return Err(format!("distill refused '{relative}': must be a relative path").into());
         };
-        if name == ".git" {
+        if name
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(".git"))
+        {
             return Err(format!("distill refused '{relative}': .git is protected").into());
         }
         last = Some(name);
@@ -692,6 +695,7 @@ mod tests {
             "../escape.sh",
             "/tmp/abs.sh",
             ".git/hooks/pre-commit",
+            ".GIT/hooks/post-checkout",
             "AGENTS.md",
             "sub/agents.md",
             "linked/out.sh",

@@ -1421,6 +1421,7 @@ pub(crate) fn code_of(message: &str) -> &'static str {
         || message.starts_with("unknown MCP server ")
         || message.starts_with("unknown todo id ")
         || message.starts_with("unknown forum ")
+        || message.starts_with("unknown parent reply ")
         || message == "Query returned no rows"
     {
         "not_found"
@@ -1440,6 +1441,15 @@ pub(crate) fn code_of(message: &str) -> &'static str {
         || message.starts_with("ambiguous artifact id ")
         || message.starts_with("ambiguous forum ")
         || message.starts_with("invalid forum ")
+        || message.starts_with("invalid author_kind ")
+        || message == "title cannot be empty"
+        || message == "body cannot be empty"
+        || message == "category cannot be empty"
+        || message.starts_with("title must be at most ")
+        || message.starts_with("body exceeds maximum size")
+        || message.starts_with("category must be at most ")
+        || message.starts_with("too many tags")
+        || message.contains(" belongs to another post")
         || message.starts_with("progress ")
         || message.starts_with("notify ")
         || message.starts_with("ambiguous job name ")
@@ -1872,6 +1882,8 @@ mod tests {
         assert_eq!(code_of("before must be between 0 and 100"), "invalid");
         assert_eq!(code_of("after must be between 0 and 100"), "invalid");
         assert_eq!(code_of("invalid sort \"bad\""), "invalid");
+        assert_eq!(code_of("unknown parent reply r1"), "not_found");
+        assert_eq!(code_of("title cannot be empty"), "invalid");
     }
 
     #[test]

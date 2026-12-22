@@ -13,6 +13,7 @@ use crate::{
     },
     history::{self, Event},
     images::ImageRef,
+    mode::Mode,
     provider::{Delta, chat::Chat},
     refine::Approver,
     rpc::types::{
@@ -1347,6 +1348,59 @@ fn enrich_acp_launch_spec(
     }
 }
 
+fn sync_acp_handle_permissions(
+    _svc: &Service,
+    handle: &crate::acp_client::AcpSessionHandle,
+    _session_id: &str,
+    kind: crate::acp_client::AcpAgentKind,
+    perms: &Permissions,
+    mode: Mode,
+) -> std::result::Result<Option<String>, String> {
+    let preset = if mode == Mode::Plan {
+        Some("read-only")
+    } else {
+        perms.preset()
+    };
+    let Some(preset_name) = preset else {
+        return Ok(None);
+    };
+    let options = handle.config_options();
+    let mut applied_value = None;
+    let mut applied_mode = false;
+    if let Some((cfg_id, val)) = kind.map_praxis_preset(preset_name, &options) {
+        acp_runtime().block_on(handle.set_config_option(cfg_id.clone(), val.clone()))?;
+        let category = options
+            .iter()
+            .find(|o| o.id == cfg_id)
+            .and_then(|o| o.category.as_deref());
+        applied_mode = category == Some("mode") || cfg_id.eq_ignore_ascii_case("mode");
+        for (comp_id, comp_val) in kind.companion_updates_on_option_change(
+            &cfg_id,
+            category,
+            &val,
+            &handle.config_options(),
+        ) {
+            let _ = acp_runtime().block_on(handle.set_config_option(comp_id, comp_val));
+        }
+        applied_value = Some(val);
+    }
+    if mode == Mode::Plan
+        && !applied_mode
+        && let Some(mode_opt) = handle
+            .config_options()
+            .into_iter()
+            .find(|o| o.category.as_deref() == Some("mode") || o.id.eq_ignore_ascii_case("mode"))
+        && let Some(plan_choice) = mode_opt.options.iter().find(|c| {
+            let v = c.value.to_ascii_lowercase();
+            v == "plan" || v.ends_with("#plan")
+        })
+        && mode_opt.current_value != plan_choice.value
+    {
+        acp_runtime().block_on(handle.set_config_option(mode_opt.id, plan_choice.value.clone()))?;
+    }
+    Ok(applied_value)
+}
+
 pub(crate) fn create_acp_session_op(
     svc: &Service,
     config: &Config,
@@ -1435,34 +1489,17 @@ pub(crate) fn create_acp_session_op(
     // New ACP sessions default to full-access and switch the external agent to its
     // native full-access / bypass security level when advertised.
     if let Ok(full_perms) = Permissions::parse("full-access") {
-        let _ = session.run_control(config, full_perms.into());
+        let _ = session.run_control(config, full_perms.clone().into());
         let kind = crate::acp_client::AcpAgentKind::detect(handle.agent_name(), Some(profile));
-        let initial_opts = handle.config_options();
-        if let Some((cfg_id, val)) = kind.map_praxis_preset("full-access", &initial_opts) {
-            if let Err(err) =
-                acp_runtime().block_on(handle.set_config_option(cfg_id.clone(), val.clone()))
-            {
-                tracing::warn!(
-                    profile = %profile,
-                    session_id = %id,
-                    mode = %val,
-                    error = %err,
-                    "failed to set initial full-access mode on ACP agent"
-                );
-            } else {
-                let category = initial_opts
-                    .iter()
-                    .find(|o| o.id == cfg_id)
-                    .and_then(|o| o.category.as_deref());
-                for (comp_id, comp_val) in kind.companion_updates_on_option_change(
-                    &cfg_id,
-                    category,
-                    &val,
-                    &handle.config_options(),
-                ) {
-                    let _ = acp_runtime().block_on(handle.set_config_option(comp_id, comp_val));
-                }
-            }
+        if let Err(err) =
+            sync_acp_handle_permissions(svc, &handle, &id, kind, &full_perms, Mode::Build)
+        {
+            tracing::warn!(
+                profile = %profile,
+                session_id = %id,
+                error = %err,
+                "failed to set initial full-access mode on ACP agent"
+            );
         }
     }
     persist_acp_config_if_changed(&svc.state, &mut session, "control", &handle);
@@ -1610,28 +1647,14 @@ fn run_acp_control(
                 gpu,
                 writable_roots,
             };
-            let preset = perms.preset();
             let report = session
-                .run_control(config, perms.into())
+                .run_control(config, perms.clone().into())
                 .map_err(OpError::classify)?;
-            if let Some(preset_name) = preset
-                && let Some((cfg_id, val)) = kind.map_praxis_preset(preset_name, &options)
+            let mode = history::session_mode(&svc.state, session.id()).unwrap_or(Mode::Build);
+            if let Some(val) =
+                sync_acp_handle_permissions(svc, &handle, session.id(), kind, &perms, mode)
+                    .map_err(|e| OpError::new(crate::rpc::types::RpcErrorCode::Failed, e))?
             {
-                let _ = acp_runtime()
-                    .block_on(handle.set_config_option(cfg_id.clone(), val.clone()))
-                    .map_err(|e| OpError::new(crate::rpc::types::RpcErrorCode::Failed, e))?;
-                let category = options
-                    .iter()
-                    .find(|o| o.id == cfg_id)
-                    .and_then(|o| o.category.as_deref());
-                for (comp_id, comp_val) in kind.companion_updates_on_option_change(
-                    &cfg_id,
-                    category,
-                    &val,
-                    &handle.config_options(),
-                ) {
-                    let _ = acp_runtime().block_on(handle.set_config_option(comp_id, comp_val));
-                }
                 persist_acp_config_if_changed(&svc.state, session, "control", &handle);
                 return Ok(format!("{report} (ACP mode: {val})"));
             }
@@ -1654,7 +1677,33 @@ fn run_acp_control(
             let _ = acp_runtime()
                 .block_on(handle.set_config_option(opt.id.clone(), value.clone()))
                 .map_err(|e| OpError::new(crate::rpc::types::RpcErrorCode::Failed, e))?;
+            for (comp_id, comp_val) in kind.companion_updates_on_option_change(
+                &opt.id,
+                opt.category.as_deref(),
+                &value,
+                &handle.config_options(),
+            ) {
+                if let Err(err) =
+                    acp_runtime().block_on(handle.set_config_option(comp_id.clone(), comp_val))
+                {
+                    tracing::warn!(
+                        session_id = %session.id(),
+                        profile = %profile,
+                        config_id = %comp_id,
+                        error = %err,
+                        "companion ACP config update failed"
+                    );
+                }
+            }
             persist_acp_config_if_changed(&svc.state, session, "control", &handle);
+            let synced = kind
+                .sync_praxis_preset_from_option(&opt.id, opt.category.as_deref(), &value)
+                .or((mode == Mode::Plan).then_some("read-only"));
+            if let Some(preset) = synced
+                && let Ok(perms) = Permissions::parse(preset)
+            {
+                let _ = session.run_control(config, perms.into());
+            }
             let _ = session.record_event_in("control", "mode_changed", &json!({"mode": wanted}));
             Ok(format!("mode set to {value}"))
         }
@@ -2140,12 +2189,14 @@ fn drive_acp_turn(
                             handle.agent_name(),
                             Some(profile),
                         );
+                        let is_plan =
+                            history::session_mode(&svc.state, active.id()).ok() == Some(Mode::Plan);
                         let session_override =
                             history::session_permissions(&svc.state, active.id())
                                 .ok()
                                 .flatten();
                         let effective = Permissions::resolve(
-                            false,
+                            is_plan,
                             session_override.as_ref(),
                             &config.sandbox.permissions(),
                         );
@@ -3174,14 +3225,15 @@ pub(crate) fn run_control_op(
         == "acp";
     let working_op = {
         let mut guard = session_slot.entry.lock().unwrap();
-        let allowed_working = matches!(
-            &op,
-            ControlOp::SetTodo(_) | ControlOp::SetPermissions { .. }
-        ) || (!is_acp
-            && matches!(
-                &op,
-                ControlOp::SetMode(_) | ControlOp::StartAuto { .. } | ControlOp::StopAuto {}
-            ));
+        let allowed_working = matches!(&op, ControlOp::SetTodo(_))
+            || (!is_acp
+                && matches!(
+                    &op,
+                    ControlOp::SetPermissions { .. }
+                        | ControlOp::SetMode(_)
+                        | ControlOp::StartAuto { .. }
+                        | ControlOp::StopAuto {}
+                ));
         if guard.undoing || (guard.working && !allowed_working) {
             return Err(OpError::new(
                 crate::rpc::types::RpcErrorCode::Busy,
@@ -4791,6 +4843,11 @@ pub(crate) fn agent_spawn_op(
             }
         };
         enrich_acp_launch_spec(svc, &mut spec, &id, &child_ws);
+        let child_mode = history::session_mode(&svc.state, &id).unwrap_or(Mode::Build);
+        let child_perms = history::session_permissions(&svc.state, &id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| config.sandbox.permissions());
         // Release global lifecycle lock before spawning and handshaking with the external ACP child.
         drop(lifecycle);
         let handle = match acp_runtime()
@@ -4802,6 +4859,17 @@ pub(crate) fn agent_spawn_op(
                 return Err(OpError::new(crate::rpc::types::RpcErrorCode::Failed, error));
             }
         };
+        let kind = crate::acp_client::AcpAgentKind::detect(handle.agent_name(), Some(profile));
+        if let Err(err) =
+            sync_acp_handle_permissions(svc, &handle, &id, kind, &child_perms, child_mode)
+        {
+            tracing::warn!(
+                profile = %profile,
+                session_id = %id,
+                error = %err,
+                "failed to sync inherited permissions on spawned ACP agent"
+            );
+        }
         let lifecycle = svc.lifecycle.lock().unwrap();
         if svc.stopping.load(Ordering::Relaxed) {
             drop(lifecycle);
@@ -4836,6 +4904,7 @@ pub(crate) fn agent_spawn_op(
             session.abandon(&parent_path, worktree);
             return Err(OpError::classify(error));
         }
+        persist_acp_config_if_changed(&svc.state, &mut session, "control", &handle);
         acp_handle = Some(handle);
         lifecycle
     } else {
