@@ -7,6 +7,10 @@
   box-sizing: border-box;
 }
 
+html {
+  font-size: var(--ui-root-size);
+}
+
 html,
 body {
   margin: 0;
@@ -18,11 +22,14 @@ body {
   background-color: var(--bg-canvas);
   color: var(--text-primary);
   font-family: var(--font-sans);
-  font-size: var(--prose-size);
   line-height: 1.58;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
+}
+
+body {
+  font-size: var(--prose-size);
 }
 
 #root {
@@ -206,7 +213,8 @@ button {
   color: var(--text-muted);
 }
 
-/* Markdown prose inside chat & preview */
+/* Markdown prose & user message body inside chat & preview */
+.praxis-chat-text,
 .praxis-prose {
   min-width: 0;
   overflow-wrap: break-word;

@@ -15,7 +15,8 @@
 
   --density-pad-y: 0.5rem;
   --density-gap: 10px;
-  --prose-size: 14px;
+  --ui-root-size: 16px;
+  --prose-size: 15px;
 }
 
 [data-density="compact"] {
@@ -32,13 +33,16 @@
 }
 
 [data-font-scale="sm"] {
-  --prose-size: 13px;
-}
-[data-font-scale="md"] {
+  --ui-root-size: 14.5px;
   --prose-size: 14px;
 }
+[data-font-scale="md"] {
+  --ui-root-size: 16px;
+  --prose-size: 15px;
+}
 [data-font-scale="lg"] {
-  --prose-size: 15.5px;
+  --ui-root-size: 17.5px;
+  --prose-size: 16.5px;
 }
 
 /* ============================================================================

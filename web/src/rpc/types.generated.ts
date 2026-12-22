@@ -29,6 +29,7 @@ export type TurnOp =
   | {
       distill: {
         goal: string;
+        global?: boolean;
       };
     }
   | {

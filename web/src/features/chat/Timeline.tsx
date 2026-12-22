@@ -1511,7 +1511,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
               </span>
             </div>
           </div>
-          <div className="whitespace-pre-wrap break-words text-sm">{item.text}</div>
+          <div className="praxis-chat-text whitespace-pre-wrap break-words">{item.text}</div>
           {item.images.length > 0 && (
             <div className="mt-2 flex flex-wrap gap-2">
               {item.images.map((img, i) => {

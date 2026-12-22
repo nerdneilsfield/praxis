@@ -66,7 +66,7 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   },
   { name: "/compact", usage: "/compact", desc: "压缩当前会话上下文", group: "context" },
   { name: "/refine", usage: "/refine [global]", desc: "提炼本次经验到记忆", group: "context" },
-  { name: "/distill", usage: "/distill <目标>", desc: "围绕目标提炼技能或摘要", needsArg: true, group: "context" },
+  { name: "/distill", usage: "/distill [global] <目标>", desc: "围绕目标提炼项目或全局技能", needsArg: true, group: "context" },
   { name: "/fold", usage: "/fold [seq]", desc: "折叠指定或最近一段上下文", group: "context" },
   { name: "/unfold", usage: "/unfold", desc: "展开已折叠的上下文", group: "context" },
   { name: "/pin", usage: "/pin <seq>", desc: "置顶某条用户消息不被折叠", needsArg: true, group: "context" },
@@ -564,18 +564,31 @@ export async function executeSlashOrBang(
         client_msg_id: newClientMsgId(),
       });
       return true;
-    case "/distill":
-      if (!arg) {
-        store.pushToast("warn", "用法: /distill <目标>");
+    case "/distill": {
+      const trimmed = arg.trim();
+      let isGlobal = false;
+      let goal = trimmed;
+      if (trimmed === "global" || trimmed === "--global") {
+        goal = "";
+      } else if (trimmed.startsWith("global ")) {
+        isGlobal = true;
+        goal = trimmed.slice("global ".length).trim();
+      } else if (trimmed.startsWith("--global ")) {
+        isGlobal = true;
+        goal = trimmed.slice("--global ".length).trim();
+      }
+      if (!goal) {
+        store.pushToast("warn", "用法: /distill [global] <目标>");
         return true;
       }
       await rpc.call("turn/start", {
         workspace: ctx.workspace,
         session_id: ctx.sessionId,
-        turn: { distill: { goal: arg } },
+        turn: { distill: { goal, ...(isGlobal ? { global: true } : {}) } },
         client_msg_id: newClientMsgId(),
       });
       return true;
+    }
     case "/fold":
       await applyControl({ fold: { through: arg ? Number(arg) : null } });
       return true;

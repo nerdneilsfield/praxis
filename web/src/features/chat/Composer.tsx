@@ -1326,7 +1326,7 @@ export const Composer: React.FC<ComposerProps> = ({
                     ? "输入消息、/命令、@文件..."
                     : "输入消息、/命令、@文件，或 !sh / !py 直接执行..."
               }
-              className="praxis-composer-input min-w-0 flex-1 resize-none bg-transparent px-1.5 py-0.5 text-sm leading-relaxed focus:outline-none sm:py-1"
+              className="praxis-composer-input min-w-0 flex-1 resize-none bg-transparent px-1.5 py-0.5 text-[var(--prose-size)] leading-relaxed focus:outline-none sm:py-1"
             />
             <button
               type="button"
@@ -2330,7 +2330,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 }
               }}
               placeholder="在此自由输入多行内容（Enter 换行，Cmd/Ctrl+Enter 发送，支持粘贴图片、/命令、@文件）..."
-              className="praxis-composer-input min-h-0 flex-1 w-full resize-none bg-transparent px-3 py-3 text-sm leading-relaxed focus:outline-none sm:px-5 sm:py-4"
+              className="praxis-composer-input min-h-0 flex-1 w-full resize-none bg-transparent px-3 py-3 text-[var(--prose-size)] leading-relaxed focus:outline-none sm:px-5 sm:py-4"
             />
 
             {/* Footer */}
