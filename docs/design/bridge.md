@@ -29,7 +29,7 @@ Daemon 不内置 HTTP 服务端，避免把网络端口暴露与外部 OAuth/Web
 
 远程渠道能触发工作区内的代码执行，因此将身份认证与动作授权清晰划成两层。
 
-Bridge 负责“验证渠道上的这个人是谁”，通过渠道自身安全机制（如校验飞书 `open_id`、限制只接受私聊、拒绝群里转发的卡片操作等）确认发送者后，在转发给 Daemon 的请求参数中附上 `origin`（如 `{"channel": "feishu", "user": "ou_..."}`）。本地 Unix socket 限制只有同一操作系统用户进程能够连接，Daemon 信任连接其上的 bridge 进程，据此把 `origin` 作为审计与授权依据。
+Bridge 负责“验证渠道上的这个人是谁”，通过渠道自身安全机制（如校验飞书 `open_id`、Telegram 私聊发送者 `user_id`、限制只接受私聊、拒绝群里转发的卡片操作等）确认发送者后，在转发给 Daemon 的请求参数中附上 `origin`（如 `{"channel": "feishu", "user": "ou_..."}` 或 `{"channel": "telegram", "user": "123456789"}`）。本地 Unix socket 限制只有同一操作系统用户进程能够连接，Daemon 信任连接其上的 bridge 进程，据此把 `origin` 作为审计与授权依据。
 
 Daemon 负责“决定这个人能做什么”。用户配置通过 `[[remote]]` 声明允许的 `origin` 与权限集合，可访问的工作区就是本机经 `praxis trust allow` 信任且目录仍存在的全部项目：
 
@@ -109,6 +109,10 @@ Daemon 为跨终端及远程 bridge 提供四项基础设施，TUI 与其他长�
 4. 收到 `decision_opened` 时，对写入、撤销与 `escalate` 越权确认发送带摘要、文件路径或程序内容的审批卡片（`kind="question"` 的结构化提问不渲染，直接回答 `accepted=false`），点击按钮后发送 `decision/answer` 并根据 `{resolved}` 或 `already_resolved` 更新卡片状态。
 5. 收到 `turn_finished`、`turn_failed` 或 `turn_cancelled` 后定稿回复卡片、发送结束通知并持久化最新 `cursor`。
 6. 进程重启或网络重连后回到第 1 步，从最近 `cursor` 补齐缺失事件，不丢失进度与审批态。
+
+### Telegram bridge（`praxis-telegram`）
+
+`praxis-telegram` 遵循相同的 Daemon 协议与上述主流程（`channel = "telegram"`）：通过 Telegram Bot API Long Polling 接收消息与回调，仅接受私聊并校验发送者 `user_id`（`origin` 形如 `{"channel": "telegram", "user": "<user_id>"}`），同样经 `events/watch` 与 `cursor` 续传状态。
 
 ## 不做的事
 

@@ -6791,6 +6791,7 @@ fn resolve_notify_kind(explicit: Option<&str>, parsed_url: &url::Url) -> &'stati
             "wecom" => "wecom",
             "discord" => "discord",
             "slack" => "slack",
+            "telegram" | "tg" => "telegram",
             _ => "webhook",
         };
     }
@@ -6814,9 +6815,84 @@ fn resolve_notify_kind(explicit: Option<&str>, parsed_url: &url::Url) -> &'stati
         "discord"
     } else if host == "hooks.slack.com" {
         "slack"
+    } else if host == "api.telegram.org" {
+        "telegram"
     } else {
         "webhook"
     }
+}
+
+fn build_notify_payload(
+    kind: &str,
+    title: Option<&str>,
+    text: &str,
+    parsed_url: &url::Url,
+) -> serde_json::Value {
+    let combined = match title {
+        Some(t) => format!("**{t}**\n\n{text}"),
+        None => text.to_owned(),
+    };
+    match kind {
+        "feishu" => json!({
+            "msg_type": "post",
+            "content": {
+                "post": {
+                    "zh_cn": {
+                        "title": title.unwrap_or(""),
+                        "content": [[{ "tag": "text", "text": text }]]
+                    }
+                }
+            }
+        }),
+        "wecom" => json!({
+            "msgtype": "markdown",
+            "markdown": { "content": combined }
+        }),
+        "discord" => json!({
+            "content": combined.chars().take(1950).collect::<String>()
+        }),
+        "telegram" => {
+            let mut obj = serde_json::Map::new();
+            if let Some(chat_id) = parsed_url
+                .query_pairs()
+                .find(|(k, _)| k == "chat_id")
+                .map(|(_, v)| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+            {
+                obj.insert("chat_id".to_owned(), serde_json::Value::String(chat_id));
+            }
+            obj.insert(
+                "text".to_owned(),
+                serde_json::Value::String(combined.chars().take(4096).collect()),
+            );
+            obj.insert(
+                "disable_web_page_preview".to_owned(),
+                serde_json::Value::Bool(true),
+            );
+            serde_json::Value::Object(obj)
+        }
+        _ => json!({ "text": combined }),
+    }
+}
+
+fn redact_telegram_bot_token(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg;
+    while let Some(pos) = rest.find("/bot") {
+        let after_prefix = &rest[pos + 4..];
+        let token_len = after_prefix
+            .find(['/', '?', '#', ' ', '\t', '\r', '\n', ')', '"', '\''])
+            .unwrap_or(after_prefix.len());
+        out.push_str(&rest[..pos + 4]);
+        if token_len > 0 {
+            out.push_str("[REDACTED]");
+            rest = &after_prefix[token_len..];
+        } else {
+            rest = after_prefix;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn is_disallowed_notify_ip(ip: std::net::IpAddr) -> bool {
@@ -6906,33 +6982,9 @@ pub(super) async fn notify_send(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let combined = match title {
-        Some(t) => format!("**{t}**\n\n{text}"),
-        None => text.to_owned(),
-    };
 
     let kind = resolve_notify_kind(params.kind.as_deref(), &parsed_url);
-    let payload = match kind {
-        "feishu" => json!({
-            "msg_type": "post",
-            "content": {
-                "post": {
-                    "zh_cn": {
-                        "title": title.unwrap_or(""),
-                        "content": [[{ "tag": "text", "text": text }]]
-                    }
-                }
-            }
-        }),
-        "wecom" => json!({
-            "msgtype": "markdown",
-            "markdown": { "content": combined }
-        }),
-        "discord" => json!({
-            "content": combined.chars().take(1950).collect::<String>()
-        }),
-        _ => json!({ "text": combined }),
-    };
+    let payload = build_notify_payload(kind, title, text, &parsed_url);
 
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -6944,7 +6996,22 @@ pub(super) async fn notify_send(
         .json(&payload)
         .send()
         .await
-        .map_err(|e| rpc_error(RpcErrorCode::Failed, format!("webhook request failed: {e}")))?;
+        .map_err(|e| {
+            let msg = e.to_string();
+            let safe_msg = if kind == "telegram"
+                || parsed_url
+                    .host_str()
+                    .is_some_and(|h| h.eq_ignore_ascii_case("api.telegram.org"))
+            {
+                redact_telegram_bot_token(&msg)
+            } else {
+                msg
+            };
+            rpc_error(
+                RpcErrorCode::Failed,
+                format!("webhook request failed: {safe_msg}"),
+            )
+        })?;
 
     let status = resp.status().as_u16();
     let ok = resp.status().is_success();
@@ -7341,5 +7408,38 @@ mod tests {
                 "{allowed} should be allowed"
             );
         }
+    }
+
+    #[test]
+    fn notify_telegram_kind_payload_and_token_redaction() {
+        let tg_url = url::Url::parse("https://api.telegram.org/bot123:abc/sendMessage?chat_id=42")
+            .unwrap();
+        assert_eq!(super::resolve_notify_kind(None, &tg_url), "telegram");
+        assert_eq!(
+            super::resolve_notify_kind(Some("telegram"), &tg_url),
+            "telegram"
+        );
+        assert_eq!(super::resolve_notify_kind(Some("tg"), &tg_url), "telegram");
+
+        let payload = super::build_notify_payload("telegram", Some("Build"), "Passed", &tg_url);
+        assert_eq!(payload["chat_id"], "42");
+        assert_eq!(payload["text"], "**Build**\n\nPassed");
+        assert_eq!(payload["disable_web_page_preview"], true);
+
+        let long_text = "a".repeat(4500);
+        let no_chat_url =
+            url::Url::parse("https://api.telegram.org/bot123:abc/sendMessage").unwrap();
+        let long_payload = super::build_notify_payload("telegram", None, &long_text, &no_chat_url);
+        assert!(long_payload.get("chat_id").is_none());
+        assert_eq!(long_payload["text"].as_str().unwrap().chars().count(), 4096);
+        assert_eq!(long_payload["disable_web_page_preview"], true);
+
+        let raw_err = "error sending request for url (https://api.telegram.org/bot123456:SECRET_TOKEN/sendMessage?chat_id=42): connection closed";
+        let redacted = super::redact_telegram_bot_token(raw_err);
+        assert!(!redacted.contains("123456:SECRET_TOKEN"));
+        assert!(redacted.contains("https://api.telegram.org/bot[REDACTED]/sendMessage?chat_id=42"));
+
+        let feishu_url = "https://open.feishu.cn/open-apis/bot/v2/hook/abc";
+        assert_eq!(super::redact_telegram_bot_token(feishu_url), feishu_url);
     }
 }

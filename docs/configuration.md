@@ -207,7 +207,7 @@ Web 网关（`praxis web`）额外读取以下环境变量（命令行同名参�
 | `[decisions.auto].timeout` | 未设置 | 模型请求开启自主模式（`praxis.auto.start`）等待用户批准的时长 |
 | `[decisions.auto].on_timeout` | `"deny"` | 自主模式开启请求超时后的自动结论，取 `"accept"` 或 `"deny"`；默认 `"deny"`，无人应答不会开始消耗预算 |
 | `[decisions.question].timeout` | 未设置 | `praxis.ask_user` 等待用户回答的超时时长；未设置时一直等到用户回答或回合取消。超时一律按拒绝结案（`accepted=false`），这一节没有 `on_timeout` |
-| `[[remote]].channel` | 必填 | 允许的远程渠道标识（如 `"feishu"`） |
+| `[[remote]].channel` | 必填 | 允许的远程渠道标识（如 `"feishu"`、`"telegram"`） |
 | `[[remote]].user` | 必填 | 该渠道允许接入的用户标识 |
 | `[[remote]].allow` | `[]` | 权限集合，元素可为 `"read"`、`"message"`、`"control"`、`"decide"`；可操作的工作区为本机经 `praxis trust allow` 信任且仍存在的全部项目 |
 | `[[bridge]].name` | 必填 | Bridge 标识，非空且不含 `/`；输出日志至 `<state_dir>/bridge-<name>.log`（异常退出时 Daemon 按 2s–60s 指数退避自动拉起，连续稳定运行 30s 后重置退避） |
@@ -275,6 +275,17 @@ args = ["--env-file", "/path/to/praxis-feishu.env"]
 [[remote]]
 channel = "feishu"
 user = "ou_example_user"
+allow = ["read", "message", "decide"]
+
+[[bridge]]
+name = "telegram"
+command = "praxis-telegram"
+login_shell = true
+args = ["--env-file", "/path/to/praxis-telegram.env"]
+
+[[remote]]
+channel = "telegram"
+user = "123456789"
 allow = ["read", "message", "decide"]
 
 [[hooks]]

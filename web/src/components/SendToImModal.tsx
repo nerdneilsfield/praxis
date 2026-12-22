@@ -18,7 +18,13 @@ import { useAppStore } from "../stores/app";
 const IM_TARGETS_STORAGE_KEY = "praxis-im-targets-v1";
 const FORUM_TARGET_ID = "__praxis_forum__";
 
-export type ImTargetKind = "feishu" | "wecom" | "slack" | "discord" | "webhook";
+export type ImTargetKind =
+  | "feishu"
+  | "wecom"
+  | "slack"
+  | "discord"
+  | "telegram"
+  | "webhook";
 
 export interface ImWebhookTarget {
   id: string;
@@ -47,7 +53,17 @@ const KIND_LABELS: Record<ImTargetKind, string> = {
   wecom: "企业微信",
   slack: "Slack",
   discord: "Discord",
+  telegram: "Telegram Bot",
   webhook: "通用 Webhook",
+};
+
+const KIND_URL_PLACEHOLDERS: Record<ImTargetKind, string> = {
+  feishu: "https://open.feishu.cn/open-apis/bot/v2/hook/...",
+  wecom: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...",
+  slack: "https://hooks.slack.com/services/...",
+  discord: "https://discord.com/api/webhooks/...",
+  telegram: "https://api.telegram.org/bot<TOKEN>/sendMessage?chat_id=<CHAT_ID>",
+  webhook: "https://example.com/webhook",
 };
 
 function inferKindFromUrl(url: string): ImTargetKind {
@@ -74,6 +90,9 @@ function inferKindFromUrl(url: string): ImTargetKind {
     }
     if (host === "hooks.slack.com") {
       return "slack";
+    }
+    if (host === "api.telegram.org") {
+      return "telegram";
     }
   } catch {
     // ignore invalid partial URL while typing
@@ -501,6 +520,7 @@ export const SendToImModal: React.FC<SendToImModalProps> = ({
                       <option value="wecom">企业微信 (wecom)</option>
                       <option value="slack">Slack (slack)</option>
                       <option value="discord">Discord (discord)</option>
+                      <option value="telegram">Telegram Bot (telegram)</option>
                       <option value="webhook">通用 Webhook (webhook)</option>
                     </select>
                   </div>
@@ -520,7 +540,7 @@ export const SendToImModal: React.FC<SendToImModalProps> = ({
                         setNewKind(inferKindFromUrl(nextUrl));
                       }
                     }}
-                    placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
+                    placeholder={KIND_URL_PLACEHOLDERS[newKind]}
                     className="mono w-full rounded border px-2.5 py-1.5 text-[11px]"
                     style={{
                       borderColor: "var(--border-default)",
