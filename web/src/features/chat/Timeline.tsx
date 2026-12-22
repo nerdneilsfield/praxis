@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  Bot,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -44,6 +45,22 @@ import {
 import { ConversationToc, type TocTurnEntry } from "./ConversationToc";
 import { TimelineSearchBar } from "./TimelineSearchBar";
 
+interface AcpSubagentChild {
+  id: string;
+  status?: string;
+  message?: string;
+}
+
+interface AcpSubagentInfo {
+  provider: string;
+  action: string;
+  label: string;
+  prompt?: string;
+  model?: string;
+  reasoning_effort?: string;
+  agents: AcpSubagentChild[];
+}
+
 interface ExecPair {
   kind: "exec";
   seq: number;
@@ -60,6 +77,57 @@ interface ExecPair {
   error?: string;
   outputId?: string | null;
   truncated?: boolean;
+  subagent?: AcpSubagentInfo;
+}
+
+function parseAcpSubagent(raw: unknown): AcpSubagentInfo | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const obj = raw as Record<string, unknown>;
+  const provider = typeof obj.provider === "string" ? obj.provider : "";
+  const action = typeof obj.action === "string" ? obj.action : "";
+  const label = typeof obj.label === "string" ? obj.label : "";
+  if (!provider && !label) return undefined;
+  const agentsRaw = Array.isArray(obj.agents) ? obj.agents : [];
+  const agents: AcpSubagentChild[] = [];
+  for (const a of agentsRaw) {
+    if (!a || typeof a !== "object") continue;
+    const ao = a as Record<string, unknown>;
+    if (typeof ao.id !== "string" || !ao.id) continue;
+    agents.push({
+      id: ao.id,
+      status: typeof ao.status === "string" && ao.status ? ao.status : undefined,
+      message: typeof ao.message === "string" && ao.message ? ao.message : undefined,
+    });
+  }
+  return {
+    provider: provider || "acp",
+    action: action || "spawn",
+    label: label || "Subagent",
+    prompt: typeof obj.prompt === "string" && obj.prompt ? obj.prompt : undefined,
+    model: typeof obj.model === "string" && obj.model ? obj.model : undefined,
+    reasoning_effort:
+      typeof obj.reasoning_effort === "string" && obj.reasoning_effort
+        ? obj.reasoning_effort
+        : undefined,
+    agents,
+  };
+}
+
+function mergeAcpSubagent(
+  prev: AcpSubagentInfo | undefined,
+  next: AcpSubagentInfo | undefined,
+): AcpSubagentInfo | undefined {
+  if (!prev) return next;
+  if (!next) return prev;
+  return {
+    provider: next.provider || prev.provider,
+    action: next.action || prev.action,
+    label: next.label || prev.label,
+    prompt: next.prompt ?? prev.prompt,
+    model: next.model ?? prev.model,
+    reasoning_effort: next.reasoning_effort ?? prev.reasoning_effort,
+    agents: next.agents.length > 0 ? next.agents : prev.agents,
+  };
 }
 
 interface ChangedFileEntry {
@@ -436,6 +504,7 @@ function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailConfig): 
       case "execution_started": {
         if (!cfg.showTools) break;
         const callId = String(p.execution_id ?? p.call_id ?? ev.seq);
+        const subagent = parseAcpSubagent(p.subagent);
         const item: ExecPair = {
           kind: "exec",
           seq: ev.seq,
@@ -446,6 +515,7 @@ function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailConfig): 
           command: String(p.command ?? p.code ?? ""),
           running: true,
           ok: true,
+          subagent,
         };
         startedMap.set(callId, raw.length);
         raw.push(item);
@@ -455,6 +525,7 @@ function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailConfig): 
         const callId = String(p.execution_id ?? p.call_id ?? ev.seq);
         const exitCode = typeof p.exit_code === "number" ? p.exit_code : null;
         const parsedOut = parseExecutionOutput(p.output ?? p.result);
+        const subagent = parseAcpSubagent(p.subagent);
         const ok =
           p.ok === false ||
           p.timed_out === true ||
@@ -501,6 +572,7 @@ function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailConfig): 
                 ? p.outputId
                 : (parsedOut.outputId ?? null),
           truncated: Boolean(p.truncated || parsedOut.truncated),
+          subagent,
         };
         const existingIdx = startedMap.get(callId);
         if (existingIdx !== undefined && raw[existingIdx]?.kind === "exec") {
@@ -509,6 +581,7 @@ function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailConfig): 
             ...finished,
             command: finished.command || prev.command,
             tool: finished.tool || prev.tool,
+            subagent: mergeAcpSubagent(prev.subagent, finished.subagent),
           };
         } else {
           raw.push(finished);
@@ -664,15 +737,79 @@ function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailConfig): 
   }
   flushPendingChanges();
 
-  // Coalesce consecutive successful executions when enabled.
+  // Correlate spawned child subagents (e.g. Codex `spawnAgent` -> `wait` / `sendInput`)
+  // so `wait` cards display which child task they belong to and `spawn` cards reflect final state.
+  const spawnedByChildId = new Map<string, number>();
+  for (let i = 0; i < raw.length; i += 1) {
+    const entry = raw[i];
+    if (entry.kind !== "exec" || !entry.subagent) continue;
+    const sub = entry.subagent;
+    if (sub.action === "spawn") {
+      for (const child of sub.agents) {
+        spawnedByChildId.set(child.id, i);
+      }
+      continue;
+    }
+    if (sub.agents.length === 0) continue;
+    let inheritedPrompt = sub.prompt;
+    let inheritedModel = sub.model;
+    let inheritedEffort = sub.reasoning_effort;
+    for (const child of sub.agents) {
+      const spawnIdx = spawnedByChildId.get(child.id);
+      if (spawnIdx === undefined) continue;
+      const spawnItem = raw[spawnIdx];
+      if (!spawnItem || spawnItem.kind !== "exec" || !spawnItem.subagent) continue;
+      if (!inheritedPrompt && spawnItem.subagent.prompt) {
+        inheritedPrompt = spawnItem.subagent.prompt;
+      }
+      if (!inheritedModel && spawnItem.subagent.model) {
+        inheritedModel = spawnItem.subagent.model;
+      }
+      if (!inheritedEffort && spawnItem.subagent.reasoning_effort) {
+        inheritedEffort = spawnItem.subagent.reasoning_effort;
+      }
+      if (child.status || child.message) {
+        const updatedAgents = spawnItem.subagent.agents.map((a) =>
+          a.id === child.id
+            ? {
+                ...a,
+                status: child.status ?? a.status,
+                message: child.message ?? a.message,
+              }
+            : a,
+        );
+        raw[spawnIdx] = {
+          ...spawnItem,
+          subagent: { ...spawnItem.subagent, agents: updatedAgents },
+        };
+      }
+    }
+    if (
+      inheritedPrompt !== sub.prompt ||
+      inheritedModel !== sub.model ||
+      inheritedEffort !== sub.reasoning_effort
+    ) {
+      raw[i] = {
+        ...entry,
+        subagent: {
+          ...sub,
+          prompt: inheritedPrompt,
+          model: inheritedModel,
+          reasoning_effort: inheritedEffort,
+        },
+      };
+    }
+  }
+
+  // Coalesce consecutive successful executions when enabled (keep subagent cards ungrouped).
   const grouped: TimelineItem[] = [];
   if (cfg.groupSuccessTools) {
     for (const item of raw) {
-      if (item.kind === "exec" && item.ok && !item.running) {
+      if (item.kind === "exec" && item.ok && !item.running && !item.subagent) {
         const prev = grouped[grouped.length - 1];
         if (prev && prev.kind === "exec_group") {
           prev.items.push(item);
-        } else if (prev && prev.kind === "exec" && prev.ok && !prev.running) {
+        } else if (prev && prev.kind === "exec" && prev.ok && !prev.running && !prev.subagent) {
           grouped[grouped.length - 1] = {
             kind: "exec_group",
             seq: prev.seq,
@@ -731,6 +868,231 @@ const CopyBtn: React.FC<{ text: string; title: string; label?: string }> = ({
     </button>
   );
 };
+
+const SUBAGENT_PROVIDER_LABELS: Record<string, string> = {
+  codex: "Codex",
+  agy: "AGY",
+  claude: "Claude",
+  "command-code": "Command Code",
+  acp: "ACP",
+};
+
+const SUBAGENT_ACTION_LABELS: Record<string, string> = {
+  spawn: "派发",
+  wait: "等待",
+  send: "消息",
+  close: "关闭",
+  resume: "恢复",
+  manage: "管理",
+  define: "定义",
+  swarm: "Swarm",
+};
+
+const SubagentCard: React.FC<{
+  item: ExecPair;
+  subagent: AcpSubagentInfo;
+  expandByDefault: boolean;
+  expandedOverride: boolean | undefined;
+  onToggle: (defaultExpanded: boolean) => void;
+}> = React.memo(({ item, subagent, expandByDefault, expandedOverride, onToggle }) => {
+  const defaultExpanded = expandByDefault || !item.ok;
+  const showDetails = expandedOverride ?? defaultExpanded;
+  const providerLabel = SUBAGENT_PROVIDER_LABELS[subagent.provider] ?? subagent.provider;
+  const actionLabel = SUBAGENT_ACTION_LABELS[subagent.action] ?? subagent.action;
+  const modelTag = [subagent.model, subagent.reasoning_effort].filter(Boolean).join(" · ");
+  const promptPreview = subagent.prompt
+    ? subagent.prompt.split("\n")[0]?.trim().slice(0, 120)
+    : "";
+  const firstReply = subagent.agents.find((a) => a.message)?.message;
+  const dur =
+    item.durationMs !== undefined
+      ? item.durationMs >= 1000
+        ? `${(item.durationMs / 1000).toFixed(1)}s`
+        : `${item.durationMs}ms`
+      : "";
+
+  return (
+    <div
+      className="praxis-timeline-exec group my-1.5 rounded-lg border px-3 py-2 text-xs"
+      style={{
+        borderColor: item.running
+          ? "var(--warn)"
+          : item.ok
+            ? "var(--border-subtle)"
+            : "var(--danger)",
+        background: "var(--bg-surface)",
+      }}
+    >
+      <div className="flex items-center gap-1.5">
+        <button
+          type="button"
+          onClick={() => onToggle(defaultExpanded)}
+          aria-expanded={showDetails}
+          className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 text-left"
+        >
+          {showDetails ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+          {item.running ? (
+            <Loader2 size={13} className="shrink-0 animate-spin" style={{ color: "var(--warn)" }} />
+          ) : item.ok ? (
+            <Bot size={13} className="shrink-0" style={{ color: "var(--accent)" }} />
+          ) : (
+            <AlertTriangle size={13} className="shrink-0" style={{ color: "var(--danger)" }} />
+          )}
+          <span
+            className="rounded px-1.5 py-0.5 text-[10px] font-medium"
+            style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+          >
+            {providerLabel} · {actionLabel}
+          </span>
+          <span className="truncate font-medium" style={{ color: "var(--text-primary)" }}>
+            {subagent.label}
+          </span>
+          {modelTag && (
+            <span
+              className="mono rounded px-1.5 py-0.5 text-[10px]"
+              style={{ background: "var(--bg-elevated)", color: "var(--text-secondary)" }}
+            >
+              {modelTag}
+            </span>
+          )}
+          {!showDetails && firstReply && (
+            <span
+              className="mono truncate text-[11px]"
+              style={{ color: "var(--ok)" }}
+              title={firstReply}
+            >
+              → {firstReply.split("\n")[0]?.slice(0, 80)}
+            </span>
+          )}
+          {!showDetails && !firstReply && promptPreview && (
+            <span
+              className="truncate text-[11px]"
+              style={{ color: "var(--text-muted)" }}
+              title={subagent.prompt}
+            >
+              {promptPreview}
+            </span>
+          )}
+          <span
+            className="tabular ml-auto shrink-0 text-[11px]"
+            style={{ color: "var(--text-muted)" }}
+            title={formatFullDateTime(item.at)}
+          >
+            {dur}
+            {item.at ? `${dur ? " · " : ""}${formatShortTime(item.at)}` : ""}
+          </span>
+        </button>
+        {(subagent.prompt || firstReply || item.output) && (
+          <div className="flex shrink-0 items-center opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
+            <CopyBtn
+              text={firstReply ?? item.output ?? subagent.prompt ?? ""}
+              title="复制子代理内容"
+            />
+          </div>
+        )}
+      </div>
+
+      {subagent.agents.length > 0 && (
+        <div className="mt-1.5 flex flex-wrap gap-1.5 pl-5">
+          {subagent.agents.map((child) => {
+            const st = (child.status || "").toLowerCase();
+            const isFailed = st === "failed" || st === "error" || st === "errored";
+            const isDone = st === "completed" || st === "done";
+            const stColor = isFailed
+              ? "var(--danger)"
+              : isDone
+                ? "var(--ok)"
+                : "var(--text-muted)";
+            return (
+              <span
+                key={child.id}
+                className="mono inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px]"
+                style={{
+                  borderColor: "var(--border-subtle)",
+                  background: "var(--bg-canvas)",
+                  color: "var(--text-secondary)",
+                }}
+                title={child.id}
+              >
+                <span>{child.id.slice(0, 10)}</span>
+                {child.status && <span style={{ color: stColor }}>· {child.status}</span>}
+              </span>
+            );
+          })}
+        </div>
+      )}
+
+      {showDetails && (
+        <div
+          className="mt-2 space-y-2 rounded-md border p-2.5 text-xs"
+          style={{
+            background: "var(--bg-code)",
+            borderColor: "var(--border-subtle)",
+          }}
+        >
+          {subagent.prompt && (
+            <div>
+              <div
+                className="mb-1 text-[10px] font-medium"
+                style={{ color: "var(--text-muted)" }}
+              >
+                任务指令
+              </div>
+              <pre className="m-0 max-h-48 overflow-auto whitespace-pre-wrap break-words font-sans text-xs leading-relaxed">
+                {subagent.prompt}
+              </pre>
+            </div>
+          )}
+          {subagent.agents.some((a) => a.message) && (
+            <div
+              className={subagent.prompt ? "border-t pt-2" : undefined}
+              style={{ borderColor: "var(--border-subtle)" }}
+            >
+              <div
+                className="mb-1 text-[10px] font-medium"
+                style={{ color: "var(--text-muted)" }}
+              >
+                子代理返回
+              </div>
+              <div className="space-y-1.5">
+                {subagent.agents
+                  .filter((a) => a.message)
+                  .map((a) => (
+                    <pre
+                      key={a.id}
+                      className="mono m-0 max-h-60 overflow-auto whitespace-pre-wrap break-words text-xs"
+                      style={{
+                        color:
+                          a.status?.toLowerCase() === "failed"
+                            ? "var(--danger)"
+                            : "var(--text-primary)",
+                      }}
+                    >
+                      {a.message}
+                    </pre>
+                  ))}
+              </div>
+            </div>
+          )}
+          {!subagent.agents.some((a) => a.message) && (item.output || item.error) && (
+            <div
+              className={subagent.prompt ? "border-t pt-2" : undefined}
+              style={{ borderColor: "var(--border-subtle)" }}
+            >
+              <pre
+                className="mono m-0 max-h-60 overflow-auto whitespace-pre-wrap break-words text-xs"
+                style={{ color: item.ok ? "var(--text-secondary)" : "var(--danger)" }}
+              >
+                {item.output ?? item.error}
+              </pre>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+});
+SubagentCard.displayName = "SubagentCard";
 
 const ExecCard: React.FC<{
   item: ExecPair;
@@ -1266,13 +1628,23 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
       const key = `${item.seq}:${item.callId}`;
       return (
         <div id={`seq-${sessionId}-${item.seq}`} style={ringStyle}>
-          <ExecCard
-            item={item}
-            sessionId={sessionId}
-            expandByDefault={detailConfig.expandToolDetails}
-            expandedOverride={expandedCalls[key]}
-            onToggle={(defaultExpanded) => onToggleCall(key, defaultExpanded)}
-          />
+          {item.subagent ? (
+            <SubagentCard
+              item={item}
+              subagent={item.subagent}
+              expandByDefault={detailConfig.expandToolDetails}
+              expandedOverride={expandedCalls[key]}
+              onToggle={(defaultExpanded) => onToggleCall(key, defaultExpanded)}
+            />
+          ) : (
+            <ExecCard
+              item={item}
+              sessionId={sessionId}
+              expandByDefault={detailConfig.expandToolDetails}
+              expandedOverride={expandedCalls[key]}
+              onToggle={(defaultExpanded) => onToggleCall(key, defaultExpanded)}
+            />
+          )}
         </div>
       );
     }

@@ -106,6 +106,7 @@ struct DetectedAcpProfile {
     command: String,
     args: Vec<&'static str>,
     env: Vec<(&'static str, String)>,
+    inject_mcp: Option<bool>,
 }
 
 /// Write the global files that are not already there. Each entry is the path
@@ -655,37 +656,309 @@ fn find_executable(binary: &str, extra_home_rel: &[&str]) -> Option<PathBuf> {
 
 #[cfg(feature = "local")]
 fn detect_installed_acp_profiles() -> Vec<DetectedAcpProfile> {
+    struct DirectCandidate {
+        id: &'static str,
+        name: &'static str,
+        bin: &'static str,
+        extras: &'static [&'static str],
+        args: &'static [&'static str],
+        env: &'static [(&'static str, &'static str)],
+        inject_mcp: Option<bool>,
+    }
     let mut found = Vec::new();
-    let candidates: [(&str, &str, &str, &[&str]); 4] = [
-        (
-            "opencode",
-            "OpenCode",
-            "opencode",
-            &[".opencode/bin/opencode"],
-        ),
-        ("kimi", "Kimi Code", "kimi", &[".kimi-code/bin/kimi"]),
-        ("command-code", "Command Code", "command-code", &[]),
-        ("agy", "Antigravity", "agy", &[".local/bin/agy"]),
+    let direct = [
+        DirectCandidate {
+            id: "opencode",
+            name: "OpenCode",
+            bin: "opencode",
+            extras: &[".opencode/bin/opencode"],
+            args: &["acp"],
+            env: &[],
+            inject_mcp: None,
+        },
+        DirectCandidate {
+            id: "kimi",
+            name: "Kimi Code",
+            bin: "kimi",
+            extras: &[".kimi-code/bin/kimi"],
+            args: &["acp"],
+            env: &[],
+            inject_mcp: None,
+        },
+        DirectCandidate {
+            id: "command-code",
+            name: "Command Code",
+            bin: "command-code",
+            extras: &[],
+            args: &["acp"],
+            env: &[],
+            inject_mcp: None,
+        },
+        DirectCandidate {
+            id: "agy",
+            name: "Antigravity",
+            bin: "agy",
+            extras: &[".local/bin/agy"],
+            args: &["acp"],
+            env: &[],
+            inject_mcp: None,
+        },
+        DirectCandidate {
+            id: "copilot",
+            name: "GitHub Copilot",
+            bin: "copilot",
+            extras: &[],
+            args: &["--acp", "--stdio"],
+            env: &[],
+            inject_mcp: None,
+        },
+        DirectCandidate {
+            id: "gemini",
+            name: "Gemini CLI",
+            bin: "gemini",
+            extras: &[],
+            args: &["--acp"],
+            env: &[],
+            inject_mcp: None,
+        },
+        DirectCandidate {
+            id: "goose",
+            name: "Goose",
+            bin: "goose",
+            extras: &[".local/bin/goose"],
+            args: &["acp"],
+            env: &[],
+            inject_mcp: None,
+        },
+        DirectCandidate {
+            id: "qwen",
+            name: "Qwen Code",
+            bin: "qwen",
+            extras: &[],
+            args: &["--acp"],
+            env: &[],
+            inject_mcp: None,
+        },
+        DirectCandidate {
+            id: "factory-droid",
+            name: "Factory Droid",
+            bin: "droid",
+            extras: &[".local/bin/droid"],
+            args: &["exec", "--output-format", "acp-daemon"],
+            env: &[
+                ("DROID_DISABLE_AUTO_UPDATE", "true"),
+                ("FACTORY_DROID_AUTO_UPDATE_ENABLED", "false"),
+            ],
+            inject_mcp: Some(false),
+        },
+        DirectCandidate {
+            id: "cursor",
+            name: "Cursor",
+            bin: "cursor-agent",
+            extras: &[".local/bin/cursor-agent"],
+            args: &["acp"],
+            env: &[],
+            inject_mcp: None,
+        },
+        DirectCandidate {
+            id: "traecli",
+            name: "TRAE CLI",
+            bin: "traecli",
+            extras: &[],
+            args: &["acp", "serve"],
+            env: &[],
+            inject_mcp: None,
+        },
+        DirectCandidate {
+            id: "kilo",
+            name: "Kilo",
+            bin: "kilo",
+            extras: &[],
+            args: &["acp"],
+            env: &[],
+            inject_mcp: None,
+        },
+        DirectCandidate {
+            id: "minimax-code",
+            name: "MiniMax Code",
+            bin: "mcode",
+            extras: &[],
+            args: &["acp"],
+            env: &[],
+            inject_mcp: None,
+        },
+        DirectCandidate {
+            id: "auggie",
+            name: "Auggie",
+            bin: "auggie",
+            extras: &[],
+            args: &["--acp"],
+            env: &[("AUGMENT_DISABLE_AUTO_UPDATE", "1")],
+            inject_mcp: None,
+        },
+        DirectCandidate {
+            id: "cline",
+            name: "Cline",
+            bin: "cline",
+            extras: &[],
+            args: &["--acp"],
+            env: &[],
+            inject_mcp: None,
+        },
+        DirectCandidate {
+            id: "kiro",
+            name: "Kiro",
+            bin: "kiro-cli",
+            extras: &[".local/bin/kiro-cli"],
+            args: &["acp"],
+            env: &[],
+            inject_mcp: None,
+        },
+        DirectCandidate {
+            id: "qoder",
+            name: "Qoder CLI",
+            bin: "qodercli",
+            extras: &[],
+            args: &["--acp"],
+            env: &[],
+            inject_mcp: None,
+        },
+        DirectCandidate {
+            id: "junie",
+            name: "Junie",
+            bin: "junie",
+            extras: &[],
+            args: &["--acp", "true"],
+            env: &[],
+            inject_mcp: None,
+        },
+        DirectCandidate {
+            id: "codebuddy-code",
+            name: "Codebuddy Code",
+            bin: "codebuddy",
+            extras: &[],
+            args: &["--acp"],
+            env: &[],
+            inject_mcp: None,
+        },
+        DirectCandidate {
+            id: "devin",
+            name: "Devin CLI",
+            bin: "devin",
+            extras: &[],
+            args: &["acp"],
+            env: &[],
+            inject_mcp: None,
+        },
+        DirectCandidate {
+            id: "grok",
+            name: "Grok",
+            bin: "grok",
+            extras: &[],
+            args: &["agent", "stdio"],
+            env: &[],
+            inject_mcp: None,
+        },
+        DirectCandidate {
+            id: "hermes",
+            name: "Hermes",
+            bin: "hermes",
+            extras: &[],
+            args: &["acp"],
+            env: &[],
+            inject_mcp: None,
+        },
+        DirectCandidate {
+            id: "vtcode",
+            name: "VT Code",
+            bin: "vtcode",
+            extras: &[],
+            args: &["acp"],
+            env: &[("VT_ACP_ENABLED", "1"), ("VT_ACP_ZED_ENABLED", "1")],
+            inject_mcp: None,
+        },
+        DirectCandidate {
+            id: "stakpak",
+            name: "Stakpak",
+            bin: "stakpak",
+            extras: &[],
+            args: &["acp"],
+            env: &[],
+            inject_mcp: None,
+        },
     ];
-    for (id, name, bin, extras) in candidates {
-        if let Some(path) = find_executable(bin, extras) {
+    for c in direct {
+        if let Some(path) = find_executable(c.bin, c.extras) {
             found.push(DetectedAcpProfile {
-                id,
-                name,
+                id: c.id,
+                name: c.name,
                 command: path.display().to_string(),
-                args: vec!["acp"],
-                env: Vec::new(),
+                args: c.args.to_vec(),
+                env: c.env.iter().map(|(k, v)| (*k, (*v).to_owned())).collect(),
+                inject_mcp: c.inject_mcp,
             });
         }
     }
-    if let (Some(codex_path), Some(npx_path)) = (find_executable("codex", &[]), find_in_path("npx"))
-    {
+    if let Some(amp_acp) = find_executable("amp-acp", &[]) {
+        found.push(DetectedAcpProfile {
+            id: "amp",
+            name: "Amp",
+            command: amp_acp.display().to_string(),
+            args: Vec::new(),
+            env: Vec::new(),
+            inject_mcp: None,
+        });
+    } else if let Some(amp) = find_executable("amp", &[]) {
+        found.push(DetectedAcpProfile {
+            id: "amp",
+            name: "Amp",
+            command: amp.display().to_string(),
+            args: vec!["acp"],
+            env: Vec::new(),
+            inject_mcp: None,
+        });
+    }
+    let npx = find_in_path("npx");
+    if let (Some(codex_path), Some(npx_path)) = (find_executable("codex", &[]), npx.as_ref()) {
         found.push(DetectedAcpProfile {
             id: "codex",
             name: "Codex",
             command: npx_path.display().to_string(),
             args: vec!["-y", "@agentclientprotocol/codex-acp"],
             env: vec![("CODEX_PATH", codex_path.display().to_string())],
+            inject_mcp: None,
+        });
+    }
+    if let (Some(_claude_path), Some(npx_path)) = (
+        find_executable("claude", &[".local/bin/claude"]),
+        npx.as_ref(),
+    ) {
+        found.push(DetectedAcpProfile {
+            id: "claude",
+            name: "Claude Code",
+            command: npx_path.display().to_string(),
+            args: vec!["-y", "@agentclientprotocol/claude-agent-acp"],
+            env: Vec::new(),
+            inject_mcp: None,
+        });
+    }
+    if let Some(pi_acp) = find_executable("pi-acp", &[]) {
+        found.push(DetectedAcpProfile {
+            id: "pi",
+            name: "Pi",
+            command: pi_acp.display().to_string(),
+            args: Vec::new(),
+            env: Vec::new(),
+            inject_mcp: None,
+        });
+    } else if let (Some(_pi), Some(npx_path)) = (find_executable("pi", &[]), npx.as_ref()) {
+        found.push(DetectedAcpProfile {
+            id: "pi",
+            name: "Pi",
+            command: npx_path.display().to_string(),
+            args: vec!["-y", "pi-acp"],
+            env: Vec::new(),
+            inject_mcp: None,
         });
     }
     found
@@ -714,6 +987,9 @@ fn format_acp_profile_block(p: &DetectedAcpProfile) -> String {
             .map(|(k, v)| format!("{k} = {}", toml::Value::String(v.clone())))
             .collect();
         lines.push(format!("env = {{ {} }}", pairs.join(", ")));
+    }
+    if let Some(inject_mcp) = p.inject_mcp {
+        lines.push(format!("inject_mcp = {inject_mcp}"));
     }
     lines.join("\n")
 }
@@ -1369,8 +1645,8 @@ impl SandboxMode {
 )]
 #[serde(rename_all = "kebab-case")]
 pub enum Approval {
-    #[default]
     OnRequest,
+    #[default]
     Never,
 }
 
@@ -5531,6 +5807,7 @@ args = ["acp", "--print-logs"]
                 command: "/opt/homebrew/bin/opencode".into(),
                 args: vec!["acp"],
                 env: vec![],
+                inject_mcp: None,
             },
             DetectedAcpProfile {
                 id: "codex",
@@ -5538,11 +5815,26 @@ args = ["acp", "--print-logs"]
                 command: "npx".into(),
                 args: vec!["-y", "@agentclientprotocol/codex-acp"],
                 env: vec![("CODEX_PATH", "/opt/homebrew/bin/codex".into())],
+                inject_mcp: None,
+            },
+            DetectedAcpProfile {
+                id: "factory-droid",
+                name: "Factory Droid",
+                command: "/opt/homebrew/bin/droid".into(),
+                args: vec!["exec", "--output-format", "acp-daemon"],
+                env: vec![("DROID_DISABLE_AUTO_UPDATE", "true".into())],
+                inject_mcp: Some(false),
             },
         ];
 
         let (merged, added) = append_missing_acp_profiles(base, &detected).unwrap();
-        assert_eq!(added, vec!["[agents.profiles.codex]".to_owned()]);
+        assert_eq!(
+            added,
+            vec![
+                "[agents.profiles.codex]".to_owned(),
+                "[agents.profiles.factory-droid]".to_owned(),
+            ]
+        );
         assert!(merged.contains("name = \"My Custom OpenCode\""));
         assert!(merged.contains("command = \"/custom/opencode\""));
         let parsed: Global = toml::from_str(&merged).unwrap();
@@ -5557,6 +5849,10 @@ args = ["acp", "--print-logs"]
                 .get("CODEX_PATH")
                 .map(String::as_str),
             Some("/opt/homebrew/bin/codex")
+        );
+        assert_eq!(
+            parsed.agents.profiles["factory-droid"].inject_mcp,
+            Some(false)
         );
 
         let (second, added2) = append_missing_acp_profiles(&merged, &detected).unwrap();

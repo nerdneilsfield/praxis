@@ -44,6 +44,14 @@ const CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_secs(8);
 /// without a `mode` entry in `configOptions`.
 const LEGACY_MODE_CONFIG_ID: &str = "__legacy_mode__";
 
+/// Synthetic config id exposed for ACP agents that do not advertise native
+/// security/permission levels (such as OpenCode `build`/`plan` or generic agents).
+pub const PRAXIS_PERMISSIONS_CONFIG_ID: &str = "__praxis_permissions__";
+
+/// Synthetic mode value appended to Antigravity (`agy acp`), whose native modes
+/// stop at `auto` and omit an in-session full-bypass choice.
+pub const AGY_FULL_ACCESS_MODE_VALUE: &str = "__praxis_full_access__";
+
 /// How long to wait for an external ACP agent process to complete `initialize`
 /// and `session/new` or `session/load`.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -105,21 +113,1327 @@ impl AcpLaunchSpec {
 pub struct AcpConfigChoice {
     pub value: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpConfigOption {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     pub category: Option<String>,
     pub current_value: String,
     pub options: Vec<AcpConfigChoice>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcpAgentKind {
+    Codex,
+    Claude,
+    Copilot,
+    Gemini,
+    CommandCode,
+    Agy,
+    OpenCode,
+    Kimi,
+    Goose,
+    Qwen,
+    Cline,
+    Kiro,
+    FactoryDroid,
+    Cursor,
+    Trae,
+    Kilo,
+    MiniMax,
+    Auggie,
+    Amp,
+    Pi,
+    Praxis,
+    Generic,
+}
+
+impl AcpAgentKind {
+    pub fn detect(agent_name: Option<&str>, profile: Option<&str>) -> Self {
+        let mut hay = String::new();
+        if let Some(n) = agent_name {
+            hay.push_str(&n.to_ascii_lowercase());
+            hay.push(' ');
+        }
+        if let Some(p) = profile {
+            hay.push_str(&p.to_ascii_lowercase());
+        }
+        let p_low = profile.map(str::to_ascii_lowercase).unwrap_or_default();
+        if hay.contains("codex") {
+            Self::Codex
+        } else if hay.contains("claude") {
+            Self::Claude
+        } else if hay.contains("copilot") {
+            Self::Copilot
+        } else if hay.contains("gemini") {
+            Self::Gemini
+        } else if hay.contains("command-code") || hay.contains("command code") {
+            Self::CommandCode
+        } else if p_low == "agy" || hay.contains("antigravity") {
+            Self::Agy
+        } else if hay.contains("opencode") {
+            Self::OpenCode
+        } else if hay.contains("kimi") {
+            Self::Kimi
+        } else if hay.contains("goose") {
+            Self::Goose
+        } else if hay.contains("qwen") {
+            Self::Qwen
+        } else if hay.contains("cline") {
+            Self::Cline
+        } else if hay.contains("kiro") {
+            Self::Kiro
+        } else if hay.contains("droid") || hay.contains("factory") {
+            Self::FactoryDroid
+        } else if hay.contains("cursor") {
+            Self::Cursor
+        } else if hay.contains("trae") {
+            Self::Trae
+        } else if p_low == "kilo" || hay.contains("kilocode") || hay.contains("kilo code") {
+            Self::Kilo
+        } else if hay.contains("minimax") || p_low == "mcode" {
+            Self::MiniMax
+        } else if hay.contains("auggie") || hay.contains("augment") {
+            Self::Auggie
+        } else if p_low == "amp" || p_low == "amp-acp" || hay.contains("ampcode") {
+            Self::Amp
+        } else if p_low == "pi" || hay.contains("pi-acp") {
+            Self::Pi
+        } else if hay.contains("praxis") {
+            Self::Praxis
+        } else {
+            Self::Generic
+        }
+    }
+
+    /// Whether this ACP agent accepts `mcpServers` in `session/new` / `session/load`.
+    /// Factory Droid does not support ACP `mcpServers` injection.
+    pub fn supports_mcp_servers(self) -> bool {
+        !matches!(self, Self::FactoryDroid)
+    }
+
+    pub fn has_native_security_option(options: &[AcpConfigOption]) -> bool {
+        if options.iter().any(|opt| {
+            opt.id.eq_ignore_ascii_case("permissions")
+                || opt.id.eq_ignore_ascii_case("allow_all")
+                || opt.id.eq_ignore_ascii_case("approval_mode")
+                || opt.id.eq_ignore_ascii_case("autonomy")
+                || opt.category.as_deref() == Some("permissions")
+        }) {
+            return true;
+        }
+        let Some(mode_opt) = options.iter().find(|opt| {
+            opt.category.as_deref() == Some("mode") || opt.id.eq_ignore_ascii_case("mode")
+        }) else {
+            return false;
+        };
+        mode_opt.options.iter().any(|c| {
+            matches!(
+                c.value.to_ascii_lowercase().as_str(),
+                "read-only"
+                    | "workspace-write"
+                    | "agent-full-access"
+                    | "bypass"
+                    | "bypasspermissions"
+                    | "dont-ask"
+                    | "dontask"
+                    | "accept-edits"
+                    | "acceptedits"
+                    | "auto-accept"
+                    | "auto_edit"
+                    | "auto-edit"
+                    | "smart_approve"
+                    | "smart-approve"
+                    | "approve"
+                    | "auto"
+                    | "yolo"
+                    | "skip-permissions-unsafe"
+                    | "auto-high"
+                    | "auto-medium"
+                    | "auto-low"
+                    | "trust-all"
+            )
+        })
+    }
+
+    /// Map a synthetic permission option value (which uses agent-native terminology
+    /// like OpenCode's `allow`/`ask`, Kimi's `yolo`, Kiro's `trust-all`, or Droid's
+    /// `skip-permissions-unsafe`) back to a Praxis preset name.
+    pub fn synthetic_value_to_praxis_preset(value: &str) -> Option<&'static str> {
+        match value.to_ascii_lowercase().as_str() {
+            "full-access"
+            | "allow"
+            | "yolo"
+            | "bypass"
+            | "on"
+            | "trust-all"
+            | "skip-permissions-unsafe" => Some("full-access"),
+            "auto" | "auto-high" | "auto-medium" => Some("auto"),
+            "default" | "ask" | "off" | "normal" => Some("default"),
+            "read-only" | "deny" | "plan" => Some("read-only"),
+            _ => None,
+        }
+    }
+
+    /// Augment an agent's raw ACP `configOptions` with agent-specific security
+    /// adaptations where the upstream agent lacks a full-access or permissions option,
+    /// using each agent's own native terminology.
+    pub fn augment_config_options(
+        self,
+        options: &mut Vec<AcpConfigOption>,
+        perms: &crate::config::Permissions,
+    ) {
+        if self == Self::Agy {
+            if let Some(mode_opt) = options.iter_mut().find(|opt| {
+                opt.category.as_deref() == Some("mode") || opt.id.eq_ignore_ascii_case("mode")
+            }) {
+                let has_full = mode_opt.options.iter().any(|c| {
+                    matches!(
+                        c.value.as_str(),
+                        AGY_FULL_ACCESS_MODE_VALUE | "bypass" | "full-access" | "agent-full-access"
+                    )
+                });
+                if !has_full {
+                    mode_opt.options.push(AcpConfigChoice {
+                        value: AGY_FULL_ACCESS_MODE_VALUE.to_owned(),
+                        name: "Skip Permissions".to_owned(),
+                        description: Some(
+                            "Run Antigravity in Auto and auto-approve all remaining permission prompts."
+                                .to_owned(),
+                        ),
+                    });
+                }
+                if perms.sandbox == crate::config::SandboxMode::Off {
+                    mode_opt.current_value = AGY_FULL_ACCESS_MODE_VALUE.to_owned();
+                }
+            }
+            return;
+        }
+
+        if !Self::has_native_security_option(options)
+            && !options
+                .iter()
+                .any(|opt| opt.id == PRAXIS_PERMISSIONS_CONFIG_ID)
+        {
+            let preset = perms.preset().unwrap_or("default");
+            let (name, current_value, choices) = match self {
+                Self::OpenCode | Self::Kilo => {
+                    let cur = match preset {
+                        "full-access" => "allow",
+                        "auto" => "auto",
+                        "read-only" => "deny",
+                        _ => "ask",
+                    };
+                    (
+                        "Permission",
+                        cur,
+                        vec![
+                            AcpConfigChoice {
+                                value: "allow".to_owned(),
+                                name: "Allow All".to_owned(),
+                                description: Some(
+                                    "Automatically approve all tool permission requests."
+                                        .to_owned(),
+                                ),
+                            },
+                            AcpConfigChoice {
+                                value: "auto".to_owned(),
+                                name: "Auto".to_owned(),
+                                description: Some(
+                                    "Auto-approve routine tool permission requests.".to_owned(),
+                                ),
+                            },
+                            AcpConfigChoice {
+                                value: "ask".to_owned(),
+                                name: "Ask".to_owned(),
+                                description: Some(
+                                    "Prompt for approval when the agent requests permission."
+                                        .to_owned(),
+                                ),
+                            },
+                            AcpConfigChoice {
+                                value: "deny".to_owned(),
+                                name: "Read-only".to_owned(),
+                                description: Some(
+                                    "Switch to Plan mode and keep manual approval required."
+                                        .to_owned(),
+                                ),
+                            },
+                        ],
+                    )
+                }
+                Self::Kimi => {
+                    let cur = match preset {
+                        "full-access" => "yolo",
+                        "auto" => "auto",
+                        "read-only" => "read-only",
+                        _ => "ask",
+                    };
+                    (
+                        "Permission Mode",
+                        cur,
+                        vec![
+                            AcpConfigChoice {
+                                value: "yolo".to_owned(),
+                                name: "YOLO".to_owned(),
+                                description: Some(
+                                    "Auto-approve all tool permission requests from Kimi Code."
+                                        .to_owned(),
+                                ),
+                            },
+                            AcpConfigChoice {
+                                value: "auto".to_owned(),
+                                name: "Auto".to_owned(),
+                                description: Some(
+                                    "Auto-approve routine tool calls from Kimi Code.".to_owned(),
+                                ),
+                            },
+                            AcpConfigChoice {
+                                value: "ask".to_owned(),
+                                name: "Always Ask".to_owned(),
+                                description: Some(
+                                    "Prompt before tool executions and file edits.".to_owned(),
+                                ),
+                            },
+                            AcpConfigChoice {
+                                value: "read-only".to_owned(),
+                                name: "Read-only".to_owned(),
+                                description: Some(
+                                    "Do not auto-approve; keep interactive approval required."
+                                        .to_owned(),
+                                ),
+                            },
+                        ],
+                    )
+                }
+                Self::FactoryDroid => {
+                    let cur = match preset {
+                        "full-access" => "skip-permissions-unsafe",
+                        "auto" => "auto-high",
+                        "read-only" => "read-only",
+                        _ => "normal",
+                    };
+                    (
+                        "Autonomy",
+                        cur,
+                        vec![
+                            AcpConfigChoice {
+                                value: "skip-permissions-unsafe".to_owned(),
+                                name: "Skip Permissions".to_owned(),
+                                description: Some(
+                                    "Run Droid without permission prompts (equivalent to --skip-permissions-unsafe)."
+                                        .to_owned(),
+                                ),
+                            },
+                            AcpConfigChoice {
+                                value: "auto-high".to_owned(),
+                                name: "Auto High".to_owned(),
+                                description: Some(
+                                    "Auto-approve tool executions at high autonomy.".to_owned(),
+                                ),
+                            },
+                            AcpConfigChoice {
+                                value: "normal".to_owned(),
+                                name: "Normal".to_owned(),
+                                description: Some(
+                                    "Prompt before tool executions and edits.".to_owned(),
+                                ),
+                            },
+                            AcpConfigChoice {
+                                value: "read-only".to_owned(),
+                                name: "Read-only".to_owned(),
+                                description: Some(
+                                    "Keep manual approval required for all actions.".to_owned(),
+                                ),
+                            },
+                        ],
+                    )
+                }
+                Self::Cursor | Self::Trae => {
+                    let cur = match preset {
+                        "full-access" => "yolo",
+                        "auto" => "auto",
+                        "read-only" => "read-only",
+                        _ => "ask",
+                    };
+                    (
+                        "Permissions",
+                        cur,
+                        vec![
+                            AcpConfigChoice {
+                                value: "yolo".to_owned(),
+                                name: "Auto-Run".to_owned(),
+                                description: Some(
+                                    "Automatically approve all tool and shell permission prompts."
+                                        .to_owned(),
+                                ),
+                            },
+                            AcpConfigChoice {
+                                value: "auto".to_owned(),
+                                name: "Auto".to_owned(),
+                                description: Some(
+                                    "Auto-approve routine tool permission requests.".to_owned(),
+                                ),
+                            },
+                            AcpConfigChoice {
+                                value: "ask".to_owned(),
+                                name: "Ask".to_owned(),
+                                description: Some(
+                                    "Prompt before running tools and edits.".to_owned(),
+                                ),
+                            },
+                            AcpConfigChoice {
+                                value: "read-only".to_owned(),
+                                name: "Read-only".to_owned(),
+                                description: Some(
+                                    "Switch to Plan/Ask mode when supported and require manual approval."
+                                        .to_owned(),
+                                ),
+                            },
+                        ],
+                    )
+                }
+                Self::Kiro => {
+                    let cur = match preset {
+                        "full-access" => "trust-all",
+                        "auto" => "auto",
+                        "read-only" => "read-only",
+                        _ => "ask",
+                    };
+                    (
+                        "Tool Trust",
+                        cur,
+                        vec![
+                            AcpConfigChoice {
+                                value: "trust-all".to_owned(),
+                                name: "Trust All".to_owned(),
+                                description: Some(
+                                    "Trust all Kiro tool invocations without prompting (--trust-all-tools)."
+                                        .to_owned(),
+                                ),
+                            },
+                            AcpConfigChoice {
+                                value: "auto".to_owned(),
+                                name: "Auto".to_owned(),
+                                description: Some(
+                                    "Auto-approve routine Kiro tool requests.".to_owned(),
+                                ),
+                            },
+                            AcpConfigChoice {
+                                value: "ask".to_owned(),
+                                name: "Ask".to_owned(),
+                                description: Some(
+                                    "Prompt before executing untrusted tools.".to_owned(),
+                                ),
+                            },
+                            AcpConfigChoice {
+                                value: "read-only".to_owned(),
+                                name: "Read-only".to_owned(),
+                                description: Some(
+                                    "Keep manual approval required for all actions.".to_owned(),
+                                ),
+                            },
+                        ],
+                    )
+                }
+                Self::Cline => {
+                    let cur = match preset {
+                        "full-access" => "yolo",
+                        "auto" => "auto",
+                        "read-only" => "plan",
+                        _ => "ask",
+                    };
+                    (
+                        "Auto-Approve",
+                        cur,
+                        vec![
+                            AcpConfigChoice {
+                                value: "yolo".to_owned(),
+                                name: "Auto-Approve All".to_owned(),
+                                description: Some(
+                                    "Auto-approve all Cline file edits and command requests."
+                                        .to_owned(),
+                                ),
+                            },
+                            AcpConfigChoice {
+                                value: "auto".to_owned(),
+                                name: "Auto".to_owned(),
+                                description: Some(
+                                    "Auto-approve routine tool requests in Act mode.".to_owned(),
+                                ),
+                            },
+                            AcpConfigChoice {
+                                value: "ask".to_owned(),
+                                name: "Ask".to_owned(),
+                                description: Some(
+                                    "Prompt for approval before tool actions.".to_owned(),
+                                ),
+                            },
+                            AcpConfigChoice {
+                                value: "plan".to_owned(),
+                                name: "Plan Only".to_owned(),
+                                description: Some(
+                                    "Switch to Plan mode and keep manual approval required."
+                                        .to_owned(),
+                                ),
+                            },
+                        ],
+                    )
+                }
+                _ => (
+                    "Permissions",
+                    preset,
+                    vec![
+                        AcpConfigChoice {
+                            value: "full-access".to_owned(),
+                            name: "Full Access".to_owned(),
+                            description: Some(
+                                "Auto-approve all permission requests without prompting."
+                                    .to_owned(),
+                            ),
+                        },
+                        AcpConfigChoice {
+                            value: "auto".to_owned(),
+                            name: "Auto".to_owned(),
+                            description: Some(
+                                "Auto-approve permission requests from this agent.".to_owned(),
+                            ),
+                        },
+                        AcpConfigChoice {
+                            value: "default".to_owned(),
+                            name: "Ask".to_owned(),
+                            description: Some(
+                                "Prompt for approval when the agent requests permission."
+                                    .to_owned(),
+                            ),
+                        },
+                        AcpConfigChoice {
+                            value: "read-only".to_owned(),
+                            name: "Read-only".to_owned(),
+                            description: Some(
+                                "Do not auto-approve; keep interactive approval required."
+                                    .to_owned(),
+                            ),
+                        },
+                    ],
+                ),
+            };
+            options.push(AcpConfigOption {
+                id: PRAXIS_PERMISSIONS_CONFIG_ID.to_owned(),
+                name: name.to_owned(),
+                description: Some(
+                    "Control how Praxis handles tool permission requests from this ACP agent."
+                        .to_owned(),
+                ),
+                category: Some("permissions".to_owned()),
+                current_value: current_value.to_owned(),
+                options: choices,
+            });
+        }
+    }
+
+    /// Companion config updates that should run alongside a native option switch to
+    /// preserve provider invariants (e.g. Copilot `mode` <-> `allow_all` sync,
+    /// matching Paseo's `CopilotACPAgentClient`).
+    pub fn companion_updates_on_option_change(
+        self,
+        opt_id: &str,
+        opt_category: Option<&str>,
+        value: &str,
+        options: &[AcpConfigOption],
+    ) -> Vec<(String, String)> {
+        if self != Self::Copilot {
+            return Vec::new();
+        }
+        let low = value.to_ascii_lowercase();
+        let is_perm_opt = opt_category == Some("permissions")
+            || opt_id.eq_ignore_ascii_case("allow_all")
+            || opt_id.eq_ignore_ascii_case("permissions");
+        let is_mode_opt = opt_category == Some("mode") || opt_id.eq_ignore_ascii_case("mode");
+
+        if is_mode_opt {
+            let Some(allow_opt) = options
+                .iter()
+                .find(|o| o.id.eq_ignore_ascii_case("allow_all"))
+            else {
+                return Vec::new();
+            };
+            if (low.ends_with("#plan") || low == "plan")
+                && !allow_opt.current_value.eq_ignore_ascii_case("off")
+                && let Some(off) = allow_opt
+                    .options
+                    .iter()
+                    .find(|c| c.value.eq_ignore_ascii_case("off"))
+            {
+                return vec![(allow_opt.id.clone(), off.value.clone())];
+            }
+            if (low.ends_with("#autopilot") || low == "autopilot")
+                && !allow_opt.current_value.eq_ignore_ascii_case("on")
+                && let Some(on) = allow_opt
+                    .options
+                    .iter()
+                    .find(|c| c.value.eq_ignore_ascii_case("on"))
+            {
+                return vec![(allow_opt.id.clone(), on.value.clone())];
+            }
+        } else if is_perm_opt && low == "on" {
+            let Some(mode_opt) = options.iter().find(|o| {
+                o.category.as_deref() == Some("mode") || o.id.eq_ignore_ascii_case("mode")
+            }) else {
+                return Vec::new();
+            };
+            let cur_mode = mode_opt.current_value.to_ascii_lowercase();
+            if (cur_mode.ends_with("#plan") || cur_mode == "plan")
+                && let Some(agent_choice) = mode_opt.options.iter().find(|c| {
+                    let v = c.value.to_ascii_lowercase();
+                    v.ends_with("#agent") || v == "agent"
+                })
+            {
+                return vec![(mode_opt.id.clone(), agent_choice.value.clone())];
+            }
+        }
+        Vec::new()
+    }
+
+    /// Map a Praxis permission preset (`read-only`, `default`, `auto`, `full-access`)
+    /// to the agent's native `(config_id, value)` option when advertised.
+    pub fn map_praxis_preset(
+        self,
+        preset: &str,
+        options: &[AcpConfigOption],
+    ) -> Option<(String, String)> {
+        if let Some(perm_opt) = options.iter().find(|opt| {
+            opt.id != PRAXIS_PERMISSIONS_CONFIG_ID
+                && (opt.category.as_deref() == Some("permissions")
+                    || opt.id.eq_ignore_ascii_case("permissions")
+                    || opt.id.eq_ignore_ascii_case("allow_all")
+                    || opt.id.eq_ignore_ascii_case("approval_mode")
+                    || opt.id.eq_ignore_ascii_case("autonomy"))
+        }) {
+            let candidates: &[&str] = match (self, preset) {
+                (Self::Copilot, "full-access") => &["on"],
+                (Self::Copilot, "auto") => &["auto"],
+                (Self::Copilot, "default" | "read-only") => &["off"],
+                (Self::Gemini | Self::Qwen, "full-access") => &["yolo"],
+                (Self::Gemini | Self::Qwen, "auto") => &["auto_edit", "auto-edit"],
+                (Self::Gemini | Self::Qwen, "default") => &["default"],
+                (Self::Gemini | Self::Qwen, "read-only") => &["plan"],
+                (Self::FactoryDroid, "full-access") => {
+                    &["skip-permissions-unsafe", "high", "auto-high"]
+                }
+                (Self::FactoryDroid, "auto") => &["auto-high", "high", "auto-medium", "medium"],
+                (Self::FactoryDroid, "default") => &["default", "normal", "low", "off"],
+                (Self::FactoryDroid, "read-only") => &["read-only", "off"],
+                (_, "full-access") => &[
+                    "full-access",
+                    "on",
+                    "yolo",
+                    "allow",
+                    "bypass",
+                    "trust-all",
+                    "skip-permissions-unsafe",
+                ],
+                (_, "auto") => &["auto", "auto_edit", "auto-edit", "auto-high"],
+                (_, "default") => &["default", "off", "ask", "normal"],
+                (_, "read-only") => &["read-only", "plan", "off"],
+                _ => &[],
+            };
+            for wanted in candidates {
+                if let Some(choice) = perm_opt
+                    .options
+                    .iter()
+                    .find(|c| c.value.eq_ignore_ascii_case(wanted))
+                {
+                    return Some((perm_opt.id.clone(), choice.value.clone()));
+                }
+            }
+        }
+
+        let mode_opt = options.iter().find(|opt| {
+            opt.category.as_deref() == Some("mode") || opt.id.eq_ignore_ascii_case("mode")
+        })?;
+
+        let candidates: &[&str] = match (self, preset) {
+            (Self::Codex, "read-only") => &["read-only"],
+            (Self::Codex, "default") => &["workspace-write", "default"],
+            (Self::Codex, "auto") => &["agent", "auto"],
+            (Self::Codex, "full-access") => &["agent-full-access", "full-access"],
+
+            (Self::Claude, "read-only") => &["plan"],
+            (Self::Claude, "default") => &["default"],
+            (Self::Claude, "auto") => &["auto", "acceptEdits"],
+            (Self::Claude, "full-access") => &["bypassPermissions", "bypass"],
+
+            (Self::CommandCode, "read-only") => &["plan"],
+            (Self::CommandCode, "default") => &["default"],
+            (Self::CommandCode, "auto") => &["dont-ask", "auto-accept"],
+            (Self::CommandCode, "full-access") => &["bypass"],
+
+            (Self::Agy, "read-only") => &["plan"],
+            (Self::Agy, "default") => &["default"],
+            (Self::Agy, "auto") => &["auto", "accept-edits"],
+            (Self::Agy, "full-access") => &["auto"],
+
+            (Self::Gemini | Self::Qwen, "read-only") => &["plan"],
+            (Self::Gemini | Self::Qwen, "default") => &["default"],
+            (Self::Gemini | Self::Qwen, "auto") => &["auto_edit", "auto-edit", "auto"],
+            (Self::Gemini | Self::Qwen, "full-access") => &["yolo"],
+
+            (Self::Goose, "read-only") => &["chat", "approve"],
+            (Self::Goose, "default") => &["approve"],
+            (Self::Goose, "auto") => &["smart_approve", "smart-approve", "auto"],
+            (Self::Goose, "full-access") => &["auto"],
+
+            (Self::Cline, "read-only") => &["plan"],
+            (Self::Cline, "default") => &["act", "default"],
+            (Self::Cline, "auto") => &["dontAsk", "act"],
+            (Self::Cline, "full-access") => &["bypassPermissions", "yolo", "act"],
+
+            (Self::FactoryDroid, "read-only") => &["plan", "read-only", "off"],
+            (Self::FactoryDroid, "default") => &["default", "normal", "low"],
+            (Self::FactoryDroid, "auto") => &["auto-high", "high", "auto-medium", "medium"],
+            (Self::FactoryDroid, "full-access") => {
+                &["skip-permissions-unsafe", "auto-high", "high"]
+            }
+
+            (Self::Cursor, "read-only") => &["plan", "ask"],
+            (Self::Cursor, "default" | "auto" | "full-access") => &["agent"],
+
+            (Self::OpenCode | Self::Kilo, "read-only") => &["plan"],
+            (Self::OpenCode | Self::Kilo, "default" | "auto" | "full-access") => &["build"],
+
+            (Self::Kimi, "read-only") => &["plan", "read-only"],
+            (Self::Kimi, "default") => &["default", "manual"],
+            (Self::Kimi, "auto") => &["auto"],
+            (Self::Kimi, "full-access") => &["yolo", "auto"],
+
+            (_, "read-only") => &["read-only", "plan"],
+            (_, "default") => &["default", "workspace-write", "manual", "approve", "build"],
+            (_, "auto") => &[
+                "auto",
+                "agent",
+                "dont-ask",
+                "dontAsk",
+                "accept-edits",
+                "acceptEdits",
+                "auto_edit",
+                "auto-edit",
+                "smart_approve",
+                "smart-approve",
+            ],
+            (_, "full-access") => &[
+                "agent-full-access",
+                "bypassPermissions",
+                "bypass",
+                "yolo",
+                "full-access",
+                "skip-permissions-unsafe",
+                "trust-all",
+            ],
+            _ => &[],
+        };
+
+        for wanted in candidates {
+            if let Some(choice) = mode_opt
+                .options
+                .iter()
+                .find(|c| c.value.eq_ignore_ascii_case(wanted))
+            {
+                return Some((mode_opt.id.clone(), choice.value.clone()));
+            }
+        }
+        None
+    }
+
+    /// When a user switches a native agent security/mode option directly via `set_acp_config`,
+    /// return the corresponding Praxis permission preset to keep Praxis's
+    /// `session/request_permission` handling aligned with the agent's security level.
+    pub fn sync_praxis_preset_from_option(
+        self,
+        opt_id: &str,
+        opt_category: Option<&str>,
+        value: &str,
+    ) -> Option<&'static str> {
+        let low = value.to_ascii_lowercase();
+        let is_perm_opt = opt_category == Some("permissions")
+            || opt_id.eq_ignore_ascii_case("permissions")
+            || opt_id.eq_ignore_ascii_case("allow_all")
+            || opt_id.eq_ignore_ascii_case("approval_mode")
+            || opt_id.eq_ignore_ascii_case("autonomy");
+        let is_mode_opt = opt_category == Some("mode") || opt_id.eq_ignore_ascii_case("mode");
+        if !is_perm_opt && !is_mode_opt {
+            return None;
+        }
+        match self {
+            Self::OpenCode | Self::Kilo | Self::Cursor if is_mode_opt => None,
+            Self::Copilot if is_perm_opt => match low.as_str() {
+                "on" => Some("full-access"),
+                "auto" => Some("auto"),
+                "off" => Some("default"),
+                _ => None,
+            },
+            Self::Copilot if is_mode_opt => {
+                if low.ends_with("#autopilot") || low == "autopilot" {
+                    Some("full-access")
+                } else if low.ends_with("#plan") || low == "plan" {
+                    Some("read-only")
+                } else {
+                    None
+                }
+            }
+            Self::Agy if is_mode_opt => match low.as_str() {
+                "plan" => Some("read-only"),
+                "default" | "accept-edits" | "auto" => Some("default"),
+                _ => None,
+            },
+            Self::Goose if is_mode_opt => match low.as_str() {
+                "auto" => Some("full-access"),
+                "smart_approve" | "smart-approve" => Some("auto"),
+                "approve" => Some("default"),
+                "chat" => Some("read-only"),
+                _ => None,
+            },
+            _ => match low.as_str() {
+                "agent-full-access"
+                | "bypass"
+                | "bypasspermissions"
+                | "yolo"
+                | "full-access"
+                | "skip-permissions-unsafe"
+                | "trust-all"
+                | "on" => Some("full-access"),
+                "agent" | "auto" | "dont-ask" | "dontask" | "auto_edit" | "auto-edit"
+                | "auto-high" | "auto-medium" => Some("auto"),
+                "read-only" | "plan" => Some("read-only"),
+                "workspace-write" | "default" | "accept-edits" | "acceptedits" | "auto-accept"
+                | "normal" | "off" => Some("default"),
+                _ => None,
+            },
+        }
+    }
+
+    /// Whether an incoming `session/request_permission` from this agent should
+    /// be auto-approved without blocking on a manual decision prompt.
+    pub fn should_auto_approve(
+        self,
+        options: &[AcpConfigOption],
+        effective_perms: &crate::config::Permissions,
+    ) -> bool {
+        if effective_perms.sandbox == crate::config::SandboxMode::Off {
+            return true;
+        }
+        // Only treat Praxis `auto` (WorkspaceWrite + Never) as blanket auto-approve
+        // when the agent lacks native security levels. Agents with native tiers
+        // (e.g. Codex `Auto review`, Claude `Auto`, Copilot `Assisted`, AGY `Auto`,
+        // Gemini `Auto Edit`) decide internally what to auto-approve and only send
+        // `session/request_permission` when escalating to the user.
+        if !Self::has_native_security_option(options)
+            && effective_perms.sandbox == crate::config::SandboxMode::WorkspaceWrite
+            && effective_perms.approval == crate::config::Approval::Never
+        {
+            return true;
+        }
+        if let Some(perm_opt) = options.iter().find(|opt| {
+            opt.category.as_deref() == Some("permissions")
+                || opt.id.eq_ignore_ascii_case("permissions")
+                || opt.id.eq_ignore_ascii_case("allow_all")
+                || opt.id.eq_ignore_ascii_case("approval_mode")
+                || opt.id.eq_ignore_ascii_case("autonomy")
+        }) {
+            let cur = perm_opt.current_value.to_ascii_lowercase();
+            if matches!(
+                cur.as_str(),
+                "on" | "yolo" | "full-access" | "allow" | "trust-all" | "skip-permissions-unsafe"
+            ) {
+                return true;
+            }
+        }
+        if let Some(mode_opt) = options.iter().find(|opt| {
+            opt.category.as_deref() == Some("mode") || opt.id.eq_ignore_ascii_case("mode")
+        }) {
+            let cur = mode_opt.current_value.to_ascii_lowercase();
+            if self == Self::Goose && cur == "auto" {
+                return true;
+            }
+            return matches!(
+                cur.as_str(),
+                "agent-full-access"
+                    | "bypass"
+                    | "bypasspermissions"
+                    | "yolo"
+                    | "dont-ask"
+                    | "dontask"
+                    | "skip-permissions-unsafe"
+                    | "trust-all"
+            ) || cur.ends_with("#autopilot");
+        }
+        false
+    }
+}
+
+/// True when an ACP `session/request_permission` carries multiple `allow_*`
+/// options of the same kind (for example, an interactive plan-exit chooser with
+/// two `allow_once` choices). Auto-approve must never swallow chooser prompts.
+pub fn is_chooser_permission_request(options: &[AcpPermissionOption]) -> bool {
+    let mut seen_allow_once = false;
+    let mut seen_allow_always = false;
+    for opt in options {
+        match opt.kind.as_str() {
+            "allow_once" => {
+                if seen_allow_once {
+                    return true;
+                }
+                seen_allow_once = true;
+            }
+            "allow_always" => {
+                if seen_allow_always {
+                    return true;
+                }
+                seen_allow_always = true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpPlanStep {
     pub content: String,
     pub status: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpSubagentChild {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpSubagentInfo {
+    /// Provider family ("codex", "agy", "claude", "acp").
+    pub provider: String,
+    /// Action kind ("spawn", "wait", "send", "close", "resume", "manage", "swarm").
+    pub action: String,
+    /// Human-readable role or agent label (e.g. "Cargo Version Checker (research)").
+    pub label: String,
+    /// Task prompt / brief / message handed to the subagent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// Model override reported for the subagent, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Reasoning effort reported for the subagent, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    /// Child agent/thread IDs and their latest reported status/messages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<AcpSubagentChild>,
+}
+
+impl AcpSubagentInfo {
+    /// Concise single-line command label for TUI and timeline summaries.
+    pub fn summary_command(&self) -> String {
+        let mut head = format!("[{}:{}] {}", self.provider, self.action, self.label);
+        match (self.model.as_deref(), self.reasoning_effort.as_deref()) {
+            (Some(m), Some(e)) => head.push_str(&format!(" ({m} · {e})")),
+            (Some(m), None) => head.push_str(&format!(" ({m})")),
+            (None, Some(e)) => head.push_str(&format!(" ({e})")),
+            (None, None) => {}
+        }
+        if let Some(prompt) = self.prompt.as_deref() {
+            let one_line = prompt.lines().next().unwrap_or("").trim();
+            if !one_line.is_empty() {
+                let preview: String = one_line.chars().take(100).collect();
+                let ellipsis = if one_line.chars().count() > 100 {
+                    "…"
+                } else {
+                    ""
+                };
+                head.push_str(&format!(" — {preview}{ellipsis}"));
+            }
+        } else if !self.agents.is_empty() {
+            let ids: Vec<String> = self
+                .agents
+                .iter()
+                .map(|a| a.id.chars().take(8).collect())
+                .collect();
+            head.push_str(&format!(" ({})", ids.join(", ")));
+        }
+        head
+    }
+
+    /// Readable fallback output when the ACP agent puts subagent results in
+    /// `rawInput.agentsStates` or `rawOutput` instead of `ToolCall.content`.
+    pub fn format_output(&self) -> Option<String> {
+        let mut lines = Vec::new();
+        for child in &self.agents {
+            let short_id: String = child.id.chars().take(12).collect();
+            match (child.status.as_deref(), child.message.as_deref()) {
+                (Some(st), Some(msg)) => lines.push(format!("[{short_id}] {st}: {msg}")),
+                (None, Some(msg)) => lines.push(format!("[{short_id}] {msg}")),
+                (Some(st), None) => lines.push(format!("[{short_id}] {st}")),
+                (None, None) => lines.push(format!("[{short_id}]")),
+            }
+        }
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+
+    /// True if any child agent reported a terminal failure state.
+    pub fn any_child_failed(&self) -> bool {
+        self.agents.iter().any(|child| {
+            child
+                .status
+                .as_deref()
+                .map(|s| {
+                    matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "failed" | "error" | "errored"
+                    )
+                })
+                .unwrap_or(false)
+        })
+    }
+
+    /// First non-empty message from a failed child agent, if any.
+    pub fn first_failure_message(&self) -> Option<String> {
+        self.agents.iter().find_map(|child| {
+            let failed = child
+                .status
+                .as_deref()
+                .map(|s| {
+                    matches!(
+                        s.to_ascii_lowercase().as_str(),
+                        "failed" | "error" | "errored"
+                    )
+                })
+                .unwrap_or(false);
+            if failed {
+                child.message.clone().or_else(|| {
+                    Some(format!(
+                        "Subagent {} failed",
+                        child.id.chars().take(12).collect::<String>()
+                    ))
+                })
+            } else {
+                None
+            }
+        })
+    }
+}
+
+fn non_empty_str<'a>(val: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
+    let obj = val.as_object()?;
+    for key in keys {
+        if let Some(s) = obj.get(*key).and_then(|v| v.as_str()) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+/// Extract structured subagent metadata from an ACP tool call, prioritizing
+/// Codex (`spawnAgent` / `wait` / `sendInput` / `closeAgent` / `resumeAgent`)
+/// and Antigravity (`invoke_subagent` / `send_message` / `manage_subagents` / `swarm`),
+/// plus Claude/Command Code `Task`/`Agent` subagent calls.
+pub fn extract_acp_subagent(
+    agent_kind: AcpAgentKind,
+    title: &str,
+    raw_input: Option<&serde_json::Value>,
+    raw_output: Option<&serde_json::Value>,
+    output: Option<&str>,
+) -> Option<AcpSubagentInfo> {
+    let title_trimmed = title.trim();
+    let title_low = title_trimmed.to_ascii_lowercase();
+    let norm_tool = title_low.strip_prefix("run ").unwrap_or(&title_low).trim();
+
+    // 1. Codex collab subagent calls (`spawnAgent`, `wait`, `sendInput`, `closeAgent`, `resumeAgent`)
+    let has_codex_collab_shape = raw_input.and_then(|v| v.as_object()).is_some_and(|obj| {
+        obj.contains_key("senderThreadId")
+            || obj.contains_key("receiverThreadIds")
+            || obj.contains_key("agentsStates")
+    });
+    let codex_action = match norm_tool {
+        "spawnagent" | "spawn_agent" => Some("spawn"),
+        "wait" | "waitagent" | "wait_agent"
+            if agent_kind == AcpAgentKind::Codex || has_codex_collab_shape =>
+        {
+            Some("wait")
+        }
+        "sendinput" | "send_input"
+            if agent_kind == AcpAgentKind::Codex || has_codex_collab_shape =>
+        {
+            Some("send")
+        }
+        "closeagent" | "close_agent" => Some("close"),
+        "resumeagent" | "resume_agent" => Some("resume"),
+        _ if has_codex_collab_shape => Some("spawn"),
+        _ => None,
+    };
+    if let Some(action) = codex_action {
+        let mut agents: Vec<AcpSubagentChild> = Vec::new();
+        if let Some(obj) = raw_input.and_then(|v| v.as_object()) {
+            let states = obj.get("agentsStates").and_then(|v| v.as_object());
+            if let Some(ids) = obj.get("receiverThreadIds").and_then(|v| v.as_array()) {
+                for id_val in ids {
+                    let Some(id) = id_val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    let state_obj = states.and_then(|m| m.get(id)).and_then(|v| v.as_object());
+                    let status = state_obj
+                        .and_then(|s| s.get("status"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let message = state_obj
+                        .and_then(|s| s.get("message"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    agents.push(AcpSubagentChild {
+                        id: id.to_owned(),
+                        status,
+                        message,
+                    });
+                }
+            }
+            if let Some(states) = states {
+                for (id, st_val) in states {
+                    if agents.iter().any(|a| a.id == *id) {
+                        continue;
+                    }
+                    let state_obj = st_val.as_object();
+                    let status = state_obj
+                        .and_then(|s| s.get("status"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let message = state_obj
+                        .and_then(|s| s.get("message"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    agents.push(AcpSubagentChild {
+                        id: id.clone(),
+                        status,
+                        message,
+                    });
+                }
+            }
+        }
+        let prompt = raw_input
+            .and_then(|v| non_empty_str(v, &["prompt", "message", "input"]))
+            .map(str::to_owned);
+        let model = raw_input
+            .and_then(|v| non_empty_str(v, &["model"]))
+            .map(str::to_owned);
+        let reasoning_effort = raw_input
+            .and_then(|v| non_empty_str(v, &["reasoningEffort", "reasoning_effort"]))
+            .map(str::to_owned);
+        let role = raw_input.and_then(|v| non_empty_str(v, &["nickname", "role", "agent_type"]));
+        let label = match (action, role) {
+            (_, Some(r)) => r.to_owned(),
+            ("spawn", None) => "Codex Subagent".to_owned(),
+            ("wait", None) if agents.len() > 1 => format!("Wait {} Subagents", agents.len()),
+            ("wait", None) => "Wait Subagent".to_owned(),
+            ("send", None) => "Send to Subagent".to_owned(),
+            ("close", None) => "Close Subagent".to_owned(),
+            ("resume", None) => "Resume Subagent".to_owned(),
+            _ => "Codex Subagent".to_owned(),
+        };
+        return Some(AcpSubagentInfo {
+            provider: "codex".to_owned(),
+            action: action.to_owned(),
+            label,
+            prompt,
+            model,
+            reasoning_effort,
+            agents,
+        });
+    }
+
+    // 2. Antigravity (`agy`) subagent & swarm tools
+    let is_agy_subagent = matches!(
+        norm_tool,
+        "invoke_subagent" | "send_message" | "manage_subagents" | "define_subagent" | "swarm"
+    );
+    if is_agy_subagent {
+        let action = match norm_tool {
+            "invoke_subagent" => "spawn",
+            "send_message" => "send",
+            "manage_subagents" => "manage",
+            "define_subagent" => "define",
+            "swarm" => "swarm",
+            _ => "spawn",
+        };
+        let mut agents: Vec<AcpSubagentChild> = Vec::new();
+        if let Some(conv_id) =
+            raw_output.and_then(|v| non_empty_str(v, &["conversationId", "conversation_id", "id"]))
+        {
+            agents.push(AcpSubagentChild {
+                id: conv_id.to_owned(),
+                status: None,
+                message: None,
+            });
+        }
+        if let Some(recipient) =
+            raw_input.and_then(|v| non_empty_str(v, &["Recipient", "recipient"]))
+            && !agents.iter().any(|a| a.id == recipient)
+        {
+            agents.push(AcpSubagentChild {
+                id: recipient.to_owned(),
+                status: None,
+                message: None,
+            });
+        }
+        if let Some(ids) = raw_input
+            .and_then(|v| v.as_object())
+            .and_then(|o| {
+                o.get("ConversationIds")
+                    .or_else(|| o.get("conversation_ids"))
+            })
+            .and_then(|v| v.as_array())
+        {
+            for id in ids
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !agents.iter().any(|a| a.id == id) {
+                    agents.push(AcpSubagentChild {
+                        id: id.to_owned(),
+                        status: None,
+                        message: None,
+                    });
+                }
+            }
+        }
+        let role = raw_input.and_then(|v| non_empty_str(v, &["Role", "role", "Name", "name"]));
+        let type_name = raw_input.and_then(|v| non_empty_str(v, &["TypeName", "type_name"]));
+        let swarm_act = raw_input.and_then(|v| non_empty_str(v, &["action", "Action"]));
+        let label = match norm_tool {
+            "invoke_subagent" => match (role, type_name) {
+                (Some(r), Some(t)) => format!("{r} ({t})"),
+                (Some(r), None) => r.to_owned(),
+                (None, Some(t)) => format!("Subagent ({t})"),
+                (None, None) => "AGY Subagent".to_owned(),
+            },
+            "send_message" => "Message Subagent".to_owned(),
+            "manage_subagents" => match swarm_act {
+                Some(a) => format!("Manage Subagents ({a})"),
+                None => "Manage Subagents".to_owned(),
+            },
+            "define_subagent" => match role {
+                Some(n) => format!("Define Subagent ({n})"),
+                None => "Define Subagent".to_owned(),
+            },
+            "swarm" => match (swarm_act, role) {
+                (Some(a), Some(n)) => format!("Swarm {a}: {n}"),
+                (Some(a), None) => format!("Swarm {a}"),
+                _ => "Swarm".to_owned(),
+            },
+            _ => "AGY Subagent".to_owned(),
+        };
+        let prompt = raw_input
+            .and_then(|v| {
+                non_empty_str(
+                    v,
+                    &[
+                        "Prompt",
+                        "prompt",
+                        "Message",
+                        "message",
+                        "brief",
+                        "Description",
+                    ],
+                )
+            })
+            .map(str::to_owned);
+        let model = raw_input
+            .and_then(|v| non_empty_str(v, &["Model", "model"]))
+            .filter(|m| !m.eq_ignore_ascii_case("inherit"))
+            .map(str::to_owned);
+        // If AGY returned a conversationId inside plain-text output, attach it too.
+        if agents.is_empty()
+            && let Some(out) = output
+            && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(out.trim())
+            && let Some(conv_id) = non_empty_str(&parsed, &["conversationId", "conversation_id"])
+        {
+            agents.push(AcpSubagentChild {
+                id: conv_id.to_owned(),
+                status: None,
+                message: None,
+            });
+        }
+        return Some(AcpSubagentInfo {
+            provider: "agy".to_owned(),
+            action: action.to_owned(),
+            label,
+            prompt,
+            model,
+            reasoning_effort: None,
+            agents,
+        });
+    }
+
+    // 3. Claude / Command Code `Agent` / `Task` subagent calls
+    let has_subagent_type = raw_input
+        .and_then(|v| non_empty_str(v, &["subagent_type", "subagentType"]))
+        .is_some();
+    if has_subagent_type
+        || (matches!(norm_tool, "agent" | "task")
+            && raw_input
+                .and_then(|v| non_empty_str(v, &["prompt"]))
+                .is_some())
+    {
+        let desc = raw_input.and_then(|v| non_empty_str(v, &["description"]));
+        let sub_type = raw_input.and_then(|v| non_empty_str(v, &["subagent_type", "subagentType"]));
+        let label = match (desc, sub_type) {
+            (Some(d), Some(t)) => format!("{d} ({t})"),
+            (Some(d), None) => d.to_owned(),
+            (None, Some(t)) => format!("Subagent ({t})"),
+            (None, None) => "Subagent".to_owned(),
+        };
+        let prompt = raw_input
+            .and_then(|v| non_empty_str(v, &["prompt"]))
+            .map(str::to_owned);
+        let model = raw_input
+            .and_then(|v| non_empty_str(v, &["model"]))
+            .map(str::to_owned);
+        let provider = match agent_kind {
+            AcpAgentKind::Claude => "claude",
+            AcpAgentKind::CommandCode => "command-code",
+            _ => "acp",
+        };
+        return Some(AcpSubagentInfo {
+            provider: provider.to_owned(),
+            action: "spawn".to_owned(),
+            label,
+            prompt,
+            model,
+            reasoning_effort: None,
+            agents: Vec::new(),
+        });
+    }
+
+    None
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -133,6 +1447,8 @@ pub struct AcpToolEvent {
     pub paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_input: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_output: Option<serde_json::Value>,
     pub is_update: bool,
 }
 
@@ -275,7 +1591,13 @@ impl AcpSessionHandle {
         let profile = spec.profile.clone();
         let profile_arc: Arc<str> = Arc::from(profile.as_str());
         let workspace = spec.workspace.clone();
-        let acp_mcp_servers = build_acp_mcp_servers(&spec.mcp_servers);
+        let acp_mcp_servers = if spec.inject_mcp
+            && AcpAgentKind::detect(None, Some(&profile)).supports_mcp_servers()
+        {
+            build_acp_mcp_servers(&spec.mcp_servers)
+        } else {
+            Vec::new()
+        };
 
         tracing::info!(
             profile = %profile,
@@ -1235,6 +2557,7 @@ fn convert_config_options(options: Option<Vec<SessionConfigOption>>) -> Vec<AcpC
                         choices.push(AcpConfigChoice {
                             value: (*item.value.0).to_owned(),
                             name: item.name,
+                            description: item.description,
                         });
                     }
                 }
@@ -1244,6 +2567,7 @@ fn convert_config_options(options: Option<Vec<SessionConfigOption>>) -> Vec<AcpC
                             choices.push(AcpConfigChoice {
                                 value: (*item.value.0).to_owned(),
                                 name: format!("{} / {}", group.name, item.name),
+                                description: item.description,
                             });
                         }
                     }
@@ -1253,6 +2577,7 @@ fn convert_config_options(options: Option<Vec<SessionConfigOption>>) -> Vec<AcpC
             out.push(AcpConfigOption {
                 id: (*opt.id.0).to_owned(),
                 name: opt.name,
+                description: opt.description,
                 category,
                 current_value: (*select.current_value.0).to_owned(),
                 options: choices,
@@ -1333,11 +2658,13 @@ fn merge_legacy_mode(
         .map(|mode| AcpConfigChoice {
             value: (*mode.id.0).to_owned(),
             name: mode.name,
+            description: mode.description,
         })
         .collect();
     options.push(AcpConfigOption {
         id: LEGACY_MODE_CONFIG_ID.to_owned(),
         name: "Mode".to_owned(),
+        description: None,
         category: Some("mode".to_owned()),
         current_value: (*modes.current_mode_id.0).to_owned(),
         options: choices,
@@ -1392,9 +2719,12 @@ fn merge_tool_cache(cache: &mut HashMap<String, AcpToolEvent>, tool: &AcpToolEve
     if tool.raw_input.is_some() {
         entry.raw_input = tool.raw_input.clone();
     }
+    if tool.raw_output.is_some() {
+        entry.raw_output = tool.raw_output.clone();
+    }
 }
 
-fn format_raw_input_preview(val: &serde_json::Value) -> Option<String> {
+pub(crate) fn format_raw_input_preview(val: &serde_json::Value) -> Option<String> {
     match val {
         serde_json::Value::Null => None,
         serde_json::Value::String(s) if s.trim().is_empty() => None,
@@ -1507,6 +2837,7 @@ fn translate_update(update: SessionUpdate) -> Option<AcpEvent> {
                 diff,
                 paths,
                 raw_input: call.raw_input,
+                raw_output: call.raw_output,
                 is_update: false,
             }))
         }
@@ -1533,6 +2864,7 @@ fn translate_update(update: SessionUpdate) -> Option<AcpEvent> {
                 diff,
                 paths,
                 raw_input: upd.fields.raw_input,
+                raw_output: upd.fields.raw_output,
                 is_update: true,
             }))
         }
@@ -1758,5 +3090,339 @@ mod tests {
         )
         .await;
         assert!(no_load_err.is_err());
+    }
+
+    #[test]
+    fn per_agent_security_adapters_match_each_agent() {
+        let mk_opt =
+            |id: &str, category: Option<&str>, current: &str, values: &[&str]| AcpConfigOption {
+                id: id.into(),
+                name: id.into(),
+                description: None,
+                category: category.map(str::to_owned),
+                current_value: current.into(),
+                options: values
+                    .iter()
+                    .map(|v| AcpConfigChoice {
+                        value: (*v).into(),
+                        name: (*v).into(),
+                        description: None,
+                    })
+                    .collect(),
+            };
+        let default_perms = crate::config::Permissions::parse("default").unwrap();
+        let full_perms = crate::config::Permissions::parse("full-access").unwrap();
+
+        // Codex exposes native read-only / workspace-write / agent / agent-full-access without duplicate permissions dropdown.
+        let codex = AcpAgentKind::detect(Some("@agentclientprotocol/codex-acp"), Some("codex"));
+        assert_eq!(codex, AcpAgentKind::Codex);
+        let mut codex_opts = vec![mk_opt(
+            "mode",
+            Some("mode"),
+            "workspace-write",
+            &["read-only", "workspace-write", "agent", "agent-full-access"],
+        )];
+        codex.augment_config_options(&mut codex_opts, &default_perms);
+        assert_eq!(codex_opts.len(), 1);
+        assert_eq!(
+            codex.map_praxis_preset("full-access", &codex_opts),
+            Some(("mode".into(), "agent-full-access".into()))
+        );
+        assert_eq!(
+            codex.map_praxis_preset("auto", &codex_opts),
+            Some(("mode".into(), "agent".into()))
+        );
+        assert_eq!(
+            codex.sync_praxis_preset_from_option("mode", Some("mode"), "agent-full-access"),
+            Some("full-access")
+        );
+        let auto_perms = crate::config::Permissions::parse("auto").unwrap();
+        let codex_auto_review = vec![mk_opt(
+            "mode",
+            Some("mode"),
+            "agent",
+            &["read-only", "workspace-write", "agent", "agent-full-access"],
+        )];
+        assert!(!codex.should_auto_approve(&codex_auto_review, &auto_perms));
+        assert!(codex.should_auto_approve(&codex_auto_review, &full_perms));
+
+        // GitHub Copilot exposes native `allow_all` (Manual / Assisted / Allow All).
+        let copilot = AcpAgentKind::detect(Some("Copilot"), Some("copilot"));
+        assert_eq!(copilot, AcpAgentKind::Copilot);
+        let mut copilot_opts = vec![
+            mk_opt(
+                "mode",
+                Some("mode"),
+                "https://agentclientprotocol.com/protocol/session-modes#agent",
+                &[
+                    "https://agentclientprotocol.com/protocol/session-modes#agent",
+                    "https://agentclientprotocol.com/protocol/session-modes#plan",
+                    "https://agentclientprotocol.com/protocol/session-modes#autopilot",
+                ],
+            ),
+            mk_opt(
+                "allow_all",
+                Some("permissions"),
+                "off",
+                &["off", "auto", "on"],
+            ),
+        ];
+        copilot.augment_config_options(&mut copilot_opts, &default_perms);
+        assert_eq!(copilot_opts.len(), 2);
+        assert_eq!(
+            copilot.map_praxis_preset("full-access", &copilot_opts),
+            Some(("allow_all".into(), "on".into()))
+        );
+        assert_eq!(
+            copilot.map_praxis_preset("auto", &copilot_opts),
+            Some(("allow_all".into(), "auto".into()))
+        );
+        assert_eq!(
+            copilot.sync_praxis_preset_from_option("allow_all", Some("permissions"), "on"),
+            Some("full-access")
+        );
+
+        // Gemini CLI maps full-access -> yolo and auto -> auto_edit.
+        let gemini = AcpAgentKind::detect(Some("Gemini CLI"), Some("gemini"));
+        assert_eq!(gemini, AcpAgentKind::Gemini);
+        let gemini_opts = vec![mk_opt(
+            "mode",
+            Some("mode"),
+            "default",
+            &["default", "auto_edit", "yolo", "plan"],
+        )];
+        assert_eq!(
+            gemini.map_praxis_preset("full-access", &gemini_opts),
+            Some(("mode".into(), "yolo".into()))
+        );
+        assert_eq!(
+            gemini.map_praxis_preset("auto", &gemini_opts),
+            Some(("mode".into(), "auto_edit".into()))
+        );
+
+        // Goose maps full-access -> auto and auto -> smart_approve.
+        let goose = AcpAgentKind::detect(Some("goose"), Some("goose"));
+        assert_eq!(goose, AcpAgentKind::Goose);
+        let goose_opts = vec![mk_opt(
+            "mode",
+            Some("mode"),
+            "approve",
+            &["approve", "smart_approve", "auto"],
+        )];
+        assert_eq!(
+            goose.map_praxis_preset("full-access", &goose_opts),
+            Some(("mode".into(), "auto".into()))
+        );
+        assert_eq!(
+            goose.map_praxis_preset("auto", &goose_opts),
+            Some(("mode".into(), "smart_approve".into()))
+        );
+
+        // Command Code maps full-access -> bypass and keeps its 5 native modes untouched.
+        let cc = AcpAgentKind::detect(Some("Command Code"), Some("command-code"));
+        assert_eq!(cc, AcpAgentKind::CommandCode);
+        let mut cc_opts = vec![mk_opt(
+            LEGACY_MODE_CONFIG_ID,
+            Some("mode"),
+            "default",
+            &["default", "auto-accept", "plan", "dont-ask", "bypass"],
+        )];
+        cc.augment_config_options(&mut cc_opts, &default_perms);
+        assert_eq!(cc_opts.len(), 1);
+        assert_eq!(
+            cc.map_praxis_preset("full-access", &cc_opts),
+            Some((LEGACY_MODE_CONFIG_ID.into(), "bypass".into()))
+        );
+
+        // AGY appends Full access to its native [default, accept-edits, auto, plan] mode option.
+        let agy = AcpAgentKind::detect(Some("Antigravity"), Some("agy"));
+        assert_eq!(agy, AcpAgentKind::Agy);
+        let mut agy_opts = vec![mk_opt(
+            "mode",
+            Some("mode"),
+            "auto",
+            &["default", "accept-edits", "auto", "plan"],
+        )];
+        agy.augment_config_options(&mut agy_opts, &full_perms);
+        assert_eq!(agy_opts.len(), 1);
+        assert!(
+            agy_opts[0]
+                .options
+                .iter()
+                .any(|c| c.value == AGY_FULL_ACCESS_MODE_VALUE)
+        );
+        assert_eq!(agy_opts[0].current_value, AGY_FULL_ACCESS_MODE_VALUE);
+
+        // OpenCode only advertises build/plan so it receives the adapted Permission option using OpenCode's own names.
+        let oc = AcpAgentKind::detect(Some("OpenCode"), Some("opencode"));
+        assert_eq!(oc, AcpAgentKind::OpenCode);
+        let mut oc_opts = vec![mk_opt("mode", Some("mode"), "build", &["build", "plan"])];
+        oc.augment_config_options(&mut oc_opts, &full_perms);
+        assert_eq!(oc_opts.len(), 2);
+        assert_eq!(oc_opts[1].id, PRAXIS_PERMISSIONS_CONFIG_ID);
+        assert_eq!(oc_opts[1].current_value, "allow");
+
+        // Copilot companion updates keep `mode` and `allow_all` synchronized.
+        let copilot_plan_sync = copilot.companion_updates_on_option_change(
+            "mode",
+            Some("mode"),
+            "https://agentclientprotocol.com/protocol/session-modes#plan",
+            &[
+                copilot_opts[0].clone(),
+                mk_opt(
+                    "allow_all",
+                    Some("permissions"),
+                    "on",
+                    &["off", "auto", "on"],
+                ),
+            ],
+        );
+        assert_eq!(copilot_plan_sync, vec![("allow_all".into(), "off".into())]);
+
+        // Factory Droid disables ACP mcpServers injection and exposes Droid's Autonomy levels.
+        let droid = AcpAgentKind::detect(Some("Factory Droid"), Some("factory-droid"));
+        assert_eq!(droid, AcpAgentKind::FactoryDroid);
+        assert!(!droid.supports_mcp_servers());
+        let mut droid_opts = Vec::new();
+        droid.augment_config_options(&mut droid_opts, &full_perms);
+        assert_eq!(droid_opts.len(), 1);
+        assert_eq!(droid_opts[0].name, "Autonomy");
+        assert_eq!(droid_opts[0].current_value, "skip-permissions-unsafe");
+
+        // Kiro uses Kiro's native Tool Trust vocabulary.
+        let kiro = AcpAgentKind::detect(Some("Kiro CLI"), Some("kiro"));
+        assert_eq!(kiro, AcpAgentKind::Kiro);
+        let mut kiro_opts = Vec::new();
+        kiro.augment_config_options(&mut kiro_opts, &full_perms);
+        assert_eq!(kiro_opts[0].name, "Tool Trust");
+        assert_eq!(kiro_opts[0].current_value, "trust-all");
+
+        // Chooser detection skips auto-approve when multiple allow_once choices exist.
+        let normal_perm = vec![
+            AcpPermissionOption {
+                id: "once".into(),
+                name: "Allow once".into(),
+                kind: "allow_once".into(),
+                allows: true,
+            },
+            AcpPermissionOption {
+                id: "always".into(),
+                name: "Allow always".into(),
+                kind: "allow_always".into(),
+                allows: true,
+            },
+            AcpPermissionOption {
+                id: "deny".into(),
+                name: "Reject".into(),
+                kind: "reject_once".into(),
+                allows: false,
+            },
+        ];
+        assert!(!is_chooser_permission_request(&normal_perm));
+        let chooser_perm = vec![
+            AcpPermissionOption {
+                id: "impl_auto".into(),
+                name: "Implement with Auto".into(),
+                kind: "allow_once".into(),
+                allows: true,
+            },
+            AcpPermissionOption {
+                id: "impl_bypass".into(),
+                name: "Implement with Bypass".into(),
+                kind: "allow_once".into(),
+                allows: true,
+            },
+        ];
+        assert!(is_chooser_permission_request(&chooser_perm));
+    }
+
+    #[test]
+    fn extracts_codex_and_agy_subagent_metadata_from_tool_calls() {
+        let codex_spawn = serde_json::json!({
+            "prompt": "Read Cargo.toml version",
+            "senderThreadId": "01a29c7f-67d8",
+            "receiverThreadIds": ["01a29c7f-aa87"],
+            "agentsStates": {
+                "01a29c7f-aa87": {"status": "pendingInit", "message": null}
+            },
+            "model": "gpt-6.3-astra",
+            "reasoningEffort": "low",
+            "status": "completed"
+        });
+        let spawned = extract_acp_subagent(
+            AcpAgentKind::Codex,
+            "spawnAgent",
+            Some(&codex_spawn),
+            None,
+            None,
+        )
+        .expect("codex spawnAgent");
+        assert_eq!(spawned.provider, "codex");
+        assert_eq!(spawned.action, "spawn");
+        assert_eq!(spawned.model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(spawned.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(spawned.prompt.as_deref(), Some("Read Cargo.toml version"));
+        assert_eq!(spawned.agents.len(), 1);
+        assert_eq!(spawned.agents[0].id, "01a29c7f-aa87");
+        assert_eq!(spawned.agents[0].status.as_deref(), Some("pendingInit"));
+        assert!(!spawned.any_child_failed());
+
+        let codex_wait = serde_json::json!({
+            "prompt": null,
+            "senderThreadId": "01a29c7f-67d8",
+            "receiverThreadIds": ["01a29c7f-aa87"],
+            "agentsStates": {
+                "01a29c7f-aa87": {"status": "completed", "message": "0.6.1"}
+            },
+            "status": "completed"
+        });
+        let waited =
+            extract_acp_subagent(AcpAgentKind::Codex, "wait", Some(&codex_wait), None, None)
+                .expect("codex wait");
+        assert_eq!(waited.action, "wait");
+        assert_eq!(waited.agents[0].message.as_deref(), Some("0.6.1"));
+        assert_eq!(
+            waited.format_output().as_deref(),
+            Some("[01a29c7f-aa8] completed: 0.6.1")
+        );
+
+        let codex_failed = serde_json::json!({
+            "receiverThreadIds": ["child-1"],
+            "agentsStates": {
+                "child-1": {"status": "failed", "message": "timeout"}
+            }
+        });
+        let failed =
+            extract_acp_subagent(AcpAgentKind::Codex, "wait", Some(&codex_failed), None, None)
+                .expect("codex failed wait");
+        assert!(failed.any_child_failed());
+        assert_eq!(failed.first_failure_message().as_deref(), Some("timeout"));
+
+        let agy_invoke = serde_json::json!({
+            "TypeName": "research",
+            "Role": "Cargo Version Checker",
+            "Prompt": "Read Cargo.toml and return the version.",
+            "Model": "flash"
+        });
+        let agy_out = serde_json::json!({"conversationId": "conv-999"});
+        let agy = extract_acp_subagent(
+            AcpAgentKind::Agy,
+            "Run invoke_subagent",
+            Some(&agy_invoke),
+            Some(&agy_out),
+            None,
+        )
+        .expect("agy invoke_subagent");
+        assert_eq!(agy.provider, "agy");
+        assert_eq!(agy.action, "spawn");
+        assert_eq!(agy.label, "Cargo Version Checker (research)");
+        assert_eq!(agy.model.as_deref(), Some("flash"));
+        assert_eq!(agy.agents.len(), 1);
+        assert_eq!(agy.agents[0].id, "conv-999");
+
+        // Regular non-subagent tool calls return None.
+        assert!(
+            extract_acp_subagent(AcpAgentKind::Codex, "Run command", None, None, None).is_none()
+        );
     }
 }

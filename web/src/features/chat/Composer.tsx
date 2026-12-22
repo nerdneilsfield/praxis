@@ -19,6 +19,7 @@ import {
   Play,
   Search,
   Send,
+  Shield,
   Square,
   Trash2,
   Upload,
@@ -187,6 +188,7 @@ export const Composer: React.FC<ComposerProps> = ({
   const modelSearchRef = useRef<HTMLInputElement | null>(null);
   const effortMenuRef = useRef<HTMLDivElement | null>(null);
   const modeMenuRef = useRef<HTMLDivElement | null>(null);
+  const extraMenuRef = useRef<HTMLDivElement | null>(null);
   const dragDepthRef = useRef(0);
   const [submitting, setSubmitting] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
@@ -207,6 +209,8 @@ export const Composer: React.FC<ComposerProps> = ({
   const [effortBusy, setEffortBusy] = useState(false);
   const [modeMenuOpen, setModeMenuOpen] = useState(false);
   const [modeBusy, setModeBusy] = useState(false);
+  const [openExtraOptId, setOpenExtraOptId] = useState<string | null>(null);
+  const [extraOptBusyId, setExtraOptBusyId] = useState<string | null>(null);
   const [expandedEditorOpen, setExpandedEditorOpen] = useState(false);
 
   const { data: modelsData } = useQuery({
@@ -228,6 +232,21 @@ export const Composer: React.FC<ComposerProps> = ({
   const acpModelOpt = acpConfig?.modelOpt ?? null;
   const acpEffortOpt = acpConfig?.effortOpt ?? null;
   const acpModeOpt = acpConfig?.modeOpt ?? null;
+  const acpExtraOpts = acpConfig?.extraOpts ?? [];
+
+  const selectAcpExtraOpt = async (opt: AcpConfigOption, choice: AcpConfigChoice) => {
+    setExtraOptBusyId(opt.id);
+    setOpenExtraOptId(null);
+    try {
+      await applyAcpConfigOption(sessionId, opt.id, choice.value);
+      onRefreshSession();
+      pushToast("ok", `${opt.name || opt.id} 已切换为 ${choice.name}`);
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setExtraOptBusyId(null);
+    }
+  };
 
   const acpModelMatches = useMemo(() => {
     if (!acpModelOpt) return { items: [] as AcpConfigChoice[], total: 0 };
@@ -289,6 +308,7 @@ export const Composer: React.FC<ComposerProps> = ({
     setModelSearch("");
     setEffortMenuOpen(false);
     setModeMenuOpen(false);
+    setOpenExtraOptId(null);
     setExpandedEditorOpen(false);
     clearCancelArm();
   }, [sessionId, clearCancelArm]);
@@ -319,9 +339,9 @@ export const Composer: React.FC<ComposerProps> = ({
   const isCoarse =
     typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches;
 
-  // Close inline Model / Effort / Mode popovers on outside click or Escape.
+  // Close inline Model / Effort / Mode / Extra ACP popovers on outside click or Escape.
   useEffect(() => {
-    if (!modelMenuOpen && !effortMenuOpen && !modeMenuOpen) return;
+    if (!modelMenuOpen && !effortMenuOpen && !modeMenuOpen && !openExtraOptId) return;
     if (modelMenuOpen && !isCoarse) {
       requestAnimationFrame(() => modelSearchRef.current?.focus());
     }
@@ -336,6 +356,9 @@ export const Composer: React.FC<ComposerProps> = ({
       if (modeMenuOpen && modeMenuRef.current && !modeMenuRef.current.contains(target)) {
         setModeMenuOpen(false);
       }
+      if (openExtraOptId && extraMenuRef.current && !extraMenuRef.current.contains(target)) {
+        setOpenExtraOptId(null);
+      }
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -344,6 +367,7 @@ export const Composer: React.FC<ComposerProps> = ({
         setModelMenuOpen(false);
         setEffortMenuOpen(false);
         setModeMenuOpen(false);
+        setOpenExtraOptId(null);
       }
     };
     document.addEventListener("pointerdown", onPointerDown);
@@ -352,7 +376,7 @@ export const Composer: React.FC<ComposerProps> = ({
       document.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [modelMenuOpen, effortMenuOpen, modeMenuOpen, isCoarse]);
+  }, [modelMenuOpen, effortMenuOpen, modeMenuOpen, openExtraOptId, isCoarse]);
 
   useEffect(() => {
     if (!live.busy) clearCancelArm();
@@ -1469,6 +1493,7 @@ export const Composer: React.FC<ComposerProps> = ({
                     onClick={() => {
                       setEffortMenuOpen(false);
                       setModeMenuOpen(false);
+                      setOpenExtraOptId(null);
                       setModelMenuOpen((v) => !v);
                     }}
                     className="inline-flex h-8 max-w-[128px] shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-6 sm:max-w-[180px]"
@@ -1659,6 +1684,7 @@ export const Composer: React.FC<ComposerProps> = ({
                     onClick={() => {
                       setModelMenuOpen(false);
                       setModeMenuOpen(false);
+                      setOpenExtraOptId(null);
                       setEffortMenuOpen((v) => !v);
                     }}
                     className="inline-flex h-8 max-w-[110px] shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-6 sm:max-w-none"
@@ -1792,35 +1818,75 @@ export const Composer: React.FC<ComposerProps> = ({
                   </button>
                 ) : (
                   <div ref={modeMenuRef} className="relative inline-flex shrink-0 items-center">
+                    {(() => {
+                      const curLow = acpModeOpt.current_value.toLowerCase();
+                      const isPlanMode = curLow === "plan" || curLow.endsWith("#plan");
+                      const isFullMode = [
+                        "agent-full-access",
+                        "bypass",
+                        "bypasspermissions",
+                        "yolo",
+                        "full-access",
+                        "__praxis_full_access__",
+                        "skip-permissions-unsafe",
+                        "dont-ask",
+                        "dontask",
+                      ].includes(curLow) || curLow.endsWith("#autopilot");
+                      const isSecurityMode = acpModeOpt.options.some((c) =>
+                        [
+                          "read-only",
+                          "workspace-write",
+                          "agent-full-access",
+                          "bypass",
+                          "bypasspermissions",
+                          "yolo",
+                          "accept-edits",
+                          "acceptedits",
+                          "auto-accept",
+                          "auto_edit",
+                          "__praxis_full_access__",
+                        ].includes(c.value.toLowerCase()),
+                      );
+                      return (
                     <button
                       type="button"
                       disabled={modeBusy}
                       onClick={() => {
                         setModelMenuOpen(false);
                         setEffortMenuOpen(false);
+                        setOpenExtraOptId(null);
                         setModeMenuOpen((v) => !v);
                       }}
                       className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-6"
                       style={{
                         borderColor:
-                          modeMenuOpen || acpModeOpt.current_value === "plan"
+                          modeMenuOpen || isPlanMode
                             ? "var(--signal)"
-                            : "var(--border-subtle)",
+                            : isFullMode
+                              ? "var(--accent-border)"
+                              : "var(--border-subtle)",
                         background:
-                          modeMenuOpen || acpModeOpt.current_value === "plan"
+                          modeMenuOpen || isPlanMode
                             ? "var(--signal-soft)"
-                            : "var(--bg-elevated)",
+                            : isFullMode
+                              ? "var(--accent-soft)"
+                              : "var(--bg-elevated)",
                         color:
-                          modeMenuOpen || acpModeOpt.current_value === "plan"
+                          modeMenuOpen || isPlanMode
                             ? "var(--signal)"
-                            : "var(--text-secondary)",
+                            : isFullMode
+                              ? "var(--accent)"
+                              : "var(--text-secondary)",
                       }}
                       title={`${acpModeOpt.name || "工作模式"}: ${findAcpChoiceName(acpModeOpt)}（点击切换）`}
                       aria-expanded={modeMenuOpen}
                     >
+                      {isSecurityMode && <Shield size={11} className="shrink-0" />}
                       <span>{findAcpChoiceName(acpModeOpt)}</span>
                       <ChevronDown size={11} className="shrink-0 opacity-70" />
                     </button>
+                      );
+                    })()}
 
                     {modeMenuOpen && (
                       <div
@@ -1872,6 +1938,154 @@ export const Composer: React.FC<ComposerProps> = ({
                   </div>
                 )
               )}
+
+              {/* Inline Extra ACP Options (e.g. Codex collaboration_mode/speed, OpenCode/Praxis permissions) */}
+              {isAcp &&
+                acpExtraOpts
+                  .filter((opt) => opt.options.length > 0)
+                  .map((opt) => {
+                    const isOpen = openExtraOptId === opt.id;
+                    const isBusy = extraOptBusyId === opt.id;
+                    const isPerm =
+                      opt.category === "permissions" ||
+                      opt.id === "permissions" ||
+                      opt.id === "allow_all" ||
+                      opt.id === "approval_mode" ||
+                      opt.id === "autonomy" ||
+                      opt.id === "__praxis_permissions__";
+                    const curLow = opt.current_value.toLowerCase();
+                    const isHighlighted =
+                      isOpen ||
+                      (isPerm &&
+                        [
+                          "auto",
+                          "auto-high",
+                          "full-access",
+                          "allow",
+                          "yolo",
+                          "on",
+                          "trust-all",
+                          "skip-permissions-unsafe",
+                        ].includes(curLow)) ||
+                      curLow === "plan" ||
+                      curLow === "fast";
+                    const curName = findAcpChoiceName(opt);
+
+                    if (opt.options.length === 2) {
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => {
+                            const nextChoice =
+                              opt.options.find((o) => o.value !== opt.current_value) ??
+                              opt.options[0];
+                            if (nextChoice) void selectAcpExtraOpt(opt, nextChoice);
+                          }}
+                          className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-6"
+                          style={{
+                            borderColor: isHighlighted
+                              ? "var(--signal)"
+                              : "var(--border-subtle)",
+                            background: isHighlighted
+                              ? "var(--signal-soft)"
+                              : "var(--bg-elevated)",
+                            color: isHighlighted ? "var(--signal)" : "var(--text-secondary)",
+                          }}
+                          title={`${opt.name || opt.id}: ${curName}（点击切换）`}
+                        >
+                          {isPerm && <Shield size={11} className="shrink-0" />}
+                          <span className="truncate">{curName}</span>
+                        </button>
+                      );
+                    }
+
+                    return (
+                      <div
+                        key={opt.id}
+                        ref={isOpen ? extraMenuRef : undefined}
+                        className="relative inline-flex shrink-0 items-center"
+                      >
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => {
+                            setModelMenuOpen(false);
+                            setEffortMenuOpen(false);
+                            setModeMenuOpen(false);
+                            setOpenExtraOptId(isOpen ? null : opt.id);
+                          }}
+                          className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 sm:h-6"
+                          style={{
+                            borderColor: isHighlighted
+                              ? "var(--accent-border)"
+                              : "var(--border-subtle)",
+                            background: isHighlighted
+                              ? "var(--accent-soft)"
+                              : "var(--bg-elevated)",
+                            color: isHighlighted ? "var(--accent)" : "var(--text-secondary)",
+                          }}
+                          title={`${opt.name || opt.id}: ${curName}（点击切换）`}
+                          aria-expanded={isOpen}
+                        >
+                          {isPerm && <Shield size={11} className="shrink-0" />}
+                          <span className="truncate">{curName}</span>
+                          <ChevronDown size={11} className="shrink-0 opacity-70" />
+                        </button>
+
+                        {isOpen && (
+                          <div
+                            className="praxis-animate-in fixed inset-x-3 bottom-20 z-40 mb-2 max-h-[45dvh] w-auto overflow-y-auto overscroll-contain rounded-xl border p-1 text-xs sm:absolute sm:inset-x-auto sm:bottom-full sm:left-0 sm:w-56"
+                            style={{
+                              background: "var(--bg-surface)",
+                              borderColor: "var(--border-default)",
+                              boxShadow: "var(--shadow-popover)",
+                            }}
+                          >
+                            <div
+                              className="px-2 py-1 text-[10px] font-medium"
+                              style={{ color: "var(--text-muted)" }}
+                            >
+                              {opt.name || opt.id}
+                            </div>
+                            {opt.options.map((choice) => {
+                              const active = choice.value === opt.current_value;
+                              return (
+                                <button
+                                  key={choice.value}
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void selectAcpExtraOpt(opt, choice)}
+                                  className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                                  style={{
+                                    background: active ? "var(--accent-soft)" : "transparent",
+                                    color: active ? "var(--accent)" : "var(--text-primary)",
+                                  }}
+                                  title={choice.description || choice.value}
+                                >
+                                  <div className="min-w-0 flex-1">
+                                    <div className="truncate text-[11px] font-medium">
+                                      {choice.name}
+                                    </div>
+                                    {choice.description && (
+                                      <div
+                                        className="truncate text-[10px]"
+                                        style={{ color: "var(--text-muted)" }}
+                                      >
+                                        {choice.description}
+                                      </div>
+                                    )}
+                                  </div>
+                                  {active && <Check size={11} className="shrink-0" />}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
 
               {!isAcp && (
                 <button

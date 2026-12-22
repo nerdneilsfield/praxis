@@ -4,7 +4,7 @@
 
 use crate::{
     ControlOp, Result, TurnOp,
-    config::{Options, REASONING_EFFORTS},
+    config::{Options, Permissions, REASONING_EFFORTS},
     mode::Mode,
     rpc::{
         client::{RpcClient, RpcClientError, RpcTarget, rpc_error, warn_remote_mismatch},
@@ -384,6 +384,15 @@ async fn config_options(
         .chain(REASONING_EFFORTS)
         .map(|e| (*e).to_owned())
         .collect();
+    let permissions_preset = serde_json::from_value::<Permissions>(show["permissions"].clone())
+        .ok()
+        .and_then(|p| p.preset())
+        .unwrap_or("default")
+        .to_owned();
+    let permission_values: Vec<String> = Permissions::PRESETS
+        .iter()
+        .map(|(name, _)| (*name).to_owned())
+        .collect();
     Ok(vec![
         SessionConfigOption::select("model", "Model", model, pick(keys))
             .category(SessionConfigOptionCategory::Model),
@@ -401,6 +410,12 @@ async fn config_options(
         .category(SessionConfigOptionCategory::Mode),
         SessionConfigOption::select("effort", "Effort", effort, pick(efforts))
             .category(SessionConfigOptionCategory::ThoughtLevel),
+        SessionConfigOption::select(
+            "permissions",
+            "Permissions",
+            permissions_preset,
+            pick(permission_values),
+        ),
     ])
 }
 
@@ -422,6 +437,9 @@ async fn set_config_option(
                 .map_err(|e| agent_client_protocol::Error::invalid_params().data(e.to_string()))?,
         ),
         "effort" => ControlOp::SetEffort(value),
+        "permissions" => Permissions::parse(&value)
+            .map_err(|e| agent_client_protocol::Error::invalid_params().data(e.to_string()))?
+            .into(),
         other => {
             return Err(agent_client_protocol::Error::invalid_params()
                 .data(format!("unknown config option {other}")));
@@ -705,8 +723,9 @@ async fn follow_turn(
                     "turn_cancelled" => return Ok(StopReason::Cancelled),
                     "turn_failed" if reason == "output_limit" => return Ok(StopReason::MaxTokens),
                     "turn_failed" => return Err(internal(reason)),
-                    // A plan approved by the user switches the session to build.
-                    "mode_changed" => {
+                    // A plan approved by the user switches the session to build; permission edits
+                    // update the permissions picker.
+                    "mode_changed" | "sandbox_changed" => {
                         let workspace = live(state, id)?.workspace.clone();
                         let options = config_options(state, client, &id.0, &workspace).await?;
                         notify(

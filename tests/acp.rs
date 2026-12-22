@@ -335,11 +335,42 @@ fn session_options_show_and_switch_the_mode() -> Result<()> {
         assert_eq!(current(&effort.config_options, "effort"), "high");
         let cleared = cx
             .send_request(SetSessionConfigOptionRequest::new(
-                session, "effort", "default",
+                session.clone(),
+                "effort",
+                "default",
             ))
             .block_task()
             .await?;
         assert_eq!(current(&cleared.config_options, "effort"), "default");
+        // Plan mode forces read-only permissions until switched back to build.
+        assert_eq!(current(&cleared.config_options, "permissions"), "read-only");
+        let back_build = cx
+            .send_request(SetSessionConfigOptionRequest::new(
+                session.clone(),
+                "mode",
+                "build",
+            ))
+            .block_task()
+            .await?;
+        assert_eq!(current(&back_build.config_options, "permissions"), "auto");
+        let default_p = cx
+            .send_request(SetSessionConfigOptionRequest::new(
+                session.clone(),
+                "permissions",
+                "default",
+            ))
+            .block_task()
+            .await?;
+        assert_eq!(current(&default_p.config_options, "permissions"), "default");
+        let full = cx
+            .send_request(SetSessionConfigOptionRequest::new(
+                session,
+                "permissions",
+                "full-access",
+            ))
+            .block_task()
+            .await?;
+        assert_eq!(current(&full.config_options, "permissions"), "full-access");
         Ok(())
     })?;
     Ok(())

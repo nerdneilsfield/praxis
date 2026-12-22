@@ -31,7 +31,7 @@ mode = "workspace-write"
 network = false
 gpu = false
 writable_roots = []
-approval = "on-request"
+approval = "never"
 
 [tui]
 fullscreen = true
@@ -90,6 +90,125 @@ max_unattended_wakes = 20
 # command = "npx"
 # args = ["-y", "@agentclientprotocol/codex-acp"]
 # env = { CODEX_PATH = "codex" }
+#
+# [agents.profiles.claude]
+# name = "Claude Code"
+# command = "npx"
+# args = ["-y", "@agentclientprotocol/claude-agent-acp"]
+#
+# [agents.profiles.copilot]
+# name = "GitHub Copilot"
+# command = "copilot"
+# args = ["--acp", "--stdio"]
+#
+# [agents.profiles.gemini]
+# name = "Gemini CLI"
+# command = "gemini"
+# args = ["--acp"]
+#
+# [agents.profiles.goose]
+# name = "Goose"
+# command = "goose"
+# args = ["acp"]
+#
+# [agents.profiles.qwen]
+# name = "Qwen Code"
+# command = "qwen"
+# args = ["--acp"]
+#
+# [agents.profiles.factory-droid]
+# name = "Factory Droid"
+# command = "droid"
+# args = ["exec", "--output-format", "acp-daemon"]
+# env = { DROID_DISABLE_AUTO_UPDATE = "true", FACTORY_DROID_AUTO_UPDATE_ENABLED = "false" }
+# inject_mcp = false
+#
+# [agents.profiles.cursor]
+# name = "Cursor"
+# command = "cursor-agent"
+# args = ["acp"]
+#
+# [agents.profiles.traecli]
+# name = "TRAE CLI"
+# command = "traecli"
+# args = ["acp", "serve"]
+#
+# [agents.profiles.kilo]
+# name = "Kilo"
+# command = "kilo"
+# args = ["acp"]
+#
+# [agents.profiles.minimax-code]
+# name = "MiniMax Code"
+# command = "mcode"
+# args = ["acp"]
+#
+# [agents.profiles.cline]
+# name = "Cline"
+# command = "cline"
+# args = ["--acp"]
+#
+# [agents.profiles.auggie]
+# name = "Auggie"
+# command = "auggie"
+# args = ["--acp"]
+# env = { AUGMENT_DISABLE_AUTO_UPDATE = "1" }
+#
+# [agents.profiles.kiro]
+# name = "Kiro"
+# command = "kiro-cli"
+# args = ["acp"]
+#
+# [agents.profiles.qoder]
+# name = "Qoder CLI"
+# command = "qodercli"
+# args = ["--acp"]
+#
+# [agents.profiles.junie]
+# name = "Junie"
+# command = "junie"
+# args = ["--acp", "true"]
+#
+# [agents.profiles.codebuddy-code]
+# name = "Codebuddy Code"
+# command = "codebuddy"
+# args = ["--acp"]
+#
+# [agents.profiles.devin]
+# name = "Devin CLI"
+# command = "devin"
+# args = ["acp"]
+#
+# [agents.profiles.grok]
+# name = "Grok"
+# command = "grok"
+# args = ["agent", "stdio"]
+#
+# [agents.profiles.hermes]
+# name = "Hermes"
+# command = "hermes"
+# args = ["acp"]
+#
+# [agents.profiles.vtcode]
+# name = "VT Code"
+# command = "vtcode"
+# args = ["acp"]
+# env = { VT_ACP_ENABLED = "1", VT_ACP_ZED_ENABLED = "1" }
+#
+# [agents.profiles.stakpak]
+# name = "Stakpak"
+# command = "stakpak"
+# args = ["acp"]
+#
+# [agents.profiles.amp]
+# name = "Amp"
+# command = "amp"
+# args = ["acp"]
+#
+# [agents.profiles.pi]
+# name = "Pi"
+# command = "npx"
+# args = ["-y", "pi-acp"]
 
 [decisions.write]
 on_timeout = "deny"

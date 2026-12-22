@@ -1301,12 +1301,20 @@ pub(super) fn session_show(
         .show_for(access)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     if value["backend"] == "acp" {
-        let options = daemon::acp_config_options(svc, &params.session_id).or_else(|| {
-            crate::history::latest_acp_config_options(&svc.state, &params.session_id)
-                .ok()
-                .flatten()
-        });
-        if let Some(options) = options {
+        let mut options = daemon::acp_config_options(svc, &params.session_id)
+            .or_else(|| {
+                crate::history::latest_acp_config_options(&svc.state, &params.session_id)
+                    .ok()
+                    .flatten()
+            })
+            .unwrap_or_default();
+        let kind =
+            daemon::acp_agent_kind(svc, &params.session_id, value["backend_profile"].as_str());
+        let perms =
+            serde_json::from_value::<crate::config::Permissions>(value["permissions"].clone())
+                .unwrap_or_default();
+        kind.augment_config_options(&mut options, &perms);
+        if !options.is_empty() {
             let (model, effort, mode) = daemon::acp_effective_fields(&options);
             if let Some(model) = model {
                 value["model"] = json!(model);

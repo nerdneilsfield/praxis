@@ -1,6 +1,5 @@
 ---
 source: src/tui/tests.rs
-assertion_line: 176
 expression: "text.join(\"\\n\")"
 ---
 
@@ -13,6 +12,6 @@ expression: "text.join(\"\\n\")"
   ┃
   ┃ Done.
   1 新会话
-  ● 空闲 · local/model · RW · ◧0/100K · work
+  ● 空闲 · local/model · AUTO · ◧0/100K · work
   ›  输入消息，/ 查看命令
   F1 / ? 帮助 · Enter 发送 · Shift+Enter 换行

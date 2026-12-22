@@ -10144,7 +10144,72 @@ env = {{ ACP_NO_LOAD = "1" }}
     }
     assert!(t2_text.contains("echo[2|plan]: second turn"), "{t2_text}");
 
-    // 7. Permission flow: ASK_PERM opens decision_opened and waits for decision/answer (never auto-approves).
+    // 7. Permission flow: new ACP sessions default to full-access (auto-approves without prompting),
+    //    and switching to `default` opens decision_opened and waits for decision/answer.
+    let t3_auto: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                session_id: Some(sid.clone()),
+                turn: TurnOp::Message("ASK_PERM auto_edit".into()),
+                images: Vec::new(),
+                workspace: ws_str.clone(),
+                model: None,
+                effort: None,
+                base_url: None,
+                config: Some(cfg_str.clone()),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    let mut t3_auto_decision = false;
+    let mut t3_auto_text = String::new();
+    while let Some(Ok(notif)) = tokio::time::timeout(Duration::from_secs(5), sub.next())
+        .await
+        .expect("t3_auto timeout")
+    {
+        if let SessionNotification::Event {
+            turn_id,
+            kind,
+            payload,
+            ..
+        } = notif
+            && turn_id == t3_auto.turn_id
+        {
+            if kind == "decision_opened" {
+                t3_auto_decision = true;
+            } else if kind == "turn_finished" {
+                t3_auto_text = payload["text"].as_str().unwrap_or_default().to_owned();
+                break;
+            }
+        }
+    }
+    assert!(
+        !t3_auto_decision,
+        "default full-access ACP session must auto-approve without prompting"
+    );
+    assert!(t3_auto_text.contains("perm=allow_once"), "{t3_auto_text}");
+
+    let _: ControlApplyResult = client
+        .request(
+            "control/apply",
+            ControlApplyParams {
+                session_id: sid.clone(),
+                control: ControlOp::SetPermissions {
+                    sandbox: praxis::config::SandboxMode::WorkspaceWrite,
+                    approval: praxis::config::Approval::OnRequest,
+                    network: None,
+                    gpu: None,
+                    writable_roots: None,
+                },
+                workspace: Some(ws_str.clone()),
+                base_url: None,
+                config: Some(cfg_str.clone()),
+                origin: None,
+            },
+        )
+        .await?;
     let t3: TurnStartResult = client
         .request(
             "turn/start",

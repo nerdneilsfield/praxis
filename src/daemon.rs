@@ -1220,6 +1220,20 @@ pub(crate) fn acp_config_options(
     handle.is_alive().then(|| handle.config_options())
 }
 
+pub(crate) fn acp_agent_kind(
+    svc: &Service,
+    session_id: &str,
+    profile: Option<&str>,
+) -> crate::acp_client::AcpAgentKind {
+    let agent_name = svc
+        .acp_sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(session_id)
+        .and_then(|h| h.agent_name().map(str::to_owned));
+    crate::acp_client::AcpAgentKind::detect(agent_name.as_deref(), profile)
+}
+
 pub(crate) fn acp_effective_fields(
     options: &[crate::acp_client::AcpConfigOption],
 ) -> (Option<String>, Option<String>, Option<String>) {
@@ -1418,6 +1432,39 @@ pub(crate) fn create_acp_session_op(
         cleanup(session, created_wt);
         return Err(OpError::classify(err));
     }
+    // New ACP sessions default to full-access and switch the external agent to its
+    // native full-access / bypass security level when advertised.
+    if let Ok(full_perms) = Permissions::parse("full-access") {
+        let _ = session.run_control(config, full_perms.into());
+        let kind = crate::acp_client::AcpAgentKind::detect(handle.agent_name(), Some(profile));
+        let initial_opts = handle.config_options();
+        if let Some((cfg_id, val)) = kind.map_praxis_preset("full-access", &initial_opts) {
+            if let Err(err) =
+                acp_runtime().block_on(handle.set_config_option(cfg_id.clone(), val.clone()))
+            {
+                tracing::warn!(
+                    profile = %profile,
+                    session_id = %id,
+                    mode = %val,
+                    error = %err,
+                    "failed to set initial full-access mode on ACP agent"
+                );
+            } else {
+                let category = initial_opts
+                    .iter()
+                    .find(|o| o.id == cfg_id)
+                    .and_then(|o| o.category.as_deref());
+                for (comp_id, comp_val) in kind.companion_updates_on_option_change(
+                    &cfg_id,
+                    category,
+                    &val,
+                    &handle.config_options(),
+                ) {
+                    let _ = acp_runtime().block_on(handle.set_config_option(comp_id, comp_val));
+                }
+            }
+        }
+    }
     persist_acp_config_if_changed(&svc.state, &mut session, "control", &handle);
     {
         let mut guard = svc.acp_sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -1530,6 +1577,7 @@ fn run_acp_control(
         None,
     )
     .map_err(OpError::classify)?;
+    let kind = crate::acp_client::AcpAgentKind::detect(handle.agent_name(), Some(profile));
     let options = handle.config_options();
     let find_option = |category: &str, id_match: &str| {
         options.iter().find(|opt| {
@@ -1548,6 +1596,47 @@ fn run_acp_control(
             .map(|c| c.value.clone())
     };
     match op {
+        ControlOp::SetPermissions {
+            sandbox,
+            approval,
+            network,
+            gpu,
+            writable_roots,
+        } => {
+            let perms = Permissions {
+                sandbox,
+                approval,
+                network,
+                gpu,
+                writable_roots,
+            };
+            let preset = perms.preset();
+            let report = session
+                .run_control(config, perms.into())
+                .map_err(OpError::classify)?;
+            if let Some(preset_name) = preset
+                && let Some((cfg_id, val)) = kind.map_praxis_preset(preset_name, &options)
+            {
+                let _ = acp_runtime()
+                    .block_on(handle.set_config_option(cfg_id.clone(), val.clone()))
+                    .map_err(|e| OpError::new(crate::rpc::types::RpcErrorCode::Failed, e))?;
+                let category = options
+                    .iter()
+                    .find(|o| o.id == cfg_id)
+                    .and_then(|o| o.category.as_deref());
+                for (comp_id, comp_val) in kind.companion_updates_on_option_change(
+                    &cfg_id,
+                    category,
+                    &val,
+                    &handle.config_options(),
+                ) {
+                    let _ = acp_runtime().block_on(handle.set_config_option(comp_id, comp_val));
+                }
+                persist_acp_config_if_changed(&svc.state, session, "control", &handle);
+                return Ok(format!("{report} (ACP mode: {val})"));
+            }
+            Ok(report)
+        }
         ControlOp::SetMode(mode) => {
             let wanted = mode.as_str();
             let opt = find_option("mode", "mode").ok_or_else(|| {
@@ -1622,6 +1711,32 @@ fn run_acp_control(
             Ok(format!("effort set to {value}"))
         }
         ControlOp::SetAcpConfig { config_id, value } => {
+            if config_id == crate::acp_client::PRAXIS_PERMISSIONS_CONFIG_ID {
+                let preset =
+                    crate::acp_client::AcpAgentKind::synthetic_value_to_praxis_preset(&value)
+                        .ok_or_else(|| {
+                            OpError::new(
+                                crate::rpc::types::RpcErrorCode::Invalid,
+                                format!("unknown permission value `{value}`"),
+                            )
+                        })?;
+                let perms = Permissions::parse(preset).map_err(OpError::classify)?;
+                let report = session
+                    .run_control(config, perms.into())
+                    .map_err(OpError::classify)?;
+                if let Some((cfg_id, val)) = kind.map_praxis_preset(preset, &options) {
+                    let _ = acp_runtime()
+                        .block_on(handle.set_config_option(cfg_id, val))
+                        .map_err(|e| OpError::new(crate::rpc::types::RpcErrorCode::Failed, e))?;
+                    persist_acp_config_if_changed(&svc.state, session, "control", &handle);
+                }
+                let _ = session.record_event_in(
+                    "control",
+                    "session_notice",
+                    &json!({"text": format!("ACP Permissions set to {value}"), "level": "info"}),
+                );
+                return Ok(report);
+            }
             let opt = options
                 .iter()
                 .find(|opt| opt.id == config_id)
@@ -1633,6 +1748,29 @@ fn run_acp_control(
                         ),
                     )
                 })?;
+            let is_mode_opt =
+                opt.category.as_deref() == Some("mode") || opt.id.eq_ignore_ascii_case("mode");
+            if kind == crate::acp_client::AcpAgentKind::Agy
+                && is_mode_opt
+                && value == crate::acp_client::AGY_FULL_ACCESS_MODE_VALUE
+            {
+                if let Some(auto_val) = resolve_choice(opt, "auto") {
+                    let _ = acp_runtime()
+                        .block_on(handle.set_config_option(opt.id.clone(), auto_val))
+                        .map_err(|e| OpError::new(crate::rpc::types::RpcErrorCode::Failed, e))?;
+                    persist_acp_config_if_changed(&svc.state, session, "control", &handle);
+                }
+                let perms = Permissions::parse("full-access").map_err(OpError::classify)?;
+                let _ = session
+                    .run_control(config, perms.into())
+                    .map_err(OpError::classify)?;
+                let _ = session.record_event_in(
+                    "control",
+                    "session_notice",
+                    &json!({"text": "ACP Mode set to Skip Permissions", "level": "info"}),
+                );
+                return Ok("mode set to skip-permissions".to_owned());
+            }
             let resolved = resolve_choice(opt, &value).ok_or_else(|| {
                 OpError::new(
                     crate::rpc::types::RpcErrorCode::Invalid,
@@ -1644,7 +1782,31 @@ fn run_acp_control(
             let _ = acp_runtime()
                 .block_on(handle.set_config_option(opt.id.clone(), resolved.clone()))
                 .map_err(|e| OpError::new(crate::rpc::types::RpcErrorCode::Failed, e))?;
+            for (comp_id, comp_val) in kind.companion_updates_on_option_change(
+                &opt.id,
+                opt.category.as_deref(),
+                &resolved,
+                &handle.config_options(),
+            ) {
+                if let Err(err) =
+                    acp_runtime().block_on(handle.set_config_option(comp_id.clone(), comp_val))
+                {
+                    tracing::warn!(
+                        session_id = %session.id(),
+                        profile = %profile,
+                        config_id = %comp_id,
+                        error = %err,
+                        "companion ACP config update failed"
+                    );
+                }
+            }
             persist_acp_config_if_changed(&svc.state, session, "control", &handle);
+            if let Some(synced) =
+                kind.sync_praxis_preset_from_option(&opt.id, opt.category.as_deref(), &resolved)
+                && let Ok(perms) = Permissions::parse(synced)
+            {
+                let _ = session.run_control(config, perms.into());
+            }
             let _ = session.record_event_in(
                 "control",
                 "session_notice",
@@ -1742,12 +1904,23 @@ fn drive_acp_turn(
         })
     };
 
+    struct TrackedAcpTool {
+        title: String,
+        kind: String,
+        raw_input: Option<Value>,
+        raw_output: Option<Value>,
+        output: Option<String>,
+        diff: Option<String>,
+        subagent: Option<crate::acp_client::AcpSubagentInfo>,
+    }
+
+    let agent_kind = crate::acp_client::AcpAgentKind::detect(handle.agent_name(), Some(profile));
     let mut full_text = String::new();
     let mut full_reasoning = String::new();
     let mut started_tools: HashSet<String> = HashSet::new();
     let mut started_tool_order: Vec<String> = Vec::new();
     let mut finished_tools: HashSet<String> = HashSet::new();
-    let mut tool_meta: HashMap<String, (String, String)> = HashMap::new();
+    let mut tool_meta: HashMap<String, TrackedAcpTool> = HashMap::new();
     let mut latest_usage: Option<(u64, u64, Option<f64>)> = None;
     let mut disconnect_err: Option<String> = None;
 
@@ -1788,50 +1961,111 @@ fn drive_acp_turn(
             crate::acp_client::AcpEvent::ToolCall(tool) => {
                 let entry = tool_meta
                     .entry(tool.id.clone())
-                    .or_insert_with(|| (tool.id.clone(), "acp".to_owned()));
+                    .or_insert_with(|| TrackedAcpTool {
+                        title: tool.id.clone(),
+                        kind: "acp".to_owned(),
+                        raw_input: None,
+                        raw_output: None,
+                        output: None,
+                        diff: None,
+                        subagent: None,
+                    });
                 if let Some(title) = tool.title.as_deref().filter(|t| !t.is_empty()) {
-                    entry.0 = title.to_owned();
+                    entry.title = title.to_owned();
                 }
                 if let Some(kind) = tool.kind.as_deref().filter(|k| !k.is_empty()) {
-                    entry.1 = kind.to_owned();
+                    entry.kind = kind.to_owned();
                 }
-                let (title, kind) = entry.clone();
+                if tool.raw_input.is_some() {
+                    entry.raw_input = tool.raw_input.clone();
+                }
+                if tool.raw_output.is_some() {
+                    entry.raw_output = tool.raw_output.clone();
+                }
+                if let Some(out) = tool.output.as_deref().filter(|o| !o.is_empty()) {
+                    entry.output = Some(out.to_owned());
+                }
+                if let Some(diff) = tool.diff.as_deref().filter(|d| !d.is_empty()) {
+                    entry.diff = Some(diff.to_owned());
+                }
+                if let Some(sub) = crate::acp_client::extract_acp_subagent(
+                    agent_kind,
+                    &entry.title,
+                    entry.raw_input.as_ref(),
+                    entry.raw_output.as_ref(),
+                    entry.output.as_deref(),
+                ) {
+                    entry.subagent = Some(sub);
+                }
+                let (display_tool, display_cmd) = match entry.subagent.as_ref() {
+                    Some(sub) => ("subagent".to_owned(), sub.summary_command()),
+                    None => (entry.kind.clone(), entry.title.clone()),
+                };
                 if started_tools.insert(tool.id.clone()) {
                     started_tool_order.push(tool.id.clone());
                     emit_delta(Delta::ToolCall);
-                    let _ = active.record_event_in(
-                        &turn.id,
-                        "execution_started",
-                        &json!({
-                            "call_id": tool.id,
-                            "execution_id": tool.id,
-                            "tool": kind,
-                            "python": false,
-                            "command": title,
-                            "acp": true,
-                        }),
-                    );
+                    let mut start_payload = json!({
+                        "call_id": tool.id,
+                        "execution_id": tool.id,
+                        "tool": display_tool,
+                        "python": false,
+                        "command": display_cmd,
+                        "acp": true,
+                    });
+                    if let Some(sub) = entry.subagent.as_ref() {
+                        start_payload["subagent"] = json!(sub);
+                    }
+                    let _ = active.record_event_in(&turn.id, "execution_started", &start_payload);
                 }
                 if matches!(tool.status.as_deref(), Some("completed" | "failed"))
                     && finished_tools.insert(tool.id.clone())
                 {
-                    let failed = tool.status.as_deref() == Some("failed");
-                    let output = tool.output.or(tool.diff).unwrap_or_default();
+                    let sub_failed = entry
+                        .subagent
+                        .as_ref()
+                        .is_some_and(crate::acp_client::AcpSubagentInfo::any_child_failed);
+                    let failed = tool.status.as_deref() == Some("failed") || sub_failed;
+                    let output = entry
+                        .output
+                        .clone()
+                        .or_else(|| entry.diff.clone())
+                        .or_else(|| {
+                            entry
+                                .subagent
+                                .as_ref()
+                                .and_then(crate::acp_client::AcpSubagentInfo::format_output)
+                        })
+                        .or_else(|| {
+                            entry
+                                .raw_output
+                                .as_ref()
+                                .and_then(crate::acp_client::format_raw_input_preview)
+                        })
+                        .unwrap_or_default();
                     let mut payload = json!({
                         "call_id": tool.id,
                         "execution_id": tool.id,
-                        "tool": kind,
+                        "tool": display_tool,
                         "python": false,
-                        "command": title,
+                        "command": display_cmd,
                         "output": output,
                         "acp": true,
                     });
+                    if let Some(sub) = entry.subagent.as_ref() {
+                        payload["subagent"] = json!(sub);
+                    }
                     if failed {
-                        let err_msg = if output.trim().is_empty() {
-                            "ACP tool call failed".to_owned()
-                        } else {
-                            output.clone()
-                        };
+                        let err_msg = entry
+                            .subagent
+                            .as_ref()
+                            .and_then(crate::acp_client::AcpSubagentInfo::first_failure_message)
+                            .unwrap_or_else(|| {
+                                if output.trim().is_empty() {
+                                    "ACP tool call failed".to_owned()
+                                } else {
+                                    output.clone()
+                                }
+                            });
                         payload["error"] = json!(err_msg);
                     }
                     let _ = active.record_event_in(&turn.id, "execution_finished", &payload);
@@ -1900,8 +2134,38 @@ fn drive_acp_turn(
                 }
             }
             crate::acp_client::AcpEvent::Permission(perm) => {
+                let auto_approve = !crate::acp_client::is_chooser_permission_request(&perm.options)
+                    && {
+                        let kind = crate::acp_client::AcpAgentKind::detect(
+                            handle.agent_name(),
+                            Some(profile),
+                        );
+                        let session_override =
+                            history::session_permissions(&svc.state, active.id())
+                                .ok()
+                                .flatten();
+                        let effective = Permissions::resolve(
+                            false,
+                            session_override.as_ref(),
+                            &config.sandbox.permissions(),
+                        );
+                        kind.should_auto_approve(&handle.config_options(), &effective)
+                    };
                 let decision = if !handle.is_alive() || turn.cancellation.is_cancelled() {
                     crate::acp_client::AcpPermissionReply::Cancelled
+                } else if auto_approve {
+                    tracing::debug!(
+                        session_id = %active.id(),
+                        tool_call_id = %perm.tool_call_id,
+                        "auto-approved ACP permission request"
+                    );
+                    perm.options
+                        .iter()
+                        .find(|opt| opt.kind == "allow_always")
+                        .or_else(|| perm.options.iter().find(|opt| opt.kind == "allow_once"))
+                        .or_else(|| perm.options.iter().find(|opt| opt.allows))
+                        .map(|opt| crate::acp_client::AcpPermissionReply::Selected(opt.id.clone()))
+                        .unwrap_or(crate::acp_client::AcpPermissionReply::Cancelled)
                 } else {
                     let gone = || !handle.is_alive();
                     let mut perm_decider = Decider {
@@ -1969,24 +2233,27 @@ fn drive_acp_turn(
             if finished_tools.contains(call_id) {
                 continue;
             }
-            let (title, kind) = tool_meta
-                .get(call_id)
-                .cloned()
-                .unwrap_or_else(|| (call_id.clone(), "acp".to_owned()));
-            let _ = active.record_event_in(
-                &turn.id,
-                "execution_finished",
-                &json!({
-                    "call_id": call_id,
-                    "execution_id": call_id,
-                    "tool": kind,
-                    "python": false,
-                    "command": title,
-                    "output": "",
-                    "error": error,
-                    "acp": true,
-                }),
-            );
+            let (kind, title, subagent) = match tool_meta.get(call_id) {
+                Some(entry) => match entry.subagent.as_ref() {
+                    Some(sub) => ("subagent".to_owned(), sub.summary_command(), Some(sub)),
+                    None => (entry.kind.clone(), entry.title.clone(), None),
+                },
+                None => ("acp".to_owned(), call_id.clone(), None),
+            };
+            let mut payload = json!({
+                "call_id": call_id,
+                "execution_id": call_id,
+                "tool": kind,
+                "python": false,
+                "command": title,
+                "output": "",
+                "error": error,
+                "acp": true,
+            });
+            if let Some(sub) = subagent {
+                payload["subagent"] = json!(sub);
+            }
+            let _ = active.record_event_in(&turn.id, "execution_finished", &payload);
         }
     };
 
@@ -2907,15 +3174,14 @@ pub(crate) fn run_control_op(
         == "acp";
     let working_op = {
         let mut guard = session_slot.entry.lock().unwrap();
-        let allowed_working = matches!(&op, ControlOp::SetTodo(_))
-            || (!is_acp
-                && matches!(
-                    &op,
-                    ControlOp::SetMode(_)
-                        | ControlOp::SetPermissions { .. }
-                        | ControlOp::StartAuto { .. }
-                        | ControlOp::StopAuto {}
-                ));
+        let allowed_working = matches!(
+            &op,
+            ControlOp::SetTodo(_) | ControlOp::SetPermissions { .. }
+        ) || (!is_acp
+            && matches!(
+                &op,
+                ControlOp::SetMode(_) | ControlOp::StartAuto { .. } | ControlOp::StopAuto {}
+            ));
         if guard.undoing || (guard.working && !allowed_working) {
             return Err(OpError::new(
                 crate::rpc::types::RpcErrorCode::Busy,
