@@ -1,0 +1,112 @@
+import { Menu, type MenuItemConstructorOptions } from "electron";
+import type { DesktopWindowManager } from "./window";
+
+export function installApplicationMenu(winMgr: DesktopWindowManager): void {
+  const isMac = process.platform === "darwin";
+
+  const tabSwitchItems: MenuItemConstructorOptions[] = Array.from(
+    { length: 9 },
+    (_, i) => ({
+      label: `切换到标签 ${i + 1}`,
+      accelerator: `CmdOrCtrl+${i + 1}`,
+      click: () => {
+        winMgr.sendAction({ type: "switch-tab", index: i });
+      },
+    }),
+  );
+
+  const template: MenuItemConstructorOptions[] = [
+    ...(isMac
+      ? [
+          {
+            role: "appMenu" as const,
+            submenu: [
+              { role: "about" as const, label: "关于 Praxis" },
+              { type: "separator" as const },
+              { role: "services" as const },
+              { type: "separator" as const },
+              { role: "hide" as const },
+              { role: "hideOthers" as const },
+              { role: "unhide" as const },
+              { type: "separator" as const },
+              { role: "quit" as const, label: "退出 Praxis" },
+            ],
+          },
+        ]
+      : []),
+    {
+      label: "工作区",
+      submenu: [
+        {
+          label: "切换主机 / 连接中心",
+          accelerator: "CmdOrCtrl+Shift+H",
+          click: () => {
+            void winMgr.openHub();
+          },
+        },
+        { type: "separator" },
+        {
+          label: "新建标签页",
+          accelerator: isMac ? "Cmd+T" : "Ctrl+Shift+T",
+          click: () => {
+            winMgr.sendAction({ type: "new-tab" });
+          },
+        },
+        {
+          label: "关闭标签页",
+          accelerator: isMac ? "Cmd+W" : "Ctrl+Shift+W",
+          click: () => {
+            if (winMgr.getContext().mode === "profile") {
+              winMgr.sendAction({ type: "close-tab" });
+            } else {
+              void winMgr.closeMainWindow();
+            }
+          },
+        },
+        { type: "separator" },
+        ...tabSwitchItems,
+        ...(!isMac
+          ? [{ type: "separator" as const }, { role: "quit" as const, label: "退出" }]
+          : []),
+      ],
+    },
+    {
+      label: "编辑",
+      submenu: [
+        { role: "undo" },
+        { role: "redo" },
+        { type: "separator" },
+        { role: "cut" },
+        { role: "copy" },
+        { role: "paste" },
+        { role: "selectAll" },
+      ],
+    },
+    {
+      label: "视图",
+      submenu: [
+        { role: "reload" },
+        { role: "forceReload" },
+        { role: "toggleDevTools" },
+        { type: "separator" },
+        { role: "resetZoom" },
+        { role: "zoomIn" },
+        { role: "zoomOut" },
+        { type: "separator" },
+        { role: "togglefullscreen" },
+      ],
+    },
+    {
+      label: "窗口",
+      submenu: [
+        { role: "minimize" },
+        { role: "zoom" },
+        ...(isMac
+          ? [{ type: "separator" as const }, { role: "front" as const }]
+          : [{ role: "close" as const }]),
+      ],
+    },
+  ];
+
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}

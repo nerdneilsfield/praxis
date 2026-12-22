@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:;"
+    />
+    <title>Praxis · 连接中心</title>
+    <link rel="stylesheet" href="./hub.css" />
+  </head>
+  <body>
+    <div class="hub-shell">
+      <header class="hub-header">
+        <div class="brand">
+          <svg
+            class="brand-mark"
+            width="34"
+            height="34"
+            viewBox="0 0 64 64"
+            fill="none"
+            xmlns="http://www.w3.org/2000/svg"
+            aria-hidden="true"
+          >
+            <rect width="64" height="64" rx="14" fill="#F7F4EC" />
+            <rect
+              x="7"
+              y="7"
+              width="50"
+              height="50"
+              rx="10"
+              fill="#FBE6D9"
+              stroke="#D94E1F"
+              stroke-width="3.2"
+            />
+            <path
+              d="M22 19.5V44.5M22 19.5H33M22 33H33M33 19.5A6.75 6.75 0 0 1 33 33M19 44.5H28"
+              stroke="#D94E1F"
+              stroke-width="3.8"
+              stroke-linecap="round"
+            />
+            <circle cx="44.5" cy="43.2" r="2.8" fill="#D94E1F" />
+          </svg>
+          <div class="brand-text">
+            <h1>Praxis</h1>
+            <p class="subtitle">连接中心 · Connection Hub</p>
+          </div>
+        </div>
+        <div class="header-meta">
+          <span id="platform-badge" class="pill mono"></span>
+        </div>
+      </header>
+
+      <section id="error-banner" class="error-banner hidden" role="alert">
+        <div class="error-header">
+          <div>
+            <strong class="error-title">连接失败</strong>
+            <p id="error-message" class="error-message"></p>
+          </div>
+          <button id="dismiss-error-btn" type="button" class="btn btn-ghost btn-sm">
+            关闭
+          </button>
+        </div>
+        <pre id="error-stderr" class="error-stderr hidden"></pre>
+      </section>
+
+      <main class="hub-grid">
+        <div class="left-col">
+          <section id="local-quick-card" class="card quick-card">
+            <div class="card-head">
+              <div>
+                <h2>本机快速连接</h2>
+                <p class="muted">自动拉起本机托管网关并完成配对，不终止后台守护进程。</p>
+              </div>
+              <button id="quick-local-btn" type="button" class="btn btn-signal">
+                连接本机
+              </button>
+            </div>
+            <div class="quick-ws-row">
+              <input
+                id="quick-local-ws"
+                type="text"
+                class="input mono"
+                placeholder="可选：工作目录路径（留空使用默认工作区）"
+              />
+              <button id="quick-local-browse" type="button" class="btn btn-secondary">
+                选择目录…
+              </button>
+            </div>
+          </section>
+
+          <section class="card profiles-card">
+            <div class="card-head">
+              <h2>已保存的主机</h2>
+              <button id="new-profile-btn" type="button" class="btn btn-ghost btn-sm">
+                + 新建配置
+              </button>
+            </div>
+            <div id="profiles-list" class="profiles-list"></div>
+          </section>
+        </div>
+
+        <section class="card form-card">
+          <div class="card-head">
+            <h2 id="form-title">新建连接配置</h2>
+            <button id="cancel-edit-btn" type="button" class="btn btn-ghost btn-sm hidden">
+              取消编辑
+            </button>
+          </div>
+
+          <form id="profile-form" class="profile-form" novalidate>
+            <input id="form-id" type="hidden" />
+
+            <div class="field">
+              <label>连接类型</label>
+              <div id="kind-tabs" class="segmented">
+                <button type="button" class="seg-btn" data-kind="local">本机</button>
+                <button type="button" class="seg-btn active" data-kind="ssh">SSH 远程</button>
+                <button type="button" class="seg-btn" data-kind="direct">直连 URL</button>
+              </div>
+            </div>
+
+            <div id="ssh-section" class="kind-section">
+              <div class="field">
+                <div class="label-row">
+                  <label for="form-ssh-host">SSH 主机 / 别名</label>
+                  <button id="refresh-ssh-btn" type="button" class="btn-link">
+                    从 ~/.ssh/config 刷新
+                  </button>
+                </div>
+                <input
+                  id="form-ssh-host"
+                  type="text"
+                  class="input mono"
+                  placeholder="例如：gpu-box 或 user@10.0.0.12"
+                />
+                <div id="ssh-chips" class="ssh-chips"></div>
+                <p id="ssh-wsl-note" class="hint hidden">
+                  提示：Windows 连接 WSL2 需在 WSL2 内开启 <code>sshd</code>，或改用「直连 URL」连接。
+                </p>
+              </div>
+            </div>
+
+            <div id="direct-section" class="kind-section hidden">
+              <div class="field">
+                <label for="form-url">服务器 URL</label>
+                <input
+                  id="form-url"
+                  type="url"
+                  class="input mono"
+                  placeholder="https://praxis.example.com 或 http://127.0.0.1:3847"
+                />
+                <p class="hint">仅支持 http:// 或 https://，不可在 URL 中内嵌用户名或密码。</p>
+              </div>
+
+              <div class="field">
+                <label for="form-token">访问 Token（可选，用于免密直连）</label>
+                <input
+                  id="form-token"
+                  type="password"
+                  class="input mono"
+                  placeholder="留空则在连接后于 Web 登录页输入"
+                  autocomplete="off"
+                />
+                <div id="clear-token-row" class="checkbox-row hidden">
+                  <label class="checkbox-label">
+                    <input id="form-clear-token" type="checkbox" />
+                    <span>清除已保存的加密 Token</span>
+                  </label>
+                </div>
+                <p id="safestorage-warning" class="warn-note hidden"></p>
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="form-name">显示名称</label>
+              <input
+                id="form-name"
+                type="text"
+                class="input"
+                placeholder="例如：实验室工作站（留空自动生成）"
+              />
+            </div>
+
+            <div id="workspace-field" class="field">
+              <label for="form-workspace">工作目录（可选）</label>
+              <div class="input-group">
+                <input
+                  id="form-workspace"
+                  type="text"
+                  class="input mono"
+                  placeholder="/path/to/workspace"
+                />
+                <button id="form-browse-ws" type="button" class="btn btn-secondary">
+                  浏览…
+                </button>
+              </div>
+            </div>
+
+            <details id="advanced-details" class="advanced-box">
+              <summary>高级选项：自定义 praxis 二进制路径</summary>
+              <div class="field">
+                <label for="form-binary">二进制路径（留空按内置顺序解析）</label>
+                <div class="input-group">
+                  <input
+                    id="form-binary"
+                    type="text"
+                    class="input mono"
+                    placeholder="留空使用开发产物或内置二进制"
+                  />
+                  <button id="form-browse-bin" type="button" class="btn btn-secondary">
+                    浏览…
+                  </button>
+                </div>
+              </div>
+            </details>
+
+            <p id="form-error" class="form-error hidden"></p>
+
+            <div class="form-actions">
+              <button id="save-only-btn" type="submit" class="btn btn-secondary">
+                仅保存
+              </button>
+              <button id="save-connect-btn" type="button" class="btn btn-primary">
+                保存并连接
+              </button>
+            </div>
+          </form>
+        </section>
+      </main>
+    </div>
+    <script src="./hub.js"></script>
+  </body>
+</html>

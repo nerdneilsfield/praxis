@@ -146,9 +146,69 @@ jobs:
           path: praxis-remote-${{ env.VERSION }}-windows-x86_64.zip
           if-no-files-found: error
 
-  release:
+  build-desktop:
     if: github.ref_type == 'tag'
     needs: [build, build-remote-windows]
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            stage_target: darwin-arm64
+            bin_artifact: praxis-aarch64-apple-darwin-full
+            builder_args: --mac --arm64
+          - os: macos-latest
+            stage_target: darwin-x64
+            bin_artifact: praxis-x86_64-apple-darwin-full
+            builder_args: --mac --x64
+          - os: ubuntu-latest
+            stage_target: linux-x64
+            bin_artifact: praxis-x86_64-unknown-linux-musl-full
+            builder_args: --linux --x64
+          - os: windows-latest
+            stage_target: win32-x64
+            bin_artifact: praxis-remote-x86_64-pc-windows-msvc
+            builder_args: --win --x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ matrix.bin_artifact }}
+          path: downloaded-bin
+
+      - name: Install desktop dependencies
+        working-directory: desktop
+        shell: bash
+        run: bun install --frozen-lockfile || bun install
+
+      - name: Stage binary and package desktop app
+        shell: bash
+        run: |
+          bin_archive="$(find downloaded-bin -maxdepth 2 -type f \( -name '*.tar.gz' -o -name '*.zip' \) | head -n1)"
+          test -n "$bin_archive"
+          cd desktop
+          bun run stage:bin -- --target "${{ matrix.stage_target }}" --from "../$bin_archive"
+          bun run build
+          bun run electron-builder ${{ matrix.builder_args }} --publish never
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: praxis-desktop-${{ matrix.stage_target }}
+          path: |
+            desktop/release/*.dmg
+            desktop/release/*.AppImage
+            desktop/release/*.deb
+            desktop/release/*.exe
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [build, build-remote-windows, build-desktop]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -161,15 +221,19 @@ jobs:
 
       - name: Create GitHub Release
         working-directory: release-assets
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum praxis-*.tar.gz praxis-remote-*.zip > SHA256SUMS
+          shopt -s nullglob
+          assets=(praxis-*.tar.gz praxis-remote-*.zip *.dmg *.AppImage *.deb *.exe)
+          test ${#assets[@]} -gt 0
+          sha256sum "${assets[@]}" > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --generate-notes \
-            praxis-*.tar.gz praxis-remote-*.zip SHA256SUMS
+            "${assets[@]}" SHA256SUMS
 
   homebrew:
     if: github.ref_type == 'tag'
