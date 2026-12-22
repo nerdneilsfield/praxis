@@ -2445,7 +2445,8 @@ fn draw_sessions(app: &App, p: &Picker, area: Rect, buffer: &mut Buffer) {
         buffer,
         area,
         &format!(
-            "会话 · {} · 输入目标 {}",
+            "{} · {} · 输入目标 {}",
+            p.title,
             picker_status(p),
             app.name
                 .as_deref()
@@ -2459,7 +2460,7 @@ fn draw_sessions(app: &App, p: &Picker, area: Rect, buffer: &mut Buffer) {
         if p.preview.focused {
             "↑↓ 滚动 · Tab/Esc 返回列表 · Enter 进入"
         } else {
-            "↑↓ 选择 · PgUp/PgDn 翻页 · Tab 预览 · Esc 返回 · Enter 进入"
+            "↑↓ 选择 · PgUp/PgDn 翻页 · Tab 预览 · Ctrl+A 切换归档 · Esc 返回 · Enter 进入"
         },
     );
     let Some(row) = row else {

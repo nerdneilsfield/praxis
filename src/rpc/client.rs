@@ -4,8 +4,8 @@ use super::{
     PROTOCOL_VERSION, build_id,
     types::{
         ClientInfo, DaemonStatusResult, DaemonStopResult, EventsWatchParams, InitializeParams,
-        InitializeResult, SessionNotification, SessionSubscribeParams, SessionsListParams,
-        SessionsListResult, WatchNotification,
+        InitializeResult, SessionArchiveParams, SessionArchiveResult, SessionNotification,
+        SessionSubscribeParams, SessionsListParams, SessionsListResult, WatchNotification,
     },
 };
 #[cfg(feature = "local")]
@@ -383,6 +383,23 @@ impl RpcClient {
     ) -> std::result::Result<SessionsListResult, RpcClientError> {
         self.inner
             .request("sessions/list", NamedParams(params))
+            .await
+    }
+
+    pub async fn session_archive(
+        &self,
+        session_id: &str,
+        archived: bool,
+    ) -> std::result::Result<SessionArchiveResult, RpcClientError> {
+        self.inner
+            .request(
+                "session/archive",
+                NamedParams(SessionArchiveParams {
+                    session_id: session_id.to_owned(),
+                    archived,
+                    origin: None,
+                }),
+            )
             .await
     }
 

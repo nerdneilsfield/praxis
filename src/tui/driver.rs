@@ -27,20 +27,20 @@ use crate::{
             InboxRedirectParams, InboxRedirectResult, InboxSteerParams, InboxSteerResult,
             JobsGetParams, JobsListParams, JobsListResult, JobsStopParams, ModelsListParams,
             QuotaSnapshot, ScheduleAddParams, ScheduleInfo, ScheduleListParams, ScheduleListResult,
-            ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult, SessionBlobParams,
-            SessionBlobResult, SessionBtwCancelParams, SessionBtwNotification, SessionBtwParams,
-            SessionCreateParams, SessionCreateResult, SessionForkParams, SessionForkResult,
-            SessionHandoffParams, SessionHandoffReadParams, SessionHistoryAroundParams,
-            SessionHistoryAroundResult, SessionHistoryPageParams, SessionHistoryPageResult,
-            SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionNameParams,
-            SessionNameResult, SessionNotification, SessionRevertResult, SessionRunState,
-            SessionSummary, SessionWatchesParams, SessionWatchesResult, SessionsListParams,
-            SessionsListResult, TrustStatusKind, TurnCancelParams, TurnCancelResult,
-            TurnStartParams, TurnStartResult, WatchNotification, WorkspaceCompleteParams,
-            WorkspaceCompleteResult, WorkspaceConfigParams, WorkspaceDiffParams,
-            WorkspaceDiffResult, WorkspaceFileReadParams, WorkspaceFileReadResult,
-            WorkspaceFileWriteParams, WorkspaceFileWriteResult, WorkspaceGitResult,
-            WorkspaceTrustParams, WorkspaceTrustResult,
+            ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult, SessionArchiveParams,
+            SessionArchiveResult, SessionBlobParams, SessionBlobResult, SessionBtwCancelParams,
+            SessionBtwNotification, SessionBtwParams, SessionCreateParams, SessionCreateResult,
+            SessionForkParams, SessionForkResult, SessionHandoffParams, SessionHandoffReadParams,
+            SessionHistoryAroundParams, SessionHistoryAroundResult, SessionHistoryPageParams,
+            SessionHistoryPageResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
+            SessionNameParams, SessionNameResult, SessionNotification, SessionRevertResult,
+            SessionRunState, SessionSummary, SessionWatchesParams, SessionWatchesResult,
+            SessionsListParams, SessionsListResult, TrustStatusKind, TurnCancelParams,
+            TurnCancelResult, TurnStartParams, TurnStartResult, WatchNotification,
+            WorkspaceCompleteParams, WorkspaceCompleteResult, WorkspaceConfigParams,
+            WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceFileReadParams,
+            WorkspaceFileReadResult, WorkspaceFileWriteParams, WorkspaceFileWriteResult,
+            WorkspaceGitResult, WorkspaceTrustParams, WorkspaceTrustResult,
         },
     },
     schedule::format_local,
@@ -149,6 +149,11 @@ enum Msg {
     CaughtUp(Vec<SessionSummary>, i64),
     /// `/name` succeeded: the session and the name now stored.
     Renamed(String, String),
+    /// `/archive` or `/unarchive` completed, with an optional fresh `sessions/list`.
+    Archived(
+        u64,
+        std::result::Result<(String, bool, Option<Vec<SessionSummary>>), String>,
+    ),
     Moot(String),
     Reply(u64, Reply, std::result::Result<Value, String>),
     Dismissed {
@@ -365,6 +370,7 @@ pub fn pick_remote_target(
             children: s.children,
             backend: s.backend.clone(),
             backend_profile: s.backend_profile.clone(),
+            archived: s.archived_at.is_some(),
         }));
     }
     let base_rows = rows;
@@ -572,6 +578,7 @@ fn run_inner(
                 .block_on(client.sessions_list(SessionsListParams {
                     workspace: Some(cfg.workspace.to_string_lossy().into_owned()),
                     all: Some(true),
+                    include_archived: None,
                     config: None,
                     origin: None,
                 }))
@@ -1428,6 +1435,33 @@ impl Driver {
                 self.app.note_name(&session, Some(name));
                 Vec::new()
             }
+            Msg::Archived(tab, result) => {
+                match result {
+                    Ok((session, archived, sessions)) => {
+                        if let Some(sessions) = sessions {
+                            self.app.sync_sessions(&sessions, false);
+                        }
+                        self.refresh_sessions();
+                        if self.app.board.is_some() {
+                            self.effect(self.app.id, Effect::Refresh);
+                        }
+                        if let Some(tab) = self.app.find(tab) {
+                            let short: String = session.chars().take(8).collect();
+                            tab.notice(if archived {
+                                format!("已归档会话 {short}")
+                            } else {
+                                format!("已取消归档会话 {short}")
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(tab) = self.app.find(tab) {
+                            tab.hint = Some(error);
+                        }
+                    }
+                }
+                Vec::new()
+            }
             Msg::Moot(decision) => {
                 self.app.moot(&decision);
                 Vec::new()
@@ -1706,13 +1740,27 @@ impl Driver {
                         for (id, name) in names {
                             self.app.note_name(&id, name);
                         }
+                        let title = if self.app.sessions_include_archived {
+                            "会话（含归档）"
+                        } else {
+                            "会话"
+                        };
                         if open {
                             self.app.sessions_changed(rows);
+                            if let Some(Popup::Picker(picker)) = self.app.popups.last_mut()
+                                && picker.kind == PickerKind::Sessions
+                            {
+                                picker.title = title.to_owned();
+                            }
                         } else if rows.is_empty() {
-                            self.app.hint = Some("此工作区没有会话".into());
+                            self.app.hint = Some(if self.app.sessions_include_archived {
+                                "此工作区没有会话".into()
+                            } else {
+                                "此工作区没有未归档会话（可用 /sessions archived 查看）".into()
+                            });
                         } else {
                             self.app
-                                .show_picker(PickerKind::Sessions, "会话", rows, selected);
+                                .show_picker(PickerKind::Sessions, title, rows, selected);
                         }
                     }
                     Err(error) => self.app.hint = Some(format!("会话不可用 · {error}")),
@@ -2721,6 +2769,38 @@ impl Driver {
                     let _ = tx.send(Msg::QueryDone(tab, result));
                 });
             }
+            Effect::Archive { session, archived } => {
+                tokio::spawn(async move {
+                    let result = async {
+                        let client = rpc_connect(&target, client).await?;
+                        let res: SessionArchiveResult = client
+                            .request(
+                                "session/archive",
+                                SessionArchiveParams {
+                                    session_id: session.clone(),
+                                    archived,
+                                    origin: None,
+                                },
+                            )
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())?;
+                        let sessions = client
+                            .sessions_list(SessionsListParams {
+                                workspace: Some(cfg.workspace.to_string_lossy().into_owned()),
+                                all: Some(true),
+                                include_archived: None,
+                                config: None,
+                                origin: None,
+                            })
+                            .await
+                            .map(|l| l.sessions)
+                            .ok();
+                        Ok::<_, String>((session, res.archived, sessions))
+                    }
+                    .await;
+                    let _ = tx.send(Msg::Archived(tab, result));
+                });
+            }
             Effect::Watches(session) => {
                 tokio::spawn(async move {
                     let result = async {
@@ -2884,9 +2964,18 @@ impl Driver {
                 let current = self.app.session.clone();
                 let prefer = self.app.waiting().map(|(id, _)| id.to_owned());
                 let waiting = self.app.waiting_sessions();
+                let include_archived = self.app.sessions_include_archived;
                 tokio::spawn(async move {
-                    let result =
-                        fetch_sessions(&target, client, &cfg, current, prefer, &waiting).await;
+                    let result = fetch_sessions(
+                        &target,
+                        client,
+                        &cfg,
+                        current,
+                        prefer,
+                        &waiting,
+                        include_archived,
+                    )
+                    .await;
                     let _ = tx.send(Msg::SessionsDone(tab, instance, result));
                 });
             }
@@ -4756,12 +4845,14 @@ async fn fetch_sessions(
     current: Option<String>,
     prefer: Option<String>,
     waiting: &[String],
+    include_archived: bool,
 ) -> std::result::Result<(Vec<popup::PickerRow>, usize, Vec<(String, Option<String>)>), String> {
     let client = rpc_connect(target, existing).await?;
     let mut listed: SessionsListResult = client
         .sessions_list(SessionsListParams {
             workspace: Some(cfg.workspace.to_string_lossy().into_owned()),
             all: Some(true),
+            include_archived: include_archived.then_some(true),
             config: None,
             origin: None,
         })
@@ -4823,6 +4914,7 @@ async fn fetch_sessions(
                 children: s.children,
                 backend: s.backend.clone(),
                 backend_profile: s.backend_profile.clone(),
+                archived: s.archived_at.is_some(),
             });
             if current.as_ref() == Some(&row.id) {
                 row.line.spans.insert(0, ratatui::text::Span::raw("当前 "));
@@ -5082,6 +5174,7 @@ async fn fetch_board(
         .sessions_list(SessionsListParams {
             workspace: Some(cfg.workspace.to_string_lossy().into_owned()),
             all: Some(true),
+            include_archived: None,
             config: None,
             origin: None,
         })
@@ -5138,6 +5231,7 @@ async fn watched_once(
         .sessions_list(SessionsListParams {
             workspace: Some(workspace.to_owned()),
             all: Some(true),
+            include_archived: None,
             config: None,
             origin: None,
         })
@@ -5159,6 +5253,7 @@ async fn watched_once(
                     .sessions_list(SessionsListParams {
                         workspace: Some(workspace.to_owned()),
                         all: Some(true),
+                        include_archived: None,
                         config: None,
                         origin: None,
                     })
@@ -5181,6 +5276,7 @@ async fn watched_once(
                         .sessions_list(SessionsListParams {
                             workspace: Some(workspace.to_owned()),
                             all: Some(false),
+                            include_archived: None,
                             config: None,
                             origin: None,
                         })

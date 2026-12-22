@@ -3547,7 +3547,10 @@ impl App {
                     self.popups.push(Popup::Pager(pager));
                 }
             }
-            KeyCode::Char('p') => return vec![(id, Effect::Sessions)],
+            KeyCode::Char('p') => {
+                self.tabs[self.active].sessions_include_archived = false;
+                return vec![(id, Effect::Sessions)];
+            }
             KeyCode::Char('a') => return vec![(id, Effect::AgentProfiles)],
             KeyCode::Char('b') => self.tabs[self.active].toggle_btw(),
             KeyCode::Char('o') => self.tabs[self.active].open_outline(),

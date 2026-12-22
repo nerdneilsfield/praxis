@@ -457,6 +457,14 @@ pub fn document() -> Value {
     add("session/name", p, r);
 
     let p = generator
+        .subschema_for::<types::SessionArchiveParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::SessionArchiveResult>()
+        .to_value();
+    add("session/archive", p, r);
+
+    let p = generator
         .subschema_for::<types::SessionIdParams>()
         .to_value();
     let r = generator

@@ -273,6 +273,9 @@ pub struct SessionsListParams {
     pub config: Option<String>,
     #[serde(default)]
     pub origin: Option<Origin>,
+    /// Include archived sessions in the returned list (defaults to false).
+    #[serde(default)]
+    pub include_archived: Option<bool>,
 }
 
 /// Execution state of a session.
@@ -341,6 +344,9 @@ pub struct SessionSummary {
     /// Configured ACP profile name when `backend == "acp"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend_profile: Option<String>,
+    /// Unix epoch seconds when this session was archived, if archived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<i64>,
 }
 
 /// Result for `sessions/list`.
@@ -1562,6 +1568,24 @@ pub struct SessionNameParams {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionNameResult {
     pub name: String,
+}
+
+/// Parameters for `session/archive`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionArchiveParams {
+    pub session_id: String,
+    /// True to archive the session, false to unarchive it.
+    pub archived: bool,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `session/archive`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionArchiveResult {
+    pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<i64>,
 }
 
 /// Result for `session/discard`.

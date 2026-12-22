@@ -2293,6 +2293,7 @@ fn at_mention_completes_files_and_history_sessions() {
         unattended: 0,
         limited: false,
         blocked: None,
+        archived_at: None,
     };
     app.set_mention_sessions(&[
         summary("s1", Some("current"), "current session"),
@@ -4371,6 +4372,7 @@ fn session_picker_groups_by_workspace_and_selection_skips_headings() {
         children: 0,
         backend: None,
         backend_profile: None,
+        archived: false,
     };
     // The driver hands the rows over grouped: this workspace first.
     let rows = vec![
@@ -7267,6 +7269,7 @@ fn session_picker_preview_is_read_only_and_follows_selection() {
                     children: 0,
                     backend: None,
                     backend_profile: None,
+                    archived: false,
                 })
             })
             .to_vec()
@@ -12087,4 +12090,62 @@ fn goal_blocked_event_sets_and_clears_tab_blocked_state() {
     assert!(app.blocked.is_some());
     app.apply(event(4, "t3", "goal_done", json!({})));
     assert!(app.blocked.is_none());
+}
+
+#[test]
+fn archive_commands_and_sessions_picker_toggle() {
+    let mut app = app();
+    app.editor.set("/archive");
+    assert!(matches!(
+        app.key(key(KeyCode::Enter)).as_slice(),
+        [(_, Effect::Archive { session, archived: true })] if session == "s1"
+    ));
+
+    app.editor.set("/archive s2");
+    assert!(matches!(
+        app.key(key(KeyCode::Enter)).as_slice(),
+        [(_, Effect::Archive { session, archived: true })] if session == "s2"
+    ));
+
+    app.editor.set("/unarchive");
+    assert!(matches!(
+        app.key(key(KeyCode::Enter)).as_slice(),
+        [(_, Effect::Archive { session, archived: false })] if session == "s1"
+    ));
+
+    app.editor.set("/unarchive s2");
+    assert!(matches!(
+        app.key(key(KeyCode::Enter)).as_slice(),
+        [(_, Effect::Archive { session, archived: false })] if session == "s2"
+    ));
+
+    app.editor.set("/sessions archived");
+    assert!(matches!(
+        app.key(key(KeyCode::Enter)).as_slice(),
+        [(_, Effect::Sessions)]
+    ));
+    assert!(app.sessions_include_archived);
+
+    let row = popup::session_row(&popup::SessionInfo {
+        unread_count: 0,
+        id: "s-arch".into(),
+        title: "archived work".into(),
+        name: None,
+        workspace: "/tmp/work".into(),
+        busy: false,
+        waiting: false,
+        failed: false,
+        pending: 0,
+        children: 0,
+        backend: None,
+        backend_profile: None,
+        archived: true,
+    });
+    assert!(row.search.contains("archived"));
+    assert!(row.line.to_string().contains("[archived]"));
+
+    app.show_picker(PickerKind::Sessions, "会话（含归档）", vec![row], 0);
+    let effects = app.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+    assert!(matches!(effects.as_slice(), [(_, Effect::Sessions)]));
+    assert!(!app.sessions_include_archived);
 }

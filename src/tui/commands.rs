@@ -114,7 +114,11 @@ pub enum Command {
     New,
     Close,
     Board,
-    Sessions,
+    Sessions(bool),
+    /// `/archive [会话 ID]`
+    Archive(Option<String>),
+    /// `/unarchive [会话 ID]`
+    Unarchive(Option<String>),
     /// `/agent [profile]`
     Agent(Option<String>),
     /// `/fork [prompt]`
@@ -564,7 +568,15 @@ pub fn parse(input: &str) -> Result<Command> {
         "/new" => bare(Command::New),
         "/close" => bare(Command::Close),
         "/board" => bare(Command::Board),
-        "/sessions" | "/resume" => bare(Command::Sessions),
+        "/sessions" | "/resume" => match arg {
+            "" => Ok(Command::Sessions(false)),
+            "archived" | "--archived" => Ok(Command::Sessions(true)),
+            _ => Err("用法: /sessions [archived]".into()),
+        },
+        "/archive" => Ok(Command::Archive((!arg.is_empty()).then(|| arg.to_owned()))),
+        "/unarchive" => Ok(Command::Unarchive(
+            (!arg.is_empty()).then(|| arg.to_owned()),
+        )),
         "/agent" => Ok(Command::Agent((!arg.is_empty()).then(|| arg.to_owned()))),
         "/name" => Ok(Command::Name(text_arg("/name <名字>")?)),
         "/watches" => bare(Command::Watches),
@@ -867,8 +879,8 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "/sessions",
-        "浏览会话 · /resume",
-        "浏览本工作区的会话（别名 `/resume`），选中后在标签页中打开。",
+        "浏览会话 · /resume [archived]",
+        "浏览本工作区的会话（别名 `/resume`），选中后在标签页中打开。\n`/sessions archived` 或弹窗内按 `Ctrl+A` 可切换显示已归档会话。",
     ),
     (
         "/agent",
@@ -879,6 +891,16 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "/name",
         "设置会话名字 · <名字>",
         "设置会话名字 · `/name <名字>`，例如 `/name 重构登录模块`。\n名字显示在标签栏，也是会话选择器与看板上的标签。",
+    ),
+    (
+        "/archive",
+        "归档会话 · [会话 ID]",
+        "归档当前或指定会话 · `/archive [会话 ID]`。\n归档后的会话默认从会话列表中隐藏，可用 `/unarchive` 恢复或 `/sessions archived` 查看。",
+    ),
+    (
+        "/unarchive",
+        "取消归档会话 · [会话 ID]",
+        "恢复已归档的会话 · `/unarchive [会话 ID]`，使其重新显示在默认会话列表中。",
     ),
     (
         "/watches",

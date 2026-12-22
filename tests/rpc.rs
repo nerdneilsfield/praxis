@@ -10,13 +10,14 @@ use praxis::{
         types::{
             DecisionAnswerParams, DecisionAnswerResult, InboxQueueParams, InboxQueueResult,
             MAX_FILE_RPC_BYTES, Origin, ScheduleListParams, ScheduleListResult, ScheduleRunsParams,
-            ScheduleRunsResult, SessionBlobParams, SessionBlobResult, SessionBtwCancelParams,
-            SessionBtwNotification, SessionBtwParams, SessionBtwResult, SessionCreateParams,
-            SessionCreateResult, SessionHistoryPageParams, SessionHistoryPageResult,
-            SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionNotification,
-            SessionPendingResult, SessionRunState, SessionsListParams, TrustStatusKind,
-            TurnStartParams, TurnStartResult, WatchNotification, WorkspaceFileReadParams,
-            WorkspaceFileReadResult, WorkspaceTrustParams, WorkspaceTrustResult,
+            ScheduleRunsResult, SessionArchiveParams, SessionArchiveResult, SessionBlobParams,
+            SessionBlobResult, SessionBtwCancelParams, SessionBtwNotification, SessionBtwParams,
+            SessionBtwResult, SessionCreateParams, SessionCreateResult, SessionHistoryPageParams,
+            SessionHistoryPageResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
+            SessionNotification, SessionPendingResult, SessionRunState, SessionsListParams,
+            TrustStatusKind, TurnStartParams, TurnStartResult, WatchNotification,
+            WorkspaceFileReadParams, WorkspaceFileReadResult, WorkspaceTrustParams,
+            WorkspaceTrustResult,
         },
     },
 };
@@ -7897,6 +7898,7 @@ async fn workspace_file_read_respects_boundaries_and_revision() -> Result<()> {
                 all: None,
                 config: None,
                 origin: None,
+                include_archived: None,
             },
         )
         .await?;
@@ -8067,6 +8069,7 @@ async fn workspace_file_read_respects_boundaries_and_revision() -> Result<()> {
                 all: None,
                 config: None,
                 origin: None,
+                include_archived: None,
             },
         )
         .await?;
@@ -9959,6 +9962,7 @@ env = {{ ACP_NO_LOAD = "1" }}
                 all: Some(true),
                 config: Some(cfg_str.clone()),
                 origin: None,
+                include_archived: None,
             },
         )
         .await?;
@@ -10621,6 +10625,7 @@ args = [{fixture:?}]
                 all: Some(true),
                 config: Some(cfg_str.clone()),
                 origin: None,
+                include_archived: None,
             },
         )
         .await?;
@@ -10692,5 +10697,110 @@ args = [{fixture:?}]
         turn2_text.contains("echo[2|build]: child follow up"),
         "{turn2_text}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn session_archive_hides_from_default_list_and_restores() -> Result<()> {
+    let root = TempDir::new()?;
+    let extra = "\n[[remote]]\nchannel = \"feishu\"\nuser = \"reader\"\nallow = [\"read\"]\n";
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon_with(&root.path, "http://127.0.0.1:9", extra)?;
+    praxis::config::set_project_trust(&state, &workspace, true)?;
+
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-test",
+        env!("CARGO_PKG_VERSION"),
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let ws_str = workspace.display().to_string();
+    let cfg_str = config_path.display().to_string();
+
+    let created: SessionCreateResult = client
+        .request(
+            "session/create",
+            SessionCreateParams {
+                workspace: ws_str.clone(),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: None,
+                config: Some(cfg_str),
+                backend: None,
+                profile: None,
+                worktree: None,
+                branch: None,
+                origin: None,
+            },
+        )
+        .await?;
+    let sid = created.session_id;
+
+    let archived = client.session_archive(&sid, true).await?;
+    assert!(archived.archived);
+    assert!(archived.archived_at.is_some());
+
+    let default_list = client
+        .sessions_list(SessionsListParams {
+            workspace: Some(ws_str.clone()),
+            ..Default::default()
+        })
+        .await?;
+    assert!(!default_list.sessions.iter().any(|s| s.session_id == sid));
+
+    let with_archived = client
+        .sessions_list(SessionsListParams {
+            workspace: Some(ws_str.clone()),
+            include_archived: Some(true),
+            ..Default::default()
+        })
+        .await?;
+    let archived_row = with_archived
+        .sessions
+        .iter()
+        .find(|s| s.session_id == sid)
+        .expect("archived session in include_archived list");
+    assert_eq!(archived_row.archived_at, archived.archived_at);
+
+    let archived_again = client.session_archive(&sid, true).await?;
+    assert!(archived_again.archived);
+    assert_eq!(archived_again.archived_at, archived.archived_at);
+
+    let denied = client
+        .request::<_, SessionArchiveResult>(
+            "session/archive",
+            SessionArchiveParams {
+                session_id: sid.clone(),
+                archived: false,
+                origin: Some(Origin {
+                    channel: "feishu".into(),
+                    user: "reader".into(),
+                }),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        praxis::rpc::client::rpc_error_code(&denied).as_deref(),
+        Some("denied")
+    );
+
+    let unarchived = client.session_archive(&sid, false).await?;
+    assert!(!unarchived.archived);
+    assert_eq!(unarchived.archived_at, None);
+
+    let restored_list = client
+        .sessions_list(SessionsListParams {
+            workspace: Some(ws_str),
+            ..Default::default()
+        })
+        .await?;
+    let restored_row = restored_list
+        .sessions
+        .iter()
+        .find(|s| s.session_id == sid)
+        .expect("unarchived session in default list");
+    assert_eq!(restored_row.archived_at, None);
     Ok(())
 }

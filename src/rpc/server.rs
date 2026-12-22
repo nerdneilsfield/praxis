@@ -249,6 +249,7 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
 
     register_blocking(&mut module, "session/resolve", handlers::session_resolve);
     register_blocking(&mut module, "session/name", handlers::session_name);
+    register_blocking(&mut module, "session/archive", handlers::session_archive);
     register_blocking(&mut module, "session/discard", handlers::session_discard);
     register_blocking(&mut module, "session/watches", handlers::session_watches);
     register_blocking(&mut module, "session/unwatch", handlers::session_unwatch);

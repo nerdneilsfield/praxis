@@ -301,6 +301,11 @@ pub enum Effect {
         session: String,
         name: String,
     },
+    /// `/archive` and `/unarchive`
+    Archive {
+        session: String,
+        archived: bool,
+    },
     /// `/watches`
     Watches(String),
     /// `/schedule`
@@ -656,6 +661,8 @@ pub struct Tab {
     /// `initial` is a message to send as it is, not a line to parse.
     pub initial_literal: bool,
     pub state_loaded: bool,
+    /// Whether the `/sessions` picker includes archived sessions.
+    pub sessions_include_archived: bool,
     /// Effects of a submit that failed, such as asking the daemon again.
     side: Vec<Effect>,
 }
@@ -773,6 +780,7 @@ impl Tab {
             plain_result: false,
             plain_turns: HashSet::new(),
             state_loaded,
+            sessions_include_archived: false,
             initial,
             initial_literal: false,
             side: Vec::new(),
@@ -3107,7 +3115,10 @@ impl Tab {
                     PagerSource::Transcript,
                 )));
             }
-            KeyCode::Char('p') if ctrl => return vec![Effect::Sessions],
+            KeyCode::Char('p') if ctrl => {
+                self.sessions_include_archived = false;
+                return vec![Effect::Sessions];
+            }
             KeyCode::Char('g') if ctrl => return vec![Effect::Board],
             #[cfg(not(unix))]
             KeyCode::Char('z') if ctrl => {
@@ -4057,6 +4068,13 @@ impl Tab {
                             !picker.preview.focused && picker.current().is_some();
                         Vec::new()
                     }
+                    KeyCode::Char('a')
+                        if picker.kind == PickerKind::Sessions
+                            && key.modifiers.contains(KeyModifiers::CONTROL) =>
+                    {
+                        self.sessions_include_archived = !self.sessions_include_archived;
+                        vec![Effect::Sessions]
+                    }
                     code if picker.preview.focused && code != KeyCode::Enter => {
                         let page = picker.page.get() as isize;
                         match code {
@@ -4952,7 +4970,7 @@ impl Tab {
                 Command::Query(_)
                 | Command::Help
                 | Command::Version
-                | Command::Sessions
+                | Command::Sessions(_)
                 | Command::Agent(_)
                 | Command::Board
                 | Command::New
@@ -5151,6 +5169,24 @@ impl Tab {
                 let session = self.session.clone().ok_or("没有活动会话")?;
                 vec![Effect::Name { session, name }]
             }
+            Command::Archive(target) => {
+                let session = target
+                    .or_else(|| self.session.clone())
+                    .ok_or("没有活动会话")?;
+                vec![Effect::Archive {
+                    session,
+                    archived: true,
+                }]
+            }
+            Command::Unarchive(target) => {
+                let session = target
+                    .or_else(|| self.session.clone())
+                    .ok_or("没有活动会话")?;
+                vec![Effect::Archive {
+                    session,
+                    archived: false,
+                }]
+            }
             Command::Watches => {
                 let session = self.session.clone().ok_or("没有活动会话")?;
                 vec![Effect::Watches(session)]
@@ -5246,7 +5282,10 @@ impl Tab {
             Command::New => vec![Effect::Open(None)],
             Command::Close => vec![Effect::Close],
             Command::Board => vec![Effect::Board],
-            Command::Sessions => vec![Effect::Sessions],
+            Command::Sessions(archived) => {
+                self.sessions_include_archived = archived;
+                vec![Effect::Sessions]
+            }
             Command::Agent(None) => vec![Effect::AgentProfiles],
             Command::Agent(Some(profile)) => vec![Effect::CreateAcpSession(profile)],
             Command::Fork(prompt) => vec![Effect::Fork {

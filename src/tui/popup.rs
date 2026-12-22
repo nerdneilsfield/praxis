@@ -1729,6 +1729,7 @@ pub struct SessionInfo {
     pub children: usize,
     pub backend: Option<String>,
     pub backend_profile: Option<String>,
+    pub archived: bool,
 }
 
 pub fn agent_profile_row(info: &crate::rpc::types::AgentProfileInfo) -> PickerRow {
@@ -1835,13 +1836,17 @@ pub fn session_row(info: &SessionInfo) -> PickerRow {
             theme::muted(),
         ));
     }
+    if info.archived {
+        spans.push(Span::styled("  [archived]", theme::muted()));
+    }
     PickerRow {
         id: info.id.clone(),
         search: format!(
-            "{} {} {}",
+            "{} {} {}{}",
             info.name.as_deref().unwrap_or(""),
             info.title,
-            workspace_label(&info.workspace)
+            workspace_label(&info.workspace),
+            if info.archived { " archived" } else { "" }
         ),
         line: Line::from(spans),
         group: Some(info.workspace.clone()),

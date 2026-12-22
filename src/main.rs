@@ -17,11 +17,11 @@ use praxis::{
         GroupNameParams, GroupSendParams, GroupSendResult, InboxDismissParams, InboxDismissResult,
         InboxQueueParams, InboxQueueResult, InboxRedirectParams, InboxRedirectResult,
         InboxSteerParams, InboxSteerResult, ModelsListParams, ScheduleAddParams, ScheduleInfo,
-        ScheduleListParams, ScheduleListResult, ScheduleRemoveParams, SessionForkResult,
-        SessionHistoryParams, SessionHistoryResult, SessionNameParams, SessionNameResult,
-        SessionPendingResult, SessionReplyResult, SessionUnwatchParams, SessionWatchesParams,
-        SessionWatchesResult, SessionWorktreeRemoveParams, TurnCancelParams, TurnCancelResult,
-        WorkspaceConfigParams,
+        ScheduleListParams, ScheduleListResult, ScheduleRemoveParams, SessionArchiveParams,
+        SessionArchiveResult, SessionForkResult, SessionHistoryParams, SessionHistoryResult,
+        SessionNameParams, SessionNameResult, SessionPendingResult, SessionReplyResult,
+        SessionUnwatchParams, SessionWatchesParams, SessionWatchesResult,
+        SessionWorktreeRemoveParams, TurnCancelParams, TurnCancelResult, WorkspaceConfigParams,
     },
     schedule::{ScheduleKind, format_local},
     todo::{TodoInput, TodoItem},
@@ -316,6 +316,9 @@ enum Action {
         /// Every workspace, with child sessions indented under their owner
         #[arg(long)]
         all: bool,
+        /// Include archived sessions
+        #[arg(long)]
+        archived: bool,
         #[arg(long)]
         json: bool,
     },
@@ -882,6 +885,16 @@ enum SessionOp {
     },
     /// Set this session's name. The name is unique across the daemon
     Name { name: String },
+    /// Archive this session so default session lists hide it
+    Archive {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restore an archived session to default session lists
+    Unarchive {
+        #[arg(long)]
+        json: bool,
+    },
     /// List the watches this session set
     Watches,
     /// Delete one watch of this session
@@ -1162,6 +1175,7 @@ async fn rpc_continued_session(
             .sessions_list(SessionsListParams {
                 workspace: Some(workspace.to_owned()),
                 all: Some(false),
+                include_archived: None,
                 config: None,
                 origin: None,
             })
@@ -1206,6 +1220,7 @@ async fn collect_workspaces(
         .sessions_list(SessionsListParams {
             workspace: None,
             all: Some(true),
+            include_archived: None,
             config: cfg_arg.map(str::to_owned),
             origin: None,
         })
@@ -1277,6 +1292,7 @@ async fn resolve_target_workspace_and_session(
                 .sessions_list(SessionsListParams {
                     workspace: None,
                     all: Some(true),
+                    include_archived: None,
                     config: cfg_arg.map(str::to_owned),
                     origin: None,
                 })
@@ -1362,6 +1378,8 @@ fn action_forbids_stdout_logs(action: Option<&Action>, is_tui: bool) -> bool {
                 | SessionOp::Model { json: true, .. }
                 | SessionOp::Effort { json: true, .. }
                 | SessionOp::Goal { json: true, .. }
+                | SessionOp::Archive { json: true }
+                | SessionOp::Unarchive { json: true }
                 | SessionOp::Todo {
                     action: TodoAction::Show { json: true },
                 }
@@ -1536,7 +1554,7 @@ fn cli() -> Result<ExitCode> {
         );
     }
     if list_sessions {
-        sessions(&global, &target, global.workspace.is_none(), false)?;
+        sessions(&global, &target, global.workspace.is_none(), false, false)?;
         return Ok(ExitCode::SUCCESS);
     }
     if list_workspaces {
@@ -1879,7 +1897,11 @@ fn cli() -> Result<ExitCode> {
         } => {
             return import_command(&global, &target, &source, workspace.as_deref(), yes, json);
         }
-        Action::Sessions { all, json } => sessions(&global, &target, all, json)?,
+        Action::Sessions {
+            all,
+            archived,
+            json,
+        } => sessions(&global, &target, all, archived, json)?,
         Action::Agent { op } => agent_command(&global, &target, op)?,
         #[cfg(feature = "local")]
         Action::Groups => groups(&global, &target)?,
@@ -3396,7 +3418,13 @@ fn agent_command(global: &Global, target: &RpcTarget, op: AgentOp) -> Result<()>
     }
 }
 
-fn sessions(global: &Global, target: &RpcTarget, all: bool, json: bool) -> Result<()> {
+fn sessions(
+    global: &Global,
+    target: &RpcTarget,
+    all: bool,
+    archived: bool,
+    json: bool,
+) -> Result<()> {
     let all = all || (target.is_remote() && global.workspace.is_none());
     let ws = workspace_arg(global, target, !all)?;
     let cfg_arg = config_arg(global, target)?;
@@ -3406,6 +3434,7 @@ fn sessions(global: &Global, target: &RpcTarget, all: bool, json: bool) -> Resul
             .sessions_list(SessionsListParams {
                 workspace: (!all).then_some(ws).flatten(),
                 all: Some(all),
+                include_archived: archived.then_some(true),
                 config: cfg_arg,
                 origin: None,
             })
@@ -3427,6 +3456,7 @@ fn sessions(global: &Global, target: &RpcTarget, all: bool, json: bool) -> Resul
                 "name": s.name,
                 "backend": s.backend,
                 "backend_profile": s.backend_profile,
+                "archived_at": s.archived_at,
             })
         })
         .collect();
@@ -3452,6 +3482,27 @@ fn sessions(global: &Global, target: &RpcTarget, all: bool, json: bool) -> Resul
     if json {
         return out_json(&json!({"sessions": rows}));
     }
+    let session_label = |row: &Value| -> Option<String> {
+        let mut label = match (
+            row["name"].as_str(),
+            row["backend"].as_str(),
+            row["backend_profile"].as_str(),
+        ) {
+            (Some(name), Some("acp"), Some(profile)) => Some(format!("{name} [acp:{profile}]")),
+            (None, Some("acp"), Some(profile)) => Some(format!("[acp:{profile}]")),
+            (Some(name), Some("acp"), None) => Some(format!("{name} [acp]")),
+            (None, Some("acp"), None) => Some("[acp]".to_owned()),
+            (Some(name), _, _) => Some(name.to_owned()),
+            (None, _, _) => None,
+        };
+        if !row["archived_at"].is_null() {
+            match label.as_mut() {
+                Some(text) => text.push_str(" [archived]"),
+                None => label = Some("[archived]".to_owned()),
+            }
+        }
+        label
+    };
     let s = cli_style::Style::stdout();
     if s.enabled() && !rows.is_empty() {
         let table_rows: Vec<Vec<cli_style::TableCell>> = rows
@@ -3478,20 +3529,7 @@ fn sessions(global: &Global, target: &RpcTarget, all: bool, json: bool) -> Resul
                         cli_style::dim_cell,
                     ),
                     (
-                        match (
-                            row["name"].as_str(),
-                            row["backend"].as_str(),
-                            row["backend_profile"].as_str(),
-                        ) {
-                            (Some(name), Some("acp"), Some(profile)) => {
-                                format!("{name} [acp:{profile}]")
-                            }
-                            (None, Some("acp"), Some(profile)) => format!("[acp:{profile}]"),
-                            (Some(name), Some("acp"), None) => format!("{name} [acp]"),
-                            (None, Some("acp"), None) => "[acp]".to_owned(),
-                            (Some(name), _, _) => name.to_owned(),
-                            (None, _, _) => "-".to_owned(),
-                        },
+                        session_label(row).unwrap_or_else(|| "-".to_owned()),
                         cli_style::plain_cell,
                     ),
                     (row["pending"].to_string(), cli_style::dim_cell),
@@ -3514,18 +3552,7 @@ fn sessions(global: &Global, target: &RpcTarget, all: bool, json: bool) -> Resul
     } else {
         for row in &rows {
             let indent = if row["parent"].is_null() { "" } else { "  " };
-            let name = match (
-                row["name"].as_str(),
-                row["backend"].as_str(),
-                row["backend_profile"].as_str(),
-            ) {
-                (Some(name), Some("acp"), Some(profile)) => format!("\t{name} [acp:{profile}]"),
-                (None, Some("acp"), Some(profile)) => format!("\t[acp:{profile}]"),
-                (Some(name), Some("acp"), None) => format!("\t{name} [acp]"),
-                (None, Some("acp"), None) => "\t[acp]".to_owned(),
-                (Some(name), _, _) => format!("\t{name}"),
-                (None, _, _) => String::new(),
-            };
+            let name = session_label(row).map_or_else(String::new, |label| format!("\t{label}"));
             out(format!(
                 "{indent}{}\t{}\tseq {}\t{}\t{}{name}\tpending {}",
                 row["session_id"].as_str().unwrap_or_default(),
@@ -4261,6 +4288,34 @@ fn session_command(
                     .map_err(rpc_error)?;
                 out(format!("name {}", res.name))?;
             }
+            Archive { json } | Unarchive { json } => {
+                let archived = matches!(op, Archive { .. });
+                let res: SessionArchiveResult = client
+                    .request(
+                        "session/archive",
+                        SessionArchiveParams {
+                            session_id: id.to_owned(),
+                            archived,
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)?;
+                if json {
+                    out_json(&json!({
+                        "session_id": id,
+                        "archived": res.archived,
+                        "archived_at": res.archived_at,
+                    }))?;
+                } else {
+                    let verb = if res.archived {
+                        "archived"
+                    } else {
+                        "unarchived"
+                    };
+                    out(format!("{verb} {id}"))?;
+                }
+            }
             Watches => {
                 let res: SessionWatchesResult = client
                     .request(
@@ -4418,6 +4473,7 @@ fn schedule_command(global: &Global, target: &RpcTarget, op: ScheduleAction) -> 
                             .sessions_list(SessionsListParams {
                                 workspace: ws,
                                 all: Some(false),
+                                include_archived: None,
                                 config: None,
                                 origin: None,
                             })

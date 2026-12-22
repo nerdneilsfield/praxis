@@ -186,7 +186,7 @@ pub(crate) struct History {
 /// Serializes SQLite schema creation/migration inside this process.
 static MIGRATE: Mutex<()> = Mutex::new(());
 
-const SCHEMA_VERSION: i64 = 23;
+const SCHEMA_VERSION: i64 = 24;
 const MAX_POOLED_DBS: usize = 16;
 const MAX_IDLE_PER_DB: usize = 8;
 const MAX_MIGRATED_KEYS: usize = 128;
@@ -378,7 +378,7 @@ fn backfill_projects(db: &Connection) -> Result<()> {
 }
 
 /// Schema steps in order: the first creates version 3, each later one adds one.
-const MIGRATIONS: [&str; 21] = [
+const MIGRATIONS: [&str; 22] = [
     include_str!("../migrations/001.sql"),
     include_str!("../migrations/002.sql"),
     include_str!("../migrations/003.sql"),
@@ -400,6 +400,7 @@ const MIGRATIONS: [&str; 21] = [
     include_str!("../migrations/019.sql"),
     include_str!("../migrations/020.sql"),
     include_str!("../migrations/021.sql"),
+    include_str!("../migrations/022.sql"),
 ];
 
 fn open_configured(db_path: &Path) -> Result<Connection> {
@@ -470,7 +471,7 @@ fn ensure_migrated(db: &mut Connection) -> Result<()> {
             let from_version = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
             let step = match from_version {
                 0 => 0,
-                v @ 3..=22 => v - 2,
+                v @ 3..=23 => v - 2,
                 SCHEMA_VERSION => break,
                 v => {
                     tracing::error!(
@@ -1360,6 +1361,7 @@ pub struct Summary {
     pub unattended: u32,
     pub backend: Option<String>,
     pub backend_profile: Option<String>,
+    pub archived_at: Option<i64>,
 }
 
 fn pending_inbox_count_on(db: &Connection, session: &str) -> Result<usize> {
@@ -1399,21 +1401,23 @@ type RawSummaryRow = (
     i64,
     String,
     Option<String>,
+    Option<i64>,
 );
 
 fn summary_rows(
     db: &Connection,
     project: Option<&str>,
     children: bool,
+    include_archived: bool,
 ) -> Result<Vec<RawSummaryRow>> {
     let mut stmt = db.prepare(
         "SELECT id, workspace, project, COALESCE((SELECT MAX(seq) FROM events WHERE session_id=sessions.id),0),
-                parent_session, name, group_name, unattended_wakes, backend, backend_profile
-         FROM sessions WHERE (?2 OR parent_session IS NULL) AND (?1 IS NULL OR project=?1)
+                parent_session, name, group_name, unattended_wakes, backend, backend_profile, archived_at
+         FROM sessions WHERE (?2 OR parent_session IS NULL) AND (?1 IS NULL OR project=?1) AND (?3 OR archived_at IS NULL)
          ORDER BY COALESCE((SELECT MAX(rowid) FROM events WHERE session_id=sessions.id),0), rowid",
     )?;
     let rows = stmt
-        .query_map(params![project, children], |r| {
+        .query_map(params![project, children, include_archived], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -1425,6 +1429,7 @@ fn summary_rows(
                 r.get::<_, i64>(7)?,
                 r.get::<_, String>(8)?,
                 r.get::<_, Option<String>>(9)?,
+                r.get::<_, Option<i64>>(10)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1444,7 +1449,7 @@ pub fn summaries(workspace: Option<&Path>, state: &Path, children: bool) -> Resu
         None => None,
     };
     let db = connect(&state)?;
-    let rows = summary_rows(&db, project.as_deref(), children)?;
+    let rows = summary_rows(&db, project.as_deref(), children, false)?;
     rows.into_iter()
         .map(
             |(
@@ -1458,6 +1463,7 @@ pub fn summaries(workspace: Option<&Path>, state: &Path, children: bool) -> Resu
                 unattended,
                 backend,
                 backend_profile,
+                archived_at,
             )| {
                 let pending = pending_inbox_count_on(&db, &id)?;
                 Ok(Summary {
@@ -1472,6 +1478,7 @@ pub fn summaries(workspace: Option<&Path>, state: &Path, children: bool) -> Resu
                     unattended: unattended.max(0) as u32,
                     backend: (backend != "native").then_some(backend),
                     backend_profile,
+                    archived_at,
                 })
             },
         )
@@ -1485,6 +1492,7 @@ pub(crate) fn list_summaries(
     children: bool,
     max_unattended_wakes: u32,
     admitted: Option<&[String]>,
+    include_archived: bool,
 ) -> Result<Vec<ListSummary>> {
     if !state.join("history.db").exists() {
         return Ok(Vec::new());
@@ -1495,7 +1503,7 @@ pub(crate) fn list_summaries(
         None => None,
     };
     let db = connect(&state)?;
-    let rows = summary_rows(&db, project.as_deref(), children)?;
+    let rows = summary_rows(&db, project.as_deref(), children, include_archived)?;
     let mut out = Vec::with_capacity(rows.len());
     for (
         id,
@@ -1508,6 +1516,7 @@ pub(crate) fn list_summaries(
         unattended,
         backend,
         backend_profile,
+        archived_at,
     ) in rows
     {
         if let Some(allowed) = admitted
@@ -1533,6 +1542,7 @@ pub(crate) fn list_summaries(
                 unattended,
                 backend: (backend != "native").then_some(backend),
                 backend_profile,
+                archived_at,
             },
             brief,
             depth,
@@ -2119,6 +2129,43 @@ pub fn rename_session(state: &Path, id: &str, name: &str) -> Result<()> {
             Err(format!("name {name} is already in use").into())
         }
         Err(error) => Err(error.into()),
+    }
+}
+
+/// Archive or unarchive a session without taking its writer lock.
+pub fn set_session_archived(state: &Path, id: &str, archived: bool) -> Result<Option<i64>> {
+    let db = open_state(state)?;
+    if archived {
+        let current: Option<Option<i64>> = db
+            .query_row(
+                "SELECT archived_at FROM sessions WHERE id=?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match current {
+            None => Err(format!("unknown session {id}").into()),
+            Some(Some(ts)) => Ok(Some(ts)),
+            Some(None) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as i64;
+                db.execute(
+                    "UPDATE sessions SET archived_at=?2 WHERE id=?1",
+                    params![id, now],
+                )?;
+                Ok(Some(now))
+            }
+        }
+    } else {
+        match db.execute(
+            "UPDATE sessions SET archived_at=NULL WHERE id=?1",
+            params![id],
+        )? {
+            0 => Err(format!("unknown session {id}").into()),
+            _ => Ok(None),
+        }
     }
 }
 

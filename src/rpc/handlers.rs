@@ -19,32 +19,32 @@ use super::{
         JobsReadResult, JobsStartParams, JobsStopParams, MAX_FILE_RPC_BYTES, ModelsListParams,
         Origin, RpcErrorCode, RpcErrorData, ScheduleAddParams, ScheduleInfo, ScheduleListParams,
         ScheduleListResult, ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult,
-        SessionAskUserParams, SessionAskUserResult, SessionBlobParams, SessionBlobResult,
-        SessionBtwCancelParams, SessionBtwParams, SessionBtwResult, SessionCreateParams,
-        SessionCreateResult, SessionDiscardResult, SessionEnqueueParams, SessionEvent,
-        SessionExportParams, SessionExportResult, SessionForkParams, SessionForkResult,
-        SessionHandoffParams, SessionHandoffReadParams, SessionHistoryAroundParams,
-        SessionHistoryAroundResult, SessionHistoryPageParams, SessionHistoryPageResult,
-        SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionImportParams,
-        SessionImportPreviewParams, SessionImportPreviewResult, SessionImportResult,
-        SessionNameParams, SessionNameResult, SessionPeerControlParams, SessionPeerStatusResult,
-        SessionPeersResult, SessionPendingResult, SessionQuestionReplyParams, SessionReplyResult,
-        SessionResolveParams, SessionResolveResult, SessionRevertResult, SessionRunState,
-        SessionSummary, SessionUnwatchParams, SessionWatchInfo, SessionWatchParams,
-        SessionWatchResult, SessionWatchesParams, SessionWatchesResult, SessionWebSearchesParams,
-        SessionWebSearchesResult, SessionWorktreeRemoveParams, SessionsListParams,
-        SessionsListResult, SkillsReadParams, SkillsReadResult, TerminalCloseParams,
-        TerminalCreateParams, TerminalInfo, TerminalListParams, TerminalListResult,
-        TerminalResizeParams, TerminalSubscribeParams, TerminalWriteParams, TrustStatusKind,
-        TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult, UiPanelInfo,
-        UiPanelsParams, UiPanelsResult, WebCrawlParams, WebFetchParams, WebFetchResult,
-        WebMapParams, WebScrapeParams, WebSearchParams, WebSearchRecord, WebSearchRpcResult,
-        WorkspaceCompleteParams, WorkspaceCompleteResult, WorkspaceConfigParams,
-        WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceFileReadParams, WorkspaceFileReadResult,
-        WorkspaceFileWriteParams, WorkspaceFileWriteResult, WorkspaceGitActionParams,
-        WorkspaceGitActionResult, WorkspaceGitResult, WorkspaceGitStatusParams,
-        WorkspaceGitStatusResult, WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams,
-        WorkspaceTrustResult,
+        SessionArchiveParams, SessionArchiveResult, SessionAskUserParams, SessionAskUserResult,
+        SessionBlobParams, SessionBlobResult, SessionBtwCancelParams, SessionBtwParams,
+        SessionBtwResult, SessionCreateParams, SessionCreateResult, SessionDiscardResult,
+        SessionEnqueueParams, SessionEvent, SessionExportParams, SessionExportResult,
+        SessionForkParams, SessionForkResult, SessionHandoffParams, SessionHandoffReadParams,
+        SessionHistoryAroundParams, SessionHistoryAroundResult, SessionHistoryPageParams,
+        SessionHistoryPageResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
+        SessionImportParams, SessionImportPreviewParams, SessionImportPreviewResult,
+        SessionImportResult, SessionNameParams, SessionNameResult, SessionPeerControlParams,
+        SessionPeerStatusResult, SessionPeersResult, SessionPendingResult,
+        SessionQuestionReplyParams, SessionReplyResult, SessionResolveParams, SessionResolveResult,
+        SessionRevertResult, SessionRunState, SessionSummary, SessionUnwatchParams,
+        SessionWatchInfo, SessionWatchParams, SessionWatchResult, SessionWatchesParams,
+        SessionWatchesResult, SessionWebSearchesParams, SessionWebSearchesResult,
+        SessionWorktreeRemoveParams, SessionsListParams, SessionsListResult, SkillsReadParams,
+        SkillsReadResult, TerminalCloseParams, TerminalCreateParams, TerminalInfo,
+        TerminalListParams, TerminalListResult, TerminalResizeParams, TerminalSubscribeParams,
+        TerminalWriteParams, TrustStatusKind, TurnCancelParams, TurnCancelResult, TurnStartParams,
+        TurnStartResult, UiPanelInfo, UiPanelsParams, UiPanelsResult, WebCrawlParams,
+        WebFetchParams, WebFetchResult, WebMapParams, WebScrapeParams, WebSearchParams,
+        WebSearchRecord, WebSearchRpcResult, WorkspaceCompleteParams, WorkspaceCompleteResult,
+        WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceFileReadParams,
+        WorkspaceFileReadResult, WorkspaceFileWriteParams, WorkspaceFileWriteResult,
+        WorkspaceGitActionParams, WorkspaceGitActionResult, WorkspaceGitResult,
+        WorkspaceGitStatusParams, WorkspaceGitStatusResult, WorkspaceListParams,
+        WorkspaceListResult, WorkspaceTrustParams, WorkspaceTrustResult,
     },
 };
 use crate::{
@@ -1177,6 +1177,7 @@ pub(super) fn sessions_list(
         all,
         svc.settings.agents.max_unattended_wakes,
         admitted_filter,
+        params.include_archived.unwrap_or(false),
     )
     .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
 
@@ -1240,6 +1241,7 @@ pub(super) fn sessions_list(
             unattended: summary.unattended,
             limited: row.limited,
             blocked,
+            archived_at: summary.archived_at,
         });
     }
 
@@ -3527,6 +3529,26 @@ pub(super) fn session_name(
     history::rename_session(&svc.state, &params.session_id, &params.name)
         .map_err(|e| map_op_err(OpError::classify(e)))?;
     Ok(SessionNameResult { name: params.name })
+}
+
+pub(super) fn session_archive(
+    svc: &Service,
+    params: SessionArchiveParams,
+) -> std::result::Result<SessionArchiveResult, ErrorObjectOwned> {
+    authorize_session(
+        svc,
+        params.origin.as_ref(),
+        Permission::Control,
+        &params.session_id,
+        None,
+    )?;
+    let archived_at =
+        history::set_session_archived(&svc.state, &params.session_id, params.archived)
+            .map_err(|e| map_op_err(OpError::classify(e)))?;
+    Ok(SessionArchiveResult {
+        archived: params.archived,
+        archived_at,
+    })
 }
 
 /// Remove a session that never got a user message, such as one an editor

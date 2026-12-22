@@ -369,6 +369,7 @@ impl McpServer {
                     all: Some(true),
                     config: None,
                     origin: None,
+                    include_archived: None,
                 },
             )
             .await?;
@@ -711,6 +712,7 @@ When you need workflow details, call `praxis_skills_read` with \"praxis-acp\" \
                 all: Some(true),
                 config: None,
                 origin: None,
+                include_archived: None,
             },
         );
         let profiles_fut = self.rpc_request::<_, AgentsProfilesResult>(
