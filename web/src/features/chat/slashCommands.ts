@@ -2,6 +2,7 @@ import { rpc, newClientMsgId } from "../../rpc/client";
 import type { ControlOp } from "../../rpc/types.generated";
 import { JAPANESE_PALETTES, useAppStore, type JapanesePaletteId } from "../../stores/app";
 import { copyText } from "@/utils/clipboard";
+import { parseWorkspaceLinkTarget } from "../../utils/workspacePath";
 
 export interface SlashCommandDef {
   name: string;
@@ -423,9 +424,11 @@ export async function executeSlashOrBang(
         store.openRightTab("files");
         return true;
       }
-      const match = /^(.+?):(\d+)$/.exec(arg);
-      const path = match ? match[1] : arg;
-      const line = match ? Number(match[2]) : null;
+      const { path, line } = parseWorkspaceLinkTarget(arg, ctx.workspace);
+      if (!path) {
+        store.openRightTab("files");
+        return true;
+      }
       store.openWorkspaceFile({
         workspace: ctx.workspace,
         path,

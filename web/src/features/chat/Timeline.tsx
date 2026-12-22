@@ -736,13 +736,14 @@ const ExecCard: React.FC<{
   item: ExecPair;
   sessionId: string;
   expandByDefault: boolean;
-  expanded: boolean;
-  onToggle: () => void;
-}> = React.memo(({ item, sessionId, expandByDefault, expanded, onToggle }) => {
+  expandedOverride: boolean | undefined;
+  onToggle: (defaultExpanded: boolean) => void;
+}> = React.memo(({ item, sessionId, expandByDefault, expandedOverride, onToggle }) => {
   const [fullOutput, setFullOutput] = useState<string | null>(null);
   const [loadingOutput, setLoadingOutput] = useState(false);
 
-  const showDetails = expanded || expandByDefault || !item.ok;
+  const defaultExpanded = expandByDefault || !item.ok;
+  const showDetails = expandedOverride ?? defaultExpanded;
   const firstLine = (item.command || "").split("\n")[0]?.slice(0, 140) || "(command)";
   const dur =
     item.durationMs !== undefined
@@ -777,7 +778,8 @@ const ExecCard: React.FC<{
       <div className="flex items-center gap-1.5">
         <button
           type="button"
-          onClick={onToggle}
+          onClick={() => onToggle(defaultExpanded)}
+          aria-expanded={showDetails}
           className="flex min-w-0 flex-1 items-center gap-2 rounded py-1 text-left text-xs hover:bg-[var(--bg-hover)]"
         >
           {showDetails ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
@@ -1019,10 +1021,10 @@ interface TimelineRowProps {
   isHighlighted: boolean;
   isSearchMatch: boolean;
   isSearchActiveMatch: boolean;
-  onToggleCall: (key: string) => void;
+  onToggleCall: (key: string, defaultExpanded?: boolean) => void;
   onToggleGroup: (seq: number) => void;
   onOpenLightbox: (url: string) => void;
-  onOpenFile: (relPath: string) => void;
+  onOpenFile: (relPath: string, line?: number | null) => void;
   onOpenDiff: () => void;
   onOpenJobs: () => void;
   onTriggerPanel: (panel: UiPanelInfo, actionName: string, label: string) => void;
@@ -1268,8 +1270,8 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
             item={item}
             sessionId={sessionId}
             expandByDefault={detailConfig.expandToolDetails}
-            expanded={Boolean(expandedCalls[key])}
-            onToggle={() => onToggleCall(key)}
+            expandedOverride={expandedCalls[key]}
+            onToggle={(defaultExpanded) => onToggleCall(key, defaultExpanded)}
           />
         </div>
       );
@@ -1316,8 +1318,8 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
                     item={sub}
                     sessionId={sessionId}
                     expandByDefault={detailConfig.expandToolDetails}
-                    expanded={Boolean(expandedCalls[key])}
-                    onToggle={() => onToggleCall(key)}
+                    expandedOverride={expandedCalls[key]}
+                    onToggle={(defaultExpanded) => onToggleCall(key, defaultExpanded)}
                   />
                 );
               })}
@@ -1453,13 +1455,69 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
         : item.tone === "warn"
           ? "var(--warn)"
           : "var(--text-secondary)";
+    if (item.tone === "error") {
+      const noticeKey = `notice:${item.seq}`;
+      const isExpanded = expandedCalls[noticeKey] ?? true;
+      const preview = item.text.split("\n")[0]?.slice(0, 140) || "";
+      return (
+        <div
+          id={`seq-${sessionId}-${item.seq}`}
+          style={{
+            ...ringStyle,
+            borderColor: "var(--danger)",
+            background: "var(--danger-soft)",
+          }}
+          className="group rounded-md border px-2.5 py-1.5 text-xs"
+        >
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => onToggleCall(noticeKey, true)}
+              aria-expanded={isExpanded}
+              className="flex min-w-0 flex-1 items-center gap-1.5 rounded py-0.5 text-left hover:bg-[var(--bg-hover)]"
+            >
+              {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              <AlertTriangle size={13} className="shrink-0" style={{ color: "var(--danger)" }} />
+              <span className="shrink-0 font-semibold" style={{ color: toneColor }}>
+                {item.label}
+              </span>
+              {!isExpanded && preview && (
+                <span className="truncate" style={{ color: "var(--text-secondary)" }}>
+                  {preview}
+                </span>
+              )}
+              {item.at && (
+                <span
+                  className="tabular ml-auto shrink-0 text-[11px]"
+                  style={{ color: "var(--text-muted)" }}
+                  title={formatFullDateTime(item.at)}
+                >
+                  {formatShortTime(item.at)}
+                </span>
+              )}
+            </button>
+            <div className="shrink-0 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
+              <CopyBtn text={item.text} title="复制错误内容" />
+            </div>
+          </div>
+          {isExpanded && (
+            <div
+              className="mt-1.5 whitespace-pre-wrap break-words border-t pt-1.5"
+              style={{ borderColor: "var(--border-subtle)", color: "var(--text-primary)" }}
+            >
+              {item.text}
+            </div>
+          )}
+        </div>
+      );
+    }
     return (
       <div
         id={`seq-${sessionId}-${item.seq}`}
         style={{
           ...ringStyle,
-          borderColor: item.tone === "error" ? "var(--danger)" : "var(--border-subtle)",
-          background: item.tone === "error" ? "var(--danger-soft)" : "var(--bg-surface)",
+          borderColor: "var(--border-subtle)",
+          background: "var(--bg-surface)",
         }}
         className="rounded-md border px-3 py-2 text-xs"
       >
@@ -2032,7 +2090,8 @@ export const Timeline: React.FC<TimelineProps> = ({
   };
 
   const handleToggleCall = useCallback(
-    (key: string) => toggleCallExpanded(sessionId, key),
+    (key: string, defaultExpanded = false) =>
+      toggleCallExpanded(sessionId, key, defaultExpanded),
     [sessionId, toggleCallExpanded],
   );
   const handleToggleGroup = useCallback(
@@ -2040,7 +2099,13 @@ export const Timeline: React.FC<TimelineProps> = ({
     [],
   );
   const handleOpenFile = useCallback(
-    (rel: string) => openWorkspaceFile({ workspace, path: rel, mode: "preview" }),
+    (rel: string, line?: number | null) =>
+      openWorkspaceFile({
+        workspace,
+        path: rel,
+        mode: line ? "source" : "preview",
+        line,
+      }),
     [workspace, openWorkspaceFile],
   );
   const handleOpenDiff = useCallback(() => openRightTab("diff"), [openRightTab]);

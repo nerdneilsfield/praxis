@@ -7993,6 +7993,21 @@ async fn workspace_file_read_respects_boundaries_and_revision() -> Result<()> {
         );
     }
 
+    // Absolute path inside canonical workspace root resolves to its workspace-relative path.
+    let abs_inside = ws.canonicalize()?.join("笔记 目录/测试 计划.md");
+    let read_abs_inside: WorkspaceFileReadResult = client
+        .request(
+            "workspace/fileRead",
+            WorkspaceFileReadParams {
+                workspace: ws_str.clone(),
+                path: abs_inside.display().to_string(),
+                origin: None,
+                if_revision: None,
+            },
+        )
+        .await?;
+    assert_eq!(read_abs_inside.path, "笔记 目录/测试 计划.md");
+
     let err_abs = client
         .request::<_, WorkspaceFileReadResult>(
             "workspace/fileRead",

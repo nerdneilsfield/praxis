@@ -7,6 +7,7 @@ import { rawWorkspaceFileUrl } from "../rpc/auth";
 import { useAppStore } from "../stores/app";
 import { copyText } from "@/utils/clipboard";
 import { hljs } from "@/utils/hljs";
+import { normalizeWorkspacePath, parseWorkspaceLinkTarget } from "../utils/workspacePath";
 
 const REMARK_PLUGINS = [remarkGfm, remarkMath];
 const EMPTY_REHYPE_PLUGINS: Array<any> = [];
@@ -83,18 +84,6 @@ function resolvePaletteMermaidVars(theme: "dark" | "light") {
     textColor: get("--text-primary", theme === "dark" ? "#f2f0ea" : "#262626"),
     fontFamily: get("--font-sans", "sans-serif"),
   };
-}
-
-function resolveRelativePath(baseDir: string, rel: string): string {
-  const clean = rel.split(/[?#]/)[0];
-  const parts = (baseDir ? `${baseDir}/${clean}` : clean).split("/");
-  const out: string[] = [];
-  for (const p of parts) {
-    if (!p || p === ".") continue;
-    if (p === "..") out.pop();
-    else out.push(p);
-  }
-  return out.join("/");
 }
 
 /**
@@ -389,7 +378,7 @@ export interface RichMarkdownProps {
   workspace?: string;
   filePath?: string;
   streaming?: boolean;
-  onOpenWorkspaceLink?: (relPath: string) => void;
+  onOpenWorkspaceLink?: (relPath: string, line?: number | null) => void;
   onToggleCheckbox?: (checkboxIndex: number) => void;
 }
 
@@ -399,7 +388,7 @@ const SingleMarkdownBlock: React.FC<{
   baseDir: string;
   streaming?: boolean;
   katexReady?: boolean;
-  onOpenWorkspaceLink?: (relPath: string) => void;
+  onOpenWorkspaceLink?: (relPath: string, line?: number | null) => void;
   onToggleCheckbox?: (checkboxIndex: number) => void;
 }> = React.memo(({ content, workspace, baseDir, streaming, katexReady, onOpenWorkspaceLink, onToggleCheckbox }) => {
   let checkboxCounter = 0;
@@ -439,21 +428,23 @@ const SingleMarkdownBlock: React.FC<{
           if (
             workspace &&
             resolvedSrc &&
-            !/^(https?:|data:|blob:|\/api\/)/.test(resolvedSrc)
+            !/^(https?:|data:|blob:|\/api\/)/i.test(resolvedSrc)
           ) {
-            const rel = resolveRelativePath(baseDir, resolvedSrc);
+            const clean = resolvedSrc.split(/[?#]/)[0];
+            const rel = normalizeWorkspacePath(clean, workspace, baseDir, true);
             resolvedSrc = rawWorkspaceFileUrl(workspace, rel);
           }
           return <img src={resolvedSrc} alt={alt ?? ""} loading="lazy" {...props} />;
         },
         a({ href, children, ...props }) {
-          if (href && onOpenWorkspaceLink && !/^(https?:|mailto:|#)/.test(href)) {
+          if (href && onOpenWorkspaceLink && !/^(https?:|mailto:|#)/i.test(href)) {
             return (
               <a
                 href={href}
                 onClick={(e) => {
                   e.preventDefault();
-                  onOpenWorkspaceLink(resolveRelativePath(baseDir, href));
+                  const target = parseWorkspaceLinkTarget(href, workspace, baseDir, true);
+                  if (target.path) onOpenWorkspaceLink(target.path, target.line);
                 }}
                 {...props}
               >

@@ -1,0 +1,145 @@
+export interface ResolvedFileTarget {
+  path: string;
+  line: number | null;
+}
+
+function safeDecodeUri(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function normalizeSlashes(raw: string): string {
+  return raw.replace(/\\/g, "/");
+}
+
+function stripFileScheme(raw: string): string {
+  if (/^file:\/\/localhost\//i.test(raw)) {
+    return raw.slice("file://localhost".length);
+  }
+  if (/^file:\/\//i.test(raw)) {
+    return raw.slice("file://".length);
+  }
+  return raw;
+}
+
+function normalizeAbsolutePath(absPath: string): string {
+  const parts = normalizeSlashes(absPath).split("/");
+  const out: string[] = [];
+  for (const p of parts) {
+    if (!p || p === ".") continue;
+    if (p === "..") out.pop();
+    else out.push(p);
+  }
+  return `/${out.join("/")}`;
+}
+
+/**
+ * Normalize a file path (relative, workspace-prefixed absolute, or `file://` URL)
+ * against `workspace` and optional `baseDir` (for relative links inside a file).
+ *
+ * - Relative paths resolve against `baseDir` without adding a leading `/`.
+ * - Absolute paths inside `workspace` are converted to workspace-relative paths.
+ * - Absolute paths outside `workspace` keep their leading `/` so they are never
+ *   silently mangled into `mnt/...`.
+ */
+export function normalizeWorkspacePath(
+  raw: string,
+  workspace?: string,
+  baseDir = "",
+  decodeUri = false,
+): string {
+  let s = raw.trim();
+  if (!s) return "";
+  const hasFileScheme = /^file:\/\//i.test(s);
+  if (hasFileScheme) {
+    s = stripFileScheme(s);
+  }
+  if (decodeUri || hasFileScheme) {
+    s = safeDecodeUri(s);
+  }
+  s = normalizeSlashes(s);
+
+  if (s.startsWith("/")) {
+    const abs = normalizeAbsolutePath(s);
+    const ws = workspace ? normalizeAbsolutePath(workspace).replace(/\/+$/, "") : "";
+    if (ws && ws !== "/" && abs.startsWith(`${ws}/`)) {
+      return abs.slice(ws.length + 1);
+    }
+    return abs;
+  }
+
+  const joined = baseDir ? `${normalizeSlashes(baseDir)}/${s}` : s;
+  const parts = joined.split("/");
+  const out: string[] = [];
+  for (const p of parts) {
+    if (!p || p === ".") continue;
+    if (p === "..") {
+      if (out.length > 0 && out[out.length - 1] !== "..") out.pop();
+      else out.push("..");
+    } else {
+      out.push(p);
+    }
+  }
+  return out.join("/");
+}
+
+/**
+ * Parse a Markdown link href or `/open` argument into `{ path, line }`.
+ * Supports surrounding quotes, `file:///...`, `#L12`, `#L12-L20`, and `:12` suffixes.
+ */
+export function parseWorkspaceLinkTarget(
+  raw: string,
+  workspace?: string,
+  baseDir = "",
+  decodeUri = false,
+): ResolvedFileTarget {
+  let trimmed = raw.trim();
+  let line: number | null = null;
+
+  // Handle quoted `/open "path with spaces":42` form.
+  if (trimmed.startsWith('"') || trimmed.startsWith("'")) {
+    const quote = trimmed[0];
+    const endQuote = trimmed.indexOf(quote, 1);
+    if (endQuote > 1) {
+      const quoted = trimmed.slice(1, endQuote);
+      const after = trimmed.slice(endQuote + 1).trim();
+      const lineMatch = /^:(\d+)(?::\d+)?$/.exec(after);
+      if (lineMatch) {
+        line = Number(lineMatch[1]);
+        trimmed = quoted;
+      } else if (!after) {
+        trimmed = quoted;
+      }
+    }
+  }
+
+  // Extract `#L12` or `#L12-L34` before stripping hash/query.
+  const hashIdx = trimmed.indexOf("#");
+  if (hashIdx >= 0) {
+    const hash = trimmed.slice(hashIdx + 1);
+    const m = /^L(\d+)(?:-L?\d+)?$/i.exec(hash);
+    if (m && line === null) line = Number(m[1]);
+    trimmed = trimmed.slice(0, hashIdx);
+  }
+  const queryIdx = trimmed.indexOf("?");
+  if (queryIdx >= 0) {
+    trimmed = trimmed.slice(0, queryIdx);
+  }
+
+  // Extract trailing `:line` (or `:line:col`) if no line was found yet.
+  if (line === null) {
+    const m = /^(.+?):(\d+)(?::\d+)?$/.exec(trimmed);
+    if (m) {
+      trimmed = m[1];
+      line = Number(m[2]);
+    }
+  }
+
+  return {
+    path: normalizeWorkspacePath(trimmed, workspace, baseDir, decodeUri),
+    line,
+  };
+}

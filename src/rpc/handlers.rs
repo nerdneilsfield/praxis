@@ -2468,13 +2468,17 @@ pub(super) fn resolve_workspace_file(
             "file path is empty or invalid",
         ));
     }
-    let rel = Path::new(raw);
-    if rel.is_absolute() {
-        return Err(rpc_error(
-            RpcErrorCode::Denied,
-            "file path must be relative to workspace",
-        ));
-    }
+    let raw_path = Path::new(raw);
+    let rel = if raw_path.is_absolute() {
+        raw_path.strip_prefix(root).map_err(|_| {
+            rpc_error(
+                RpcErrorCode::Denied,
+                "file path must be relative to workspace",
+            )
+        })?
+    } else {
+        raw_path
+    };
     let mut clean = PathBuf::new();
     for comp in rel.components() {
         match comp {
@@ -2737,13 +2741,17 @@ fn resolve_workspace_new_file(
             "file path is empty or invalid",
         ));
     }
-    let rel = Path::new(raw);
-    if rel.is_absolute() {
-        return Err(rpc_error(
-            RpcErrorCode::Denied,
-            "file path must be relative to workspace",
-        ));
-    }
+    let raw_path = Path::new(raw);
+    let rel = if raw_path.is_absolute() {
+        raw_path.strip_prefix(root).map_err(|_| {
+            rpc_error(
+                RpcErrorCode::Denied,
+                "file path must be relative to workspace",
+            )
+        })?
+    } else {
+        raw_path
+    };
     let mut clean = PathBuf::new();
     for comp in rel.components() {
         match comp {

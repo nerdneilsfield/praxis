@@ -21,6 +21,7 @@ export type DetailPresetId = "text-only" | "compact" | "folded" | "light" | "ful
 export type ViewMode = "chat" | "files" | "git" | "board" | "terminal";
 export type RightDrawerTab = "overview" | "decisions" | "files" | "diff" | "jobs" | "web";
 export type ActiveModal = null | "palette" | "search" | "status" | "help" | "new-acp" | "outline";
+export type SidebarSessionFilter = "all" | "active" | "pinned";
 
 export interface JapanesePaletteMeta {
   id: JapanesePaletteId;
@@ -359,6 +360,16 @@ function loadInitialDensity(): DensityMode {
   return "comfortable";
 }
 
+function loadInitialSidebarFilter(): SidebarSessionFilter {
+  try {
+    const v = localStorage.getItem("praxis-sidebar-filter");
+    if (v === "all" || v === "active" || v === "pinned") return v;
+  } catch {
+    // ignore
+  }
+  return "all";
+}
+
 function loadInitialFontScale(): FontScale {
   try {
     const v = localStorage.getItem("praxis-font-scale");
@@ -591,11 +602,13 @@ interface AppStore {
   terminalDockHeight: number;
   viewMode: ViewMode;
   activeModal: ActiveModal;
+  newAcpWorkspace: string | null;
   statusModalTab: StatusModalTab;
   detailLevel: DetailLevel;
   detailConfig: TimelineDetailConfig;
 
   selectedWorkspace: string | null; // null means All workspaces
+  sidebarFilter: SidebarSessionFilter;
   openTabs: string[];
   activeSessionId: string | null;
   lastGlobalCursor: number;
@@ -638,11 +651,13 @@ interface AppStore {
   setViewMode: (mode: ViewMode) => void;
   toggleStudioFullscreen: (target: "files" | "git" | "terminal") => void;
   setActiveModal: (modal: ActiveModal) => void;
+  openNewAcpModal: (workspace?: string | null) => void;
   cycleDetailLevel: () => void;
   setDetailLevel: (level: DetailLevel) => void;
   setDetailPreset: (preset: Exclude<DetailPresetId, "custom">) => void;
   patchDetailConfig: (patch: Partial<Omit<TimelineDetailConfig, "preset">>) => void;
   setSelectedWorkspace: (ws: string | null) => void;
+  setSidebarFilter: (filter: SidebarSessionFilter) => void;
 
   selectSession: (sessionId: string) => void;
   closeTab: (sessionId: string) => void;
@@ -675,7 +690,7 @@ interface AppStore {
   setPendingQueue: (sessionId: string, pending: InboxEntry[], paused: boolean) => void;
   setPanels: (sessionId: string, panels: UiPanelInfo[]) => void;
   setSessionBlocked: (sessionId: string, blocked: GoalBlock | null) => void;
-  toggleCallExpanded: (sessionId: string, key: string) => void;
+  toggleCallExpanded: (sessionId: string, key: string, defaultExpanded?: boolean) => void;
   setHighlightSeq: (sessionId: string, seq: number | null) => void;
   clearUnreadNew: (sessionId: string) => void;
   bumpUnreadNew: (sessionId: string) => void;
@@ -743,11 +758,13 @@ export const useAppStore = create<AppStore>((set, get) => ({
   terminalDockHeight: loadNumberPref("praxis-terminal-dock-height", 260, 140, 520),
   viewMode: "chat",
   activeModal: null,
+  newAcpWorkspace: null,
   statusModalTab: "daemon",
   detailLevel: 0,
   detailConfig: loadDetailConfig(),
 
   selectedWorkspace: null,
+  sidebarFilter: loadInitialSidebarFilter(),
   openTabs: loadSavedTabs(),
   activeSessionId: loadSavedTabs()[0] ?? null,
   lastGlobalCursor: 0,
@@ -945,7 +962,13 @@ export const useAppStore = create<AppStore>((set, get) => ({
     set((s) => ({
       viewMode: s.viewMode === target ? "chat" : target,
     })),
-  setActiveModal: (activeModal) => set({ activeModal }),
+  setActiveModal: (activeModal) =>
+    set((s) => ({
+      activeModal,
+      newAcpWorkspace: activeModal === "new-acp" ? s.newAcpWorkspace : null,
+    })),
+  openNewAcpModal: (workspace = null) =>
+    set({ activeModal: "new-acp", newAcpWorkspace: workspace }),
   cycleDetailLevel: () =>
     set((s) => {
       const idx = DETAIL_PRESET_ORDER.indexOf(
@@ -1003,6 +1026,14 @@ export const useAppStore = create<AppStore>((set, get) => ({
       return { detailConfig: merged };
     }),
   setSelectedWorkspace: (selectedWorkspace) => set({ selectedWorkspace }),
+  setSidebarFilter: (sidebarFilter) => {
+    try {
+      localStorage.setItem("praxis-sidebar-filter", sidebarFilter);
+    } catch {
+      // ignore
+    }
+    set({ sidebarFilter });
+  },
 
   selectSession: (sessionId) =>
     set((s) => {
@@ -1392,16 +1423,17 @@ export const useAppStore = create<AppStore>((set, get) => ({
       };
     }),
 
-  toggleCallExpanded: (sessionId, key) =>
+  toggleCallExpanded: (sessionId, key, defaultExpanded = false) =>
     set((s) => {
       const cur = s.sessions[sessionId];
       if (!cur) return s;
+      const isExpanded = cur.expandedCalls[key] ?? defaultExpanded;
       return {
         sessions: {
           ...s.sessions,
           [sessionId]: {
             ...cur,
-            expandedCalls: { ...cur.expandedCalls, [key]: !cur.expandedCalls[key] },
+            expandedCalls: { ...cur.expandedCalls, [key]: !isExpanded },
           },
         },
       };

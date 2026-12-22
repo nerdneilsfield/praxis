@@ -48,6 +48,7 @@ import { JsonTreeViewer } from "./JsonTreeViewer";
 import { FileTree } from "./FileTree";
 import { praxisCodeMirrorTheme } from "./cmTheme";
 import { copyText } from "@/utils/clipboard";
+import { normalizeWorkspacePath } from "../../utils/workspacePath";
 
 const CsvTableWorkbench = lazy(() => import("./CsvTableWorkbench"));
 
@@ -426,14 +427,17 @@ export const FileWorkbenchPanel: React.FC<{
   }, [activeTab?.path, activeTab?.autoRefreshedAt]);
 
   const loadFile = async (
-    relPath: string,
+    rawPath: string,
     requestedMode?: "preview" | "source" | "table",
     line?: number | null,
   ) => {
     if (!workspace) return;
+    const reqPath = normalizeWorkspacePath(rawPath, workspace);
+    if (!reqPath) return;
     setLoading(true);
     try {
-      const res = await rpc.call("workspace/fileRead", { workspace, path: relPath });
+      const res = await rpc.call("workspace/fileRead", { workspace, path: reqPath });
+      const relPath = res.path || reqPath;
       const raster = isRasterImagePath(relPath);
       const pdfOrAudio = isPdfPath(relPath) || isAudioPath(relPath);
       let isBinary = raster || pdfOrAudio;
@@ -586,10 +590,12 @@ export const FileWorkbenchPanel: React.FC<{
   }, [checkTabStaleness]);
 
   const openOrActivateFile = (
-    relPath: string,
+    rawPath: string,
     requestedMode?: "preview" | "source" | "table",
     line?: number | null,
   ) => {
+    const relPath = normalizeWorkspacePath(rawPath, workspace);
+    if (!relPath) return;
     const existing = tabsRef.current.find((t) => t.path === relPath);
     if (existing && !existing.isBinary && existing.content !== existing.savedContent) {
       setActivePath(relPath);
@@ -1981,7 +1987,9 @@ export const FileWorkbenchPanel: React.FC<{
                 content={activeTab.content}
                 workspace={workspace}
                 filePath={activeTab.path}
-                onOpenWorkspaceLink={(rel) => openOrActivateFile(rel, "preview")}
+                onOpenWorkspaceLink={(rel, line) =>
+                  openOrActivateFile(rel, line ? "source" : "preview", line)
+                }
                 onToggleCheckbox={toggleMdCheckbox}
               />
             ) : activeTab.mode === "split" && isMarkdownPath(activeTab.path) ? (
@@ -2008,7 +2016,9 @@ export const FileWorkbenchPanel: React.FC<{
                     content={activeTab.content}
                     workspace={workspace}
                     filePath={activeTab.path}
-                    onOpenWorkspaceLink={(rel) => openOrActivateFile(rel, "preview")}
+                    onOpenWorkspaceLink={(rel, line) =>
+                      openOrActivateFile(rel, line ? "source" : "preview", line)
+                    }
                     onToggleCheckbox={toggleMdCheckbox}
                   />
                 </div>

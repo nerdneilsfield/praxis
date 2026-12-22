@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { JAPANESE_PALETTES, useAppStore } from "./app";
 import { dateDayKey, formatDaySeparator, formatShortTime } from "../utils/time";
 import { splitMarkdownBlocks } from "../components/RichMarkdown";
+import { normalizeWorkspacePath, parseWorkspaceLinkTarget } from "../utils/workspacePath";
 
 describe("app store session synchronization invariants", () => {
   test("model_retry rollback truncates UTF-8 safely without splitting multibyte chars", () => {
@@ -391,5 +392,69 @@ describe("app store session synchronization invariants", () => {
     expect(cur.events).toHaveLength(1);
     expect(cur.events[0].seq).toBe(2);
     expect(cur.lastSeq).toBe(12);
+  });
+
+  test("toggleCallExpanded collapses default-expanded errors on first click and toggles back", () => {
+    const sid = "test-collapse-error";
+    const store = useAppStore.getState();
+    store.ensureSession(sid);
+
+    // Failed exec card defaults to expanded (defaultExpanded = true).
+    store.toggleCallExpanded(sid, "42:call-err", true);
+    expect(useAppStore.getState().sessions[sid].expandedCalls["42:call-err"]).toBe(false);
+
+    // Second click expands it again.
+    store.toggleCallExpanded(sid, "42:call-err", true);
+    expect(useAppStore.getState().sessions[sid].expandedCalls["42:call-err"]).toBe(true);
+
+    // Normal collapsed exec card expands on first click.
+    store.toggleCallExpanded(sid, "43:call-ok", false);
+    expect(useAppStore.getState().sessions[sid].expandedCalls["43:call-ok"]).toBe(true);
+  });
+
+  test("normalizeWorkspacePath and parseWorkspaceLinkTarget preserve leading slash on absolute paths", () => {
+    // Absolute path outside workspace must keep leading `/` (never stripped to `mnt/xxx`).
+    expect(normalizeWorkspacePath("/mnt/xxx/report.md", "/home/user/proj")).toBe(
+      "/mnt/xxx/report.md",
+    );
+    expect(parseWorkspaceLinkTarget("/mnt/xxx/report.md", "/home/user/proj", "", true)).toEqual({
+      path: "/mnt/xxx/report.md",
+      line: null,
+    });
+
+    // Absolute path inside workspace strips the workspace prefix cleanly.
+    expect(normalizeWorkspacePath("/mnt/xxx/src/main.rs", "/mnt/xxx")).toBe("src/main.rs");
+    expect(
+      parseWorkspaceLinkTarget("file:///mnt/xxx/src/main.rs#L42-L50", "/mnt/xxx", "", true),
+    ).toEqual({
+      path: "src/main.rs",
+      line: 42,
+    });
+    expect(parseWorkspaceLinkTarget('"/mnt/xxx/my dir/a.md":18', "/mnt/xxx")).toEqual({
+      path: "my dir/a.md",
+      line: 18,
+    });
+
+    // Relative links inside nested Markdown resolve against baseDir and preserve escapes.
+    expect(normalizeWorkspacePath("../src/app.ts", "/mnt/xxx", "docs")).toBe("src/app.ts");
+    expect(normalizeWorkspacePath("../outside.txt", "/mnt/xxx", "")).toBe("../outside.txt");
+  });
+
+  test("sidebarFilter, pinnedSessions, and openNewAcpModal track workspace targeting", () => {
+    const store = useAppStore.getState();
+    store.setSidebarFilter("active");
+    expect(useAppStore.getState().sidebarFilter).toBe("active");
+    store.setSidebarFilter("pinned");
+    expect(useAppStore.getState().sidebarFilter).toBe("pinned");
+    store.setSidebarFilter("all");
+    expect(useAppStore.getState().sidebarFilter).toBe("all");
+
+    store.openNewAcpModal("/mnt/project-a");
+    expect(useAppStore.getState().activeModal).toBe("new-acp");
+    expect(useAppStore.getState().newAcpWorkspace).toBe("/mnt/project-a");
+
+    store.setActiveModal(null);
+    expect(useAppStore.getState().activeModal).toBeNull();
+    expect(useAppStore.getState().newAcpWorkspace).toBeNull();
   });
 });

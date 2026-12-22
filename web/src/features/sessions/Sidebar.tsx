@@ -10,13 +10,14 @@ import {
   LayoutGrid,
   PanelLeftClose,
   Pencil,
+  Pin,
   Plus,
   Search,
   Trash2,
 } from "lucide-react";
 import { rpc } from "../../rpc/client";
 import type { SessionSummary } from "../../rpc/types.generated";
-import { useAppStore } from "../../stores/app";
+import { useAppStore, type SidebarSessionFilter } from "../../stores/app";
 import { HankoMark } from "../../components/HankoMark";
 
 function shortDir(path: string): string {
@@ -37,13 +38,18 @@ export const Sidebar: React.FC = () => {
   const queryClient = useQueryClient();
   const activeSessionId = useAppStore((s) => s.activeSessionId);
   const selectedWorkspace = useAppStore((s) => s.selectedWorkspace);
+  const sidebarFilter = useAppStore((s) => s.sidebarFilter);
+  const pinnedSessions = useAppStore((s) => s.pinnedSessions);
   const defaultWorkspace = useAppStore((s) => s.defaultWorkspace);
   const remoteHost = useAppStore((s) => s.remoteHost);
   const decisions = useAppStore((s) => s.decisions);
   const liveSessions = useAppStore((s) => s.sessions);
   const selectSession = useAppStore((s) => s.selectSession);
   const setSelectedWorkspace = useAppStore((s) => s.setSelectedWorkspace);
+  const setSidebarFilter = useAppStore((s) => s.setSidebarFilter);
+  const togglePinnedSession = useAppStore((s) => s.togglePinnedSession);
   const setActiveModal = useAppStore((s) => s.setActiveModal);
+  const openNewAcpModal = useAppStore((s) => s.openNewAcpModal);
   const setViewMode = useAppStore((s) => s.setViewMode);
   const setSidebarOpen = useAppStore((s) => s.setSidebarOpen);
   const pushToast = useAppStore((s) => s.pushToast);
@@ -54,6 +60,7 @@ export const Sidebar: React.FC = () => {
   const [renameText, setRenameText] = useState("");
   const [creating, setCreating] = useState(false);
   const [newMenuOpen, setNewMenuOpen] = useState(false);
+  const [createWorkspace, setCreateWorkspace] = useState("");
   const [worktreeOpen, setWorktreeOpen] = useState(false);
   const [worktreeBranch, setWorktreeBranch] = useState("");
   const newMenuRef = useRef<HTMLDivElement | null>(null);
@@ -112,6 +119,28 @@ export const Sidebar: React.FC = () => {
     return Array.from(set);
   }, [workspacesData, defaultWorkspace, allSessions]);
 
+  const activeSessionSummary = useMemo(
+    () => (activeSessionId ? allSessions.find((s) => s.session_id === activeSessionId) : undefined),
+    [allSessions, activeSessionId],
+  );
+  const defaultTargetWorkspace =
+    selectedWorkspace ||
+    activeSessionSummary?.project ||
+    activeSessionSummary?.workspace ||
+    defaultWorkspace ||
+    workspaces[0] ||
+    "";
+
+  useEffect(() => {
+    if (!newMenuOpen) {
+      setCreateWorkspace("");
+      return;
+    }
+    setCreateWorkspace((cur) =>
+      cur && workspaces.includes(cur) ? cur : defaultTargetWorkspace,
+    );
+  }, [newMenuOpen, defaultTargetWorkspace, workspaces]);
+
   const waitingBySession = useMemo(() => {
     const map = new Map<string, number>();
     for (const d of Object.values(decisions)) {
@@ -120,9 +149,18 @@ export const Sidebar: React.FC = () => {
     return map;
   }, [decisions]);
 
-  const grouped = useMemo(() => {
+  const pinnedSet = useMemo(() => new Set(pinnedSessions), [pinnedSessions]);
+
+  const {
+    pinnedRoots,
+    pinnedChildrenByParent,
+    grouped,
+    activeCount,
+    pinnedCount,
+    totalBaseCount,
+  } = useMemo(() => {
     const q = filter.trim().toLowerCase();
-    const filtered = allSessions.filter((s) => {
+    const baseFiltered = allSessions.filter((s) => {
       if (selectedWorkspace && s.project !== selectedWorkspace && s.workspace !== selectedWorkspace) {
         return false;
       }
@@ -135,20 +173,90 @@ export const Sidebar: React.FC = () => {
       );
     });
 
+    const isActiveSession = (s: SessionSummary): boolean => {
+      const live = liveSessions[s.session_id];
+      const blocked = live?.blocked !== undefined ? live.blocked : (s.blocked ?? null);
+      return (
+        s.state !== "idle" ||
+        Boolean(live?.busy) ||
+        s.waiting ||
+        (waitingBySession.get(s.session_id) ?? 0) > 0 ||
+        s.pending > 0 ||
+        s.unread_count > 0 ||
+        Boolean(blocked)
+      );
+    };
+
+    const byId = new Map<string, SessionSummary>();
+    for (const s of baseFiltered) byId.set(s.session_id, s);
+
+    const activeIds = new Set<string>();
+    let activeDirectCount = 0;
+    let pinnedDirectCount = 0;
+    for (const s of baseFiltered) {
+      if (pinnedSet.has(s.session_id)) pinnedDirectCount += 1;
+      if (isActiveSession(s)) {
+        activeDirectCount += 1;
+        activeIds.add(s.session_id);
+        let parentId = s.parent;
+        while (parentId && byId.has(parentId) && !activeIds.has(parentId)) {
+          activeIds.add(parentId);
+          parentId = byId.get(parentId)?.parent;
+        }
+      }
+    }
+
+    const visible =
+      sidebarFilter === "active"
+        ? baseFiltered.filter((s) => activeIds.has(s.session_id))
+        : sidebarFilter === "pinned"
+          ? baseFiltered.filter((s) => pinnedSet.has(s.session_id))
+          : baseFiltered;
+
+    const visibleIds = new Set(visible.map((s) => s.session_id));
+    const pinnedRootsList: SessionSummary[] = [];
+    const pinnedChildren = new Map<string, SessionSummary[]>();
+    const pinnedHandled = new Set<string>();
+
+    const pinnedVisible = visible
+      .filter((s) => pinnedSet.has(s.session_id))
+      .sort((a, b) => pinnedSessions.indexOf(a.session_id) - pinnedSessions.indexOf(b.session_id));
+
+    for (const s of pinnedVisible) {
+      pinnedRootsList.push(s);
+      pinnedHandled.add(s.session_id);
+    }
+
+    // Attach descendants of pinned roots into the pinned tree so they stay nested and non-duplicated.
+    const attachChildren = (parentId: string) => {
+      for (const s of visible) {
+        if (s.parent === parentId && !pinnedHandled.has(s.session_id)) {
+          pinnedHandled.add(s.session_id);
+          const list = pinnedChildren.get(parentId) ?? [];
+          list.push(s);
+          pinnedChildren.set(parentId, list);
+          attachChildren(s.session_id);
+        }
+      }
+    };
+    for (const root of pinnedRootsList) {
+      attachChildren(root.session_id);
+    }
+
     const byProject = new Map<
       string,
       { roots: SessionSummary[]; childrenByParent: Map<string, SessionSummary[]> }
     >();
-    const ids = new Set(filtered.map((s) => s.session_id));
 
-    for (const s of filtered) {
+    for (const s of visible) {
+      if (pinnedHandled.has(s.session_id)) continue;
       const proj = s.project || s.workspace;
       let bucket = byProject.get(proj);
       if (!bucket) {
         bucket = { roots: [], childrenByParent: new Map() };
         byProject.set(proj, bucket);
       }
-      if (s.parent && ids.has(s.parent)) {
+      if (s.parent && visibleIds.has(s.parent) && !pinnedHandled.has(s.parent)) {
         const list = bucket.childrenByParent.get(s.parent) ?? [];
         list.push(s);
         bucket.childrenByParent.set(s.parent, list);
@@ -157,11 +265,31 @@ export const Sidebar: React.FC = () => {
       }
     }
 
-    return Array.from(byProject.entries());
-  }, [allSessions, selectedWorkspace, filter]);
+    return {
+      pinnedRoots: pinnedRootsList,
+      pinnedChildrenByParent: pinnedChildren,
+      grouped: Array.from(byProject.entries()),
+      activeCount: activeDirectCount,
+      pinnedCount: pinnedDirectCount,
+      totalBaseCount: baseFiltered.length,
+    };
+  }, [
+    allSessions,
+    selectedWorkspace,
+    filter,
+    sidebarFilter,
+    liveSessions,
+    waitingBySession,
+    pinnedSet,
+    pinnedSessions,
+  ]);
 
-  const createNewSession = async (opts?: { worktree?: boolean; branch?: string }) => {
-    const ws = selectedWorkspace || defaultWorkspace || workspaces[0];
+  const createNewSession = async (opts?: {
+    workspace?: string;
+    worktree?: boolean;
+    branch?: string;
+  }) => {
+    const ws = opts?.workspace || defaultTargetWorkspace;
     if (!ws) {
       pushToast(
         "warn",
@@ -261,6 +389,7 @@ export const Sidebar: React.FC = () => {
     s: SessionSummary,
     depth: number,
     childrenByParent: Map<string, SessionSummary[]>,
+    showWorkspaceBadge = false,
   ) => {
     const kids = childrenByParent.get(s.session_id) ?? [];
     const hasWaitingDescendant = kids.some(
@@ -268,11 +397,13 @@ export const Sidebar: React.FC = () => {
     );
     const expanded = Boolean(expandedParents[s.session_id]) || hasWaitingDescendant;
     const isActive = s.session_id === activeSessionId;
+    const isPinned = pinnedSet.has(s.session_id);
     const isAcp = s.backend === "acp";
     const isWaiting = s.waiting || (waitingBySession.get(s.session_id) ?? 0) > 0;
-    const liveBlocked = liveSessions[s.session_id]?.blocked;
+    const live = liveSessions[s.session_id];
+    const liveBlocked = live?.blocked;
     const blocked = liveBlocked !== undefined ? liveBlocked : (s.blocked ?? null);
-    const isRunning = s.state !== "idle";
+    const isRunning = s.state !== "idle" || Boolean(live?.busy);
     const cost = formatCost(s.own_cost_usd);
 
     return (
@@ -344,6 +475,18 @@ export const Sidebar: React.FC = () => {
               <span className="truncate font-medium" style={{ color: "var(--text-primary)" }}>
                 {sessionLabel(s)}
               </span>
+              {showWorkspaceBadge && !selectedWorkspace && (s.project || s.workspace) && (
+                <span
+                  className="shrink-0 rounded px-1 text-[10px]"
+                  style={{
+                    background: "var(--bg-elevated)",
+                    color: "var(--text-muted)",
+                  }}
+                  title={s.project || s.workspace}
+                >
+                  {shortDir(s.project || s.workspace)}
+                </span>
+              )}
               {isAcp && (
                 <span
                   className="mono shrink-0 rounded px-1 py-0.2 text-[10px]"
@@ -415,6 +558,19 @@ export const Sidebar: React.FC = () => {
                   : "hidden group-hover:flex group-focus-within:flex [@media(hover:none)]:flex"
               } items-center gap-0.5`}
             >
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  togglePinnedSession(s.session_id);
+                }}
+                className="inline-flex min-h-7 min-w-7 items-center justify-center rounded p-1 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:min-w-0 sm:p-0.5"
+                style={{ color: isPinned ? "var(--signal)" : undefined }}
+                title={isPinned ? "取消置顶" : "置顶对话"}
+                aria-label={isPinned ? "取消置顶对话" : "置顶对话"}
+              >
+                <Pin size={11} />
+              </button>
               {s.last_seq > 0 && (
                 <button
                   type="button"
@@ -469,7 +625,8 @@ export const Sidebar: React.FC = () => {
             {blocked.reason}
           </div>
         )}
-        {expanded && kids.map((k) => renderSessionRow(k, depth + 1, childrenByParent))}
+        {expanded &&
+          kids.map((k) => renderSessionRow(k, depth + 1, childrenByParent, false))}
       </div>
     );
   };
@@ -535,17 +692,55 @@ export const Sidebar: React.FC = () => {
 
             {newMenuOpen && (
               <div
-                className="praxis-animate-in absolute -right-8 top-full z-40 mt-1.5 w-60 rounded-lg border p-1.5 text-xs md:left-0 md:right-auto md:w-64"
+                className="praxis-animate-in absolute -right-8 top-full z-40 mt-1.5 w-64 rounded-lg border p-1.5 text-xs md:left-0 md:right-auto md:w-72"
                 style={{
                   background: "var(--bg-surface)",
                   borderColor: "var(--border-default)",
                   boxShadow: "var(--shadow-popover)",
                 }}
               >
+                {workspaces.length > 0 && (
+                  <div
+                    className="mb-1.5 rounded-md border p-1.5"
+                    style={{
+                      background: "var(--bg-canvas)",
+                      borderColor: "var(--border-subtle)",
+                    }}
+                  >
+                    <label
+                      className="mb-1 block text-[10px] font-medium"
+                      style={{ color: "var(--text-muted)" }}
+                    >
+                      目标工作区
+                    </label>
+                    <select
+                      value={createWorkspace || defaultTargetWorkspace}
+                      onChange={(e) => setCreateWorkspace(e.target.value)}
+                      className="w-full rounded border px-1.5 py-1 text-[11px]"
+                      style={{
+                        background: "var(--bg-input)",
+                        borderColor: "var(--border-default)",
+                        color: "var(--text-primary)",
+                      }}
+                    >
+                      {workspaces.map((ws) => (
+                        <option key={ws} value={ws}>
+                          {shortDir(ws)} — {ws}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
                 <button
                   type="button"
                   disabled={creating}
-                  onClick={() => void createNewSession({ worktree: false })}
+                  onClick={() =>
+                    void createNewSession({
+                      workspace: createWorkspace || defaultTargetWorkspace,
+                      worktree: false,
+                    })
+                  }
                   className="flex w-full items-start gap-2 rounded-md px-2 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:opacity-50"
                 >
                   <FolderGit2
@@ -558,7 +753,7 @@ export const Sidebar: React.FC = () => {
                       本地目录新建 (Local)
                     </div>
                     <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                      在当前工作区直接开始对话
+                      在所选工作区直接开始对话
                     </div>
                   </div>
                 </button>
@@ -591,7 +786,11 @@ export const Sidebar: React.FC = () => {
                   <form
                     onSubmit={(e) => {
                       e.preventDefault();
-                      void createNewSession({ worktree: true, branch: worktreeBranch });
+                      void createNewSession({
+                        workspace: createWorkspace || defaultTargetWorkspace,
+                        worktree: true,
+                        branch: worktreeBranch,
+                      });
                     }}
                     className="mt-1 space-y-1.5 rounded-md border p-2"
                     style={{
@@ -640,7 +839,7 @@ export const Sidebar: React.FC = () => {
                   onClick={() => {
                     setNewMenuOpen(false);
                     setWorktreeOpen(false);
-                    setActiveModal("new-acp");
+                    openNewAcpModal(createWorkspace || defaultTargetWorkspace || null);
                   }}
                   className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
                 >
@@ -715,6 +914,64 @@ export const Sidebar: React.FC = () => {
           />
         </div>
 
+        <div
+          className="grid grid-cols-3 gap-1 rounded-md border p-0.5 text-[11px]"
+          style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+          role="tablist"
+          aria-label="会话状态过滤"
+        >
+          {(
+            [
+              ["all", "全部", totalBaseCount],
+              ["active", "活跃", activeCount],
+              ["pinned", "置顶", pinnedCount],
+            ] as Array<[SidebarSessionFilter, string, number]>
+          ).map(([mode, label, count]) => {
+            const selected = sidebarFilter === mode;
+            return (
+              <button
+                key={mode}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                onClick={() => setSidebarFilter(mode)}
+                className="flex items-center justify-center gap-1 rounded px-1.5 py-1 font-medium transition-colors"
+                style={{
+                  background: selected ? "var(--bg-active)" : "transparent",
+                  color: selected
+                    ? mode === "pinned"
+                      ? "var(--signal)"
+                      : "var(--text-primary)"
+                    : "var(--text-muted)",
+                }}
+              >
+                <span>{label}</span>
+                {count > 0 && (
+                  <span
+                    className="tabular rounded px-1 text-[10px]"
+                    style={{
+                      background:
+                        mode === "active" && count > 0
+                          ? "var(--accent-soft)"
+                          : mode === "pinned" && count > 0
+                            ? "var(--signal-soft)"
+                            : "var(--bg-elevated)",
+                      color:
+                        mode === "active" && count > 0
+                          ? "var(--accent)"
+                          : mode === "pinned" && count > 0
+                            ? "var(--signal)"
+                            : "var(--text-muted)",
+                    }}
+                  >
+                    {count}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+
         <div className="grid grid-cols-2 gap-1.5">
           <button
             type="button"
@@ -755,29 +1012,98 @@ export const Sidebar: React.FC = () => {
               />
             ))}
           </div>
-        ) : grouped.length === 0 ? (
-          <div className="p-4 text-center text-xs leading-relaxed" style={{ color: "var(--text-muted)" }}>
-            {workspaces.length === 0 && remoteHost
-              ? "暂无可用工作区。可在启动时传入 --workspace <远程路径>，或在远端执行 praxis trust allow。"
-              : "暂无会话。点击上方「新会话」开始。"}
+        ) : pinnedRoots.length === 0 && grouped.length === 0 ? (
+          <div className="space-y-2 p-4 text-center text-xs leading-relaxed" style={{ color: "var(--text-muted)" }}>
+            {workspaces.length === 0 && remoteHost ? (
+              "暂无可用工作区。可在启动时传入 --workspace <远程路径>，或在远端执行 praxis trust allow。"
+            ) : sidebarFilter === "active" ? (
+              <>
+                <div>当前没有活跃会话。</div>
+                <button
+                  type="button"
+                  onClick={() => setSidebarFilter("all")}
+                  className="rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+                  style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
+                >
+                  显示全部会话
+                </button>
+              </>
+            ) : sidebarFilter === "pinned" ? (
+              <>
+                <div>暂无置顶会话。悬停会话并点击图钉图标即可置顶。</div>
+                <button
+                  type="button"
+                  onClick={() => setSidebarFilter("all")}
+                  className="rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+                  style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
+                >
+                  显示全部会话
+                </button>
+              </>
+            ) : (
+              "暂无会话。点击上方「新会话」开始。"
+            )}
           </div>
         ) : (
-          grouped.map(([proj, group]) => (
-            <div key={proj} className="mb-3">
-              <div
-                className="mb-1 flex items-center gap-1.5 px-2 text-xs font-medium"
-                style={{ color: "var(--text-muted)" }}
-                title={proj}
-              >
-                <FolderGit2 size={12} />
-                <span className="truncate">{shortDir(proj)}</span>
-                <span className="tabular ml-auto text-[11px]">{group.roots.length}</span>
+          <>
+            {pinnedRoots.length > 0 && (
+              <div className="mb-3">
+                <div
+                  className="mb-1 flex items-center gap-1.5 px-2 text-xs font-medium"
+                  style={{ color: "var(--signal)" }}
+                >
+                  <Pin size={11} />
+                  <span>置顶</span>
+                  <span className="tabular ml-auto text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    {pinnedRoots.length}
+                  </span>
+                </div>
+                <div className="space-y-0.5">
+                  {pinnedRoots.map((root) =>
+                    renderSessionRow(root, 0, pinnedChildrenByParent, true),
+                  )}
+                </div>
               </div>
-              <div className="space-y-0.5">
-                {group.roots.map((root) => renderSessionRow(root, 0, group.childrenByParent))}
+            )}
+
+            {grouped.map(([proj, group]) => (
+              <div key={proj} className="group/ws mb-3">
+                <div
+                  className="mb-1 flex items-center gap-1 px-2 text-xs font-medium"
+                  style={{ color: "var(--text-muted)" }}
+                  title={proj}
+                >
+                  <FolderGit2 size={12} className="shrink-0" />
+                  <span className="truncate">{shortDir(proj)}</span>
+                  <span className="tabular ml-auto text-[11px]">{group.roots.length}</span>
+                  <div className="flex shrink-0 items-center gap-0.5 opacity-60 transition-opacity group-hover/ws:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
+                    <button
+                      type="button"
+                      disabled={creating}
+                      onClick={() => void createNewSession({ workspace: proj })}
+                      className="inline-flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--bg-hover)] hover:text-[var(--accent)] disabled:opacity-40"
+                      title={`在 ${shortDir(proj)} 新建会话`}
+                      aria-label={`在 ${shortDir(proj)} 新建会话`}
+                    >
+                      <Plus size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openNewAcpModal(proj)}
+                      className="inline-flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--bg-hover)] hover:text-[var(--accent)]"
+                      title={`在 ${shortDir(proj)} 新建 ACP 会话`}
+                      aria-label={`在 ${shortDir(proj)} 新建 ACP 会话`}
+                    >
+                      <Bot size={11} />
+                    </button>
+                  </div>
+                </div>
+                <div className="space-y-0.5">
+                  {group.roots.map((root) => renderSessionRow(root, 0, group.childrenByParent))}
+                </div>
               </div>
-            </div>
-          ))
+            ))}
+          </>
         )}
       </div>
     </aside>

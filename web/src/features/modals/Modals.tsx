@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Command as Cmdk } from "cmdk";
 import {
@@ -249,6 +249,7 @@ export const Modals: React.FC<{
 }> = ({ onJumpToSeq, onRunSlashCommand }) => {
   const queryClient = useQueryClient();
   const activeModal = useAppStore((s) => s.activeModal);
+  const newAcpWorkspace = useAppStore((s) => s.newAcpWorkspace);
   const setActiveModal = useAppStore((s) => s.setActiveModal);
   const statusTab = useAppStore((s) => s.statusModalTab);
   const setStatusTab = useAppStore((s) => s.setStatusModalTab);
@@ -284,13 +285,14 @@ export const Modals: React.FC<{
   const [confirmStopDaemon, setConfirmStopDaemon] = useState(false);
   const [authBusyKey, setAuthBusyKey] = useState<string | null>(null);
   const [confirmLogoutKey, setConfirmLogoutKey] = useState<string | null>(null);
+  const [acpWorkspace, setAcpWorkspace] = useState("");
 
   const effectiveWorkspace = selectedWorkspace ?? defaultWorkspace ?? undefined;
 
   const { data: sessionsData } = useQuery({
     queryKey: ["sessions"],
     queryFn: () => rpc.call("sessions/list", { all: true }),
-    enabled: activeModal === "palette",
+    enabled: activeModal === "palette" || activeModal === "new-acp",
   });
 
   const { data: profilesData } = useQuery({
@@ -402,6 +404,45 @@ export const Modals: React.FC<{
       );
     });
   }, [outlineData, outlineFilter]);
+
+  const acpWorkspaces = useMemo(() => {
+    const set = new Set<string>(workspacesData?.workspaces ?? []);
+    if (newAcpWorkspace) set.add(newAcpWorkspace);
+    if (selectedWorkspace) set.add(selectedWorkspace);
+    if (defaultWorkspace) set.add(defaultWorkspace);
+    for (const s of sessionsData?.sessions ?? []) {
+      if (s.project) set.add(s.project);
+    }
+    return Array.from(set);
+  }, [workspacesData, newAcpWorkspace, selectedWorkspace, defaultWorkspace, sessionsData]);
+
+  const activeSessionProject = useMemo(() => {
+    if (!activeSessionId) return null;
+    const found = sessionsData?.sessions?.find((s) => s.session_id === activeSessionId);
+    return found?.project || found?.workspace || null;
+  }, [activeSessionId, sessionsData]);
+
+  useEffect(() => {
+    if (activeModal !== "new-acp") {
+      setAcpWorkspace("");
+      return;
+    }
+    const initial =
+      newAcpWorkspace ||
+      selectedWorkspace ||
+      activeSessionProject ||
+      defaultWorkspace ||
+      acpWorkspaces[0] ||
+      "";
+    setAcpWorkspace((cur) => (cur && acpWorkspaces.includes(cur) ? cur : initial));
+  }, [
+    activeModal,
+    newAcpWorkspace,
+    selectedWorkspace,
+    activeSessionProject,
+    defaultWorkspace,
+    acpWorkspaces,
+  ]);
 
   if (!activeModal) return null;
   const close = () => {
@@ -813,8 +854,11 @@ export const Modals: React.FC<{
   // ============================================================================
   if (activeModal === "new-acp") {
     const profiles = profilesData?.profiles ?? [];
-    const targetWs =
-      selectedWorkspace || defaultWorkspace || workspacesData?.workspaces?.[0] || "";
+    const targetWs = acpWorkspace || acpWorkspaces[0] || "";
+    const shortDir = (path: string) => {
+      const parts = path.replace(/\/+$/, "").split("/");
+      return parts[parts.length - 1] || path;
+    };
     const createAcp = async (profileName: string) => {
       if (!targetWs) {
         pushToast("warn", "没有可用工作区");
@@ -837,9 +881,33 @@ export const Modals: React.FC<{
 
     return (
       <ModalShell title="新建外部 ACP Agent 会话" onClose={close}>
-        <div className="space-y-2 p-3 text-xs">
-          <div className="break-all" style={{ color: "var(--text-secondary)" }}>
-            工作区: <span className="mono break-all">{targetWs || "未指定"}</span>
+        <div className="space-y-2.5 p-3 text-xs">
+          <div className="space-y-1">
+            <label className="block text-[11px] font-medium" style={{ color: "var(--text-secondary)" }}>
+              目标工作区
+            </label>
+            {acpWorkspaces.length > 0 ? (
+              <select
+                value={targetWs}
+                onChange={(e) => setAcpWorkspace(e.target.value)}
+                className="w-full rounded-md border px-2 py-1.5 text-xs"
+                style={{
+                  background: "var(--bg-input)",
+                  borderColor: "var(--border-default)",
+                  color: "var(--text-primary)",
+                }}
+              >
+                {acpWorkspaces.map((ws) => (
+                  <option key={ws} value={ws}>
+                    {shortDir(ws)} — {ws}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <div className="mono break-all text-[11px]" style={{ color: "var(--text-muted)" }}>
+                未找到可用工作区
+              </div>
+            )}
           </div>
           {profiles.length === 0 ? (
             <div className="rounded border p-4 text-center" style={{ borderColor: "var(--border-subtle)", color: "var(--text-muted)" }}>
