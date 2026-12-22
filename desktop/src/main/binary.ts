@@ -29,7 +29,7 @@ function defaultExistsSync(candidatePath: string): boolean {
 export function resolveBinary(options: BinaryResolveOptions = {}): string {
   const platform = options.platform ?? process.platform;
   const isPackaged = options.isPackaged ?? false;
-  const desktopRoot = options.desktopRoot ?? path.resolve(__dirname, "../..");
+  const desktopRoot = options.desktopRoot ?? process.cwd();
   const resourcesPath =
     options.resourcesPath ?? process.resourcesPath ?? path.join(desktopRoot, "resources");
   const exists = options.existsSync ?? defaultExistsSync;

@@ -80,4 +80,6 @@ const bridge: PraxisDesktopBridge = {
   },
 };
 
-contextBridge.exposeInMainWorld("praxisDesktop", bridge);
+if (window.origin !== "null") {
+  contextBridge.exposeInMainWorld("praxisDesktop", bridge);
+}

@@ -8,6 +8,7 @@ import {
   assertLocalFileAccess,
   LOCAL_ONLY_ERROR,
   openPathInAllowlistedEditor,
+  resolveExternalPath,
 } from "./ipc";
 import {
   PORT_MAX,
@@ -261,5 +262,103 @@ Host lab-mac
     expect(res).toEqual({ ok: true });
     expect(tried).toEqual(["cursor", "code", "zed"]);
     expect(revealed).toEqual([path.resolve("/tmp/demo.txt")]);
+  });
+
+  test("corrupt or non-object profiles.json is backed up and self-heals", () => {
+    for (const badContent of ["", "null", "[]", '{"version":1,"profiles":[']) {
+      const dir = makeTempDir();
+      const filePath = path.join(dir, "profiles.json");
+      fs.writeFileSync(filePath, badContent, "utf8");
+
+      const store = new ProfileStore({
+        storageDir: dir,
+        platform: "darwin",
+        safeStorage: makeMockSafeStorage(),
+      });
+
+      expect(store.listProfiles()).toEqual([]);
+      expect(fs.existsSync(filePath)).toBe(false);
+
+      const backups = fs
+        .readdirSync(dir)
+        .filter((name) => name.startsWith("profiles.json.corrupt-"));
+      expect(backups).toHaveLength(1);
+      expect(fs.readFileSync(path.join(dir, backups[0]!), "utf8")).toBe(
+        badContent,
+      );
+
+      // Saving a new profile heals profiles.json cleanly.
+      const saved = store.saveProfile({
+        name: "Recovered",
+        kind: "local",
+        workspace: "/tmp/recovered",
+      });
+      expect(store.listProfiles().map((p) => p.id)).toEqual([saved.id]);
+      expect(fs.existsSync(filePath)).toBe(true);
+    }
+  });
+
+  test("profiles.json sanitizes non-object encryptedTokens and malformed profile entries", () => {
+    const dir = makeTempDir();
+    const filePath = path.join(dir, "profiles.json");
+    fs.writeFileSync(
+      filePath,
+      JSON.stringify({
+        version: 1,
+        profiles: [
+          null,
+          "bad",
+          { name: "missing-id", kind: "local" },
+          { id: "   ", kind: "local" },
+          { id: "bad-kind", kind: "unknown" },
+          {
+            id: "valid-1",
+            name: "Valid Direct",
+            kind: "direct",
+            url: "https://praxis.example.com",
+            createdAt: 100,
+          },
+        ],
+        encryptedTokens: ["not-an-object"],
+      }),
+      "utf8",
+    );
+
+    const store = new ProfileStore({
+      storageDir: dir,
+      platform: "darwin",
+      safeStorage: makeMockSafeStorage(),
+    });
+
+    const list = store.listProfiles();
+    expect(list).toHaveLength(1);
+    expect(list[0]?.id).toBe("valid-1");
+    expect(list[0]?.hasStoredToken).toBe(false);
+    expect(store.getDecryptedToken("valid-1")).toBeNull();
+  });
+
+  test("resolveExternalPath expands ~ and ~/ and ~\\ using homeDir", async () => {
+    const home = path.resolve("/Users/demo-home");
+    expect(resolveExternalPath("~", home)).toBe(home);
+    expect(resolveExternalPath("  ~/  ", home)).toBe(home);
+    expect(resolveExternalPath("~/docs/image.png", home)).toBe(
+      path.resolve(home, "docs/image.png"),
+    );
+    expect(resolveExternalPath("~\\docs\\image.png", home)).toBe(
+      path.resolve(home, "docs\\image.png"),
+    );
+    expect(resolveExternalPath("~other/file.txt", home)).toBe(
+      path.resolve("~other/file.txt"),
+    );
+
+    const revealed: string[] = [];
+    await openPathInAllowlistedEditor(
+      "~/praxis-output.log",
+      async () => false,
+      (p) => {
+        revealed.push(p);
+      },
+    );
+    expect(revealed).toEqual([path.resolve(os.homedir(), "praxis-output.log")]);
   });
 });

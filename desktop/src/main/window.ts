@@ -2,7 +2,6 @@ import path from "node:path";
 import {
   app,
   BrowserWindow,
-  net,
   session,
   shell,
   type CookiesSetDetails,
@@ -96,7 +95,7 @@ export async function injectDirectSessionCookie(
   token: string,
 ): Promise<boolean> {
   try {
-    const res = await net.fetch(`${origin}/api/auth/login`, {
+    const res = await ses.fetch(`${origin}/api/auth/login`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ token }),
@@ -161,11 +160,19 @@ function encodeProfileMeta(profile: ConnectionProfile): string {
 }
 
 function iconPath(): string {
-  return path.resolve(__dirname, "../../assets/icon.png");
+  return path.join(app.getAppPath(), "assets", "icon.png");
 }
 
 function hubHtmlPath(): string {
-  return path.resolve(__dirname, "../hub/index.html");
+  return path.join(app.getAppPath(), "dist", "hub", "index.html");
+}
+
+function hubPreloadPath(): string {
+  return path.join(app.getAppPath(), "dist", "preload", "hub.js");
+}
+
+function workbenchPreloadPath(): string {
+  return path.join(app.getAppPath(), "dist", "preload", "index.js");
 }
 
 function hubHtmlUrl(): string {
@@ -178,7 +185,8 @@ export class DesktopWindowManager {
   private previewWindows = new Set<BrowserWindow>();
   private gateway = new ManagedGateway();
   private context: WindowContext = { mode: "hub" };
-  private isSwitching = false;
+  private switchingDepth = 0;
+  private switchEpoch = 0;
   private lastError?: HubErrorBanner;
 
   constructor(private readonly store: ProfileStore) {}
@@ -202,6 +210,7 @@ export class DesktopWindowManager {
   }
 
   async openHub(errorBanner?: HubErrorBanner): Promise<void> {
+    const epoch = ++this.switchEpoch;
     if (errorBanner) {
       this.lastError = errorBanner;
     }
@@ -212,6 +221,8 @@ export class DesktopWindowManager {
 
     this.closeAllPreviews();
     await this.gateway.stop();
+    if (epoch !== this.switchEpoch) return;
+
     this.context = { mode: "hub" };
 
     const win = new BrowserWindow({
@@ -226,7 +237,7 @@ export class DesktopWindowManager {
       icon: iconPath(),
       webPreferences: {
         partition: "persist:hub",
-        preload: path.resolve(__dirname, "../preload/hub.js"),
+        preload: hubPreloadPath(),
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
@@ -234,7 +245,7 @@ export class DesktopWindowManager {
     });
 
     this.installHubGuards(win);
-    await this.mountWindow(win, prevWin, wasMaximized, () =>
+    await this.mountWindow(win, prevWin, wasMaximized, epoch, () =>
       win.loadFile(hubHtmlPath()),
     );
   }
@@ -264,12 +275,16 @@ export class DesktopWindowManager {
   private async connectResolvedProfile(
     profile: ConnectionProfile,
   ): Promise<HubConnectResult> {
+    const epoch = ++this.switchEpoch;
     const prevWin = this.getMainWindow();
     const bounds: Rectangle | undefined = prevWin?.getBounds();
     const wasMaximized = prevWin?.isMaximized() ?? false;
 
     this.closeAllPreviews();
     await this.gateway.stop();
+    if (epoch !== this.switchEpoch) {
+      return { ok: false, error: "连接已取消" };
+    }
 
     const partition = `persist:profile-${profile.id}`;
     const ses = session.fromPartition(partition);
@@ -282,8 +297,12 @@ export class DesktopWindowManager {
         const binaryPath = resolveBinary({
           profileBinaryPath: profile.binaryPath,
           isPackaged: app.isPackaged,
+          desktopRoot: app.getAppPath(),
         });
         const ready = await this.gateway.start(profile, binaryPath);
+        if (epoch !== this.switchEpoch) {
+          return { ok: false, error: "连接已取消" };
+        }
         origin = new URL(ready.url).origin;
         targetUrl = ready.pair_code
           ? `${origin}/?pair=${encodeURIComponent(ready.pair_code)}`
@@ -294,10 +313,19 @@ export class DesktopWindowManager {
         const token = this.store.getDecryptedToken(profile.id);
         if (token) {
           await injectDirectSessionCookie(ses, origin, token);
+          if (epoch !== this.switchEpoch) {
+            return { ok: false, error: "连接已取消" };
+          }
         }
       }
     } catch (err) {
+      if (epoch !== this.switchEpoch) {
+        return { ok: false, error: "连接已取消" };
+      }
       await this.gateway.stop();
+      if (epoch !== this.switchEpoch) {
+        return { ok: false, error: "连接已取消" };
+      }
       const message = err instanceof Error ? err.message : String(err);
       const stderr = err instanceof GatewayStartError ? err.stderr : undefined;
       this.lastError = {
@@ -324,7 +352,7 @@ export class DesktopWindowManager {
       icon: iconPath(),
       webPreferences: {
         partition,
-        preload: path.resolve(__dirname, "../preload/index.js"),
+        preload: workbenchPreloadPath(),
         additionalArguments: [`--praxis-profile=${encodeProfileMeta(profile)}`],
         contextIsolation: true,
         nodeIntegration: false,
@@ -339,14 +367,27 @@ export class DesktopWindowManager {
     this.installProfileGuards(win, origin, partition);
 
     try {
-      await this.mountWindow(win, prevWin, wasMaximized, () =>
-        win.loadURL(targetUrl),
+      const mounted = await this.mountWindow(
+        win,
+        prevWin,
+        wasMaximized,
+        epoch,
+        () => win.loadURL(targetUrl),
       );
+      if (!mounted) {
+        return { ok: false, error: "连接已取消" };
+      }
       return { ok: true };
     } catch (err) {
-      await this.gateway.stop();
       if (!win.isDestroyed()) {
         win.destroy();
+      }
+      if (epoch !== this.switchEpoch) {
+        return { ok: false, error: "连接已取消" };
+      }
+      await this.gateway.stop();
+      if (epoch !== this.switchEpoch) {
+        return { ok: false, error: "连接已取消" };
       }
       const message =
         err instanceof Error
@@ -361,19 +402,33 @@ export class DesktopWindowManager {
     nextWin: BrowserWindow,
     prevWin: BrowserWindow | null,
     maximize: boolean,
+    epoch: number,
     loadFn: () => Promise<void>,
-  ): Promise<void> {
-    this.isSwitching = true;
+  ): Promise<boolean> {
+    this.switchingDepth++;
     try {
       const readyPromise = new Promise<void>((resolve) => {
         nextWin.once("ready-to-show", () => resolve());
       });
 
       await loadFn();
+      if (epoch !== this.switchEpoch) {
+        if (!nextWin.isDestroyed()) {
+          nextWin.destroy();
+        }
+        return false;
+      }
+
       await Promise.race([
         readyPromise,
         new Promise<void>((resolve) => setTimeout(resolve, 1500)),
       ]);
+      if (epoch !== this.switchEpoch) {
+        if (!nextWin.isDestroyed()) {
+          nextWin.destroy();
+        }
+        return false;
+      }
 
       if (!nextWin.isDestroyed()) {
         if (maximize) {
@@ -389,8 +444,9 @@ export class DesktopWindowManager {
       if (prevWin && !prevWin.isDestroyed()) {
         prevWin.destroy();
       }
+      return true;
     } finally {
-      this.isSwitching = false;
+      this.switchingDepth--;
     }
   }
 
@@ -399,10 +455,11 @@ export class DesktopWindowManager {
       if (this.mainWindow === win) {
         this.mainWindow = null;
       }
-      if (!this.isSwitching) {
-        this.closeAllPreviews();
-        void this.gateway.stop();
+      if (this.switchingDepth > 0) {
+        return;
       }
+      this.closeAllPreviews();
+      void this.gateway.stop();
     });
   }
 
@@ -530,26 +587,31 @@ export class DesktopWindowManager {
       });
     });
 
-    win.webContents.on("will-navigate", (event) => {
-      if (!event.isMainFrame) return;
+    const preventDisallowedMainNav = (
+      event: { preventDefault(): void },
+      rawUrl: string,
+    ) => {
       try {
-        if (new URL(event.url).origin !== profileOrigin) {
+        const parsed = new URL(rawUrl);
+        if (
+          parsed.origin !== profileOrigin ||
+          isPreviewRoute(parsed, profileOrigin)
+        ) {
           event.preventDefault();
         }
       } catch {
         event.preventDefault();
       }
+    };
+
+    win.webContents.on("will-navigate", (event) => {
+      if (!event.isMainFrame) return;
+      preventDisallowedMainNav(event, event.url);
     });
 
     win.webContents.on("will-redirect", (event) => {
       if (!event.isMainFrame) return;
-      try {
-        if (new URL(event.url).origin !== profileOrigin) {
-          event.preventDefault();
-        }
-      } catch {
-        event.preventDefault();
-      }
+      preventDisallowedMainNav(event, event.url);
     });
   }
 
@@ -576,6 +638,7 @@ export class DesktopWindowManager {
   }
 
   async shutdown(): Promise<void> {
+    this.switchEpoch++;
     this.closeAllPreviews();
     await this.gateway.stop();
   }

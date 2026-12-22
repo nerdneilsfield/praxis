@@ -75,7 +75,7 @@ export function buildGatewayEnv(
 
 export class ManagedGateway {
   private child: ChildProcessByStdio<Writable, Readable, Readable> | null = null;
-  private stopping = false;
+  private stopPromise: Promise<void> | null = null;
   private stderrTail = Buffer.alloc(0);
 
   async start(
@@ -83,14 +83,13 @@ export class ManagedGateway {
     binaryPath: string,
     timeoutMs = GATEWAY_READY_TIMEOUT_MS,
   ): Promise<GatewayReadyPayload> {
-    if (this.child) {
+    if (this.child || this.stopPromise) {
       await this.stop();
     }
 
     const args = buildGatewayArgs(profile);
     const env = buildGatewayEnv();
 
-    this.stopping = false;
     this.stderrTail = Buffer.alloc(0);
 
     const child = spawn(binaryPath, args, {
@@ -124,7 +123,9 @@ export class ManagedGateway {
 
       const onError = (err: Error) => {
         const stderr = this.getStderrTail();
-        this.child = null;
+        if (this.child === child) {
+          this.child = null;
+        }
         finish(() =>
           reject(
             new GatewayStartError(
@@ -137,7 +138,9 @@ export class ManagedGateway {
 
       const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
         const stderr = this.getStderrTail();
-        this.child = null;
+        if (this.child === child) {
+          this.child = null;
+        }
         finish(() =>
           reject(
             new GatewayStartError(
@@ -189,19 +192,22 @@ export class ManagedGateway {
     return this.stderrTail.toString("utf8").trim();
   }
 
-  async stop(): Promise<void> {
-    const child = this.child;
-    if (!child || this.stopping) {
-      return;
+  stop(): Promise<void> {
+    if (this.stopPromise) {
+      return this.stopPromise;
     }
-    this.stopping = true;
+
+    const child = this.child;
+    if (!child) {
+      return Promise.resolve();
+    }
     this.child = null;
 
     if (child.exitCode !== null || child.signalCode !== null) {
-      return;
+      return Promise.resolve();
     }
 
-    await new Promise<void>((resolve) => {
+    this.stopPromise = new Promise<void>((resolve) => {
       let done = false;
       const cleanup = () => {
         if (done) return;
@@ -234,6 +240,10 @@ export class ManagedGateway {
         }
         cleanup();
       }
+    }).finally(() => {
+      this.stopPromise = null;
     });
+
+    return this.stopPromise;
   }
 }

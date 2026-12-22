@@ -337,22 +337,62 @@ export class ProfileStore {
   }
 
   private readFile(): StoredFileShape {
+    let raw: string;
     try {
-      const raw = fs.readFileSync(this.filePath, "utf8");
-      const parsed = JSON.parse(raw) as Partial<StoredFileShape>;
-      return {
-        version: 1,
-        profiles: Array.isArray(parsed.profiles) ? parsed.profiles : [],
-        encryptedTokens:
-          parsed.encryptedTokens && typeof parsed.encryptedTokens === "object"
-            ? parsed.encryptedTokens
-            : {},
-      };
+      raw = fs.readFileSync(this.filePath, "utf8");
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-        return { version: 1, profiles: [], encryptedTokens: {} };
+        return emptyStoredFile();
       }
       throw err;
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      if (err instanceof SyntaxError) {
+        this.backupCorruptFile();
+        return emptyStoredFile();
+      }
+      throw err;
+    }
+
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      this.backupCorruptFile();
+      return emptyStoredFile();
+    }
+
+    const record = parsed as Record<string, unknown>;
+    const profiles = Array.isArray(record.profiles)
+      ? record.profiles.filter(isValidStoredProfile)
+      : [];
+
+    const encryptedTokens: Record<string, string> = {};
+    if (
+      record.encryptedTokens &&
+      typeof record.encryptedTokens === "object" &&
+      !Array.isArray(record.encryptedTokens)
+    ) {
+      for (const [key, val] of Object.entries(record.encryptedTokens)) {
+        if (typeof val === "string") {
+          encryptedTokens[key] = val;
+        }
+      }
+    }
+
+    return {
+      version: 1,
+      profiles,
+      encryptedTokens,
+    };
+  }
+
+  private backupCorruptFile(): void {
+    try {
+      fs.renameSync(this.filePath, `${this.filePath}.corrupt-${Date.now()}`);
+    } catch {
+      // Best-effort backup; ignore rename errors so recovery can proceed.
     }
   }
 
@@ -366,6 +406,24 @@ export class ProfileStore {
     });
     fs.renameSync(tmpPath, this.filePath);
   }
+}
+
+function emptyStoredFile(): StoredFileShape {
+  return { version: 1, profiles: [], encryptedTokens: {} };
+}
+
+function isValidStoredProfile(entry: unknown): entry is ConnectionProfile {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    return false;
+  }
+  const candidate = entry as Partial<ConnectionProfile>;
+  const hasValidId =
+    typeof candidate.id === "string" && candidate.id.trim().length > 0;
+  const hasValidKind =
+    candidate.kind === "local" ||
+    candidate.kind === "ssh" ||
+    candidate.kind === "direct";
+  return hasValidId && hasValidKind;
 }
 
 function normalizeOptional(value: string | undefined): string | undefined {

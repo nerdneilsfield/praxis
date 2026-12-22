@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import os from "node:os";
 import path from "node:path";
 import type {
   IpcMainEvent,
@@ -59,6 +60,20 @@ function trySpawnEditor(
   });
 }
 
+export function resolveExternalPath(
+  rawPath: string,
+  homeDir: string = os.homedir(),
+): string {
+  const trimmed = rawPath.trim();
+  if (trimmed === "~") {
+    return path.resolve(homeDir);
+  }
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return path.resolve(homeDir, trimmed.slice(2));
+  }
+  return path.resolve(trimmed);
+}
+
 export async function openPathInAllowlistedEditor(
   targetPath: string,
   spawner: (cmd: string, filePath: string) => Promise<boolean> = trySpawnEditor,
@@ -69,7 +84,7 @@ export async function openPathInAllowlistedEditor(
   if (!trimmed) {
     return { ok: false, error: "路径不能为空" };
   }
-  const resolved = path.resolve(trimmed);
+  const resolved = resolveExternalPath(trimmed);
 
   for (const editor of EDITOR_ALLOWLIST) {
     if (await spawner(editor, resolved)) {
@@ -103,10 +118,13 @@ export function registerIpcHandlers(
     event: IpcMainInvokeEvent | IpcMainEvent,
   ): boolean => {
     const mainWin = winMgr.getMainWindow();
+    const context = winMgr.getContext();
     return Boolean(
       mainWin &&
+        context.mode === "profile" &&
         event.sender === mainWin.webContents &&
-        winMgr.getContext().mode === "profile",
+        event.senderFrame === mainWin.webContents.mainFrame &&
+        event.senderFrame?.origin === context.origin,
     );
   };
 
@@ -197,8 +215,7 @@ export function registerIpcHandlers(
   });
 
   ipcMain.handle("desktop:closeWindow", async (event) => {
-    const mainWin = winMgr.getMainWindow();
-    if (!mainWin || event.sender !== mainWin.webContents) return;
+    if (!isMainProfileSender(event)) return;
     await winMgr.closeMainWindow();
   });
 
@@ -268,7 +285,7 @@ export function registerIpcHandlers(
     if (typeof rawPath !== "string" || !rawPath.trim()) {
       return { ok: false, error: "路径不能为空" };
     }
-    shell.showItemInFolder(path.resolve(rawPath.trim()));
+    shell.showItemInFolder(resolveExternalPath(rawPath));
     return { ok: true };
   });
 
