@@ -36,6 +36,7 @@ import {
   Search,
   ShieldCheck,
   Table2,
+  Terminal,
   Volume2,
   WrapText,
   X,
@@ -703,10 +704,9 @@ export const FileWorkbenchPanel: React.FC<{
   const selectSession = useAppStore((s) => s.selectSession);
   const openRightTab = useAppStore((s) => s.openRightTab);
   const pushToast = useAppStore((s) => s.pushToast);
-  const localDesktop =
-    typeof window !== "undefined" && window.praxisDesktop?.profileKind === "local"
-      ? window.praxisDesktop
-      : undefined;
+  const desktopBridge = typeof window !== "undefined" ? window.praxisDesktop : undefined;
+  const isLocalDesktop = desktopBridge?.profileKind === "local";
+  const canOpenRemoteEditor = Boolean(desktopBridge?.supportsRemoteEditor);
 
   const queryClient = useQueryClient();
   const liveEvents = useAppStore((s) => (sessionId ? s.sessions[sessionId]?.events : undefined));
@@ -2152,33 +2152,44 @@ export const FileWorkbenchPanel: React.FC<{
                 )}
               </div>
 
-              {localDesktop && (
+              {isLocalDesktop && desktopBridge && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const fullPath = resolveDesktopFilePath(workspace, activeTab.path);
+                    void desktopBridge
+                      .revealInFolder(fullPath)
+                      .then((res) => {
+                        if (!res.ok) pushToast("error", res.error || "无法在文件夹中显示");
+                      })
+                      .catch((err) => {
+                        pushToast("error", err instanceof Error ? err.message : String(err));
+                      });
+                  }}
+                  className="rounded p-1 hover:bg-[var(--bg-hover)]"
+                  title="在文件夹中显示"
+                  aria-label="在文件夹中显示"
+                >
+                  <FolderOpen size={12} />
+                </button>
+              )}
+
+              {canOpenRemoteEditor && desktopBridge && (
                 <>
                   <button
                     type="button"
                     onClick={() => {
                       const fullPath = resolveDesktopFilePath(workspace, activeTab.path);
-                      void localDesktop
-                        .revealInFolder(fullPath)
-                        .then((res) => {
-                          if (!res.ok) pushToast("error", res.error || "无法在文件管理器中显示");
-                        })
-                        .catch((err) => {
-                          pushToast("error", err instanceof Error ? err.message : String(err));
-                        });
-                    }}
-                    className="rounded p-1 hover:bg-[var(--bg-hover)]"
-                    title="在文件管理器中显示"
-                    aria-label="在文件管理器中显示"
-                  >
-                    <FolderOpen size={12} />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const fullPath = resolveDesktopFilePath(workspace, activeTab.path);
-                      void localDesktop
-                        .openInEditor(fullPath)
+                      const view =
+                        !filteredLogInfo &&
+                        (activeTab.mode === "source" || activeTab.mode === "split")
+                          ? cmRef.current?.view
+                          : undefined;
+                      const line = view
+                        ? view.state.doc.lineAt(view.state.selection.main.head).number
+                        : (activeTab.pendingLine ?? undefined);
+                      void desktopBridge
+                        .openInEditor(fullPath, line ? { line } : undefined)
                         .then((res) => {
                           if (!res.ok) pushToast("error", res.error || "无法在编辑器中打开");
                         })
@@ -2187,10 +2198,35 @@ export const FileWorkbenchPanel: React.FC<{
                         });
                     }}
                     className="rounded p-1 hover:bg-[var(--bg-hover)]"
-                    title="在编辑器中打开"
+                    title={
+                      desktopBridge.profileKind === "ssh"
+                        ? "通过 Remote-SSH 在编辑器中打开"
+                        : "在编辑器中打开"
+                    }
                     aria-label="在编辑器中打开"
                   >
                     <ExternalLink size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const fullPath = resolveDesktopFilePath(workspace, activeTab.path);
+                      const lastSep = Math.max(fullPath.lastIndexOf("/"), fullPath.lastIndexOf("\\"));
+                      const dirPath = lastSep > 0 ? fullPath.slice(0, lastSep) : workspace;
+                      void desktopBridge
+                        .openInTerminal(dirPath)
+                        .then((res) => {
+                          if (!res.ok) pushToast("error", res.error || "无法在外部终端打开目录");
+                        })
+                        .catch((err) => {
+                          pushToast("error", err instanceof Error ? err.message : String(err));
+                        });
+                    }}
+                    className="rounded p-1 hover:bg-[var(--bg-hover)]"
+                    title="在外部终端打开目录"
+                    aria-label="在外部终端打开目录"
+                  >
+                    <Terminal size={12} />
                   </button>
                 </>
               )}

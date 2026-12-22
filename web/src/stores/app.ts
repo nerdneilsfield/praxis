@@ -298,6 +298,7 @@ export interface DraftFile {
   name: string;
   size: number;
   mime: string;
+  lastModified?: number;
   path?: string;
   uploading?: boolean;
   uploadId?: string;
@@ -988,7 +989,7 @@ interface AppStore {
   removeDraftFile: (sessionId: string, id: string) => void;
   addDraftComment: (sessionId: string, comment: DraftComment) => void;
   removeDraftComment: (sessionId: string, id: string) => void;
-  clearDraft: (sessionId: string) => void;
+  clearDraft: (sessionId: string, opts?: { sentFileIds?: Set<string> }) => void;
 
   pinApp: (app: Omit<PinnedApp, "id" | "createdAt">) => void;
   unpinApp: (id: string) => void;
@@ -2394,17 +2395,23 @@ export const useAppStore = create<AppStore>((set, get) => {
         },
       };
     }),
-  clearDraft: (sessionId) => {
-    abortSessionUploads(sessionId);
+  clearDraft: (sessionId, opts) => {
+    const sentFileIds = opts?.sentFileIds;
+    if (!sentFileIds) {
+      abortSessionUploads(sessionId);
+    }
     set((s) => {
       const prev = s.drafts[sessionId];
       if (prev) {
         for (const img of prev.images) URL.revokeObjectURL(img.previewUrl);
       }
+      const keptFiles = sentFileIds
+        ? (prev?.files ?? []).filter((f) => !sentFileIds.has(f.id))
+        : [];
       return {
         drafts: {
           ...s.drafts,
-          [sessionId]: { text: "", images: [], files: [], comments: [] },
+          [sessionId]: { text: "", images: [], files: keptFiles, comments: [] },
         },
       };
     });

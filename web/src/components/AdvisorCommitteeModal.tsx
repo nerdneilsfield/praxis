@@ -53,7 +53,10 @@ interface ConsultSlotState {
   error: string | null;
   durationMs: number | null;
   lastSeq: number;
+  pollFailures: number;
 }
+
+const MAX_CONSECUTIVE_POLL_FAILURES = 5;
 
 function createEmptySlot(roleLabel: string): ConsultSlotState {
   return {
@@ -65,6 +68,7 @@ function createEmptySlot(roleLabel: string): ConsultSlotState {
     error: null,
     durationMs: null,
     lastSeq: 0,
+    pollFailures: 0,
   };
 }
 
@@ -165,7 +169,7 @@ export const AdvisorCommitteeModal: React.FC<AdvisorCommitteeModalProps> = ({
   const slotsRef = useRef<ConsultSlotState[]>(slots);
   slotsRef.current = slots;
   const pollTimerRef = useRef<number | null>(null);
-  const pollInFlightRef = useRef(false);
+  const pollInFlightGenRef = useRef<number | null>(null);
   const startedAtRef = useRef<number>(Date.now());
   const pollGenRef = useRef(0);
   const launchGenRef = useRef(0);
@@ -179,7 +183,6 @@ export const AdvisorCommitteeModal: React.FC<AdvisorCommitteeModalProps> = ({
 
   const stopPolling = useCallback(() => {
     pollGenRef.current += 1;
-    pollInFlightRef.current = false;
     if (pollTimerRef.current !== null) {
       window.clearInterval(pollTimerRef.current);
       pollTimerRef.current = null;
@@ -188,7 +191,7 @@ export const AdvisorCommitteeModal: React.FC<AdvisorCommitteeModalProps> = ({
 
   const pollOnce = useCallback(
     async (gen: number) => {
-      if (pollGenRef.current !== gen || pollInFlightRef.current) return;
+      if (pollGenRef.current !== gen || pollInFlightGenRef.current === gen) return;
       const active = slotsRef.current
         .map((slot, idx) => ({ idx, sid: slot.sessionId, after: slot.lastSeq, status: slot.status }))
         .filter((x) => x.status === "running" && Boolean(x.sid));
@@ -201,7 +204,7 @@ export const AdvisorCommitteeModal: React.FC<AdvisorCommitteeModalProps> = ({
         return;
       }
 
-      pollInFlightRef.current = true;
+      pollInFlightGenRef.current = gen;
       try {
         const updates = await Promise.all(
           active.map(async ({ idx, sid, after }) => {
@@ -232,10 +235,19 @@ export const AdvisorCommitteeModal: React.FC<AdvisorCommitteeModalProps> = ({
           const u = updateMap.get(idx);
           if (!u) return slot;
           if (u.fetchError || !u.parsed) {
+            const failures = slot.pollFailures + 1;
+            if (failures < MAX_CONSECUTIVE_POLL_FAILURES) {
+              return {
+                ...slot,
+                pollFailures: failures,
+                error: `拉取进度失败，正在重试 (${failures}/${MAX_CONSECUTIVE_POLL_FAILURES}): ${u.fetchError || "网络异常"}`,
+              };
+            }
             return {
               ...slot,
+              pollFailures: failures,
               status: "error" as const,
-              error: u.fetchError || "拉取结果失败",
+              error: `连续 ${failures} 次拉取结果失败: ${u.fetchError || "未知错误"}`,
               durationMs: slot.durationMs ?? Date.now() - startedAtRef.current,
             };
           }
@@ -251,6 +263,7 @@ export const AdvisorCommitteeModal: React.FC<AdvisorCommitteeModalProps> = ({
           const nextError = p.error ?? (nextStatus === "running" ? null : slot.error);
           return {
             ...slot,
+            pollFailures: 0,
             status: nextStatus,
             text: nextText,
             error: nextError,
@@ -270,7 +283,9 @@ export const AdvisorCommitteeModal: React.FC<AdvisorCommitteeModalProps> = ({
           pollTimerRef.current = null;
         }
       } finally {
-        pollInFlightRef.current = false;
+        if (pollInFlightGenRef.current === gen) {
+          pollInFlightGenRef.current = null;
+        }
       }
     },
     [commitSlots],
@@ -448,6 +463,7 @@ export const AdvisorCommitteeModal: React.FC<AdvisorCommitteeModalProps> = ({
         error: null,
         durationMs: null,
         lastSeq: 0,
+        pollFailures: 0,
       })),
     );
 

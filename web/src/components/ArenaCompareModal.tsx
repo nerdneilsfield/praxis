@@ -29,6 +29,7 @@ interface CatalogModel {
 
 interface ArenaSlotState {
   sessionId: string | null;
+  turnId: string | null;
   model: string;
   status: "idle" | "running" | "done" | "error" | "cancelled";
   committedText: string;
@@ -41,6 +42,7 @@ interface ArenaSlotState {
 function createInitialSlot(model = ""): ArenaSlotState {
   return {
     sessionId: null,
+    turnId: null,
     model,
     status: "idle",
     committedText: "",
@@ -135,7 +137,12 @@ export const ArenaCompareModal: React.FC<ArenaCompareModalProps> = ({
       const cur = slotsRef.current;
       for (const slot of [cur.A, cur.B]) {
         if (slot.status === "running" && slot.sessionId) {
-          void rpc.call("turn/cancel", { session_id: slot.sessionId }).catch(() => {});
+          void rpc
+            .call("turn/cancel", {
+              session_id: slot.sessionId,
+              ...(slot.turnId ? { turn_id: slot.turnId } : {}),
+            })
+            .catch(() => {});
         }
       }
       setSlotA((prev) => (prev.status === "running" ? { ...prev, status: "cancelled" } : prev));
@@ -286,13 +293,26 @@ export const ArenaCompareModal: React.FC<ArenaCompareModalProps> = ({
         }
         subsRef.current.push(sub);
 
-        await rpc.call("turn/start", {
+        const started = await rpc.call("turn/start", {
           workspace,
           session_id: sessionId,
           model,
           turn: { message: promptText },
           client_msg_id: newClientMsgId(),
         });
+        if (runGenRef.current !== gen) {
+          void rpc
+            .call("turn/cancel", {
+              session_id: started.session_id || sessionId,
+              turn_id: started.turn_id,
+            })
+            .catch(() => {});
+          return;
+        }
+        setSlot((prev) => ({
+          ...prev,
+          turnId: started.turn_id,
+        }));
       } catch (err) {
         if (runGenRef.current !== gen) return;
         setSlot((prev) => ({

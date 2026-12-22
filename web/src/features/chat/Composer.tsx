@@ -90,6 +90,27 @@ function isCursorOnLastLine(el: HTMLTextAreaElement): boolean {
   return !el.value.slice(el.selectionEnd).includes("\n");
 }
 
+function dataUrlToFile(dataUrl: string, fallbackName = "clipboard.png"): File | null {
+  const commaIdx = dataUrl.indexOf(",");
+  if (commaIdx < 0) return null;
+  const header = dataUrl.slice(0, commaIdx);
+  const base64 = dataUrl.slice(commaIdx + 1);
+  const mimeMatch = /^data:([^;]+);base64$/i.exec(header);
+  const mime = mimeMatch ? mimeMatch[1].toLowerCase() : "image/png";
+  try {
+    const bin = atob(base64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    const ext = mime.split("/")[1]?.replace("jpeg", "jpg") || "png";
+    const name = fallbackName.includes(".") ? fallbackName : `${fallbackName}.${ext}`;
+    return new File([bytes], name, { type: mime });
+  } catch {
+    return null;
+  }
+}
+
 const EFFORT_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "low", label: "低" },
   { value: "medium", label: "中" },
@@ -151,6 +172,8 @@ export const Composer: React.FC<ComposerProps> = ({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const expandedTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const modelSearchRef = useRef<HTMLInputElement | null>(null);
   const effortMenuRef = useRef<HTMLDivElement | null>(null);
@@ -159,6 +182,7 @@ export const Composer: React.FC<ComposerProps> = ({
   const dragDepthRef = useRef(0);
   const [lightboxImage, setLightboxImage] = useState<{ url: string; name?: string } | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
   const [slashIndex, setSlashIndex] = useState(0);
   const [slashNavigated, setSlashNavigated] = useState(false);
   const [slashDismissed, setSlashDismissed] = useState(false);
@@ -167,7 +191,36 @@ export const Composer: React.FC<ComposerProps> = ({
   const [skillIndex, setSkillIndex] = useState(0);
   const [skillDismissed, setSkillDismissed] = useState(false);
   const [editingQueueSeq, setEditingQueueSeq] = useState<number | null>(null);
-  const preQueueEditTextRef = useRef<{ seq: number; text: string } | null>(null);
+  const [editingQueueText, setEditingQueueText] = useState("");
+  const editingQueueSeqRef = useRef<number | null>(null);
+  editingQueueSeqRef.current = editingQueueSeq;
+  const editingQueueTextRef = useRef("");
+  editingQueueTextRef.current = editingQueueText;
+  const isEditingQueue = editingQueueSeq !== null;
+  const activeInputText = isEditingQueue ? editingQueueText : draft.text;
+  const setActiveInputText = useCallback(
+    (next: string) => {
+      if (isEditingQueue) {
+        setEditingQueueText(next);
+      } else {
+        setDraftText(sessionId, next);
+      }
+    },
+    [isEditingQueue, sessionId, setDraftText],
+  );
+  const startEditQueueItem = useCallback((item: InboxEntry) => {
+    setEditingQueueSeq(item.seq);
+    setEditingQueueText(item.text);
+    setHistoryIdx(null);
+    setSlashDismissed(true);
+    requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+    });
+  }, []);
+  const cancelEditQueueItem = useCallback(() => {
+    setEditingQueueSeq(null);
+    setEditingQueueText("");
+  }, []);
   const [historyIdx, setHistoryIdx] = useState<number | null>(null);
   const [dragSeq, setDragSeq] = useState<number | null>(null);
   const [dropTarget, setDropTarget] = useState<{ seq: number; pos: "before" | "after" } | null>(null);
@@ -256,7 +309,7 @@ export const Composer: React.FC<ComposerProps> = ({
   // Reset per-session transient composer state when switching sessions.
   useEffect(() => {
     setEditingQueueSeq(null);
-    preQueueEditTextRef.current = null;
+    setEditingQueueText("");
     setAtFiles([]);
     setAtIndex(0);
     setSkillIndex(0);
@@ -352,10 +405,11 @@ export const Composer: React.FC<ComposerProps> = ({
     if (!el) return;
     el.style.height = "auto";
     el.style.height = `${Math.min(220, Math.max(40, el.scrollHeight))}px`;
-  }, [draft.text]);
+  }, [activeInputText]);
 
   // Slash command completion
   const slashInfo = useMemo(() => {
+    if (isEditingQueue) return null;
     const t = draft.text;
     if (slashDismissed || !t.startsWith("/") || t.includes("\n")) return null;
     const firstSpace = t.indexOf(" ");
@@ -367,14 +421,14 @@ export const Composer: React.FC<ComposerProps> = ({
     }
     const matches = SLASH_COMMANDS.filter((c) => c.name.startsWith(token)).slice(0, 8);
     return { token, hasSpace, exact, matches };
-  }, [draft.text, slashDismissed]);
+  }, [isEditingQueue, draft.text, slashDismissed]);
   const slashMatches = slashInfo?.matches ?? [];
 
   // `@file` workspace completion
   const atToken = useMemo(() => {
-    const match = /(?:^|\s)@([^\s]*)$/.exec(draft.text);
+    const match = /(?:^|\s)@([^\s]*)$/.exec(activeInputText);
     return match ? match[1] : null;
-  }, [draft.text]);
+  }, [activeInputText]);
 
   useEffect(() => {
     if (atToken === null || !workspace) {
@@ -404,9 +458,9 @@ export const Composer: React.FC<ComposerProps> = ({
   // `$skill` completion
   const skillToken = useMemo(() => {
     if (skillDismissed) return null;
-    const match = /(?:^|\s)\$([A-Za-z0-9_.-]*)$/.exec(draft.text);
+    const match = /(?:^|\s)\$([A-Za-z0-9_.-]*)$/.exec(activeInputText);
     return match ? match[1] : null;
-  }, [draft.text, skillDismissed]);
+  }, [activeInputText, skillDismissed]);
 
   const { data: skillsListData } = useQuery({
     queryKey: ["skills-list", workspace],
@@ -457,12 +511,12 @@ export const Composer: React.FC<ComposerProps> = ({
 
   const applySkillCompletion = useCallback(
     (skillName: string) => {
-      const next = draft.text.replace(/\$([A-Za-z0-9_.-]*)$/, () => `$${skillName} `);
-      setDraftText(sessionId, next);
+      const next = activeInputText.replace(/\$([A-Za-z0-9_.-]*)$/, () => `$${skillName} `);
+      setActiveInputText(next);
       setSkillIndex(0);
       setSkillDismissed(false);
     },
-    [draft.text, sessionId, setDraftText],
+    [activeInputText, setActiveInputText],
   );
 
   const formatFileSize = (bytes: number) => {
@@ -483,14 +537,21 @@ export const Composer: React.FC<ComposerProps> = ({
     (targetSessionId: string, fileId: string, file: File, resumeUploadId?: string) => {
       const ctrl = new AbortController();
       registerUploadController(targetSessionId, fileId, ctrl);
-      const effectiveUploadId = resumeUploadId || generateUploadId();
       const getLiveFile = () =>
         useAppStore
           .getState()
           .drafts[targetSessionId]?.files?.find((f) => f.id === fileId);
+      const prevFile = getLiveFile();
+      const modifiedChanged =
+        prevFile?.lastModified !== undefined && file.lastModified !== prevFile.lastModified;
+      const effectiveUploadId =
+        !modifiedChanged && resumeUploadId ? resumeUploadId : generateUploadId();
 
       updateDraftFile(targetSessionId, fileId, {
         uploadId: effectiveUploadId,
+        size: file.size,
+        lastModified: file.lastModified,
+        ...(modifiedChanged ? { path: undefined, progress: 0 } : {}),
         uploading: true,
         paused: false,
         error: undefined,
@@ -498,7 +559,8 @@ export const Composer: React.FC<ComposerProps> = ({
       void (async () => {
         try {
           const uploaded = await uploadSessionFileResumable(targetSessionId, file, {
-            uploadId: effectiveUploadId,
+            uploadId: modifiedChanged ? undefined : effectiveUploadId,
+            expectedLastModified: prevFile?.lastModified,
             signal: ctrl.signal,
             onProgress: ({ pct, uploadId }) => {
               if (ctrl.signal.aborted || !isCurrentUploadController(fileId, ctrl)) return;
@@ -583,6 +645,7 @@ export const Composer: React.FC<ComposerProps> = ({
         name: f.name || "upload.bin",
         size: f.size,
         mime: f.type || "application/octet-stream",
+        lastModified: f.lastModified,
         uploading: true,
         progress: 0,
         paused: false,
@@ -592,19 +655,161 @@ export const Composer: React.FC<ComposerProps> = ({
     }
   };
 
+  const insertTextIntoDraft = (
+    snippet: string,
+    opts?: {
+      targetEl?: HTMLTextAreaElement | null;
+      selStart?: number | null;
+      selEnd?: number | null;
+      padAround?: boolean;
+    },
+  ) => {
+    const activeQueue = editingQueueSeqRef.current !== null;
+    const latestText = activeQueue
+      ? editingQueueTextRef.current
+      : (useAppStore.getState().drafts[sessionId]?.text ?? "");
+    const ta =
+      opts?.targetEl ?? (expandedEditorOpen ? expandedTextareaRef.current : textareaRef.current);
+    const start =
+      typeof opts?.selStart === "number"
+        ? opts.selStart
+        : ta && typeof ta.selectionStart === "number"
+          ? ta.selectionStart
+          : latestText.length;
+    const end =
+      typeof opts?.selEnd === "number"
+        ? opts.selEnd
+        : ta && typeof ta.selectionEnd === "number"
+          ? ta.selectionEnd
+          : start;
+    const before = latestText.slice(0, start);
+    const after = latestText.slice(end);
+    const padAround = opts?.padAround ?? false;
+    const prefix =
+      padAround && before && !/[\s\n]$/.test(before)
+        ? snippet.includes("\n")
+          ? "\n"
+          : " "
+        : "";
+    const suffix = padAround && after && !/^[\s\n]/.test(after) ? " " : "";
+    const nextText = `${before}${prefix}${snippet}${suffix}${after}`;
+    const nextCaret = before.length + prefix.length + snippet.length;
+    if (activeQueue) {
+      setEditingQueueText(nextText);
+    } else {
+      setDraftText(sessionId, nextText);
+    }
+    if (ta) {
+      requestAnimationFrame(() => {
+        ta.focus();
+        ta.setSelectionRange(nextCaret, nextCaret);
+      });
+    }
+  };
+
   const handleDroppedFiles = async (fileList: FileList | File[]) => {
     if (fileList.length === 0) return;
-    await handleFiles(fileList);
+    const desktopBridge = typeof window !== "undefined" ? window.praxisDesktop : undefined;
+    const nativePaths: string[] = [];
+    const uploadFiles: File[] = [];
+
+    for (const f of Array.from(fileList)) {
+      if (isSupportedVisionImage(f)) {
+        uploadFiles.push(f);
+        continue;
+      }
+      if (desktopBridge) {
+        const nativePath = desktopBridge.getPathForFile(f);
+        if (nativePath) {
+          nativePaths.push(nativePath);
+          continue;
+        }
+      }
+      uploadFiles.push(f);
+    }
+
+    if (nativePaths.length > 0) {
+      const formatted = nativePaths
+        .map((p) => (/\s/.test(p) ? `"${p.replace(/"/g, '\\"')}"` : p))
+        .join("\n");
+      insertTextIntoDraft(formatted, { padAround: true });
+      pushToast(
+        "info",
+        nativePaths.length === 1
+          ? `已插入本地路径: ${nativePaths[0]}`
+          : `已插入 ${nativePaths.length} 个本地路径`,
+      );
+    }
+
+    if (uploadFiles.length > 0) {
+      await handleFiles(uploadFiles);
+    }
     textareaRef.current?.focus();
+  };
+
+  const handleComposerPaste = (
+    e: React.ClipboardEvent<HTMLTextAreaElement>,
+    targetEl: HTMLTextAreaElement | null,
+  ) => {
+    const clipData = e.clipboardData;
+    const items = clipData?.items ? Array.from(clipData.items) : [];
+    const pasted: File[] = [];
+    for (const it of items) {
+      if (it.kind === "file") {
+        const f = it.getAsFile();
+        if (f) pasted.push(f);
+      }
+    }
+    if (pasted.length > 0) {
+      e.preventDefault();
+      void handleFiles(pasted);
+      return;
+    }
+
+    const desktopBridge = typeof window !== "undefined" ? window.praxisDesktop : undefined;
+    if (!desktopBridge) return;
+
+    const plainText = clipData?.getData("text/plain") ?? "";
+    const hasStringItem = Boolean(plainText) || items.some((it) => it.kind === "string");
+    if (hasStringItem) return;
+
+    e.preventDefault();
+    const capturedSessionId = sessionId;
+    const capturedQueueSeq = editingQueueSeqRef.current;
+    const selStart = targetEl?.selectionStart ?? null;
+    const selEnd = targetEl?.selectionEnd ?? null;
+    void desktopBridge
+      .readClipboard()
+      .then((clip) => {
+        if (sessionIdRef.current !== capturedSessionId) return;
+        if (clip.hasImage && clip.imageDataUrl) {
+          if (editingQueueSeqRef.current !== null) return;
+          const imgFile = dataUrlToFile(clip.imageDataUrl, "clipboard-image.png");
+          if (imgFile) {
+            void handleFiles([imgFile]);
+            return;
+          }
+        }
+        if (clip.text) {
+          if (editingQueueSeqRef.current !== capturedQueueSeq) return;
+          insertTextIntoDraft(clip.text, { targetEl, selStart, selEnd });
+        }
+      })
+      .catch(() => {
+        // Ignore clipboard IPC failures
+      });
   };
 
   const handleDroppedFilesRef = useRef(handleDroppedFiles);
   handleDroppedFilesRef.current = handleDroppedFiles;
 
   useEffect(() => {
-    if (!isPrimary) return;
     const onGlobalDropFiles = (e: Event) => {
-      const ce = e as CustomEvent<{ files?: File[] }>;
+      const ce = e as CustomEvent<{ files?: File[]; sessionId?: string; isPrimary?: boolean }>;
+      const targetIsPrimary = ce.detail?.isPrimary;
+      if (targetIsPrimary !== undefined && targetIsPrimary !== isPrimary) return;
+      const targetSid = ce.detail?.sessionId;
+      if (targetSid ? targetSid !== sessionId : !isPrimary) return;
       const dropped = ce.detail?.files;
       if (dropped && dropped.length > 0) {
         void handleDroppedFilesRef.current(dropped);
@@ -612,7 +817,7 @@ export const Composer: React.FC<ComposerProps> = ({
     };
     window.addEventListener("praxis:drop-files", onGlobalDropFiles);
     return () => window.removeEventListener("praxis:drop-files", onGlobalDropFiles);
-  }, [isPrimary]);
+  }, [isPrimary, sessionId]);
 
   const selectModel = async (modelKey: string) => {
     if (!modelKey || modelBusy) return;
@@ -690,6 +895,37 @@ export const Composer: React.FC<ComposerProps> = ({
   };
 
   const sendAction = async (mode: "auto" | "queue" | "steer" | "redirect") => {
+    if (submittingRef.current) return;
+
+    // Editing an existing queued item in place (isolated from draft text/files/images/comments)
+    if (editingQueueSeq !== null) {
+      const editedText = editingQueueText.trim();
+      if (!editedText) return;
+      submittingRef.current = true;
+      setSubmitting(true);
+      try {
+        await rpc.call("inbox/queue", {
+          session_id: sessionId,
+          workspace,
+          text: editedText,
+          replaces: editingQueueSeq,
+          client_msg_id: newClientMsgId(),
+        });
+        setEditingQueueSeq(null);
+        setEditingQueueText("");
+        const p = await rpc.call("session/pending", { session_id: sessionId });
+        setPendingQueue(sessionId, p.pending, p.paused);
+        pushToast("ok", "已更新待交付消息");
+        setExpandedEditorOpen(false);
+      } catch (err) {
+        pushToast("error", err instanceof Error ? err.message : String(err));
+      } finally {
+        submittingRef.current = false;
+        setSubmitting(false);
+      }
+      return;
+    }
+
     if (hasUploadingFiles) {
       pushToast("info", "文件仍在上传中，请稍候");
       return;
@@ -705,28 +941,22 @@ export const Composer: React.FC<ComposerProps> = ({
     const images = draft.images.map(({ mime, data, name }) => ({ mime, data, name }));
     if (!text && images.length === 0) return;
 
+    const finishSentDraft = (sentFileIds: Set<string>) => {
+      clearDraft(sessionId, { sentFileIds });
+      const remainingUnfinished = (
+        useAppStore.getState().drafts[sessionId]?.files ?? EMPTY_FILES
+      ).filter((f) => f.paused || Boolean(f.error));
+      if (remainingUnfinished.length > 0) {
+        pushToast(
+          "info",
+          `已保留 ${remainingUnfinished.length} 个未完成上传的附件，可继续上传或移除`,
+        );
+      }
+    };
+
+    submittingRef.current = true;
     setSubmitting(true);
     try {
-      // Editing an existing queued item in place
-      if (editingQueueSeq !== null) {
-        await rpc.call("inbox/queue", {
-          session_id: sessionId,
-          workspace,
-          text,
-          replaces: editingQueueSeq,
-          replace_images: images.length > 0 ? true : undefined,
-          images: images.length > 0 ? images : undefined,
-          client_msg_id: newClientMsgId(),
-        });
-        setEditingQueueSeq(null);
-        preQueueEditTextRef.current = null;
-        clearDraft(sessionId);
-        const p = await rpc.call("session/pending", { session_id: sessionId });
-        setPendingQueue(sessionId, p.pending, p.paused);
-        pushToast("ok", "已更新待交付消息");
-        return;
-      }
-
       // Slash commands or !sh / !py
       if (
         mode === "auto" &&
@@ -747,13 +977,14 @@ export const Composer: React.FC<ComposerProps> = ({
         if (handled) {
           pushComposerHistory(rawText);
           setHistoryIdx(null);
-          clearDraft(sessionId);
+          finishSentDraft(new Set());
           return;
         }
       }
 
       const effectiveMode = mode === "auto" ? (live.busy ? "queue" : "start") : mode;
       const client_msg_id = newClientMsgId();
+      const sentFileIds = new Set(readyDraftFiles.map((f) => f.id));
 
       if (effectiveMode === "start") {
         await rpc.call("turn/start", {
@@ -788,13 +1019,14 @@ export const Composer: React.FC<ComposerProps> = ({
           client_msg_id,
         });
       }
-      if (text) pushComposerHistory(text);
+      if (rawText) pushComposerHistory(rawText);
       setHistoryIdx(null);
-      clearDraft(sessionId);
+      finishSentDraft(sentFileIds);
       setExpandedEditorOpen(false);
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : String(err));
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -819,6 +1051,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
   // Allow single Esc to exit queue edit or cancel running turn when textarea isn't focused (and no modal/popup/input active)
   useEffect(() => {
+    if (!isPrimary) return;
     if (!live.busy && editingQueueSeq === null) return;
     const onWindowKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
@@ -840,10 +1073,7 @@ export const Composer: React.FC<ComposerProps> = ({
       }
       if (editingQueueSeq !== null) {
         e.preventDefault();
-        const prevText = preQueueEditTextRef.current?.text ?? "";
-        preQueueEditTextRef.current = null;
-        setEditingQueueSeq(null);
-        setDraftText(sessionId, prevText);
+        cancelEditQueueItem();
         return;
       }
       if (live.busy) {
@@ -854,14 +1084,14 @@ export const Composer: React.FC<ComposerProps> = ({
     window.addEventListener("keydown", onWindowKey);
     return () => window.removeEventListener("keydown", onWindowKey);
   }, [
+    isPrimary,
     live.busy,
     editingQueueSeq,
     lightboxImage,
     slashMatches.length,
     atFiles.length,
     skillMatches.length,
-    sessionId,
-    setDraftText,
+    cancelEditQueueItem,
     cancelTurn,
   ]);
 
@@ -886,10 +1116,7 @@ export const Composer: React.FC<ComposerProps> = ({
       }
       if (editingQueueSeq !== null) {
         e.preventDefault();
-        const prevText = preQueueEditTextRef.current?.text ?? "";
-        preQueueEditTextRef.current = null;
-        setEditingQueueSeq(null);
-        setDraftText(sessionId, prevText);
+        cancelEditQueueItem();
         return;
       }
       if (live.busy) {
@@ -956,8 +1183,8 @@ export const Composer: React.FC<ComposerProps> = ({
         e.preventDefault();
         const picked = atFiles[atIndex] ?? atFiles[0];
         if (picked) {
-          const next = draft.text.replace(/@([^\s]*)$/, `@${picked} `);
-          setDraftText(sessionId, next);
+          const next = activeInputText.replace(/@([^\s]*)$/, `@${picked} `);
+          setActiveInputText(next);
           setAtFiles([]);
         }
         return;
@@ -988,6 +1215,7 @@ export const Composer: React.FC<ComposerProps> = ({
     // Input history recall: ArrowUp on line 1 (or empty), ArrowDown only when browsing history on last line
     const el = textareaRef.current;
     if (
+      !isEditingQueue &&
       e.key === "ArrowUp" &&
       !e.shiftKey &&
       composerHistory.length > 0 &&
@@ -1002,6 +1230,7 @@ export const Composer: React.FC<ComposerProps> = ({
       return;
     }
     if (
+      !isEditingQueue &&
       e.key === "ArrowDown" &&
       !e.shiftKey &&
       historyIdx !== null &&
@@ -1324,11 +1553,12 @@ export const Composer: React.FC<ComposerProps> = ({
     );
   };
 
-  const hasSendableContent =
-    Boolean(draft.text.trim()) ||
-    draft.images.length > 0 ||
-    readyDraftFiles.length > 0 ||
-    draftComments.length > 0;
+  const hasSendableContent = isEditingQueue
+    ? Boolean(editingQueueText.trim())
+    : Boolean(draft.text.trim()) ||
+      draft.images.length > 0 ||
+      readyDraftFiles.length > 0 ||
+      draftComments.length > 0;
 
   return (
     <div
@@ -1462,19 +1692,7 @@ export const Composer: React.FC<ComposerProps> = ({
                       </span>
                       <button
                         type="button"
-                        onClick={() => {
-                          if (editingQueueSeq === null) {
-                            preQueueEditTextRef.current = { seq: item.seq, text: draft.text };
-                          } else if (preQueueEditTextRef.current) {
-                            preQueueEditTextRef.current = {
-                              seq: item.seq,
-                              text: preQueueEditTextRef.current.text,
-                            };
-                          }
-                          setEditingQueueSeq(item.seq);
-                          setDraftText(sessionId, item.text);
-                          textareaRef.current?.focus();
-                        }}
+                        onClick={() => startEditQueueItem(item)}
                         className="min-w-0 flex-1 truncate text-left hover:underline"
                         title="点击载入输入框编辑"
                       >
@@ -1515,19 +1733,7 @@ export const Composer: React.FC<ComposerProps> = ({
                       )}
                       <button
                         type="button"
-                        onClick={() => {
-                          if (editingQueueSeq === null) {
-                            preQueueEditTextRef.current = { seq: item.seq, text: draft.text };
-                          } else if (preQueueEditTextRef.current) {
-                            preQueueEditTextRef.current = {
-                              seq: item.seq,
-                              text: preQueueEditTextRef.current.text,
-                            };
-                          }
-                          setEditingQueueSeq(item.seq);
-                          setDraftText(sessionId, item.text);
-                          textareaRef.current?.focus();
-                        }}
+                        onClick={() => startEditQueueItem(item)}
                         className="inline-flex min-h-7 items-center justify-center rounded px-2 py-0.5 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:p-0.5"
                         style={{ color: "var(--text-muted)" }}
                         title="编辑"
@@ -1640,8 +1846,8 @@ export const Composer: React.FC<ComposerProps> = ({
                   type="button"
                   onMouseDown={(e) => {
                     e.preventDefault();
-                    const next = draft.text.replace(/@([^\s]*)$/, `@${entry} `);
-                    setDraftText(sessionId, next);
+                    const next = activeInputText.replace(/@([^\s]*)$/, `@${entry} `);
+                    setActiveInputText(next);
                     setAtFiles([]);
                     textareaRef.current?.focus();
                   }}
@@ -1728,12 +1934,7 @@ export const Composer: React.FC<ComposerProps> = ({
               <span>正在编辑待交付消息 #{editingQueueSeq}</span>
               <button
                 type="button"
-                onClick={() => {
-                  const prevText = preQueueEditTextRef.current?.text ?? "";
-                  preQueueEditTextRef.current = null;
-                  setEditingQueueSeq(null);
-                  setDraftText(sessionId, prevText);
-                }}
+                onClick={cancelEditQueueItem}
                 className="hover:underline"
               >
                 取消编辑
@@ -1741,17 +1942,17 @@ export const Composer: React.FC<ComposerProps> = ({
             </div>
           )}
 
-          {renderAttachmentsRow("dock")}
-          {renderCommentChips("dock")}
+          {!isEditingQueue && renderAttachmentsRow("dock")}
+          {!isEditingQueue && renderCommentChips("dock")}
 
           <div className="flex items-start gap-1">
             <textarea
               ref={textareaRef}
               rows={1}
               enterKeyHint={isCoarse ? "enter" : "send"}
-              value={draft.text}
+              value={activeInputText}
               onChange={(e) => {
-                setDraftText(sessionId, e.target.value);
+                setActiveInputText(e.target.value);
                 setHistoryIdx(null);
                 setSlashIndex(0);
                 setSlashNavigated(false);
@@ -1760,21 +1961,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 setSkillDismissed(false);
               }}
               onKeyDown={handleKeyDown}
-              onPaste={(e) => {
-                const items = e.clipboardData?.items;
-                if (!items) return;
-                const pasted: File[] = [];
-                for (const it of Array.from(items)) {
-                  if (it.kind === "file") {
-                    const f = it.getAsFile();
-                    if (f) pasted.push(f);
-                  }
-                }
-                if (pasted.length > 0) {
-                  e.preventDefault();
-                  void handleFiles(pasted);
-                }
-              }}
+              onPaste={(e) => handleComposerPaste(e, textareaRef.current)}
               placeholder={
                 live.busy
                   ? isCoarse
@@ -2604,7 +2791,7 @@ export const Composer: React.FC<ComposerProps> = ({
                   {!isAcp && (
                     <button
                       type="button"
-                      disabled={submitting || !draft.text.trim()}
+                      disabled={submitting || isEditingQueue || !draft.text.trim()}
                       onClick={sendBtwFromDraft}
                       title="旁白 (BTW)：不影响主回合，发起旁路快问"
                       className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40 sm:h-7"
@@ -2618,6 +2805,7 @@ export const Composer: React.FC<ComposerProps> = ({
                     type="button"
                     disabled={
                       submitting ||
+                      isEditingQueue ||
                       hasUploadingFiles ||
                       isAcp ||
                       !hasSendableContent
@@ -2638,6 +2826,7 @@ export const Composer: React.FC<ComposerProps> = ({
                     type="button"
                     disabled={
                       submitting ||
+                      isEditingQueue ||
                       hasUploadingFiles ||
                       !hasSendableContent
                     }
@@ -2655,7 +2844,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 type="button"
                 disabled={
                   submitting ||
-                  hasUploadingFiles ||
+                  (!isEditingQueue && hasUploadingFiles) ||
                   !hasSendableContent
                 }
                 onClick={() => void sendAction("auto")}
@@ -2707,12 +2896,15 @@ export const Composer: React.FC<ComposerProps> = ({
                 style={{ borderColor: "var(--border-subtle)" }}
               >
                 <div className="flex min-w-0 items-center gap-2">
-                  <span className="text-xs font-semibold sm:text-sm">多行编辑</span>
+                  <span className="text-xs font-semibold sm:text-sm">
+                    {isEditingQueue ? `编辑待交付消息 #${editingQueueSeq}` : "多行编辑"}
+                  </span>
                   <span
                     className="mono tabular text-[11px]"
                     style={{ color: "var(--text-muted)" }}
                   >
-                    {draft.text ? draft.text.split("\n").length : 0} 行 · {draft.text.length} 字
+                    {activeInputText ? activeInputText.split("\n").length : 0} 行 ·{" "}
+                    {activeInputText.length} 字
                   </span>
                   {currentModel && (
                     <span
@@ -2743,7 +2935,8 @@ export const Composer: React.FC<ComposerProps> = ({
               </div>
 
               {/* Attached images, uploaded files & selection comments */}
-              {(draft.images.length > 0 || draftFiles.length > 0 || draftComments.length > 0) && (
+              {!isEditingQueue &&
+                (draft.images.length > 0 || draftFiles.length > 0 || draftComments.length > 0) && (
                 <div
                   className="shrink-0 border-b px-3 pt-2 sm:px-4"
                   style={{ borderColor: "var(--border-subtle)" }}
@@ -2756,9 +2949,9 @@ export const Composer: React.FC<ComposerProps> = ({
               {/* Full-height multiline textarea */}
               <textarea
                 ref={expandedTextareaRef}
-                value={draft.text}
+                value={activeInputText}
                 onChange={(e) => {
-                  setDraftText(sessionId, e.target.value);
+                  setActiveInputText(e.target.value);
                   setHistoryIdx(null);
                 }}
                 onKeyDown={(e) => {
@@ -2768,21 +2961,7 @@ export const Composer: React.FC<ComposerProps> = ({
                     void sendAction("auto");
                   }
                 }}
-                onPaste={(e) => {
-                  const items = e.clipboardData?.items;
-                  if (!items) return;
-                  const pasted: File[] = [];
-                  for (const it of Array.from(items)) {
-                    if (it.kind === "file") {
-                      const f = it.getAsFile();
-                      if (f) pasted.push(f);
-                    }
-                  }
-                  if (pasted.length > 0) {
-                    e.preventDefault();
-                    void handleFiles(pasted);
-                  }
-                }}
+                onPaste={(e) => handleComposerPaste(e, expandedTextareaRef.current)}
                 placeholder="在此自由输入多行内容（Enter 换行，Cmd/Ctrl+Enter 发送，支持粘贴图片、/命令、@文件）..."
                 className="praxis-composer-input min-h-0 flex-1 w-full resize-none bg-transparent px-3 py-3 text-[var(--prose-size)] leading-relaxed focus:outline-none sm:px-5 sm:py-4"
               />
@@ -2813,7 +2992,7 @@ export const Composer: React.FC<ComposerProps> = ({
                   {live.busy && !isAcp && (
                     <button
                       type="button"
-                      disabled={submitting || hasUploadingFiles || !hasSendableContent}
+                      disabled={submitting || isEditingQueue || hasUploadingFiles || !hasSendableContent}
                       onClick={() => void sendAction("steer")}
                       className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2.5 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40 sm:h-7"
                       style={{ borderColor: "var(--border-default)", color: "var(--warn)" }}
@@ -2825,7 +3004,7 @@ export const Composer: React.FC<ComposerProps> = ({
                   {live.busy && (
                     <button
                       type="button"
-                      disabled={submitting || hasUploadingFiles || !hasSendableContent}
+                      disabled={submitting || isEditingQueue || hasUploadingFiles || !hasSendableContent}
                       onClick={() => void sendAction("redirect")}
                       className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2.5 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40 sm:h-7"
                       style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
@@ -2836,7 +3015,7 @@ export const Composer: React.FC<ComposerProps> = ({
                   )}
                   <button
                     type="button"
-                    disabled={submitting || hasUploadingFiles || !hasSendableContent}
+                    disabled={submitting || (!isEditingQueue && hasUploadingFiles) || !hasSendableContent}
                     onClick={() => void sendAction("auto")}
                     className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md px-3.5 text-xs font-medium disabled:opacity-40 sm:h-7"
                     style={{

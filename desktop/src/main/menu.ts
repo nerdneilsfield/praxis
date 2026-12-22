@@ -10,7 +10,7 @@ export function installApplicationMenu(winMgr: DesktopWindowManager): void {
       label: `切换到标签 ${i + 1}`,
       accelerator: `CmdOrCtrl+${i + 1}`,
       click: () => {
-        winMgr.sendAction({ type: "switch-tab", index: i });
+        winMgr.sendActionToFocused({ type: "switch-tab", index: i + 1 });
       },
     }),
   );
@@ -38,10 +38,16 @@ export function installApplicationMenu(winMgr: DesktopWindowManager): void {
       label: "工作区",
       submenu: [
         {
-          label: "切换主机 / 连接中心",
+          label: "新建 / 打开连接中心",
           accelerator: "CmdOrCtrl+Shift+H",
           click: () => {
             void winMgr.openHub();
+          },
+        },
+        {
+          label: "重启当前主机网关",
+          click: () => {
+            void winMgr.restartFocusedGateway();
           },
         },
         { type: "separator" },
@@ -49,24 +55,27 @@ export function installApplicationMenu(winMgr: DesktopWindowManager): void {
           label: "新建标签页",
           accelerator: isMac ? "Cmd+T" : "Ctrl+Shift+T",
           click: () => {
-            winMgr.sendAction({ type: "new-tab" });
+            winMgr.sendActionToFocused({ type: "new-tab" });
           },
         },
         {
           label: "关闭标签页",
           accelerator: isMac ? "Cmd+W" : "Ctrl+Shift+W",
           click: () => {
-            if (winMgr.getContext().mode === "profile") {
-              winMgr.sendAction({ type: "close-tab" });
+            if (winMgr.isFocusedProfileWindow()) {
+              winMgr.sendActionToFocused({ type: "close-tab" });
             } else {
-              void winMgr.closeMainWindow();
+              void winMgr.closeFocusedWindow();
             }
           },
         },
         { type: "separator" },
         ...tabSwitchItems,
         ...(!isMac
-          ? [{ type: "separator" as const }, { role: "quit" as const, label: "退出" }]
+          ? [
+              { type: "separator" as const },
+              { role: "quit" as const, label: "退出" },
+            ]
           : []),
       ],
     },

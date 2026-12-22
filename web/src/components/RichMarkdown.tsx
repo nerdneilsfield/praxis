@@ -307,7 +307,7 @@ const MermaidBlock: React.FC<{ code: string; streaming?: boolean }> = React.memo
       a.href = url;
       a.download = "diagram.svg";
       a.click();
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     };
 
     return (
@@ -523,7 +523,7 @@ const CodeBlock: React.FC<{ language?: string; code: string; streaming?: boolean
       a.href = url;
       a.download = isSvg ? "graphic.svg" : "preview.html";
       a.click();
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
     };
 
     const pinAsMicroApp = () => {

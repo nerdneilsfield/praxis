@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useShallow } from "zustand/react/shallow";
 import {
@@ -274,10 +275,9 @@ export const TabBar: React.FC<TabBarProps> = ({
   const closeIdleSessionTabs = useAppStore((s) => s.closeIdleSessionTabs);
   const closeAllUnpinnedTabs = useAppStore((s) => s.closeAllUnpinnedTabs);
   const pushToast = useAppStore((s) => s.pushToast);
-  const localDesktop =
-    typeof window !== "undefined" && window.praxisDesktop?.profileKind === "local"
-      ? window.praxisDesktop
-      : undefined;
+  const desktopBridge = typeof window !== "undefined" ? window.praxisDesktop : undefined;
+  const isLocalDesktop = desktopBridge?.profileKind === "local";
+  const canOpenRemoteEditor = Boolean(desktopBridge?.supportsRemoteEditor);
 
   // Subscribe only to primitive per-tab metadata so streaming token deltas never re-render TabBar
   const liveMetaEncoded = useAppStore(
@@ -646,6 +646,22 @@ export const TabBar: React.FC<TabBarProps> = ({
     ].filter((g) => g.items.length > 0);
   }, [filteredManagerTabs]);
 
+  useLayoutEffect(() => {
+    if (!managerOpen) return;
+    const update = () => {
+      if (managerBtnRef.current) {
+        setManagerRect(managerBtnRef.current.getBoundingClientRect());
+      }
+    };
+    update();
+    window.addEventListener("resize", update);
+    window.addEventListener("scroll", update, true);
+    return () => {
+      window.removeEventListener("resize", update);
+      window.removeEventListener("scroll", update, true);
+    };
+  }, [managerOpen]);
+
   const toggleManager = () => {
     if (managerOpen) {
       setManagerOpen(false);
@@ -678,10 +694,18 @@ export const TabBar: React.FC<TabBarProps> = ({
   // Compute clamped context menu coordinates
   const contextMenuStyle = useMemo<React.CSSProperties | null>(() => {
     if (!contextMenu || typeof window === "undefined") return null;
-    const hasLocalActions = Boolean(localDesktop && contextMenu.tab.workspace);
-    const width = hasLocalActions ? 216 : 188;
+    const hasWorkspace = Boolean(contextMenu.tab.workspace);
+    const showReveal = Boolean(isLocalDesktop && hasWorkspace);
+    const showEditorAndTerminal = Boolean(canOpenRemoteEditor && hasWorkspace);
+    const desktopActionsCount = (showReveal ? 1 : 0) + (showEditorAndTerminal ? 2 : 0);
+    const width =
+      desktopBridge?.profileKind === "ssh" && showEditorAndTerminal
+        ? 256
+        : desktopActionsCount > 0
+          ? 216
+          : 188;
     const baseHeight = contextMenu.tab.kind === "session" ? 236 : 164;
-    const height = baseHeight + (hasLocalActions ? 68 : 0);
+    const height = baseHeight + desktopActionsCount * 34;
     const left = Math.max(8, Math.min(contextMenu.x, window.innerWidth - width - 8));
     const top = Math.max(8, Math.min(contextMenu.y, window.innerHeight - height - 8));
     return {
@@ -693,7 +717,7 @@ export const TabBar: React.FC<TabBarProps> = ({
       borderColor: "var(--border-strong)",
       boxShadow: "var(--shadow-popover)",
     };
-  }, [contextMenu, localDesktop]);
+  }, [contextMenu, isLocalDesktop, canOpenRemoteEditor, desktopBridge?.profileKind]);
 
   // Compute desktop clamped popover coordinates for Tab Manager
   const managerDesktopStyle = useMemo<React.CSSProperties>(() => {
@@ -813,7 +837,7 @@ export const TabBar: React.FC<TabBarProps> = ({
               }}
               onMouseEnter={(e) => scheduleHoverOpen(tab, e.currentTarget)}
               onMouseLeave={scheduleHoverClose}
-              className={`group flex h-8 max-w-[132px] shrink-0 items-center gap-1 rounded-md border px-2 py-0.5 sm:h-auto sm:max-w-[196px] sm:py-1 ${
+              className={`desktop-no-drag group flex h-7 max-w-[132px] shrink-0 items-center gap-1 rounded-md border px-2 py-0 sm:h-6 sm:max-w-[196px] ${
                 tab.active ? "praxis-tab-active" : "hover:bg-[var(--bg-hover)]"
               }`}
               style={{
@@ -868,7 +892,7 @@ export const TabBar: React.FC<TabBarProps> = ({
                   e.stopPropagation();
                   closeSingleTab(tab);
                 }}
-                className="-mr-1 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded opacity-70 hover:bg-[var(--bg-hover)] hover:opacity-100 sm:mr-0 sm:h-5 sm:w-5 sm:opacity-60"
+                className="-mr-1 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded opacity-70 hover:bg-[var(--bg-hover)] hover:opacity-100 sm:mr-0 sm:h-4 sm:w-4 sm:opacity-60"
                 aria-label={tab.kind === "terminal" ? "关闭终端标签页" : "关闭标签页"}
               >
                 <X size={11} />
@@ -882,7 +906,7 @@ export const TabBar: React.FC<TabBarProps> = ({
       <button
         type="button"
         onClick={onCreateTerminal}
-        className="inline-flex h-8 shrink-0 items-center justify-center gap-0.5 rounded-md px-1.5 hover:bg-[var(--bg-hover)] sm:h-7"
+        className="inline-flex h-7 shrink-0 items-center justify-center gap-0.5 rounded-md px-1.5 hover:bg-[var(--bg-hover)] sm:h-6"
         style={{ color: "var(--accent)" }}
         title="新建独立终端标签页"
         aria-label="新建独立终端标签页"
@@ -898,7 +922,7 @@ export const TabBar: React.FC<TabBarProps> = ({
             ref={managerBtnRef}
             type="button"
             onClick={toggleManager}
-            className="inline-flex h-8 shrink-0 items-center justify-center gap-1 rounded-md border px-1.5 text-[11px] font-medium hover:bg-[var(--bg-hover)] sm:h-7 sm:px-2"
+            className="inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-md border px-1.5 text-[11px] font-medium hover:bg-[var(--bg-hover)] sm:h-6 sm:px-2"
             style={{
               borderColor: managerOpen
                 ? "var(--signal)"
@@ -929,14 +953,17 @@ export const TabBar: React.FC<TabBarProps> = ({
       )}
 
       {/* Hover Preview Card (desktop pointer: fine) */}
-      {hoverState && hoverCardStyle && (
-        <div
-          ref={hoverCardRef}
-          onMouseEnter={cancelHoverClose}
-          onMouseLeave={scheduleHoverClose}
-          className="praxis-animate-in z-50 rounded-lg border p-2.5 text-xs"
-          style={hoverCardStyle}
-        >
+      {hoverState &&
+        hoverCardStyle &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={hoverCardRef}
+            onMouseEnter={cancelHoverClose}
+            onMouseLeave={scheduleHoverClose}
+            className="praxis-animate-in z-[110] rounded-lg border p-2.5 text-xs"
+            style={hoverCardStyle}
+          >
           {hoverState.tab.kind === "session" ? (
             <div className="space-y-2">
               <div className="flex items-start justify-between gap-2">
@@ -1111,17 +1138,21 @@ export const TabBar: React.FC<TabBarProps> = ({
               </div>
             </div>
           )}
-        </div>
-      )}
+          </div>,
+          document.body,
+        )}
 
       {/* Right-click Context Menu */}
-      {contextMenu && contextMenuStyle && (
-        <div
-          ref={contextMenuRef}
-          role="menu"
-          className="praxis-animate-in z-50 rounded-lg border p-1 text-xs"
-          style={contextMenuStyle}
-        >
+      {contextMenu &&
+        contextMenuStyle &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={contextMenuRef}
+            role="menu"
+            className="praxis-animate-in z-[110] rounded-lg border p-1 text-xs"
+            style={contextMenuStyle}
+          >
           <button
             type="button"
             role="menuitem"
@@ -1175,7 +1206,30 @@ export const TabBar: React.FC<TabBarProps> = ({
             </>
           )}
 
-          {localDesktop && contextMenu.tab.workspace && (
+          {isLocalDesktop && desktopBridge && contextMenu.tab.workspace && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const ws = contextMenu.tab.workspace;
+                setContextMenu(null);
+                void desktopBridge
+                  .revealInFolder(ws)
+                  .then((res) => {
+                    if (!res.ok) pushToast("error", res.error || "无法在文件夹中显示工作区");
+                  })
+                  .catch((err) => {
+                    pushToast("error", err instanceof Error ? err.message : String(err));
+                  });
+              }}
+              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+            >
+              <FolderOpen size={12} style={{ color: "var(--text-secondary)" }} />
+              <span>在文件夹中显示</span>
+            </button>
+          )}
+
+          {canOpenRemoteEditor && desktopBridge && contextMenu.tab.workspace && (
             <>
               <button
                 type="button"
@@ -1183,27 +1237,7 @@ export const TabBar: React.FC<TabBarProps> = ({
                 onClick={() => {
                   const ws = contextMenu.tab.workspace;
                   setContextMenu(null);
-                  void localDesktop
-                    .revealInFolder(ws)
-                    .then((res) => {
-                      if (!res.ok) pushToast("error", res.error || "无法在文件管理器中显示工作区");
-                    })
-                    .catch((err) => {
-                      pushToast("error", err instanceof Error ? err.message : String(err));
-                    });
-                }}
-                className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
-              >
-                <FolderOpen size={12} style={{ color: "var(--text-secondary)" }} />
-                <span>在文件管理器中显示工作区</span>
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  const ws = contextMenu.tab.workspace;
-                  setContextMenu(null);
-                  void localDesktop
+                  void desktopBridge
                     .openInEditor(ws)
                     .then((res) => {
                       if (!res.ok) pushToast("error", res.error || "无法在编辑器中打开工作区");
@@ -1215,7 +1249,31 @@ export const TabBar: React.FC<TabBarProps> = ({
                 className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
               >
                 <ExternalLink size={12} style={{ color: "var(--text-secondary)" }} />
-                <span>在编辑器中打开工作区</span>
+                <span>
+                  {desktopBridge.profileKind === "ssh"
+                    ? "通过 Remote-SSH 在编辑器中打开"
+                    : "在本地编辑器中打开"}
+                </span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const ws = contextMenu.tab.workspace;
+                  setContextMenu(null);
+                  void desktopBridge
+                    .openInTerminal(ws)
+                    .then((res) => {
+                      if (!res.ok) pushToast("error", res.error || "无法在外部终端打开");
+                    })
+                    .catch((err) => {
+                      pushToast("error", err instanceof Error ? err.message : String(err));
+                    });
+                }}
+                className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+              >
+                <Terminal size={12} style={{ color: "var(--text-secondary)" }} />
+                <span>在外部终端打开</span>
               </button>
             </>
           )}
@@ -1264,23 +1322,26 @@ export const TabBar: React.FC<TabBarProps> = ({
             <X size={12} />
             <span>关闭标签</span>
           </button>
-        </div>
-      )}
+          </div>,
+          document.body,
+        )}
 
       {/* Lightweight inline rename popover */}
-      {renameState && (
-        <div
-          ref={renamePanelRef}
-          className="praxis-animate-in z-50 w-64 rounded-lg border p-2.5 text-xs"
-          style={{
-            position: "fixed",
-            left: `${Math.max(8, Math.min(renameState.x, (typeof window !== "undefined" ? window.innerWidth : 400) - 264))}px`,
-            top: `${Math.max(8, Math.min(renameState.y, (typeof window !== "undefined" ? window.innerHeight : 400) - 104))}px`,
-            background: "var(--bg-surface)",
-            borderColor: "var(--border-strong)",
-            boxShadow: "var(--shadow-popover)",
-          }}
-        >
+      {renameState &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={renamePanelRef}
+            className="praxis-animate-in z-[110] w-64 rounded-lg border p-2.5 text-xs"
+            style={{
+              position: "fixed",
+              left: `${Math.max(8, Math.min(renameState.x, (typeof window !== "undefined" ? window.innerWidth : 400) - 264))}px`,
+              top: `${Math.max(8, Math.min(renameState.y, (typeof window !== "undefined" ? window.innerHeight : 400) - 104))}px`,
+              background: "var(--bg-surface)",
+              borderColor: "var(--border-strong)",
+              boxShadow: "var(--shadow-popover)",
+            }}
+          >
           <div className="mb-1.5 font-medium" style={{ color: "var(--text-secondary)" }}>
             重命名会话标签
           </div>
@@ -1312,16 +1373,19 @@ export const TabBar: React.FC<TabBarProps> = ({
               <Check size={12} />
             </button>
           </form>
-        </div>
-      )}
+          </div>,
+          document.body,
+        )}
 
       {/* Tab Manager Popover ("全部标签 ▾") */}
-      {managerOpen && (
-        <div
-          ref={managerPanelRef}
-          className="praxis-animate-in fixed inset-x-3 top-[calc(3rem+env(safe-area-inset-top))] z-50 flex max-h-[calc(100dvh-72px-env(safe-area-inset-top))] flex-col overflow-hidden rounded-lg border text-xs sm:inset-x-auto sm:top-auto sm:max-h-[calc(100dvh-72px)]"
-          style={managerDesktopStyle}
-        >
+      {managerOpen &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={managerPanelRef}
+            className="praxis-animate-in fixed inset-x-3 top-[calc(2.5rem+env(safe-area-inset-top))] z-[110] flex max-h-[calc(100dvh-64px-env(safe-area-inset-top))] flex-col overflow-hidden rounded-lg border text-xs sm:inset-x-auto sm:top-auto sm:max-h-[calc(100dvh-64px)]"
+            style={managerDesktopStyle}
+          >
           {/* Search + workspace scope chip */}
           <div
             className="space-y-2 border-b p-2.5"
@@ -1537,8 +1601,9 @@ export const TabBar: React.FC<TabBarProps> = ({
               </div>
             )}
           </div>
-        </div>
-      )}
+          </div>,
+          document.body,
+        )}
     </div>
   );
 };

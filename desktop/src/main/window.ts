@@ -2,34 +2,68 @@ import path from "node:path";
 import {
   app,
   BrowserWindow,
+  clipboard,
+  Menu,
+  nativeTheme,
   session,
   shell,
   type CookiesSetDetails,
   type HandlerDetails,
-  type Rectangle,
+  type MenuItemConstructorOptions,
 } from "electron";
 import type {
   ConnectionProfile,
+  DesktopBusyState,
+  DesktopGatewayDiagnostics,
+  DesktopGatewayStatus,
+  DesktopProfileSummary,
   DesktopShortcutAction,
+  HubConnectOptions,
   HubConnectResult,
   HubErrorBanner,
 } from "../shared/types";
 import { resolveBinary } from "./binary";
+import type { ParsedDeepLink } from "./deeplink";
 import { GatewayStartError, ManagedGateway } from "./gateway";
 import type { ProfileStore } from "./profiles";
+import type { SettingsStore } from "./settings";
+import type { TrayHostSummary } from "./tray";
 
 export type WindowContext =
   | { mode: "hub" }
   | { mode: "profile"; profile: ConnectionProfile; origin: string };
 
+export interface ProfileWindowEntry {
+  profile: ConnectionProfile;
+  window: BrowserWindow;
+  origin: string;
+  partition: string;
+  gateway: ManagedGateway | null;
+  previewWindows: Set<BrowserWindow>;
+  busyState: DesktopBusyState;
+  gatewayStatus: DesktopGatewayStatus;
+  pendingActions: DesktopShortcutAction[];
+  restarting: boolean;
+  lastFocusedAt: number;
+  loaded: boolean;
+  rendererReady: boolean;
+  forceDestroy: boolean;
+}
+
 const DEFAULT_WIDTH = 1280;
 const DEFAULT_HEIGHT = 820;
+const TITLE_BAR_OVERLAY_HEIGHT = 36;
+const BOUNDS_SAVE_DEBOUNCE_MS = 300;
+const ACTION_FLUSH_DELAY_MS = 150;
 
 export function parseSetCookie(
   raw: string,
   originUrl: string,
 ): CookiesSetDetails | null {
-  const parts = raw.split(";").map((part) => part.trim()).filter(Boolean);
+  const parts = raw
+    .split(";")
+    .map((part) => part.trim())
+    .filter(Boolean);
   if (parts.length === 0) return null;
 
   const first = parts[0];
@@ -146,8 +180,6 @@ export function isOpaqueOrUntrustedOpener(details: HandlerDetails): boolean {
   // `rel="noreferrer"` from main frame sets policy === "no-referrer".
   // Sandboxed `srcDoc` iframes have opaque `null` origin and emit empty referrer URL
   // without an explicit no-referrer policy.
-  // Note: `HandlerDetails` has no frame reference, so we strictly require an explicit
-  // `"no-referrer"` policy whenever referrer URL is empty.
   return details.referrer?.policy !== "no-referrer";
 }
 
@@ -156,12 +188,75 @@ function isTruthyQueryFlag(raw: string | null): boolean {
   return normalized === "1" || normalized === "true";
 }
 
+function isOverlayPlatform(): boolean {
+  return process.platform === "win32" || process.platform === "linux";
+}
+
+function resolveWindowThemeColors(): {
+  backgroundColor: string;
+  symbolColor: string;
+} {
+  const isDark = nativeTheme.shouldUseDarkColors;
+  return {
+    backgroundColor: isDark ? "#131519" : "#fbfaf5",
+    symbolColor: isDark ? "#f2f0ea" : "#262626",
+  };
+}
+
+function buildChromeWindowOptions(): Partial<Electron.BrowserWindowConstructorOptions> {
+  const { backgroundColor, symbolColor } = resolveWindowThemeColors();
+  if (process.platform === "darwin") {
+    return {
+      backgroundColor,
+      titleBarStyle: "hiddenInset",
+      trafficLightPosition: { x: 12, y: 10 },
+    };
+  }
+  if (isOverlayPlatform()) {
+    return {
+      backgroundColor,
+      autoHideMenuBar: true,
+      titleBarStyle: "hidden",
+      titleBarOverlay: {
+        color: "#00000000",
+        symbolColor,
+        height: TITLE_BAR_OVERLAY_HEIGHT,
+      },
+    };
+  }
+  return { backgroundColor };
+}
+
+function applyThemeChromeToWindow(win: BrowserWindow): void {
+  if (win.isDestroyed()) return;
+  const { backgroundColor, symbolColor } = resolveWindowThemeColors();
+  try {
+    win.setBackgroundColor(backgroundColor);
+  } catch {
+    // Ignore on platforms where backgroundColor update is unsupported.
+  }
+  if (isOverlayPlatform()) {
+    try {
+      win.setTitleBarOverlay({
+        color: "#00000000",
+        symbolColor,
+        height: TITLE_BAR_OVERLAY_HEIGHT,
+      });
+    } catch {
+      // Ignore if current Linux WM does not support dynamic overlay updates.
+    }
+  }
+}
+
 function encodeProfileMeta(profile: ConnectionProfile): string {
   return Buffer.from(
     JSON.stringify({
       id: profile.id,
       name: profile.name,
       kind: profile.kind,
+      sshHost: profile.sshHost,
+      titleBarInset: process.platform === "darwin",
+      titleBarOverlay: isOverlayPlatform(),
     }),
     "utf8",
   ).toString("base64url");
@@ -185,28 +280,127 @@ function workbenchPreloadPath(): string {
 
 function hubHtmlUrl(): string {
   const resolved = hubHtmlPath().replace(/\\/g, "/");
-  return encodeURI(resolved.startsWith("/") ? `file://${resolved}` : `file:///${resolved}`);
+  return encodeURI(
+    resolved.startsWith("/") ? `file://${resolved}` : `file:///${resolved}`,
+  );
 }
 
 export class DesktopWindowManager {
-  private mainWindow: BrowserWindow | null = null;
-  private previewWindows = new Set<BrowserWindow>();
-  private gateway = new ManagedGateway();
-  private context: WindowContext = { mode: "hub" };
-  private switchingDepth = 0;
-  private switchEpoch = 0;
+  private hubWindow: BrowserWindow | null = null;
+  private profileWindows = new Map<string, ProfileWindowEntry>();
+  private connectingPromises = new Map<string, Promise<HubConnectResult>>();
+  private hubOpeningPromise: Promise<void> | null = null;
+  private quitting = false;
   private lastError?: HubErrorBanner;
 
-  constructor(private readonly store: ProfileStore) {}
+  private readonly onThemeUpdated = () => {
+    const hub = this.getHubWindow();
+    if (hub) {
+      applyThemeChromeToWindow(hub);
+    }
+    for (const entry of this.profileWindows.values()) {
+      applyThemeChromeToWindow(entry.window);
+    }
+  };
 
-  getMainWindow(): BrowserWindow | null {
-    return this.mainWindow && !this.mainWindow.isDestroyed()
-      ? this.mainWindow
+  constructor(
+    private readonly store: ProfileStore,
+    private readonly settingsStore: SettingsStore,
+    private readonly callbacks?: { onStateChanged?: () => void },
+  ) {
+    nativeTheme.on("updated", this.onThemeUpdated);
+  }
+
+  setQuitting(flag: boolean): void {
+    this.quitting = flag;
+  }
+
+  getHubWindow(): BrowserWindow | null {
+    return this.hubWindow && !this.hubWindow.isDestroyed()
+      ? this.hubWindow
       : null;
   }
 
-  getContext(): WindowContext {
-    return this.context;
+  getMainWindow(): BrowserWindow | null {
+    const focused = BrowserWindow.getFocusedWindow();
+    if (focused && !focused.isDestroyed()) {
+      if (this.hubWindow === focused) return focused;
+      for (const entry of this.profileWindows.values()) {
+        if (entry.window === focused) return focused;
+      }
+    }
+    const recent = this.getMostRecentProfileEntry();
+    if (recent) return recent.window;
+    return this.getHubWindow();
+  }
+
+  getFocusedProfileWindow(): BrowserWindow | null {
+    const entry = this.getFocusedProfileEntry();
+    return entry ? entry.window : null;
+  }
+
+  getFocusedProfileEntry(): ProfileWindowEntry | undefined {
+    const focused = BrowserWindow.getFocusedWindow();
+    if (focused && !focused.isDestroyed()) {
+      if (this.hubWindow === focused) {
+        return undefined;
+      }
+      for (const entry of this.profileWindows.values()) {
+        if (entry.window === focused) {
+          return entry;
+        }
+      }
+    }
+    return this.getMostRecentProfileEntry();
+  }
+
+  isFocusedProfileWindow(): boolean {
+    const focused = BrowserWindow.getFocusedWindow();
+    if (!focused || focused.isDestroyed()) {
+      return Boolean(this.getMostRecentProfileEntry());
+    }
+    for (const entry of this.profileWindows.values()) {
+      if (entry.window === focused) return true;
+    }
+    return false;
+  }
+
+  getActiveProfileIds(): string[] {
+    const ids: string[] = [];
+    for (const [id, entry] of this.profileWindows.entries()) {
+      if (!entry.window.isDestroyed()) {
+        ids.push(id);
+      }
+    }
+    return ids;
+  }
+
+  listProfileSummaries(): DesktopProfileSummary[] {
+    return this.store.listProfiles().map((p) => ({
+      id: p.id,
+      name: p.name,
+      kind: p.kind,
+      sshHost: p.sshHost,
+      url: p.url,
+      workspace: p.workspace,
+      active: this.profileWindows.has(p.id),
+    }));
+  }
+
+  findEntryByWebContents(
+    wc: Electron.WebContents,
+  ): ProfileWindowEntry | undefined {
+    for (const entry of this.profileWindows.values()) {
+      if (!entry.window.isDestroyed() && entry.window.webContents === wc) {
+        return entry;
+      }
+    }
+    return undefined;
+  }
+
+  isHubWebContents(wc: Electron.WebContents): boolean {
+    const hub = this.getHubWindow();
+    return Boolean(hub && hub.webContents === wc);
   }
 
   getLastError(): HubErrorBanner | undefined {
@@ -218,31 +412,45 @@ export class DesktopWindowManager {
   }
 
   async openHub(errorBanner?: HubErrorBanner): Promise<void> {
-    const epoch = ++this.switchEpoch;
     if (errorBanner) {
       this.lastError = errorBanner;
     }
 
-    const prevWin = this.getMainWindow();
-    const bounds = prevWin?.getBounds();
-    const wasMaximized = prevWin?.isMaximized() ?? false;
+    const existing = this.getHubWindow();
+    if (existing) {
+      if (existing.isMinimized()) existing.restore();
+      existing.show();
+      existing.focus();
+      if (errorBanner) {
+        existing.webContents.reload();
+      }
+      return;
+    }
 
-    this.closeAllPreviews();
-    await this.gateway.stop();
-    if (epoch !== this.switchEpoch) return;
+    if (this.hubOpeningPromise) {
+      await this.hubOpeningPromise;
+      return;
+    }
 
-    this.context = { mode: "hub" };
+    this.hubOpeningPromise = this.createHubWindow().finally(() => {
+      this.hubOpeningPromise = null;
+    });
+    await this.hubOpeningPromise;
+  }
 
+  private async createHubWindow(): Promise<void> {
+    const saved = this.settingsStore.getWindowBounds("hub");
     const win = new BrowserWindow({
-      width: bounds?.width ?? DEFAULT_WIDTH,
-      height: bounds?.height ?? DEFAULT_HEIGHT,
-      x: bounds?.x,
-      y: bounds?.y,
+      width: saved?.width ?? DEFAULT_WIDTH,
+      height: saved?.height ?? DEFAULT_HEIGHT,
+      x: saved?.x,
+      y: saved?.y,
       minWidth: 760,
       minHeight: 560,
       show: false,
       title: "Praxis Desktop · 连接中心",
       icon: iconPath(),
+      ...buildChromeWindowOptions(),
       webPreferences: {
         partition: "persist:hub",
         preload: hubPreloadPath(),
@@ -252,27 +460,129 @@ export class DesktopWindowManager {
       },
     });
 
+    this.hubWindow = win;
     this.installHubGuards(win);
-    await this.mountWindow(win, prevWin, wasMaximized, epoch, () =>
-      win.loadFile(hubHtmlPath()),
-    );
-  }
+    this.wireBoundsPersistence(win, "hub");
 
-  async connectProfile(profileId: string): Promise<HubConnectResult> {
+    win.on("closed", () => {
+      if (this.hubWindow === win) {
+        this.hubWindow = null;
+      }
+      this.callbacks?.onStateChanged?.();
+    });
+
+    const readyPromise = new Promise<void>((resolve) => {
+      win.once("ready-to-show", () => resolve());
+    });
+
     try {
-      const profile = this.store.getProfileForConnect(profileId);
-      return await this.connectResolvedProfile(profile);
+      await win.loadFile(hubHtmlPath());
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      this.lastError = { profileId, message };
-      return { ok: false, error: message };
+      if (!win.isDestroyed()) {
+        win.destroy();
+      }
+      if (this.hubWindow === win) {
+        this.hubWindow = null;
+      }
+      throw err;
     }
+
+    await Promise.race([
+      readyPromise,
+      new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+    ]);
+
+    if (!win.isDestroyed()) {
+      if (saved?.maximized) {
+        win.maximize();
+      }
+      win.show();
+      win.focus();
+    }
+    this.callbacks?.onStateChanged?.();
   }
 
-  async quickConnectLocal(workspace?: string): Promise<HubConnectResult> {
+  focusProfileWindow(profileId: string): boolean {
+    const entry = this.profileWindows.get(profileId);
+    if (!entry || entry.window.isDestroyed()) {
+      return false;
+    }
+    if (entry.window.isMinimized()) {
+      entry.window.restore();
+    }
+    entry.window.show();
+    entry.window.focus();
+    entry.lastFocusedAt = Date.now();
+    return true;
+  }
+
+  focusBestWindow(): void {
+    const entries = Array.from(this.profileWindows.values())
+      .filter((entry) => !entry.window.isDestroyed())
+      .sort((a, b) => b.lastFocusedAt - a.lastFocusedAt);
+
+    const waitingDecision = entries.find(
+      (entry) => entry.busyState.decisionCount > 0,
+    );
+    if (waitingDecision) {
+      this.focusProfileWindow(waitingDecision.profile.id);
+      return;
+    }
+
+    const busyEntry = entries.find((entry) => entry.busyState.busyCount > 0);
+    if (busyEntry) {
+      this.focusProfileWindow(busyEntry.profile.id);
+      return;
+    }
+
+    if (entries[0]) {
+      this.focusProfileWindow(entries[0].profile.id);
+      return;
+    }
+
+    void this.openHub();
+  }
+
+  async connectProfile(
+    profileId: string,
+    opts?: HubConnectOptions,
+  ): Promise<HubConnectResult> {
+    if (this.focusProfileWindow(profileId)) {
+      if (!opts?.newWindow) {
+        this.closeHubWindow();
+      }
+      return { ok: true };
+    }
+
+    const inflight = this.connectingPromises.get(profileId);
+    if (inflight) {
+      return inflight;
+    }
+
+    const promise = (async (): Promise<HubConnectResult> => {
+      try {
+        const profile = this.store.getProfileForConnect(profileId);
+        return await this.connectResolvedProfile(profile, opts);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.lastError = { profileId, message };
+        return { ok: false, error: message };
+      }
+    })().finally(() => {
+      this.connectingPromises.delete(profileId);
+    });
+
+    this.connectingPromises.set(profileId, promise);
+    return promise;
+  }
+
+  async quickConnectLocal(
+    workspace?: string,
+    opts?: HubConnectOptions,
+  ): Promise<HubConnectResult> {
     try {
       const profile = this.store.ensureQuickLocalProfile(workspace);
-      return await this.connectResolvedProfile(profile);
+      return await this.connectProfile(profile.id, opts);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.lastError = { message };
@@ -282,35 +592,28 @@ export class DesktopWindowManager {
 
   private async connectResolvedProfile(
     profile: ConnectionProfile,
+    opts?: HubConnectOptions,
   ): Promise<HubConnectResult> {
-    const epoch = ++this.switchEpoch;
-    const prevWin = this.getMainWindow();
-    const bounds: Rectangle | undefined = prevWin?.getBounds();
-    const wasMaximized = prevWin?.isMaximized() ?? false;
-
-    this.closeAllPreviews();
-    await this.gateway.stop();
-    if (epoch !== this.switchEpoch) {
-      return { ok: false, error: "连接已取消" };
-    }
-
     const partition = `persist:profile-${profile.id}`;
     const ses = session.fromPartition(partition);
 
+    let gateway: ManagedGateway | null = null;
     let targetUrl: string;
     let origin: string;
 
     try {
       if (profile.kind === "local" || profile.kind === "ssh") {
+        gateway = new ManagedGateway();
         const binaryPath = resolveBinary({
           profileBinaryPath: profile.binaryPath,
           isPackaged: app.isPackaged,
           desktopRoot: app.getAppPath(),
         });
-        const ready = await this.gateway.start(profile, binaryPath);
-        if (epoch !== this.switchEpoch) {
-          return { ok: false, error: "连接已取消" };
-        }
+        const ready = await gateway.start(profile, binaryPath, {
+          onUnexpectedExit: ({ code, signal, stderr }) => {
+            this.handleGatewayUnexpectedExit(profile.id, gateway!, code, signal, stderr);
+          },
+        });
         origin = new URL(ready.url).origin;
         targetUrl = ready.pair_code
           ? `${origin}/?pair=${encodeURIComponent(ready.pair_code)}`
@@ -321,18 +624,11 @@ export class DesktopWindowManager {
         const token = this.store.getDecryptedToken(profile.id);
         if (token) {
           await injectDirectSessionCookie(ses, origin, token);
-          if (epoch !== this.switchEpoch) {
-            return { ok: false, error: "连接已取消" };
-          }
         }
       }
     } catch (err) {
-      if (epoch !== this.switchEpoch) {
-        return { ok: false, error: "连接已取消" };
-      }
-      await this.gateway.stop();
-      if (epoch !== this.switchEpoch) {
-        return { ok: false, error: "连接已取消" };
+      if (gateway) {
+        await gateway.stop();
       }
       const message = err instanceof Error ? err.message : String(err);
       const stderr = err instanceof GatewayStartError ? err.stderr : undefined;
@@ -344,20 +640,19 @@ export class DesktopWindowManager {
       return { ok: false, error: message, stderr };
     }
 
-    this.lastError = undefined;
-    this.store.touchProfile(profile.id);
-    this.context = { mode: "profile", profile, origin };
+    const savedBounds = this.settingsStore.getWindowBounds(profile.id);
 
     const win = new BrowserWindow({
-      width: bounds?.width ?? DEFAULT_WIDTH,
-      height: bounds?.height ?? DEFAULT_HEIGHT,
-      x: bounds?.x,
-      y: bounds?.y,
+      width: savedBounds?.width ?? DEFAULT_WIDTH,
+      height: savedBounds?.height ?? DEFAULT_HEIGHT,
+      x: savedBounds?.x,
+      y: savedBounds?.y,
       minWidth: 760,
       minHeight: 560,
       show: false,
       title: `[${profile.name}] Praxis Desktop`,
       icon: iconPath(),
+      ...buildChromeWindowOptions(),
       webPreferences: {
         partition,
         preload: workbenchPreloadPath(),
@@ -368,107 +663,768 @@ export class DesktopWindowManager {
       },
     });
 
-    win.on("page-title-updated", (event) => {
-      event.preventDefault();
+    const initialGatewayStatus: DesktopGatewayStatus = gateway
+      ? gateway.getStatus(profile.id)
+      : {
+          state: "running",
+          profileId: profile.id,
+          updatedAt: Date.now(),
+        };
+
+    const entry: ProfileWindowEntry = {
+      profile,
+      window: win,
+      origin,
+      partition,
+      gateway,
+      previewWindows: new Set<BrowserWindow>(),
+      busyState: { busyCount: 0, decisionCount: 0 },
+      gatewayStatus: initialGatewayStatus,
+      pendingActions: [],
+      restarting: false,
+      lastFocusedAt: Date.now(),
+      loaded: false,
+      rendererReady: false,
+      forceDestroy: false,
+    };
+
+    this.profileWindows.set(profile.id, entry);
+    this.wireProfileWindowLifecycle(entry);
+    this.installProfileGuards(entry);
+    this.installProfileContextMenu(entry);
+
+    const readyPromise = new Promise<void>((resolve) => {
+      win.once("ready-to-show", () => resolve());
     });
 
-    this.installProfileGuards(win, origin, partition);
-
     try {
-      const mounted = await this.mountWindow(
-        win,
-        prevWin,
-        wasMaximized,
-        epoch,
-        () => win.loadURL(targetUrl),
-      );
-      if (!mounted) {
-        return { ok: false, error: "连接已取消" };
-      }
-      return { ok: true };
+      await win.loadURL(targetUrl);
     } catch (err) {
+      this.profileWindows.delete(profile.id);
+      this.closeEntryPreviews(entry);
+      if (gateway) {
+        await gateway.stop();
+      }
       if (!win.isDestroyed()) {
         win.destroy();
-      }
-      if (epoch !== this.switchEpoch) {
-        return { ok: false, error: "连接已取消" };
-      }
-      await this.gateway.stop();
-      if (epoch !== this.switchEpoch) {
-        return { ok: false, error: "连接已取消" };
       }
       const message =
         err instanceof Error
           ? `加载工作台页面失败: ${err.message}`
           : `加载工作台页面失败: ${String(err)}`;
-      await this.openHub({ profileId: profile.id, message });
+      this.lastError = { profileId: profile.id, message };
+      this.syncBadgeAndNotify();
       return { ok: false, error: message };
     }
+
+    await Promise.race([
+      readyPromise,
+      new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+    ]);
+
+    if (!win.isDestroyed()) {
+      if (savedBounds?.maximized) {
+        win.maximize();
+      }
+      win.show();
+      win.focus();
+    }
+
+    this.lastError = undefined;
+    this.store.touchProfile(profile.id);
+    if (!opts?.newWindow) {
+      this.closeHubWindow();
+    }
+    this.syncBadgeAndNotify();
+    return { ok: true };
   }
 
-  private async mountWindow(
-    nextWin: BrowserWindow,
-    prevWin: BrowserWindow | null,
-    maximize: boolean,
-    epoch: number,
-    loadFn: () => Promise<void>,
-  ): Promise<boolean> {
-    this.switchingDepth++;
+  private wireProfileWindowLifecycle(entry: ProfileWindowEntry): void {
+    const { window: win, profile } = entry;
+    this.wireBoundsPersistence(win, profile.id);
+
+    win.on("page-title-updated", (event) => {
+      event.preventDefault();
+    });
+
+    win.on("focus", () => {
+      entry.lastFocusedAt = Date.now();
+    });
+
+    win.webContents.on("did-start-loading", () => {
+      entry.loaded = false;
+      entry.rendererReady = false;
+    });
+
+    win.webContents.on("did-navigate", () => {
+      entry.rendererReady = false;
+    });
+
+    win.webContents.on("did-finish-load", () => {
+      entry.loaded = true;
+      if (entry.pendingActions.length === 0) return;
+      const readyToSend: DesktopShortcutAction[] = [];
+      const stillPending: DesktopShortcutAction[] = [];
+      for (const action of entry.pendingActions) {
+        if (!this.requiresRendererReady(action) || entry.rendererReady) {
+          readyToSend.push(action);
+        } else {
+          stillPending.push(action);
+        }
+      }
+      entry.pendingActions = stillPending;
+      if (readyToSend.length === 0) return;
+      setTimeout(() => {
+        if (win.isDestroyed()) return;
+        for (const action of readyToSend) {
+          win.webContents.send("desktop:action", action);
+        }
+      }, ACTION_FLUSH_DELAY_MS);
+    });
+
+    win.on("close", (event) => {
+      this.saveWindowBoundsNow(win, profile.id);
+      if (
+        !this.quitting &&
+        !entry.forceDestroy &&
+        this.settingsStore.getSettings().minimizeToTrayOnClose &&
+        this.profileWindows.size === 1
+      ) {
+        event.preventDefault();
+        win.hide();
+      }
+    });
+
+    win.on("closed", () => {
+      if (this.profileWindows.get(profile.id) === entry) {
+        this.profileWindows.delete(profile.id);
+      }
+      this.closeEntryPreviews(entry);
+      if (entry.gateway) {
+        void entry.gateway.stop();
+      }
+      this.syncBadgeAndNotify();
+    });
+  }
+
+  private wireBoundsPersistence(win: BrowserWindow, key: string): void {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const scheduleSave = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        this.saveWindowBoundsNow(win, key);
+      }, BOUNDS_SAVE_DEBOUNCE_MS);
+    };
+
+    win.on("resized", scheduleSave);
+    win.on("moved", scheduleSave);
+    win.on("close", () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      this.saveWindowBoundsNow(win, key);
+    });
+    win.on("closed", () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    });
+  }
+
+  private saveWindowBoundsNow(win: BrowserWindow, key: string): void {
+    if (win.isDestroyed()) return;
     try {
-      const readyPromise = new Promise<void>((resolve) => {
-        nextWin.once("ready-to-show", () => resolve());
+      const maximized = win.isMaximized();
+      const rect = maximized ? win.getNormalBounds() : win.getBounds();
+      this.settingsStore.saveWindowBounds(key, {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+        maximized,
       });
-
-      await loadFn();
-      if (epoch !== this.switchEpoch) {
-        if (!nextWin.isDestroyed()) {
-          nextWin.destroy();
-        }
-        return false;
-      }
-
-      await Promise.race([
-        readyPromise,
-        new Promise<void>((resolve) => setTimeout(resolve, 1500)),
-      ]);
-      if (epoch !== this.switchEpoch) {
-        if (!nextWin.isDestroyed()) {
-          nextWin.destroy();
-        }
-        return false;
-      }
-
-      if (!nextWin.isDestroyed()) {
-        if (maximize) {
-          nextWin.maximize();
-        }
-        nextWin.show();
-        nextWin.focus();
-      }
-
-      this.mainWindow = nextWin;
-      this.wireMainWindowClose(nextWin);
-
-      if (prevWin && !prevWin.isDestroyed()) {
-        prevWin.destroy();
-      }
-      return true;
-    } finally {
-      this.switchingDepth--;
+    } catch {
+      // Ignore bounds persistence failures.
     }
   }
 
-  private wireMainWindowClose(win: BrowserWindow): void {
-    win.on("closed", () => {
-      if (this.mainWindow === win) {
-        this.mainWindow = null;
+  private installProfileContextMenu(entry: ProfileWindowEntry): void {
+    const win = entry.window;
+    win.webContents.on("context-menu", (_event, params) => {
+      if (win.isDestroyed()) return;
+      const template: MenuItemConstructorOptions[] = [];
+      const selected = params.selectionText.trim();
+
+      if (params.isEditable) {
+        template.push(
+          { role: "undo", label: "撤销", enabled: params.editFlags.canUndo },
+          { role: "redo", label: "重做", enabled: params.editFlags.canRedo },
+          { type: "separator" },
+          { role: "cut", label: "剪切", enabled: params.editFlags.canCut },
+          { role: "copy", label: "复制", enabled: params.editFlags.canCopy },
+          { role: "paste", label: "粘贴", enabled: params.editFlags.canPaste },
+          {
+            role: "selectAll",
+            label: "全选",
+            enabled: params.editFlags.canSelectAll,
+          },
+        );
+      } else if (selected) {
+        template.push({ role: "copy", label: "复制" });
+        template.push({
+          label: "在浏览器中搜索",
+          click: () => {
+            void shell.openExternal(
+              `https://www.google.com/search?q=${encodeURIComponent(selected)}`,
+            );
+          },
+        });
       }
-      if (this.switchingDepth > 0) {
+
+      if (params.linkURL) {
+        try {
+          const parsedLink = new URL(params.linkURL);
+          if (
+            parsedLink.protocol === "http:" ||
+            parsedLink.protocol === "https:"
+          ) {
+            if (template.length > 0) {
+              template.push({ type: "separator" });
+            }
+            template.push(
+              {
+                label: "复制链接地址",
+                click: () => {
+                  clipboard.writeText(params.linkURL);
+                },
+              },
+              {
+                label: "在系统浏览器中打开",
+                click: () => {
+                  void shell.openExternal(params.linkURL);
+                },
+              },
+            );
+          }
+        } catch {
+          // Ignore malformed linkURL
+        }
+      }
+
+      if (!app.isPackaged) {
+        if (template.length > 0) {
+          template.push({ type: "separator" });
+        }
+        template.push({
+          label: "检查元素",
+          click: () => {
+            if (!win.isDestroyed()) {
+              win.webContents.inspectElement(params.x, params.y);
+            }
+          },
+        });
+      }
+
+      if (template.length > 0) {
+        Menu.buildFromTemplate(template).popup({ window: win });
+      }
+    });
+  }
+
+  private handleGatewayUnexpectedExit(
+    profileId: string,
+    gateway: ManagedGateway,
+    code: number | null,
+    signal: NodeJS.Signals | null,
+    stderr: string,
+  ): void {
+    const entry = this.profileWindows.get(profileId);
+    if (!entry || entry.gateway !== gateway || entry.restarting) {
+      return;
+    }
+    const detail = stderr ? `: ${stderr.slice(0, 240)}` : "";
+    const status: DesktopGatewayStatus = {
+      state: "crashed",
+      profileId,
+      exitCode: code,
+      signal,
+      message: `praxis 网关意外退出 (code=${code ?? "null"}, signal=${signal ?? "null"})${detail}`,
+      updatedAt: Date.now(),
+    };
+    entry.gatewayStatus = status;
+    this.sendActionToEntry(entry, { type: "gateway-status", status });
+    this.callbacks?.onStateChanged?.();
+  }
+
+  getGatewayDiagnostics(profileId: string): DesktopGatewayDiagnostics {
+    const entry = this.profileWindows.get(profileId);
+    if (!entry) {
+      return {
+        status: {
+          state: "stopped",
+          profileId,
+          updatedAt: Date.now(),
+        },
+        logs: "",
+      };
+    }
+    return {
+      status: entry.gatewayStatus,
+      logs: entry.gateway?.getLogs() ?? "",
+    };
+  }
+
+  async restartGateway(
+    profileId: string,
+  ): Promise<{ ok: boolean; error?: string }> {
+    const entry = this.profileWindows.get(profileId);
+    if (!entry || entry.window.isDestroyed()) {
+      return { ok: false, error: "未找到对应的主机窗口" };
+    }
+    if (entry.profile.kind === "direct") {
+      return { ok: false, error: "直连模式不使用本地网关进程" };
+    }
+    if (entry.restarting) {
+      return { ok: false, error: "网关正在重启中，请稍候" };
+    }
+
+    const prevOrigin = entry.origin;
+    const prevLoaded = entry.loaded;
+    const prevRendererReady = entry.rendererReady;
+
+    entry.restarting = true;
+    const reconnectingStatus: DesktopGatewayStatus = {
+      state: "reconnecting",
+      profileId,
+      message: "正在重启网关并重新连接…",
+      updatedAt: Date.now(),
+    };
+    entry.gatewayStatus = reconnectingStatus;
+    this.sendActionToEntry(entry, {
+      type: "gateway-status",
+      status: reconnectingStatus,
+    });
+    this.callbacks?.onStateChanged?.();
+
+    try {
+      if (entry.gateway) {
+        await entry.gateway.stop();
+      }
+
+      let profile = entry.profile;
+      try {
+        profile = this.store.getProfileForConnect(profileId);
+      } catch {
+        // Keep existing in-memory profile if it was deleted while window remained open.
+      }
+
+      const nextGateway = new ManagedGateway();
+      entry.gateway = nextGateway;
+
+      const binaryPath = resolveBinary({
+        profileBinaryPath: profile.binaryPath,
+        isPackaged: app.isPackaged,
+        desktopRoot: app.getAppPath(),
+      });
+
+      const ready = await nextGateway.start(profile, binaryPath, {
+        onUnexpectedExit: ({ code, signal, stderr }) => {
+          this.handleGatewayUnexpectedExit(
+            profileId,
+            nextGateway,
+            code,
+            signal,
+            stderr,
+          );
+        },
+      });
+
+      if (entry.window.isDestroyed() || this.profileWindows.get(profileId) !== entry) {
+        await nextGateway.stop();
+        return { ok: false, error: "窗口已关闭" };
+      }
+
+      entry.profile = profile;
+      entry.origin = new URL(ready.url).origin;
+      const runningStatus = nextGateway.getStatus(profileId);
+      entry.gatewayStatus = runningStatus;
+
+      const targetUrl = ready.pair_code
+        ? `${entry.origin}/?pair=${encodeURIComponent(ready.pair_code)}`
+        : ready.url;
+
+      entry.loaded = false;
+      entry.rendererReady = false;
+      this.sendActionToEntry(entry, {
+        type: "gateway-status",
+        status: runningStatus,
+      });
+      await entry.window.loadURL(targetUrl);
+      return { ok: true };
+    } catch (err) {
+      if (!entry.window.isDestroyed()) {
+        let currentOrigin = "";
+        try {
+          currentOrigin = new URL(entry.window.webContents.getURL()).origin;
+        } catch {
+          currentOrigin = "";
+        }
+        if (currentOrigin === prevOrigin) {
+          entry.origin = prevOrigin;
+          entry.loaded = prevLoaded;
+          entry.rendererReady = prevRendererReady;
+        }
+      }
+      entry.pendingActions = entry.pendingActions.filter(
+        (action) => action.type !== "gateway-status",
+      );
+      const message = err instanceof Error ? err.message : String(err);
+      const crashedStatus: DesktopGatewayStatus = {
+        state: "crashed",
+        profileId,
+        message,
+        updatedAt: Date.now(),
+      };
+      entry.gatewayStatus = crashedStatus;
+      this.sendActionToEntry(entry, {
+        type: "gateway-status",
+        status: crashedStatus,
+      });
+      return { ok: false, error: message };
+    } finally {
+      entry.restarting = false;
+      this.callbacks?.onStateChanged?.();
+    }
+  }
+
+  async restartFocusedGateway(): Promise<{ ok: boolean; error?: string }> {
+    const entry = this.getFocusedProfileEntry();
+    if (!entry) {
+      return { ok: false, error: "当前没有活跃的主机窗口" };
+    }
+    return this.restartGateway(entry.profile.id);
+  }
+
+  async handleSystemResume(): Promise<void> {
+    const targets = Array.from(this.profileWindows.entries());
+    await Promise.allSettled(
+      targets.map(async ([profileId, entry]) => {
+        if (
+          entry.window.isDestroyed() ||
+          !entry.gateway ||
+          entry.restarting
+        ) {
+          return;
+        }
+        const healthy = await entry.gateway.checkHealth();
+        if (!healthy) {
+          await this.restartGateway(profileId);
+        }
+      }),
+    );
+  }
+
+  updateBusyState(profileId: string, state: DesktopBusyState): void {
+    const entry = this.profileWindows.get(profileId);
+    if (!entry) return;
+    entry.busyState = {
+      busyCount: Math.max(0, Math.floor(state.busyCount || 0)),
+      decisionCount: Math.max(0, Math.floor(state.decisionCount || 0)),
+      activeSessions: state.activeSessions,
+    };
+    this.syncBadgeAndNotify();
+  }
+
+  getTotalBusyCount(): number {
+    let total = 0;
+    for (const entry of this.profileWindows.values()) {
+      if (!entry.window.isDestroyed()) {
+        total += entry.busyState.busyCount;
+      }
+    }
+    return total;
+  }
+
+  getTrayHostSummaries(): TrayHostSummary[] {
+    const summaries: TrayHostSummary[] = [];
+    for (const entry of this.profileWindows.values()) {
+      if (entry.window.isDestroyed()) continue;
+      summaries.push({
+        profileId: entry.profile.id,
+        name: entry.profile.name,
+        kind: entry.profile.kind,
+        busyCount: entry.busyState.busyCount,
+        decisionCount: entry.busyState.decisionCount,
+        gatewayCrashed: entry.gatewayStatus.state === "crashed",
+      });
+    }
+    return summaries;
+  }
+
+  sendActionToWindow(
+    win: BrowserWindow,
+    action: DesktopShortcutAction,
+  ): void {
+    if (win.isDestroyed()) return;
+    const entry = this.findEntryByWebContents(win.webContents);
+    if (entry) {
+      this.sendActionToEntry(entry, action);
+      return;
+    }
+    win.webContents.send("desktop:action", action);
+  }
+
+  sendActionToFocused(action: DesktopShortcutAction): void {
+    const entry = this.getFocusedProfileEntry();
+    if (!entry) return;
+    this.sendActionToEntry(entry, action);
+  }
+
+  sendActionToProfile(
+    profileId: string,
+    action: DesktopShortcutAction,
+  ): void {
+    const entry = this.profileWindows.get(profileId);
+    if (!entry) return;
+    this.sendActionToEntry(entry, action);
+  }
+
+  sendAction(action: DesktopShortcutAction): void {
+    this.sendActionToFocused(action);
+  }
+
+  markProfileRendererReady(profileId: string): void {
+    const entry = this.profileWindows.get(profileId);
+    if (!entry || entry.window.isDestroyed()) return;
+    entry.rendererReady = true;
+    if (entry.pendingActions.length === 0) return;
+    const queued = entry.pendingActions.splice(0);
+    for (const action of queued) {
+      entry.window.webContents.send("desktop:action", action);
+    }
+  }
+
+  private requiresRendererReady(action: DesktopShortcutAction): boolean {
+    return action.type === "focus-session" || action.type === "open-workspace";
+  }
+
+  private sendActionToEntry(
+    entry: ProfileWindowEntry,
+    action: DesktopShortcutAction,
+  ): void {
+    if (entry.window.isDestroyed()) return;
+    if (this.requiresRendererReady(action)) {
+      if (!entry.rendererReady) {
+        entry.pendingActions.push(action);
         return;
       }
-      this.closeAllPreviews();
-      void this.gateway.stop();
+      entry.window.webContents.send("desktop:action", action);
+      return;
+    }
+    if (!entry.loaded || entry.window.webContents.isLoadingMainFrame()) {
+      entry.pendingActions.push(action);
+      return;
+    }
+    entry.window.webContents.send("desktop:action", action);
+  }
+
+  async handleDeepLink(link: ParsedDeepLink): Promise<void> {
+    const profiles = this.store.listProfiles();
+    let targetProfile: ConnectionProfile | undefined;
+
+    if (link.profile) {
+      targetProfile =
+        profiles.find((p) => p.id === link.profile) ??
+        profiles.find((p) => p.name === link.profile) ??
+        profiles.find(
+          (p) => p.name.toLowerCase() === link.profile!.toLowerCase(),
+        );
+      if (!targetProfile) {
+        await this.openHub({
+          message: `未找到匹配的主机配置: ${link.profile}`,
+        });
+        return;
+      }
+    } else {
+      const activeEntry = this.getFocusedProfileEntry();
+      if (activeEntry) {
+        targetProfile = activeEntry.profile;
+      } else {
+        targetProfile =
+          profiles.find((p) => p.kind === "local" && p.lastUsedAt !== undefined) ??
+          profiles[0];
+      }
+    }
+
+    let resolvedProfileId: string;
+    if (targetProfile) {
+      const res = await this.connectProfile(targetProfile.id, {
+        newWindow: true,
+      });
+      if (!res.ok) {
+        await this.openHub(this.lastError);
+        return;
+      }
+      resolvedProfileId = targetProfile.id;
+    } else if (process.platform !== "win32") {
+      const workspace = link.kind === "open" ? link.workspace : undefined;
+      const quickProfile = this.store.ensureQuickLocalProfile(workspace);
+      const res = await this.connectProfile(quickProfile.id, {
+        newWindow: true,
+      });
+      if (!res.ok) {
+        await this.openHub(this.lastError);
+        return;
+      }
+      resolvedProfileId = quickProfile.id;
+    } else {
+      await this.openHub({
+        message: "未找到可用主机配置，请先新建 SSH 或直连配置",
+      });
+      return;
+    }
+
+    if (link.kind === "session") {
+      this.sendActionToProfile(resolvedProfileId, {
+        type: "focus-session",
+        sessionId: link.sessionId,
+      });
+    } else if (link.kind === "open") {
+      this.sendActionToProfile(resolvedProfileId, {
+        type: "open-workspace",
+        workspace: link.workspace,
+      });
+    } else if (link.kind === "profile") {
+      this.focusProfileWindow(resolvedProfileId);
+    }
+  }
+
+  async openLocalDirectory(dirPath: string): Promise<void> {
+    if (process.platform === "win32") {
+      await this.openHub({
+        message: "Windows 不支持本机目录直连，请使用 SSH 或直连配置",
+      });
+      return;
+    }
+
+    const resolvedDir = path.resolve(dirPath);
+    for (const entry of this.profileWindows.values()) {
+      if (
+        !entry.window.isDestroyed() &&
+        entry.profile.kind === "local" &&
+        entry.profile.workspace &&
+        path.resolve(entry.profile.workspace) === resolvedDir
+      ) {
+        this.focusProfileWindow(entry.profile.id);
+        this.sendActionToEntry(entry, {
+          type: "open-workspace",
+          workspace: resolvedDir,
+        });
+        return;
+      }
+    }
+
+    const profile = this.store.ensureQuickLocalProfile(resolvedDir);
+    const res = await this.connectProfile(profile.id, { newWindow: true });
+    if (!res.ok) {
+      await this.openHub(this.lastError);
+      return;
+    }
+    this.sendActionToProfile(profile.id, {
+      type: "open-workspace",
+      workspace: resolvedDir,
     });
+  }
+
+  async closeFocusedWindow(opts?: { destroy?: boolean }): Promise<void> {
+    const focused = BrowserWindow.getFocusedWindow();
+    const target =
+      focused && !focused.isDestroyed() ? focused : this.getMainWindow();
+    if (!target || target.isDestroyed()) return;
+
+    if (opts?.destroy) {
+      const entry = this.findEntryByWebContents(target.webContents);
+      if (entry) {
+        entry.forceDestroy = true;
+      }
+    }
+    target.close();
+  }
+
+  async closeMainWindow(): Promise<void> {
+    await this.closeFocusedWindow();
+  }
+
+  async shutdown(): Promise<void> {
+    this.quitting = true;
+    nativeTheme.removeListener("updated", this.onThemeUpdated);
+    const entries = Array.from(this.profileWindows.values());
+    this.profileWindows.clear();
+
+    await Promise.allSettled(
+      entries.map(async (entry) => {
+        this.saveWindowBoundsNow(entry.window, entry.profile.id);
+        this.closeEntryPreviews(entry);
+        if (entry.gateway) {
+          await entry.gateway.stop();
+        }
+        if (!entry.window.isDestroyed()) {
+          entry.window.destroy();
+        }
+      }),
+    );
+
+    if (this.hubWindow && !this.hubWindow.isDestroyed()) {
+      this.saveWindowBoundsNow(this.hubWindow, "hub");
+      this.hubWindow.destroy();
+    }
+    this.hubWindow = null;
+  }
+
+  private getMostRecentProfileEntry(): ProfileWindowEntry | undefined {
+    let best: ProfileWindowEntry | undefined;
+    for (const entry of this.profileWindows.values()) {
+      if (entry.window.isDestroyed()) continue;
+      if (!best || entry.lastFocusedAt > best.lastFocusedAt) {
+        best = entry;
+      }
+    }
+    return best;
+  }
+
+  private closeHubWindow(): void {
+    const hub = this.getHubWindow();
+    if (hub) {
+      hub.close();
+    }
+  }
+
+  private syncBadgeAndNotify(): void {
+    let totalDecisions = 0;
+    for (const entry of this.profileWindows.values()) {
+      if (!entry.window.isDestroyed()) {
+        totalDecisions += entry.busyState.decisionCount;
+      }
+    }
+    try {
+      app.setBadgeCount(totalDecisions);
+    } catch {
+      // Ignore badge failures on unsupported desktops.
+    }
+    this.callbacks?.onStateChanged?.();
+  }
+
+  private closeEntryPreviews(entry: ProfileWindowEntry): void {
+    for (const child of entry.previewWindows) {
+      if (!child.isDestroyed()) {
+        child.destroy();
+      }
+    }
+    entry.previewWindows.clear();
   }
 
   private installHubGuards(win: BrowserWindow): void {
@@ -501,12 +1457,12 @@ export class DesktopWindowManager {
     });
   }
 
-  private installProfileGuards(
-    win: BrowserWindow,
-    profileOrigin: string,
-    partition: string,
-  ): void {
+  private installProfileGuards(entry: ProfileWindowEntry): void {
+    const win = entry.window;
+    const partition = entry.partition;
+
     win.webContents.setWindowOpenHandler((details) => {
+      const profileOrigin = entry.origin;
       let targetUrl: URL;
       try {
         targetUrl = new URL(details.url);
@@ -570,34 +1526,86 @@ export class DesktopWindowManager {
       return { action: "deny" };
     });
 
-    win.webContents.on("did-create-window", (childWin) => {
-      this.previewWindows.add(childWin);
+    win.webContents.on("did-create-window", (childWin, details) => {
+      entry.previewWindows.add(childWin);
       childWin.on("closed", () => {
-        this.previewWindows.delete(childWin);
+        entry.previewWindows.delete(childWin);
       });
 
-      childWin.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
-      childWin.webContents.on("will-navigate", (event) => {
-        if (!event.isMainFrame) return;
+      let isPortPreview = false;
+      let portBasePath = "/api/ports/";
+      try {
+        const childUrl = new URL(details.url);
+        if (
+          childUrl.origin === entry.origin &&
+          childUrl.pathname.startsWith("/api/ports/")
+        ) {
+          isPortPreview = true;
+          const portSeg = childUrl.pathname.slice("/api/ports/".length).split("/")[0];
+          if (portSeg) {
+            portBasePath = `/api/ports/${portSeg}`;
+          }
+        }
+      } catch {
+        // Non-port preview keeps strict file preview handling.
+      }
+
+      childWin.webContents.setWindowOpenHandler((openDetails) => {
+        if (isPortPreview) {
+          try {
+            const parsed = new URL(openDetails.url);
+            if (
+              (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+              parsed.origin !== entry.origin
+            ) {
+              void shell.openExternal(openDetails.url);
+            }
+          } catch {
+            // Ignore invalid URL.
+          }
+        }
+        return { action: "deny" };
+      });
+
+      const isAllowedChildUrl = (parsed: URL): boolean => {
+        if (!isPortPreview) {
+          return isPreviewRoute(parsed, entry.origin);
+        }
+        if (parsed.origin !== entry.origin) return false;
+        return (
+          parsed.pathname === portBasePath ||
+          parsed.pathname.startsWith(`${portBasePath}/`) ||
+          (portBasePath === "/api/ports/" && parsed.pathname.startsWith("/api/ports/"))
+        );
+      };
+
+      const handleChildNavigation = (
+        event: { preventDefault(): void },
+        rawUrl: string,
+      ) => {
         try {
-          const parsed = new URL(event.url);
-          if (!isPreviewRoute(parsed, profileOrigin)) {
-            event.preventDefault();
+          const parsed = new URL(rawUrl);
+          if (isAllowedChildUrl(parsed)) return;
+          event.preventDefault();
+          if (
+            isPortPreview &&
+            parsed.origin !== entry.origin &&
+            (parsed.protocol === "http:" || parsed.protocol === "https:")
+          ) {
+            void shell.openExternal(rawUrl);
           }
         } catch {
           event.preventDefault();
         }
+      };
+
+      childWin.webContents.on("will-navigate", (event) => {
+        if (!event.isMainFrame) return;
+        handleChildNavigation(event, event.url);
       });
       childWin.webContents.on("will-redirect", (event) => {
         if (!event.isMainFrame) return;
-        try {
-          const parsed = new URL(event.url);
-          if (!isPreviewRoute(parsed, profileOrigin)) {
-            event.preventDefault();
-          }
-        } catch {
-          event.preventDefault();
-        }
+        handleChildNavigation(event, event.url);
       });
     });
 
@@ -608,8 +1616,8 @@ export class DesktopWindowManager {
       try {
         const parsed = new URL(rawUrl);
         if (
-          parsed.origin !== profileOrigin ||
-          isPreviewRoute(parsed, profileOrigin)
+          parsed.origin !== entry.origin ||
+          isPreviewRoute(parsed, entry.origin)
         ) {
           event.preventDefault();
         }
@@ -627,33 +1635,5 @@ export class DesktopWindowManager {
       if (!event.isMainFrame) return;
       preventDisallowedMainNav(event, event.url);
     });
-  }
-
-  private closeAllPreviews(): void {
-    for (const child of this.previewWindows) {
-      if (!child.isDestroyed()) {
-        child.destroy();
-      }
-    }
-    this.previewWindows.clear();
-  }
-
-  sendAction(action: DesktopShortcutAction): void {
-    const win = this.getMainWindow();
-    if (!win || this.context.mode !== "profile") return;
-    win.webContents.send("desktop:action", action);
-  }
-
-  async closeMainWindow(): Promise<void> {
-    const win = this.getMainWindow();
-    if (win) {
-      win.close();
-    }
-  }
-
-  async shutdown(): Promise<void> {
-    this.switchEpoch++;
-    this.closeAllPreviews();
-    await this.gateway.stop();
   }
 }

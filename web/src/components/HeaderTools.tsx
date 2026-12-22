@@ -159,7 +159,7 @@ export const HeaderToolsMenu: React.FC<HeaderToolsMenuProps> = ({
         ref={triggerRef}
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="relative inline-flex h-8 shrink-0 items-center justify-center gap-1 rounded-md border px-2 text-xs hover:bg-[var(--bg-hover)] sm:h-7"
+        className="relative inline-flex h-7 shrink-0 items-center justify-center gap-1 rounded-md border px-2 text-xs hover:bg-[var(--bg-hover)] sm:h-6 sm:px-1.5"
         style={{
           borderColor: open ? "var(--accent-border)" : "var(--border-subtle)",
           background: open ? "var(--accent-soft)" : "transparent",
@@ -312,7 +312,7 @@ export const DesktopStageNav: React.FC<DesktopStageNavProps> = ({
               title={getTooltip(item.id, item.label, item.shortcut, badge)}
               aria-label={item.label}
               aria-current={active ? "page" : undefined}
-              className="relative inline-flex h-[26px] w-7 items-center justify-center rounded-md transition-colors hover:bg-[var(--bg-hover)]"
+              className="relative inline-flex h-[22px] w-6 items-center justify-center rounded-md transition-colors hover:bg-[var(--bg-hover)]"
               style={{
                 background: active ? "var(--bg-surface)" : "transparent",
                 color: active ? "var(--signal)" : "var(--text-secondary)",
@@ -343,7 +343,7 @@ export const DesktopStageNav: React.FC<DesktopStageNavProps> = ({
         <button
           type="button"
           onClick={() => setStageNavExpanded(false)}
-          className="inline-flex h-[26px] w-5 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
+          className="inline-flex h-[22px] w-5 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
           style={{ color: "var(--text-muted)" }}
           title="收起为下拉胶囊"
           aria-label="收起视图切换栏"
@@ -363,7 +363,7 @@ export const DesktopStageNav: React.FC<DesktopStageNavProps> = ({
         ref={triggerRef}
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="hidden h-7 shrink-0 items-center gap-1.5 rounded-lg border px-2 text-xs font-medium transition-colors hover:bg-[var(--bg-hover)] lg:inline-flex"
+        className="hidden h-6 shrink-0 items-center gap-1.5 rounded-lg border px-2 text-xs font-medium transition-colors hover:bg-[var(--bg-hover)] lg:inline-flex"
         style={{
           background: "var(--bg-shell)",
           borderColor: open ? "var(--signal)" : "var(--border-default)",
@@ -552,7 +552,7 @@ export const HeaderOverflowMenu: React.FC<HeaderOverflowMenuProps> = ({
         ref={triggerRef}
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="relative inline-flex h-8 w-8 shrink-0 items-center justify-center rounded border hover:bg-[var(--bg-hover)] sm:h-7 sm:w-7"
+        className="relative inline-flex h-7 w-7 shrink-0 items-center justify-center rounded border hover:bg-[var(--bg-hover)] sm:h-6 sm:w-6"
         style={{
           borderColor: open ? "var(--signal)" : "var(--border-subtle)",
           color: "var(--text-secondary)",

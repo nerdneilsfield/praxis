@@ -55,6 +55,8 @@ export interface MemoryPanelProps {
 }
 
 interface DigestPreviewDraft {
+  sourceSessionId: string;
+  workspace: string;
   title: string;
   content: string;
   kind: MemoryKind;
@@ -221,8 +223,28 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
   const [digestLoading, setDigestLoading] = useState(false);
   const [digestDraft, setDigestDraft] = useState<DigestPreviewDraft | null>(null);
   const [digestSaving, setDigestSaving] = useState(false);
+  const fetchGenRef = useRef(0);
+  const digestGenRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      fetchGenRef.current += 1;
+      digestGenRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    digestGenRef.current += 1;
+    setDigestLoading(false);
+    setDigestDraft((prev) =>
+      prev && (prev.sourceSessionId !== (sessionId ?? "") || prev.workspace !== workspace)
+        ? null
+        : prev,
+    );
+  }, [sessionId, workspace]);
 
   const fetchMemories = useCallback(async () => {
+    const gen = ++fetchGenRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -235,15 +257,19 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
       const res = q
         ? await memoryRpc.call("memory/search", { ...params, query: q })
         : await memoryRpc.call("memory/list", params);
+      if (fetchGenRef.current !== gen) return;
       const parsed = unwrapMemoriesResponse(res);
       setMemories(parsed.items);
       if (parsed.settings) {
         setMode(parsed.settings.mode);
       }
     } catch (err) {
+      if (fetchGenRef.current !== gen) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (fetchGenRef.current === gen) {
+        setLoading(false);
+      }
     }
   }, [workspace, searchQuery, scopeFilter, kindFilter]);
 
@@ -366,11 +392,16 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
   const handleDelete = async (mem: MemoryItem) => {
     setBusyId(mem.id);
     try {
-      await memoryRpc.call("memory/delete", {
+      const res = (await memoryRpc.call("memory/delete", {
         id: mem.id,
         workspace: workspace || undefined,
-      });
+      })) as { deleted?: boolean } | null | undefined;
       setConfirmDeleteId(null);
+      if (res && res.deleted === false) {
+        pushToast("info", "该记忆已不存在");
+        await fetchMemories();
+        return;
+      }
       pushToast("ok", "已删除记忆");
       setMemories((prev) => prev.filter((m) => m.id !== mem.id));
     } catch (err) {
@@ -385,13 +416,17 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
       pushToast("warn", "请先选择一个会话");
       return;
     }
+    const targetSessionId = sessionId;
+    const targetWorkspace = workspace;
+    const gen = ++digestGenRef.current;
     setDigestLoading(true);
     try {
       const res = await memoryRpc.call("memory/digest", {
-        session_id: sessionId,
-        workspace: workspace || undefined,
+        session_id: targetSessionId,
+        workspace: targetWorkspace || undefined,
         save: false,
       });
+      if (digestGenRef.current !== gen) return;
       const o = (res && typeof res === "object" ? res : {}) as Record<string, unknown>;
       const firstCandidate = Array.isArray(o.memories)
         ? (o.memories[0] as Record<string, unknown> | undefined)
@@ -419,6 +454,8 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
         typeof firstCandidate?.importance === "number" ? firstCandidate.importance : 4;
 
       setDigestDraft({
+        sourceSessionId: targetSessionId,
+        workspace: targetWorkspace,
         title,
         content,
         kind,
@@ -427,9 +464,12 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
         importance,
       });
     } catch (err) {
+      if (digestGenRef.current !== gen) return;
       pushToast("error", `提取失败: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      setDigestLoading(false);
+      if (digestGenRef.current === gen) {
+        setDigestLoading(false);
+      }
     }
   }, [sessionId, workspace, pushToast]);
 
@@ -461,19 +501,68 @@ export const MemoryPanel: React.FC<MemoryPanelProps> = ({
   }, [digestTriggerSeq]);
 
   const handleDigestConfirmSave = async () => {
-    if (!digestDraft || !sessionId) return;
+    if (!digestDraft || !digestDraft.sourceSessionId) return;
     setDigestSaving(true);
     try {
-      await memoryRpc.call("memory/create", {
-        scope: digestDraft.scope,
-        workspace: digestDraft.scope === "project" ? workspace || undefined : undefined,
-        kind: digestDraft.kind,
-        title: digestDraft.title.trim() || "会话关键纪要",
-        content: digestDraft.content.trim(),
-        tags: parseTags(digestDraft.tagsText),
-        importance: digestDraft.importance,
-        source_session_id: sessionId,
-      });
+      const targetWorkspace =
+        digestDraft.scope === "project" ? digestDraft.workspace || undefined : undefined;
+      const title = digestDraft.title.trim() || "会话关键纪要";
+      const content = digestDraft.content.trim();
+      const tags = parseTags(digestDraft.tagsText);
+
+      let savedId: string | null = null;
+      if (digestDraft.kind === "episode") {
+        const digestRes = await memoryRpc.call("memory/digest", {
+          session_id: digestDraft.sourceSessionId,
+          workspace: targetWorkspace,
+          scope: digestDraft.scope,
+          save: true,
+        });
+        const savedList = unwrapMemoriesResponse(digestRes).items;
+        const candidateId = savedList[0]?.id;
+        if (candidateId && !candidateId.startsWith("preview_")) {
+          savedId = candidateId;
+        }
+      } else {
+        const listRes = await memoryRpc.call("memory/list", {
+          workspace: targetWorkspace,
+          scope: digestDraft.scope,
+          kind: digestDraft.kind,
+        });
+        const existing = unwrapMemoriesResponse(listRes).items.find(
+          (m) =>
+            !isOverviewItem(m) &&
+            m.source_session_id === digestDraft.sourceSessionId &&
+            m.kind === digestDraft.kind &&
+            m.scope === digestDraft.scope,
+        );
+        if (existing) {
+          savedId = existing.id;
+        }
+      }
+
+      if (savedId) {
+        await memoryRpc.call("memory/update", {
+          id: savedId,
+          workspace: targetWorkspace,
+          title,
+          content,
+          tags,
+          importance: digestDraft.importance,
+          kind: digestDraft.kind,
+        });
+      } else {
+        await memoryRpc.call("memory/create", {
+          scope: digestDraft.scope,
+          workspace: targetWorkspace,
+          kind: digestDraft.kind,
+          title,
+          content,
+          tags,
+          importance: digestDraft.importance,
+          source_session_id: digestDraft.sourceSessionId,
+        });
+      }
       setDigestDraft(null);
       pushToast("ok", "已保存本会话记忆纪要");
       await fetchMemories();

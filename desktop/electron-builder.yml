@@ -1,5 +1,9 @@
 appId: ai.praxis.desktop
 productName: Praxis Desktop
+protocols:
+  - name: Praxis
+    schemes:
+      - praxis
 npmRebuild: false
 buildDependenciesFromSource: false
 compression: normal

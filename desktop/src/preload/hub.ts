@@ -1,5 +1,10 @@
 import { contextBridge, ipcRenderer } from "electron";
-import type { PraxisHubBridge, ProfileInput } from "../shared/types";
+import type {
+  DesktopSettings,
+  HubConnectOptions,
+  PraxisHubBridge,
+  ProfileInput,
+} from "../shared/types";
 
 if (window.location.protocol === "file:") {
   const hubBridge: PraxisHubBridge = {
@@ -7,12 +12,18 @@ if (window.location.protocol === "file:") {
     saveProfile: (input: ProfileInput) =>
       ipcRenderer.invoke("hub:saveProfile", input),
     deleteProfile: (id: string) => ipcRenderer.invoke("hub:deleteProfile", id),
-    connectProfile: (id: string) => ipcRenderer.invoke("hub:connectProfile", id),
-    quickConnectLocal: (workspace?: string) =>
-      ipcRenderer.invoke("hub:quickConnectLocal", workspace),
+    connectProfile: (id: string, opts?: HubConnectOptions) =>
+      ipcRenderer.invoke("hub:connectProfile", id, opts),
+    quickConnectLocal: (workspace?: string, opts?: HubConnectOptions) =>
+      ipcRenderer.invoke("hub:quickConnectLocal", workspace, opts),
+    focusProfileWindow: (id: string) =>
+      ipcRenderer.invoke("hub:focusProfileWindow", id),
     refreshSshHosts: () => ipcRenderer.invoke("hub:refreshSshHosts"),
     pickDirectory: () => ipcRenderer.invoke("hub:pickDirectory"),
     pickBinary: () => ipcRenderer.invoke("hub:pickBinary"),
+    getSettings: () => ipcRenderer.invoke("hub:getSettings"),
+    updateSettings: (patch: Partial<DesktopSettings>) =>
+      ipcRenderer.invoke("hub:updateSettings", patch),
   };
 
   contextBridge.exposeInMainWorld("praxisHub", hubBridge);

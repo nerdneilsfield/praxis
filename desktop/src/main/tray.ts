@@ -1,0 +1,224 @@
+import type { Menu, MenuItemConstructorOptions, Tray } from "electron";
+import type { DesktopProfileKind } from "../shared/types";
+
+export interface TrayHostSummary {
+  profileId: string;
+  name: string;
+  kind: DesktopProfileKind;
+  busyCount: number;
+  decisionCount: number;
+  gatewayCrashed: boolean;
+}
+
+export interface TrayCallbacks {
+  onShowMain: () => void;
+  onOpenHub: () => void;
+  onFocusProfile: (profileId: string) => void;
+  onQuit: () => void;
+}
+
+function getElectron(): typeof import("electron") {
+  // Lazy-load so DesktopTrayManager can be imported in Bun tests without Electron.
+  return require("electron") as typeof import("electron");
+}
+
+function formatHostLabel(host: TrayHostSummary): string {
+  const tags: string[] = [];
+  if (host.gatewayCrashed) {
+    tags.push("网关已崩溃");
+  }
+  if (host.busyCount > 0) {
+    tags.push(`${host.busyCount} 运行中`);
+  }
+  if (host.decisionCount > 0) {
+    tags.push(`${host.decisionCount} 待审批`);
+  }
+  const suffix = tags.length > 0 ? ` — ${tags.join(" / ")}` : " — 空闲";
+  return `${host.name} (${host.kind})${suffix}`;
+}
+
+export class DesktopTrayManager {
+  private tray: Tray | null = null;
+  private contextMenu: Menu | null = null;
+  private callbacks: TrayCallbacks | null = null;
+  private registeredShortcut: string | null = null;
+  private registeredTrigger: (() => void) | null = null;
+
+  init(iconPath: string, callbacks: TrayCallbacks): void {
+    this.callbacks = callbacks;
+    if (this.tray) return;
+
+    try {
+      const { Tray: ElectronTray, nativeImage } = getElectron();
+      const image = nativeImage.createFromPath(iconPath).resize({
+        width: 18,
+        height: 18,
+      });
+      const tray = new ElectronTray(image);
+      tray.setToolTip("Praxis");
+      tray.on("click", () => {
+        if (process.platform === "darwin") {
+          if (this.contextMenu) {
+            tray.popUpContextMenu(this.contextMenu);
+          }
+          return;
+        }
+        this.callbacks?.onShowMain();
+      });
+      this.tray = tray;
+    } catch {
+      // Do not crash the main process if Tray creation fails on headless/unsupported desktops.
+      this.tray = null;
+    }
+
+    this.update([], "");
+  }
+
+  update(hosts: TrayHostSummary[], globalShortcut: string): void {
+    if (!this.tray) return;
+
+    const { Menu: ElectronMenu } = getElectron();
+    let totalBusy = 0;
+    let totalDecisions = 0;
+    let crashedCount = 0;
+
+    for (const host of hosts) {
+      totalBusy += host.busyCount;
+      totalDecisions += host.decisionCount;
+      if (host.gatewayCrashed) crashedCount += 1;
+    }
+
+    const tooltipParts = ["Praxis"];
+    if (totalBusy > 0) tooltipParts.push(`${totalBusy} 运行中`);
+    if (totalDecisions > 0) tooltipParts.push(`${totalDecisions} 待审批`);
+    if (crashedCount > 0) tooltipParts.push(`${crashedCount} 网关异常`);
+    this.tray.setToolTip(
+      tooltipParts.length > 1
+        ? `${tooltipParts[0]} — ${tooltipParts.slice(1).join(" · ")}`
+        : "Praxis",
+    );
+
+    const template: MenuItemConstructorOptions[] = [];
+
+    if (hosts.length > 0) {
+      for (const host of hosts) {
+        template.push({
+          label: formatHostLabel(host),
+          click: () => this.callbacks?.onFocusProfile(host.profileId),
+        });
+      }
+      template.push({ type: "separator" });
+    }
+
+    template.push({
+      label: "打开连接中心",
+      click: () => this.callbacks?.onOpenHub(),
+    });
+
+    const trimmedShortcut = globalShortcut.trim();
+    if (trimmedShortcut) {
+      template.push({
+        label: `全局快捷键: ${trimmedShortcut}`,
+        enabled: false,
+      });
+    }
+
+    template.push({ type: "separator" });
+    template.push({
+      label: "退出 Praxis",
+      click: () => this.callbacks?.onQuit(),
+    });
+
+    const menu = ElectronMenu.buildFromTemplate(template);
+    this.contextMenu = menu;
+    this.tray.setContextMenu(menu);
+  }
+
+  registerGlobalShortcut(
+    accelerator: string,
+    onTrigger: () => void,
+  ): { ok: boolean; error?: string } {
+    const { globalShortcut } = getElectron();
+    const prevAccelerator = this.registeredShortcut;
+    const prevTrigger = this.registeredTrigger;
+    const trimmed = accelerator.trim();
+
+    if (trimmed === (prevAccelerator ?? "")) {
+      if (!trimmed) {
+        return { ok: true };
+      }
+      if (
+        typeof globalShortcut.isRegistered !== "function" ||
+        globalShortcut.isRegistered(trimmed)
+      ) {
+        this.registeredTrigger = onTrigger;
+        return { ok: true };
+      }
+    }
+
+    if (prevAccelerator) {
+      try {
+        globalShortcut.unregister(prevAccelerator);
+      } catch {
+        // Ignore unregister failures during shutdown or re-registration.
+      }
+      this.registeredShortcut = null;
+      this.registeredTrigger = null;
+    }
+
+    if (!trimmed) {
+      return { ok: true };
+    }
+
+    const rollback = () => {
+      if (!prevAccelerator) return;
+      try {
+        const restoreCallback = prevTrigger ?? onTrigger;
+        if (globalShortcut.register(prevAccelerator, restoreCallback)) {
+          this.registeredShortcut = prevAccelerator;
+          this.registeredTrigger = restoreCallback;
+        }
+      } catch {
+        // Ignore rollback failures if previous shortcut is no longer available.
+      }
+    };
+
+    try {
+      const ok = globalShortcut.register(trimmed, onTrigger);
+      if (!ok) {
+        rollback();
+        return {
+          ok: false,
+          error: `注册全局快捷键失败: ${trimmed}（可能已被其他应用占用）`,
+        };
+      }
+      this.registeredShortcut = trimmed;
+      this.registeredTrigger = onTrigger;
+      return { ok: true };
+    } catch (err) {
+      rollback();
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  dispose(): void {
+    if (this.registeredShortcut) {
+      try {
+        getElectron().globalShortcut.unregister(this.registeredShortcut);
+      } catch {
+        // Ignore unregister failures during shutdown.
+      }
+      this.registeredShortcut = null;
+      this.registeredTrigger = null;
+    }
+
+    if (this.tray) {
+      this.tray.destroy();
+      this.tray = null;
+    }
+    this.contextMenu = null;
+  }
+}

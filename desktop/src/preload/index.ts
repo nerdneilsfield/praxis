@@ -1,6 +1,9 @@
-import { contextBridge, ipcRenderer } from "electron";
+import { contextBridge, ipcRenderer, webUtils } from "electron";
 import type {
+  DesktopBusyState,
+  DesktopOpenOptions,
   DesktopProfileKind,
+  DesktopSettings,
   DesktopShortcutAction,
   PraxisDesktopBridge,
 } from "../shared/types";
@@ -9,6 +12,9 @@ interface EncodedProfileMeta {
   id: string;
   name: string;
   kind: DesktopProfileKind;
+  sshHost?: string;
+  titleBarInset?: boolean;
+  titleBarOverlay?: boolean;
 }
 
 function decodeBase64UrlUtf8(input: string): string {
@@ -39,6 +45,12 @@ function readProfileMetaFromArgv(): EncodedProfileMeta {
       id: typeof parsed.id === "string" ? parsed.id : "",
       name: typeof parsed.name === "string" ? parsed.name : "Praxis",
       kind,
+      sshHost:
+        typeof parsed.sshHost === "string" && parsed.sshHost.length > 0
+          ? parsed.sshHost
+          : undefined,
+      titleBarInset: Boolean(parsed.titleBarInset),
+      titleBarOverlay: Boolean(parsed.titleBarOverlay),
     };
   } catch {
     return { id: "", name: "Praxis", kind: "direct" };
@@ -53,10 +65,17 @@ const bridge: PraxisDesktopBridge = {
   profileId: meta.id,
   profileName: meta.name,
   profileKind: meta.kind,
+  sshHost: meta.sshHost,
+  supportsRemoteEditor: meta.kind === "local" || meta.kind === "ssh",
+  titleBarInset: Boolean(meta.titleBarInset),
+  titleBarOverlay: Boolean(meta.titleBarOverlay),
   openHub: () => ipcRenderer.invoke("desktop:openHub"),
   closeWindow: () => ipcRenderer.invoke("desktop:closeWindow"),
   setBadgeCount: (count: number) => {
     ipcRenderer.send("desktop:setBadgeCount", count);
+  },
+  setBusyState: (state: DesktopBusyState) => {
+    ipcRenderer.send("desktop:setBusyState", state);
   },
   notify: (payload: { title: string; body: string; sessionId?: string }) => {
     ipcRenderer.send("desktop:notify", payload);
@@ -64,8 +83,32 @@ const bridge: PraxisDesktopBridge = {
   pickDirectory: () => ipcRenderer.invoke("desktop:pickDirectory"),
   revealInFolder: (targetPath: string) =>
     ipcRenderer.invoke("desktop:revealInFolder", targetPath),
-  openInEditor: (targetPath: string) =>
-    ipcRenderer.invoke("desktop:openInEditor", targetPath),
+  openInEditor: (targetPath: string, opts?: DesktopOpenOptions) =>
+    ipcRenderer.invoke("desktop:openInEditor", targetPath, opts),
+  openInTerminal: (targetPath: string) =>
+    ipcRenderer.invoke("desktop:openInTerminal", targetPath),
+  getPathForFile: (file: File): string | null => {
+    try {
+      return webUtils.getPathForFile(file) || null;
+    } catch {
+      return null;
+    }
+  },
+  readClipboard: () => ipcRenderer.invoke("desktop:readClipboard"),
+  writeClipboardText: (text: string) =>
+    ipcRenderer.invoke("desktop:writeClipboardText", text),
+  listProfiles: () => ipcRenderer.invoke("desktop:listProfiles"),
+  openProfileWindow: (profileId: string) =>
+    ipcRenderer.invoke("desktop:openProfileWindow", profileId),
+  getGatewayDiagnostics: () =>
+    ipcRenderer.invoke("desktop:getGatewayDiagnostics"),
+  restartGateway: () => ipcRenderer.invoke("desktop:restartGateway"),
+  getSettings: () => ipcRenderer.invoke("desktop:getSettings"),
+  updateSettings: (patch: Partial<DesktopSettings>) =>
+    ipcRenderer.invoke("desktop:updateSettings", patch),
+  markReady: () => {
+    ipcRenderer.send("desktop:ready");
+  },
   onAction: (listener: (action: DesktopShortcutAction) => void) => {
     const handler = (
       _event: Electron.IpcRendererEvent,

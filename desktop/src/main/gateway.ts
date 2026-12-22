@@ -1,12 +1,17 @@
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import crypto from "node:crypto";
-import readline from "node:readline";
 import type { Readable, Writable } from "node:stream";
-import type { ConnectionProfile } from "../shared/types";
+import type {
+  ConnectionProfile,
+  DesktopGatewayState,
+  DesktopGatewayStatus,
+} from "../shared/types";
 
 export const GATEWAY_READY_TIMEOUT_MS = 20_000;
 export const GATEWAY_STOP_TIMEOUT_MS = 2_000;
 const STDERR_TAIL_MAX_BYTES = 4096;
+const LOG_BUFFER_MAX_BYTES = 64 * 1024;
+const DEFAULT_HEALTH_TIMEOUT_MS = 3_000;
 
 export const STRIPPED_GATEWAY_ENV_VARS = [
   "PRAXIS_REMOTE",
@@ -24,6 +29,17 @@ export interface GatewayReadyPayload {
   url: string;
   pair_code?: string | null;
   port?: number;
+}
+
+export interface GatewayUnexpectedExitInfo {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  stderr: string;
+}
+
+export interface GatewayStartOptions {
+  timeoutMs?: number;
+  onUnexpectedExit?: (info: GatewayUnexpectedExitInfo) => void;
 }
 
 export class GatewayStartError extends Error {
@@ -73,16 +89,78 @@ export function buildGatewayEnv(
   return env;
 }
 
+function appendRingBuffer(
+  current: Buffer,
+  addition: Buffer,
+  maxBytes: number,
+): Buffer {
+  const combined = Buffer.concat([current, addition]);
+  return combined.length > maxBytes
+    ? combined.subarray(combined.length - maxBytes)
+    : combined;
+}
+
 export class ManagedGateway {
   private child: ChildProcessByStdio<Writable, Readable, Readable> | null = null;
   private stopPromise: Promise<void> | null = null;
-  private stderrTail = Buffer.alloc(0);
+  private stopping = false;
+  private stderrTail: Buffer = Buffer.alloc(0);
+  private logBuffer: Buffer = Buffer.alloc(0);
+  private _pid: number | undefined;
+  private _lastUrl: string | null = null;
+  private state: DesktopGatewayState = "stopped";
+  private exitCode: number | null | undefined;
+  private signal: NodeJS.Signals | null | undefined;
+  private statusMessage: string | undefined;
+  private updatedAt = Date.now();
+
+  get pid(): number | undefined {
+    return this._pid;
+  }
+
+  get lastUrl(): string | null {
+    return this._lastUrl;
+  }
+
+  isRunning(): boolean {
+    return Boolean(
+      this.child &&
+        !this.stopping &&
+        this.child.exitCode === null &&
+        this.child.signalCode === null &&
+        this.state === "running",
+    );
+  }
+
+  getStatus(profileId: string): DesktopGatewayStatus {
+    return {
+      state: this.state,
+      profileId,
+      pid: this._pid,
+      exitCode: this.exitCode,
+      signal: this.signal,
+      message: this.statusMessage,
+      updatedAt: this.updatedAt,
+    };
+  }
+
+  getLogs(): string {
+    return this.logBuffer.toString("utf8").trim();
+  }
+
+  getStderrTail(): string {
+    return this.stderrTail.toString("utf8").trim();
+  }
 
   async start(
     profile: ConnectionProfile,
     binaryPath: string,
-    timeoutMs = GATEWAY_READY_TIMEOUT_MS,
+    options?: number | GatewayStartOptions,
   ): Promise<GatewayReadyPayload> {
+    const resolvedOpts: GatewayStartOptions =
+      typeof options === "number" ? { timeoutMs: options } : (options ?? {});
+    const timeoutMs = resolvedOpts.timeoutMs ?? GATEWAY_READY_TIMEOUT_MS;
+
     if (this.child || this.stopPromise) {
       await this.stop();
     }
@@ -90,7 +168,15 @@ export class ManagedGateway {
     const args = buildGatewayArgs(profile);
     const env = buildGatewayEnv();
 
+    this.stopping = false;
     this.stderrTail = Buffer.alloc(0);
+    this.logBuffer = Buffer.alloc(0);
+    this._lastUrl = null;
+    this.exitCode = undefined;
+    this.signal = undefined;
+    this.statusMessage = undefined;
+    this.state = "starting";
+    this.updatedAt = Date.now();
 
     const child = spawn(binaryPath, args, {
       env,
@@ -98,33 +184,51 @@ export class ManagedGateway {
       stdio: ["pipe", "pipe", "pipe"],
     });
     this.child = child;
+    this._pid = child.pid;
+
+    const appendLog = (stream: "stdout" | "stderr", chunk: Buffer) => {
+      const text = chunk.toString("utf8");
+      const prefix = `[${new Date().toISOString()}] [${stream}] `;
+      const formatted = text.endsWith("\n")
+        ? `${prefix}${text}`
+        : `${prefix}${text}\n`;
+      this.logBuffer = appendRingBuffer(
+        this.logBuffer,
+        Buffer.from(formatted, "utf8"),
+        LOG_BUFFER_MAX_BYTES,
+      );
+    };
 
     child.stderr.on("data", (chunk: Buffer) => {
-      const combined = Buffer.concat([this.stderrTail, chunk]);
-      this.stderrTail =
-        combined.length > STDERR_TAIL_MAX_BYTES
-          ? combined.subarray(combined.length - STDERR_TAIL_MAX_BYTES)
-          : combined;
+      this.stderrTail = appendRingBuffer(
+        this.stderrTail,
+        chunk,
+        STDERR_TAIL_MAX_BYTES,
+      );
+      appendLog("stderr", chunk);
     });
 
     return await new Promise<GatewayReadyPayload>((resolve, reject) => {
       let settled = false;
-      const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+      let stdoutRemainder = "";
 
       const finish = (fn: () => void) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        rl.close();
-        child.removeListener("error", onError);
-        child.removeListener("exit", onExit);
+        child.removeListener("error", onStartError);
         fn();
       };
 
-      const onError = (err: Error) => {
+      const onStartError = (err: Error) => {
         const stderr = this.getStderrTail();
         if (this.child === child) {
           this.child = null;
+          this._pid = undefined;
+          this._lastUrl = null;
+          this.state = "crashed";
+          this.statusMessage = err.message;
+          this.updatedAt = Date.now();
         }
         finish(() =>
           reject(
@@ -138,17 +242,40 @@ export class ManagedGateway {
 
       const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
         const stderr = this.getStderrTail();
-        if (this.child === child) {
+        const isCurrent = this.child === child;
+        if (isCurrent) {
           this.child = null;
+          this._pid = undefined;
+          this._lastUrl = null;
         }
-        finish(() =>
-          reject(
-            new GatewayStartError(
-              `praxis 网关提前退出 (code=${code ?? "null"}, signal=${signal ?? "null"})`,
-              stderr,
+
+        if (!settled) {
+          if (isCurrent) {
+            this.state = this.stopping ? "stopped" : "crashed";
+            this.exitCode = code;
+            this.signal = signal;
+            this.statusMessage = `praxis 网关提前退出 (code=${code ?? "null"}, signal=${signal ?? "null"})`;
+            this.updatedAt = Date.now();
+          }
+          finish(() =>
+            reject(
+              new GatewayStartError(
+                `praxis 网关提前退出 (code=${code ?? "null"}, signal=${signal ?? "null"})`,
+                stderr,
+              ),
             ),
-          ),
-        );
+          );
+          return;
+        }
+
+        if (isCurrent && !this.stopping) {
+          this.state = "crashed";
+          this.exitCode = code;
+          this.signal = signal;
+          this.statusMessage = `praxis 网关意外退出 (code=${code ?? "null"}, signal=${signal ?? "null"})`;
+          this.updatedAt = Date.now();
+          resolvedOpts.onUnexpectedExit?.({ code, signal, stderr });
+        }
       };
 
       const timer = setTimeout(() => {
@@ -164,32 +291,56 @@ export class ManagedGateway {
         );
       }, timeoutMs);
 
-      child.once("error", onError);
+      child.once("error", onStartError);
       child.once("exit", onExit);
 
-      rl.on("line", (line) => {
-        const trimmed = line.trim();
-        if (!trimmed) return;
-        try {
-          const parsed = JSON.parse(trimmed) as Partial<GatewayReadyPayload>;
-          if (typeof parsed.url === "string" && parsed.url.length > 0) {
-            finish(() =>
-              resolve({
-                url: parsed.url as string,
-                pair_code: parsed.pair_code ?? null,
-                port: parsed.port,
-              }),
-            );
+      child.stdout.on("data", (chunk: Buffer) => {
+        appendLog("stdout", chunk);
+        if (settled) return;
+
+        stdoutRemainder += chunk.toString("utf8");
+        const lines = stdoutRemainder.split(/\r?\n/);
+        stdoutRemainder = lines.pop() ?? "";
+
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          try {
+            const parsed = JSON.parse(trimmed) as Partial<GatewayReadyPayload>;
+            if (typeof parsed.url === "string" && parsed.url.length > 0) {
+              this._lastUrl = parsed.url;
+              this.state = "running";
+              this.updatedAt = Date.now();
+              finish(() =>
+                resolve({
+                  url: parsed.url as string,
+                  pair_code: parsed.pair_code ?? null,
+                  port: parsed.port,
+                }),
+              );
+              return;
+            }
+          } catch {
+            // Ignore non-JSON log lines on stdout while waiting for ready JSON.
           }
-        } catch {
-          // Ignore non-JSON log lines on stdout while waiting for ready JSON.
         }
       });
     });
   }
 
-  getStderrTail(): string {
-    return this.stderrTail.toString("utf8").trim();
+  async checkHealth(timeoutMs = DEFAULT_HEALTH_TIMEOUT_MS): Promise<boolean> {
+    if (!this.isRunning() || !this._lastUrl) {
+      return false;
+    }
+    try {
+      const origin = new URL(this._lastUrl).origin;
+      const response = await fetch(`${origin}/api/auth/status`, {
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      return response.status >= 200 && response.status < 500;
+    } catch {
+      return false;
+    }
   }
 
   stop(): Promise<void> {
@@ -197,13 +348,16 @@ export class ManagedGateway {
       return this.stopPromise;
     }
 
+    this.stopping = true;
     const child = this.child;
-    if (!child) {
-      return Promise.resolve();
-    }
     this.child = null;
+    this._pid = undefined;
+    this._lastUrl = null;
+    this.state = "stopped";
+    this.statusMessage = undefined;
+    this.updatedAt = Date.now();
 
-    if (child.exitCode !== null || child.signalCode !== null) {
+    if (!child || child.exitCode !== null || child.signalCode !== null) {
       return Promise.resolve();
     }
 

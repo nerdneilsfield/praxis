@@ -1,15 +1,19 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { useQueryClient } from "@tanstack/react-query";
 import { useShallow } from "zustand/react/shallow";
 import {
   AlertTriangle,
   ArrowUpRight,
   BellDot,
+  Check,
+  CheckCheck,
   CheckCircle2,
   Inbox,
   ShieldAlert,
   XCircle,
 } from "lucide-react";
+import { rpc } from "../rpc/client";
 import type { SessionSummary } from "../rpc/types.generated";
 import { useAppStore, type PendingDecisionItem } from "../stores/app";
 import { workspaceDotColor } from "./TabBar";
@@ -77,6 +81,7 @@ interface UnreadDoneItem {
   title: string;
   workspace: string;
   unreadCount: number;
+  lastSeq: number;
   isOpenTab: boolean;
   isBackground: boolean;
   isAcp: boolean;
@@ -102,7 +107,11 @@ export const AttentionPopover: React.FC<AttentionPopoverProps> = ({
     }),
   );
 
+  const queryClient = useQueryClient();
   const [open, setOpen] = useState(false);
+  const [markingAllRead, setMarkingAllRead] = useState(false);
+  const inFlightCountRef = useRef(0);
+  const [dismissedSeqBySession, setDismissedSeqBySession] = useState<Record<string, number>>({});
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const [pos, setPos] = useState<React.CSSProperties | null>(null);
@@ -193,6 +202,8 @@ export const AttentionPopover: React.FC<AttentionPopoverProps> = ({
       if (s.archived_at) continue;
       if (s.session_id === activeSessionId) continue;
       if (s.state === "running") continue;
+      const dismissedSeq = dismissedSeqBySession[s.session_id];
+      if (dismissedSeq !== undefined && s.last_seq <= dismissedSeq) continue;
       const explicitlyUnread = hasUnreadDoneEntry(unreadDone, s.session_id);
       if (!explicitlyUnread && s.unread_count <= 0) continue;
       if (groupedDecisions.has(s.session_id) || seenErrorOrBlocked.has(s.session_id)) continue;
@@ -201,6 +212,7 @@ export const AttentionPopover: React.FC<AttentionPopoverProps> = ({
         title: s.title || s.name || `会话 ${s.session_id.slice(0, 8)}`,
         workspace: s.workspace,
         unreadCount: Math.max(1, s.unread_count),
+        lastSeq: s.last_seq,
         isOpenTab: openTabSet.has(s.session_id),
         isBackground: Boolean(s.parent) || !openTabSet.has(s.session_id),
         isAcp: s.backend === "acp",
@@ -218,7 +230,87 @@ export const AttentionPopover: React.FC<AttentionPopoverProps> = ({
       unreadDoneItems: unreadList,
       totalCount: total,
     };
-  }, [decisions, sessions, liveBlockedReasons, openTabSet, unreadDone, activeSessionId, sessionMap]);
+  }, [
+    decisions,
+    sessions,
+    liveBlockedReasons,
+    openTabSet,
+    unreadDone,
+    activeSessionId,
+    sessionMap,
+    dismissedSeqBySession,
+  ]);
+
+  const markUnreadSessionsRead = useCallback(
+    async (items: UnreadDoneItem[]) => {
+      if (items.length === 0) return;
+      inFlightCountRef.current += 1;
+      setMarkingAllRead(true);
+      setDismissedSeqBySession((prev) => {
+        const next = { ...prev };
+        for (const item of items) {
+          next[item.sessionId] = Math.max(next[item.sessionId] ?? 0, item.lastSeq);
+        }
+        return next;
+      });
+      try {
+        const results = await Promise.allSettled(
+          items.map((item) =>
+            rpc.call("session/markRead", {
+              session_id: item.sessionId,
+              through_seq: item.lastSeq > 0 ? item.lastSeq : Number.MAX_SAFE_INTEGER,
+            }),
+          ),
+        );
+        const fulfilledIds = new Set<string>();
+        const rejectedItems: UnreadDoneItem[] = [];
+        results.forEach((res, idx) => {
+          const item = items[idx];
+          if (res.status === "fulfilled") {
+            fulfilledIds.add(item.sessionId);
+          } else {
+            rejectedItems.push(item);
+          }
+        });
+        if (fulfilledIds.size > 0) {
+          const store = useAppStore.getState();
+          for (const n of store.appNotifications) {
+            if (!n.read && n.kind === "done" && n.sessionId && fulfilledIds.has(n.sessionId)) {
+              store.markNotificationRead(n.id);
+            }
+          }
+        }
+        if (rejectedItems.length > 0) {
+          setDismissedSeqBySession((prev) => {
+            const next = { ...prev };
+            for (const item of rejectedItems) {
+              if (next[item.sessionId] === item.lastSeq) {
+                delete next[item.sessionId];
+              }
+            }
+            return next;
+          });
+          useAppStore
+            .getState()
+            .pushToast(
+              "error",
+              rejectedItems.length === 1
+                ? `标记「${rejectedItems[0].title}」已读失败，请重试`
+                : `${rejectedItems.length} 个会话标记已读失败，已回滚状态`,
+            );
+        }
+        if (fulfilledIds.size > 0) {
+          await queryClient.invalidateQueries({ queryKey: ["sessions"] });
+        }
+      } finally {
+        inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
+        if (inFlightCountRef.current === 0) {
+          setMarkingAllRead(false);
+        }
+      }
+    },
+    [queryClient],
+  );
 
   useLayoutEffect(() => {
     if (!open) {
@@ -297,7 +389,7 @@ export const AttentionPopover: React.FC<AttentionPopoverProps> = ({
         ref={triggerRef}
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="relative inline-flex min-h-8 items-center gap-1.5 rounded-md border px-2 text-xs hover:bg-[var(--bg-hover)] sm:h-7 sm:min-h-0"
+        className="relative inline-flex h-7 items-center gap-1.5 rounded-md border px-2 text-xs hover:bg-[var(--bg-hover)] sm:h-6"
         style={{
           borderColor: open
             ? "var(--accent-border)"
@@ -385,9 +477,28 @@ export const AttentionPopover: React.FC<AttentionPopoverProps> = ({
                   </span>
                 )}
               </div>
-              <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                跨工作区聚合
-              </span>
+              <div className="flex items-center gap-2">
+                {unreadDoneItems.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={markingAllRead}
+                    onClick={() => void markUnreadSessionsRead(unreadDoneItems)}
+                    className="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                    style={{
+                      borderColor: "var(--border-default)",
+                      background: "var(--bg-elevated)",
+                      color: "var(--ok)",
+                    }}
+                    title="将全部刚完成未读会话标为已读"
+                  >
+                    <CheckCheck size={12} />
+                    <span>一键已读</span>
+                  </button>
+                )}
+                <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                  跨工作区聚合
+                </span>
+              </div>
             </div>
 
             <div className="min-h-0 flex-1 overflow-y-auto p-2 text-xs">
@@ -560,16 +671,35 @@ export const AttentionPopover: React.FC<AttentionPopoverProps> = ({
                         className="mb-1 flex items-center justify-between px-1 text-[10px] font-semibold uppercase tracking-wider"
                         style={{ color: "var(--ok)" }}
                       >
-                        <span>刚完成未读</span>
-                        <span className="mono tabular">{unreadDoneItems.length}</span>
+                        <div className="flex items-center gap-1.5">
+                          <span>刚完成未读</span>
+                          <span className="mono tabular">{unreadDoneItems.length}</span>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={markingAllRead}
+                          onClick={() => void markUnreadSessionsRead(unreadDoneItems)}
+                          className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium normal-case tracking-normal transition-colors hover:bg-[var(--ok-soft)] disabled:opacity-50"
+                          style={{ color: "var(--ok)" }}
+                        >
+                          <CheckCheck size={11} />
+                          <span>全部完成</span>
+                        </button>
                       </div>
                       <div className="space-y-1">
                         {unreadDoneItems.map((item) => (
-                          <button
+                          <div
                             key={item.sessionId}
-                            type="button"
+                            role="button"
+                            tabIndex={0}
                             onClick={() => jump(item.sessionId, false)}
-                            className="group flex w-full flex-col gap-1 rounded-lg border p-2 text-left transition-colors hover:bg-[var(--bg-hover)]"
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                jump(item.sessionId, false);
+                              }
+                            }}
+                            className="group flex w-full cursor-pointer flex-col gap-1 rounded-lg border p-2 text-left transition-colors hover:bg-[var(--bg-hover)]"
                             style={{
                               borderColor: "var(--border-subtle)",
                               background: "var(--bg-elevated)",
@@ -589,6 +719,20 @@ export const AttentionPopover: React.FC<AttentionPopoverProps> = ({
                                 >
                                   {item.unreadCount} 条未读
                                 </span>
+                                <button
+                                  type="button"
+                                  disabled={markingAllRead}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void markUnreadSessionsRead([item]);
+                                  }}
+                                  className="inline-flex h-5 w-5 items-center justify-center rounded transition-colors hover:bg-[var(--ok-soft)] disabled:opacity-40"
+                                  style={{ color: "var(--ok)" }}
+                                  title="标为已读"
+                                  aria-label={`将 ${item.title} 标为已读`}
+                                >
+                                  <Check size={12} />
+                                </button>
                                 <ArrowUpRight
                                   size={12}
                                   className="opacity-50 group-hover:opacity-100"
@@ -618,7 +762,7 @@ export const AttentionPopover: React.FC<AttentionPopoverProps> = ({
                                 </span>
                               )}
                             </div>
-                          </button>
+                          </div>
                         ))}
                       </div>
                     </section>

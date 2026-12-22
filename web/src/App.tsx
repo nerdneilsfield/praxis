@@ -25,7 +25,6 @@ import {
   MessageSquare,
   MessageSquareShare,
   MessageSquareText,
-  Monitor,
   PanelLeft,
   PanelRight,
   PanelRightClose,
@@ -72,6 +71,13 @@ import {
 } from "./components/HeaderTools";
 import { NotificationCenter } from "./components/NotificationCenter";
 import {
+  DesktopDiagnosticsModal,
+  DesktopGatewayBanner,
+  DesktopHostCapsule,
+  DesktopSettingsModal,
+} from "./components/DesktopOverlays";
+import type { DesktopBusySessionSummary, DesktopGatewayStatus } from "./types/desktop";
+import {
   PinnedAppsModal,
   ResponsiveViewportBar,
   viewportContainerStyle,
@@ -79,7 +85,7 @@ import {
 } from "./components/PinnedAppsModal";
 import { ResizeHandle } from "./components/ResizeHandle";
 import { SplitPaneWorkspace } from "./components/SplitPaneWorkspace";
-import { SubagentTrack } from "./components/SubagentTrack";
+import { SubagentTrack, SubagentTrackPill } from "./components/SubagentTrack";
 import { TabBar, computeVisibleTabs } from "./components/TabBar";
 import { Sidebar } from "./features/sessions/Sidebar";
 import { Timeline } from "./features/chat/Timeline";
@@ -337,6 +343,24 @@ const SplitSecondarySessionPane: React.FC<{
                 payload: notif.payload,
               });
               if (
+                notif.kind === "inbox_queued" ||
+                notif.kind === "inbox_steered" ||
+                notif.kind === "inbox_redirected" ||
+                notif.kind === "inbox_dismissed" ||
+                notif.kind === "inbox_order" ||
+                notif.kind === "inbox_pause" ||
+                notif.kind === "user_message"
+              ) {
+                void rpc
+                  .call("session/pending", { session_id: sessionId })
+                  .then((res) => {
+                    if (!cancelled) {
+                      useAppStore.getState().setPendingQueue(sessionId, res.pending, res.paused);
+                    }
+                  })
+                  .catch(() => {});
+              }
+              if (
                 notif.kind === "turn_finished" ||
                 notif.kind === "turn_failed" ||
                 notif.kind === "turn_cancelled" ||
@@ -398,7 +422,11 @@ const SplitSecondarySessionPane: React.FC<{
   const isSecAcp = summary?.backend === "acp";
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+    <div
+      data-drop-pane="secondary"
+      data-drop-session-id={sessionId}
+      className="flex min-h-0 flex-1 flex-col overflow-hidden"
+    >
       <Timeline
         key={`split-${sessionId}`}
         sessionId={sessionId}
@@ -765,6 +793,8 @@ export const App: React.FC = () => {
   const appNotifications = useAppStore((s) => s.appNotifications);
   const [promptAppsOpen, setPromptAppsOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const shortcutsOpenRef = useRef(shortcutsOpen);
+  shortcutsOpenRef.current = shortcutsOpen;
   const [arenaOpen, setArenaOpen] = useState(false);
   const [pinnedAppsOpen, setPinnedAppsOpen] = useState(false);
   const [advisorState, setAdvisorState] = useState<{
@@ -773,13 +803,18 @@ export const App: React.FC = () => {
     prompt?: string;
   }>({ open: false });
   const [advisorMounted, setAdvisorMounted] = useState(false);
-  const [handoffOpen, setHandoffOpen] = useState(false);
+  const [handoffState, setHandoffState] = useState<{
+    open: boolean;
+    sessionId?: string;
+    workspace?: string;
+  }>({ open: false });
   const [distillState, setDistillState] = useState<{ open: boolean; goal?: string }>({ open: false });
   const [sendImState, setSendImState] = useState<{ open: boolean; title?: string; text: string }>({
     open: false,
     text: "",
   });
   const [splitMenuOpen, setSplitMenuOpen] = useState(false);
+  const [subagentTrackOpen, setSubagentTrackOpen] = useState(false);
   const splitMenuRef = useRef<HTMLDivElement | null>(null);
   const [orchestrateOpen, setOrchestrateOpen] = useState(false);
   const orchestrateBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -795,6 +830,13 @@ export const App: React.FC = () => {
   const [portPreviewViewport, setPortPreviewViewport] = useState<ViewportPresetId>("desktop");
   const [portPreviewNonce, setPortPreviewNonce] = useState(1);
   const [digestTriggerSeq, setDigestTriggerSeq] = useState(0);
+  const [digestTarget, setDigestTarget] = useState<{ sessionId: string; workspace: string } | null>(
+    null,
+  );
+  const memoryPanelTargetRef = useRef<{ sessionId: string | null; workspace: string }>({
+    sessionId: null,
+    workspace: "",
+  });
   const [chatFileDragging, setChatFileDragging] = useState(false);
   const chatDragDepthRef = useRef(0);
 
@@ -870,6 +912,10 @@ export const App: React.FC = () => {
     new Map(),
   );
   const desktopBridge = typeof window !== "undefined" ? window.praxisDesktop : undefined;
+  const [gatewayStatus, setGatewayStatus] = useState<DesktopGatewayStatus | null>(null);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const [desktopSettingsOpen, setDesktopSettingsOpen] = useState(false);
+  const [restartingGateway, setRestartingGateway] = useState(false);
 
   const checkAuth = useCallback(async () => {
     setAuthLoading(true);
@@ -984,6 +1030,21 @@ export const App: React.FC = () => {
             el.closest(".cm-editor")),
       );
     const onKeyDown = (e: KeyboardEvent) => {
+      if (shortcutsOpenRef.current) {
+        if (
+          e.key === "?" &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          !e.altKey &&
+          !isEditableTarget(document.activeElement as HTMLElement | null)
+        ) {
+          e.preventDefault();
+          setShortcutsOpen(false);
+        } else if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "k") {
+          e.preventDefault();
+        }
+        return;
+      }
       if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setActiveModal("palette");
@@ -1103,6 +1164,21 @@ export const App: React.FC = () => {
   const activeSummary = activeSessionId ? sessionsById.get(activeSessionId) : undefined;
   const activeWorkspace =
     activeSummary?.workspace || selectedWorkspace || auth?.default_workspace || "";
+  const memorySessionId = digestTarget?.sessionId ?? activeSessionId;
+  const memoryWorkspace = digestTarget?.workspace ?? activeWorkspace;
+  memoryPanelTargetRef.current = {
+    sessionId: memorySessionId,
+    workspace: memoryWorkspace,
+  };
+  useEffect(() => {
+    if (!rightDrawerOpen || rightDrawerTab !== "memory") {
+      setDigestTarget(null);
+    }
+  }, [rightDrawerOpen, rightDrawerTab]);
+  useEffect(() => {
+    setDigestTarget(null);
+    setSubagentTrackOpen(false);
+  }, [activeSessionId]);
   const [filesTargetWorkspace, setFilesTargetWorkspace] = useState<string | null>(null);
   useEffect(() => {
     if (viewMode !== "files") {
@@ -1311,6 +1387,54 @@ export const App: React.FC = () => {
     [activeSessionId, liveMeta],
   );
   const decisionCount = Object.keys(decisions).length;
+  const liveBusyIds = useAppStore(
+    useShallow((s) => {
+      const ids: string[] = [];
+      for (const [sid, ls] of Object.entries(s.sessions)) {
+        if (ls.busy) ids.push(sid);
+      }
+      return ids;
+    }),
+  );
+
+  const desktopBusyState = useMemo(() => {
+    const busySet = new Set(liveBusyIds);
+    const waitingSet = new Set<string>();
+    for (const d of Object.values(decisions)) {
+      if (d.session_id) waitingSet.add(d.session_id);
+    }
+    for (const s of sessionsData?.sessions ?? []) {
+      if (s.state === "running") busySet.add(s.session_id);
+      if (s.waiting) waitingSet.add(s.session_id);
+    }
+
+    const activeSessions: DesktopBusySessionSummary[] = [];
+    const seen = new Set<string>();
+    const pushSession = (sid: string) => {
+      if (seen.has(sid)) return;
+      seen.add(sid);
+      const summary = sessionsById.get(sid);
+      const title =
+        summary?.title ||
+        (summary?.workspace ? shortDir(summary.workspace) : "") ||
+        sid.slice(0, 8);
+      activeSessions.push({
+        id: sid,
+        title,
+        busy: busySet.has(sid),
+        waitingDecision: waitingSet.has(sid),
+      });
+    };
+
+    for (const sid of waitingSet) pushSession(sid);
+    for (const sid of busySet) pushSession(sid);
+
+    return {
+      busyCount: busySet.size,
+      decisionCount,
+      activeSessions: activeSessions.slice(0, 6),
+    };
+  }, [liveBusyIds, decisions, sessionsData?.sessions, sessionsById, decisionCount]);
 
   useEffect(() => {
     if (!desktopBridge) return;
@@ -1324,15 +1448,37 @@ export const App: React.FC = () => {
   }, [desktopBridge]);
 
   useEffect(() => {
-    desktopBridge?.setBadgeCount(decisionCount);
-  }, [desktopBridge, decisionCount]);
+    if (!desktopBridge) return;
+    desktopBridge.setBadgeCount(desktopBusyState.decisionCount);
+    desktopBridge.setBusyState(desktopBusyState);
+  }, [desktopBridge, desktopBusyState]);
 
   useEffect(() => {
     if (!desktopBridge) return;
     return () => {
       desktopBridge.setBadgeCount(0);
+      desktopBridge.setBusyState({ busyCount: 0, decisionCount: 0, activeSessions: [] });
     };
   }, [desktopBridge]);
+
+  const handleRestartGateway = useCallback(async () => {
+    if (!desktopBridge || restartingGateway) return;
+    setRestartingGateway(true);
+    try {
+      const res = await desktopBridge.restartGateway();
+      if (!res.ok) {
+        useAppStore.getState().pushToast("error", res.error || "重启网关失败");
+      } else {
+        useAppStore.getState().pushToast("info", "已请求重启网关");
+      }
+    } catch (err) {
+      useAppStore
+        .getState()
+        .pushToast("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setRestartingGateway(false);
+    }
+  }, [desktopBridge, restartingGateway]);
 
   const authRef = useRef(auth);
   authRef.current = auth;
@@ -1346,6 +1492,17 @@ export const App: React.FC = () => {
     return desktopBridge.onAction((action) => {
       const st = useAppStore.getState();
       const authenticated = Boolean(authRef.current?.authenticated);
+      if (action.type === "gateway-status") {
+        setGatewayStatus(action.status);
+        if (action.status.state === "running") {
+          void checkAuth();
+          if (authenticated) {
+            rpc.start();
+            void queryClient.invalidateQueries();
+          }
+        }
+        return;
+      }
       if (action.type === "close-tab") {
         if (!authenticated) {
           void desktopBridge.closeWindow();
@@ -1395,6 +1552,7 @@ export const App: React.FC = () => {
           });
       } else if (action.type === "switch-tab") {
         if (!authenticated) return;
+        if (action.index < 1) return;
         const idx = action.index - 1;
         if (idx < 0) return;
         const { visible } = computeVisibleTabs({
@@ -1419,9 +1577,36 @@ export const App: React.FC = () => {
         if (!authenticated) return;
         st.selectSession(action.sessionId);
         st.setViewMode("chat");
+      } else if (action.type === "open-workspace") {
+        if (!authenticated || !action.workspace) return;
+        st.setSelectedWorkspace(action.workspace);
+        st.setViewMode("chat");
+        const activeSummary = st.activeSessionId
+          ? sessionsByIdRef.current.get(st.activeSessionId)
+          : undefined;
+        const activeInTarget =
+          activeSummary?.workspace === action.workspace ||
+          activeSummary?.project === action.workspace;
+        if (!activeInTarget) {
+          const matchingOpenTab = st.openTabs.find((sid) => {
+            const s = sessionsByIdRef.current.get(sid);
+            return s?.workspace === action.workspace || s?.project === action.workspace;
+          });
+          if (matchingOpenTab) {
+            st.selectSession(matchingOpenTab);
+          }
+        }
+        void queryClient.invalidateQueries({ queryKey: ["workspaces"] });
+        void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+        st.pushToast("info", `已切换工作区: ${shortDir(action.workspace)}`);
       }
     });
-  }, [desktopBridge, queryClient]);
+  }, [desktopBridge, queryClient, checkAuth]);
+
+  useEffect(() => {
+    if (!desktopBridge || !auth?.authenticated) return;
+    desktopBridge.markReady();
+  }, [desktopBridge, auth?.authenticated]);
 
   const cancelBtwFor = useCallback(async (sessionId: string, clearTopic = false) => {
     const entry = btwSubsRef.current.get(sessionId);
@@ -1637,13 +1822,23 @@ export const App: React.FC = () => {
         prompt: detail?.prompt,
       });
     };
-    const onOpenHandoff = () => {
+    const onOpenHandoff = (e: Event) => {
+      const detail = (
+        e as CustomEvent<{ sessionId?: string; workspace?: string } | undefined>
+      ).detail;
       const st = useAppStore.getState();
-      if (!st.activeSessionId) {
+      const targetSid = detail?.sessionId || st.activeSessionId;
+      if (!targetSid) {
         st.pushToast("warn", "请先选择一个会话再发起交接");
         return;
       }
-      setHandoffOpen(true);
+      const targetWs =
+        detail?.workspace ||
+        sessionsByIdRef.current.get(targetSid)?.workspace ||
+        st.selectedWorkspace ||
+        authRef.current?.default_workspace ||
+        "";
+      setHandoffState({ open: true, sessionId: targetSid, workspace: targetWs });
     };
     const onOpenDistill = (e: Event) => {
       const detail = (e as CustomEvent<{ goal?: string }>).detail;
@@ -1722,17 +1917,41 @@ export const App: React.FC = () => {
       setPortPreview({ url: detail.url, label: detail.label });
       setPortPreviewNonce((n) => n + 1);
     };
-    const onTriggerDigest = () => {
+    const onTriggerDigest = (e: Event) => {
+      const detail = (
+        e as CustomEvent<{ sessionId?: string; workspace?: string } | undefined>
+      ).detail;
       const st = useAppStore.getState();
+      const targetSid = detail?.sessionId || st.activeSessionId;
       st.openRightTab("memory");
-      if (!st.activeSessionId) {
+      if (!targetSid) {
         st.pushToast("warn", "请先选择一个会话再提取记忆");
         return;
       }
+      const targetWs =
+        detail?.workspace ||
+        sessionsByIdRef.current.get(targetSid)?.workspace ||
+        st.selectedWorkspace ||
+        authRef.current?.default_workspace ||
+        "";
       const win = window as Window & { __praxisMemoryPanelMounted?: boolean };
-      if (!win.__praxisMemoryPanelMounted) {
-        setDigestTriggerSeq((n) => n + 1);
+      const cur = memoryPanelTargetRef.current;
+      if (
+        win.__praxisMemoryPanelMounted &&
+        cur.sessionId === targetSid &&
+        cur.workspace === targetWs
+      ) {
+        return;
       }
+      if (win.__praxisMemoryPanelMounted) {
+        e.stopImmediatePropagation();
+      }
+      setDigestTarget(
+        detail?.sessionId || detail?.workspace
+          ? { sessionId: targetSid, workspace: targetWs }
+          : null,
+      );
+      setDigestTriggerSeq((n) => n + 1);
     };
 
     window.addEventListener("praxis:open-prompts", onOpenPrompts);
@@ -1746,7 +1965,7 @@ export const App: React.FC = () => {
     window.addEventListener("praxis:open-turn-diff", onOpenTurnDiff);
     window.addEventListener("praxis:toggle-split", onToggleSplit);
     window.addEventListener("praxis:open-port-preview", onOpenPortPreview);
-    window.addEventListener("praxis:trigger-memory-digest", onTriggerDigest);
+    window.addEventListener("praxis:trigger-memory-digest", onTriggerDigest, true);
     return () => {
       window.removeEventListener("praxis:open-prompts", onOpenPrompts);
       window.removeEventListener("praxis:open-arena", onOpenArena);
@@ -1759,7 +1978,7 @@ export const App: React.FC = () => {
       window.removeEventListener("praxis:open-turn-diff", onOpenTurnDiff);
       window.removeEventListener("praxis:toggle-split", onToggleSplit);
       window.removeEventListener("praxis:open-port-preview", onOpenPortPreview);
-      window.removeEventListener("praxis:trigger-memory-digest", onTriggerDigest);
+      window.removeEventListener("praxis:trigger-memory-digest", onTriggerDigest, true);
     };
   }, []);
 
@@ -1831,8 +2050,14 @@ export const App: React.FC = () => {
   );
 
   const handleLogout = useCallback(async () => {
-    await logout();
-    setAuth((prev) => (prev ? { ...prev, authenticated: false } : prev));
+    try {
+      await logout();
+      setAuth((prev) => (prev ? { ...prev, authenticated: false } : prev));
+    } catch (err) {
+      useAppStore
+        .getState()
+        .pushToast("error", `退出登录失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }, []);
 
   const { data: promptSkillsData } = useQuery({
@@ -1893,10 +2118,14 @@ export const App: React.FC = () => {
           }
           void queryClient.invalidateQueries({ queryKey: ["session-show", sid] });
         } catch (err) {
-          st.pushToast(
-            "warn",
-            `切换会话参数失败: ${err instanceof Error ? err.message : String(err)}`,
-          );
+          void queryClient.invalidateQueries({ queryKey: ["session-show", sid] });
+          const msg = err instanceof Error ? err.message : String(err);
+          if (opts?.autoSend) {
+            st.pushToast("error", `切换会话参数失败，已中止自动发送: ${msg}`);
+            st.setDraftText(sid, promptText);
+            return;
+          }
+          st.pushToast("warn", `切换会话参数失败: ${msg}`);
         }
       }
 
@@ -1964,11 +2193,65 @@ export const App: React.FC = () => {
 
   if (!auth?.authenticated) {
     return (
-      <LoginView
-        version={auth?.version}
-        remote={auth?.remote}
-        onAuthenticated={() => void checkAuth()}
-      />
+      <div
+        className={`flex h-full min-h-0 w-full flex-col overflow-hidden ${
+          desktopBridge?.titleBarOverlay ? "border" : ""
+        }`}
+        style={{
+          borderColor: desktopBridge?.titleBarOverlay ? "var(--border-subtle)" : undefined,
+        }}
+      >
+        {desktopBridge && (desktopBridge.titleBarInset || desktopBridge.titleBarOverlay) && (
+          <div
+            className={`glass-surface flex h-9 min-h-9 shrink-0 items-center justify-between border-b text-xs ${
+              desktopBridge.titleBarInset
+                ? "desktop-drag-region pl-[76px] pr-2.5"
+                : "desktop-drag-region pl-2.5 pr-[144px]"
+            }`}
+            style={{
+              borderColor: "var(--border-subtle)",
+              color: "var(--text-secondary)",
+            }}
+          >
+            <span className="truncate font-medium">
+              Praxis · {desktopBridge.profileName}
+            </span>
+            {desktopBridge.profileKind !== "local" && (
+              <button
+                type="button"
+                onClick={() => void desktopBridge.openHub()}
+                className="rounded px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                连接中心
+              </button>
+            )}
+          </div>
+        )}
+        {desktopBridge && gatewayStatus && (
+          <DesktopGatewayBanner
+            status={gatewayStatus}
+            restarting={restartingGateway}
+            onViewLogs={() => setDiagnosticsOpen(true)}
+            onRestart={() => void handleRestartGateway()}
+            onOpenHub={() => void desktopBridge.openHub()}
+          />
+        )}
+        <div className="min-h-0 flex-1">
+          <LoginView
+            version={auth?.version}
+            remote={auth?.remote}
+            onAuthenticated={() => void checkAuth()}
+          />
+        </div>
+        {desktopBridge && (
+          <DesktopDiagnosticsModal
+            open={diagnosticsOpen}
+            desktopBridge={desktopBridge}
+            onClose={() => setDiagnosticsOpen(false)}
+          />
+        )}
+      </div>
     );
   }
 
@@ -2013,12 +2296,23 @@ export const App: React.FC = () => {
 
   return (
     <div
-      className="flex h-full min-h-0 w-full flex-col overflow-hidden"
-      style={{ background: "var(--bg-shell)" }}
+      className={`flex h-full min-h-0 w-full flex-col overflow-hidden ${
+        desktopBridge?.titleBarOverlay ? "border" : ""
+      }`}
+      style={{
+        background: "var(--bg-shell)",
+        borderColor: desktopBridge?.titleBarOverlay ? "var(--border-subtle)" : undefined,
+      }}
     >
       {/* Top Bar (translucent architectural hairline header + compact stage & overflow tools) */}
       <header
-        className="glass-surface relative z-30 flex min-h-10 shrink-0 items-center justify-between gap-1.5 border-b px-2 pt-[env(safe-area-inset-top)] pb-0.5 text-xs sm:min-h-11 sm:gap-2 sm:px-2.5 sm:pb-0"
+        className={`glass-surface relative z-30 flex h-[calc(2.25rem+env(safe-area-inset-top))] min-h-9 shrink-0 items-center justify-between gap-1.5 border-b pt-[env(safe-area-inset-top)] text-xs sm:h-9 sm:min-h-9 sm:gap-2 ${
+          desktopBridge?.titleBarInset
+            ? "desktop-drag-region pl-[76px] pr-2 sm:pl-[76px] sm:pr-2.5"
+            : desktopBridge?.titleBarOverlay
+              ? "desktop-drag-region pl-2 pr-[144px] sm:pl-2.5 sm:pr-[144px]"
+              : "px-2 sm:px-2.5"
+        }`}
         style={{
           borderColor: "var(--border-subtle)",
         }}
@@ -2027,7 +2321,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             onClick={() => setSidebarOpen(!sidebarOpen)}
-            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded hover:bg-[var(--bg-hover)] sm:h-7 sm:w-7"
+            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded hover:bg-[var(--bg-hover)] sm:h-6 sm:w-6"
             style={{ color: sidebarOpen ? "var(--signal)" : "var(--text-secondary)" }}
             title="收起/展开左侧栏 (Cmd/Ctrl+B)"
             aria-label="切换左侧栏"
@@ -2049,7 +2343,7 @@ export const App: React.FC = () => {
             <button
               type="button"
               onClick={() => openRightTab("decisions")}
-              className="inline-flex h-8 min-w-8 items-center justify-center gap-1 rounded-md border px-1.5 font-medium sm:h-7 sm:min-w-0 sm:px-2"
+              className="inline-flex h-7 min-w-7 items-center justify-center gap-1 rounded-md border px-1.5 font-medium sm:h-6 sm:min-w-0"
               style={{
                 background: "var(--warn-soft)",
                 borderColor: "var(--warn)",
@@ -2082,7 +2376,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             onClick={() => setActiveModal("palette")}
-            className="inline-flex h-8 w-8 items-center justify-center gap-1 rounded border hover:bg-[var(--bg-hover)] sm:h-7 sm:w-auto sm:px-2"
+            className="inline-flex h-7 w-7 items-center justify-center gap-1 rounded border hover:bg-[var(--bg-hover)] sm:h-6 sm:w-auto sm:px-1.5"
             style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
             title="命令面板 (Cmd+K)"
             aria-label="命令面板"
@@ -2122,7 +2416,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             onClick={() => setRightDrawerOpen(!rightDrawerOpen)}
-            className="inline-flex h-8 w-8 items-center justify-center rounded hover:bg-[var(--bg-hover)] sm:h-7 sm:w-7"
+            className="inline-flex h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)] sm:h-6 sm:w-6"
             style={{ color: rightDrawerOpen ? "var(--accent)" : "var(--text-secondary)" }}
             title="收起/展开右侧工作台 (Cmd/Ctrl+\)"
             aria-label="切换右侧工作台"
@@ -2131,6 +2425,16 @@ export const App: React.FC = () => {
           </button>
         </div>
       </header>
+
+      {desktopBridge && gatewayStatus && (
+        <DesktopGatewayBanner
+          status={gatewayStatus}
+          restarting={restartingGateway}
+          onViewLogs={() => setDiagnosticsOpen(true)}
+          onRestart={() => void handleRestartGateway()}
+          onOpenHub={() => void desktopBridge.openHub()}
+        />
+      )}
 
       {/* Mobile & Tablet Workspace Stage Switcher (< 1024px) */}
       <nav
@@ -2178,7 +2482,7 @@ export const App: React.FC = () => {
       </nav>
 
       {/* Main Workspace Area: Recessed Japanese Architectural Tray + Sculpted Floating Panels */}
-      <div className="relative flex min-h-0 flex-1 overflow-hidden md:p-2 md:gap-1.5">
+      <div className="relative flex min-h-0 flex-1 overflow-hidden md:p-1 md:gap-1.5">
         {/* Left Sidebar (overlay on narrow screens, recessed tray column on desktop) */}
         {sidebarOpen && (
           <>
@@ -2238,7 +2542,15 @@ export const App: React.FC = () => {
             if (files.length === 0) return;
             e.preventDefault();
             e.stopPropagation();
-            window.dispatchEvent(new CustomEvent("praxis:drop-files", { detail: { files } }));
+            const targetEl = e.target as HTMLElement | null;
+            const secondaryPane = targetEl?.closest<HTMLElement>('[data-drop-pane="secondary"]');
+            const targetSessionId = secondaryPane?.dataset.dropSessionId || activeSessionId;
+            const targetIsPrimary = !secondaryPane;
+            window.dispatchEvent(
+              new CustomEvent("praxis:drop-files", {
+                detail: { files, sessionId: targetSessionId, isPrimary: targetIsPrimary },
+              }),
+            );
           }}
         >
           {isChatStageActive && chatFileDragging && (
@@ -2323,11 +2635,11 @@ export const App: React.FC = () => {
               {/* Floating Session Identity Strip + Compact Git Pill & Orchestration Popover */}
               <div className="relative z-10 shrink-0">
                 <div
-                  className="flex items-center justify-between gap-2 px-3 py-1 text-xs sm:px-6 sm:py-2"
+                  className="flex items-center justify-between gap-2 px-2.5 py-1 text-xs"
                   style={{ background: "var(--bg-canvas)" }}
                 >
-                  <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
-                    <span className="truncate font-semibold tracking-tight">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className="truncate font-semibold tracking-tight sm:hidden">
                       {activeSummary?.name || activeSummary?.title || "新对话"}
                     </span>
                     {activeGitStatus?.is_repo && activeGitStatus.branch && (
@@ -2336,7 +2648,7 @@ export const App: React.FC = () => {
                           ref={gitPillBtnRef}
                           type="button"
                           onClick={() => setGitMenuOpen((v) => !v)}
-                          className="mono inline-flex min-w-0 shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                          className="mono inline-flex h-6 min-w-0 shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] hover:bg-[var(--bg-hover)]"
                           style={{
                             borderColor: gitMenuOpen
                               ? "var(--accent-border)"
@@ -2440,15 +2752,21 @@ export const App: React.FC = () => {
                           )}
                       </>
                     )}
+                    <SubagentTrackPill
+                      parentSessionId={activeSessionId}
+                      sessions={sessionsData?.sessions ?? []}
+                      decisions={decisions}
+                      expanded={subagentTrackOpen}
+                      onToggle={() => setSubagentTrackOpen((v) => !v)}
+                    />
                   </div>
-                  <div className="flex shrink-0 items-center gap-1">
+                  <div className="flex shrink-0 items-center gap-0.5">
                     <button
                       ref={orchestrateBtnRef}
                       type="button"
                       onClick={() => setOrchestrateOpen((v) => !v)}
-                      className="inline-flex h-7 items-center justify-center gap-1 rounded-md border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)] sm:h-auto"
+                      className="inline-flex h-6 items-center justify-center gap-1 rounded-md px-1.5 text-[11px] hover:bg-[var(--bg-hover)]"
                       style={{
-                        borderColor: orchestrateOpen ? "var(--accent-border)" : "var(--border-subtle)",
                         background: orchestrateOpen ? "var(--accent-soft)" : "transparent",
                         color: orchestrateOpen ? "var(--accent)" : "var(--text-secondary)",
                       }}
@@ -2514,7 +2832,11 @@ export const App: React.FC = () => {
                             type="button"
                             onClick={() => {
                               setOrchestrateOpen(false);
-                              setHandoffOpen(true);
+                              setHandoffState({
+                                open: true,
+                                sessionId: activeSessionId ?? undefined,
+                                workspace: activeWorkspace,
+                              });
                             }}
                             className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
                             style={{ color: "var(--text-primary)" }}
@@ -2562,11 +2884,8 @@ export const App: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => setSplitMenuOpen((v) => !v)}
-                        className="inline-flex h-7 items-center justify-center gap-1 rounded-md border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)] sm:h-auto"
+                        className="inline-flex h-6 items-center justify-center gap-1 rounded-md px-1.5 text-[11px] hover:bg-[var(--bg-hover)]"
                         style={{
-                          borderColor: splitSecondary
-                            ? "var(--accent-border)"
-                            : "var(--border-subtle)",
                           background: splitSecondary ? "var(--accent-soft)" : "transparent",
                           color: splitSecondary ? "var(--accent)" : "var(--text-secondary)",
                         }}
@@ -2681,8 +3000,8 @@ export const App: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => window.dispatchEvent(new CustomEvent("praxis:open-timeline-search"))}
-                      className="inline-flex h-7 w-7 items-center justify-center gap-1 rounded-md border text-[11px] hover:bg-[var(--bg-hover)] sm:h-auto sm:w-auto sm:px-2 sm:py-0.5"
-                      style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
+                      className="inline-flex h-6 items-center justify-center gap-1 rounded-md px-1.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                      style={{ color: "var(--text-secondary)" }}
                       title="搜本会话 (Cmd/Ctrl+F)"
                       aria-label="搜本会话"
                     >
@@ -2692,8 +3011,8 @@ export const App: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => setViewMode("files")}
-                      className="hidden items-center justify-center gap-1 rounded-md border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)] lg:inline-flex"
-                      style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
+                      className="hidden h-6 items-center justify-center gap-1 rounded-md px-1.5 text-[11px] hover:bg-[var(--bg-hover)] lg:inline-flex"
+                      style={{ color: "var(--text-secondary)" }}
                       title="全屏打开文件工作台 (Cmd/Ctrl+Shift+M)"
                       aria-label="全屏打开文件工作台"
                     >
@@ -2856,6 +3175,9 @@ export const App: React.FC = () => {
                       parentSessionId={activeSessionId}
                       sessions={sessionsData?.sessions ?? []}
                       decisions={decisions}
+                      collapsed={!subagentTrackOpen}
+                      onCollapsedChange={(nextCollapsed) => setSubagentTrackOpen(!nextCollapsed)}
+                      hideWhenCollapsed
                       onOpenAsTab={(sid) => {
                         selectSession(sid);
                         setViewMode("chat");
@@ -3013,21 +3335,11 @@ export const App: React.FC = () => {
               >
                 <div className="flex min-w-0 items-center gap-2.5 overflow-hidden">
                   {desktopBridge && (
-                    <button
-                      type="button"
-                      onClick={() => void desktopBridge.openHub()}
-                      className="mono inline-flex max-w-[140px] shrink-0 items-center gap-1 truncate rounded border px-1.5 py-0 text-[10px] leading-4 hover:bg-[var(--bg-hover)] sm:max-w-[180px]"
-                      style={{
-                        background: "var(--bg-elevated)",
-                        borderColor: "var(--border-default)",
-                        color: "var(--text-primary)",
-                      }}
-                      title="切换主机 / 连接中心 (Cmd/Ctrl+Shift+H)"
-                      aria-label="切换主机 / 连接中心"
-                    >
-                      <Monitor size={10} className="shrink-0" style={{ color: "var(--signal)" }} />
-                      <span className="truncate">{desktopBridge.profileName}</span>
-                    </button>
+                    <DesktopHostCapsule
+                      desktopBridge={desktopBridge}
+                      onOpenDiagnostics={() => setDiagnosticsOpen(true)}
+                      onOpenSettings={() => setDesktopSettingsOpen(true)}
+                    />
                   )}
                   {remoteHost && (
                     <span
@@ -3389,15 +3701,15 @@ export const App: React.FC = () => {
                     <DecisionPanel />
                   ) : rightDrawerTab === "memory" ? (
                     <MemoryPanel
-                      key={`mem-${activeWorkspace}`}
-                      workspace={activeWorkspace}
-                      sessionId={activeSessionId}
+                      key={`mem-${memoryWorkspace}`}
+                      workspace={memoryWorkspace}
+                      sessionId={memorySessionId}
                       digestTriggerSeq={digestTriggerSeq}
                       onDigestTriggered={() => setDigestTriggerSeq(0)}
                       onOpenFile={(path) => {
-                        if (activeWorkspace) {
+                        if (memoryWorkspace) {
                           useAppStore.getState().openWorkspaceFile({
-                            workspace: activeWorkspace,
+                            workspace: memoryWorkspace,
                             path,
                             mode: "preview",
                           });
@@ -3513,6 +3825,21 @@ export const App: React.FC = () => {
         <PinnedAppsModal open={pinnedAppsOpen} onClose={() => setPinnedAppsOpen(false)} />
       )}
 
+      {desktopBridge && (
+        <>
+          <DesktopDiagnosticsModal
+            open={diagnosticsOpen}
+            desktopBridge={desktopBridge}
+            onClose={() => setDiagnosticsOpen(false)}
+          />
+          <DesktopSettingsModal
+            open={desktopSettingsOpen}
+            desktopBridge={desktopBridge}
+            onClose={() => setDesktopSettingsOpen(false)}
+          />
+        </>
+      )}
+
       {(advisorState.open || advisorMounted) && (
         <Suspense fallback={null}>
           <AdvisorCommitteeModal
@@ -3539,13 +3866,13 @@ export const App: React.FC = () => {
         </Suspense>
       )}
 
-      {handoffOpen && activeSessionId && (
+      {handoffState.open && (handoffState.sessionId || activeSessionId) && (
         <Suspense fallback={null}>
           <HandoffLaunchModal
-            open={handoffOpen}
-            onClose={() => setHandoffOpen(false)}
-            sessionId={activeSessionId}
-            workspace={activeWorkspace}
+            open={handoffState.open}
+            onClose={() => setHandoffState((prev) => ({ ...prev, open: false }))}
+            sessionId={handoffState.sessionId || activeSessionId!}
+            workspace={handoffState.workspace || activeWorkspace}
             onLaunched={(newSid) => {
               selectSession(newSid);
               setViewMode("chat");

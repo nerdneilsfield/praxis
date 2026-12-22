@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   ArrowRight,
@@ -9,6 +9,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { useAppStore } from "../../stores/app";
 
 export type PromptFieldType = "text" | "textarea" | "select" | "multiselect";
 
@@ -211,11 +212,12 @@ function loadCustomRecipes(): PromptAppRecipe[] {
   }
 }
 
-function saveCustomRecipes(items: PromptAppRecipe[]): void {
+function saveCustomRecipes(items: PromptAppRecipe[]): string | null {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(items));
-  } catch {
-    // ignore
+    return null;
+  } catch (err) {
+    return err instanceof Error ? err.message : "本地存储写入失败";
   }
 }
 
@@ -252,6 +254,8 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
   onInsert,
   availableSkills = [],
 }) => {
+  const pushToast = useAppStore((s) => s.pushToast);
+  const fieldsContainerRef = useRef<HTMLDivElement | null>(null);
   const [customRecipes, setCustomRecipes] = useState<PromptAppRecipe[]>(() =>
     loadCustomRecipes(),
   );
@@ -378,20 +382,29 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
     };
 
     const next = [...customRecipes, created];
+    const saveErr = saveCustomRecipes(next);
+    if (saveErr) {
+      pushToast("error", `保存模板失败: ${saveErr}`);
+      return;
+    }
     setCustomRecipes(next);
-    saveCustomRecipes(next);
     setCreating(false);
     setNewName("");
     setNewDesc("");
     setNewSkill("");
     setNewMode("");
     selectRecipe(created);
+    pushToast("ok", `已保存自定义模板「${created.name}」`);
   };
 
   const handleDeleteCustom = (id: string) => {
     const next = customRecipes.filter((r) => r.id !== id);
+    const saveErr = saveCustomRecipes(next);
+    if (saveErr) {
+      pushToast("error", `删除模板失败: ${saveErr}`);
+      return;
+    }
     setCustomRecipes(next);
-    saveCustomRecipes(next);
     if (selectedId === id) {
       selectRecipe(BUILTIN_RECIPES[0]);
     }
@@ -402,8 +415,21 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
     return mode ? { mode } : undefined;
   }, [activeRecipe]);
 
+  const validateRequiredFields = (): boolean => {
+    const missing = resolvedFields.filter(
+      (f) => f.required && !(values[f.key] ?? "").trim(),
+    );
+    if (missing.length === 0) return true;
+    pushToast("warn", `请填写必填项：${missing.map((f) => f.label).join("、")}`);
+    const el = fieldsContainerRef.current?.querySelector<HTMLElement>(
+      `[data-field-key="${CSS.escape(missing[0].key)}"]`,
+    );
+    el?.focus();
+    return false;
+  };
+
   const handleInsertToComposer = () => {
-    if (!renderedPrompt) return;
+    if (!renderedPrompt || !validateRequiredFields()) return;
     if (onInsert) {
       onInsert(renderedPrompt);
     } else {
@@ -413,7 +439,7 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
   };
 
   const handleSendDirectly = () => {
-    if (!renderedPrompt) return;
+    if (!renderedPrompt || !validateRequiredFields()) return;
     onRun(renderedPrompt, { ...runOpts, autoSend: true });
     onClose();
   };
@@ -676,9 +702,12 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
                 </div>
 
                 {/* Structured fields */}
-                <div className="space-y-3">
+                <div ref={fieldsContainerRef} className="space-y-3">
                   {resolvedFields.map((field) => {
                     const val = values[field.key] ?? "";
+                    const requiredMark = field.required ? (
+                      <span style={{ color: "var(--danger)" }}> *</span>
+                    ) : null;
                     if (field.type === "multiselect" && field.options) {
                       const selectedSet = new Set(
                         val
@@ -693,8 +722,13 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
                             style={{ color: "var(--text-secondary)" }}
                           >
                             {field.label}
+                            {requiredMark}
                           </label>
-                          <div className="flex flex-wrap gap-1.5">
+                          <div
+                            data-field-key={field.key}
+                            tabIndex={-1}
+                            className="flex flex-wrap gap-1.5"
+                          >
                             {field.options.map((opt) => {
                               const checked = selectedSet.has(opt);
                               return (
@@ -735,8 +769,11 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
                             style={{ color: "var(--text-secondary)" }}
                           >
                             {field.label}
+                            {requiredMark}
                           </label>
                           <select
+                            data-field-key={field.key}
+                            required={field.required}
                             value={val}
                             onChange={(e) =>
                               setValues((prev) => ({ ...prev, [field.key]: e.target.value }))
@@ -765,8 +802,11 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
                             style={{ color: "var(--text-secondary)" }}
                           >
                             {field.label}
+                            {requiredMark}
                           </label>
                           <textarea
+                            data-field-key={field.key}
+                            required={field.required}
                             rows={3}
                             value={val}
                             onChange={(e) =>
@@ -790,8 +830,11 @@ export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
                           style={{ color: "var(--text-secondary)" }}
                         >
                           {field.label}
+                          {requiredMark}
                         </label>
                         <input
+                          data-field-key={field.key}
+                          required={field.required}
                           value={val}
                           onChange={(e) =>
                             setValues((prev) => ({ ...prev, [field.key]: e.target.value }))

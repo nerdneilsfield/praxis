@@ -21,6 +21,17 @@ export interface SubagentTrackProps {
   decisions: Record<string, PendingDecisionItem>;
   onOpenAsTab: (sessionId: string) => void;
   onJumpToDecision?: (sessionId: string) => void;
+  collapsed?: boolean;
+  onCollapsedChange?: (collapsed: boolean) => void;
+  hideWhenCollapsed?: boolean;
+}
+
+export interface SubagentTrackPillProps {
+  parentSessionId: string;
+  sessions: SessionSummary[];
+  decisions: Record<string, PendingDecisionItem>;
+  expanded: boolean;
+  onToggle: () => void;
 }
 
 interface TrackNode {
@@ -61,41 +72,15 @@ function collectDescendantNodes(
   return out;
 }
 
-export const SubagentTrack: React.FC<SubagentTrackProps> = ({
-  parentSessionId,
-  sessions,
-  decisions,
-  onOpenAsTab,
-  onJumpToDecision,
-}) => {
+function useSubagentNodesAndCounts(
+  parentSessionId: string,
+  sessions: SessionSummary[],
+  decisions: Record<string, PendingDecisionItem>,
+) {
   const nodes = useMemo(
     () => collectDescendantNodes(parentSessionId, sessions),
     [parentSessionId, sessions],
   );
-
-  if (nodes.length === 0) {
-    return null;
-  }
-
-  return (
-    <SubagentTrackInner
-      nodes={nodes}
-      decisions={decisions}
-      onOpenAsTab={onOpenAsTab}
-      onJumpToDecision={onJumpToDecision}
-    />
-  );
-};
-
-const SubagentTrackInner: React.FC<{
-  nodes: TrackNode[];
-  decisions: Record<string, PendingDecisionItem>;
-  onOpenAsTab: (sessionId: string) => void;
-  onJumpToDecision?: (sessionId: string) => void;
-}> = ({ nodes, decisions, onOpenAsTab, onJumpToDecision }) => {
-  const queryClient = useQueryClient();
-  const pushToast = useAppStore((s) => s.pushToast);
-
   const childIds = useMemo(() => nodes.map((n) => n.session.session_id), [nodes]);
   const liveMetaEncoded = useAppStore(
     useShallow((s) => {
@@ -109,11 +94,6 @@ const SubagentTrackInner: React.FC<{
       return out;
     }),
   );
-
-  const [collapsed, setCollapsed] = useState(false);
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const [sendingId, setSendingId] = useState<string | null>(null);
-  const [cancellingId, setCancellingId] = useState<string | null>(null);
 
   const decisionBySession = useMemo(() => {
     const map = new Map<string, PendingDecisionItem>();
@@ -143,9 +123,154 @@ const SubagentTrackInner: React.FC<{
     };
   }, [nodes, liveMetaEncoded, decisionBySession]);
 
+  return { nodes, liveMetaEncoded, decisionBySession, counts };
+}
+
+export const SubagentTrackPill: React.FC<SubagentTrackPillProps> = ({
+  parentSessionId,
+  sessions,
+  decisions,
+  expanded,
+  onToggle,
+}) => {
+  const { nodes, counts } = useSubagentNodesAndCounts(parentSessionId, sessions, decisions);
+  if (nodes.length === 0) return null;
+
+  const hasWarn = counts.waitingDecision > 0;
+  const hasRunning = counts.running > 0;
+
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)]"
+      style={{
+        borderColor: expanded
+          ? "var(--accent-border)"
+          : hasWarn
+            ? "var(--warn)"
+            : hasRunning
+              ? "var(--accent-border)"
+              : "var(--border-subtle)",
+        background: expanded
+          ? "var(--accent-soft)"
+          : hasWarn
+            ? "var(--warn-soft)"
+            : "var(--bg-surface)",
+        color: expanded
+          ? "var(--accent)"
+          : hasWarn
+            ? "var(--warn)"
+            : "var(--text-secondary)",
+      }}
+      title={expanded ? "收起子代理轨道" : "展开子代理轨道"}
+      aria-expanded={expanded}
+    >
+      <GitBranch
+        size={11}
+        className="shrink-0"
+        style={{ color: hasWarn ? "var(--warn)" : "var(--accent)" }}
+      />
+      <span>子代理</span>
+      <span className="mono tabular">{counts.total}</span>
+      {hasRunning && (
+        <span
+          className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full"
+          style={{ background: "var(--accent)" }}
+          title={`${counts.running} 个运行中`}
+        />
+      )}
+      {hasWarn && (
+        <span className="tabular text-[10px]" style={{ color: "var(--warn)" }}>
+          · 待批复 {counts.waitingDecision}
+        </span>
+      )}
+      <ChevronDown
+        size={10}
+        className={`shrink-0 opacity-70 transition-transform ${expanded ? "rotate-180" : ""}`}
+      />
+    </button>
+  );
+};
+
+export const SubagentTrack: React.FC<SubagentTrackProps> = ({
+  parentSessionId,
+  sessions,
+  decisions,
+  onOpenAsTab,
+  onJumpToDecision,
+  collapsed: collapsedProp,
+  onCollapsedChange,
+  hideWhenCollapsed = false,
+}) => {
+  const { nodes, liveMetaEncoded, decisionBySession, counts } = useSubagentNodesAndCounts(
+    parentSessionId,
+    sessions,
+    decisions,
+  );
+  const [internalCollapsed, setInternalCollapsed] = useState(false);
+  const collapsed = collapsedProp ?? internalCollapsed;
+
+  if (nodes.length === 0) {
+    return null;
+  }
+  if (hideWhenCollapsed && collapsed) {
+    return null;
+  }
+
+  const toggleCollapsed = () => {
+    const next = !collapsed;
+    if (onCollapsedChange) {
+      onCollapsedChange(next);
+    } else {
+      setInternalCollapsed(next);
+    }
+  };
+
+  return (
+    <SubagentTrackInner
+      nodes={nodes}
+      liveMetaEncoded={liveMetaEncoded}
+      decisionBySession={decisionBySession}
+      counts={counts}
+      collapsed={collapsed}
+      onToggleCollapsed={toggleCollapsed}
+      onOpenAsTab={onOpenAsTab}
+      onJumpToDecision={onJumpToDecision}
+    />
+  );
+};
+
+const SubagentTrackInner: React.FC<{
+  nodes: TrackNode[];
+  liveMetaEncoded: Record<string, string>;
+  decisionBySession: Map<string, PendingDecisionItem>;
+  counts: { total: number; running: number; waitingDecision: number };
+  collapsed: boolean;
+  onToggleCollapsed: () => void;
+  onOpenAsTab: (sessionId: string) => void;
+  onJumpToDecision?: (sessionId: string) => void;
+}> = ({
+  nodes,
+  liveMetaEncoded,
+  decisionBySession,
+  counts,
+  collapsed,
+  onToggleCollapsed,
+  onOpenAsTab,
+  onJumpToDecision,
+}) => {
+  const queryClient = useQueryClient();
+  const pushToast = useAppStore((s) => s.pushToast);
+
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [sendingId, setSendingId] = useState<string | null>(null);
+  const [cancellingId, setCancellingId] = useState<string | null>(null);
+
   const handleSend = async (session: SessionSummary, isBusy: boolean) => {
     const sid = session.session_id;
-    const text = (drafts[sid] ?? "").trim();
+    const sentDraft = drafts[sid] ?? "";
+    const text = sentDraft.trim();
     if (!text) return;
 
     const isAcp = session.backend === "acp";
@@ -175,7 +300,7 @@ const SubagentTrackInner: React.FC<{
           client_msg_id: newClientMsgId(),
         });
       }
-      setDrafts((prev) => ({ ...prev, [sid]: "" }));
+      setDrafts((prev) => ((prev[sid] ?? "") === sentDraft ? { ...prev, [sid]: "" } : prev));
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
       pushToast(
         "ok",
@@ -224,7 +349,7 @@ const SubagentTrackInner: React.FC<{
       >
         <button
           type="button"
-          onClick={() => setCollapsed((v) => !v)}
+          onClick={onToggleCollapsed}
           className="flex min-w-0 items-center gap-1.5 text-left font-medium hover:opacity-85"
           style={{ color: "var(--text-primary)" }}
         >
@@ -259,7 +384,7 @@ const SubagentTrackInner: React.FC<{
 
         <button
           type="button"
-          onClick={() => setCollapsed((v) => !v)}
+          onClick={onToggleCollapsed}
           className="rounded px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
           style={{ color: "var(--text-muted)" }}
         >

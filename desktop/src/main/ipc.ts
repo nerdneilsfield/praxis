@@ -1,14 +1,27 @@
 import { spawn } from "node:child_process";
-import os from "node:os";
-import path from "node:path";
+import type { IpcMainEvent, IpcMainInvokeEvent } from "electron";
 import type {
-  IpcMainEvent,
-  IpcMainInvokeEvent,
-} from "electron";
-import type { ProfileInput } from "../shared/types";
+  DesktopBusySessionSummary,
+  DesktopOpenOptions,
+  DesktopSettings,
+  HubConnectOptions,
+  ProfileInput,
+} from "../shared/types";
 import type { ProfileStore } from "./profiles";
+import type { SettingsStore } from "./settings";
 import { readSshConfig } from "./sshConfig";
-import type { DesktopWindowManager, WindowContext } from "./window";
+import {
+  detectEditors,
+  detectTerminals,
+  openInExternalTerminal,
+  openPathInEditor,
+  resolveExternalPath,
+} from "./tools";
+import type {
+  DesktopWindowManager,
+  ProfileWindowEntry,
+  WindowContext,
+} from "./window";
 
 function getElectron(): typeof import("electron") {
   // Lazy-load so pure helper functions remain unit-testable under Bun.
@@ -17,6 +30,8 @@ function getElectron(): typeof import("electron") {
 
 export const LOCAL_ONLY_ERROR = "仅本机连接支持本地文件操作";
 export const EDITOR_ALLOWLIST = ["cursor", "code", "zed"] as const;
+
+export { resolveExternalPath };
 
 export function assertLocalFileAccess(context: WindowContext): {
   ok: boolean;
@@ -60,20 +75,6 @@ function trySpawnEditor(
   });
 }
 
-export function resolveExternalPath(
-  rawPath: string,
-  homeDir: string = os.homedir(),
-): string {
-  const trimmed = rawPath.trim();
-  if (trimmed === "~") {
-    return path.resolve(homeDir);
-  }
-  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
-    return path.resolve(homeDir, trimmed.slice(2));
-  }
-  return path.resolve(trimmed);
-}
-
 export async function openPathInAllowlistedEditor(
   targetPath: string,
   spawner: (cmd: string, filePath: string) => Promise<boolean> = trySpawnEditor,
@@ -99,33 +100,64 @@ export async function openPathInAllowlistedEditor(
 
 export function registerIpcHandlers(
   store: ProfileStore,
+  settingsStore: SettingsStore,
   winMgr: DesktopWindowManager,
+  onSettingsUpdated?: (
+    settings: DesktopSettings,
+    patch?: Partial<DesktopSettings>,
+  ) => void,
 ): void {
-  const { app, dialog, ipcMain, Notification, shell } = getElectron();
+  const { clipboard, dialog, ipcMain, Notification, shell } = getElectron();
+
+  const applyUpdatedSettings = (
+    patch: Partial<DesktopSettings>,
+  ): DesktopSettings => {
+    const prevSettings = settingsStore.getSettings();
+    const updated = settingsStore.updateSettings(patch);
+    try {
+      onSettingsUpdated?.(updated, patch);
+    } catch (err) {
+      if (patch.globalShortcut !== undefined) {
+        let rolledBack = updated;
+        try {
+          rolledBack = settingsStore.updateSettings({
+            globalShortcut: prevSettings.globalShortcut,
+          });
+        } catch {
+          // Ignore rollback persistence errors and rethrow the original error.
+        }
+        try {
+          onSettingsUpdated?.(rolledBack, {});
+        } catch {
+          // Ignore effect sync failures during rollback.
+        }
+      }
+      throw err;
+    }
+    return updated;
+  };
+
   const assertHubCaller = (event: IpcMainInvokeEvent): void => {
-    const mainWin = winMgr.getMainWindow();
     if (
-      !mainWin ||
-      event.sender !== mainWin.webContents ||
-      winMgr.getContext().mode !== "hub" ||
+      !winMgr.isHubWebContents(event.sender) ||
       !isHubSenderFrameUrl(event.senderFrame?.url)
     ) {
       throw new Error("未授权的 Hub IPC 调用");
     }
   };
 
-  const isMainProfileSender = (
+  const resolveProfileEntry = (
     event: IpcMainInvokeEvent | IpcMainEvent,
-  ): boolean => {
-    const mainWin = winMgr.getMainWindow();
-    const context = winMgr.getContext();
-    return Boolean(
-      mainWin &&
-        context.mode === "profile" &&
-        event.sender === mainWin.webContents &&
-        event.senderFrame === mainWin.webContents.mainFrame &&
-        event.senderFrame?.origin === context.origin,
-    );
+  ): ProfileWindowEntry | null => {
+    const entry = winMgr.findEntryByWebContents(event.sender);
+    if (
+      !entry ||
+      event.senderFrame !== entry.window.webContents.mainFrame ||
+      event.senderFrame?.origin !== entry.origin
+    ) {
+      return null;
+    }
+    return entry;
   };
 
   // --- Hub-only IPC ---
@@ -135,9 +167,13 @@ export function registerIpcHandlers(
     return {
       platform: process.platform,
       profiles: store.listProfiles(),
+      activeProfileIds: winMgr.getActiveProfileIds(),
       sshHosts: readSshConfig(),
       safeStorageAvailable: safeStatus.available,
       safeStorageWarning: safeStatus.warning,
+      settings: settingsStore.getSettings(),
+      editors: detectEditors(),
+      terminals: detectTerminals(),
       lastError: winMgr.getLastError(),
     };
   });
@@ -170,18 +206,26 @@ export function registerIpcHandlers(
     }
   });
 
-  ipcMain.handle("hub:connectProfile", async (event, id: string) => {
-    assertHubCaller(event);
-    return winMgr.connectProfile(id);
-  });
+  ipcMain.handle(
+    "hub:connectProfile",
+    async (event, id: string, opts?: HubConnectOptions) => {
+      assertHubCaller(event);
+      return winMgr.connectProfile(id, opts);
+    },
+  );
 
   ipcMain.handle(
     "hub:quickConnectLocal",
-    async (event, workspace?: string) => {
+    async (event, workspace?: string, opts?: HubConnectOptions) => {
       assertHubCaller(event);
-      return winMgr.quickConnectLocal(workspace);
+      return winMgr.quickConnectLocal(workspace, opts);
     },
   );
+
+  ipcMain.handle("hub:focusProfileWindow", (event, id: string) => {
+    assertHubCaller(event);
+    return winMgr.focusProfileWindow(id);
+  });
 
   ipcMain.handle("hub:refreshSshHosts", (event) => {
     assertHubCaller(event);
@@ -190,7 +234,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle("hub:pickDirectory", async (event) => {
     assertHubCaller(event);
-    const win = winMgr.getMainWindow();
+    const win = winMgr.getHubWindow();
     if (!win) return null;
     const result = await dialog.showOpenDialog(win, {
       properties: ["openDirectory", "createDirectory"],
@@ -200,7 +244,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle("hub:pickBinary", async (event) => {
     assertHubCaller(event);
-    const win = winMgr.getMainWindow();
+    const win = winMgr.getHubWindow();
     if (!win) return null;
     const result = await dialog.showOpenDialog(win, {
       properties: ["openFile"],
@@ -208,24 +252,81 @@ export function registerIpcHandlers(
     return result.canceled ? null : (result.filePaths[0] ?? null);
   });
 
+  ipcMain.handle("hub:getSettings", (event) => {
+    assertHubCaller(event);
+    return {
+      settings: settingsStore.getSettings(),
+      editors: detectEditors(),
+      terminals: detectTerminals(),
+    };
+  });
+
+  ipcMain.handle(
+    "hub:updateSettings",
+    (event, patch: Partial<DesktopSettings>) => {
+      assertHubCaller(event);
+      return applyUpdatedSettings(patch);
+    },
+  );
+
   // --- Workbench Desktop Bridge IPC ---
+  ipcMain.on("desktop:ready", (event) => {
+    const entry = resolveProfileEntry(event);
+    if (!entry) return;
+    winMgr.markProfileRendererReady(entry.profile.id);
+  });
   ipcMain.handle("desktop:openHub", async (event) => {
-    if (!isMainProfileSender(event)) return;
+    if (!resolveProfileEntry(event)) return;
     await winMgr.openHub();
   });
 
   ipcMain.handle("desktop:closeWindow", async (event) => {
-    if (!isMainProfileSender(event)) return;
-    await winMgr.closeMainWindow();
+    const entry = resolveProfileEntry(event);
+    if (!entry || entry.window.isDestroyed()) return;
+    entry.window.close();
   });
 
   ipcMain.on("desktop:setBadgeCount", (event, rawCount: unknown) => {
-    if (!isMainProfileSender(event)) return;
+    const entry = resolveProfileEntry(event);
+    if (!entry) return;
     const count =
       typeof rawCount === "number" && Number.isFinite(rawCount)
         ? Math.max(0, Math.floor(rawCount))
         : 0;
-    app.setBadgeCount(count);
+    winMgr.updateBusyState(entry.profile.id, {
+      ...entry.busyState,
+      decisionCount: count,
+    });
+  });
+
+  ipcMain.on("desktop:setBusyState", (event, rawState: unknown) => {
+    const entry = resolveProfileEntry(event);
+    if (!entry) return;
+    const obj =
+      rawState && typeof rawState === "object"
+        ? (rawState as Record<string, unknown>)
+        : {};
+    const busyCount =
+      typeof obj.busyCount === "number" && Number.isFinite(obj.busyCount)
+        ? Math.max(0, Math.floor(obj.busyCount))
+        : 0;
+    const decisionCount =
+      typeof obj.decisionCount === "number" &&
+      Number.isFinite(obj.decisionCount)
+        ? Math.max(0, Math.floor(obj.decisionCount))
+        : 0;
+    const activeSessions = Array.isArray(obj.activeSessions)
+      ? obj.activeSessions.filter(
+          (item): item is DesktopBusySessionSummary =>
+            Boolean(item && typeof item === "object"),
+        )
+      : undefined;
+
+    winMgr.updateBusyState(entry.profile.id, {
+      busyCount,
+      decisionCount,
+      activeSessions,
+    });
   });
 
   ipcMain.on(
@@ -234,7 +335,8 @@ export function registerIpcHandlers(
       event,
       payload: { title?: unknown; body?: unknown; sessionId?: unknown },
     ) => {
-      if (!isMainProfileSender(event)) return;
+      const entry = resolveProfileEntry(event);
+      if (!entry) return;
       if (!Notification.isSupported()) return;
 
       const title =
@@ -247,16 +349,15 @@ export function registerIpcHandlers(
           ? payload.sessionId.trim()
           : undefined;
 
+      const profileId = entry.profile.id;
       const notification = new Notification({ title, body });
       notification.on("click", () => {
-        const win = winMgr.getMainWindow();
-        if (win) {
-          if (win.isMinimized()) win.restore();
-          win.show();
-          win.focus();
-        }
+        winMgr.focusProfileWindow(profileId);
         if (sessionId) {
-          winMgr.sendAction({ type: "focus-session", sessionId });
+          winMgr.sendActionToProfile(profileId, {
+            type: "focus-session",
+            sessionId,
+          });
         }
       });
       notification.show();
@@ -264,24 +365,21 @@ export function registerIpcHandlers(
   );
 
   ipcMain.handle("desktop:pickDirectory", async (event) => {
-    if (!isMainProfileSender(event)) return null;
-    if (!assertLocalFileAccess(winMgr.getContext()).ok) {
+    const entry = resolveProfileEntry(event);
+    if (!entry || entry.profile.kind !== "local" || entry.window.isDestroyed()) {
       return null;
     }
-    const win = winMgr.getMainWindow();
-    if (!win) return null;
-    const result = await dialog.showOpenDialog(win, {
+    const result = await dialog.showOpenDialog(entry.window, {
       properties: ["openDirectory", "createDirectory"],
     });
     return result.canceled ? null : (result.filePaths[0] ?? null);
   });
 
   ipcMain.handle("desktop:revealInFolder", (event, rawPath: unknown) => {
-    if (!isMainProfileSender(event)) {
+    const entry = resolveProfileEntry(event);
+    if (!entry || entry.profile.kind !== "local") {
       return { ok: false, error: LOCAL_ONLY_ERROR };
     }
-    const check = assertLocalFileAccess(winMgr.getContext());
-    if (!check.ok) return check;
     if (typeof rawPath !== "string" || !rawPath.trim()) {
       return { ok: false, error: "路径不能为空" };
     }
@@ -289,15 +387,155 @@ export function registerIpcHandlers(
     return { ok: true };
   });
 
-  ipcMain.handle("desktop:openInEditor", async (event, rawPath: unknown) => {
-    if (!isMainProfileSender(event)) {
-      return { ok: false, error: LOCAL_ONLY_ERROR };
+  ipcMain.handle(
+    "desktop:openInEditor",
+    async (event, rawPath: unknown, rawOpts?: unknown) => {
+      const entry = resolveProfileEntry(event);
+      if (!entry) {
+        return { ok: false, error: "未授权的桌面调用" };
+      }
+      if (entry.profile.kind === "direct") {
+        return {
+          ok: false,
+          error: "直连模式不支持从桌面打开远端编辑器，请改用 SSH 连接",
+        };
+      }
+      if (typeof rawPath !== "string" || !rawPath.trim()) {
+        return { ok: false, error: "路径不能为空" };
+      }
+
+      const optsObj =
+        rawOpts && typeof rawOpts === "object"
+          ? (rawOpts as DesktopOpenOptions)
+          : undefined;
+      const line =
+        typeof optsObj?.line === "number" &&
+        Number.isInteger(optsObj.line) &&
+        optsObj.line > 0
+          ? optsObj.line
+          : undefined;
+      const column =
+        typeof optsObj?.column === "number" &&
+        Number.isInteger(optsObj.column) &&
+        optsObj.column > 0
+          ? optsObj.column
+          : undefined;
+
+      const settings = settingsStore.getSettings();
+      return openPathInEditor(rawPath, {
+        line,
+        column,
+        sshHost:
+          entry.profile.kind === "ssh" ? entry.profile.sshHost : undefined,
+        preferredEditor: settings.preferredEditor,
+      });
+    },
+  );
+
+  ipcMain.handle("desktop:openInTerminal", async (event, rawPath: unknown) => {
+    const entry = resolveProfileEntry(event);
+    if (!entry) {
+      return { ok: false, error: "未授权的桌面调用" };
     }
-    const check = assertLocalFileAccess(winMgr.getContext());
-    if (!check.ok) return check;
+    if (entry.profile.kind === "direct") {
+      return {
+        ok: false,
+        error: "直连模式不支持打开外部终端，请改用 SSH 连接",
+      };
+    }
     if (typeof rawPath !== "string" || !rawPath.trim()) {
       return { ok: false, error: "路径不能为空" };
     }
-    return openPathInAllowlistedEditor(rawPath);
+
+    const settings = settingsStore.getSettings();
+    return openInExternalTerminal(rawPath, {
+      sshHost: entry.profile.kind === "ssh" ? entry.profile.sshHost : undefined,
+      preferredTerminal: settings.preferredTerminal,
+    });
   });
+
+  ipcMain.handle("desktop:readClipboard", (event) => {
+    if (!resolveProfileEntry(event)) {
+      return { text: "", hasImage: false };
+    }
+    const text = clipboard.readText();
+    const img = clipboard.readImage();
+    if (!img.isEmpty()) {
+      return {
+        text,
+        hasImage: true,
+        imageDataUrl: img.toDataURL(),
+      };
+    }
+    return { text, hasImage: false };
+  });
+
+  ipcMain.handle("desktop:writeClipboardText", (event, rawText: unknown) => {
+    if (!resolveProfileEntry(event)) return;
+    if (typeof rawText === "string") {
+      clipboard.writeText(rawText);
+    }
+  });
+
+  ipcMain.handle("desktop:listProfiles", (event) => {
+    if (!resolveProfileEntry(event)) return [];
+    return winMgr.listProfileSummaries();
+  });
+
+  ipcMain.handle(
+    "desktop:openProfileWindow",
+    async (event, rawProfileId: unknown) => {
+      if (!resolveProfileEntry(event)) {
+        return { ok: false, error: "未授权的桌面调用" };
+      }
+      if (typeof rawProfileId !== "string" || !rawProfileId.trim()) {
+        return { ok: false, error: "无效的主机 ID" };
+      }
+      return winMgr.connectProfile(rawProfileId.trim(), { newWindow: true });
+    },
+  );
+
+  ipcMain.handle("desktop:getGatewayDiagnostics", (event) => {
+    const entry = resolveProfileEntry(event);
+    if (!entry) {
+      return {
+        status: {
+          state: "stopped" as const,
+          profileId: "",
+          updatedAt: Date.now(),
+        },
+        logs: "",
+      };
+    }
+    return winMgr.getGatewayDiagnostics(entry.profile.id);
+  });
+
+  ipcMain.handle("desktop:restartGateway", async (event) => {
+    const entry = resolveProfileEntry(event);
+    if (!entry) {
+      return { ok: false, error: "未授权的桌面调用" };
+    }
+    return winMgr.restartGateway(entry.profile.id);
+  });
+
+  ipcMain.handle("desktop:getSettings", (event) => {
+    if (!resolveProfileEntry(event)) {
+      throw new Error("未授权的桌面调用");
+    }
+    return {
+      settings: settingsStore.getSettings(),
+      editors: detectEditors(),
+      terminals: detectTerminals(),
+    };
+  });
+
+  ipcMain.handle(
+    "desktop:updateSettings",
+    (event, patch: Partial<DesktopSettings>) => {
+      if (!resolveProfileEntry(event)) {
+        throw new Error("未授权的桌面调用");
+      }
+      return applyUpdatedSettings(patch);
+    },
+  );
 }

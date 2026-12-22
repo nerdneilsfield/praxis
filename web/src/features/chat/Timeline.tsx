@@ -1445,6 +1445,7 @@ interface TimelineRowProps {
   onRevertTurn: () => void;
   execCount?: number;
   showCheckpoint?: boolean;
+  canRevert?: boolean;
 }
 
 const TimelineRow: React.FC<TimelineRowProps> = React.memo(
@@ -1474,6 +1475,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
     onRevertTurn,
     execCount = 0,
     showCheckpoint = false,
+    canRevert = false,
   }) => {
     const ringStyle = isSearchActiveMatch
       ? { boxShadow: "0 0 0 2px var(--signal)", borderRadius: "6px" }
@@ -1791,16 +1793,18 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
                 <FileDiff size={11} />
                 <span>看本轮 Diff</span>
               </button>
-              <button
-                type="button"
-                onClick={onRevertTurn}
-                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
-                style={{ color: "var(--warn)" }}
-                title="撤销最近一次文件改动（需在审批中心确认）"
-              >
-                <RotateCcw size={11} />
-                <span>回退到此</span>
-              </button>
+              {canRevert && (
+                <button
+                  type="button"
+                  onClick={onRevertTurn}
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
+                  style={{ color: "var(--warn)" }}
+                  title="撤销最近一次文件改动（需在审批中心确认）"
+                >
+                  <RotateCcw size={11} />
+                  <span>回退到此</span>
+                </button>
+              )}
               {item.turnId && (
                 <button
                   type="button"
@@ -2357,6 +2361,17 @@ export const Timeline: React.FC<TimelineProps> = ({
     }
     return map;
   }, [items]);
+
+  // session/revert only reverts the latest turn with recorded workspace changes.
+  const latestRevertableTurnId = useMemo(() => {
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i];
+      if (ev.kind === "workspace_changed" && ev.turn_id) {
+        return ev.turn_id;
+      }
+    }
+    return null;
+  }, [events]);
 
   // User turn entries for floating ConversationToc rail.
   const tocTurns = useMemo<TocTurnEntry[]>(() => {
@@ -3101,6 +3116,10 @@ export const Timeline: React.FC<TimelineProps> = ({
                   Boolean(item.turnId) &&
                   execCount > 0 &&
                   lastAssistantSeqByTurn.get(item.turnId) === item.seq;
+                const canRevert =
+                  showCheckpoint &&
+                  (Boolean(onRevert) ||
+                    (Boolean(item.turnId) && item.turnId === latestRevertableTurnId));
                 return (
                   <div
                     key={vRow.key}
@@ -3141,6 +3160,7 @@ export const Timeline: React.FC<TimelineProps> = ({
                       onRevertTurn={handleRevertTurn}
                       execCount={execCount}
                       showCheckpoint={showCheckpoint}
+                      canRevert={canRevert}
                     />
                   </div>
                 );

@@ -23,24 +23,9 @@
             xmlns="http://www.w3.org/2000/svg"
             aria-hidden="true"
           >
-            <rect width="64" height="64" rx="14" fill="#F7F4EC" />
-            <rect
-              x="7"
-              y="7"
-              width="50"
-              height="50"
-              rx="10"
-              fill="#FBE6D9"
-              stroke="#D94E1F"
-              stroke-width="3.2"
-            />
-            <path
-              d="M22 19.5V44.5M22 19.5H33M22 33H33M33 19.5A6.75 6.75 0 0 1 33 33M19 44.5H28"
-              stroke="#D94E1F"
-              stroke-width="3.8"
-              stroke-linecap="round"
-            />
-            <circle cx="44.5" cy="43.2" r="2.8" fill="#D94E1F" />
+            <rect x="2" y="2" width="60" height="60" rx="15" fill="#F7F4EC" stroke="#1B1F26" stroke-opacity="0.16" stroke-width="1.2" />
+            <path d="M18 14H25.5V19.5L33.5 27.5L25.5 35.5V50H18V14Z" fill="#1B1F26" />
+            <path d="M27.8 14H39.5A8.5 8.5 0 0 1 48 22.5V32.5A8.5 8.5 0 0 1 39.5 41H27.8L41.3 27.5L27.8 14Z" fill="#D94E1F" />
           </svg>
           <div class="brand-text">
             <h1>Praxis Desktop</h1>
@@ -73,7 +58,12 @@
                 <h2>本机快速连接</h2>
                 <p class="muted">自动拉起本机托管网关并完成配对，不终止后台守护进程。</p>
               </div>
-              <button id="quick-local-btn" type="button" class="btn btn-signal">
+              <button
+                id="quick-local-btn"
+                type="button"
+                class="btn btn-signal"
+                title="按住 Cmd/Ctrl 点击可在新窗口打开"
+              >
                 连接本机
               </button>
             </div>
@@ -98,6 +88,77 @@
               </button>
             </div>
             <div id="profiles-list" class="profiles-list"></div>
+          </section>
+
+          <section class="card settings-card">
+            <details id="settings-details" class="settings-details">
+              <summary class="settings-summary">
+                <div class="settings-summary-text">
+                  <h2>桌面偏好设置</h2>
+                  <p class="muted">启动行为、外部工具与全局唤起快捷键</p>
+                </div>
+                <div class="settings-summary-meta">
+                  <span id="settings-status" class="settings-status hidden"></span>
+                  <span class="settings-chevron" aria-hidden="true">▾</span>
+                </div>
+              </summary>
+
+              <div class="settings-body">
+                <div class="settings-switches">
+                  <label class="switch-row" for="setting-auto-connect">
+                    <span class="switch-label">启动时自动重连上次主机</span>
+                    <input id="setting-auto-connect" type="checkbox" class="switch-input" />
+                    <span class="switch-track" aria-hidden="true"></span>
+                  </label>
+
+                  <label class="switch-row" for="setting-minimize-tray">
+                    <span class="switch-label">关闭窗口时驻留系统托盘</span>
+                    <input id="setting-minimize-tray" type="checkbox" class="switch-input" />
+                    <span class="switch-track" aria-hidden="true"></span>
+                  </label>
+
+                  <label class="switch-row" for="setting-prevent-sleep">
+                    <span class="switch-label">长任务运行期间阻止系统休眠</span>
+                    <input id="setting-prevent-sleep" type="checkbox" class="switch-input" />
+                    <span class="switch-track" aria-hidden="true"></span>
+                  </label>
+
+                  <label class="switch-row" for="setting-open-login">
+                    <span class="switch-label">开机自启</span>
+                    <input id="setting-open-login" type="checkbox" class="switch-input" />
+                    <span class="switch-track" aria-hidden="true"></span>
+                  </label>
+                </div>
+
+                <div class="settings-selects">
+                  <div class="field">
+                    <label for="setting-editor">首选代码编辑器</label>
+                    <select id="setting-editor" class="input select-input"></select>
+                  </div>
+
+                  <div class="field">
+                    <label for="setting-terminal">首选外部终端</label>
+                    <select id="setting-terminal" class="input select-input"></select>
+                  </div>
+                </div>
+
+                <div class="field">
+                  <label for="setting-global-shortcut">全局唤起快捷键</label>
+                  <div class="input-group">
+                    <input
+                      id="setting-global-shortcut"
+                      type="text"
+                      class="input mono"
+                      placeholder="例如：CommandOrControl+Shift+P（留空禁用）"
+                    />
+                    <button id="save-shortcut-btn" type="button" class="btn btn-secondary">
+                      保存
+                    </button>
+                  </div>
+                  <p class="hint">修改失焦或点击保存立即生效，留空则禁用。</p>
+                </div>
+              </div>
+            </details>
           </section>
         </div>
 

@@ -96,6 +96,22 @@ button {
   display: none;
 }
 
+.desktop-drag-region {
+  -webkit-app-region: drag;
+}
+.desktop-drag-region button,
+.desktop-drag-region a,
+.desktop-drag-region input,
+.desktop-drag-region select,
+.desktop-drag-region textarea,
+.desktop-drag-region [role="tab"],
+.desktop-drag-region [role="button"] {
+  -webkit-app-region: no-drag;
+}
+.desktop-no-drag {
+  -webkit-app-region: no-drag;
+}
+
 ::selection {
   background: var(--accent-soft);
   color: var(--text-primary);

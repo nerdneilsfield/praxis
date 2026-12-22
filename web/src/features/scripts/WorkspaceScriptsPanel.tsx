@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Bot,
@@ -195,12 +195,15 @@ function loadCustomScripts(workspace: string): WorkspaceScriptItem[] {
   }
 }
 
-function saveCustomScripts(workspace: string, items: WorkspaceScriptItem[]): void {
-  if (!workspace || typeof window === "undefined") return;
+function saveCustomScripts(workspace: string, items: WorkspaceScriptItem[]): string | null {
+  if (!workspace || typeof window === "undefined") {
+    return "当前没有可用工作区";
+  }
   try {
     window.localStorage.setItem(customScriptsStorageKey(workspace), JSON.stringify(items));
-  } catch {
-    // ignore storage quota errors
+    return null;
+  } catch (err) {
+    return err instanceof Error ? err.message : "本地存储写入失败";
   }
 }
 
@@ -221,12 +224,13 @@ function loadAgentProfiles(): SavedAgentProfile[] {
   }
 }
 
-function saveAgentProfiles(profiles: SavedAgentProfile[]): void {
-  if (typeof window === "undefined") return;
+function saveAgentProfiles(profiles: SavedAgentProfile[]): string | null {
+  if (typeof window === "undefined") return "当前环境不支持本地存储";
   try {
     window.localStorage.setItem(PROFILES_STORAGE_KEY, JSON.stringify(profiles));
-  } catch {
-    // ignore storage quota errors
+    return null;
+  } catch (err) {
+    return err instanceof Error ? err.message : "本地存储写入失败";
   }
 }
 
@@ -246,6 +250,7 @@ export const WorkspaceScriptsPanel: React.FC<WorkspaceScriptsPanelProps> = ({
   // Discovered workspace scripts
   const [discoveredScripts, setDiscoveredScripts] = useState<WorkspaceScriptItem[]>([]);
   const [loadingScripts, setLoadingScripts] = useState(false);
+  const scanGenRef = useRef(0);
   const [customScripts, setCustomScripts] = useState<WorkspaceScriptItem[]>(() =>
     loadCustomScripts(workspace),
   );
@@ -274,11 +279,20 @@ export const WorkspaceScriptsPanel: React.FC<WorkspaceScriptsPanelProps> = ({
 
   useEffect(() => {
     setCustomScripts(loadCustomScripts(workspace));
+    setDiscoveredScripts([]);
   }, [workspace]);
 
+  useEffect(() => {
+    return () => {
+      scanGenRef.current += 1;
+    };
+  }, []);
+
   const readWorkspaceScripts = useCallback(async () => {
+    const gen = ++scanGenRef.current;
     if (!workspace) {
       setDiscoveredScripts([]);
+      setLoadingScripts(false);
       return;
     }
     setLoadingScripts(true);
@@ -297,6 +311,8 @@ export const WorkspaceScriptsPanel: React.FC<WorkspaceScriptsPanelProps> = ({
         readOptional("Makefile"),
         readOptional(".praxis/scripts.json"),
       ]);
+
+      if (scanGenRef.current !== gen) return;
 
       const next: WorkspaceScriptItem[] = [];
 
@@ -339,9 +355,12 @@ export const WorkspaceScriptsPanel: React.FC<WorkspaceScriptsPanelProps> = ({
         }
       }
 
+      if (scanGenRef.current !== gen) return;
       setDiscoveredScripts(next);
     } finally {
-      setLoadingScripts(false);
+      if (scanGenRef.current === gen) {
+        setLoadingScripts(false);
+      }
     }
   }, [workspace]);
 
@@ -452,8 +471,12 @@ export const WorkspaceScriptsPanel: React.FC<WorkspaceScriptsPanelProps> = ({
           : undefined,
     };
     const next = [item, ...customScripts];
+    const saveErr = saveCustomScripts(workspace, next);
+    if (saveErr) {
+      pushToast("error", `保存自定义脚本失败: ${saveErr}`);
+      return;
+    }
     setCustomScripts(next);
-    saveCustomScripts(workspace, next);
     setNewScriptName("");
     setNewScriptCmd("");
     setNewScriptPort("");
@@ -463,8 +486,12 @@ export const WorkspaceScriptsPanel: React.FC<WorkspaceScriptsPanelProps> = ({
 
   const handleDeleteCustomScript = (id: string) => {
     const next = customScripts.filter((s) => s.id !== id);
+    const saveErr = saveCustomScripts(workspace, next);
+    if (saveErr) {
+      pushToast("error", `删除自定义脚本失败: ${saveErr}`);
+      return;
+    }
     setCustomScripts(next);
-    saveCustomScripts(workspace, next);
   };
 
   const handleAddProfile = (e: React.FormEvent) => {
@@ -487,8 +514,12 @@ export const WorkspaceScriptsPanel: React.FC<WorkspaceScriptsPanelProps> = ({
       systemHint: profHint.trim() || undefined,
     };
     const next = [entry, ...profiles];
+    const saveErr = saveAgentProfiles(next);
+    if (saveErr) {
+      pushToast("error", `保存角色包失败: ${saveErr}`);
+      return;
+    }
     setProfiles(next);
-    saveAgentProfiles(next);
     setProfName("");
     setProfNotes("");
     setProfHint("");
@@ -498,8 +529,12 @@ export const WorkspaceScriptsPanel: React.FC<WorkspaceScriptsPanelProps> = ({
 
   const handleDeleteProfile = (id: string) => {
     const next = profiles.filter((p) => p.id !== id);
+    const saveErr = saveAgentProfiles(next);
+    if (saveErr) {
+      pushToast("error", `删除角色包失败: ${saveErr}`);
+      return;
+    }
     setProfiles(next);
-    saveAgentProfiles(next);
   };
 
   const handleSpawnProfile = async (profile: SavedAgentProfile) => {

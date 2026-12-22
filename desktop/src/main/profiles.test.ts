@@ -3,7 +3,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { resolveBinary } from "./binary";
-import { buildGatewayEnv, STRIPPED_GATEWAY_ENV_VARS } from "./gateway";
+import { extractLaunchTargets, parseDeepLink } from "./deeplink";
+import {
+  buildGatewayEnv,
+  ManagedGateway,
+  STRIPPED_GATEWAY_ENV_VARS,
+} from "./gateway";
 import {
   assertLocalFileAccess,
   LOCAL_ONLY_ERROR,
@@ -18,7 +23,13 @@ import {
   validateDirectUrl,
   validateSshHost,
 } from "./profiles";
+import { DEFAULT_DESKTOP_SETTINGS, SettingsStore } from "./settings";
 import { parseSshConfig } from "./sshConfig";
+import {
+  buildEditorInvocation,
+  detectEditors,
+  findInPath,
+} from "./tools";
 
 const tempDirs: string[] = [];
 
@@ -360,5 +371,346 @@ Host lab-mac
       },
     );
     expect(revealed).toEqual([path.resolve(os.homedir(), "praxis-output.log")]);
+  });
+});
+
+describe("SettingsStore", () => {
+  test("returns default settings when file does not exist and persists validated updates", () => {
+    const dir = makeTempDir();
+    const store = new SettingsStore(dir);
+
+    expect(store.getSettings()).toEqual(DEFAULT_DESKTOP_SETTINGS);
+
+    const updated = store.updateSettings({
+      autoConnectLastProfile: true,
+      minimizeToTrayOnClose: false,
+      globalShortcut: "  CommandOrControl+Alt+P  ",
+      preferredEditor: "cursor",
+      preferredTerminal: "ghostty",
+      preventSleepWhenBusy: false,
+      openAtLogin: true,
+    });
+    expect(updated).toEqual({
+      autoConnectLastProfile: true,
+      minimizeToTrayOnClose: false,
+      globalShortcut: "CommandOrControl+Alt+P",
+      preferredEditor: "cursor",
+      preferredTerminal: "ghostty",
+      preventSleepWhenBusy: false,
+      openAtLogin: true,
+    });
+
+    const reloaded = new SettingsStore(dir);
+    expect(reloaded.getSettings()).toEqual(updated);
+
+    expect(() =>
+      store.updateSettings({
+        autoConnectLastProfile: "yes" as unknown as boolean,
+      }),
+    ).toThrow(/必须为布尔值/);
+    expect(() => store.updateSettings({ preferredEditor: "   " })).toThrow(
+      /不能为空/,
+    );
+    expect(() =>
+      store.updateSettings({ globalShortcut: "Ctrl+\nP" }),
+    ).toThrow(/控制字符/);
+  });
+
+  test("persists window bounds per key and heals corrupt settings.json", () => {
+    const dir = makeTempDir();
+    const store = new SettingsStore(dir);
+
+    store.saveWindowBounds("hub", {
+      x: 100.4,
+      y: 200.6,
+      width: 1200.2,
+      height: 800.8,
+      maximized: false,
+    });
+    store.saveWindowBounds("prof-1", {
+      width: 1440,
+      height: 900,
+      maximized: true,
+    });
+
+    expect(store.getWindowBounds("hub")).toEqual({
+      x: 100,
+      y: 201,
+      width: 1200,
+      height: 801,
+      maximized: false,
+    });
+    expect(store.getWindowBounds("prof-1")).toEqual({
+      width: 1440,
+      height: 900,
+      maximized: true,
+    });
+    expect(() =>
+      store.saveWindowBounds("hub", { width: 0, height: 600 }),
+    ).toThrow(/正数/);
+
+    fs.writeFileSync(path.join(dir, "settings.json"), "{broken", "utf8");
+    expect(store.getSettings()).toEqual(DEFAULT_DESKTOP_SETTINGS);
+    expect(store.getWindowBounds("hub")).toBeUndefined();
+  });
+});
+
+describe("tools.buildEditorInvocation", () => {
+  test("builds local editor invocations with optional line and column", () => {
+    expect(
+      buildEditorInvocation("cursor", "/usr/local/bin/cursor", "/tmp/a.ts", {
+        line: 42,
+        column: 7,
+      }),
+    ).toEqual({
+      command: "/usr/local/bin/cursor",
+      args: ["--goto", "/tmp/a.ts:42:7"],
+    });
+
+    expect(
+      buildEditorInvocation("zed", "zed", "/tmp/b.rs", { line: 10 }),
+    ).toEqual({
+      command: "zed",
+      args: ["/tmp/b.rs:10"],
+    });
+  });
+
+  test("builds Remote-SSH invocations and rejects invalid sshHost or unsupported editor", () => {
+    expect(
+      buildEditorInvocation("code", "code", "/srv/app/main.rs", {
+        sshHost: "gpu-01",
+        line: 18,
+        column: 3,
+      }),
+    ).toEqual({
+      command: "code",
+      args: ["--remote", "ssh-remote+gpu-01", "--goto", "/srv/app/main.rs:18:3"],
+    });
+
+    expect(
+      buildEditorInvocation("cursor", "cursor", "/srv/app", {
+        sshHost: "gpu-01",
+        isDirectory: true,
+      }),
+    ).toEqual({
+      command: "cursor",
+      args: ["--folder-uri", "vscode-remote://ssh-remote+gpu-01/srv/app"],
+    });
+
+    expect(
+      buildEditorInvocation("zed", "zed", "/srv/app/lib.rs", {
+        sshHost: "gpu-01",
+        line: 9,
+      }),
+    ).toEqual({
+      command: "zed",
+      args: ["ssh://gpu-01/srv/app/lib.rs:9"],
+    });
+
+    expect(() =>
+      buildEditorInvocation("code", "code", "/srv/app", {
+        sshHost: "-oProxyCommand=id",
+      }),
+    ).toThrow(/不能以 '-' 开头/);
+
+    expect(() =>
+      buildEditorInvocation("code", "code", "/srv/app", {
+        sshHost: "bad host",
+      }),
+    ).toThrow(/不能包含空白/);
+
+    expect(() =>
+      buildEditorInvocation("subl", "subl", "/srv/app", {
+        sshHost: "gpu-01",
+      }),
+    ).toThrow(/不支持 Remote-SSH/);
+  });
+
+  test("win32 findInPath and detectEditors skip extensionless scripts and prefer .exe/.cmd", () => {
+    const dir1 = makeTempDir();
+    const dir2 = makeTempDir();
+
+    // Extensionless POSIX shell scripts (as in VS Code/Cursor/Windsurf bin/ dirs)
+    fs.writeFileSync(path.join(dir1, "code"), "#!/bin/sh\n", "utf8");
+    fs.writeFileSync(path.join(dir1, "cursor"), "#!/bin/sh\n", "utf8");
+    fs.writeFileSync(path.join(dir1, "subl"), "#!/bin/sh\n", "utf8");
+
+    // Same dir has code.cmd alongside extensionless code
+    fs.writeFileSync(path.join(dir1, "code.cmd"), "@echo off\r\n", "utf8");
+    // Later dir has cursor.cmd
+    fs.writeFileSync(path.join(dir2, "cursor.cmd"), "@echo off\r\n", "utf8");
+    // Both .cmd and .exe exist -> .exe wins
+    fs.writeFileSync(path.join(dir1, "zed.cmd"), "@echo off\r\n", "utf8");
+    fs.writeFileSync(path.join(dir1, "zed.exe"), "", "utf8");
+
+    const prevPath = process.env.PATH;
+    process.env.PATH = `${dir1}${path.delimiter}${dir2}`;
+    try {
+      expect(findInPath("code", "win32")).toBe(path.join(dir1, "code.cmd"));
+      expect(findInPath("cursor", "win32")).toBe(path.join(dir2, "cursor.cmd"));
+      expect(findInPath("zed", "win32")).toBe(path.join(dir1, "zed.exe"));
+      expect(findInPath("subl", "win32")).toBeNull();
+
+      const editors = detectEditors("win32");
+      const byId = new Map(editors.map((e) => [e.id, e]));
+      expect(byId.get("code")).toMatchObject({
+        available: true,
+        command: path.join(dir1, "code.cmd"),
+      });
+      expect(byId.get("cursor")).toMatchObject({
+        available: true,
+        command: path.join(dir2, "cursor.cmd"),
+      });
+      expect(byId.get("zed")).toMatchObject({
+        available: true,
+        command: path.join(dir1, "zed.exe"),
+      });
+      expect(byId.get("subl")).toMatchObject({
+        available: false,
+        command: "subl",
+      });
+    } finally {
+      process.env.PATH = prevPath;
+    }
+  });
+});
+
+describe("deeplink", () => {
+  test("parses valid session, open, and profile URLs and rejects invalid ones", () => {
+    expect(parseDeepLink("praxis://session/sess-123")).toEqual({
+      kind: "session",
+      sessionId: "sess-123",
+    });
+    expect(parseDeepLink("praxis://session/sess-123?profile=gpu-box")).toEqual({
+      kind: "session",
+      sessionId: "sess-123",
+      profile: "gpu-box",
+    });
+    expect(
+      parseDeepLink("praxis://open?workspace=%2Ftmp%2Frepo&profile=local"),
+    ).toEqual({
+      kind: "open",
+      workspace: "/tmp/repo",
+      profile: "local",
+    });
+    expect(parseDeepLink("praxis://profile/my-server")).toEqual({
+      kind: "profile",
+      profile: "my-server",
+    });
+
+    expect(parseDeepLink("https://example.com/session/1")).toBeNull();
+    expect(parseDeepLink("praxis://user@session/1")).toBeNull();
+    expect(parseDeepLink("praxis://session/")).toBeNull();
+    expect(parseDeepLink("praxis://session/a/b")).toBeNull();
+    expect(parseDeepLink("praxis://open")).toBeNull();
+    expect(parseDeepLink("praxis://profile/")).toBeNull();
+    expect(parseDeepLink("praxis://session/abc\x00")).toBeNull();
+    expect(parseDeepLink("praxis://unknown/abc")).toBeNull();
+  });
+
+  test("extractLaunchTargets separates deep links and directory arguments", () => {
+    const wsDir = makeTempDir();
+    const res = extractLaunchTargets([
+      "/Applications/Electron",
+      "dist/main/index.js",
+      "--ozone-platform=wayland",
+      "praxis://session/abc?profile=local",
+      wsDir,
+      "praxis://invalid/foo",
+    ]);
+    expect(res).toEqual({
+      deepLinks: [{ kind: "session", sessionId: "abc", profile: "local" }],
+      workspaceDir: path.resolve(wsDir),
+    });
+  });
+});
+
+describe("ManagedGateway crash monitoring", () => {
+  function writeMockGatewayExecutable(
+    dir: string,
+    name: string,
+    jsBody: string,
+  ): string {
+    const jsPath = path.join(dir, `${name}.js`);
+    fs.writeFileSync(jsPath, jsBody, "utf8");
+    if (process.platform === "win32") {
+      const cmdPath = path.join(dir, `${name}.cmd`);
+      fs.writeFileSync(cmdPath, `@echo off\r\n"${process.execPath}" "${jsPath}"\r\n`, "utf8");
+      return cmdPath;
+    }
+    const shPath = path.join(dir, `${name}.sh`);
+    fs.writeFileSync(shPath, `#!/bin/sh\nexec "${process.execPath}" "${jsPath}"\n`, {
+      encoding: "utf8",
+      mode: 0o755,
+    });
+    return shPath;
+  }
+
+  test("triggers onUnexpectedExit and buffers logs on crash, but not on stop()", async () => {
+    const dir = makeTempDir();
+    const crashBin = writeMockGatewayExecutable(
+      dir,
+      "mock-crash-gateway",
+      `
+console.log(JSON.stringify({ url: "http://127.0.0.1:39123", pair_code: "p1", port: 39123 }));
+console.error("fatal boom from mock gateway");
+setTimeout(() => process.exit(2), 40);
+`,
+    );
+
+    const profile = {
+      id: "prof-crash",
+      name: "Crash Test",
+      kind: "local" as const,
+      createdAt: Date.now(),
+    };
+
+    const gw1 = new ManagedGateway();
+    let unexpectedInfo: { code: number | null; stderr: string } | null = null;
+    const exitPromise = new Promise<void>((resolve) => {
+      void gw1
+        .start(profile, crashBin, {
+          onUnexpectedExit: (info) => {
+            unexpectedInfo = { code: info.code, stderr: info.stderr };
+            resolve();
+          },
+        })
+        .then((ready) => {
+          expect(ready.url).toBe("http://127.0.0.1:39123");
+          expect(gw1.isRunning()).toBe(true);
+        });
+    });
+
+    await exitPromise;
+    expect(unexpectedInfo).not.toBeNull();
+    expect(unexpectedInfo!.code).toBe(2);
+    expect(unexpectedInfo!.stderr).toContain("fatal boom from mock gateway");
+    expect(gw1.isRunning()).toBe(false);
+    expect(gw1.getStatus(profile.id).state).toBe("crashed");
+    expect(gw1.getLogs()).toContain("fatal boom from mock gateway");
+
+    const cleanBin = writeMockGatewayExecutable(
+      dir,
+      "mock-clean-gateway",
+      `
+process.stdin.resume();
+process.stdin.on("end", () => process.exit(0));
+console.log(JSON.stringify({ url: "http://127.0.0.1:39124", pair_code: "p2", port: 39124 }));
+`,
+    );
+    const gw2 = new ManagedGateway();
+    let cleanUnexpectedExitCalled = false;
+    const ready2 = await gw2.start(profile, cleanBin, {
+      onUnexpectedExit: () => {
+        cleanUnexpectedExitCalled = true;
+      },
+    });
+    expect(ready2.url).toBe("http://127.0.0.1:39124");
+    expect(gw2.isRunning()).toBe(true);
+
+    await gw2.stop();
+    expect(cleanUnexpectedExitCalled).toBe(false);
+    expect(gw2.isRunning()).toBe(false);
+    expect(gw2.getStatus(profile.id).state).toBe("stopped");
   });
 });

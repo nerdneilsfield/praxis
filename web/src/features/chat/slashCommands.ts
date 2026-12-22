@@ -400,7 +400,11 @@ export async function executeSlashOrBang(
       return true;
     case "/handoff-open":
       if (typeof window !== "undefined") {
-        window.dispatchEvent(new CustomEvent("praxis:open-handoff"));
+        window.dispatchEvent(
+          new CustomEvent("praxis:open-handoff", {
+            detail: { sessionId: ctx.sessionId, workspace: ctx.workspace },
+          }),
+        );
       }
       return true;
     case "/distill-wizard":
@@ -439,7 +443,11 @@ export async function executeSlashOrBang(
     case "/digest":
       store.openRightTab("memory");
       if (typeof window !== "undefined") {
-        window.dispatchEvent(new CustomEvent("praxis:trigger-memory-digest"));
+        window.dispatchEvent(
+          new CustomEvent("praxis:trigger-memory-digest", {
+            detail: { sessionId: ctx.sessionId, workspace: ctx.workspace },
+          }),
+        );
       }
       return true;
     case "/context":

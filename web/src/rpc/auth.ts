@@ -42,10 +42,14 @@ export async function loginWithToken(token: string): Promise<void> {
 }
 
 export async function logout(): Promise<void> {
-  await fetch("/api/auth/logout", {
+  const res = await fetch("/api/auth/logout", {
     method: "POST",
     credentials: "same-origin",
   });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || `Logout failed (${res.status})`);
+  }
 }
 
 export async function mintArtifactDownloadUrl(
@@ -193,6 +197,7 @@ export async function uploadSessionFileResumable(
   file: File,
   opts?: {
     uploadId?: string;
+    expectedLastModified?: number;
     signal?: AbortSignal;
     onProgress?: (p: { loaded: number; total: number; pct: number; uploadId: string }) => void;
   },
@@ -203,17 +208,21 @@ export async function uploadSessionFileResumable(
 
   const fileName = file.name || "upload.bin";
   const contentType = file.type || "application/octet-stream";
-  const uploadId = opts?.uploadId || generateUploadId();
+  const modifiedChanged =
+    opts?.expectedLastModified !== undefined &&
+    file.lastModified !== opts.expectedLastModified;
+  const canResume = Boolean(opts?.uploadId) && !modifiedChanged;
+  const uploadId = canResume ? opts!.uploadId! : generateUploadId();
 
   let offset = 0;
-  if (opts?.uploadId) {
-    const status = await queryUploadStatus(sessionId, uploadId, fileName, opts.signal);
-    if (opts.signal?.aborted) {
+  if (canResume) {
+    const status = await queryUploadStatus(sessionId, uploadId, fileName, opts?.signal);
+    if (opts?.signal?.aborted) {
       throw makeAbortError(opts.signal);
     }
     offset = status.exists && status.size <= file.size ? status.size : 0;
     if (status.exists && status.size === file.size) {
-      opts.onProgress?.({ loaded: file.size, total: file.size, pct: 100, uploadId });
+      opts?.onProgress?.({ loaded: file.size, total: file.size, pct: 100, uploadId });
       return {
         path: status.path,
         name: status.name || fileName,

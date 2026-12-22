@@ -1,6 +1,9 @@
 import type {
   ConnectionProfile,
+  DesktopDetectedTool,
   DesktopProfileKind,
+  DesktopSettings,
+  HubConnectOptions,
   HubConnectResult,
   HubState,
   PraxisHubBridge,
@@ -20,6 +23,7 @@ let state: HubState | null = null;
 let selectedKind: DesktopProfileKind = "ssh";
 let editingProfile: ConnectionProfile | null = null;
 let busy = false;
+let settingsStatusTimer: number | null = null;
 
 const el = {
   platformBadge: mustGet<HTMLSpanElement>("platform-badge"),
@@ -59,6 +63,15 @@ const el = {
   formError: mustGet<HTMLParagraphElement>("form-error"),
   saveOnlyBtn: mustGet<HTMLButtonElement>("save-only-btn"),
   saveConnectBtn: mustGet<HTMLButtonElement>("save-connect-btn"),
+  settingsStatus: mustGet<HTMLSpanElement>("settings-status"),
+  settingAutoConnect: mustGet<HTMLInputElement>("setting-auto-connect"),
+  settingMinimizeTray: mustGet<HTMLInputElement>("setting-minimize-tray"),
+  settingPreventSleep: mustGet<HTMLInputElement>("setting-prevent-sleep"),
+  settingOpenLogin: mustGet<HTMLInputElement>("setting-open-login"),
+  settingEditor: mustGet<HTMLSelectElement>("setting-editor"),
+  settingTerminal: mustGet<HTMLSelectElement>("setting-terminal"),
+  settingGlobalShortcut: mustGet<HTMLInputElement>("setting-global-shortcut"),
+  saveShortcutBtn: mustGet<HTMLButtonElement>("save-shortcut-btn"),
 };
 
 function mustGet<T extends HTMLElement>(id: string): T {
@@ -134,6 +147,7 @@ function applyKindVisibility(kind: DesktopProfileKind): void {
 
 function renderPlatformControls(): void {
   if (!state) return;
+  document.documentElement.dataset.platform = state.platform;
   const isWin = state.platform === "win32";
   el.platformBadge.textContent = platformLabel(state.platform);
   el.localQuickCard.classList.toggle("hidden", isWin);
@@ -206,7 +220,11 @@ function renderProfiles(): void {
     return;
   }
 
+  const activeIds = new Set(state.activeProfileIds);
+
   for (const profile of state.profiles) {
+    const isActive = activeIds.has(profile.id);
+
     const row = document.createElement("div");
     row.className = "profile-item";
 
@@ -226,6 +244,13 @@ function renderProfiles(): void {
     nameEl.className = "profile-name";
     nameEl.textContent = profile.name;
     titleRow.appendChild(nameEl);
+
+    if (isActive) {
+      const activeEl = document.createElement("span");
+      activeEl.className = "active-tag";
+      activeEl.textContent = "运行中";
+      titleRow.appendChild(activeEl);
+    }
 
     if (profile.kind === "direct" && profile.hasStoredToken) {
       const tokEl = document.createElement("span");
@@ -258,11 +283,34 @@ function renderProfiles(): void {
     const actions = document.createElement("div");
     actions.className = "profile-actions";
 
-    const connectBtn = document.createElement("button");
-    connectBtn.type = "button";
-    connectBtn.className = "btn btn-primary btn-sm";
-    connectBtn.textContent = "连接";
-    connectBtn.addEventListener("click", () => void handleConnectProfile(profile.id));
+    if (isActive) {
+      const focusBtn = document.createElement("button");
+      focusBtn.type = "button";
+      focusBtn.className = "btn btn-primary btn-sm";
+      focusBtn.textContent = "聚焦窗口";
+      focusBtn.addEventListener("click", () => void handleFocusProfile(profile.id));
+      actions.appendChild(focusBtn);
+    } else {
+      const connectBtn = document.createElement("button");
+      connectBtn.type = "button";
+      connectBtn.className = "btn btn-primary btn-sm";
+      connectBtn.textContent = "连接";
+      connectBtn.addEventListener("click", () => void handleConnectProfile(profile.id));
+      actions.appendChild(connectBtn);
+
+      const newWinBtn = document.createElement("button");
+      newWinBtn.type = "button";
+      newWinBtn.className = "btn btn-secondary btn-sm";
+      newWinBtn.textContent = "新窗口";
+      newWinBtn.addEventListener(
+        "click",
+        () =>
+          void handleConnectProfile(profile.id, "connect", {
+            newWindow: true,
+          }),
+      );
+      actions.appendChild(newWinBtn);
+    }
 
     const editBtn = document.createElement("button");
     editBtn.type = "button";
@@ -276,13 +324,109 @@ function renderProfiles(): void {
     delBtn.textContent = "删除";
     delBtn.addEventListener("click", () => void handleDeleteProfile(profile.id));
 
-    actions.appendChild(connectBtn);
     actions.appendChild(editBtn);
     actions.appendChild(delBtn);
 
     row.appendChild(main);
     row.appendChild(actions);
     el.profilesList.appendChild(row);
+  }
+}
+
+function populateToolSelect(
+  select: HTMLSelectElement,
+  tools: DesktopDetectedTool[],
+  selectedValue: string,
+  includeRemoteInfo: boolean,
+): void {
+  select.innerHTML = "";
+
+  const autoOpt = document.createElement("option");
+  autoOpt.value = "auto";
+  autoOpt.textContent = "自动探测（默认）";
+  select.appendChild(autoOpt);
+
+  let matched = selectedValue === "auto" || !selectedValue;
+  for (const tool of tools) {
+    const opt = document.createElement("option");
+    opt.value = tool.id;
+    const avail = tool.available ? "可用" : "未安装";
+    const remote = includeRemoteInfo
+      ? tool.supportsSshRemote
+        ? " · 支持 Remote-SSH"
+        : " · 仅本机"
+      : "";
+    opt.textContent = `${tool.name} (${avail}${remote})`;
+    select.appendChild(opt);
+    if (tool.id === selectedValue) {
+      matched = true;
+    }
+  }
+
+  if (!matched && selectedValue) {
+    const customOpt = document.createElement("option");
+    customOpt.value = selectedValue;
+    customOpt.textContent = selectedValue;
+    select.appendChild(customOpt);
+  }
+
+  select.value = selectedValue || "auto";
+}
+
+function renderSettings(): void {
+  if (!state) return;
+  const s = state.settings;
+  el.settingAutoConnect.checked = s.autoConnectLastProfile;
+  el.settingMinimizeTray.checked = s.minimizeToTrayOnClose;
+  el.settingPreventSleep.checked = s.preventSleepWhenBusy;
+  el.settingOpenLogin.checked = s.openAtLogin;
+  populateToolSelect(
+    el.settingEditor,
+    state.editors,
+    s.preferredEditor,
+    true,
+  );
+  populateToolSelect(
+    el.settingTerminal,
+    state.terminals,
+    s.preferredTerminal,
+    false,
+  );
+  if (document.activeElement !== el.settingGlobalShortcut) {
+    el.settingGlobalShortcut.value = s.globalShortcut;
+  }
+}
+
+function showSettingsStatus(text: string, isError = false): void {
+  if (settingsStatusTimer !== null) {
+    window.clearTimeout(settingsStatusTimer);
+    settingsStatusTimer = null;
+  }
+  el.settingsStatus.textContent = text;
+  el.settingsStatus.classList.remove("hidden", "is-error");
+  if (isError) {
+    el.settingsStatus.classList.add("is-error");
+  }
+  settingsStatusTimer = window.setTimeout(() => {
+    el.settingsStatus.classList.add("hidden");
+    el.settingsStatus.classList.remove("is-error");
+    el.settingsStatus.textContent = "";
+    settingsStatusTimer = null;
+  }, 2400);
+}
+
+async function saveSettingsPatch(patch: Partial<DesktopSettings>): Promise<void> {
+  try {
+    const updated = await hub.updateSettings(patch);
+    if (state) {
+      state.settings = updated;
+    }
+    renderSettings();
+    showSettingsStatus("已保存");
+  } catch (err) {
+    renderSettings();
+    const message = err instanceof Error ? err.message : "保存设置失败";
+    showSettingsStatus(message, true);
   }
 }
 
@@ -368,18 +512,28 @@ async function handleSave(connectAfter: boolean): Promise<void> {
 async function handleConnectProfile(
   id: string,
   activeLabel = "connect",
+  opts?: HubConnectOptions,
 ): Promise<void> {
   if (busy) return;
   hideError();
   setBusy(true, activeLabel);
   try {
-    const result: HubConnectResult = await hub.connectProfile(id);
+    const result: HubConnectResult = await hub.connectProfile(id, opts);
+    await reloadState();
     if (!result.ok) {
       showError(result.error ?? "连接失败", result.stderr);
-      await reloadState();
     }
   } finally {
     setBusy(false);
+  }
+}
+
+async function handleFocusProfile(id: string): Promise<void> {
+  if (busy) return;
+  hideError();
+  const focused = await hub.focusProfileWindow(id);
+  if (!focused) {
+    await reloadState();
   }
 }
 
@@ -397,6 +551,7 @@ async function reloadState(): Promise<void> {
   renderPlatformControls();
   renderSshChips(state.sshHosts);
   renderProfiles();
+  renderSettings();
   if (state.lastError) {
     showError(state.lastError.message, state.lastError.stderr);
   }
@@ -422,16 +577,23 @@ function wireEvents(): void {
     if (dir) el.quickLocalWs.value = dir;
   });
 
-  el.quickLocalBtn.addEventListener("click", async () => {
+  el.quickLocalBtn.addEventListener("click", async (event) => {
     if (busy) return;
     hideError();
     setBusy(true, "local");
     try {
       const ws = el.quickLocalWs.value.trim() || undefined;
-      const res = await hub.quickConnectLocal(ws);
+      const openNewWindow =
+        event.metaKey ||
+        event.ctrlKey ||
+        (state !== null && state.activeProfileIds.length > 0);
+      const res = await hub.quickConnectLocal(
+        ws,
+        openNewWindow ? { newWindow: true } : undefined,
+      );
+      await reloadState();
       if (!res.ok) {
         showError(res.error ?? "本机连接失败", res.stderr);
-        await reloadState();
       }
     } finally {
       setBusy(false);
@@ -464,6 +626,59 @@ function wireEvents(): void {
 
   el.saveConnectBtn.addEventListener("click", () => {
     void handleSave(true);
+  });
+
+  el.settingAutoConnect.addEventListener("change", () => {
+    void saveSettingsPatch({
+      autoConnectLastProfile: el.settingAutoConnect.checked,
+    });
+  });
+
+  el.settingMinimizeTray.addEventListener("change", () => {
+    void saveSettingsPatch({
+      minimizeToTrayOnClose: el.settingMinimizeTray.checked,
+    });
+  });
+
+  el.settingPreventSleep.addEventListener("change", () => {
+    void saveSettingsPatch({
+      preventSleepWhenBusy: el.settingPreventSleep.checked,
+    });
+  });
+
+  el.settingOpenLogin.addEventListener("change", () => {
+    void saveSettingsPatch({
+      openAtLogin: el.settingOpenLogin.checked,
+    });
+  });
+
+  el.settingEditor.addEventListener("change", () => {
+    void saveSettingsPatch({ preferredEditor: el.settingEditor.value });
+  });
+
+  el.settingTerminal.addEventListener("change", () => {
+    void saveSettingsPatch({ preferredTerminal: el.settingTerminal.value });
+  });
+
+  const commitGlobalShortcut = () => {
+    const nextValue = el.settingGlobalShortcut.value.trim();
+    if (state && nextValue === state.settings.globalShortcut) return;
+    void saveSettingsPatch({ globalShortcut: nextValue });
+  };
+
+  el.settingGlobalShortcut.addEventListener("blur", commitGlobalShortcut);
+  el.settingGlobalShortcut.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      void saveSettingsPatch({
+        globalShortcut: el.settingGlobalShortcut.value.trim(),
+      });
+    }
+  });
+  el.saveShortcutBtn.addEventListener("click", () => {
+    void saveSettingsPatch({
+      globalShortcut: el.settingGlobalShortcut.value.trim(),
+    });
   });
 }
 
