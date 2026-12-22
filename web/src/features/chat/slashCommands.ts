@@ -90,6 +90,18 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   { name: "/diff", usage: "/diff [head|staged|unstaged]", desc: "打开右侧 Git / Turn Diff 面板", group: "tools" },
   { name: "/jobs", usage: "/jobs", desc: "查看后台持久作业与实时日志", group: "tools" },
   { name: "/artifacts", usage: "/artifacts", desc: "查看与预览会话归档产物", group: "tools" },
+  { name: "/memory", usage: "/memory", desc: "打开右侧项目记忆与沉淀抽屉", group: "context" },
+  { name: "/digest", usage: "/digest", desc: "打开记忆面板并触发会话摘要提炼", group: "context" },
+  { name: "/ports", usage: "/ports", desc: "打开右侧本地端口转发与预览面板", group: "tools" },
+  { name: "/trace", usage: "/trace", desc: "打开右侧调用链与执行追踪面板", group: "tools" },
+  { name: "/prompts", usage: "/prompts", desc: "打开常用 Prompt 模板与微应用库", group: "tools" },
+  { name: "/advisor", usage: "/advisor [主题]", desc: "请独立顾问提供 Second Opinion", group: "tools" },
+  { name: "/committee", usage: "/committee [主题]", desc: "双专家会诊（根因分析与方案评审）", group: "tools" },
+  { name: "/handoff-open", usage: "/handoff-open", desc: "打开交接弹窗并直开新会话", group: "tools" },
+  { name: "/distill-wizard", usage: "/distill-wizard [目标]", desc: "打开创作沉淀向导（热创建 Skill / Prompt App）", group: "context" },
+  { name: "/scripts", usage: "/scripts", desc: "打开右侧项目脚本与角色包面板", group: "tools" },
+  { name: "/split", usage: "/split [session|terminal|files|port|off]", desc: "开启或切换双栏分屏工作台", group: "nav" },
+  { name: "/wide", usage: "/wide", desc: "切换对话区宽屏 / 标准宽度", group: "nav" },
   { name: "/schedule", usage: "/schedule [every 30m 指令]", desc: "管理或添加会话定时任务", group: "tools" },
   { name: "/sources", usage: "/sources", desc: "查看本会话网络检索与引用来源", group: "tools" },
   {
@@ -353,6 +365,82 @@ export async function executeSlashOrBang(
     }
     case "/sources":
       store.openRightTab("web");
+      return true;
+    case "/memory":
+      store.openRightTab("memory");
+      return true;
+    case "/ports":
+      store.openRightTab("ports");
+      return true;
+    case "/trace":
+      store.openRightTab("trace");
+      return true;
+    case "/prompts":
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("praxis:open-prompts"));
+      }
+      return true;
+    case "/advisor":
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent("praxis:open-advisor", {
+            detail: { mode: "advisor", prompt: arg || undefined },
+          }),
+        );
+      }
+      return true;
+    case "/committee":
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent("praxis:open-advisor", {
+            detail: { mode: "committee", prompt: arg || undefined },
+          }),
+        );
+      }
+      return true;
+    case "/handoff-open":
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("praxis:open-handoff"));
+      }
+      return true;
+    case "/distill-wizard":
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(
+          new CustomEvent("praxis:open-distill", {
+            detail: { goal: arg || undefined },
+          }),
+        );
+      }
+      return true;
+    case "/scripts":
+      store.openRightTab("scripts");
+      return true;
+    case "/split": {
+      const sub = arg.toLowerCase();
+      if (sub === "off" || sub === "close") {
+        store.setSplitSecondary(null);
+      } else if (sub === "session" || sub === "terminal" || sub === "files" || sub === "port") {
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(
+            new CustomEvent("praxis:toggle-split", { detail: { kind: sub } }),
+          );
+        }
+      } else if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("praxis:toggle-split"));
+      }
+      return true;
+    }
+    case "/wide": {
+      store.toggleChatWide();
+      const wide = useAppStore.getState().chatWide;
+      store.pushToast("info", wide ? "已切换为宽屏对话布局" : "已恢复标准对话宽度");
+      return true;
+    }
+    case "/digest":
+      store.openRightTab("memory");
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("praxis:trigger-memory-digest"));
+      }
       return true;
     case "/context":
     case "/usage":

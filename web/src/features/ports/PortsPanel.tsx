@@ -1,0 +1,576 @@
+import React, { useCallback, useEffect, useState } from "react";
+import { createPortal } from "react-dom";
+import {
+  Check,
+  Copy,
+  ExternalLink,
+  Eye,
+  Globe,
+  Loader2,
+  Pin,
+  Plus,
+  RefreshCw,
+  Trash2,
+  X,
+} from "lucide-react";
+import { rpc } from "../../rpc/client";
+import { useAppStore } from "../../stores/app";
+import { copyText } from "@/utils/clipboard";
+import {
+  ResponsiveViewportBar,
+  viewportContainerStyle,
+  type ViewportPresetId,
+} from "../../components/PinnedAppsModal";
+
+export interface ForwardedPortInfo {
+  id: string;
+  port: number;
+  label?: string | null;
+  session_id?: string | null;
+  workspace?: string | null;
+  created_at?: number;
+}
+
+export interface PortsPanelProps {
+  sessionId: string | null;
+  workspace: string;
+}
+
+type PortsRpcCaller = {
+  call: (method: string, params?: Record<string, unknown>) => Promise<unknown>;
+};
+
+const portsRpc = rpc as unknown as PortsRpcCaller;
+
+const PRESET_PORTS = [3000, 5173, 8000, 8080];
+
+function unwrapPortsList(res: unknown): ForwardedPortInfo[] {
+  if (Array.isArray(res)) {
+    return res as ForwardedPortInfo[];
+  }
+  if (res && typeof res === "object" && Array.isArray((res as Record<string, unknown>).ports)) {
+    return (res as Record<string, unknown>).ports as ForwardedPortInfo[];
+  }
+  return [];
+}
+
+function buildPortProxyPath(id: string, subPath = "/"): string {
+  const cleanSub = subPath.startsWith("/") ? subPath : `/${subPath}`;
+  return `/api/ports/${encodeURIComponent(id)}${cleanSub}`;
+}
+
+export const PortsPanel: React.FC<PortsPanelProps> = ({ sessionId, workspace }) => {
+  const pushToast = useAppStore((s) => s.pushToast);
+
+  const [ports, setPorts] = useState<ForwardedPortInfo[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const [portInput, setPortInput] = useState("3000");
+  const [labelInput, setLabelInput] = useState("");
+  const [forwarding, setForwarding] = useState(false);
+  const [closingId, setClosingId] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const [previewPort, setPreviewPort] = useState<ForwardedPortInfo | null>(null);
+  const [previewSubPath, setPreviewSubPath] = useState("/");
+  const [previewAddressInput, setPreviewAddressInput] = useState("/");
+  const [previewNonce, setPreviewNonce] = useState(1);
+  const [previewViewport, setPreviewViewport] = useState<ViewportPresetId>("desktop");
+
+  const fetchPorts = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await portsRpc.call("ports/list", {});
+      setPorts(unwrapPortsList(res));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchPorts();
+  }, [fetchPorts]);
+
+  useEffect(() => {
+    if (!previewPort) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setPreviewPort(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [previewPort]);
+
+  const handleForward = async (e?: React.FormEvent, overridePort?: number) => {
+    e?.preventDefault();
+    const num = overridePort ?? Number(portInput.trim());
+    if (!Number.isInteger(num) || num < 1 || num > 65535) {
+      pushToast("warn", "请输入有效端口号 (1–65535)");
+      return;
+    }
+    setForwarding(true);
+    try {
+      await portsRpc.call("ports/forward", {
+        port: num,
+        label: labelInput.trim() || undefined,
+        session_id: sessionId || undefined,
+        workspace: workspace || undefined,
+      });
+      setLabelInput("");
+      pushToast("ok", `已转发端口 127.0.0.1:${num}`);
+      await fetchPorts();
+    } catch (err) {
+      pushToast("error", `转发失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setForwarding(false);
+    }
+  };
+
+  const handleClosePort = async (item: ForwardedPortInfo) => {
+    setClosingId(item.id);
+    try {
+      await portsRpc.call("ports/close", { id: item.id });
+      if (previewPort?.id === item.id) {
+        setPreviewPort(null);
+      }
+      setPorts((prev) => prev.filter((p) => p.id !== item.id));
+      pushToast("ok", `已关闭端口 ${item.port} 的转发`);
+    } catch (err) {
+      pushToast("error", `关闭失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setClosingId(null);
+    }
+  };
+
+  const handleCopyUrl = async (item: ForwardedPortInfo) => {
+    const path = buildPortProxyPath(item.id, "/");
+    const full =
+      typeof window !== "undefined" ? `${window.location.origin}${path}` : path;
+    if (await copyText(full)) {
+      setCopiedId(item.id);
+      setTimeout(() => setCopiedId(null), 1500);
+    } else {
+      pushToast("warn", "无法写入剪贴板");
+    }
+  };
+
+  const openPreview = (item: ForwardedPortInfo) => {
+    if (previewPort?.id === item.id) {
+      setPreviewPort(null);
+      return;
+    }
+    setPreviewPort(item);
+    setPreviewSubPath("/");
+    setPreviewAddressInput("/");
+    setPreviewNonce((n) => n + 1);
+  };
+
+  const navigatePreview = (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = previewAddressInput.trim() || "/";
+    const prefix = `/api/ports/${previewPort?.id ?? ""}`;
+    const nextSub = raw.startsWith(prefix) ? raw.slice(prefix.length) || "/" : raw;
+    const normalized = nextSub.startsWith("/") ? nextSub : `/${nextSub}`;
+    setPreviewSubPath(normalized);
+    setPreviewAddressInput(normalized);
+    setPreviewNonce((n) => n + 1);
+  };
+
+  const pinPreviewPort = () => {
+    if (!previewPort) return;
+    useAppStore.getState().pinApp({
+      title: previewPort.label || `端口 ${previewPort.port}`,
+      kind: "port",
+      url: buildPortProxyPath(previewPort.id, previewSubPath),
+    });
+    pushToast("ok", "已固定到微应用");
+  };
+
+  return (
+    <div className="flex h-full flex-col gap-3 overflow-y-auto p-3 text-xs">
+      {/* Quick-forward bar */}
+      <form
+        onSubmit={(e) => void handleForward(e)}
+        className="space-y-2 rounded-lg border p-2.5"
+        style={{ borderColor: "var(--border-subtle)", background: "var(--bg-surface)" }}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 font-semibold" style={{ color: "var(--text-primary)" }}>
+            <Globe size={14} style={{ color: "var(--accent)" }} />
+            <span>本地端口转发与预览</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void fetchPorts()}
+            className="rounded p-1 hover:bg-[var(--bg-hover)]"
+            style={{ color: "var(--text-secondary)" }}
+            title="刷新端口列表"
+          >
+            <RefreshCw size={13} className={loading ? "animate-spin" : ""} />
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <input
+            type="number"
+            min={1}
+            max={65535}
+            value={portInput}
+            onChange={(e) => setPortInput(e.target.value)}
+            placeholder="端口"
+            className="mono w-20 rounded-md border px-2 py-1.5 text-xs"
+            style={{ borderColor: "var(--border-default)", background: "var(--bg-input)" }}
+          />
+          <input
+            value={labelInput}
+            onChange={(e) => setLabelInput(e.target.value)}
+            placeholder="标签（可选，如 Vite / API）"
+            className="min-w-0 flex-1 rounded-md border px-2 py-1.5 text-xs"
+            style={{ borderColor: "var(--border-default)", background: "var(--bg-input)" }}
+          />
+          <button
+            type="submit"
+            disabled={forwarding}
+            className="inline-flex shrink-0 items-center gap-1 rounded-md px-3 py-1.5 font-medium disabled:opacity-45"
+            style={{ background: "var(--accent)", color: "var(--text-inverse)" }}
+          >
+            {forwarding ? <Loader2 size={12} className="animate-spin" /> : <Plus size={12} />}
+            <span>转发</span>
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1">
+          <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+            常用:
+          </span>
+          {PRESET_PORTS.map((p) => (
+            <button
+              key={p}
+              type="button"
+              onClick={() => {
+                setPortInput(String(p));
+                void handleForward(undefined, p);
+              }}
+              className="mono rounded border px-1.5 py-0.5 text-[10px] hover:bg-[var(--bg-hover)]"
+              style={{
+                borderColor: "var(--border-subtle)",
+                background: "var(--bg-elevated)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              :{p}
+            </button>
+          ))}
+        </div>
+      </form>
+
+      {error && (
+        <div
+          className="rounded-md border px-2.5 py-2 text-[11px]"
+          style={{
+            borderColor: "var(--danger)",
+            background: "var(--danger-soft)",
+            color: "var(--danger)",
+          }}
+        >
+          加载端口列表失败: {error}
+        </div>
+      )}
+
+      {/* Active forwarded ports list */}
+      {ports.length === 0 && !loading ? (
+        <div
+          className="rounded-lg border border-dashed py-8 text-center text-[11px]"
+          style={{ borderColor: "var(--border-default)", color: "var(--text-muted)" }}
+        >
+          暂无已转发端口。输入本地开发服务端口（如 3000 / 5173），即可安全代理并内嵌预览。
+        </div>
+      ) : (
+        <div className="space-y-2">
+          {ports.map((item) => {
+            const proxyPath = buildPortProxyPath(item.id, "/");
+            const isPreviewOpen = previewPort?.id === item.id;
+            const belongsToCurrentSession = Boolean(sessionId && item.session_id === sessionId);
+            return (
+              <div
+                key={item.id}
+                className="rounded-lg border p-2.5"
+                style={{
+                  borderColor: isPreviewOpen ? "var(--accent-border)" : "var(--border-subtle)",
+                  background: "var(--bg-surface)",
+                }}
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span
+                        className="h-2 w-2 rounded-full"
+                        style={{ background: "var(--ok)" }}
+                        aria-hidden="true"
+                      />
+                      <span
+                        className="mono font-semibold"
+                        style={{ color: "var(--text-primary)" }}
+                      >
+                        127.0.0.1:{item.port}
+                      </span>
+                      {item.label && (
+                        <span
+                          className="rounded px-1.5 py-0.5 text-[10px] font-medium"
+                          style={{
+                            background: "var(--bg-elevated)",
+                            color: "var(--text-primary)",
+                          }}
+                        >
+                          {item.label}
+                        </span>
+                      )}
+                      {belongsToCurrentSession ? (
+                        <span
+                          className="rounded px-1.5 py-0.5 text-[10px]"
+                          style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                        >
+                          当前会话
+                        </span>
+                      ) : item.session_id ? (
+                        <span
+                          className="rounded px-1.5 py-0.5 text-[10px]"
+                          style={{ background: "var(--bg-elevated)", color: "var(--text-muted)" }}
+                        >
+                          Agent 转发
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                      <span
+                        className="mono rounded px-1.5 py-0.5 text-[10px]"
+                        style={{
+                          background: "var(--bg-code)",
+                          color: "var(--text-secondary)",
+                        }}
+                      >
+                        {proxyPath}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => openPreview(item)}
+                    className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium hover:bg-[var(--bg-hover)]"
+                    style={
+                      isPreviewOpen
+                        ? {
+                            borderColor: "var(--accent-border)",
+                            background: "var(--accent-soft)",
+                            color: "var(--accent)",
+                          }
+                        : {
+                            borderColor: "var(--border-default)",
+                            color: "var(--text-primary)",
+                          }
+                    }
+                  >
+                    <Eye size={12} />
+                    <span>{isPreviewOpen ? "收起预览" : "内置预览"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => window.open(proxyPath, "_blank", "noopener,noreferrer")}
+                    className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+                    style={{
+                      borderColor: "var(--border-default)",
+                      color: "var(--text-secondary)",
+                    }}
+                  >
+                    <ExternalLink size={12} />
+                    <span>新窗口打开</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyUrl(item)}
+                    className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+                    style={{
+                      borderColor: "var(--border-default)",
+                      color: "var(--text-secondary)",
+                    }}
+                    title="复制完整代理 URL"
+                  >
+                    {copiedId === item.id ? <Check size={12} /> : <Copy size={12} />}
+                    <span>{copiedId === item.id ? "已复制" : "复制链接"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={closingId === item.id}
+                    onClick={() => void handleClosePort(item)}
+                    className="ml-auto inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)] disabled:opacity-45"
+                    style={{
+                      borderColor: "var(--border-default)",
+                      color: "var(--danger)",
+                    }}
+                  >
+                    {closingId === item.id ? (
+                      <Loader2 size={12} className="animate-spin" />
+                    ) : (
+                      <Trash2 size={12} />
+                    )}
+                    <span>关闭</span>
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Built-in live preview modal */}
+      {previewPort &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`端口预览 127.0.0.1:${previewPort.port}`}
+            className="fixed inset-0 z-[105] flex items-center justify-center bg-black/75 p-3 backdrop-blur-xs sm:p-5"
+            onClick={() => setPreviewPort(null)}
+          >
+            <div
+              className="flex h-[90dvh] w-full max-w-6xl flex-col overflow-hidden rounded-xl border shadow-2xl"
+              style={{
+                background: "var(--bg-surface)",
+                borderColor: "var(--border-strong)",
+                color: "var(--text-primary)",
+              }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div
+                className="flex shrink-0 flex-wrap items-center gap-2 border-b px-3 py-2 text-xs"
+                style={{ borderColor: "var(--border-subtle)" }}
+              >
+                <div className="flex items-center gap-1.5 font-semibold">
+                  <Globe size={14} style={{ color: "var(--accent)" }} />
+                  <span className="mono">127.0.0.1:{previewPort.port}</span>
+                  {previewPort.label && (
+                    <span
+                      className="rounded px-1.5 py-0.5 text-[10px]"
+                      style={{ background: "var(--bg-elevated)", color: "var(--text-secondary)" }}
+                    >
+                      {previewPort.label}
+                    </span>
+                  )}
+                </div>
+
+                <form onSubmit={navigatePreview} className="flex min-w-0 flex-1 items-center gap-1">
+                  <span
+                    className="mono hidden shrink-0 text-[11px] sm:inline"
+                    style={{ color: "var(--text-muted)" }}
+                  >
+                    /api/ports/{previewPort.id}
+                  </span>
+                  <input
+                    value={previewAddressInput}
+                    onChange={(e) => setPreviewAddressInput(e.target.value)}
+                    className="mono min-w-0 flex-1 rounded border px-2 py-1 text-xs"
+                    style={{ borderColor: "var(--border-default)", background: "var(--bg-input)" }}
+                    aria-label="预览路径"
+                  />
+                  <button
+                    type="submit"
+                    className="rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+                    style={{ borderColor: "var(--border-default)" }}
+                  >
+                    跳转
+                  </button>
+                </form>
+
+                <div className="flex flex-wrap items-center gap-1">
+                  <ResponsiveViewportBar
+                    value={previewViewport}
+                    onChange={setPreviewViewport}
+                  />
+                  <button
+                    type="button"
+                    onClick={pinPreviewPort}
+                    className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+                    style={{ borderColor: "var(--border-default)" }}
+                    title="固定为微应用"
+                  >
+                    <Pin size={12} />
+                    <span>固定为微应用</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewNonce((n) => n + 1)}
+                    className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+                    style={{ borderColor: "var(--border-default)" }}
+                    title="重新加载"
+                  >
+                    <RefreshCw size={12} />
+                    <span>刷新</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      window.open(
+                        buildPortProxyPath(previewPort.id, previewSubPath),
+                        "_blank",
+                        "noopener,noreferrer",
+                      )
+                    }
+                    className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+                    style={{ borderColor: "var(--border-default)" }}
+                  >
+                    <ExternalLink size={12} />
+                    <span>新窗口打开</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewPort(null)}
+                    className="rounded border p-1 hover:bg-[var(--bg-hover)]"
+                    style={{ borderColor: "var(--border-default)" }}
+                    title="关闭 (Esc)"
+                    aria-label="关闭端口预览"
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+              </div>
+
+              <div
+                className={`min-h-0 flex-1 overflow-auto ${previewViewport !== "desktop" ? "p-3" : ""}`}
+                style={{
+                  background: previewViewport === "desktop" ? "#ffffff" : "var(--bg-shell)",
+                }}
+              >
+                <div
+                  className="h-full overflow-hidden rounded bg-white transition-[width]"
+                  style={{
+                    ...viewportContainerStyle(previewViewport),
+                    boxShadow:
+                      previewViewport !== "desktop" ? "0 8px 28px rgba(0,0,0,0.28)" : undefined,
+                  }}
+                >
+                  <iframe
+                    key={`${previewPort.id}-${previewSubPath}-${previewNonce}`}
+                    src={buildPortProxyPath(previewPort.id, previewSubPath)}
+                    title={`Port ${previewPort.port} Preview`}
+                    className="h-full w-full border-0"
+                  />
+                </div>
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
+    </div>
+  );
+};

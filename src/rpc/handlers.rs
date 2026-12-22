@@ -7,35 +7,42 @@ use super::{
         AgentSpawnResult, AgentStatusResult, AgentTargetParams, AgentsProfilesParams,
         AgentsProfilesResult, ArtifactInfo, ArtifactReadResult, ArtifactsGetParams,
         ArtifactsListParams, ArtifactsListResult, ArtifactsReadParams, AuthAccountStatus,
-        AuthProviderStatus, AuthStatusParams, AuthStatusResult, ClientSurfaceInfo,
-        ConfigShowParams, ControlApplyParams, ControlApplyResult, DaemonLogsParams,
-        DaemonLogsResult, DaemonStopResult, DecisionAnswerParams, DecisionAnswerResult,
-        DoctorRunParams, EmptyResult, ForumCreatePostParams, ForumCreatePostResult,
-        ForumCreateReplyParams, ForumCreateReplyResult, ForumDeletePostParams,
-        ForumDeletePostResult, ForumGetParams, ForumGetResult, ForumListParams, ForumListResult,
-        ForumUpdatePostParams, ForumUpdatePostResult, GitAction, GitLogCommit, GitStatusEntry,
-        GoalBlockInfo, GroupAddParams, GroupCancelResult, GroupGetResult, GroupListParams,
-        GroupListResult, GroupMembersResult, GroupNameParams, GroupSendParams, GroupSendResult,
-        GroupSent, HandoffFormat, HandoffResult, InboxDismissParams, InboxDismissResult,
-        InboxQueueParams, InboxQueueResult, InboxRedirectParams, InboxRedirectResult,
-        InboxSteerParams, InboxSteerResult, JobInfo, JobsGetParams, JobsListParams, JobsListResult,
-        JobsReadParams, JobsReadResult, JobsStartParams, JobsStopParams, MAX_FILE_RPC_BYTES,
-        ModelsListParams, Origin, RpcErrorCode, RpcErrorData, ScheduleAddParams, ScheduleInfo,
-        ScheduleListParams, ScheduleListResult, ScheduleRemoveParams, ScheduleRunsParams,
-        ScheduleRunsResult, SessionArchiveParams, SessionArchiveResult, SessionAskUserParams,
-        SessionAskUserResult, SessionBlobParams, SessionBlobResult, SessionBtwCancelParams,
-        SessionBtwParams, SessionBtwResult, SessionCreateParams, SessionCreateResult,
-        SessionDiscardResult, SessionEnqueueParams, SessionEvent, SessionExportParams,
-        SessionExportResult, SessionForkParams, SessionForkResult, SessionHandoffParams,
-        SessionHandoffReadParams, SessionHistoryAroundParams, SessionHistoryAroundResult,
-        SessionHistoryPageParams, SessionHistoryPageResult, SessionHistoryParams,
-        SessionHistoryResult, SessionIdParams, SessionImportParams, SessionImportPreviewParams,
-        SessionImportPreviewResult, SessionImportResult, SessionNameParams, SessionNameResult,
-        SessionPeerControlParams, SessionPeerStatusResult, SessionPeersResult,
-        SessionPendingResult, SessionQuestionReplyParams, SessionReplyResult, SessionResolveParams,
-        SessionResolveResult, SessionRevertResult, SessionRunState, SessionSummary,
-        SessionUnwatchParams, SessionWatchInfo, SessionWatchParams, SessionWatchResult,
-        SessionWatchesParams, SessionWatchesResult, SessionWebSearchesParams,
+        AuthLogoutParams, AuthProviderStatus, AuthStatusParams, AuthStatusResult, AuthUseParams,
+        ClientSurfaceInfo, ConfigShowParams, ControlApplyParams, ControlApplyResult,
+        DaemonLogsParams, DaemonLogsResult, DaemonStopResult, DecisionAnswerParams,
+        DecisionAnswerResult, DoctorRunParams, EmptyResult, ForumCreatePostParams,
+        ForumCreatePostResult, ForumCreateReplyParams, ForumCreateReplyResult,
+        ForumDeletePostParams, ForumDeletePostResult, ForumGetParams, ForumGetResult,
+        ForumListParams, ForumListResult, ForumUpdatePostParams, ForumUpdatePostResult,
+        ForwardedPortInfo, GitAction, GitLogCommit, GitStatusEntry, GoalBlockInfo, GroupAddParams,
+        GroupCancelResult, GroupGetResult, GroupListParams, GroupListResult, GroupMembersResult,
+        GroupNameParams, GroupSendParams, GroupSendResult, GroupSent, HandoffFormat, HandoffResult,
+        InboxDismissParams, InboxDismissResult, InboxQueueParams, InboxQueueResult,
+        InboxRedirectParams, InboxRedirectResult, InboxSteerParams, InboxSteerResult, JobInfo,
+        JobsGetParams, JobsListParams, JobsListResult, JobsReadParams, JobsReadResult,
+        JobsStartParams, JobsStopParams, MAX_FILE_READ_CHUNK_BYTES, MAX_FILE_RPC_BYTES,
+        MemoryCreateParams, MemoryDeleteResult, MemoryDigestParams, MemoryDigestResult,
+        MemoryHitInfo, MemoryIdParams, MemoryInfo, MemoryListParams, MemoryListResult,
+        MemorySearchParams, MemorySearchResult, MemorySetSettingsParams, MemorySettingsInfo,
+        MemorySettingsParams, MemoryUpdateParams, ModelsListParams, NotifySendParams,
+        NotifySendResult, Origin, PortsForwardParams, PortsIdParams, PortsListParams,
+        PortsListResult, PortsTunnelCloseParams, RpcErrorCode, RpcErrorData, ScheduleAddParams,
+        ScheduleInfo, ScheduleListParams, ScheduleListResult, ScheduleRemoveParams,
+        ScheduleRunsParams, ScheduleRunsResult, SessionArchiveParams, SessionArchiveResult,
+        SessionAskUserParams, SessionAskUserResult, SessionBlobParams, SessionBlobResult,
+        SessionBtwCancelParams, SessionBtwParams, SessionBtwResult, SessionCreateParams,
+        SessionCreateResult, SessionDiscardResult, SessionEnqueueParams, SessionEvent,
+        SessionExportParams, SessionExportResult, SessionForkParams, SessionForkResult,
+        SessionHandoffParams, SessionHandoffReadParams, SessionHistoryAroundParams,
+        SessionHistoryAroundResult, SessionHistoryPageParams, SessionHistoryPageResult,
+        SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionImportParams,
+        SessionImportPreviewParams, SessionImportPreviewResult, SessionImportResult,
+        SessionNameParams, SessionNameResult, SessionPeerControlParams, SessionPeerStatusResult,
+        SessionPeersResult, SessionPendingResult, SessionQuestionReplyParams, SessionReplyResult,
+        SessionResolveParams, SessionResolveResult, SessionRevertResult, SessionRunState,
+        SessionSummary, SessionUnwatchParams, SessionUploadStatusParams, SessionUploadStatusResult,
+        SessionUploadWriteParams, SessionUploadWriteResult, SessionWatchInfo, SessionWatchParams,
+        SessionWatchResult, SessionWatchesParams, SessionWatchesResult, SessionWebSearchesParams,
         SessionWebSearchesResult, SessionWorktreeRemoveParams, SessionsListParams,
         SessionsListResult, SkillsReadParams, SkillsReadResult, TerminalCloseParams,
         TerminalCreateParams, TerminalInfo, TerminalListParams, TerminalListResult,
@@ -44,7 +51,8 @@ use super::{
         UiPanelsParams, UiPanelsResult, WebCrawlParams, WebFetchParams, WebFetchResult,
         WebMapParams, WebScrapeParams, WebSearchParams, WebSearchRecord, WebSearchRpcResult,
         WorkspaceCompleteParams, WorkspaceCompleteResult, WorkspaceConfigParams,
-        WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceFileReadParams, WorkspaceFileReadResult,
+        WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceFileReadChunkParams,
+        WorkspaceFileReadChunkResult, WorkspaceFileReadParams, WorkspaceFileReadResult,
         WorkspaceFileWriteParams, WorkspaceFileWriteResult, WorkspaceGitActionParams,
         WorkspaceGitActionResult, WorkspaceGitResult, WorkspaceGitStatusParams,
         WorkspaceGitStatusResult, WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams,
@@ -1624,6 +1632,219 @@ pub(super) fn session_blob(
     })
 }
 
+const MAX_UPLOAD_CHUNK_BYTES: usize = 1024 * 1024;
+const MAX_UPLOAD_FILE_BYTES: u64 = 512 * 1024 * 1024;
+
+fn is_safe_upload_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.len() <= 64
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn sanitize_upload_filename(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_control() && *c != '/' && *c != '\\' && *c != '\0')
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return "upload.bin".to_owned();
+    }
+    if cleaned.len() <= 180 {
+        return cleaned.to_owned();
+    }
+    if let Some((stem, ext)) = cleaned.rsplit_once('.')
+        && !stem.is_empty()
+        && ext.len() <= 24
+    {
+        let budget = 180usize.saturating_sub(ext.len() + 1);
+        let mut end = 0;
+        for (idx, ch) in stem.char_indices() {
+            if idx + ch.len_utf8() > budget {
+                break;
+            }
+            end = idx + ch.len_utf8();
+        }
+        if end > 0 {
+            return format!("{}.{ext}", &stem[..end]);
+        }
+    }
+    let mut end = 0;
+    for (idx, ch) in cleaned.char_indices() {
+        if idx + ch.len_utf8() > 180 {
+            break;
+        }
+        end = idx + ch.len_utf8();
+    }
+    cleaned[..end].to_owned()
+}
+
+pub(super) fn session_upload_write(
+    svc: &Service,
+    params: SessionUploadWriteParams,
+) -> std::result::Result<SessionUploadWriteResult, ErrorObjectOwned> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use std::io::{Seek, SeekFrom, Write};
+
+    authorize_session(
+        svc,
+        params.origin.as_ref(),
+        Permission::Message,
+        &params.session_id,
+        None,
+    )?;
+    if !is_safe_upload_segment(&params.session_id) {
+        return Err(rpc_error(RpcErrorCode::Invalid, "invalid session_id"));
+    }
+    if !is_safe_upload_segment(&params.upload_id) {
+        return Err(rpc_error(RpcErrorCode::Invalid, "invalid upload_id"));
+    }
+    let bytes = STANDARD
+        .decode(params.data.as_bytes())
+        .map_err(|e| rpc_error(RpcErrorCode::Invalid, format!("invalid base64 chunk: {e}")))?;
+    if bytes.len() > MAX_UPLOAD_CHUNK_BYTES {
+        return Err(rpc_error(
+            RpcErrorCode::Limit,
+            format!("upload chunk exceeds {MAX_UPLOAD_CHUNK_BYTES} bytes"),
+        ));
+    }
+    let new_end = params
+        .offset
+        .checked_add(bytes.len() as u64)
+        .ok_or_else(|| rpc_error(RpcErrorCode::Limit, "upload offset overflow"))?;
+    if new_end > MAX_UPLOAD_FILE_BYTES {
+        return Err(rpc_error(
+            RpcErrorCode::Limit,
+            format!("uploaded file exceeds {MAX_UPLOAD_FILE_BYTES} bytes"),
+        ));
+    }
+
+    let safe_name = sanitize_upload_filename(&params.name);
+    let dir = std::env::temp_dir()
+        .join("praxis-uploads")
+        .join(&params.session_id)
+        .join(&params.upload_id);
+    let path = dir.join(&safe_name);
+
+    let mut file = if params.offset == 0 {
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, format!("create upload dir: {e}")))?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&path)
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, format!("create upload file: {e}")))?
+    } else {
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|e| rpc_error(RpcErrorCode::NotFound, format!("open upload file: {e}")))?;
+        let current_len = f
+            .metadata()
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, format!("stat upload file: {e}")))?
+            .len();
+        if current_len == new_end {
+            use std::io::Read;
+            f.seek(SeekFrom::Start(params.offset))
+                .map_err(|e| rpc_error(RpcErrorCode::Failed, format!("seek upload file: {e}")))?;
+            let mut existing = vec![0u8; bytes.len()];
+            f.read_exact(&mut existing)
+                .map_err(|e| rpc_error(RpcErrorCode::Failed, format!("read upload file: {e}")))?;
+            if existing == bytes {
+                return Ok(SessionUploadWriteResult {
+                    path: path.to_string_lossy().into_owned(),
+                    name: safe_name,
+                    size: current_len,
+                });
+            }
+        }
+        if current_len != params.offset {
+            return Err(rpc_error(
+                RpcErrorCode::Invalid,
+                format!(
+                    "upload offset mismatch: expected {current_len}, got {}",
+                    params.offset
+                ),
+            ));
+        }
+        f.seek(SeekFrom::Start(params.offset))
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, format!("seek upload file: {e}")))?;
+        f
+    };
+
+    if !bytes.is_empty() {
+        file.write_all(&bytes)
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, format!("write upload file: {e}")))?;
+    }
+    let size = file
+        .metadata()
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, format!("stat upload file: {e}")))?
+        .len();
+    Ok(SessionUploadWriteResult {
+        path: path.to_string_lossy().into_owned(),
+        name: safe_name,
+        size,
+    })
+}
+
+pub(super) fn session_upload_status(
+    svc: &Service,
+    params: SessionUploadStatusParams,
+) -> std::result::Result<SessionUploadStatusResult, ErrorObjectOwned> {
+    authorize_session(
+        svc,
+        params.origin.as_ref(),
+        Permission::Message,
+        &params.session_id,
+        None,
+    )?;
+    if !is_safe_upload_segment(&params.session_id) {
+        return Err(rpc_error(RpcErrorCode::Invalid, "invalid session_id"));
+    }
+    if !is_safe_upload_segment(&params.upload_id) {
+        return Err(rpc_error(RpcErrorCode::Invalid, "invalid upload_id"));
+    }
+    let safe_name = sanitize_upload_filename(&params.name);
+    let path = std::env::temp_dir()
+        .join("praxis-uploads")
+        .join(&params.session_id)
+        .join(&params.upload_id)
+        .join(&safe_name);
+
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => Ok(SessionUploadStatusResult {
+            exists: true,
+            path: path.to_string_lossy().into_owned(),
+            name: safe_name,
+            size: meta.len(),
+        }),
+        Ok(_) => Ok(SessionUploadStatusResult {
+            exists: false,
+            path: String::new(),
+            name: safe_name,
+            size: 0,
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SessionUploadStatusResult {
+            exists: false,
+            path: String::new(),
+            name: safe_name,
+            size: 0,
+        }),
+        Err(e) => Err(rpc_error(
+            RpcErrorCode::Failed,
+            format!("stat upload file: {e}"),
+        )),
+    }
+}
+
 pub(super) fn models_list(
     svc: &Service,
     params: ModelsListParams,
@@ -2660,21 +2881,19 @@ pub(super) fn resolve_workspace_file(
     Ok((resolved, normalize_rel_display(&clean)))
 }
 
-pub(super) fn workspace_file_read(
+fn resolve_and_stat_workspace_file(
     svc: &Service,
-    params: WorkspaceFileReadParams,
-) -> std::result::Result<WorkspaceFileReadResult, ErrorObjectOwned> {
-    use base64::Engine as _;
-    use sha2::{Digest, Sha256};
-    use std::io::Read as _;
-
-    let ws = expand_path(&params.workspace);
-    check_origin(svc, params.origin.as_ref(), Permission::Read, Some(&ws))?;
+    origin: Option<&Origin>,
+    workspace: &str,
+    path: &str,
+) -> std::result::Result<(PathBuf, String, std::fs::Metadata), ErrorObjectOwned> {
+    let ws = expand_path(workspace);
+    check_origin(svc, origin, Permission::Read, Some(&ws))?;
     let root = ws
         .canonicalize()
         .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?;
-    let is_owner = params.origin.is_none();
-    let (resolved, canon_rel) = resolve_workspace_file(&root, &params.path, is_owner, is_owner)?;
+    let is_owner = origin.is_none();
+    let (resolved, canon_rel) = resolve_workspace_file(&root, path, is_owner, is_owner)?;
     // Stat before open so FIFOs/pipes without a writer cannot block the RPC worker.
     let pre_meta = std::fs::metadata(&resolved).map_err(|e| {
         let code = if e.kind() == std::io::ErrorKind::NotFound {
@@ -2690,6 +2909,57 @@ pub(super) fn workspace_file_read(
             format!("{canon_rel} is not a regular file"),
         ));
     }
+    Ok((resolved, canon_rel, pre_meta))
+}
+
+fn open_regular_after_stat(
+    resolved: &Path,
+    canon_rel: &str,
+) -> std::result::Result<(std::fs::File, std::fs::Metadata), ErrorObjectOwned> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts.open(resolved).map_err(|e| {
+        let code = if e.kind() == std::io::ErrorKind::NotFound {
+            RpcErrorCode::NotFound
+        } else {
+            RpcErrorCode::Failed
+        };
+        rpc_error(code, format!("cannot read {canon_rel}: {e}"))
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        rpc_error(
+            RpcErrorCode::Failed,
+            format!("cannot stat {canon_rel}: {e}"),
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            format!("{canon_rel} is not a regular file"),
+        ));
+    }
+    Ok((file, meta))
+}
+
+pub(super) fn workspace_file_read(
+    svc: &Service,
+    params: WorkspaceFileReadParams,
+) -> std::result::Result<WorkspaceFileReadResult, ErrorObjectOwned> {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+
+    let (resolved, canon_rel, pre_meta) = resolve_and_stat_workspace_file(
+        svc,
+        params.origin.as_ref(),
+        &params.workspace,
+        &params.path,
+    )?;
     if pre_meta.len() > MAX_FILE_RPC_BYTES as u64 {
         return Err(rpc_error(
             RpcErrorCode::Limit,
@@ -2714,33 +2984,7 @@ pub(super) fn workspace_file_read(
             });
         }
     }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = opts.open(&resolved).map_err(|e| {
-        let code = if e.kind() == std::io::ErrorKind::NotFound {
-            RpcErrorCode::NotFound
-        } else {
-            RpcErrorCode::Failed
-        };
-        rpc_error(code, format!("cannot read {canon_rel}: {e}"))
-    })?;
-    let meta = file.metadata().map_err(|e| {
-        rpc_error(
-            RpcErrorCode::Failed,
-            format!("cannot stat {canon_rel}: {e}"),
-        )
-    })?;
-    if !meta.is_file() {
-        return Err(rpc_error(
-            RpcErrorCode::Invalid,
-            format!("{canon_rel} is not a regular file"),
-        ));
-    }
+    let (file, meta) = open_regular_after_stat(&resolved, &canon_rel)?;
     if meta.len() > MAX_FILE_RPC_BYTES as u64 {
         return Err(rpc_error(
             RpcErrorCode::Limit,
@@ -2792,6 +3036,57 @@ pub(super) fn workspace_file_read(
         revision,
         bytes_base64: Some(base64::engine::general_purpose::STANDARD.encode(&bytes)),
         unchanged: false,
+    })
+}
+
+pub(super) fn workspace_file_read_chunk(
+    svc: &Service,
+    params: WorkspaceFileReadChunkParams,
+) -> std::result::Result<WorkspaceFileReadChunkResult, ErrorObjectOwned> {
+    use base64::Engine as _;
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let requested = params.limit.unwrap_or(MAX_FILE_READ_CHUNK_BYTES as u64);
+    if requested == 0 {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            "workspace/fileReadChunk limit must be positive",
+        ));
+    }
+    let max_bytes = requested.min(MAX_FILE_READ_CHUNK_BYTES as u64);
+    let (resolved, canon_rel, _pre_meta) = resolve_and_stat_workspace_file(
+        svc,
+        params.origin.as_ref(),
+        &params.workspace,
+        &params.path,
+    )?;
+    let (mut file, meta) = open_regular_after_stat(&resolved, &canon_rel)?;
+    let size = meta.len();
+    let start = params.offset.min(size);
+    file.seek(SeekFrom::Start(start)).map_err(|e| {
+        rpc_error(
+            RpcErrorCode::Failed,
+            format!("cannot seek {canon_rel}: {e}"),
+        )
+    })?;
+    let mut bytes = Vec::with_capacity((size - start).min(max_bytes) as usize);
+    (&mut file)
+        .take(max_bytes)
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            rpc_error(
+                RpcErrorCode::Failed,
+                format!("cannot read {canon_rel}: {e}"),
+            )
+        })?;
+    let next_offset = start + bytes.len() as u64;
+    let eof = next_offset >= size || bytes.is_empty();
+    Ok(WorkspaceFileReadChunkResult {
+        path: canon_rel,
+        data: base64::engine::general_purpose::STANDARD.encode(&bytes),
+        size,
+        next_offset,
+        eof,
     })
 }
 
@@ -3636,6 +3931,68 @@ pub(super) fn auth_status(
     })
 }
 
+pub(super) fn auth_use(
+    svc: &Service,
+    params: AuthUseParams,
+) -> std::result::Result<EmptyResult, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "auth/use")?;
+    let provider = params.provider.trim();
+    if provider.is_empty() {
+        return Err(rpc_error(RpcErrorCode::Invalid, "provider is required"));
+    }
+    let account = params
+        .account
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let options = build_options(
+        svc,
+        params.origin.as_ref(),
+        None,
+        params.config.as_deref(),
+        None,
+        None,
+        None,
+    )?;
+    let config =
+        Config::load(options).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    AuthStore::new(&config.config_path)
+        .set_active(provider, account)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    Ok(EmptyResult {})
+}
+
+pub(super) fn auth_logout(
+    svc: &Service,
+    params: AuthLogoutParams,
+) -> std::result::Result<EmptyResult, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "auth/logout")?;
+    let provider = params.provider.trim();
+    if provider.is_empty() {
+        return Err(rpc_error(RpcErrorCode::Invalid, "provider is required"));
+    }
+    let account = params
+        .account
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let options = build_options(
+        svc,
+        params.origin.as_ref(),
+        None,
+        params.config.as_deref(),
+        None,
+        None,
+        None,
+    )?;
+    let config =
+        Config::load(options).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    AuthStore::new(&config.config_path)
+        .logout(provider, account)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    Ok(EmptyResult {})
+}
+
 pub(super) fn mark_read(
     svc: &Service,
     params: super::types::MarkReadParams,
@@ -3714,6 +4071,13 @@ pub(super) fn session_discard(
     )?;
     let discarded = daemon::discard_unused(svc, &params.session_id)
         .map_err(|e| map_op_err(OpError::classify(e)))?;
+    if discarded && is_safe_upload_segment(&params.session_id) {
+        let _ = std::fs::remove_dir_all(
+            std::env::temp_dir()
+                .join("praxis-uploads")
+                .join(&params.session_id),
+        );
+    }
     Ok(SessionDiscardResult { discarded })
 }
 
@@ -5805,6 +6169,92 @@ pub(super) fn prepare_terminal_subscribe(
     svc.pty.subscribe(&params.terminal_id).map_err(map_pty_err)
 }
 
+pub(super) fn map_port_err(err: crate::ports::PortError) -> ErrorObjectOwned {
+    match err {
+        crate::ports::PortError::NotFound(m) => rpc_error(RpcErrorCode::NotFound, m),
+        crate::ports::PortError::Limit(m) => rpc_error(RpcErrorCode::Limit, m),
+        crate::ports::PortError::Invalid(m) => rpc_error(RpcErrorCode::Invalid, m),
+        crate::ports::PortError::Failed(m) => rpc_error(RpcErrorCode::Failed, m),
+    }
+}
+
+fn forwarded_port_info(p: crate::ports::ForwardedPort) -> ForwardedPortInfo {
+    let proxy_path = p.proxy_path();
+    ForwardedPortInfo {
+        id: p.id,
+        port: p.port,
+        label: p.label,
+        proxy_path,
+        session_id: p.session_id,
+        workspace: p.workspace,
+        created_at: p.created_at,
+    }
+}
+
+pub(super) fn ports_forward(
+    svc: &Service,
+    params: PortsForwardParams,
+) -> std::result::Result<ForwardedPortInfo, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "ports/forward")?;
+    let workspace = params
+        .workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|w| expand_path(w).to_string_lossy().into_owned());
+    svc.ports
+        .forward(params.port, params.label, params.session_id, workspace)
+        .map(forwarded_port_info)
+        .map_err(map_port_err)
+}
+
+pub(super) fn ports_list(
+    svc: &Service,
+    params: PortsListParams,
+) -> std::result::Result<PortsListResult, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "ports/list")?;
+    let ports = svc
+        .ports
+        .list(params.session_id.as_deref())
+        .into_iter()
+        .map(forwarded_port_info)
+        .collect();
+    Ok(PortsListResult { ports })
+}
+
+pub(super) fn ports_get(
+    svc: &Service,
+    params: PortsIdParams,
+) -> std::result::Result<ForwardedPortInfo, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "ports/get")?;
+    svc.ports
+        .get(&params.id)
+        .map(forwarded_port_info)
+        .map_err(map_port_err)
+}
+
+pub(super) fn ports_close(
+    svc: &Service,
+    params: PortsIdParams,
+) -> std::result::Result<ForwardedPortInfo, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "ports/close")?;
+    svc.ports
+        .close(&params.id)
+        .map(forwarded_port_info)
+        .map_err(map_port_err)
+}
+
+pub(super) fn ports_tunnel_close(
+    svc: &Service,
+    params: PortsTunnelCloseParams,
+) -> std::result::Result<EmptyResult, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "ports/tunnelClose")?;
+    svc.ports
+        .close_tunnel(&params.conn_id)
+        .map_err(map_port_err)?;
+    Ok(EmptyResult {})
+}
+
 fn map_forum_err(err: Box<dyn std::error::Error>) -> ErrorObjectOwned {
     let msg = err.to_string();
     let code = if msg.starts_with("unknown forum post") || msg.starts_with("unknown parent reply") {
@@ -5993,6 +6443,515 @@ pub(super) fn forum_delete(
         crate::forum::resolve_post_id(&svc.state, &params.post_id).map_err(map_forum_err)?;
     let deleted = crate::forum::delete_post(&svc.state, &post_id).map_err(map_forum_err)?;
     Ok(ForumDeletePostResult { deleted })
+}
+
+fn memory_context(
+    svc: &Service,
+    workspace: Option<&str>,
+    config: Option<&str>,
+) -> crate::memory::MemoryContext {
+    let ws = workspace
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(expand_path);
+    let explicit_cfg = config
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(expand_path)
+        .or_else(|| svc.settings.config.clone());
+    let cfg_path = explicit_cfg.clone().or_else(|| {
+        Config::path(&Options {
+            state_dir: Some(svc.state.clone()),
+            ..Default::default()
+        })
+        .ok()
+    });
+    let trust = ws.as_deref().and_then(|ws_path| {
+        let resolved = ws_path
+            .canonicalize()
+            .unwrap_or_else(|_| ws_path.to_path_buf());
+        ProjectTrust::resolve(resolved, svc.state.clone()).ok()
+    });
+    let trusted = trust
+        .as_ref()
+        .is_some_and(|trust| trust.status == TrustStatus::Trusted);
+    let memory_dir = if trusted {
+        ws.as_deref().zip(trust).and_then(|(ws_path, trust)| {
+            Config::load_with_trust(
+                Options {
+                    workspace: Some(ws_path.to_path_buf()),
+                    config: explicit_cfg.clone(),
+                    state_dir: Some(svc.state.clone()),
+                    ..Default::default()
+                },
+                None,
+                trust,
+            )
+            .ok()
+            .and_then(|cfg| cfg.memory_dir.to_str().map(str::to_owned))
+        })
+    } else {
+        None
+    };
+    let config_dir = cfg_path.as_deref().and_then(Path::parent);
+    crate::memory::MemoryContext::from_paths(
+        &svc.state,
+        config_dir,
+        ws.as_deref(),
+        memory_dir.as_deref(),
+        trusted,
+    )
+}
+
+fn map_memory_err(err: Box<dyn std::error::Error>) -> ErrorObjectOwned {
+    let msg = err.to_string();
+    let code = if msg.starts_with("unknown memory ") || msg.starts_with("unknown session ") {
+        RpcErrorCode::NotFound
+    } else if msg.starts_with("invalid ") || msg.starts_with("ambiguous memory ") {
+        RpcErrorCode::Invalid
+    } else {
+        RpcErrorCode::Failed
+    };
+    rpc_error(code, msg)
+}
+
+fn memory_info(record: crate::memory::MemoryRecord) -> MemoryInfo {
+    MemoryInfo {
+        id: record.id,
+        scope: record.scope.as_str().to_owned(),
+        workspace: record.workspace,
+        kind: record.kind.as_str().to_owned(),
+        title: record.title,
+        content: record.content,
+        tags: record.tags,
+        importance: record.importance,
+        pinned: record.pinned,
+        auto_inject: record.auto_inject,
+        source_session_id: record.source_session_id,
+        file_path: record.file_path,
+        is_overview: record.is_overview,
+        created_at: record.created_at,
+        updated_at: record.updated_at,
+        last_accessed_at: record.last_accessed_at,
+        access_count: record.access_count,
+    }
+}
+
+fn memory_settings_info(settings: crate::memory::MemorySettings) -> MemorySettingsInfo {
+    MemorySettingsInfo {
+        mode: settings.mode.as_str().to_owned(),
+        max_items: settings.max_items,
+        max_chars: settings.max_chars,
+    }
+}
+
+fn parse_opt_scope(
+    raw: Option<&str>,
+) -> std::result::Result<Option<crate::memory::MemoryScope>, ErrorObjectOwned> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::parse::<crate::memory::MemoryScope>)
+        .transpose()
+        .map_err(map_memory_err)
+}
+
+fn parse_opt_kind(
+    raw: Option<&str>,
+) -> std::result::Result<Option<crate::memory::MemoryKind>, ErrorObjectOwned> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::parse::<crate::memory::MemoryKind>)
+        .transpose()
+        .map_err(map_memory_err)
+}
+
+pub(super) fn memory_list(
+    svc: &Service,
+    params: MemoryListParams,
+) -> std::result::Result<MemoryListResult, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "memory/list")?;
+    let ctx = memory_context(svc, params.workspace.as_deref(), None);
+    let filter = crate::memory::MemoryListFilter {
+        scope: parse_opt_scope(params.scope.as_deref())?,
+        workspace: params
+            .workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|w| expand_path(w).to_string_lossy().into_owned()),
+        kind: parse_opt_kind(params.kind.as_deref())?,
+        tag: params.tag,
+        pinned: params.pinned,
+        auto_inject: params.auto_inject,
+        query: params.query,
+        limit: params.limit,
+        offset: params.offset,
+    };
+    let memories = crate::memory::list_memories(&ctx, &filter)
+        .map_err(map_memory_err)?
+        .into_iter()
+        .map(memory_info)
+        .collect();
+    let settings = crate::memory::get_settings(&ctx).map_err(map_memory_err)?;
+    Ok(MemoryListResult {
+        memories,
+        settings: memory_settings_info(settings),
+    })
+}
+
+pub(super) fn memory_get(
+    svc: &Service,
+    params: MemoryIdParams,
+) -> std::result::Result<MemoryInfo, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "memory/get")?;
+    let ctx = memory_context(svc, params.workspace.as_deref(), None);
+    let record = crate::memory::get_memory(&ctx, &params.id).map_err(map_memory_err)?;
+    Ok(memory_info(record))
+}
+
+pub(super) fn memory_create(
+    svc: &Service,
+    params: MemoryCreateParams,
+) -> std::result::Result<MemoryInfo, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "memory/create")?;
+    let ctx = memory_context(svc, params.workspace.as_deref(), None);
+    let scope = params
+        .scope
+        .parse::<crate::memory::MemoryScope>()
+        .map_err(map_memory_err)?;
+    let kind = params
+        .kind
+        .parse::<crate::memory::MemoryKind>()
+        .map_err(map_memory_err)?;
+    let workspace = if scope == crate::memory::MemoryScope::Global {
+        None
+    } else {
+        params
+            .workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|w| expand_path(w).to_string_lossy().into_owned())
+    };
+    let input = crate::memory::CreateMemoryInput {
+        scope,
+        workspace,
+        kind,
+        title: params.title,
+        content: params.content,
+        tags: params.tags.unwrap_or_default(),
+        importance: params.importance,
+        pinned: params.pinned,
+        auto_inject: params.auto_inject,
+        source_session_id: params.source_session_id,
+    };
+    let record = crate::memory::create_memory(&ctx, &input).map_err(map_memory_err)?;
+    Ok(memory_info(record))
+}
+
+pub(super) fn memory_update(
+    svc: &Service,
+    params: MemoryUpdateParams,
+) -> std::result::Result<MemoryInfo, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "memory/update")?;
+    let ctx = memory_context(svc, params.workspace.as_deref(), None);
+    let existing = crate::memory::get_memory(&ctx, &params.id).map_err(map_memory_err)?;
+    let parsed_scope = parse_opt_scope(params.scope.as_deref())?;
+    let parsed_kind = parse_opt_kind(params.kind.as_deref())?;
+    let target_scope = parsed_scope.unwrap_or(existing.scope);
+    // Allow UI callers to pass their active `workspace` for context when editing a global or overview memory.
+    let workspace = if target_scope == crate::memory::MemoryScope::Global || existing.is_overview {
+        None
+    } else {
+        params
+            .workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|w| expand_path(w).to_string_lossy().into_owned())
+    };
+    let input = crate::memory::UpdateMemoryInput {
+        scope: parsed_scope,
+        workspace,
+        kind: parsed_kind,
+        title: params.title,
+        content: params.content,
+        tags: params.tags,
+        importance: params.importance,
+        pinned: params.pinned,
+        auto_inject: params.auto_inject,
+    };
+    let record = crate::memory::update_memory(&ctx, &params.id, &input).map_err(map_memory_err)?;
+    Ok(memory_info(record))
+}
+
+pub(super) fn memory_delete(
+    svc: &Service,
+    params: MemoryIdParams,
+) -> std::result::Result<MemoryDeleteResult, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "memory/delete")?;
+    let ctx = memory_context(svc, params.workspace.as_deref(), None);
+    let deleted = crate::memory::delete_memory(&ctx, &params.id).map_err(map_memory_err)?;
+    Ok(MemoryDeleteResult { deleted })
+}
+
+pub(super) fn memory_search(
+    svc: &Service,
+    params: MemorySearchParams,
+) -> std::result::Result<MemorySearchResult, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "memory/search")?;
+    let ctx = memory_context(svc, params.workspace.as_deref(), None);
+    let filter = crate::memory::MemoryListFilter {
+        scope: parse_opt_scope(params.scope.as_deref())?,
+        workspace: params
+            .workspace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|w| expand_path(w).to_string_lossy().into_owned()),
+        kind: parse_opt_kind(params.kind.as_deref())?,
+        limit: params.limit,
+        ..Default::default()
+    };
+    let hits = crate::memory::search_memories(&ctx, &params.query, &filter)
+        .map_err(map_memory_err)?
+        .into_iter()
+        .map(|hit| MemoryHitInfo {
+            memory: memory_info(hit.memory),
+            reason: hit.reason,
+            score: hit.score,
+        })
+        .collect();
+    Ok(MemorySearchResult { hits })
+}
+
+pub(super) fn memory_settings(
+    svc: &Service,
+    params: MemorySettingsParams,
+) -> std::result::Result<MemorySettingsInfo, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "memory/settings")?;
+    let ctx = memory_context(svc, params.workspace.as_deref(), None);
+    let settings = crate::memory::get_settings(&ctx).map_err(map_memory_err)?;
+    Ok(memory_settings_info(settings))
+}
+
+pub(super) fn memory_set_settings(
+    svc: &Service,
+    params: MemorySetSettingsParams,
+) -> std::result::Result<MemorySettingsInfo, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "memory/setSettings")?;
+    let ctx = memory_context(svc, params.workspace.as_deref(), None);
+    let current = crate::memory::get_settings(&ctx).map_err(map_memory_err)?;
+    let mode = params
+        .mode
+        .parse::<crate::memory::MemoryMode>()
+        .map_err(map_memory_err)?;
+    let next = crate::memory::MemorySettings {
+        mode,
+        max_items: params.max_items.unwrap_or(current.max_items),
+        max_chars: params.max_chars.unwrap_or(current.max_chars),
+    };
+    let saved = crate::memory::set_settings(&ctx, &next).map_err(map_memory_err)?;
+    Ok(memory_settings_info(saved))
+}
+
+pub(super) fn memory_digest(
+    svc: &Service,
+    params: MemoryDigestParams,
+) -> std::result::Result<MemoryDigestResult, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "memory/digest")?;
+    let explicit_ws = params
+        .workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let ws_hint = match explicit_ws {
+        Some(ws) => Some(ws),
+        None => history::workspace(&svc.state, &params.session_id)
+            .ok()
+            .flatten(),
+    };
+    let ctx = memory_context(svc, ws_hint.as_deref(), None);
+    let scope =
+        parse_opt_scope(params.scope.as_deref())?.unwrap_or(crate::memory::MemoryScope::Project);
+    let saved = params.save.unwrap_or(false);
+    let records = crate::memory::digest_session(&ctx, &params.session_id, scope, saved)
+        .map_err(map_memory_err)?;
+    Ok(MemoryDigestResult {
+        memories: records.into_iter().map(memory_info).collect(),
+        saved,
+    })
+}
+
+fn resolve_notify_kind(explicit: Option<&str>, parsed_url: &url::Url) -> &'static str {
+    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return match raw.to_ascii_lowercase().as_str() {
+            "feishu" | "lark" => "feishu",
+            "wecom" => "wecom",
+            "discord" => "discord",
+            "slack" => "slack",
+            _ => "webhook",
+        };
+    }
+    let host = parsed_url
+        .host_str()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if host == "feishu.cn"
+        || host.ends_with(".feishu.cn")
+        || host == "larksuite.com"
+        || host.ends_with(".larksuite.com")
+    {
+        "feishu"
+    } else if host == "qyapi.weixin.qq.com" {
+        "wecom"
+    } else if host == "discord.com"
+        || host.ends_with(".discord.com")
+        || host == "discordapp.com"
+        || host.ends_with(".discordapp.com")
+    {
+        "discord"
+    } else if host == "hooks.slack.com" {
+        "slack"
+    } else {
+        "webhook"
+    }
+}
+
+fn is_disallowed_notify_ip(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
+        std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80 || v6.is_unspecified(),
+    }
+}
+
+async fn validate_notify_url(parsed_url: &url::Url) -> std::result::Result<(), ErrorObjectOwned> {
+    let Some(host) = parsed_url.host() else {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            "webhook url must include a host",
+        ));
+    };
+    match host {
+        url::Host::Ipv4(v4) => {
+            if is_disallowed_notify_ip(std::net::IpAddr::V4(v4)) {
+                return Err(rpc_error(
+                    RpcErrorCode::Denied,
+                    "webhook target IP is disallowed",
+                ));
+            }
+        }
+        url::Host::Ipv6(v6) => {
+            if is_disallowed_notify_ip(std::net::IpAddr::V6(v6)) {
+                return Err(rpc_error(
+                    RpcErrorCode::Denied,
+                    "webhook target IP is disallowed",
+                ));
+            }
+        }
+        url::Host::Domain(domain) => {
+            if domain.eq_ignore_ascii_case("metadata.google.internal") {
+                return Err(rpc_error(
+                    RpcErrorCode::Denied,
+                    "webhook target host is disallowed",
+                ));
+            }
+            let port = parsed_url.port_or_known_default().unwrap_or(443);
+            let addrs = tokio::net::lookup_host((domain, port)).await.map_err(|e| {
+                rpc_error(
+                    RpcErrorCode::Failed,
+                    format!("resolve webhook host {domain}: {e}"),
+                )
+            })?;
+            for addr in addrs {
+                if is_disallowed_notify_ip(addr.ip()) {
+                    return Err(rpc_error(
+                        RpcErrorCode::Denied,
+                        "webhook target resolves to a disallowed IP",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn notify_send(
+    params: NotifySendParams,
+) -> std::result::Result<NotifySendResult, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "notify/send")?;
+
+    let url_raw = params.url.trim();
+    if !(url_raw.starts_with("https://") || url_raw.starts_with("http://")) {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            "webhook url must start with http:// or https://",
+        ));
+    }
+    let parsed_url = url::Url::parse(url_raw)
+        .map_err(|e| rpc_error(RpcErrorCode::Invalid, format!("invalid webhook url: {e}")))?;
+    validate_notify_url(&parsed_url).await?;
+
+    let text = params.text.trim();
+    if text.is_empty() {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            "notification text cannot be empty",
+        ));
+    }
+
+    let title = params
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let combined = match title {
+        Some(t) => format!("**{t}**\n\n{text}"),
+        None => text.to_owned(),
+    };
+
+    let kind = resolve_notify_kind(params.kind.as_deref(), &parsed_url);
+    let payload = match kind {
+        "feishu" => json!({
+            "msg_type": "post",
+            "content": {
+                "post": {
+                    "zh_cn": {
+                        "title": title.unwrap_or(""),
+                        "content": [[{ "tag": "text", "text": text }]]
+                    }
+                }
+            }
+        }),
+        "wecom" => json!({
+            "msgtype": "markdown",
+            "markdown": { "content": combined }
+        }),
+        "discord" => json!({
+            "content": combined.chars().take(1950).collect::<String>()
+        }),
+        _ => json!({ "text": combined }),
+    };
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, format!("build http client: {e}")))?;
+    let resp = client
+        .post(url_raw)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, format!("webhook request failed: {e}")))?;
+
+    let status = resp.status().as_u16();
+    let ok = resp.status().is_success();
+    let raw_body = resp.text().await.unwrap_or_default();
+    let body: String = raw_body.chars().take(512).collect();
+
+    Ok(NotifySendResult { ok, status, body })
 }
 
 #[cfg(test)]
@@ -6355,5 +7314,32 @@ mod tests {
             .expect("symlinked skill should be found")
             .unwrap();
         assert_eq!(skill.name, "my-skill");
+    }
+
+    #[test]
+    fn notify_ssrf_blocks_link_local_and_unspecified_ips() {
+        for blocked in [
+            "169.254.169.254",
+            "169.254.0.1",
+            "0.0.0.0",
+            "::",
+            "fe80::1",
+            "febf::1",
+            "::ffff:169.254.169.254",
+            "::ffff:0.0.0.0",
+        ] {
+            let ip: std::net::IpAddr = blocked.parse().unwrap();
+            assert!(
+                super::is_disallowed_notify_ip(ip),
+                "{blocked} should be blocked"
+            );
+        }
+        for allowed in ["127.0.0.1", "::1", "8.8.8.8", "2606:4700:4700::1111"] {
+            let ip: std::net::IpAddr = allowed.parse().unwrap();
+            assert!(
+                !super::is_disallowed_notify_ip(ip),
+                "{allowed} should be allowed"
+            );
+        }
     }
 }

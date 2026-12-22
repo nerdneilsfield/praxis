@@ -71,13 +71,222 @@ export function blobImageUrl(sessionId: string, sha256: string): string {
   return `/api/blobs/${encodeURIComponent(sessionId)}/${encodeURIComponent(sha256)}`;
 }
 
-export function rawWorkspaceFileUrl(workspace: string, relPath: string): string {
+export function rawWorkspaceFileUrl(workspace: string, relPath: string, download = false): string {
   const q = new URLSearchParams({ workspace, path: relPath });
+  if (download) q.set("download", "1");
   return `/api/files/raw?${q.toString()}`;
 }
 
 const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 const MAX_IMAGE_DIM = 2048;
+
+export function isSupportedVisionImage(file: File): boolean {
+  return ALLOWED_IMAGE_MIMES.has(file.type);
+}
+
+export interface UploadedFileInfo {
+  path: string;
+  name: string;
+  size: number;
+  mime: string;
+}
+
+export interface UploadStatusInfo {
+  exists: boolean;
+  path: string;
+  name: string;
+  size: number;
+}
+
+const UPLOAD_CHUNK_BYTES = 1024 * 1024; // 1 MiB
+
+export function generateUploadId(): string {
+  const bytes = new Uint8Array(8);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function makeAbortError(signal?: AbortSignal): DOMException {
+  if (signal?.reason instanceof DOMException) return signal.reason;
+  return new DOMException("Upload aborted", "AbortError");
+}
+
+interface UploadControllerEntry {
+  sessionId: string;
+  ctrl: AbortController;
+}
+
+const uploadControllers = new Map<string, UploadControllerEntry>();
+
+export function registerUploadController(
+  sessionId: string,
+  fileId: string,
+  ctrl: AbortController,
+): void {
+  const prev = uploadControllers.get(fileId);
+  if (prev && prev.ctrl !== ctrl) {
+    prev.ctrl.abort();
+  }
+  uploadControllers.set(fileId, { sessionId, ctrl });
+}
+
+export function isCurrentUploadController(fileId: string, ctrl: AbortController): boolean {
+  return uploadControllers.get(fileId)?.ctrl === ctrl;
+}
+
+export function clearUploadController(fileId: string, ctrl?: AbortController): void {
+  if (!ctrl || uploadControllers.get(fileId)?.ctrl === ctrl) {
+    uploadControllers.delete(fileId);
+  }
+}
+
+export function abortUploadController(fileId: string): void {
+  const entry = uploadControllers.get(fileId);
+  if (!entry) return;
+  uploadControllers.delete(fileId);
+  entry.ctrl.abort();
+}
+
+export function abortSessionUploads(sessionId: string): void {
+  for (const [fileId, entry] of uploadControllers.entries()) {
+    if (entry.sessionId === sessionId) {
+      uploadControllers.delete(fileId);
+      entry.ctrl.abort();
+    }
+  }
+}
+
+export async function queryUploadStatus(
+  sessionId: string,
+  uploadId: string,
+  name: string,
+  signal?: AbortSignal,
+): Promise<UploadStatusInfo> {
+  const q = new URLSearchParams({
+    session_id: sessionId,
+    upload_id: uploadId,
+    name: name || "upload.bin",
+  });
+  const res = await fetch(`/api/uploads/status?${q.toString()}`, {
+    method: "GET",
+    credentials: "same-origin",
+    signal,
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || `查询上传状态失败 (${res.status})`);
+  }
+  return (await res.json()) as UploadStatusInfo;
+}
+
+/**
+ * Resumable chunked file upload to `POST /api/uploads` in 1 MiB chunks.
+ */
+export async function uploadSessionFileResumable(
+  sessionId: string,
+  file: File,
+  opts?: {
+    uploadId?: string;
+    signal?: AbortSignal;
+    onProgress?: (p: { loaded: number; total: number; pct: number; uploadId: string }) => void;
+  },
+): Promise<UploadedFileInfo & { uploadId: string }> {
+  if (opts?.signal?.aborted) {
+    throw makeAbortError(opts.signal);
+  }
+
+  const fileName = file.name || "upload.bin";
+  const contentType = file.type || "application/octet-stream";
+  const uploadId = opts?.uploadId || generateUploadId();
+
+  let offset = 0;
+  if (opts?.uploadId) {
+    const status = await queryUploadStatus(sessionId, uploadId, fileName, opts.signal);
+    if (opts.signal?.aborted) {
+      throw makeAbortError(opts.signal);
+    }
+    offset = status.exists && status.size <= file.size ? status.size : 0;
+    if (status.exists && status.size === file.size) {
+      opts.onProgress?.({ loaded: file.size, total: file.size, pct: 100, uploadId });
+      return {
+        path: status.path,
+        name: status.name || fileName,
+        size: status.size,
+        mime: contentType,
+        uploadId,
+      };
+    }
+  }
+
+  const postChunk = async (chunkOffset: number, body: Blob): Promise<UploadedFileInfo> => {
+    const q = new URLSearchParams({
+      session_id: sessionId,
+      upload_id: uploadId,
+      name: fileName,
+      offset: String(chunkOffset),
+    });
+    const res = await fetch(`/api/uploads?${q.toString()}`, {
+      method: "POST",
+      credentials: "same-origin",
+      signal: opts?.signal,
+      headers: {
+        "Content-Type": contentType,
+      },
+      body,
+    });
+    if (!res.ok) {
+      const text = await res.text();
+      throw new Error(text || `文件上传失败 (${res.status})`);
+    }
+    return (await res.json()) as UploadedFileInfo;
+  };
+
+  if (file.size === 0) {
+    const uploaded = await postChunk(0, file);
+    opts?.onProgress?.({ loaded: 0, total: 0, pct: 100, uploadId });
+    return { ...uploaded, uploadId };
+  }
+
+  let lastResult: UploadedFileInfo | null = null;
+  while (offset < file.size) {
+    if (opts?.signal?.aborted) {
+      throw makeAbortError(opts.signal);
+    }
+    const end = Math.min(file.size, offset + UPLOAD_CHUNK_BYTES);
+    const chunk = file.slice(offset, end);
+    lastResult = await postChunk(offset, chunk);
+    offset = end;
+    const pct = Math.min(100, Math.round((offset / file.size) * 100));
+    opts?.onProgress?.({ loaded: offset, total: file.size, pct, uploadId });
+  }
+
+  if (!lastResult) {
+    throw new Error("文件上传未返回结果");
+  }
+  return { ...lastResult, uploadId };
+}
+
+/**
+ * Stream any non-image file to the daemon host's temporary upload directory via `POST /api/uploads`.
+ */
+export async function uploadSessionFile(
+  sessionId: string,
+  file: File,
+): Promise<UploadedFileInfo> {
+  const res = await uploadSessionFileResumable(sessionId, file);
+  return {
+    path: res.path,
+    name: res.name,
+    size: res.size,
+    mime: res.mime,
+  };
+}
 
 /**
  * Downscale images larger than 2048px on their long edge in the browser before base64 upload

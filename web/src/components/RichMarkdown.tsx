@@ -1,10 +1,17 @@
 import React, { useEffect, useId, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
-import { Check, Code2, Copy, Download, Eye, Maximize2, X } from "lucide-react";
+import { Check, ChevronDown, ChevronUp, Code2, Copy, Download, Eye, Maximize2, Pin, X } from "lucide-react";
 import { rawWorkspaceFileUrl } from "../rpc/auth";
 import { useAppStore } from "../stores/app";
+import {
+  ResponsiveViewportBar,
+  viewportContainerStyle,
+  type ViewportPresetId,
+} from "./PinnedAppsModal";
+import { ZoomLightbox } from "./ZoomLightbox";
 import { copyText } from "@/utils/clipboard";
 import { hljs } from "@/utils/hljs";
 import { normalizeWorkspacePath, parseWorkspaceLinkTarget } from "../utils/workspacePath";
@@ -215,6 +222,17 @@ export function splitMarkdownBlocks(src: string): string[] {
   return blocks;
 }
 
+function extractSvgDimensions(svg: string): { width: number; height: number } | null {
+  const m = /<svg\b[^>]*\bviewBox=["']\s*[-\d.]+\s+[-\d.]+\s+([\d.]+)\s+([\d.]+)\s*["']/i.exec(svg);
+  if (!m) return null;
+  const width = Number(m[1]);
+  const height = Number(m[2]);
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return null;
+  }
+  return { width, height };
+}
+
 const MermaidBlock: React.FC<{ code: string; streaming?: boolean }> = React.memo(
   ({ code, streaming }) => {
     const theme = useAppStore((s) => s.theme);
@@ -228,6 +246,7 @@ const MermaidBlock: React.FC<{ code: string; streaming?: boolean }> = React.memo
     const [showSource, setShowSource] = useState(false);
     const [zoomed, setZoomed] = useState(false);
     const [copied, setCopied] = useState(false);
+    const svgDims = useMemo(() => (svg ? extractSvgDimensions(svg) : null), [svg]);
 
     useEffect(() => {
       if (streaming) return;
@@ -361,41 +380,112 @@ const MermaidBlock: React.FC<{ code: string; streaming?: boolean }> = React.memo
           </div>
         )}
 
-        {zoomed && svg && (
-          <div
-            className="fixed inset-0 z-50 flex items-center justify-center p-6"
-            style={{ background: "rgba(0,0,0,0.72)" }}
-            onClick={() => setZoomed(false)}
-          >
-            <div
-              className="relative flex max-h-[90vh] max-w-[92vw] flex-col overflow-hidden rounded-lg border"
-              style={{ background: "var(--bg-surface)", borderColor: "var(--border-strong)" }}
-              onClick={(e) => e.stopPropagation()}
+        <ZoomLightbox
+          open={zoomed && Boolean(svg)}
+          onClose={() => setZoomed(false)}
+          title="mermaid"
+          onDownload={downloadSvg}
+          extraActions={
+            <button
+              type="button"
+              onClick={() => setShowSource((v) => !v)}
+              className="inline-flex h-7 items-center gap-1 rounded border border-white/15 bg-white/5 px-2 text-[11px] hover:bg-white/15"
+              title={showSource ? "查看图表" : "查看源码"}
             >
-              <button
-                type="button"
-                onClick={() => setZoomed(false)}
-                className="absolute right-3 top-3 z-10 rounded p-1.5 hover:bg-[var(--bg-hover)]"
-                style={{ background: "var(--bg-surface)" }}
-                aria-label="关闭"
-              >
-                <X size={16} />
-              </button>
-              <div className="min-h-0 flex-1 overflow-auto p-6">
-                <div className="mx-auto w-fit" dangerouslySetInnerHTML={{ __html: svg }} />
-              </div>
+              {showSource ? <Eye size={12} /> : <Code2 size={12} />}
+              <span>{showSource ? "图表" : "源码"}</span>
+            </button>
+          }
+        >
+          {showSource ? (
+            <div
+              className="max-w-4xl rounded-lg border p-4 shadow-2xl"
+              style={{
+                background: "var(--bg-surface)",
+                borderColor: "var(--border-strong)",
+                color: "var(--text-primary)",
+              }}
+            >
+              <pre className="mono m-0 max-h-[75vh] overflow-auto text-xs leading-relaxed">
+                <code>{code}</code>
+              </pre>
             </div>
-          </div>
-        )}
+          ) : (
+            <div
+              className="rounded-lg p-6 shadow-2xl"
+              style={{
+                background: "var(--bg-surface)",
+                width: svgDims ? `${Math.ceil(svgDims.width) + 48}px` : undefined,
+                height: svgDims ? `${Math.ceil(svgDims.height) + 48}px` : undefined,
+              }}
+            >
+              <div
+                className="h-full w-full [&>svg]:h-full [&>svg]:w-full [&>svg]:max-w-none"
+                dangerouslySetInnerHTML={{ __html: svg ?? "" }}
+              />
+            </div>
+          )}
+        </ZoomLightbox>
       </div>
     );
   },
 );
 MermaidBlock.displayName = "MermaidBlock";
 
+const CODE_PREVIEW_MAX_LINES = 28;
+
+function buildPreviewSrcDoc(lang: string, code: string): string {
+  if (lang === "svg") {
+    return [
+      "<!doctype html>",
+      '<html><head><meta charset="utf-8">',
+      "<style>html,body{margin:0;padding:16px;min-height:100vh;box-sizing:border-box;display:flex;align-items:center;justify-content:center;background:transparent;overflow:auto;}svg{max-width:100%;height:auto;}</style>",
+      "</head><body>",
+      code,
+      "</body></html>",
+    ].join("");
+  }
+  return code;
+}
+
+function extractPreviewTitle(lang: string, code: string): string {
+  const m = /<title[^>]*>([^<]+)<\/title>/i.exec(code);
+  if (m?.[1]?.trim()) return m[1].trim();
+  return lang === "svg" ? "SVG 图形微应用" : "HTML 微应用";
+}
+
 const CodeBlock: React.FC<{ language?: string; code: string; streaming?: boolean }> = React.memo(
   ({ language, code, streaming }) => {
     const [copied, setCopied] = useState(false);
+    const [expanded, setExpanded] = useState(false);
+    const [fullscreen, setFullscreen] = useState(false);
+    const [previewing, setPreviewing] = useState(false);
+    const [viewport, setViewport] = useState<ViewportPresetId>("desktop");
+
+    const langLower = language?.toLowerCase() ?? "";
+    const isPreviewable = langLower === "html" || langLower === "htm" || langLower === "svg";
+
+    const lineCount = useMemo(() => (code ? code.split("\n").length : 0), [code]);
+    const isLong = lineCount > CODE_PREVIEW_MAX_LINES;
+
+    const previewSrcDoc = useMemo(
+      () => (isPreviewable && (previewing || fullscreen) ? buildPreviewSrcDoc(langLower, code) : ""),
+      [isPreviewable, previewing, fullscreen, langLower, code],
+    );
+
+    useEffect(() => {
+      if (!fullscreen) return;
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
+          setFullscreen(false);
+        }
+      };
+      window.addEventListener("keydown", onKeyDown, true);
+      return () => window.removeEventListener("keydown", onKeyDown, true);
+    }, [fullscreen]);
 
     const highlighted = useMemo(() => {
       if (streaming || !language || code.length > 24_000) return null;
@@ -422,6 +512,31 @@ const CodeBlock: React.FC<{ language?: string; code: string; streaming?: boolean
       }
     };
 
+    const downloadPreviewSource = () => {
+      if (!isPreviewable) return;
+      const isSvg = langLower === "svg";
+      const blob = new Blob([code], {
+        type: isSvg ? "image/svg+xml;charset=utf-8" : "text/html;charset=utf-8",
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = isSvg ? "graphic.svg" : "preview.html";
+      a.click();
+      URL.revokeObjectURL(url);
+    };
+
+    const pinAsMicroApp = () => {
+      if (!isPreviewable) return;
+      const previewDoc = buildPreviewSrcDoc(langLower, code);
+      useAppStore.getState().pinApp({
+        title: extractPreviewTitle(langLower, code),
+        kind: "html",
+        html: previewDoc,
+      });
+      useAppStore.getState().pushToast("ok", "已固定到微应用");
+    };
+
     return (
       <div
         className="my-2.5 overflow-hidden rounded-md border"
@@ -431,28 +546,333 @@ const CodeBlock: React.FC<{ language?: string; code: string; streaming?: boolean
           className="flex items-center justify-between border-b px-2.5 py-1 text-xs"
           style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
         >
-          <span className="mono">{language || "text"}</span>
-          <button
-            type="button"
-            onClick={() => void copy()}
-            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
-          >
-            {copied ? <Check size={13} /> : <Copy size={13} />}
-            <span>{copied ? "已复制" : "复制"}</span>
-          </button>
+          <span className="mono">
+            {language || "text"}
+            {isLong ? ` · ${lineCount} 行` : ""}
+          </span>
+          <div className="flex items-center gap-1">
+            {isPreviewable && !streaming && (
+              <>
+                {previewing && (
+                  <ResponsiveViewportBar value={viewport} onChange={setViewport} compact />
+                )}
+                <button
+                  type="button"
+                  onClick={() => setPreviewing((v) => !v)}
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
+                  style={
+                    previewing
+                      ? { background: "var(--accent-soft)", color: "var(--accent)" }
+                      : undefined
+                  }
+                  title={previewing ? "查看代码" : "沙箱预览"}
+                >
+                  {previewing ? <Code2 size={13} /> : <Eye size={13} />}
+                  <span>{previewing ? "代码" : "预览"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={pinAsMicroApp}
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
+                  title="固定为微应用"
+                >
+                  <Pin size={13} />
+                  <span className="hidden sm:inline">固定</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={downloadPreviewSource}
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
+                  title={langLower === "svg" ? "下载 SVG" : "下载 HTML"}
+                >
+                  <Download size={13} />
+                </button>
+              </>
+            )}
+            {(isLong || (isPreviewable && !streaming)) && (
+              <button
+                type="button"
+                onClick={() => setFullscreen(true)}
+                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
+                title={isPreviewable && previewing ? "全屏预览" : "全屏查看代码"}
+              >
+                <Maximize2 size={13} />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void copy()}
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
+            >
+              {copied ? <Check size={13} /> : <Copy size={13} />}
+              <span>{copied ? "已复制" : "复制"}</span>
+            </button>
+          </div>
         </div>
-        <pre className="mono m-0 overflow-x-auto p-3 text-xs leading-relaxed">
-          {highlighted ? (
-            <code className="hljs" dangerouslySetInnerHTML={{ __html: highlighted }} />
-          ) : (
-            <code>{code}</code>
+        {isPreviewable && previewing && !streaming ? (
+          <div
+            className="overflow-x-auto p-2"
+            style={{
+              background:
+                viewport !== "desktop"
+                  ? "var(--bg-shell)"
+                  : langLower === "svg"
+                    ? "repeating-conic-gradient(var(--bg-surface) 0% 25%, var(--bg-canvas) 0% 50%) 50% / 16px 16px"
+                    : "#ffffff",
+            }}
+          >
+            <div
+              className="overflow-hidden rounded transition-[width]"
+              style={{
+                ...viewportContainerStyle(viewport),
+                background:
+                  langLower === "svg"
+                    ? "repeating-conic-gradient(var(--bg-surface) 0% 25%, var(--bg-canvas) 0% 50%) 50% / 16px 16px"
+                    : "#ffffff",
+                boxShadow: viewport !== "desktop" ? "0 4px 18px rgba(0,0,0,0.18)" : undefined,
+              }}
+            >
+              <iframe
+                sandbox="allow-scripts"
+                srcDoc={previewSrcDoc}
+                title={`${langLower.toUpperCase()} 预览`}
+                className="h-[360px] w-full rounded border-0 bg-transparent"
+              />
+            </div>
+          </div>
+        ) : (
+          <pre
+            className={`mono m-0 p-3 text-xs leading-relaxed ${
+              isLong && !expanded ? "max-h-[480px] overflow-auto" : "overflow-x-auto"
+            }`}
+          >
+            {highlighted ? (
+              <code className="hljs" dangerouslySetInnerHTML={{ __html: highlighted }} />
+            ) : (
+              <code>{code}</code>
+            )}
+          </pre>
+        )}
+        {isLong && !(isPreviewable && previewing && !streaming) && (
+          <div
+            className="flex items-center justify-between border-t px-2.5 py-1 text-xs"
+            style={{
+              borderColor: "var(--border-subtle)",
+              background: "var(--bg-surface)",
+              color: "var(--text-secondary)",
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => setExpanded((v) => !v)}
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium hover:bg-[var(--bg-hover)]"
+              style={{ color: "var(--accent)" }}
+            >
+              {expanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+              <span>{expanded ? "收起" : `展开全部 (${lineCount} 行)`}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setFullscreen(true)}
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
+            >
+              <Maximize2 size={12} />
+              <span>全屏查看</span>
+            </button>
+          </div>
+        )}
+        {fullscreen &&
+          typeof document !== "undefined" &&
+          createPortal(
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label={`全屏${isPreviewable && previewing ? "预览" : "代码查看"} (${language || "text"})`}
+              className="fixed inset-0 z-[120] flex items-center justify-center bg-black/75 p-3 backdrop-blur-xs sm:p-6"
+              onClick={() => setFullscreen(false)}
+            >
+              <div
+                className="flex h-[88dvh] max-h-[92dvh] w-full max-w-6xl flex-col overflow-hidden rounded-xl border shadow-2xl"
+                style={{
+                  background: "var(--bg-code)",
+                  borderColor: "var(--border-strong)",
+                  color: "var(--text-primary)",
+                }}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div
+                  className="flex shrink-0 items-center justify-between border-b px-3.5 py-2 text-xs"
+                  style={{
+                    borderColor: "var(--border-subtle)",
+                    background: "var(--bg-surface)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  <span className="mono font-medium" style={{ color: "var(--text-primary)" }}>
+                    {language || "text"} · {lineCount} 行
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {isPreviewable && !streaming && (
+                      <>
+                        {previewing && (
+                          <ResponsiveViewportBar value={viewport} onChange={setViewport} />
+                        )}
+                        <div
+                          className="inline-flex rounded border p-0.5"
+                          style={{ borderColor: "var(--border-default)", background: "var(--bg-canvas)" }}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => setPreviewing(false)}
+                            className="inline-flex items-center gap-1 rounded px-2 py-0.5"
+                            style={
+                              !previewing
+                                ? { background: "var(--accent-soft)", color: "var(--accent)" }
+                                : undefined
+                            }
+                          >
+                            <Code2 size={12} />
+                            <span>代码</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPreviewing(true)}
+                            className="inline-flex items-center gap-1 rounded px-2 py-0.5"
+                            style={
+                              previewing
+                                ? { background: "var(--accent-soft)", color: "var(--accent)" }
+                                : undefined
+                            }
+                          >
+                            <Eye size={12} />
+                            <span>预览</span>
+                          </button>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={pinAsMicroApp}
+                          className="inline-flex items-center gap-1 rounded border px-2 py-1 hover:bg-[var(--bg-hover)]"
+                          style={{ borderColor: "var(--border-default)" }}
+                          title="固定为微应用"
+                        >
+                          <Pin size={13} />
+                          <span>固定为微应用</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={downloadPreviewSource}
+                          className="inline-flex items-center gap-1 rounded border px-2 py-1 hover:bg-[var(--bg-hover)]"
+                          style={{ borderColor: "var(--border-default)" }}
+                          title={langLower === "svg" ? "下载 SVG" : "下载 HTML"}
+                        >
+                          <Download size={13} />
+                          <span>下载</span>
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void copy()}
+                      className="inline-flex items-center gap-1 rounded border px-2 py-1 hover:bg-[var(--bg-hover)]"
+                      style={{ borderColor: "var(--border-default)" }}
+                    >
+                      {copied ? <Check size={13} /> : <Copy size={13} />}
+                      <span>{copied ? "已复制" : "复制"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFullscreen(false)}
+                      className="rounded border p-1 hover:bg-[var(--bg-hover)]"
+                      style={{ borderColor: "var(--border-default)" }}
+                      title="关闭 (Esc)"
+                      aria-label="关闭全屏预览"
+                    >
+                      <X size={14} />
+                    </button>
+                  </div>
+                </div>
+                {isPreviewable && previewing && !streaming ? (
+                  <div
+                    className={`min-h-0 flex-1 overflow-auto ${viewport !== "desktop" ? "p-3" : ""}`}
+                    style={{
+                      background:
+                        viewport !== "desktop"
+                          ? "var(--bg-shell)"
+                          : langLower === "svg"
+                            ? "repeating-conic-gradient(var(--bg-surface) 0% 25%, var(--bg-canvas) 0% 50%) 50% / 16px 16px"
+                            : "#ffffff",
+                    }}
+                  >
+                    <div
+                      className="h-full overflow-hidden rounded transition-[width]"
+                      style={{
+                        ...viewportContainerStyle(viewport),
+                        background:
+                          langLower === "svg"
+                            ? "repeating-conic-gradient(var(--bg-surface) 0% 25%, var(--bg-canvas) 0% 50%) 50% / 16px 16px"
+                            : "#ffffff",
+                        boxShadow: viewport !== "desktop" ? "0 8px 28px rgba(0,0,0,0.28)" : undefined,
+                      }}
+                    >
+                      <iframe
+                        sandbox="allow-scripts"
+                        srcDoc={previewSrcDoc}
+                        title={`${langLower.toUpperCase()} 全屏预览`}
+                        className="h-full w-full border-0 bg-transparent"
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  <pre className="mono m-0 min-h-0 flex-1 overflow-auto p-4 text-xs leading-relaxed">
+                    {highlighted ? (
+                      <code className="hljs" dangerouslySetInnerHTML={{ __html: highlighted }} />
+                    ) : (
+                      <code>{code}</code>
+                    )}
+                  </pre>
+                )}
+              </div>
+            </div>,
+            document.body,
           )}
-        </pre>
       </div>
     );
   },
 );
 CodeBlock.displayName = "CodeBlock";
+
+const MarkdownImage: React.FC<
+  React.ImgHTMLAttributes<HTMLImageElement> & {
+    downloadUrl: string;
+    downloadName: string;
+  }
+> = ({ src, alt, downloadUrl, downloadName, className, ...props }) => {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <img
+        src={src}
+        alt={alt ?? ""}
+        loading="lazy"
+        onClick={() => {
+          if (src) setOpen(true);
+        }}
+        className={`${className ? `${className} ` : ""}cursor-zoom-in transition-opacity hover:opacity-90`}
+        title="点击放大预览"
+        {...props}
+      />
+      <ZoomLightbox
+        open={open && Boolean(src)}
+        onClose={() => setOpen(false)}
+        title={alt || downloadName}
+        downloadUrl={downloadUrl}
+        downloadName={downloadName}
+      >
+        <img src={src} alt={alt ?? ""} className="block max-w-none select-none" draggable={false} />
+      </ZoomLightbox>
+    </>
+  );
+};
 
 export interface RichMarkdownProps {
   content: string;
@@ -555,6 +975,8 @@ const SingleMarkdownBlock: React.FC<{
         },
         img({ src, alt, ...props }) {
           let resolvedSrc = src ?? "";
+          let downloadUrl = resolvedSrc;
+          let downloadName = alt || "image";
           if (
             workspace &&
             resolvedSrc &&
@@ -563,8 +985,29 @@ const SingleMarkdownBlock: React.FC<{
             const clean = resolvedSrc.split(/[?#]/)[0];
             const rel = normalizeWorkspacePath(clean, workspace, baseDir, true);
             resolvedSrc = rawWorkspaceFileUrl(workspace, rel);
+            downloadUrl = rawWorkspaceFileUrl(workspace, rel, true);
+            downloadName = rel.split("/").pop() || downloadName;
+          } else if (resolvedSrc) {
+            const clean = resolvedSrc.split(/[?#]/)[0];
+            const base = clean.split("/").pop();
+            if (base) downloadName = base;
           }
-          return <img src={resolvedSrc} alt={alt ?? ""} loading="lazy" {...props} />;
+          return (
+            <MarkdownImage
+              src={resolvedSrc}
+              alt={alt ?? ""}
+              downloadUrl={downloadUrl}
+              downloadName={downloadName}
+              {...props}
+            />
+          );
+        },
+        table({ children, ...props }) {
+          return (
+            <div className="my-3 overflow-x-auto">
+              <table {...props}>{children}</table>
+            </div>
+          );
         },
         a({ href, children, ...props }) {
           const isFileLink = Boolean(href && /^file:\/\//i.test(href));

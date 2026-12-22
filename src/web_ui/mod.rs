@@ -10,6 +10,7 @@
 pub mod assets;
 pub mod auth;
 pub mod media;
+pub mod ports;
 pub mod upstream;
 pub mod ws;
 
@@ -19,7 +20,7 @@ use axum::{
     Router,
     extract::DefaultBodyLimit,
     http::StatusCode,
-    routing::{get, post},
+    routing::{any, get, post},
 };
 use clap::Args;
 use std::{
@@ -114,6 +115,23 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(media::artifact_download_handler),
         )
         .route("/api/files/raw", get(media::file_raw_handler))
+        .route(
+            "/api/uploads",
+            post(media::upload_handler).layer(DefaultBodyLimit::disable()),
+        )
+        .route("/api/uploads/status", get(media::upload_status_handler))
+        .route(
+            "/api/ports/{id}",
+            any(ports::proxy_handler).layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/api/ports/{id}/",
+            any(ports::proxy_handler).layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/api/ports/{id}/{*path}",
+            any(ports::proxy_handler).layer(DefaultBodyLimit::disable()),
+        )
         .fallback(get(assets::static_handler))
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(state)

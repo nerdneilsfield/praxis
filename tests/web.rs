@@ -722,6 +722,148 @@ async fn web_ready_json_and_stdin_eof_shutdown() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn web_gateway_streams_session_file_uploads_to_temp_dir() -> Result<()> {
+    let scratch = common::Scratch::new("prx-web-upload-");
+    let workspace = scratch.path().join("ws");
+    let state = scratch.path().join("state");
+    let config_path = scratch.path().join("config.toml");
+    fs::create_dir_all(&workspace)?;
+    fs::create_dir_all(&state)?;
+    fs::write(&config_path, "")?;
+
+    let _daemon = spawn_daemon(&state, &config_path)?;
+
+    let mut args = default_web_args("127.0.0.1:0".parse().unwrap());
+    args.token = Some("upload-secret".to_owned());
+
+    let target = RpcTarget::Local {
+        state_dir: state.clone(),
+        config: Some(config_path.clone()),
+    };
+    let (listener, router, info) =
+        web_ui::prepare(&args, target, Some(workspace.display().to_string())).await?;
+    let addr = info.local_addr;
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::builder().no_proxy().build()?;
+
+    let login_resp = http
+        .post(format!("{base}/api/auth/login"))
+        .header("Origin", &base)
+        .json(&json!({ "token": "upload-secret" }))
+        .send()
+        .await?;
+    assert_eq!(login_resp.status(), 200);
+    let cookie_kv = login_resp
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .expect("session cookie")
+        .to_owned();
+
+    // Create a session via RPC so upload authorization succeeds.
+    let rpc_client = RpcTarget::Local {
+        state_dir: state.clone(),
+        config: Some(config_path.clone()),
+    }
+    .connect_required(false, "upload-test")
+    .await?;
+    let created: praxis::rpc::types::SessionCreateResult = rpc_client
+        .request(
+            "session/create",
+            praxis::rpc::types::SessionCreateParams {
+                workspace: workspace.display().to_string(),
+                model: None,
+                effort: None,
+                base_url: None,
+                config: Some(config_path.display().to_string()),
+                worktree: None,
+                branch: None,
+                backend: None,
+                profile: None,
+                origin: None,
+            },
+        )
+        .await?;
+    let sid = created.session_id;
+
+    // 1. Unauthenticated upload rejected with 401.
+    let unauth = http
+        .post(format!("{base}/api/uploads?session_id={sid}&name=a.txt"))
+        .header("Origin", &base)
+        .body("hello")
+        .send()
+        .await?;
+    assert_eq!(unauth.status(), 401);
+
+    // 2. Cross-origin upload rejected with 403.
+    let cross = http
+        .post(format!("{base}/api/uploads?session_id={sid}&name=a.txt"))
+        .header("Origin", "https://evil.example")
+        .header("Cookie", &cookie_kv)
+        .body("hello")
+        .send()
+        .await?;
+    assert_eq!(cross.status(), 403);
+
+    // 3. Multi-chunk (>256 KiB) upload with traversal attempt in filename lands in temp dir sanitized.
+    let payload: Vec<u8> = (0..(300 * 1024)).map(|i| (i % 251) as u8).collect();
+    let up = http
+        .post(format!(
+            "{base}/api/uploads?session_id={sid}&name={}",
+            urlencoding("../../evil/report.csv")
+        ))
+        .header("Origin", &base)
+        .header("Cookie", &cookie_kv)
+        .header("Content-Type", "text/csv")
+        .body(payload.clone())
+        .send()
+        .await?;
+    assert_eq!(up.status(), 200);
+    let body: Value = up.json().await?;
+    assert_eq!(body["name"], "report.csv");
+    assert_eq!(body["size"], payload.len() as u64);
+    assert_eq!(body["mime"], "text/csv");
+    let uploaded_path = PathBuf::from(body["path"].as_str().expect("uploaded path"));
+    assert!(
+        uploaded_path.starts_with(std::env::temp_dir().join("praxis-uploads").join(&sid)),
+        "expected upload inside temp praxis-uploads/{sid}, got {}",
+        uploaded_path.display()
+    );
+    let on_disk = fs::read(&uploaded_path)?;
+    assert_eq!(on_disk, payload);
+
+    // 4. Empty 0-byte upload also creates the file cleanly.
+    let empty_up = http
+        .post(format!(
+            "{base}/api/uploads?session_id={sid}&name=empty.txt"
+        ))
+        .header("Origin", &base)
+        .header("Cookie", &cookie_kv)
+        .body(Vec::<u8>::new())
+        .send()
+        .await?;
+    assert_eq!(empty_up.status(), 200);
+    let empty_body: Value = empty_up.json().await?;
+    assert_eq!(empty_body["size"], 0);
+    let empty_path = PathBuf::from(empty_body["path"].as_str().expect("empty path"));
+    assert_eq!(fs::read(&empty_path)?.len(), 0);
+
+    // Cleanup temp upload dir for this test session.
+    let _ = fs::remove_dir_all(std::env::temp_dir().join("praxis-uploads").join(&sid));
+    server_task.abort();
+    Ok(())
+}
+
 async fn recv_json<S>(ws: &mut S) -> Result<Value>
 where
     S: StreamExt<Item = std::result::Result<WsMessage, tokio_tungstenite::tungstenite::Error>>

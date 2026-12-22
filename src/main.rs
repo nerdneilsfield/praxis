@@ -39,8 +39,12 @@ use praxis::{
             ForumCreatePostParams, ForumCreatePostResult, ForumCreateReplyParams,
             ForumCreateReplyResult, ForumDeletePostParams, ForumDeletePostResult, ForumGetParams,
             ForumGetResult, ForumListParams, ForumListResult, ForumUpdatePostParams,
-            ForumUpdatePostResult, HandoffFormat, HandoffResult, SearchScope, SearchSort,
-            SessionCreateParams, SessionCreateResult, SessionHandoffParams,
+            ForumUpdatePostResult, ForwardedPortInfo, HandoffFormat, HandoffResult,
+            MemoryCreateParams, MemoryDeleteResult, MemoryDigestParams, MemoryDigestResult,
+            MemoryIdParams, MemoryInfo, MemoryListParams, MemoryListResult, MemorySearchParams,
+            MemorySearchResult, MemorySetSettingsParams, MemorySettingsInfo, MemoryUpdateParams,
+            PortsForwardParams, PortsIdParams, PortsListParams, PortsListResult, SearchScope,
+            SearchSort, SessionCreateParams, SessionCreateResult, SessionHandoffParams,
             SessionHandoffReadParams, SessionHistoryAroundParams, SessionHistoryAroundResult,
             SessionIdParams, SessionResolveParams, SessionResolveResult, SessionSearchParams,
             SessionSearchResult, SessionSummary, SessionsListParams, SessionsListResult,
@@ -464,6 +468,16 @@ enum Action {
     Forum {
         #[command(subcommand)]
         op: ForumOp,
+    },
+    /// Manage persistent global and project memories
+    Memory {
+        #[command(subcommand)]
+        op: MemoryOp,
+    },
+    /// Manage daemon-forwarded local loopback ports
+    Ports {
+        #[command(subcommand)]
+        op: PortsOp,
     },
     /// Show and filter recent log entries
     #[command(visible_alias = "log")]
@@ -2334,6 +2348,8 @@ fn cli() -> Result<ExitCode> {
             )?,
         },
         Action::Forum { op } => forum_command(&global, &target, op)?,
+        Action::Memory { op } => memory_command(&global, &target, op)?,
+        Action::Ports { op } => ports_command(&global, &target, op)?,
         Action::Logs {
             lines,
             follow,
@@ -2797,6 +2813,112 @@ enum ForumOp {
     /// Delete a forum post
     Delete {
         post_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum MemoryOp {
+    /// List active memories and recall settings
+    List {
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        query: Option<String>,
+        #[arg(short = 'n', long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search memories by query
+    Search {
+        #[arg(required = true)]
+        query: Vec<String>,
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(short = 'n', long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a new memory record
+    Add {
+        title: String,
+        content: String,
+        #[arg(long, default_value = "project")]
+        scope: String,
+        #[arg(long, default_value = "fact")]
+        kind: String,
+        #[arg(long)]
+        pin: bool,
+        #[arg(long = "tag", value_name = "TAG")]
+        tag: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set memory recall mode (auto, pinned, or off)
+    Mode {
+        mode: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pin a memory by ID
+    Pin {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Unpin a memory by ID
+    Unpin {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a memory by ID
+    Delete {
+        id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Distill memories from a session's committed history
+    Digest {
+        session_id: String,
+        #[arg(long)]
+        global: bool,
+        #[arg(long)]
+        preview: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum PortsOp {
+    /// Forward a local loopback port through the daemon
+    Forward {
+        port: u16,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List active forwarded ports
+    List {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Close a forwarded port by ID
+    Close {
+        id: String,
         #[arg(long)]
         json: bool,
     },
@@ -3480,6 +3602,444 @@ fn forum_command(global: &Global, target: &RpcTarget, op: ForumOp) -> Result<()>
             } else {
                 out(format!("not found: {post_id}"))?;
             }
+        }
+    }
+    Ok(())
+}
+
+async fn resolve_session_arg(client: &RpcClient, reference: &str) -> Result<String> {
+    let resolved: SessionResolveResult = client
+        .request(
+            "session/resolve",
+            SessionResolveParams {
+                reference: reference.to_owned(),
+                origin: None,
+            },
+        )
+        .await
+        .map_err(rpc_error)?;
+    Ok(resolved.session_id)
+}
+
+fn memory_command(global: &Global, target: &RpcTarget, op: MemoryOp) -> Result<()> {
+    let style = cli_style::Style::stdout();
+    let workspace = workspace_arg(global, target, false)?;
+    match op {
+        MemoryOp::List {
+            scope,
+            kind,
+            query,
+            limit,
+            json,
+        } => {
+            let res: MemoryListResult = runtime()?.block_on(async {
+                let client = connect_required_rpc(target, true).await?;
+                client
+                    .request(
+                        "memory/list",
+                        MemoryListParams {
+                            scope,
+                            workspace,
+                            kind,
+                            tag: None,
+                            pinned: None,
+                            auto_inject: None,
+                            query,
+                            limit,
+                            offset: None,
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)
+            })?;
+            if json {
+                return out_json(&serde_json::to_value(&res)?);
+            }
+            out(style.dim(&format!(
+                "mode: {}  max_items: {}  max_chars: {}",
+                res.settings.mode, res.settings.max_items, res.settings.max_chars
+            )))?;
+            if res.memories.is_empty() {
+                out(style.dim("no memories"))?;
+                return Ok(());
+            }
+            if style.enabled() {
+                let rows: Vec<Vec<cli_style::TableCell>> = res
+                    .memories
+                    .iter()
+                    .map(|m| -> Vec<cli_style::TableCell> {
+                        let pin = if m.pinned { "★" } else { "" }.to_owned();
+                        vec![
+                            (m.id.clone(), cli_style::accent_cell),
+                            (m.scope.clone(), cli_style::dim_cell),
+                            (m.kind.clone(), cli_style::dim_cell),
+                            (pin, cli_style::status_cell),
+                            (m.title.clone(), cli_style::plain_cell),
+                            (m.file_path.clone(), cli_style::dim_cell),
+                        ]
+                    })
+                    .collect();
+                out(cli_style::table_lines(
+                    &["ID", "SCOPE", "KIND", "PIN", "TITLE", "PATH"],
+                    &rows,
+                    style,
+                ))?;
+            } else {
+                for m in &res.memories {
+                    let pin = if m.pinned { "*" } else { "-" };
+                    out(format!(
+                        "{}\t{}\t{}\t{}\t{}\t{}",
+                        m.id, m.scope, m.kind, pin, m.title, m.file_path
+                    ))?;
+                }
+            }
+        }
+        MemoryOp::Search {
+            query,
+            scope,
+            kind,
+            limit,
+            json,
+        } => {
+            let query = query.join(" ");
+            let res: MemorySearchResult = runtime()?.block_on(async {
+                let client = connect_required_rpc(target, true).await?;
+                client
+                    .request(
+                        "memory/search",
+                        MemorySearchParams {
+                            query,
+                            scope,
+                            workspace,
+                            kind,
+                            limit,
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)
+            })?;
+            if json {
+                return out_json(&serde_json::to_value(&res)?);
+            }
+            if res.hits.is_empty() {
+                out(style.dim("no matching memories"))?;
+                return Ok(());
+            }
+            if style.enabled() {
+                let rows: Vec<Vec<cli_style::TableCell>> = res
+                    .hits
+                    .iter()
+                    .map(|hit| -> Vec<cli_style::TableCell> {
+                        let m = &hit.memory;
+                        vec![
+                            (m.id.clone(), cli_style::accent_cell),
+                            (m.scope.clone(), cli_style::dim_cell),
+                            (m.kind.clone(), cli_style::dim_cell),
+                            (format!("{:.2}", hit.score), cli_style::dim_cell),
+                            (m.title.clone(), cli_style::plain_cell),
+                            (hit.reason.clone(), cli_style::dim_cell),
+                        ]
+                    })
+                    .collect();
+                out(cli_style::table_lines(
+                    &["ID", "SCOPE", "KIND", "SCORE", "TITLE", "REASON"],
+                    &rows,
+                    style,
+                ))?;
+            } else {
+                for hit in &res.hits {
+                    let m = &hit.memory;
+                    out(format!(
+                        "{}\t{}\t{}\t{:.2}\t{}\t{}\t{}",
+                        m.id, m.scope, m.kind, hit.score, m.title, hit.reason, m.file_path
+                    ))?;
+                }
+            }
+        }
+        MemoryOp::Add {
+            title,
+            content,
+            scope,
+            kind,
+            pin,
+            tag,
+            json,
+        } => {
+            let res: MemoryInfo = runtime()?.block_on(async {
+                let client = connect_required_rpc(target, true).await?;
+                let workspace = if scope.eq_ignore_ascii_case("global") {
+                    None
+                } else {
+                    workspace
+                };
+                client
+                    .request(
+                        "memory/create",
+                        MemoryCreateParams {
+                            scope,
+                            workspace,
+                            kind,
+                            title,
+                            content,
+                            tags: (!tag.is_empty()).then_some(tag),
+                            importance: None,
+                            pinned: pin.then_some(true),
+                            auto_inject: None,
+                            source_session_id: std::env::var("PRAXIS_SESSION")
+                                .ok()
+                                .filter(|s| !s.trim().is_empty()),
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)
+            })?;
+            if json {
+                return out_json(&serde_json::to_value(&res)?);
+            }
+            out(format!("{}  {}  {}", res.id, res.title, res.file_path))?;
+        }
+        MemoryOp::Mode { mode, json } => {
+            let res: MemorySettingsInfo = runtime()?.block_on(async {
+                let client = connect_required_rpc(target, true).await?;
+                client
+                    .request(
+                        "memory/setSettings",
+                        MemorySetSettingsParams {
+                            mode,
+                            max_items: None,
+                            max_chars: None,
+                            workspace,
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)
+            })?;
+            if json {
+                return out_json(&serde_json::to_value(&res)?);
+            }
+            out(format!(
+                "mode: {}  max_items: {}  max_chars: {}",
+                res.mode, res.max_items, res.max_chars
+            ))?;
+        }
+        MemoryOp::Pin { ref id, json } | MemoryOp::Unpin { ref id, json } => {
+            let pinned = matches!(op, MemoryOp::Pin { .. });
+            let id = id.clone();
+            let res: MemoryInfo = runtime()?.block_on(async {
+                let client = connect_required_rpc(target, true).await?;
+                client
+                    .request(
+                        "memory/update",
+                        MemoryUpdateParams {
+                            id,
+                            scope: None,
+                            workspace,
+                            kind: None,
+                            title: None,
+                            content: None,
+                            tags: None,
+                            importance: None,
+                            pinned: Some(pinned),
+                            auto_inject: None,
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)
+            })?;
+            if json {
+                return out_json(&serde_json::to_value(&res)?);
+            }
+            out(format!(
+                "{}  pinned={}  {}",
+                res.id, res.pinned, res.file_path
+            ))?;
+        }
+        MemoryOp::Delete { id, json } => {
+            let res: MemoryDeleteResult = runtime()?.block_on(async {
+                let client = connect_required_rpc(target, true).await?;
+                client
+                    .request(
+                        "memory/delete",
+                        MemoryIdParams {
+                            id: id.clone(),
+                            workspace,
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)
+            })?;
+            if json {
+                return out_json(&serde_json::to_value(&res)?);
+            }
+            if res.deleted {
+                out(format!("deleted {id}"))?;
+            } else {
+                out(format!("not found: {id}"))?;
+            }
+        }
+        MemoryOp::Digest {
+            session_id,
+            global: is_global,
+            preview,
+            json,
+        } => {
+            let scope = if is_global { "global" } else { "project" }.to_owned();
+            let res: MemoryDigestResult = runtime()?.block_on(async {
+                let client = connect_required_rpc(target, true).await?;
+                let session_id = resolve_session_arg(&client, &session_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                client
+                    .request(
+                        "memory/digest",
+                        MemoryDigestParams {
+                            session_id,
+                            scope: Some(scope),
+                            save: Some(!preview),
+                            workspace,
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)
+            })?;
+            if json {
+                return out_json(&serde_json::to_value(&res)?);
+            }
+            if res.memories.is_empty() {
+                out(style.dim("no memories distilled"))?;
+                return Ok(());
+            }
+            let status = if res.saved { "saved" } else { "preview" };
+            for m in &res.memories {
+                out(format!("[{status}] {}  {}  {}", m.id, m.title, m.file_path))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ports_command(global: &Global, target: &RpcTarget, op: PortsOp) -> Result<()> {
+    let style = cli_style::Style::stdout();
+    let workspace = workspace_arg(global, target, false)?;
+    match op {
+        PortsOp::Forward {
+            port,
+            label,
+            session,
+            json,
+        } => {
+            let res: ForwardedPortInfo = runtime()?.block_on(async {
+                let client = connect_required_rpc(target, true).await?;
+                let session_id = match session {
+                    Some(raw) => Some(
+                        resolve_session_arg(&client, &raw)
+                            .await
+                            .map_err(|e| e.to_string())?,
+                    ),
+                    None => None,
+                };
+                client
+                    .request(
+                        "ports/forward",
+                        PortsForwardParams {
+                            port,
+                            label,
+                            session_id,
+                            workspace,
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)
+            })?;
+            if json {
+                return out_json(&serde_json::to_value(&res)?);
+            }
+            let label = res.label.as_deref().unwrap_or("-");
+            out(format!(
+                "{}  127.0.0.1:{}  {}  {}",
+                res.id, res.port, label, res.proxy_path
+            ))?;
+        }
+        PortsOp::List { session, json } => {
+            let res: PortsListResult = runtime()?.block_on(async {
+                let client = connect_required_rpc(target, true).await?;
+                let session_id = match session {
+                    Some(raw) => Some(
+                        resolve_session_arg(&client, &raw)
+                            .await
+                            .map_err(|e| e.to_string())?,
+                    ),
+                    None => None,
+                };
+                client
+                    .request(
+                        "ports/list",
+                        PortsListParams {
+                            session_id,
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)
+            })?;
+            if json {
+                return out_json(&serde_json::to_value(&res)?);
+            }
+            if res.ports.is_empty() {
+                out(style.dim("no forwarded ports"))?;
+                return Ok(());
+            }
+            if style.enabled() {
+                let rows: Vec<Vec<cli_style::TableCell>> = res
+                    .ports
+                    .iter()
+                    .map(|p| -> Vec<cli_style::TableCell> {
+                        vec![
+                            (p.id.clone(), cli_style::accent_cell),
+                            (format!("127.0.0.1:{}", p.port), cli_style::plain_cell),
+                            (
+                                p.label.as_deref().unwrap_or("-").to_owned(),
+                                cli_style::dim_cell,
+                            ),
+                            (p.proxy_path.clone(), cli_style::dim_cell),
+                        ]
+                    })
+                    .collect();
+                out(cli_style::table_lines(
+                    &["ID", "ADDR", "LABEL", "PROXY_PATH"],
+                    &rows,
+                    style,
+                ))?;
+            } else {
+                for p in &res.ports {
+                    let label = p.label.as_deref().unwrap_or("-");
+                    out(format!(
+                        "{}\t127.0.0.1:{}\t{}\t{}",
+                        p.id, p.port, label, p.proxy_path
+                    ))?;
+                }
+            }
+        }
+        PortsOp::Close { id, json } => {
+            let res: ForwardedPortInfo = runtime()?.block_on(async {
+                let client = connect_required_rpc(target, true).await?;
+                client
+                    .request("ports/close", PortsIdParams { id, origin: None })
+                    .await
+                    .map_err(rpc_error)
+            })?;
+            if json {
+                return out_json(&serde_json::to_value(&res)?);
+            }
+            out(format!("closed {} (127.0.0.1:{})", res.id, res.port))?;
         }
     }
     Ok(())

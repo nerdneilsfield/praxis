@@ -7,7 +7,8 @@ mod fork;
 use super::{
     cell::{self, Cell, Detail, Exec, Running},
     commands::{
-        self, BtwCommand, Command, DropTarget, HandoffCommand, InboxTarget, PaletteAction, Query,
+        self, BtwCommand, Command, DropTarget, HandoffCommand, InboxTarget, MemoryCommand,
+        PaletteAction, PortsCommand, Query,
     },
     editor::{Editor, EditorImage, EditorSnapshot},
     markdown,
@@ -425,7 +426,45 @@ pub enum Effect {
         session: Option<String>,
         command: HandoffCommand,
     },
+    /// `/memory`: inspect or update persistent memories via the daemon.
+    Memory(MemoryCommand),
+    /// `/digest`: distill memories from the active session.
+    Digest {
+        session: String,
+        global: bool,
+    },
+    /// `/ports`: manage daemon-forwarded local loopback ports.
+    Ports {
+        session: Option<String>,
+        command: PortsCommand,
+    },
+    /// `/advisor`: open a read-only second-opinion tab with handoff context.
+    Advisor {
+        session: String,
+        target: Option<String>,
+        question: String,
+        default_model: Option<String>,
+        default_effort: Option<String>,
+    },
+    /// `/attention`: jump to the highest-priority background tab needing input.
+    Attention,
     Quit,
+}
+
+#[derive(Clone, Debug, Default)]
+struct TurnTrace {
+    turn_id: String,
+    label: String,
+    status: &'static str,
+    tools: usize,
+    tool_failures: usize,
+    exec_ms: u64,
+    requests: usize,
+    input: u64,
+    output: u64,
+    cached: Option<u64>,
+    cached_input: u64,
+    cost: Option<f64>,
 }
 
 #[derive(Default)]
@@ -642,6 +681,8 @@ pub struct Tab {
     /// What the whole session has cost so far.
     pub spent: Option<f64>,
     pub context_tokens: u64,
+    traces: Vec<TurnTrace>,
+    trace_index: HashMap<String, usize>,
     /// The full-screen layout's view of the records.
     pub timeline: Pager,
     /// Ctrl+X r: the next frame scrolls the latest reply to the top.
@@ -774,6 +815,8 @@ impl Tab {
             usage: Usage::default(),
             spent: None,
             context_tokens: 0,
+            traces: Vec::new(),
+            trace_index: HashMap::new(),
             timeline: Pager::new("", PagerSource::Transcript),
             jump_reply: false,
             jump_cell: None,
@@ -899,6 +942,8 @@ impl Tab {
         self.usage = Usage::default();
         self.spent = None;
         self.context_tokens = 0;
+        self.traces.clear();
+        self.trace_index.clear();
         self.questions.clear();
         self.todo.clear();
         self.jobs.clear();
@@ -1428,6 +1473,161 @@ impl Tab {
         out
     }
 
+    fn trace_entry_mut(&mut self, turn_id: &str) -> Option<&mut TurnTrace> {
+        let turn_id = turn_id.trim();
+        if turn_id.is_empty() {
+            return None;
+        }
+        if let Some(&idx) = self.trace_index.get(turn_id) {
+            return self.traces.get_mut(idx);
+        }
+        let idx = self.traces.len();
+        let label = if turn_id.starts_with("compact-") {
+            "上下文压缩".to_owned()
+        } else {
+            String::new()
+        };
+        self.traces.push(TurnTrace {
+            turn_id: turn_id.to_owned(),
+            label,
+            status: "进行中",
+            ..Default::default()
+        });
+        self.trace_index.insert(turn_id.to_owned(), idx);
+        self.traces.get_mut(idx)
+    }
+
+    fn latest_assistant_reply(&self) -> Option<String> {
+        if let Some(last) = self.last_answer.as_ref().filter(|s| !s.trim().is_empty()) {
+            return Some(last.clone());
+        }
+        let mut parts = Vec::new();
+        for cell in self.cells.iter().rev() {
+            if let Cell::Assistant { text, head, .. } = cell {
+                if !text.trim().is_empty() {
+                    parts.push(text.as_str());
+                }
+                if *head {
+                    break;
+                }
+            } else if !parts.is_empty() {
+                break;
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            parts.reverse();
+            Some(parts.join("\n"))
+        }
+    }
+
+    fn format_trace(&self) -> String {
+        use crate::rpc::format::{compact, format_cost, format_latency};
+        let total_turns = self.traces.len();
+        let total_tools: usize = if !self.traces.is_empty() {
+            self.traces.iter().map(|t| t.tools).sum()
+        } else {
+            self.cells
+                .iter()
+                .filter(|c| matches!(c, Cell::Exec(_)))
+                .count()
+        };
+        let total_failures: usize = if !self.traces.is_empty() {
+            self.traces.iter().map(|t| t.tool_failures).sum()
+        } else {
+            self.cells
+                .iter()
+                .filter(|c| matches!(c, Cell::Exec(exec) if exec.failed))
+                .count()
+        };
+        let total_exec_ms: u64 = if !self.traces.is_empty() {
+            self.traces.iter().map(|t| t.exec_ms).sum()
+        } else {
+            self.cells
+                .iter()
+                .filter_map(|c| match c {
+                    Cell::Exec(exec) => Some(exec.millis),
+                    _ => None,
+                })
+                .sum()
+        };
+        let cache_rate = match (self.usage.cached, self.usage.cached_input > 0) {
+            (Some(cached), true) => format!(
+                "{:.1}% ({}/{})",
+                cached as f64 * 100.0 / self.usage.cached_input as f64,
+                compact(cached),
+                compact(self.usage.cached_input),
+            ),
+            (Some(cached), false) => format!("{} (未报告基数)", compact(cached)),
+            (None, _) => "0.0% (无缓存命中)".to_owned(),
+        };
+        let cost = self
+            .usage
+            .cost
+            .or(self.spent)
+            .map_or_else(|| "未知".to_owned(), format_cost);
+        let window_note = if self.history_window.is_some_and(|w| w.before_truncated) {
+            " · 仅统计当前已载入窗口"
+        } else {
+            ""
+        };
+        let mut lines = vec![format!(
+            "Trace · {total_turns} 轮 · {total_tools} 次工具调用（失败 {total_failures} · 耗时 {}）{window_note}",
+            format_latency(total_exec_ms),
+        )];
+        lines.push(format!(
+            "Token: ↑{} ↓{} · Prompt Cache 命中率: {cache_rate} · 估算费用: {cost}",
+            compact(self.usage.input),
+            compact(self.usage.output),
+        ));
+        if self.traces.is_empty() {
+            lines.push("暂无已载入的回合明细".to_owned());
+            return lines.join("\n");
+        }
+        let max_rows = 20usize;
+        let skip = self.traces.len().saturating_sub(max_rows);
+        if skip > 0 {
+            lines.push(format!(
+                "… 已省略更早 {skip} 轮，仅展示最近 {max_rows} 轮："
+            ));
+        }
+        for (idx, turn) in self.traces.iter().enumerate().skip(skip) {
+            let num = idx + 1;
+            let label = if turn.label.is_empty() {
+                let short: String = turn.turn_id.chars().take(10).collect();
+                short
+            } else {
+                turn.label.clone()
+            };
+            let turn_cache = match (turn.cached, turn.cached_input > 0) {
+                (Some(c), true) => format!(
+                    " · 命中 {:.0}%",
+                    c as f64 * 100.0 / turn.cached_input as f64
+                ),
+                _ => String::new(),
+            };
+            let turn_cost = turn
+                .cost
+                .map(|c| format!(" · {}", format_cost(c)))
+                .unwrap_or_default();
+            let fail_note = if turn.tool_failures > 0 {
+                format!("(失败{})", turn.tool_failures)
+            } else {
+                String::new()
+            };
+            lines.push(format!(
+                "  #{num} [{}] {label} · 工具 {}{fail_note} · {} 请求 ↑{} ↓{}{turn_cache}{turn_cost}",
+                turn.status,
+                turn.tools,
+                turn.requests,
+                compact(turn.input),
+                compact(turn.output),
+            ));
+        }
+        lines.join("\n")
+    }
+
     /// Apply one event of the shown session. Returns whether it was new.
     pub fn apply(&mut self, event: Event) -> bool {
         if !self.replay
@@ -1449,6 +1649,9 @@ impl Tab {
                 match event.kind.as_str() {
                     "turn_finished" => self.unseen = Some(Unseen::Done),
                     "turn_failed" => {
+                        if let Some(entry) = self.trace_entry_mut(&event.turn) {
+                            entry.status = "失败";
+                        }
                         self.unseen = Some(Unseen::Failed);
                         if self.turn_id.as_deref().is_none_or(|cur| cur == event.turn) {
                             self.woke = None;
@@ -1560,6 +1763,16 @@ impl Tab {
                     .and_then(|images| serde_json::from_value(images.clone()).ok())
                     .unwrap_or_default();
                 self.question_turns.insert(event.seq, event.turn.clone());
+                if let Some(entry) = self.trace_entry_mut(&event.turn)
+                    && entry.label.is_empty()
+                {
+                    let first_line = text
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .unwrap_or(text);
+                    entry.label = first_line.chars().take(36).collect();
+                }
                 self.push_seq(
                     event.seq,
                     Cell::User {
@@ -1670,6 +1883,13 @@ impl Tab {
                 let mut exec = Exec::finished(language, code, payload);
                 exec.id = (!id.is_empty()).then(|| id.to_owned());
                 exec.seq = event.seq;
+                if let Some(entry) = self.trace_entry_mut(&event.turn) {
+                    entry.tools += 1;
+                    if exec.failed {
+                        entry.tool_failures += 1;
+                    }
+                    entry.exec_ms += exec.millis;
+                }
                 self.log.push((
                     event.cursor,
                     if exec.failed {
@@ -1690,15 +1910,30 @@ impl Tab {
             }
             "model_usage" => {
                 let input = payload["input_tokens"].as_u64().unwrap_or_default();
+                let output = payload["output_tokens"].as_u64().unwrap_or_default();
+                let cached = payload["cached_input_tokens"].as_u64();
+                let cost = payload["cost_usd"].as_f64();
                 self.usage.input += input;
-                self.usage.output += payload["output_tokens"].as_u64().unwrap_or_default();
-                if let Some(cached) = payload["cached_input_tokens"].as_u64() {
+                self.usage.output += output;
+                if let Some(cached) = cached {
                     *self.usage.cached.get_or_insert(0) += cached;
                     self.usage.cached_input += input;
                 }
-                if let Some(cost) = payload["cost_usd"].as_f64() {
+                if let Some(cost) = cost {
                     *self.usage.cost.get_or_insert(0.0) += cost;
                     *self.spent.get_or_insert(0.0) += cost;
+                }
+                if let Some(entry) = self.trace_entry_mut(&event.turn) {
+                    entry.requests += 1;
+                    entry.input += input;
+                    entry.output += output;
+                    if let Some(cached) = cached {
+                        *entry.cached.get_or_insert(0) += cached;
+                        entry.cached_input += input;
+                    }
+                    if let Some(cost) = cost {
+                        *entry.cost.get_or_insert(0.0) += cost;
+                    }
                 }
                 if payload["purpose"].as_str().is_none_or(|p| p == "turn")
                     && let Some(reported) = payload["input_tokens"].as_u64()
@@ -1707,6 +1942,7 @@ impl Tab {
                 }
             }
             "turn_started" => {
+                let _ = self.trace_entry_mut(&event.turn);
                 self.parked_until = None;
                 self.park_schedule_id = None;
                 if payload["kind"] != "message" {
@@ -1730,6 +1966,9 @@ impl Tab {
                 }
             }
             "turn_finished" => {
+                if let Some(entry) = self.trace_entry_mut(&event.turn) {
+                    entry.status = "完成";
+                }
                 let before = self.cells.len();
                 let same_stream = self.turn_id.as_deref().is_none_or(|cur| cur == event.turn);
                 if same_stream {
@@ -1806,6 +2045,9 @@ impl Tab {
                 }
             }
             "turn_cancelled" => {
+                if let Some(entry) = self.trace_entry_mut(&event.turn) {
+                    entry.status = "已取消";
+                }
                 let same_stream = self.turn_id.as_deref().is_none_or(|cur| cur == event.turn);
                 self.plain_turns.remove(&event.turn);
                 if let Some(stream) = self.deferred_streams.remove(&event.turn) {
@@ -1820,6 +2062,9 @@ impl Tab {
                 self.notice("回合已取消");
             }
             "turn_failed" => {
+                if let Some(entry) = self.trace_entry_mut(&event.turn) {
+                    entry.status = "失败";
+                }
                 let same_stream = self.turn_id.as_deref().is_none_or(|cur| cur == event.turn);
                 self.plain_turns.remove(&event.turn);
                 self.unseen = Some(Unseen::Failed);
@@ -4979,6 +5224,9 @@ impl Tab {
                 }
                 Command::Cancel if !self.busy => return Err("没有活动回合"),
                 Command::Copy if self.last_answer.is_none() => return Err("没有可复制的答复"),
+                Command::Verify(_) if self.latest_assistant_reply().is_none() => {
+                    return Err("当前没有可校验的助手回复");
+                }
                 Command::Expand(_) if !self.cells.iter().any(|c| matches!(c, Cell::Exec(_))) => {
                     return Err("没有可展开的执行记录");
                 }
@@ -4986,6 +5234,8 @@ impl Tab {
                 | Command::Schedules
                 | Command::Fork(_)
                 | Command::Btw(_)
+                | Command::Digest { .. }
+                | Command::Verify(_)
                 | Command::Revert
                     if self.session.is_none() =>
                 {
@@ -5014,6 +5264,12 @@ impl Tab {
                 | Command::Rewind
                 | Command::QueueOpen
                 | Command::Btw(BtwCommand::Open)
+                | Command::Memory(MemoryCommand::List)
+                | Command::Ports(PortsCommand::List)
+                | Command::Digest { .. }
+                | Command::Verify(_)
+                | Command::Trace
+                | Command::Attention
                 | Command::Diff(_)
                 | Command::Copy
                 | Command::Expand(_) => return Ok(PaletteAction::Run),
@@ -5386,11 +5642,16 @@ impl Tab {
             Command::EditFile(target) => vec![Effect::EditFile(target)],
             Command::Files => vec![Effect::Files],
             Command::Handoff(command) => {
-                if matches!(command, HandoffCommand::Create { .. }) && self.session.is_none() {
+                if matches!(
+                    command,
+                    HandoffCommand::Create { .. } | HandoffCommand::Open { .. }
+                ) && self.session.is_none()
+                {
                     return Err("当前还没有会话，请先发送一条消息后再生成交接".into());
                 }
                 self.hint = Some(match command {
                     HandoffCommand::Create { .. } => "正在生成跨 Agent 交接…".into(),
+                    HandoffCommand::Open { .. } => "正在生成交接并打开新会话…".into(),
                     HandoffCommand::Show { .. } => "正在读取交接记录…".into(),
                 });
                 vec![Effect::Handoff {
@@ -5398,6 +5659,52 @@ impl Tab {
                     command,
                 }]
             }
+            Command::Memory(command) => vec![Effect::Memory(command)],
+            Command::Digest { global } => {
+                let session = self.session.clone().ok_or("没有活动会话")?;
+                self.hint = Some("正在从当前会话提炼记忆…".into());
+                vec![Effect::Digest { session, global }]
+            }
+            Command::Ports(command) => vec![Effect::Ports {
+                session: self.session.clone(),
+                command,
+            }],
+            Command::Advisor { target, question } => {
+                let session = self.session.clone().ok_or("没有活动会话")?;
+                self.hint = Some("正在准备独立顾问会话…".into());
+                vec![Effect::Advisor {
+                    session,
+                    target,
+                    question,
+                    default_model: self.model.clone(),
+                    default_effort: self.effort.clone(),
+                }]
+            }
+            Command::Verify(focus) => {
+                let reply = self
+                    .latest_assistant_reply()
+                    .ok_or("当前没有可校验的助手回复")?;
+                let mut excerpt: String = reply.chars().take(8000).collect();
+                if reply.chars().count() > 8000 {
+                    excerpt.push_str("\n…（已截断）");
+                }
+                let mut prompt = String::from(
+                    "请对上一条助手回复做只读核查（不要修改任何文件，不要编造未在上下文中观察到的结果）：\n\
+                     逐项核对其中引用的所有 `file:line` 路径、符号/函数/类型名、命令与测试结论、以及 URL，\
+                     明确区分哪些已在上下文文件内容或工具输出中证实，哪些属于推断、未核验或存在偏差。\n",
+                );
+                if let Some(focus) = focus.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    prompt.push_str(&format!("重点关注: {focus}\n"));
+                }
+                prompt.push_str(&format!("\n待核查回复：\n{excerpt}"));
+                self.submit_btw(prompt)?
+            }
+            Command::Trace => {
+                let summary = self.format_trace();
+                self.notice(summary);
+                Vec::new()
+            }
+            Command::Attention => vec![Effect::Attention],
             Command::Revert => {
                 let session = self.session.clone().ok_or("没有活动会话")?;
                 self.plain_result = true;

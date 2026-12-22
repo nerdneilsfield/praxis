@@ -3149,7 +3149,14 @@ impl ModelCatalog {
         let mut catalog = builtin_catalog().clone();
         let cache_path = catalog::path(state_dir);
         catalog.remote_catalog_path = Some(cache_path.clone());
-        if let Some(models) = catalog::cached_models(state_dir) {
+        let user_file = match fs::read_to_string(path) {
+            Ok(text) => Some(parse_models_file(path, &text, true)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(format!("{}: {error}", path.display()).into()),
+        };
+        if let Some(models) =
+            catalog::cached_models_for(state_dir, user_file.as_ref().map(|file| &file.providers))
+        {
             for (provider_id, provider) in models.providers {
                 let mut seen = BTreeSet::new();
                 let _ = catalog.merge_provider(
@@ -3161,10 +3168,9 @@ impl ModelCatalog {
                 );
             }
         }
-        let user_models = match fs::read_to_string(path) {
-            Ok(text) => catalog.merge_json(path, &text, MergeMode::User)? > 0,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-            Err(error) => return Err(format!("{}: {error}", path.display()).into()),
+        let user_models = match user_file {
+            Some(file) => catalog.merge_file(path, file, MergeMode::User)? > 0,
+            None => false,
         };
         catalog.fill_missing(&metadata::Index::load(state_dir));
         catalog.normalize_oauth_base_urls();
@@ -3280,6 +3286,9 @@ impl ModelCatalog {
         } else {
             Some(&provider_headers)
         };
+        let local_preset = (mode == MergeMode::User)
+            .then(|| catalog::local_provider_preset(&provider_id))
+            .flatten();
         let mut staged = Vec::with_capacity(provider.models.len());
         for entry in provider.models {
             let id = entry.id.trim();
@@ -3302,6 +3311,7 @@ impl ModelCatalog {
             let mut api = file_api
                 .or(provider_api)
                 .or_else(|| existing.map(|model| model.api))
+                .or_else(|| local_preset.map(|preset| preset.api))
                 .ok_or_else(|| {
                     format!(
                         "{}: providers.{provider_id}.models.{id}.api is required",
@@ -3323,6 +3333,7 @@ impl ModelCatalog {
             let base_url = file_base_url
                 .or_else(|| provider_base_url.clone())
                 .or_else(|| existing.and_then(|model| model.base_url.clone()))
+                .or_else(|| local_preset.map(|preset| preset.base_url.to_owned()))
                 .ok_or_else(|| {
                     format!(
                         "{}: providers.{provider_id}.models.{id}.baseUrl is required",
@@ -3476,8 +3487,12 @@ impl ModelCatalog {
         self.providers.insert(
             provider_id,
             CatalogProvider {
-                name: provider_name.or(existing.name),
-                base_url: provider_base_url.or(existing.base_url),
+                name: provider_name
+                    .or(existing.name)
+                    .or_else(|| local_preset.map(|preset| preset.name.to_owned())),
+                base_url: provider_base_url
+                    .or(existing.base_url)
+                    .or_else(|| local_preset.map(|preset| preset.base_url.to_owned())),
                 default_model: provider_default_model.or(existing.default_model),
                 api_key: provider_api_key.or(existing.api_key),
                 headers: if provider_headers.is_empty() {
@@ -3757,9 +3772,16 @@ impl ModelCatalog {
         {
             return true;
         }
-        // A user-configured custom baseUrl without an explicit apiKey (e.g. local Ollama/proxy)
-        // is treated as configured and usable.
-        !self.has_api_key(provider) && self.user_base_urls.contains(key)
+        // A user-configured custom baseUrl, built-in local provider, or loopback endpoint
+        // without an explicit apiKey is usable without credentials.
+        !self.has_api_key(provider)
+            && (self.user_base_urls.contains(key)
+                || (model.api_key_env.is_empty()
+                    && (catalog::is_local_provider(provider)
+                        || model
+                            .base_url
+                            .as_deref()
+                            .is_some_and(catalog::is_loopback_base_url))))
     }
 
     pub fn json(&self, current: Option<&str>) -> serde_json::Value {
@@ -3954,7 +3976,18 @@ fn has_usable_credentials(runtime: &RuntimeModel, spec: &ModelSpec) -> bool {
     if runtime.api_key.is_some() {
         return true;
     }
-    spec.api_key_env.is_empty() && runtime.auth.is_none()
+    if spec.api_key_env.is_empty() && runtime.auth.is_none() {
+        return true;
+    }
+    !spec.api_key_env_explicit
+        && (spec
+            .provider
+            .as_deref()
+            .is_some_and(catalog::is_local_provider)
+            || spec
+                .base_url
+                .as_deref()
+                .is_some_and(catalog::is_loopback_base_url))
 }
 
 #[cfg(feature = "local")]
@@ -4325,12 +4358,27 @@ impl Config {
         );
         let direct = base_override.is_some() || default_base_url.is_some();
         if let Some(use_) = wanted {
-            let missing = |name: &str| subscription_model(name) && !model_catalog.contains(name);
-            let unknown = (!direct && model.as_deref().is_some_and(missing))
-                || matches!(use_, CatalogUse::Model(name) if missing(name));
-            if (unknown || matches!(use_, CatalogUse::Listing))
-                && catalog::refresh(&state_dir, unknown)?
-            {
+            let local_model = |name: &str| {
+                !subscription_model(name)
+                    && name
+                        .split_once('/')
+                        .is_some_and(|(provider, _)| catalog::is_local_provider(provider))
+            };
+            let missing_remote =
+                |name: &str| subscription_model(name) && !model_catalog.contains(name);
+            let missing_local = |name: &str| local_model(name) && !model_catalog.contains(name);
+            let unknown_remote = (!direct && model.as_deref().is_some_and(missing_remote))
+                || matches!(use_, CatalogUse::Model(name) if missing_remote(name));
+            let unknown_local = (!direct && model.as_deref().is_some_and(missing_local))
+                || matches!(use_, CatalogUse::Model(name) if missing_local(name));
+            let refreshed = if unknown_remote || matches!(use_, CatalogUse::Listing) {
+                catalog::refresh(&state_dir, unknown_remote)?
+            } else if unknown_local {
+                catalog::refresh_local_only(&state_dir)?
+            } else {
+                false
+            };
+            if refreshed {
                 model_catalog = ModelCatalog::load(&models_path, &state_dir)?.0;
             }
         }

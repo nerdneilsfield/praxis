@@ -23,11 +23,107 @@ const CLINE_BASE_URL: &str = "https://api.cline.bot";
 const CLINEPASS_PROVIDER: &str = "clinepass";
 const REFRESH_INTERVAL_MS: u64 = 4 * 60 * 60 * 1000;
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
+const LOCAL_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
+const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
+const PORT_8000_CANDIDATES: &[&str] = &["omlx", "splash", "vllm"];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct LocalProviderPreset {
+    pub(super) id: &'static str,
+    pub(super) name: &'static str,
+    pub(super) base_url: &'static str,
+    pub(super) api: ModelApi,
+}
+
+const LOCAL_PROVIDER_PRESETS: &[LocalProviderPreset] = &[
+    LocalProviderPreset {
+        id: "ollama",
+        name: "Ollama",
+        base_url: "http://127.0.0.1:11434/v1",
+        api: ModelApi::OpenaiCompletions,
+    },
+    LocalProviderPreset {
+        id: "lmstudio",
+        name: "LM Studio",
+        base_url: "http://127.0.0.1:1234/v1",
+        api: ModelApi::OpenaiCompletions,
+    },
+    LocalProviderPreset {
+        id: "llama-cpp",
+        name: "llama.cpp",
+        base_url: "http://127.0.0.1:8080/v1",
+        api: ModelApi::OpenaiCompletions,
+    },
+    LocalProviderPreset {
+        id: "omlx",
+        name: "oMLX",
+        base_url: "http://127.0.0.1:8000/v1",
+        api: ModelApi::OpenaiCompletions,
+    },
+    LocalProviderPreset {
+        id: "splash",
+        name: "Splash",
+        base_url: "http://127.0.0.1:8000/v1",
+        api: ModelApi::OpenaiCompletions,
+    },
+    LocalProviderPreset {
+        id: "vllm",
+        name: "vLLM",
+        base_url: "http://127.0.0.1:8000/v1",
+        api: ModelApi::OpenaiCompletions,
+    },
+    LocalProviderPreset {
+        id: "sglang",
+        name: "SGLang",
+        base_url: "http://127.0.0.1:30000/v1",
+        api: ModelApi::OpenaiCompletions,
+    },
+];
+
+pub(super) fn local_provider_preset(id: &str) -> Option<LocalProviderPreset> {
+    LOCAL_PROVIDER_PRESETS
+        .iter()
+        .copied()
+        .find(|preset| preset.id == id)
+}
+
+pub(super) fn is_local_provider(id: &str) -> bool {
+    id == "local" || local_provider_preset(id).is_some()
+}
+
+pub(super) fn is_loopback_base_url(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    match url.host() {
+        Some(url::Host::Domain(host)) => {
+            let lower = host.to_ascii_lowercase();
+            lower == "localhost" || lower.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Cache {
     providers: std::collections::BTreeMap<String, CachedProvider>,
+    local_providers: std::collections::BTreeMap<String, CachedLocalProvider>,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+struct CachedLocalProvider {
+    name: String,
+    base_url: String,
+    api: ModelApi,
+    default_model: Option<String>,
+    models: Vec<ModelEntry>,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -191,7 +287,10 @@ fn builtin_templates() -> &'static HashMap<&'static str, (ModelApi, &'static str
     &TEMPLATES
 }
 
-pub(super) fn cached_models(state_dir: &Path) -> Option<ModelsFile> {
+pub(super) fn cached_models_for(
+    state_dir: &Path,
+    user_providers: Option<&BTreeMap<String, ProviderEntry>>,
+) -> Option<ModelsFile> {
     let cache = read_cache(state_dir);
     let templates = builtin_templates();
     let providers = &builtin_catalog().providers;
@@ -218,8 +317,99 @@ pub(super) fn cached_models(state_dir: &Path) -> Option<ModelsFile> {
             },
         );
     }
+    let configured_8000 = configured_port_8000_provider(user_providers);
+    for (provider_id, local) in cache.local_providers {
+        if local.models.is_empty() {
+            continue;
+        }
+        let (target_id, target_name) = if (provider_id == "local"
+            || PORT_8000_CANDIDATES.contains(&provider_id.as_str()))
+            && let Some(explicit_id) = configured_8000
+        {
+            let name = local_provider_preset(explicit_id)
+                .map(|p| p.name.to_owned())
+                .unwrap_or_else(|| explicit_id.to_owned());
+            (explicit_id.to_owned(), name)
+        } else {
+            (provider_id, local.name)
+        };
+        if let Some(user) = user_providers.and_then(|map| map.get(&target_id))
+            && let Some(user_url) = user
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+            && !endpoints_match(user_url, &local.base_url)
+        {
+            continue;
+        }
+        file.providers.insert(
+            target_id,
+            ProviderEntry {
+                name: Some(target_name),
+                base_url: Some(local.base_url),
+                default_model: local.default_model,
+                api: Some(local.api),
+                api_key: None,
+                api_key_env: None,
+                headers: BTreeMap::new(),
+                models: local.models,
+            },
+        );
+    }
     add_accounts(&mut file);
     Some(file)
+}
+
+fn configured_port_8000_provider(
+    user_providers: Option<&BTreeMap<String, ProviderEntry>>,
+) -> Option<&'static str> {
+    let map = user_providers?;
+    let mut matched = None;
+    for &id in PORT_8000_CANDIDATES {
+        let Some(entry) = map.get(id) else {
+            continue;
+        };
+        let points_to_local_8000 = match entry.base_url.as_deref().map(str::trim) {
+            None | Some("") => true,
+            Some(raw) => {
+                is_loopback_base_url(raw)
+                    && url::Url::parse(raw)
+                        .ok()
+                        .and_then(|u| u.port_or_known_default())
+                        == Some(8000)
+            }
+        };
+        if points_to_local_8000 {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(id);
+        }
+    }
+    matched
+}
+
+fn normalized_loopback_endpoint(raw: &str) -> Option<(String, Option<u16>, String)> {
+    if !is_loopback_base_url(raw) {
+        return None;
+    }
+    let url = url::Url::parse(raw.trim()).ok()?;
+    Some((
+        url.scheme().to_ascii_lowercase(),
+        url.port_or_known_default(),
+        url.path().trim_end_matches('/').to_owned(),
+    ))
+}
+
+fn endpoints_match(a: &str, b: &str) -> bool {
+    if let (Some(na), Some(nb)) = (
+        normalized_loopback_endpoint(a),
+        normalized_loopback_endpoint(b),
+    ) {
+        return na == nb;
+    }
+    a.trim().trim_end_matches('/') == b.trim().trim_end_matches('/')
 }
 
 async fn refresh_provider(
@@ -280,14 +470,16 @@ fn stale_providers(cache: &Cache, force: bool, now: u64) -> Vec<&'static String>
         .collect()
 }
 
-async fn refresh_with_cache(
-    state_dir: &Path,
-    mut cache: Cache,
+async fn refresh_remote_providers(
+    cache: &mut Cache,
     checked_at: u64,
     stale: Vec<&'static String>,
     pi_base_url: &str,
     cline_base_url: &str,
 ) -> Result<bool> {
+    if stale.is_empty() {
+        return Ok(false);
+    }
     let client = reqwest::Client::builder()
         .timeout(ATTEMPT_TIMEOUT)
         .build()?;
@@ -314,9 +506,6 @@ async fn refresh_with_cache(
         updated = true;
         cache.providers.insert(provider_id, provider);
     }
-    if updated {
-        write_cache(state_dir, &cache)?;
-    }
     Ok(updated)
 }
 
@@ -327,41 +516,80 @@ async fn refresh_from(
     pi_base_url: &str,
     cline_base_url: &str,
 ) -> Result<bool> {
-    let cache = read_cache(state_dir);
+    let mut cache = read_cache(state_dir);
     let checked_at = now_ms();
     let stale = stale_providers(&cache, force, checked_at);
     if stale.is_empty() {
         return Ok(false);
     }
-    refresh_with_cache(
-        state_dir,
-        cache,
-        checked_at,
-        stale,
-        pi_base_url,
-        cline_base_url,
-    )
-    .await
+    let updated =
+        refresh_remote_providers(&mut cache, checked_at, stale, pi_base_url, cline_base_url)
+            .await?;
+    if updated {
+        write_cache(state_dir, &cache)?;
+    }
+    Ok(updated)
+}
+
+pub(crate) fn refresh_with(
+    state_dir: &Path,
+    force: bool,
+    refresh_remote: bool,
+    refresh_local: bool,
+) -> Result<bool> {
+    if !refresh_remote && !refresh_local {
+        return Ok(false);
+    }
+    let mut cache = read_cache(state_dir);
+    let checked_at = now_ms();
+    let stale = if refresh_remote {
+        stale_providers(&cache, force, checked_at)
+    } else {
+        Vec::new()
+    };
+    let local_client = if refresh_local {
+        Some(local_probe_http()?)
+    } else {
+        None
+    };
+    let (remote_updated, discovered_local) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let remote =
+                refresh_remote_providers(&mut cache, checked_at, stale, BASE_URL, CLINE_BASE_URL);
+            let local = async {
+                match local_client.as_ref() {
+                    Some(client) => Some(discover_local_providers(client).await),
+                    None => None,
+                }
+            };
+            tokio::join!(remote, local)
+        });
+    let remote_updated = remote_updated?;
+    let local_changed = if let Some(discovered_local) = discovered_local {
+        let changed = serde_json::to_vec(&cache.local_providers).ok()
+            != serde_json::to_vec(&discovered_local).ok();
+        if changed {
+            cache.local_providers = discovered_local;
+        }
+        changed
+    } else {
+        false
+    };
+    let updated = remote_updated || local_changed;
+    if updated {
+        write_cache(state_dir, &cache)?;
+    }
+    Ok(updated || (force && !cache.local_providers.is_empty()))
 }
 
 pub(crate) fn refresh(state_dir: &Path, force: bool) -> Result<bool> {
-    let cache = read_cache(state_dir);
-    let checked_at = now_ms();
-    let stale = stale_providers(&cache, force, checked_at);
-    if stale.is_empty() {
-        return Ok(false);
-    }
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(refresh_with_cache(
-            state_dir,
-            cache,
-            checked_at,
-            stale,
-            BASE_URL,
-            CLINE_BASE_URL,
-        ))
+    refresh_with(state_dir, force, true, true)
+}
+
+pub(crate) fn refresh_local_only(state_dir: &Path) -> Result<bool> {
+    refresh_with(state_dir, false, false, true)
 }
 
 pub(crate) fn refresh_background(state_dir: PathBuf) {
@@ -373,11 +601,556 @@ pub(crate) fn refresh_background(state_dir: PathBuf) {
 const CUSTOM_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
 const ANTHROPIC_MODELS_VERSION: &str = "2023-06-01";
 
-fn custom_http() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+fn custom_http(no_proxy: bool) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(CUSTOM_SYNC_TIMEOUT)
+        .timeout(CUSTOM_SYNC_TIMEOUT);
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
+    Ok(builder.build()?)
+}
+
+fn custom_http_for(base_url: &str) -> Result<reqwest::Client> {
+    custom_http(is_loopback_base_url(base_url))
+}
+
+fn local_probe_http() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(LOCAL_CONNECT_TIMEOUT)
+        .timeout(LOCAL_PROBE_TIMEOUT)
         .build()?)
+}
+
+fn strip_v1_suffix(base_url: &str) -> &str {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    trimmed.strip_suffix("/v1").unwrap_or(trimmed)
+}
+
+fn apply_request_auth(
+    mut req: reqwest::RequestBuilder,
+    api: ModelApi,
+    api_key: Option<&str>,
+    headers: &BTreeMap<String, String>,
+) -> reqwest::RequestBuilder {
+    match api {
+        ModelApi::AnthropicMessages => {
+            if let Some(key) = api_key {
+                req = req.header("x-api-key", key);
+            }
+            req = req.header("anthropic-version", ANTHROPIC_MODELS_VERSION);
+        }
+        ModelApi::OpenaiResponses | ModelApi::OpenaiCompletions => {
+            if let Some(key) = api_key {
+                req = req.header("authorization", format!("Bearer {key}"));
+            }
+        }
+        ModelApi::GoogleGenerativeAi | ModelApi::GoogleInteractions => {
+            if let Some(key) = api_key {
+                req = req.header("x-goog-api-key", key);
+            }
+        }
+        ModelApi::OpenaiCodexResponses => {}
+    }
+    for (name, value) in headers {
+        req = req.header(name, value);
+    }
+    req
+}
+
+async fn get_json_with_server_header(
+    client: &reqwest::Client,
+    url: &str,
+    api: ModelApi,
+    api_key: Option<&str>,
+    headers: &BTreeMap<String, String>,
+) -> Result<(Option<String>, Value)> {
+    let req = apply_request_auth(
+        client.get(url).header("accept", "application/json"),
+        api,
+        api_key,
+        headers,
+    );
+    let response = req.send().await?;
+    let status = response.status();
+    let server = response
+        .headers()
+        .get(reqwest::header::SERVER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let body = response.bytes().await?;
+    if !status.is_success() {
+        let detail = String::from_utf8_lossy(&body);
+        let detail = detail.trim();
+        return Err(if detail.is_empty() {
+            format!("GET {url} returned {status}").into()
+        } else {
+            format!("GET {url} returned {status}: {detail}").into()
+        });
+    }
+    let value: Value = serde_json::from_slice(&body)?;
+    Ok((server, value))
+}
+
+fn parse_ollama_tags(value: &Value, seen: &mut HashSet<String>) -> Vec<ModelEntry> {
+    let mut out = Vec::new();
+    for item in value["models"].as_array().into_iter().flatten() {
+        let Some(id) = item["model"]
+            .as_str()
+            .or_else(|| item["name"].as_str())
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        if !seen.insert(id.to_owned()) {
+            continue;
+        }
+        let context_window = item["context_length"]
+            .as_u64()
+            .or_else(|| item["details"]["context_length"].as_u64())
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n > 0);
+        out.push(ModelEntry {
+            id: id.to_owned(),
+            name: item["name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|n| !n.is_empty() && *n != id)
+                .map(str::to_owned),
+            context_window,
+            ..ModelEntry::default()
+        });
+    }
+    out
+}
+
+fn parse_ollama_show_context(value: &Value) -> Option<usize> {
+    if let Some(params) = value["parameters"].as_str() {
+        for line in params.lines() {
+            let mut parts = line.split_whitespace();
+            if parts.next() == Some("num_ctx")
+                && let Some(raw) = parts.next()
+                && let Ok(n) = raw.parse::<usize>()
+                && n > 0
+            {
+                return Some(n);
+            }
+        }
+    }
+    value["model_info"].as_object().and_then(|info| {
+        info.iter().find_map(|(key, val)| {
+            (key == "context_length" || key.ends_with(".context_length"))
+                .then(|| val.as_u64())
+                .flatten()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| *n > 0)
+        })
+    })
+}
+
+async fn fetch_ollama_models(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: Option<&str>,
+    headers: &BTreeMap<String, String>,
+) -> Result<Vec<ModelEntry>> {
+    let root = strip_v1_suffix(base_url);
+    let tags_url = format!("{root}/api/tags");
+    let v1_url = format!("{root}/v1/models");
+    let show_url = format!("{root}/api/show");
+
+    let (tags_res, v1_res) = tokio::join!(
+        get_json_with_server_header(
+            client,
+            &tags_url,
+            ModelApi::OpenaiCompletions,
+            api_key,
+            headers
+        ),
+        get_json_with_server_header(
+            client,
+            &v1_url,
+            ModelApi::OpenaiCompletions,
+            api_key,
+            headers
+        )
+    );
+
+    if let (Err(err), Err(_)) = (&tags_res, &v1_res) {
+        return Err(err.to_string().into());
+    }
+
+    let mut seen = HashSet::new();
+    let mut models = Vec::new();
+    if let Ok((_, ref v1_val)) = v1_res {
+        models.extend(parse_custom_page(v1_val, &mut seen));
+    }
+    if let Ok((_, ref tags_val)) = tags_res {
+        models.extend(parse_ollama_tags(tags_val, &mut seen));
+    }
+
+    if !models.is_empty() {
+        let missing: Vec<(usize, String)> = models
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.context_window.is_none())
+            .map(|(idx, m)| (idx, m.id.clone()))
+            .collect();
+        let show_futs = missing.into_iter().map(|(idx, model_id)| {
+            let show_url = show_url.as_str();
+            async move {
+                let req = apply_request_auth(
+                    client
+                        .post(show_url)
+                        .header("accept", "application/json")
+                        .json(&serde_json::json!({ "model": model_id })),
+                    ModelApi::OpenaiCompletions,
+                    api_key,
+                    headers,
+                );
+                let resp = req.send().await.ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let val: Value = serde_json::from_slice(&resp.bytes().await.ok()?).ok()?;
+                parse_ollama_show_context(&val).map(|ctx| (idx, ctx))
+            }
+        });
+        for (idx, ctx) in futures_util::future::join_all(show_futs)
+            .await
+            .into_iter()
+            .flatten()
+        {
+            models[idx].context_window = Some(ctx);
+        }
+    }
+
+    Ok(models)
+}
+
+fn parse_lmstudio_v0_models(value: &Value) -> Option<(Vec<ModelEntry>, Option<String>)> {
+    let data = value["data"].as_array()?;
+    let mut seen = HashSet::new();
+    let mut loaded = Vec::new();
+    let mut unloaded = Vec::new();
+    let mut default_model = None;
+
+    for item in data {
+        if item["type"].as_str() == Some("embeddings") {
+            continue;
+        }
+        let Some(id) = item["id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        if !seen.insert(id.to_owned()) {
+            continue;
+        }
+        let is_loaded = item["state"].as_str() == Some("loaded");
+        if is_loaded && default_model.is_none() {
+            default_model = Some(id.to_owned());
+        }
+        let context_window = [
+            "loaded_context_length",
+            "max_context_length",
+            "context_length",
+            "context_window",
+        ]
+        .into_iter()
+        .find_map(|field| item[field].as_u64())
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| *n > 0);
+        let entry = ModelEntry {
+            id: id.to_owned(),
+            name: item["display_name"].as_str().map(str::to_owned),
+            context_window,
+            ..ModelEntry::default()
+        };
+        if is_loaded {
+            loaded.push(entry);
+        } else {
+            unloaded.push(entry);
+        }
+    }
+    loaded.extend(unloaded);
+    Some((loaded, default_model))
+}
+
+async fn fetch_lmstudio_models(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: Option<&str>,
+    headers: &BTreeMap<String, String>,
+) -> Result<(Vec<ModelEntry>, Option<String>)> {
+    let root = strip_v1_suffix(base_url);
+    let v0_url = format!("{root}/api/v0/models");
+    if let Ok((_, v0_val)) = get_json_with_server_header(
+        client,
+        &v0_url,
+        ModelApi::OpenaiCompletions,
+        api_key,
+        headers,
+    )
+    .await
+        && let Some(parsed) = parse_lmstudio_v0_models(&v0_val)
+    {
+        return Ok(parsed);
+    }
+    let models = fetch_custom_models(
+        client,
+        base_url,
+        ModelApi::OpenaiCompletions,
+        api_key,
+        headers,
+    )
+    .await?;
+    Ok((models, None))
+}
+
+fn parse_llamacpp_props_n_ctx(value: &Value) -> Option<usize> {
+    value["default_generation_settings"]["n_ctx"]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| *n > 0)
+}
+
+fn parse_llamacpp_props_alias(value: &Value) -> Option<String> {
+    value["model_alias"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            value["model_path"]
+                .as_str()
+                .and_then(|p| Path::new(p).file_name())
+                .and_then(|n| n.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+}
+
+async fn fetch_llamacpp_models(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: Option<&str>,
+    headers: &BTreeMap<String, String>,
+) -> Result<Vec<ModelEntry>> {
+    let root = strip_v1_suffix(base_url);
+    let v1_url = format!("{root}/v1/models");
+    let props_url = format!("{root}/props");
+    let (v1_res, props_res) = tokio::join!(
+        get_json_with_server_header(
+            client,
+            &v1_url,
+            ModelApi::OpenaiCompletions,
+            api_key,
+            headers
+        ),
+        get_json_with_server_header(
+            client,
+            &props_url,
+            ModelApi::OpenaiCompletions,
+            api_key,
+            headers
+        )
+    );
+    let n_ctx = props_res
+        .as_ref()
+        .ok()
+        .and_then(|(_, props)| parse_llamacpp_props_n_ctx(props));
+    let mut models = match v1_res {
+        Ok((_, ref v1_val)) => parse_custom_page(v1_val, &mut HashSet::new()),
+        Err(err) => {
+            if let Ok((_, ref props)) = props_res
+                && let Some(alias) = parse_llamacpp_props_alias(props)
+            {
+                vec![ModelEntry {
+                    id: alias,
+                    context_window: n_ctx,
+                    ..ModelEntry::default()
+                }]
+            } else {
+                return Err(err);
+            }
+        }
+    };
+    if let Some(ctx) = n_ctx {
+        for model in &mut models {
+            model.context_window = Some(ctx);
+        }
+    }
+    Ok(models)
+}
+
+fn classify_port_8000_provider(server_header: Option<&str>, value: &Value) -> &'static str {
+    let server_low = server_header
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let items = value["data"].as_array();
+    let any_owned_by_contains = |needle: &str| {
+        items.is_some_and(|arr| {
+            arr.iter().any(|item| {
+                item["owned_by"]
+                    .as_str()
+                    .is_some_and(|owner| owner.to_ascii_lowercase().contains(needle))
+            })
+        })
+    };
+    if server_low.contains("splash") || any_owned_by_contains("splash") {
+        return "splash";
+    }
+    if server_low.contains("omlx")
+        || server_low.contains("mlx")
+        || any_owned_by_contains("omlx")
+        || any_owned_by_contains("mlx")
+    {
+        return "omlx";
+    }
+    let has_max_model_len = items.is_some_and(|arr| {
+        arr.iter()
+            .any(|item| item.get("max_model_len").is_some_and(|v| !v.is_null()))
+    });
+    if server_low.contains("vllm") || any_owned_by_contains("vllm") || has_max_model_len {
+        return "vllm";
+    }
+    "local"
+}
+
+async fn probe_port_8000(
+    client: &reqwest::Client,
+    base_url: &str,
+) -> Option<(String, CachedLocalProvider)> {
+    let models_url = format!("{}/models", base_url.trim_end_matches('/'));
+    let empty_headers = BTreeMap::new();
+    let (server_header, value) = get_json_with_server_header(
+        client,
+        &models_url,
+        ModelApi::OpenaiCompletions,
+        None,
+        &empty_headers,
+    )
+    .await
+    .ok()?;
+    let models = parse_custom_page(&value, &mut HashSet::new());
+    if models.is_empty() {
+        return None;
+    }
+    let id = classify_port_8000_provider(server_header.as_deref(), &value);
+    let (name, api) = match local_provider_preset(id) {
+        Some(preset) => (preset.name, preset.api),
+        None if id == "local" => ("Local OpenAI", ModelApi::OpenaiCompletions),
+        None => return None,
+    };
+    Some((
+        id.to_owned(),
+        CachedLocalProvider {
+            name: name.to_owned(),
+            base_url: base_url.trim_end_matches('/').to_owned(),
+            api,
+            default_model: models.first().map(|m| m.id.clone()),
+            models,
+        },
+    ))
+}
+
+async fn discover_local_providers(
+    client: &reqwest::Client,
+) -> BTreeMap<String, CachedLocalProvider> {
+    let empty_headers = BTreeMap::new();
+    let ollama_fut = async {
+        let preset = local_provider_preset("ollama").unwrap();
+        let models = fetch_ollama_models(client, preset.base_url, None, &empty_headers)
+            .await
+            .ok()
+            .filter(|m| !m.is_empty())?;
+        Some((
+            preset.id.to_owned(),
+            CachedLocalProvider {
+                name: preset.name.to_owned(),
+                base_url: preset.base_url.to_owned(),
+                api: preset.api,
+                default_model: models.first().map(|m| m.id.clone()),
+                models,
+            },
+        ))
+    };
+    let lmstudio_fut = async {
+        let preset = local_provider_preset("lmstudio").unwrap();
+        let (models, default_model) =
+            fetch_lmstudio_models(client, preset.base_url, None, &empty_headers)
+                .await
+                .ok()
+                .filter(|(m, _)| !m.is_empty())?;
+        Some((
+            preset.id.to_owned(),
+            CachedLocalProvider {
+                name: preset.name.to_owned(),
+                base_url: preset.base_url.to_owned(),
+                api: preset.api,
+                default_model: default_model.or_else(|| models.first().map(|m| m.id.clone())),
+                models,
+            },
+        ))
+    };
+    let llamacpp_fut = async {
+        let preset = local_provider_preset("llama-cpp").unwrap();
+        let models = fetch_llamacpp_models(client, preset.base_url, None, &empty_headers)
+            .await
+            .ok()
+            .filter(|m| !m.is_empty())?;
+        Some((
+            preset.id.to_owned(),
+            CachedLocalProvider {
+                name: preset.name.to_owned(),
+                base_url: preset.base_url.to_owned(),
+                api: preset.api,
+                default_model: models.first().map(|m| m.id.clone()),
+                models,
+            },
+        ))
+    };
+    let port_8000_fut = probe_port_8000(client, "http://127.0.0.1:8000/v1");
+    let sglang_fut = async {
+        let preset = local_provider_preset("sglang").unwrap();
+        let models = fetch_custom_models(client, preset.base_url, preset.api, None, &empty_headers)
+            .await
+            .ok()
+            .filter(|m| !m.is_empty())?;
+        Some((
+            preset.id.to_owned(),
+            CachedLocalProvider {
+                name: preset.name.to_owned(),
+                base_url: preset.base_url.to_owned(),
+                api: preset.api,
+                default_model: models.first().map(|m| m.id.clone()),
+                models,
+            },
+        ))
+    };
+
+    let (ollama, lmstudio, llamacpp, port_8000, sglang) = tokio::join!(
+        ollama_fut,
+        lmstudio_fut,
+        llamacpp_fut,
+        port_8000_fut,
+        sglang_fut
+    );
+    let mut out = BTreeMap::new();
+    for entry in [ollama, lmstudio, llamacpp, port_8000, sglang]
+        .into_iter()
+        .flatten()
+    {
+        out.insert(entry.0, entry.1);
+    }
+    out
 }
 
 pub(super) fn read_models_file_optional(path: &Path) -> ModelsFile {
@@ -494,29 +1267,12 @@ async fn fetch_custom_models(
             // The default page holds 50 models; a missing model would be dropped from models.json.
             url.query_pairs_mut().append_pair("pageSize", "1000");
         }
-        let mut req = client.get(url).header("accept", "application/json");
-        match api {
-            ModelApi::AnthropicMessages => {
-                if let Some(key) = api_key {
-                    req = req.header("x-api-key", key);
-                }
-                req = req.header("anthropic-version", ANTHROPIC_MODELS_VERSION);
-            }
-            ModelApi::OpenaiResponses | ModelApi::OpenaiCompletions => {
-                if let Some(key) = api_key {
-                    req = req.header("authorization", format!("Bearer {key}"));
-                }
-            }
-            ModelApi::GoogleGenerativeAi | ModelApi::GoogleInteractions => {
-                if let Some(key) = api_key {
-                    req = req.header("x-goog-api-key", key);
-                }
-            }
-            ModelApi::OpenaiCodexResponses => unreachable!(),
-        }
-        for (name, value) in headers {
-            req = req.header(name, value);
-        }
+        let req = apply_request_auth(
+            client.get(url).header("accept", "application/json"),
+            api,
+            api_key,
+            headers,
+        );
         let response = req.send().await?;
         let status = response.status();
         let body = response.bytes().await?;
@@ -606,7 +1362,7 @@ pub(super) async fn connect_custom(
         .transpose()?
         .unwrap_or_default();
 
-    let client = custom_http()?;
+    let client = custom_http_for(&base_url)?;
     let synced = fetch_custom_models(&client, &base_url, api, Some(api_key), &headers).await?;
     let count = synced.len();
     store.save_api_key(id, account, api_key)?;
@@ -667,16 +1423,19 @@ pub(super) fn refresh_custom(config_path: &Path) -> Result<(bool, Option<String>
             if auth::builtin_provider(id).is_some() {
                 continue;
             }
+            let local_preset = local_provider_preset(id);
             let Some(base_url) = entry
                 .base_url
                 .as_deref()
                 .map(str::trim)
                 .filter(|url| !url.is_empty())
+                .or_else(|| local_preset.map(|p| p.base_url))
             else {
                 continue;
             };
             let Some(api) = entry
                 .api
+                .or_else(|| local_preset.map(|p| p.api))
                 .filter(|api| *api != ModelApi::OpenaiCodexResponses)
             else {
                 continue;
@@ -707,22 +1466,66 @@ pub(super) fn refresh_custom(config_path: &Path) -> Result<(bool, Option<String>
     if targets.is_empty() {
         return Ok((false, first_error));
     }
-    let client = custom_http()?;
+    let loopback_client = targets
+        .iter()
+        .any(|target| is_loopback_base_url(&target.base_url))
+        .then(|| custom_http(true))
+        .transpose()?;
+    let remote_client = targets
+        .iter()
+        .any(|target| !is_loopback_base_url(&target.base_url))
+        .then(|| custom_http(false))
+        .transpose()?;
     let results = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
             futures_util::future::join_all(targets.into_iter().map(|target| {
-                let client = client.clone();
+                let client = if is_loopback_base_url(&target.base_url) {
+                    loopback_client
+                        .as_ref()
+                        .expect("loopback client built")
+                        .clone()
+                } else {
+                    remote_client.as_ref().expect("remote client built").clone()
+                };
                 async move {
-                    let res = fetch_custom_models(
-                        &client,
-                        &target.base_url,
-                        target.api,
-                        target.key.as_deref(),
-                        &target.headers,
-                    )
-                    .await;
+                    let res = match target.id.as_str() {
+                        "ollama" => fetch_ollama_models(
+                            &client,
+                            &target.base_url,
+                            target.key.as_deref(),
+                            &target.headers,
+                        )
+                        .await
+                        .map(|models| (models, None)),
+                        "lmstudio" => {
+                            fetch_lmstudio_models(
+                                &client,
+                                &target.base_url,
+                                target.key.as_deref(),
+                                &target.headers,
+                            )
+                            .await
+                        }
+                        "llama-cpp" => fetch_llamacpp_models(
+                            &client,
+                            &target.base_url,
+                            target.key.as_deref(),
+                            &target.headers,
+                        )
+                        .await
+                        .map(|models| (models, None)),
+                        _ => fetch_custom_models(
+                            &client,
+                            &target.base_url,
+                            target.api,
+                            target.key.as_deref(),
+                            &target.headers,
+                        )
+                        .await
+                        .map(|models| (models, None)),
+                    };
                     (target.id, res)
                 }
             }))
@@ -731,9 +1534,12 @@ pub(super) fn refresh_custom(config_path: &Path) -> Result<(bool, Option<String>
     let mut any_ok = false;
     for (id, res) in results {
         match res {
-            Ok(models) => {
+            Ok((models, default_model)) => {
                 if let Some(entry) = file.providers.get_mut(&id) {
                     entry.models = merge_synced_models(std::mem::take(&mut entry.models), models);
+                    if entry.default_model.is_none() && default_model.is_some() {
+                        entry.default_model = default_model;
+                    }
                     any_ok = true;
                 }
             }
@@ -1028,6 +1834,7 @@ mod tests {
                         },
                     ),
                 ]),
+                ..Cache::default()
             },
         )
         .unwrap();
@@ -1067,5 +1874,394 @@ mod tests {
         fs::write(&models_path, "{broken json").unwrap();
         let fallback = read_models_file_optional(&models_path);
         assert!(fallback.providers.is_empty());
+    }
+
+    #[test]
+    fn ollama_tags_v1_models_and_show_extract_real_context_windows() {
+        let server = MockServer::start();
+        let v1_mock = server.mock(|when, then| {
+            when.method(GET).path("/v1/models");
+            then.status(200).json_body(json!({
+                "object": "list",
+                "data": [
+                    {"id": "qwen2.5-coder:7b", "owned_by": "library"}
+                ]
+            }));
+        });
+        let tags_mock = server.mock(|when, then| {
+            when.method(GET).path("/api/tags");
+            then.status(200).json_body(json!({
+                "models": [
+                    {"name": "qwen2.5-coder:7b", "model": "qwen2.5-coder:7b"},
+                    {"name": "llama3.3:70b", "model": "llama3.3:70b"}
+                ]
+            }));
+        });
+        let show_qwen = server.mock(|when, then| {
+            when.method(POST)
+                .path("/api/show")
+                .json_body(json!({"model": "qwen2.5-coder:7b"}));
+            then.status(200).json_body(json!({
+                "model_info": {"qwen2.context_length": 32768}
+            }));
+        });
+        let show_llama = server.mock(|when, then| {
+            when.method(POST)
+                .path("/api/show")
+                .json_body(json!({"model": "llama3.3:70b"}));
+            then.status(200).json_body(json!({
+                "parameters": "temperature 0.7\nnum_ctx 65536",
+                "model_info": {"llama.context_length": 131072}
+            }));
+        });
+
+        let client = local_probe_http().unwrap();
+        let models = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(fetch_ollama_models(
+                &client,
+                &format!("{}/v1", server.base_url()),
+                None,
+                &BTreeMap::new(),
+            ))
+            .unwrap();
+
+        v1_mock.assert();
+        tags_mock.assert();
+        show_qwen.assert();
+        show_llama.assert();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "qwen2.5-coder:7b");
+        assert_eq!(models[0].context_window, Some(32_768));
+        assert_eq!(models[1].id, "llama3.3:70b");
+        assert_eq!(models[1].context_window, Some(65_536));
+    }
+
+    #[test]
+    fn lmstudio_v0_models_and_llamacpp_props_extract_context_windows() {
+        let lms_server = MockServer::start();
+        let lms_v0 = lms_server.mock(|when, then| {
+            when.method(GET).path("/api/v0/models");
+            then.status(200).json_body(json!({
+                "data": [
+                    {
+                        "id": "nomic-embed-text",
+                        "type": "embeddings",
+                        "state": "not-loaded",
+                        "max_context_length": 8192
+                    },
+                    {
+                        "id": "qwen3-14b-not-loaded",
+                        "type": "llm",
+                        "state": "not-loaded",
+                        "max_context_length": 40960
+                    },
+                    {
+                        "id": "qwen3-32b-mlx",
+                        "type": "llm",
+                        "state": "loaded",
+                        "max_context_length": 131072,
+                        "loaded_context_length": 32768
+                    }
+                ]
+            }));
+        });
+        let client = local_probe_http().unwrap();
+        let (lms_models, default_model) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(fetch_lmstudio_models(
+                &client,
+                &format!("{}/v1", lms_server.base_url()),
+                None,
+                &BTreeMap::new(),
+            ))
+            .unwrap();
+        lms_v0.assert();
+        assert_eq!(default_model.as_deref(), Some("qwen3-32b-mlx"));
+        assert_eq!(lms_models.len(), 2);
+        assert_eq!(lms_models[0].id, "qwen3-32b-mlx");
+        assert_eq!(lms_models[0].context_window, Some(32_768));
+        assert_eq!(lms_models[1].id, "qwen3-14b-not-loaded");
+        assert_eq!(lms_models[1].context_window, Some(40_960));
+
+        let llama_server = MockServer::start();
+        let llama_v1 = llama_server.mock(|when, then| {
+            when.method(GET).path("/v1/models");
+            then.status(200).json_body(json!({
+                "data": [{"id": "Qwen3-Coder-30B.gguf", "owned_by": "llamacpp"}]
+            }));
+        });
+        let llama_props = llama_server.mock(|when, then| {
+            when.method(GET).path("/props");
+            then.status(200).json_body(json!({
+                "default_generation_settings": {"n_ctx": 65536},
+                "model_alias": "Qwen3-Coder-30B"
+            }));
+        });
+        let llama_models = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(fetch_llamacpp_models(
+                &client,
+                &format!("{}/v1", llama_server.base_url()),
+                None,
+                &BTreeMap::new(),
+            ))
+            .unwrap();
+        llama_v1.assert();
+        llama_props.assert();
+        assert_eq!(llama_models.len(), 1);
+        assert_eq!(llama_models[0].id, "Qwen3-Coder-30B.gguf");
+        assert_eq!(llama_models[0].context_window, Some(65_536));
+    }
+
+    #[test]
+    fn port_8000_disambiguates_splash_omlx_vllm_in_single_probe() {
+        assert_eq!(
+            classify_port_8000_provider(
+                Some("splash/0.2.1"),
+                &json!({"data": [{"id": "qwen3-32b", "owned_by": "splash"}]}),
+            ),
+            "splash"
+        );
+        assert_eq!(
+            classify_port_8000_provider(
+                Some("uvicorn"),
+                &json!({"data": [{"id": "mlx-community/Qwen3-32B-4bit", "owned_by": "omlx"}]}),
+            ),
+            "omlx"
+        );
+        assert_eq!(
+            classify_port_8000_provider(
+                None,
+                &json!({"data": [{"id": "meta-llama/Llama-4", "owned_by": "vllm", "max_model_len": 131072}]}),
+            ),
+            "vllm"
+        );
+        assert_eq!(
+            classify_port_8000_provider(
+                None,
+                &json!({"data": [{"id": "some-model", "owned_by": "organization-owner"}]}),
+            ),
+            "local"
+        );
+
+        let server = MockServer::start();
+        let probe_mock = server.mock(|when, then| {
+            when.method(GET).path("/v1/models");
+            then.status(200)
+                .header("server", "uvicorn")
+                .json_body(json!({
+                    "data": [{
+                        "id": "mlx-community/Qwen3-30B-A3B",
+                        "owned_by": "omlx",
+                        "context_length": 131072
+                    }]
+                }));
+        });
+        let client = local_probe_http().unwrap();
+        let (detected_id, cached) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(probe_port_8000(
+                &client,
+                &format!("{}/v1", server.base_url()),
+            ))
+            .unwrap();
+        assert_eq!(probe_mock.calls(), 1);
+        assert_eq!(detected_id, "omlx");
+        assert_eq!(cached.models.len(), 1);
+        assert_eq!(cached.models[0].context_window, Some(131_072));
+    }
+
+    #[test]
+    fn local_discovered_and_explicit_local_models_are_usable_without_api_key() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("work");
+        let state = root.path().join("state");
+        fs::create_dir_all(&workspace).unwrap();
+        let config_path = root.path().join("config.toml");
+        fs::write(&config_path, "").unwrap();
+
+        write_cache(
+            &state,
+            &Cache {
+                local_providers: BTreeMap::from([
+                    (
+                        "ollama".to_owned(),
+                        CachedLocalProvider {
+                            name: "Ollama".into(),
+                            base_url: "http://127.0.0.1:11434/v1".into(),
+                            api: ModelApi::OpenaiCompletions,
+                            default_model: Some("qwen2.5-coder:7b".into()),
+                            models: vec![ModelEntry {
+                                id: "qwen2.5-coder:7b".into(),
+                                context_window: Some(32_768),
+                                ..ModelEntry::default()
+                            }],
+                        },
+                    ),
+                    (
+                        "omlx".to_owned(),
+                        CachedLocalProvider {
+                            name: "oMLX".into(),
+                            base_url: "http://127.0.0.1:8000/v1".into(),
+                            api: ModelApi::OpenaiCompletions,
+                            default_model: Some("qwen3-30b".into()),
+                            models: vec![ModelEntry {
+                                id: "qwen3-30b".into(),
+                                context_window: Some(131_072),
+                                ..ModelEntry::default()
+                            }],
+                        },
+                    ),
+                ]),
+                ..Cache::default()
+            },
+        )
+        .unwrap();
+
+        // Explicit LAN IP local provider in models.json (no apiKey, no api field) is also usable
+        // and keeps its explicit LAN URL without mixing in cached loopback models.
+        fs::write(
+            root.path().join("models.json"),
+            json!({
+                "providers": {
+                    "splash": {
+                        "baseUrl": "http://192.168.1.50:8000/v1",
+                        "models": [{"id": "splash-mlx", "contextWindow": 65536}]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let cfg = Config::load(Options {
+            workspace: Some(workspace),
+            config: Some(config_path),
+            state_dir: Some(state),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let listed = cfg.models_json(None);
+        let models = listed["models"].as_array().unwrap();
+        let usable_of = |key: &str| {
+            models
+                .iter()
+                .find(|m| m["key"] == key)
+                .and_then(|m| m["usable"].as_bool())
+        };
+        assert_eq!(usable_of("ollama/qwen2.5-coder:7b"), Some(true));
+        assert_eq!(usable_of("omlx/qwen3-30b"), Some(true));
+        assert_eq!(usable_of("splash/splash-mlx"), Some(true));
+        assert_eq!(
+            cfg.model_spec("splash/splash-mlx")
+                .unwrap()
+                .base_url
+                .as_deref(),
+            Some("http://192.168.1.50:8000/v1")
+        );
+        assert_eq!(
+            cfg.model_spec("splash/splash-mlx").unwrap().api,
+            ModelApi::OpenaiCompletions
+        );
+        assert_eq!(
+            cfg.model_spec("ollama/qwen2.5-coder:7b")
+                .unwrap()
+                .context_window,
+            32_768
+        );
+    }
+
+    #[test]
+    fn custom_local_provider_keeps_id_label_and_loopback_localhost_matches_cached_127() {
+        assert!(local_provider_preset("local").is_none());
+        assert!(is_local_provider("local"));
+        assert!(local_provider_preset("omlx").is_some());
+
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        write_cache(
+            &state,
+            &Cache {
+                local_providers: BTreeMap::from([
+                    (
+                        "ollama".to_owned(),
+                        CachedLocalProvider {
+                            name: "Ollama".into(),
+                            base_url: "http://127.0.0.1:11434/v1".into(),
+                            api: ModelApi::OpenaiCompletions,
+                            default_model: Some("qwen3:8b".into()),
+                            models: vec![ModelEntry {
+                                id: "qwen3:8b".into(),
+                                context_window: Some(32_768),
+                                ..ModelEntry::default()
+                            }],
+                        },
+                    ),
+                    (
+                        "vllm".to_owned(),
+                        CachedLocalProvider {
+                            name: "vLLM".into(),
+                            base_url: "http://127.0.0.1:8000/v1".into(),
+                            api: ModelApi::OpenaiCompletions,
+                            default_model: Some("mlx-qwen".into()),
+                            models: vec![ModelEntry {
+                                id: "mlx-qwen".into(),
+                                context_window: Some(131_072),
+                                ..ModelEntry::default()
+                            }],
+                        },
+                    ),
+                ]),
+                ..Cache::default()
+            },
+        )
+        .unwrap();
+
+        // User points ollama to http://localhost:11434/v1 and disambiguates :8000 as omlx
+        // via localhost URL even though the probe saw max_model_len and cached "vllm".
+        let user_providers = BTreeMap::from([
+            (
+                "ollama".to_owned(),
+                ProviderEntry {
+                    base_url: Some("http://localhost:11434/v1".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                "omlx".to_owned(),
+                ProviderEntry {
+                    base_url: Some("http://localhost:8000/v1".into()),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let cached = cached_models_for(&state, Some(&user_providers)).unwrap();
+        assert!(cached.providers.contains_key("ollama"));
+        assert_eq!(cached.providers["ollama"].models[0].id, "qwen3:8b");
+        assert!(cached.providers.contains_key("omlx"));
+        assert!(!cached.providers.contains_key("vllm"));
+        assert_eq!(cached.providers["omlx"].name.as_deref(), Some("oMLX"));
+        assert_eq!(cached.providers["omlx"].models[0].id, "mlx-qwen");
+
+        // Explicit empty "splash": {} in models.json also wins over cached "vllm".
+        let splash_override = BTreeMap::from([("splash".to_owned(), ProviderEntry::default())]);
+        let cached_splash = cached_models_for(&state, Some(&splash_override)).unwrap();
+        assert!(cached_splash.providers.contains_key("splash"));
+        assert!(!cached_splash.providers.contains_key("vllm"));
+        assert_eq!(
+            cached_splash.providers["splash"].name.as_deref(),
+            Some("Splash")
+        );
+        assert_eq!(cached_splash.providers["splash"].models[0].id, "mlx-qwen");
     }
 }

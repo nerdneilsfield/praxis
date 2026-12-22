@@ -17,6 +17,7 @@ export const BtwDrawer: React.FC<{
   const setBtwDraft = useAppStore((s) => s.setBtwDraft);
   const selectSession = useAppStore((s) => s.selectSession);
   const pushToast = useAppStore((s) => s.pushToast);
+  const chatWide = useAppStore((s) => s.chatWide);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
 
   if (!btw.open) return null;
@@ -54,7 +55,7 @@ export const BtwDrawer: React.FC<{
         background: "var(--bg-surface)",
       }}
     >
-      <div className="mx-auto flex min-h-0 w-full max-w-4xl flex-1 flex-col">
+      <div className={`mx-auto flex min-h-0 w-full flex-1 flex-col ${chatWide ? "max-w-7xl" : "max-w-4xl"}`}>
         <div className="mb-2 flex shrink-0 items-center justify-between gap-2 text-xs">
           <div className="flex min-w-0 items-center gap-2">
             <span className="shrink-0 font-semibold" style={{ color: "var(--accent)" }}>

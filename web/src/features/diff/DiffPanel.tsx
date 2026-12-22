@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Archive,
@@ -13,6 +13,7 @@ import {
   Maximize2,
   Minimize2,
   Minus,
+  MoreHorizontal,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -23,6 +24,7 @@ import { rpc, newClientMsgId } from "../../rpc/client";
 import type { DiffScope, WorkspaceGitActionParams1 } from "../../rpc/types.generated";
 import { useAppStore } from "../../stores/app";
 import { DiffViewer } from "../../components/DiffViewer";
+import { SelectionCommentBar } from "../../components/SelectionCommentBar";
 
 interface TurnDiffFile {
   path: string;
@@ -76,6 +78,14 @@ export const DiffPanel: React.FC<{
   const openWorkspaceFile = useAppStore((s) => s.openWorkspaceFile);
   const setViewMode = useAppStore((s) => s.setViewMode);
   const pushToast = useAppStore((s) => s.pushToast);
+  const activeSessionId = useAppStore((s) => s.activeSessionId);
+  const appendToDraft = useAppStore((s) => s.appendToDraft);
+  const addDraftComment = useAppStore((s) => s.addDraftComment);
+  const diffTurnTarget = useAppStore((s) => s.diffTurnTarget);
+  const clearDiffTurnTarget = useAppStore((s) => s.clearDiffTurnTarget);
+  const diffContainerRef = useRef<HTMLDivElement | null>(null);
+  const gitMoreRef = useRef<HTMLDivElement | null>(null);
+  const commentTargetSessionId = sessionId || activeSessionId;
 
   const [mode, setMode] = useState<"git" | "turn">("git");
   const [scope, setScope] = useState<DiffScope>("head");
@@ -95,6 +105,7 @@ export const DiffPanel: React.FC<{
   const [creatingBranch, setCreatingBranch] = useState(false);
   const [newBranchName, setNewBranchName] = useState("");
   const [confirmDiscardPath, setConfirmDiscardPath] = useState<string | null>(null);
+  const [gitMoreOpen, setGitMoreOpen] = useState(false);
 
   const liveEvents = useAppStore((s) => (sessionId ? s.sessions[sessionId]?.events : undefined));
 
@@ -202,6 +213,40 @@ export const DiffPanel: React.FC<{
       setFromTurn(availableTurns[availableTurns.length - 1].turn_id);
     }
   }, [mode, fromTurn, availableTurns]);
+
+  useEffect(() => {
+    if (!diffTurnTarget) return;
+    if (diffTurnTarget.sessionId && diffTurnTarget.sessionId !== sessionId) return;
+    setMode("turn");
+    setFromTurn(diffTurnTarget.turnId);
+    setToTurn("");
+    setManualTurnInput(false);
+    setSelectedTurnFile(null);
+    clearDiffTurnTarget();
+  }, [diffTurnTarget, sessionId, clearDiffTurnTarget]);
+
+  useEffect(() => {
+    if (!gitMoreOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (gitMoreRef.current && !gitMoreRef.current.contains(e.target as Node)) {
+        setGitMoreOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        setGitMoreOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [gitMoreOpen]);
 
   useEffect(() => {
     setSelectedTurnFile(null);
@@ -313,7 +358,33 @@ export const DiffPanel: React.FC<{
       : "unified";
 
   return (
-    <div className="flex h-full flex-col text-xs">
+    <div ref={diffContainerRef} className="flex h-full flex-col text-xs">
+      <SelectionCommentBar
+        containerRef={diffContainerRef}
+        resetKey={`${commentTargetSessionId ?? ""}:${mode}:${scope}:${untrackedPreviewPath || activePath || ""}:${fromTurn}:${toTurn}:${selectedTurnFile ?? ""}`}
+        onQuote={(q) => {
+          if (!commentTargetSessionId) {
+            pushToast("warn", "请先选择一个会话后再引用 Diff 片段");
+            return;
+          }
+          appendToDraft(commentTargetSessionId, `> ${q.replace(/\n/g, "\n> ")}\n\n`);
+          pushToast("ok", "已引用到当前会话草稿");
+        }}
+        onAddComment={(quote, comment, _seq, context) => {
+          if (!commentTargetSessionId) {
+            pushToast("warn", "请先选择一个会话后再添加 Diff 评论");
+            return;
+          }
+          addDraftComment(commentTargetSessionId, {
+            id: newClientMsgId(),
+            context,
+            quote,
+            comment,
+            createdAt: Date.now(),
+          });
+          pushToast("ok", "Diff 评论已添加到当前会话草稿");
+        }}
+      />
       {/* Top Git Control Bar */}
       <div
         className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2"
@@ -349,15 +420,17 @@ export const DiffPanel: React.FC<{
                 ))}
               </select>
 
-              <button
-                type="button"
-                onClick={() => setCreatingBranch((v) => !v)}
-                className="rounded border px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
-                style={{ borderColor: "var(--border-subtle)" }}
-                title="新建并切换分支"
-              >
-                <Plus size={11} />
-              </button>
+              {fullScreen && (
+                <button
+                  type="button"
+                  onClick={() => setCreatingBranch((v) => !v)}
+                  className="rounded border px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
+                  style={{ borderColor: "var(--border-subtle)" }}
+                  title="新建并切换分支"
+                >
+                  <Plus size={11} />
+                </button>
+              )}
 
               {(gitStatus.ahead > 0 || gitStatus.behind > 0) && (
                 <span
@@ -425,39 +498,113 @@ export const DiffPanel: React.FC<{
                 <span>Push</span>
               </button>
 
-              <button
-                type="button"
-                disabled={Boolean(gitBusy)}
-                onClick={() =>
-                  void runGit("暂存工作区 Stash", {
-                    action: "stash",
-                    pop: false,
-                  } as unknown as WorkspaceGitActionParams1)
-                }
-                className="inline-flex items-center gap-1 rounded border px-2 py-0.5 hover:bg-[var(--bg-hover)] disabled:opacity-40"
-                style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
-                title="暂存当前未提交改动 (git stash)"
-              >
-                <Archive size={11} />
-                <span>Stash</span>
-              </button>
+              {fullScreen ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={Boolean(gitBusy)}
+                    onClick={() =>
+                      void runGit("暂存工作区 Stash", {
+                        action: "stash",
+                        pop: false,
+                      } as unknown as WorkspaceGitActionParams1)
+                    }
+                    className="inline-flex items-center gap-1 rounded border px-2 py-0.5 hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                    style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
+                    title="暂存当前未提交改动 (git stash)"
+                  >
+                    <Archive size={11} />
+                    <span>Stash</span>
+                  </button>
 
-              <button
-                type="button"
-                disabled={Boolean(gitBusy)}
-                onClick={() =>
-                  void runGit("恢复暂存 Pop Stash", {
-                    action: "stash",
-                    pop: true,
-                  } as unknown as WorkspaceGitActionParams1)
-                }
-                className="inline-flex items-center gap-1 rounded border px-2 py-0.5 hover:bg-[var(--bg-hover)] disabled:opacity-40"
-                style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
-                title="恢复最近一次暂存 (git stash pop)"
-              >
-                <ArchiveRestore size={11} />
-                <span>Pop</span>
-              </button>
+                  <button
+                    type="button"
+                    disabled={Boolean(gitBusy)}
+                    onClick={() =>
+                      void runGit("恢复暂存 Pop Stash", {
+                        action: "stash",
+                        pop: true,
+                      } as unknown as WorkspaceGitActionParams1)
+                    }
+                    className="inline-flex items-center gap-1 rounded border px-2 py-0.5 hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                    style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
+                    title="恢复最近一次暂存 (git stash pop)"
+                  >
+                    <ArchiveRestore size={11} />
+                    <span>Pop</span>
+                  </button>
+                </>
+              ) : (
+                <div ref={gitMoreRef} className="relative inline-flex items-center">
+                  <button
+                    type="button"
+                    onClick={() => setGitMoreOpen((v) => !v)}
+                    className="inline-flex items-center justify-center rounded border px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
+                    style={{
+                      borderColor: gitMoreOpen ? "var(--accent)" : "var(--border-subtle)",
+                      background: gitMoreOpen ? "var(--accent-soft)" : "transparent",
+                      color: gitMoreOpen ? "var(--accent)" : "var(--text-secondary)",
+                    }}
+                    title="更多 Git 操作（新建分支 / Stash / Pop）"
+                    aria-label="更多 Git 操作"
+                    aria-expanded={gitMoreOpen}
+                  >
+                    <MoreHorizontal size={12} />
+                  </button>
+                  {gitMoreOpen && (
+                    <div
+                      className="praxis-animate-in absolute right-0 top-full z-40 mt-1 w-36 rounded-lg border p-1 text-xs shadow-lg"
+                      style={{
+                        background: "var(--bg-surface)",
+                        borderColor: "var(--border-default)",
+                        boxShadow: "var(--shadow-popover)",
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setGitMoreOpen(false);
+                          setCreatingBranch((v) => !v);
+                        }}
+                        className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                      >
+                        <Plus size={12} />
+                        <span>新建分支</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={Boolean(gitBusy)}
+                        onClick={() => {
+                          setGitMoreOpen(false);
+                          void runGit("暂存工作区 Stash", {
+                            action: "stash",
+                            pop: false,
+                          } as unknown as WorkspaceGitActionParams1);
+                        }}
+                        className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                      >
+                        <Archive size={12} />
+                        <span>暂存 (Stash)</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={Boolean(gitBusy)}
+                        onClick={() => {
+                          setGitMoreOpen(false);
+                          void runGit("恢复暂存 Pop Stash", {
+                            action: "stash",
+                            pop: true,
+                          } as unknown as WorkspaceGitActionParams1);
+                        }}
+                        className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                      >
+                        <ArchiveRestore size={12} />
+                        <span>恢复 (Pop)</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
             </>
           ) : (
             <span style={{ color: "var(--text-muted)" }}>非 Git 仓库</span>
@@ -1002,7 +1149,11 @@ export const DiffPanel: React.FC<{
                     </button>
                   </div>
                 </div>
-                <div className="min-h-0 flex-1 overflow-hidden">
+                <div
+                  className="min-h-0 flex-1 overflow-hidden"
+                  data-commentable-message="diff"
+                  data-comment-context={untrackedPreviewPath || "diff"}
+                >
                   {untrackedFetching ? (
                     <div className="p-4 text-center" style={{ color: "var(--text-muted)" }}>
                       读取新文件内容中...
@@ -1070,7 +1221,11 @@ export const DiffPanel: React.FC<{
                   })}
                 </div>
 
-                <div className="min-h-0 flex-1 overflow-hidden">
+                <div
+                  className="min-h-0 flex-1 overflow-hidden"
+                  data-commentable-message="diff"
+                  data-comment-context={activePath || "diff"}
+                >
                   {fileDiffRes?.diff ? (
                     <DiffViewer
                       key={`${activePath}-${defaultDiffView}`}
@@ -1223,7 +1378,13 @@ export const DiffPanel: React.FC<{
             </div>
           )}
 
-          <div className="min-h-0 flex-1 overflow-hidden">
+          <div
+            className="min-h-0 flex-1 overflow-hidden"
+            data-commentable-message="diff"
+            data-comment-context={
+              selectedTurnFile || (fromTurn ? `turn:${fromTurn.slice(0, 8)}` : "diff")
+            }
+          >
             {turnFetching ? (
               <div className="p-6 text-center" style={{ color: "var(--text-muted)" }}>
                 加载回合 Diff 中...

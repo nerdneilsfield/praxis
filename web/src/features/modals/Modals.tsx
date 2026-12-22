@@ -4,30 +4,42 @@ import { Command as Cmdk } from "cmdk";
 import {
   Activity,
   AlertTriangle,
+  AppWindow,
   Archive,
   ArchiveRestore,
   ArrowRight,
+  Blocks,
+  BookOpen,
   Bot,
   CheckCircle2,
+  ChevronsLeftRight,
+  Columns2,
   Command,
   Copy,
   Eye,
   Filter,
+  GitBranch,
   GitFork,
   KeyRound,
+  Keyboard,
   Loader2,
+  MessageSquareShare,
   MessageSquareText,
   Palette,
   Pin,
+  Play,
   Power,
   RefreshCw,
   RotateCcw,
   Search,
   Server,
   Settings,
+  Share2,
   Sparkles,
   Terminal as TerminalIcon,
   Trash2,
+  Users,
+  Wand2,
   Wrench,
   X,
 } from "lucide-react";
@@ -190,7 +202,7 @@ const ModalShell: React.FC<{
   children: React.ReactNode;
 }> = ({ title, onClose, wide, children }) => (
   <div
-    className="fixed inset-0 z-40 flex items-start justify-center p-3 pt-3 sm:p-6 sm:pt-14"
+    className="fixed inset-0 z-[60] flex items-start justify-center p-3 pt-3 sm:p-6 sm:pt-14"
     style={{ background: "rgba(10, 12, 16, 0.62)", backdropFilter: "blur(4px)" }}
     onClick={onClose}
   >
@@ -283,6 +295,8 @@ export const Modals: React.FC<{
   const closeIdleSessionTabs = useAppStore((s) => s.closeIdleSessionTabs);
   const setPalette = useAppStore((s) => s.setPalette);
   const setDetailPreset = useAppStore((s) => s.setDetailPreset);
+  const chatWide = useAppStore((s) => s.chatWide);
+  const toggleChatWide = useAppStore((s) => s.toggleChatWide);
   const openRightTab = useAppStore((s) => s.openRightTab);
   const setDraftText = useAppStore((s) => s.setDraftText);
   const pushToast = useAppStore((s) => s.pushToast);
@@ -309,6 +323,8 @@ export const Modals: React.FC<{
   const [authBusyKey, setAuthBusyKey] = useState<string | null>(null);
   const [confirmLogoutKey, setConfirmLogoutKey] = useState<string | null>(null);
   const [acpWorkspace, setAcpWorkspace] = useState("");
+  const [useWorktree, setUseWorktree] = useState(false);
+  const [worktreeBranch, setWorktreeBranch] = useState("");
 
   const effectiveWorkspace = selectedWorkspace ?? defaultWorkspace ?? undefined;
 
@@ -448,6 +464,8 @@ export const Modals: React.FC<{
   useEffect(() => {
     if (activeModal !== "new-acp") {
       setAcpWorkspace("");
+      setUseWorktree(false);
+      setWorktreeBranch("");
       return;
     }
     const initial =
@@ -524,7 +542,7 @@ export const Modals: React.FC<{
     const isActiveArchived = activeSessionSummary?.archived_at != null;
     return (
       <div
-        className="fixed inset-0 z-40 flex items-start justify-center p-3 pt-3 sm:p-4 sm:pt-16"
+        className="fixed inset-0 z-[60] flex items-start justify-center p-3 pt-3 sm:p-4 sm:pt-16"
         style={{ background: "rgba(10, 12, 16, 0.62)", backdropFilter: "blur(4px)" }}
         onClick={close}
       >
@@ -874,6 +892,10 @@ export const Modals: React.FC<{
                     ["diff", "Diff 对比 · Unified & Split"],
                     ["jobs", "后台作业 / 产物预览 / 定时任务"],
                     ["web", "交接 Handoff / 网络抓取与引用"],
+                    ["memory", "打开记忆面板 (Memory)"],
+                    ["ports", "打开端口转发 (Ports)"],
+                    ["trace", "打开执行轨迹 (Trace)"],
+                    ["scripts", "项目脚本与角色包 (Scripts)"],
                   ] as const
                 ).map(([tab, label]) => (
                   <Cmdk.Item
@@ -892,7 +914,194 @@ export const Modals: React.FC<{
                 ))}
               </Cmdk.Group>
 
+              <Cmdk.Group heading="效率工作流与工具">
+                <Cmdk.Item
+                  value="advisor committee 请顾问 专家会诊 second opinion /advisor /committee"
+                  onSelect={() => {
+                    close();
+                    window.dispatchEvent(new CustomEvent("praxis:open-advisor"));
+                  }}
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Users size={12} style={{ color: "var(--accent)" }} />
+                    <span className="font-medium">请顾问 / 专家会诊 (Advisor / Committee)</span>
+                  </span>
+                  <span className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    /advisor
+                  </span>
+                </Cmdk.Item>
+                <Cmdk.Item
+                  value="handoff 交接并直开新会话 启动新 agent /handoff-open"
+                  onSelect={() => {
+                    close();
+                    window.dispatchEvent(new CustomEvent("praxis:open-handoff"));
+                  }}
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Share2 size={12} style={{ color: "var(--signal)" }} />
+                    <span className="font-medium">交接并直开新会话 (Handoff)</span>
+                  </span>
+                  <span className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    /handoff-open
+                  </span>
+                </Cmdk.Item>
+                <Cmdk.Item
+                  value="distill wizard 沉淀为技能 模板 skill prompt app /distill-wizard"
+                  onSelect={() => {
+                    close();
+                    window.dispatchEvent(new CustomEvent("praxis:open-distill"));
+                  }}
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Wand2 size={12} style={{ color: "var(--accent)" }} />
+                    <span className="font-medium">沉淀为技能 / 模板 (Distill Wizard)</span>
+                  </span>
+                  <span className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    /distill-wizard
+                  </span>
+                </Cmdk.Item>
+                <Cmdk.Item
+                  value="push send im feishu lark webhook forum 推送到飞书 IM"
+                  onSelect={() => {
+                    close();
+                    window.dispatchEvent(new CustomEvent("praxis:open-send-im"));
+                  }}
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <MessageSquareShare size={12} style={{ color: "var(--signal)" }} />
+                    <span className="font-medium">推送到飞书 / IM</span>
+                  </span>
+                  <span className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    send-im
+                  </span>
+                </Cmdk.Item>
+                <Cmdk.Item
+                  value="scripts profiles 项目脚本 角色包 /scripts"
+                  onSelect={() => {
+                    openRightTab("scripts");
+                    close();
+                  }}
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Play size={12} style={{ color: "var(--accent)" }} />
+                    <span className="font-medium">项目脚本与角色包 (Scripts)</span>
+                  </span>
+                  <span className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    /scripts
+                  </span>
+                </Cmdk.Item>
+                <Cmdk.Item
+                  value="split pane 切换双栏分屏 工作台分屏 /split"
+                  onSelect={() => {
+                    close();
+                    window.dispatchEvent(new CustomEvent("praxis:toggle-split"));
+                  }}
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Columns2 size={12} style={{ color: "var(--signal)" }} />
+                    <span className="font-medium">切换双栏分屏 (Split Pane)</span>
+                  </span>
+                  <span className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    /split
+                  </span>
+                </Cmdk.Item>
+                <Cmdk.Item
+                  value="prompt apps 模板 参数化工作流 /prompts"
+                  onSelect={() => {
+                    close();
+                    window.dispatchEvent(new CustomEvent("praxis:open-prompts"));
+                  }}
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Blocks size={12} style={{ color: "var(--accent)" }} />
+                    <span className="font-medium">打开 Prompt 模板 (Prompt Apps)</span>
+                  </span>
+                  <span className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    /prompts
+                  </span>
+                </Cmdk.Item>
+                <Cmdk.Item
+                  value="arena 双模型并排对比 split compare model"
+                  onSelect={() => {
+                    close();
+                    window.dispatchEvent(new CustomEvent("praxis:open-arena"));
+                  }}
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Columns2 size={12} style={{ color: "var(--signal)" }} />
+                    <span className="font-medium">双模型并排对比 (Arena)</span>
+                  </span>
+                  <span className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    arena
+                  </span>
+                </Cmdk.Item>
+                <Cmdk.Item
+                  value="pinned apps 微应用中心 micro apps"
+                  onSelect={() => {
+                    close();
+                    window.dispatchEvent(new CustomEvent("praxis:open-pinned-apps"));
+                  }}
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <AppWindow size={12} style={{ color: "var(--accent)" }} />
+                    <span className="font-medium">微应用中心 (Pinned Apps)</span>
+                  </span>
+                  <span className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    apps
+                  </span>
+                </Cmdk.Item>
+                <Cmdk.Item
+                  value="digest memory 提取当前会话记忆 /digest"
+                  onSelect={() => {
+                    close();
+                    window.dispatchEvent(new CustomEvent("praxis:trigger-memory-digest"));
+                  }}
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <BookOpen size={12} style={{ color: "var(--signal)" }} />
+                    <span className="font-medium">提取当前会话记忆 (Digest)</span>
+                  </span>
+                  <span className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    /digest
+                  </span>
+                </Cmdk.Item>
+                <Cmdk.Item
+                  value="shortcuts cheatsheet 快捷键速查 ?"
+                  onSelect={() => {
+                    close();
+                    window.dispatchEvent(new CustomEvent("praxis:open-shortcuts"));
+                  }}
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Keyboard size={12} style={{ color: "var(--accent)" }} />
+                    <span className="font-medium">快捷键速查 (?)</span>
+                  </span>
+                  <span className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    ?
+                  </span>
+                </Cmdk.Item>
+              </Cmdk.Group>
+
               <Cmdk.Group heading="系统与设置">
+                <Cmdk.Item
+                  value="chat wide width standard 切换对话宽体模式 标准宽度"
+                  onSelect={() => {
+                    const next = !chatWide;
+                    toggleChatWide();
+                    pushToast("info", next ? "已切换为宽体模式" : "已切换为标准宽度");
+                    close();
+                  }}
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <ChevronsLeftRight size={12} style={{ color: "var(--accent)" }} />
+                    <span className="font-medium">
+                      {chatWide ? "切换为标准宽度" : "切换为宽体模式"}
+                    </span>
+                  </span>
+                  <span className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    {chatWide ? "当前：宽体模式" : "当前：标准宽度"}
+                  </span>
+                </Cmdk.Item>
                 <Cmdk.Item
                   value="settings provider account auth quota failover model"
                   onSelect={() => {
@@ -1131,15 +1340,26 @@ export const Modals: React.FC<{
         return;
       }
       try {
+        const branch = useWorktree && worktreeBranch.trim() ? worktreeBranch.trim() : undefined;
         const res = await rpc.call("session/create", {
           workspace: targetWs,
           backend: "acp",
           profile: profileName,
+          worktree: useWorktree || undefined,
+          branch,
         });
         selectSession(res.session_id);
         void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+        if (useWorktree) {
+          void queryClient.invalidateQueries({ queryKey: ["workspaces"] });
+        }
         close();
-        pushToast("ok", `已创建 ACP 会话 [${profileName}]`);
+        pushToast(
+          "ok",
+          useWorktree
+            ? `已创建隔离 Worktree ACP 会话 [${profileName}]${branch ? ` (${branch})` : ""}`
+            : `已创建 ACP 会话 [${profileName}]`,
+        );
       } catch (err) {
         pushToast("error", err instanceof Error ? err.message : String(err));
       }
@@ -1173,6 +1393,33 @@ export const Modals: React.FC<{
               <div className="mono break-all text-[11px]" style={{ color: "var(--text-muted)" }}>
                 未找到可用工作区
               </div>
+            )}
+          </div>
+          <div
+            className="space-y-1.5 rounded-md border p-2"
+            style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+          >
+            <label className="inline-flex cursor-pointer items-center gap-1.5 font-medium">
+              <input
+                type="checkbox"
+                checked={useWorktree}
+                onChange={(e) => setUseWorktree(e.target.checked)}
+              />
+              <GitBranch size={12} style={{ color: "var(--accent)" }} />
+              <span>隔离 Worktree 分支</span>
+            </label>
+            {useWorktree && (
+              <input
+                value={worktreeBranch}
+                onChange={(e) => setWorktreeBranch(e.target.value)}
+                placeholder="分支名（可选，留空自动生成 praxis/...）"
+                className="mono w-full rounded border px-2 py-1 text-xs"
+                style={{
+                  background: "var(--bg-input)",
+                  borderColor: "var(--border-default)",
+                  color: "var(--text-primary)",
+                }}
+              />
             )}
           </div>
           {profiles.length === 0 ? (

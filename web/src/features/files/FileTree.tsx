@@ -351,6 +351,7 @@ export const FileTree: React.FC<FileTreeProps> = ({
           style={{ color: "var(--text-muted)" }}
         />
         <input
+          type="search"
           value={filter}
           onChange={(e) => onFilterChange(e.target.value)}
           placeholder={placeholder}

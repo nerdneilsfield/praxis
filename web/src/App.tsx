@@ -1,33 +1,56 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useShallow } from "zustand/react/shallow";
 import { Toaster } from "sonner";
 import {
+  Activity,
   AlertTriangle,
   Archive,
   ArchiveRestore,
   ArrowDownToLine,
   ArrowUpFromLine,
+  ArrowUpRight,
+  BookOpen,
+  ChevronDown,
+  Columns2,
   Command,
+  ExternalLink,
   FileCode2,
   FileDiff,
   FolderGit2,
   GitBranch,
   Globe,
   LayoutGrid,
-  ListTree,
   MessageSquare,
+  MessageSquareShare,
   MessageSquareText,
   Monitor,
   PanelLeft,
   PanelRight,
   PanelRightClose,
+  Pin,
+  Play,
+  Radio,
+  RefreshCw,
   Search,
+  Share2,
   SlidersHorizontal,
+  Sparkles,
   Terminal,
+  Upload,
+  Users,
+  Wand2,
+  X,
 } from "lucide-react";
 import { fetchAuthStatus, logout, type AuthStatus } from "./rpc/auth";
-import type { InboxEntry, SessionSummary } from "./rpc/types.generated";
+import type {
+  InboxEntry,
+  Mode,
+  SessionEvent,
+  SessionNotification,
+  SessionSummary,
+} from "./rpc/types.generated";
 import { rpc, newClientMsgId, type ActiveSubscription } from "./rpc/client";
 import { SessionSyncManager } from "./rpc/sync";
 import {
@@ -36,17 +59,34 @@ import {
   type BtwState,
   type LiveSessionState,
   type RightDrawerTab,
+  type SplitSecondaryState,
 } from "./stores/app";
+import { AttentionPopover } from "./components/AttentionPopover";
 import { LoginView } from "./components/LoginView";
-import { DesktopStageNav, HeaderOverflowMenu, STAGE_VIEWS } from "./components/HeaderTools";
+import {
+  DesktopStageNav,
+  HeaderOverflowMenu,
+  HeaderToolsMenu,
+  STAGE_VIEWS,
+  usePopoverAnchor,
+} from "./components/HeaderTools";
 import { NotificationCenter } from "./components/NotificationCenter";
+import {
+  PinnedAppsModal,
+  ResponsiveViewportBar,
+  viewportContainerStyle,
+  type ViewportPresetId,
+} from "./components/PinnedAppsModal";
 import { ResizeHandle } from "./components/ResizeHandle";
+import { SplitPaneWorkspace } from "./components/SplitPaneWorkspace";
+import { SubagentTrack } from "./components/SubagentTrack";
 import { TabBar, computeVisibleTabs } from "./components/TabBar";
 import { Sidebar } from "./features/sessions/Sidebar";
 import { Timeline } from "./features/chat/Timeline";
 import { Composer } from "./features/chat/Composer";
 import { BtwDrawer } from "./features/chat/BtwDrawer";
 import { executeSlashOrBang } from "./features/chat/slashCommands";
+import type { SavedAgentProfile } from "./features/scripts/WorkspaceScriptsPanel";
 
 // Lazy-load heavy secondary drawers, panels, modals & views for fast initial boot
 const DecisionPanel = lazy(() =>
@@ -58,6 +98,41 @@ const OverviewPanel = lazy(() =>
 const Modals = lazy(() =>
   import("./features/modals/Modals").then((m) => ({ default: m.Modals })),
 );
+const MemoryPanel = lazy(() =>
+  import("./features/memory/MemoryPanel").then((m) => ({ default: m.MemoryPanel })),
+);
+const PortsPanel = lazy(() =>
+  import("./features/ports/PortsPanel").then((m) => ({ default: m.PortsPanel })),
+);
+const TracePanel = lazy(() =>
+  import("./features/trace/TracePanel").then((m) => ({ default: m.TracePanel })),
+);
+const PromptAppsModal = lazy(() =>
+  import("./features/prompts/PromptAppsModal").then((m) => ({ default: m.PromptAppsModal })),
+);
+const ShortcutsModal = lazy(() =>
+  import("./components/ShortcutsModal").then((m) => ({ default: m.ShortcutsModal })),
+);
+const ArenaCompareModal = lazy(() =>
+  import("./components/ArenaCompareModal").then((m) => ({ default: m.ArenaCompareModal })),
+);
+const AdvisorCommitteeModal = lazy(() =>
+  import("./components/AdvisorCommitteeModal").then((m) => ({ default: m.AdvisorCommitteeModal })),
+);
+const HandoffLaunchModal = lazy(() =>
+  import("./components/HandoffLaunchModal").then((m) => ({ default: m.HandoffLaunchModal })),
+);
+const DistillWizardModal = lazy(() =>
+  import("./components/DistillWizardModal").then((m) => ({ default: m.DistillWizardModal })),
+);
+const SendToImModal = lazy(() =>
+  import("./components/SendToImModal").then((m) => ({ default: m.SendToImModal })),
+);
+const WorkspaceScriptsPanel = lazy(() =>
+  import("./features/scripts/WorkspaceScriptsPanel").then((m) => ({
+    default: m.WorkspaceScriptsPanel,
+  })),
+);
 const FileWorkbenchPanel = lazy(() => import("./features/files/FileWorkbenchPanel"));
 const DiffPanel = lazy(() => import("./features/diff/DiffPanel"));
 const JobsArtifactsPanel = lazy(() => import("./features/jobs/JobsArtifactsPanel"));
@@ -67,6 +142,8 @@ const ForumView = lazy(() => import("./features/forum/ForumView"));
 const TerminalPanel = lazy(() => import("./features/terminal/TerminalPanel"));
 
 const EMPTY_PENDING: InboxEntry[] = [];
+const EMPTY_EVENTS: SessionEvent[] = [];
+const EMPTY_RECORD: Record<string, unknown> = {};
 const EMPTY_BTW: BtwState = {
   open: false,
   turns: [],
@@ -76,6 +153,25 @@ const EMPTY_BTW: BtwState = {
   requestId: null,
   draft: "",
 };
+
+function derivePermissionsPreset(p: unknown): string {
+  if (!p || typeof p !== "object") return "";
+  const obj = p as Record<string, unknown>;
+  if (typeof obj.preset === "string" && obj.preset) return obj.preset;
+  const mode = obj.mode;
+  const approval = obj.approval;
+  if (mode === "read-only" && approval === "on-request") return "read-only";
+  if (mode === "workspace-write" && approval === "on-request") return "default";
+  if (mode === "workspace-write" && approval === "never") return "auto";
+  if (mode === "off" && approval === "on-request") return "full-access";
+  if (typeof mode === "string" && mode) return mode;
+  return "";
+}
+
+function isAllowedPortPreviewUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  return /^\/api\/ports\//.test(trimmed) || /^https?:\/\//i.test(trimmed);
+}
 
 const GLOBAL_PALETTE_COMMANDS = new Set([
   "/forum",
@@ -96,6 +192,12 @@ const GLOBAL_PALETTE_COMMANDS = new Set([
   "/agent",
   "/search",
   "/theme",
+  "/advisor",
+  "/committee",
+  "/handoff-open",
+  "/distill-wizard",
+  "/scripts",
+  "/split",
 ]);
 
 const PanelFallback: React.FC = () => (
@@ -103,6 +205,390 @@ const PanelFallback: React.FC = () => (
     加载面板中...
   </div>
 );
+
+const TraceDrawerHost: React.FC<{
+  sessionId: string;
+  usage?: Record<string, unknown> | null;
+  onJumpToSeq: (seq: number) => void;
+}> = ({ sessionId, usage, onJumpToSeq }) => {
+  const events = useAppStore((s) => s.sessions[sessionId]?.events ?? EMPTY_EVENTS);
+  return (
+    <TracePanel
+      key={sessionId}
+      sessionId={sessionId}
+      events={events}
+      usage={usage}
+      onJumpToSeq={onJumpToSeq}
+    />
+  );
+};
+
+interface SplitPortItem {
+  id: string;
+  port: number;
+  label?: string | null;
+}
+
+const SplitSecondarySessionPane: React.FC<{
+  sessionId: string;
+  fallbackWorkspace: string;
+  summary?: SessionSummary;
+  onLoadOlder: (sid: string) => void;
+  onReloadLatest: (sid: string) => void;
+  onStartBtw: (sid: string, workspace: string, question: string) => void;
+  onCancelBtw: (sid: string, clearTopic?: boolean) => void;
+  onJumpToSeq: (sid: string, seq: number) => void;
+}> = ({
+  sessionId,
+  fallbackWorkspace,
+  summary,
+  onLoadOlder,
+  onReloadLatest,
+  onStartBtw,
+  onCancelBtw,
+  onJumpToSeq,
+}) => {
+  const queryClient = useQueryClient();
+  const activeSessionId = useAppStore((s) => s.activeSessionId);
+  const connectionState = useAppStore((s) => s.connectionState);
+  const secWorkspace = summary?.workspace || fallbackWorkspace;
+
+  const liveMeta = useAppStore(
+    useShallow((s) => {
+      const cur = s.sessions[sessionId];
+      return {
+        busy: cur?.busy ?? false,
+        turnId: cur?.turnId ?? null,
+        model: cur?.model ?? null,
+        effort: cur?.effort ?? null,
+        paused: cur?.paused ?? false,
+        pending: cur?.pending ?? EMPTY_PENDING,
+        btw: cur?.btw ?? EMPTY_BTW,
+        detachedWindow: cur?.detachedWindow ?? false,
+      };
+    }),
+  );
+
+  const secLive = useMemo<LiveSessionState>(
+    () => ({
+      ...createEmptyLiveSession(sessionId),
+      busy: liveMeta.busy,
+      turnId: liveMeta.turnId,
+      model: liveMeta.model,
+      effort: liveMeta.effort,
+      paused: liveMeta.paused,
+      pending: liveMeta.pending,
+      btw: liveMeta.btw,
+      detachedWindow: liveMeta.detachedWindow,
+    }),
+    [sessionId, liveMeta],
+  );
+
+  // Sync secondary session history & live notifications when it differs from activeSessionId
+  useEffect(() => {
+    if (!sessionId || connectionState !== "connected" || sessionId === activeSessionId) {
+      return;
+    }
+    let cancelled = false;
+    let sub: ActiveSubscription | null = null;
+    const st = useAppStore.getState();
+    st.ensureSession(sessionId);
+
+    const boot = async () => {
+      const cur = useAppStore.getState().sessions[sessionId];
+      if (!cur?.loaded) {
+        try {
+          const page = await rpc.call("session/historyPage", {
+            session_id: sessionId,
+            limit: 120,
+          });
+          if (cancelled) return;
+          useAppStore.getState().prependHistoryPage(sessionId, page.events, page.has_more);
+        } catch {
+          // ignore
+        }
+      }
+      if (cancelled) return;
+      const latest = useAppStore.getState().sessions[sessionId];
+      const afterSeq = latest?.lastSeq ?? 0;
+      void rpc
+        .call("session/pending", { session_id: sessionId })
+        .then((res) => {
+          if (!cancelled) {
+            useAppStore.getState().setPendingQueue(sessionId, res.pending, res.paused);
+          }
+        })
+        .catch(() => {});
+
+      try {
+        const s = await rpc.subscribe(
+          "session/subscribe",
+          { session_id: sessionId, after: afterSeq },
+          (notif: SessionNotification) => {
+            if (cancelled) return;
+            const store = useAppStore.getState();
+            if (notif.type === "event") {
+              store.applySessionEvent(sessionId, {
+                seq: notif.seq,
+                cursor: notif.cursor,
+                at: notif.at ?? "",
+                turn_id: notif.turn_id,
+                kind: notif.kind,
+                payload: notif.payload,
+              });
+              if (
+                notif.kind === "turn_finished" ||
+                notif.kind === "turn_failed" ||
+                notif.kind === "turn_cancelled" ||
+                notif.kind === "mode_changed" ||
+                notif.kind === "acp_config_updated" ||
+                notif.kind === "sandbox_changed"
+              ) {
+                void queryClient.invalidateQueries({ queryKey: ["session-show", sessionId] });
+                void queryClient.invalidateQueries({ queryKey: ["session-usage", sessionId] });
+              }
+            } else if (notif.type === "delta") {
+              store.appendStreamDelta(sessionId, notif.delta, "");
+            } else if (notif.type === "reasoning_delta") {
+              store.appendStreamDelta(sessionId, "", notif.delta);
+            } else if (notif.type === "tool_call_started") {
+              store.markToolCallStarted(sessionId);
+            } else if (notif.type === "state") {
+              store.applySessionState(sessionId, {
+                busy: notif.busy,
+                turn_id: notif.turn_id,
+                model: notif.model,
+                effort: notif.effort,
+                progress: notif.progress,
+              });
+            }
+          },
+        );
+        if (cancelled) {
+          await s.unsubscribe().catch(() => {});
+          return;
+        }
+        sub = s;
+      } catch {
+        // ignore subscription failures
+      }
+    };
+
+    void boot();
+    return () => {
+      cancelled = true;
+      if (sub) void sub.unsubscribe().catch(() => {});
+    };
+  }, [sessionId, activeSessionId, connectionState, queryClient]);
+
+  const { data: secShowRaw } = useQuery({
+    queryKey: ["session-show", sessionId],
+    queryFn: () => rpc.call("session/show", { session_id: sessionId }),
+    enabled: connectionState === "connected" && Boolean(sessionId),
+  });
+  const { data: secUsageRaw } = useQuery({
+    queryKey: ["session-usage", sessionId],
+    queryFn: () => rpc.call("session/usage", { session_id: sessionId }),
+    enabled: connectionState === "connected" && Boolean(sessionId),
+  });
+
+  const secShow = (secShowRaw ?? EMPTY_RECORD) as Record<string, unknown>;
+  const secUsage = (secUsageRaw ?? EMPTY_RECORD) as Record<string, unknown>;
+  const secMode = typeof secShow.mode === "string" ? secShow.mode : undefined;
+  const isSecAcp = summary?.backend === "acp";
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <Timeline
+        key={`split-${sessionId}`}
+        sessionId={sessionId}
+        workspace={secWorkspace}
+        isPrimary={false}
+        isAcp={isSecAcp}
+        onStartBtw={(q) => onStartBtw(sessionId, secWorkspace, q)}
+        onLoadOlder={() => onLoadOlder(sessionId)}
+        onReloadLatest={() => onReloadLatest(sessionId)}
+      />
+      <BtwDrawer
+        sessionId={sessionId}
+        workspace={secWorkspace}
+        btw={secLive.btw}
+        onAsk={(q) => onStartBtw(sessionId, secWorkspace, q)}
+        onCancel={() => onCancelBtw(sessionId, false)}
+        onClear={() => onCancelBtw(sessionId, true)}
+      />
+      <Composer
+        sessionId={sessionId}
+        workspace={secWorkspace}
+        isPrimary={false}
+        isAcp={isSecAcp}
+        currentMode={secMode}
+        live={secLive}
+        activeShow={secShow}
+        activeUsage={secUsage}
+        onStartBtw={(q) => onStartBtw(sessionId, secWorkspace, q)}
+        onJumpToSeq={onJumpToSeq}
+        onRefreshSession={() =>
+          Promise.all([
+            queryClient.invalidateQueries({ queryKey: ["sessions"] }),
+            queryClient.invalidateQueries({ queryKey: ["session-show", sessionId] }),
+            queryClient.invalidateQueries({ queryKey: ["session-usage", sessionId] }),
+          ])
+        }
+      />
+    </div>
+  );
+};
+
+const SplitSecondaryPortPane: React.FC<{
+  url?: string;
+  title?: string;
+  onChangeTarget: (url: string, title?: string) => void;
+}> = ({ url, title, onChangeTarget }) => {
+  const [urlInput, setUrlInput] = useState(url ?? "");
+  const [nonce, setNonce] = useState(1);
+
+  useEffect(() => {
+    setUrlInput(url ?? "");
+  }, [url]);
+
+  const { data: portsRaw, refetch } = useQuery({
+    queryKey: ["ports-list"],
+    queryFn: () =>
+      (
+        rpc as unknown as {
+          call: (method: string, params?: Record<string, unknown>) => Promise<unknown>;
+        }
+      ).call("ports/list", {}),
+    staleTime: 10_000,
+  });
+
+  const ports = useMemo<SplitPortItem[]>(() => {
+    if (Array.isArray(portsRaw)) return portsRaw as SplitPortItem[];
+    if (portsRaw && typeof portsRaw === "object" && Array.isArray((portsRaw as { ports?: unknown }).ports)) {
+      return (portsRaw as { ports: SplitPortItem[] }).ports;
+    }
+    return [];
+  }, [portsRaw]);
+
+  const rawEffectiveUrl = (url ?? "").trim();
+  const effectiveUrl = isAllowedPortPreviewUrl(rawEffectiveUrl) ? rawEffectiveUrl : "";
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div
+        className="flex flex-wrap items-center gap-1.5 border-b px-2.5 py-1.5 text-xs"
+        style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+      >
+        {ports.length > 0 && (
+          <select
+            value={effectiveUrl}
+            onChange={(e) => {
+              const nextUrl = e.target.value;
+              if (nextUrl && !isAllowedPortPreviewUrl(nextUrl)) return;
+              const match = ports.find((p) => `/api/ports/${encodeURIComponent(p.id)}/` === nextUrl);
+              onChangeTarget(nextUrl, match ? `${match.label || "端口"} :${match.port}` : undefined);
+            }}
+            className="max-w-[160px] rounded border px-1.5 py-1 text-[11px]"
+            style={{
+              background: "var(--bg-input)",
+              borderColor: "var(--border-default)",
+              color: "var(--text-primary)",
+            }}
+          >
+            <option value="">选择已转发端口...</option>
+            {ports.map((p) => {
+              const portUrl = `/api/ports/${encodeURIComponent(p.id)}/`;
+              return (
+                <option key={p.id} value={portUrl}>
+                  :{p.port} {p.label ? `(${p.label})` : ""}
+                </option>
+              );
+            })}
+          </select>
+        )}
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            const trimmed = urlInput.trim();
+            if (!trimmed) return;
+            const normalized = /^\d+$/.test(trimmed)
+              ? `http://127.0.0.1:${trimmed}`
+              : trimmed;
+            if (!isAllowedPortPreviewUrl(normalized)) {
+              useAppStore
+                .getState()
+                .pushToast("warn", "仅支持 http(s):// 或 /api/ports/ 预览地址");
+              return;
+            }
+            onChangeTarget(normalized, normalized);
+          }}
+          className="flex min-w-0 flex-1 items-center gap-1"
+        >
+          <input
+            value={urlInput}
+            onChange={(e) => setUrlInput(e.target.value)}
+            placeholder="输入预览 URL 或端口号（如 3000）..."
+            className="mono min-w-0 flex-1 rounded border px-2 py-1 text-[11px]"
+            style={{
+              background: "var(--bg-input)",
+              borderColor: "var(--border-default)",
+              color: "var(--text-primary)",
+            }}
+          />
+          <button
+            type="submit"
+            className="rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+            style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
+          >
+            打开
+          </button>
+        </form>
+        <button
+          type="button"
+          onClick={() => {
+            void refetch();
+            setNonce((n) => n + 1);
+          }}
+          className="rounded border p-1 hover:bg-[var(--bg-hover)]"
+          style={{ borderColor: "var(--border-default)", color: "var(--text-secondary)" }}
+          title="刷新"
+          aria-label="刷新端口预览"
+        >
+          <RefreshCw size={12} />
+        </button>
+        {effectiveUrl && (
+          <button
+            type="button"
+            onClick={() => window.open(effectiveUrl, "_blank", "noopener,noreferrer")}
+            className="rounded border p-1 hover:bg-[var(--bg-hover)]"
+            style={{ borderColor: "var(--border-default)", color: "var(--text-secondary)" }}
+            title="新窗口打开"
+            aria-label="新窗口打开"
+          >
+            <ExternalLink size={12} />
+          </button>
+        )}
+      </div>
+      {effectiveUrl ? (
+        <iframe
+          key={`${effectiveUrl}-${nonce}`}
+          src={effectiveUrl}
+          title={title || "端口预览"}
+          className="min-h-0 flex-1 border-0 bg-white"
+        />
+      ) : (
+        <div
+          className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-xs"
+          style={{ color: "var(--text-muted)" }}
+        >
+          <Globe size={20} style={{ color: "var(--accent)" }} />
+          <div>选择已转发端口，或输入本地端口号 / URL 进行实时分屏预览</div>
+        </div>
+      )}
+    </div>
+  );
+};
 
 const TerminalDockHandle: React.FC<{
   height: number;
@@ -250,6 +736,8 @@ export const App: React.FC = () => {
   const toggleTerminalDock = useAppStore((s) => s.toggleTerminalDock);
   const setTerminalDockOpen = useAppStore((s) => s.setTerminalDockOpen);
   const setTerminalDockHeight = useAppStore((s) => s.setTerminalDockHeight);
+  const splitSecondary = useAppStore((s) => s.splitSecondary);
+  const setSplitSecondary = useAppStore((s) => s.setSplitSecondary);
   const viewMode = useAppStore((s) => s.viewMode);
   const setViewMode = useAppStore((s) => s.setViewMode);
   const forumUnreadCount = useAppStore((s) => s.forumUnreadCount);
@@ -272,6 +760,94 @@ export const App: React.FC = () => {
   const replaceTerminalTab = useAppStore((s) => s.replaceTerminalTab);
   const pruneTerminalTabs = useAppStore((s) => s.pruneTerminalTabs);
   const decisions = useAppStore((s) => s.decisions);
+  const openTabs = useAppStore((s) => s.openTabs);
+  const pinnedApps = useAppStore((s) => s.pinnedApps);
+  const appNotifications = useAppStore((s) => s.appNotifications);
+  const [promptAppsOpen, setPromptAppsOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [arenaOpen, setArenaOpen] = useState(false);
+  const [pinnedAppsOpen, setPinnedAppsOpen] = useState(false);
+  const [advisorState, setAdvisorState] = useState<{
+    open: boolean;
+    mode?: "advisor" | "committee";
+    prompt?: string;
+  }>({ open: false });
+  const [advisorMounted, setAdvisorMounted] = useState(false);
+  const [handoffOpen, setHandoffOpen] = useState(false);
+  const [distillState, setDistillState] = useState<{ open: boolean; goal?: string }>({ open: false });
+  const [sendImState, setSendImState] = useState<{ open: boolean; title?: string; text: string }>({
+    open: false,
+    text: "",
+  });
+  const [splitMenuOpen, setSplitMenuOpen] = useState(false);
+  const splitMenuRef = useRef<HTMLDivElement | null>(null);
+  const [orchestrateOpen, setOrchestrateOpen] = useState(false);
+  const orchestrateBtnRef = useRef<HTMLButtonElement | null>(null);
+  const orchestratePanelRef = useRef<HTMLDivElement | null>(null);
+  const [gitMenuOpen, setGitMenuOpen] = useState(false);
+  const gitPillBtnRef = useRef<HTMLButtonElement | null>(null);
+  const gitMenuPanelRef = useRef<HTMLDivElement | null>(null);
+  const [drawerJumperOpen, setDrawerJumperOpen] = useState(false);
+  const drawerJumperBtnRef = useRef<HTMLButtonElement | null>(null);
+  const drawerJumperPanelRef = useRef<HTMLDivElement | null>(null);
+  const activeDrawerTabRef = useRef<HTMLButtonElement | null>(null);
+  const [portPreview, setPortPreview] = useState<{ url: string; label?: string } | null>(null);
+  const [portPreviewViewport, setPortPreviewViewport] = useState<ViewportPresetId>("desktop");
+  const [portPreviewNonce, setPortPreviewNonce] = useState(1);
+  const [digestTriggerSeq, setDigestTriggerSeq] = useState(0);
+  const [chatFileDragging, setChatFileDragging] = useState(false);
+  const chatDragDepthRef = useRef(0);
+
+  const orchestratePortalStyle = usePopoverAnchor(
+    orchestrateOpen,
+    orchestrateBtnRef,
+    orchestratePanelRef,
+    228,
+    () => setOrchestrateOpen(false),
+  );
+  const gitMenuPortalStyle = usePopoverAnchor(
+    gitMenuOpen,
+    gitPillBtnRef,
+    gitMenuPanelRef,
+    220,
+    () => setGitMenuOpen(false),
+    "left",
+  );
+  const drawerJumperPortalStyle = usePopoverAnchor(
+    drawerJumperOpen,
+    drawerJumperBtnRef,
+    drawerJumperPanelRef,
+    248,
+    () => setDrawerJumperOpen(false),
+  );
+
+  useEffect(() => {
+    if (!rightDrawerOpen || rightDrawerTab !== "memory") {
+      setDigestTriggerSeq(0);
+    }
+  }, [rightDrawerOpen, rightDrawerTab]);
+
+  useEffect(() => {
+    if (!chatFileDragging) return;
+    const clearDrag = () => {
+      chatDragDepthRef.current = 0;
+      setChatFileDragging(false);
+    };
+    window.addEventListener("drop", clearDrag, true);
+    window.addEventListener("dragend", clearDrag, true);
+    return () => {
+      window.removeEventListener("drop", clearDrag, true);
+      window.removeEventListener("dragend", clearDrag, true);
+    };
+  }, [chatFileDragging]);
+
+  useEffect(() => {
+    if (!rightDrawerOpen) {
+      setDrawerJumperOpen(false);
+      return;
+    }
+    activeDrawerTabRef.current?.scrollIntoView({ inline: "nearest", block: "nearest" });
+  }, [rightDrawerOpen, rightDrawerTab]);
   // Subscribe only to low-frequency session metadata so streaming token deltas never re-render App/Sidebar/Composer.
   const liveMeta = useAppStore(
     useShallow((s) => {
@@ -498,6 +1074,16 @@ export const App: React.FC = () => {
             }
           }
         }
+      } else if (
+        e.key === "?" &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !isEditableTarget(document.activeElement as HTMLElement | null)
+      ) {
+        if (Boolean(document.querySelector('[role="dialog"][aria-modal="true"]'))) return;
+        e.preventDefault();
+        setShortcutsOpen((v) => !v);
       } else if (e.key === "Escape" && useAppStore.getState().activeModal) {
         e.preventDefault();
         e.stopPropagation();
@@ -527,6 +1113,7 @@ export const App: React.FC = () => {
   }, [viewMode, openFileTarget?.nonce, openFileTarget?.workspace]);
   useEffect(() => {
     setFilesTargetWorkspace(null);
+    setDigestTriggerSeq(0);
   }, [activeWorkspace]);
   const filesWorkspace =
     viewMode === "files"
@@ -682,18 +1269,15 @@ export const App: React.FC = () => {
     },
     [activeWorkspace, activeGitStatus?.upstream, refetchActiveGitStatus, queryClient],
   );
-  const activeShow = (activeShowRaw ?? {}) as Record<string, unknown>;
-  const activeUsage = (activeUsageRaw ?? {}) as Record<string, unknown>;
+  const activeShow = (activeShowRaw ?? EMPTY_RECORD) as Record<string, unknown>;
+  const activeUsage = (activeUsageRaw ?? EMPTY_RECORD) as Record<string, unknown>;
   const activeMode =
     typeof activeShow.mode === "string" ? activeShow.mode : undefined;
   const activeModel =
     liveMeta.model || (typeof activeShow.model === "string" ? activeShow.model : "");
   const activeEffort =
     liveMeta.effort || (typeof activeShow.effort === "string" ? activeShow.effort : "");
-  const activePermPreset =
-    activeShow.permissions && typeof activeShow.permissions === "object"
-      ? String((activeShow.permissions as Record<string, unknown>).preset ?? "")
-      : "";
+  const activePermPreset = derivePermissionsPreset(activeShow.permissions);
   const usageCtx =
     activeUsage.context && typeof activeUsage.context === "object"
       ? (activeUsage.context as Record<string, unknown>)
@@ -860,10 +1444,9 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  const startBtw = useCallback(
-    async (question: string) => {
-      if (!activeSessionId) return;
-      const targetSid = activeSessionId;
+  const startBtwFor = useCallback(
+    async (targetSid: string, targetWorkspace: string, question: string) => {
+      if (!targetSid) return;
       const store = useAppStore.getState();
       const prevTurns = (store.sessions[targetSid]?.btw.turns ?? []).filter(
         (t) => t.question && t.answer,
@@ -883,7 +1466,7 @@ export const App: React.FC = () => {
           "session/btwSubscribe",
           {
             session_id: targetSid,
-            workspace: activeWorkspace || undefined,
+            workspace: targetWorkspace || undefined,
             question,
             history: prevTurns,
             request_id: reqId,
@@ -927,7 +1510,15 @@ export const App: React.FC = () => {
         }
       }
     },
-    [activeSessionId, activeWorkspace],
+    [],
+  );
+
+  const startBtw = useCallback(
+    async (question: string) => {
+      if (!activeSessionId) return;
+      await startBtwFor(activeSessionId, activeWorkspace, question);
+    },
+    [activeSessionId, activeWorkspace, startBtwFor],
   );
 
   const runSlashFromPalette = useCallback(
@@ -977,10 +1568,391 @@ export const App: React.FC = () => {
     ],
   );
 
+  useEffect(() => {
+    if (!portPreview) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setPortPreview(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [portPreview]);
+
+  useEffect(() => {
+    if (!splitMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (splitMenuRef.current?.contains(e.target as Node)) return;
+      setSplitMenuOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        setSplitMenuOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [splitMenuOpen]);
+
+  const pickSecondarySessionId = useCallback(
+    (preferredId?: string): string | undefined => {
+      if (preferredId) return preferredId;
+      const st = useAppStore.getState();
+      const currentActive = st.activeSessionId;
+      const otherTab = st.openTabs.find((id) => id !== currentActive);
+      if (otherTab) return otherTab;
+      const otherRecent = (sessionsData?.sessions ?? []).find(
+        (s) => !s.archived_at && s.session_id !== currentActive,
+      );
+      return otherRecent?.session_id ?? currentActive ?? undefined;
+    },
+    [sessionsData?.sessions],
+  );
+
+  const pickSecondarySessionIdRef = useRef(pickSecondarySessionId);
+  pickSecondarySessionIdRef.current = pickSecondarySessionId;
+
+  useEffect(() => {
+    const onOpenPrompts = () => setPromptAppsOpen(true);
+    const onOpenArena = () => setArenaOpen(true);
+    const onOpenPinnedApps = () => setPinnedAppsOpen(true);
+    const onOpenShortcuts = () => setShortcutsOpen(true);
+    const onOpenAdvisor = (e: Event) => {
+      const detail = (
+        e as CustomEvent<{ mode?: "advisor" | "committee"; prompt?: string } | undefined>
+      ).detail;
+      setAdvisorMounted(true);
+      setAdvisorState({
+        open: true,
+        mode: detail?.mode,
+        prompt: detail?.prompt,
+      });
+    };
+    const onOpenHandoff = () => {
+      const st = useAppStore.getState();
+      if (!st.activeSessionId) {
+        st.pushToast("warn", "请先选择一个会话再发起交接");
+        return;
+      }
+      setHandoffOpen(true);
+    };
+    const onOpenDistill = (e: Event) => {
+      const detail = (e as CustomEvent<{ goal?: string }>).detail;
+      setDistillState({ open: true, goal: detail?.goal });
+    };
+    const onOpenSendIm = (e: Event) => {
+      const detail = (e as CustomEvent<{ title?: string; text?: string }>).detail;
+      if (detail && typeof detail.text === "string") {
+        setSendImState({ open: true, title: detail.title, text: detail.text });
+        return;
+      }
+      const sid = useAppStore.getState().activeSessionId;
+      let fallbackTitle = detail?.title;
+      let fallbackText = "";
+      if (sid) {
+        const events = useAppStore.getState().sessions[sid]?.events ?? [];
+        for (let i = events.length - 1; i >= 0; i -= 1) {
+          const ev = events[i];
+          const p = (ev.payload ?? {}) as Record<string, unknown>;
+          if (ev.kind === "turn_finished" && typeof p.text === "string" && p.text.trim()) {
+            fallbackTitle = fallbackTitle || `Praxis 回复 #${ev.seq}`;
+            fallbackText = p.text.trim();
+            break;
+          }
+        }
+      }
+      setSendImState({ open: true, title: fallbackTitle, text: fallbackText });
+    };
+    const onOpenTurnDiff = (e: Event) => {
+      const detail = (e as CustomEvent<{ turnId?: string; sessionId?: string } | undefined>).detail;
+      const st = useAppStore.getState();
+      const targetSessionId = detail?.sessionId || st.activeSessionId || undefined;
+      if (detail?.sessionId && detail.sessionId !== st.activeSessionId) {
+        st.selectSession(detail.sessionId);
+      }
+      if (detail?.turnId) {
+        st.openTurnDiff(detail.turnId, targetSessionId);
+      } else {
+        st.openRightTab("diff");
+      }
+    };
+    const onToggleSplit = (e: Event) => {
+      const detail = (e as CustomEvent<Partial<SplitSecondaryState> | undefined>).detail;
+      const st = useAppStore.getState();
+      if (detail?.kind) {
+        const nextKind = detail.kind;
+        const nextTargetId =
+          nextKind === "session"
+            ? pickSecondarySessionIdRef.current(detail.targetId)
+            : detail.targetId;
+        st.setSplitSecondary({
+          kind: nextKind,
+          targetId: nextTargetId,
+          url: detail.url,
+          title: detail.title,
+        });
+        st.setViewMode("chat");
+        return;
+      }
+      if (st.splitSecondary) {
+        st.setSplitSecondary(null);
+        return;
+      }
+      const candidateSid = pickSecondarySessionIdRef.current();
+      const useSession = Boolean(candidateSid && candidateSid !== st.activeSessionId);
+      st.setSplitSecondary(
+        useSession
+          ? { kind: "session", targetId: candidateSid }
+          : { kind: "terminal" },
+      );
+      st.setViewMode("chat");
+    };
+    const onOpenPortPreview = (e: Event) => {
+      const detail = (e as CustomEvent<{ url?: string; label?: string }>).detail;
+      if (!detail?.url) return;
+      setPortPreview({ url: detail.url, label: detail.label });
+      setPortPreviewNonce((n) => n + 1);
+    };
+    const onTriggerDigest = () => {
+      const st = useAppStore.getState();
+      st.openRightTab("memory");
+      if (!st.activeSessionId) {
+        st.pushToast("warn", "请先选择一个会话再提取记忆");
+        return;
+      }
+      const win = window as Window & { __praxisMemoryPanelMounted?: boolean };
+      if (!win.__praxisMemoryPanelMounted) {
+        setDigestTriggerSeq((n) => n + 1);
+      }
+    };
+
+    window.addEventListener("praxis:open-prompts", onOpenPrompts);
+    window.addEventListener("praxis:open-arena", onOpenArena);
+    window.addEventListener("praxis:open-pinned-apps", onOpenPinnedApps);
+    window.addEventListener("praxis:open-shortcuts", onOpenShortcuts);
+    window.addEventListener("praxis:open-advisor", onOpenAdvisor);
+    window.addEventListener("praxis:open-handoff", onOpenHandoff);
+    window.addEventListener("praxis:open-distill", onOpenDistill);
+    window.addEventListener("praxis:open-send-im", onOpenSendIm);
+    window.addEventListener("praxis:open-turn-diff", onOpenTurnDiff);
+    window.addEventListener("praxis:toggle-split", onToggleSplit);
+    window.addEventListener("praxis:open-port-preview", onOpenPortPreview);
+    window.addEventListener("praxis:trigger-memory-digest", onTriggerDigest);
+    return () => {
+      window.removeEventListener("praxis:open-prompts", onOpenPrompts);
+      window.removeEventListener("praxis:open-arena", onOpenArena);
+      window.removeEventListener("praxis:open-pinned-apps", onOpenPinnedApps);
+      window.removeEventListener("praxis:open-shortcuts", onOpenShortcuts);
+      window.removeEventListener("praxis:open-advisor", onOpenAdvisor);
+      window.removeEventListener("praxis:open-handoff", onOpenHandoff);
+      window.removeEventListener("praxis:open-distill", onOpenDistill);
+      window.removeEventListener("praxis:open-send-im", onOpenSendIm);
+      window.removeEventListener("praxis:open-turn-diff", onOpenTurnDiff);
+      window.removeEventListener("praxis:toggle-split", onToggleSplit);
+      window.removeEventListener("praxis:open-port-preview", onOpenPortPreview);
+      window.removeEventListener("praxis:trigger-memory-digest", onTriggerDigest);
+    };
+  }, []);
+
+  const handleSpawnWithProfile = useCallback(
+    async (profile: SavedAgentProfile) => {
+      if (profile.backend === "acp" && !profile.acpProfile?.trim()) {
+        useAppStore
+          .getState()
+          .pushToast("warn", `角色「${profile.name}」未配置 ACP Profile，请删除后重新选择`);
+        return;
+      }
+      const ws = activeWorkspace || selectedWorkspace || auth?.default_workspace || "";
+      if (!ws) {
+        useAppStore.getState().pushToast("warn", "没有可用工作区");
+        return;
+      }
+      try {
+        const created = await rpc.call(
+          "session/create",
+          profile.backend === "acp" && profile.acpProfile
+            ? {
+                workspace: ws,
+                backend: "acp",
+                profile: profile.acpProfile,
+                effort: profile.effort,
+              }
+            : {
+                workspace: ws,
+                model: profile.model,
+                effort: profile.effort,
+              },
+        );
+        if (profile.backend === "native" && profile.mode) {
+          await rpc
+            .call("control/apply", {
+              session_id: created.session_id,
+              workspace: created.workspace || ws,
+              control: { set_mode: profile.mode as Mode },
+            })
+            .catch(() => {});
+        }
+        if (profile.systemHint?.trim()) {
+          useAppStore
+            .getState()
+            .setDraftText(created.session_id, `${profile.systemHint.trim()}\n\n`);
+        }
+        selectSession(created.session_id);
+        setViewMode("chat");
+        if (window.innerWidth < 1024) {
+          setRightDrawerOpen(false);
+        }
+        void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+        useAppStore.getState().pushToast("ok", `已按角色「${profile.name}」创建新会话`);
+      } catch (err) {
+        useAppStore
+          .getState()
+          .pushToast("error", `创建失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [
+      activeWorkspace,
+      selectedWorkspace,
+      auth?.default_workspace,
+      selectSession,
+      setViewMode,
+      setRightDrawerOpen,
+      queryClient,
+    ],
+  );
+
   const handleLogout = useCallback(async () => {
     await logout();
     setAuth((prev) => (prev ? { ...prev, authenticated: false } : prev));
   }, []);
+
+  const { data: promptSkillsData } = useQuery({
+    queryKey: ["skills-list", activeWorkspace],
+    queryFn: () => rpc.call("skills/list", { workspace: activeWorkspace || undefined }),
+    enabled:
+      promptAppsOpen &&
+      Boolean(auth?.authenticated) &&
+      connectionState === "connected",
+    staleTime: 60_000,
+  });
+
+  const availablePromptSkills = useMemo(() => {
+    const raw = (promptSkillsData as { skills?: Array<Record<string, unknown>> } | undefined)?.skills;
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .map((s) => ({
+        name: String(s.name ?? "").trim(),
+        description: typeof s.description === "string" ? s.description : undefined,
+      }))
+      .filter((s) => s.name.length > 0);
+  }, [promptSkillsData]);
+
+  const handleRunPromptApp = useCallback(
+    async (
+      promptText: string,
+      opts?: { model?: string; mode?: string; autoSend?: boolean },
+    ) => {
+      const st = useAppStore.getState();
+      const sid = st.activeSessionId;
+      if (!sid) {
+        st.pushToast("warn", "请先选择一个会话");
+        return;
+      }
+      const ws =
+        sessionsByIdRef.current.get(sid)?.workspace ||
+        st.selectedWorkspace ||
+        st.defaultWorkspace ||
+        authRef.current?.default_workspace ||
+        "";
+      st.setViewMode("chat");
+
+      if (opts?.mode || opts?.model) {
+        try {
+          if (opts.mode) {
+            await rpc.call("control/apply", {
+              session_id: sid,
+              workspace: ws,
+              control: { set_mode: opts.mode as Mode },
+            });
+          }
+          if (opts.model) {
+            await rpc.call("control/apply", {
+              session_id: sid,
+              workspace: ws,
+              control: { set_model: opts.model },
+            });
+          }
+          void queryClient.invalidateQueries({ queryKey: ["session-show", sid] });
+        } catch (err) {
+          st.pushToast(
+            "warn",
+            `切换会话参数失败: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+
+      if (opts?.autoSend) {
+        try {
+          const isBusy = Boolean(useAppStore.getState().sessions[sid]?.busy);
+          if (isBusy) {
+            await rpc.call("inbox/queue", {
+              session_id: sid,
+              workspace: ws,
+              text: promptText,
+              client_msg_id: newClientMsgId(),
+            });
+            st.pushToast("ok", "已加入当前会话发送队列");
+          } else {
+            await rpc.call("turn/start", {
+              workspace: ws,
+              session_id: sid,
+              turn: { message: promptText },
+              client_msg_id: newClientMsgId(),
+            });
+          }
+        } catch (err) {
+          st.pushToast("error", `发送失败: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      } else {
+        st.setDraftText(sid, promptText);
+      }
+    },
+    [queryClient],
+  );
+
+  const unreadDone = useMemo(() => {
+    const set = new Set<string>();
+    for (const s of sessionsData?.sessions ?? []) {
+      if (s.unread_count > 0 && s.session_id !== activeSessionId) {
+        set.add(s.session_id);
+      }
+    }
+    for (const n of appNotifications) {
+      if (!n.read && n.kind === "done" && n.sessionId) {
+        set.add(n.sessionId);
+      }
+    }
+    return set;
+  }, [sessionsData?.sessions, activeSessionId, appNotifications]);
+
+  const isChatStageActive =
+    !activeTerminalTab && viewMode === "chat" && Boolean(activeSessionId && activeLive);
+
+  useEffect(() => {
+    if (!isChatStageActive) {
+      chatDragDepthRef.current = 0;
+      setChatFileDragging(false);
+    }
+  }, [isChatStageActive]);
 
   if (authLoading) {
     return (
@@ -1019,6 +1991,10 @@ export const App: React.FC = () => {
     { id: "diff", label: "Diff", icon: <FileDiff size={13} /> },
     { id: "jobs", label: "作业", icon: <Terminal size={13} /> },
     { id: "web", label: "交接", icon: <Globe size={13} /> },
+    { id: "memory", label: "记忆", icon: <BookOpen size={13} /> },
+    { id: "ports", label: "端口", icon: <Radio size={13} /> },
+    { id: "trace", label: "轨迹", icon: <Activity size={13} /> },
+    { id: "scripts", label: "脚本", icon: <Play size={13} /> },
   ];
 
   const gitDirtyCount =
@@ -1096,6 +2072,13 @@ export const App: React.FC = () => {
             onSelectView={setViewMode}
           />
 
+          <HeaderToolsMenu
+            pinnedAppsCount={pinnedApps.length}
+            onOpenPrompts={() => setPromptAppsOpen(true)}
+            onOpenArena={() => setArenaOpen(true)}
+            onOpenPinnedApps={() => setPinnedAppsOpen(true)}
+          />
+
           <button
             type="button"
             onClick={() => setActiveModal("palette")}
@@ -1108,6 +2091,21 @@ export const App: React.FC = () => {
             <span className="hidden sm:inline">K</span>
           </button>
 
+          <AttentionPopover
+            sessions={sessionsData?.sessions ?? []}
+            openTabs={openTabs}
+            decisions={decisions}
+            unreadDone={unreadDone}
+            activeSessionId={activeSessionId}
+            onJumpToSession={(sid, openDecisions) => {
+              selectSession(sid);
+              setViewMode("chat");
+              if (openDecisions) {
+                openRightTab("decisions");
+              }
+            }}
+          />
+
           <NotificationCenter />
 
           <HeaderOverflowMenu
@@ -1117,7 +2115,7 @@ export const App: React.FC = () => {
             onOpenOutline={() => setActiveModal("outline")}
             onOpenAuth={() => openStatusTab("auth")}
             onOpenStatus={() => setActiveModal("status")}
-            onOpenHelp={() => setActiveModal("help")}
+            onOpenHelp={() => setShortcutsOpen(true)}
             onLogout={!auth.no_auth ? handleLogout : undefined}
           />
 
@@ -1211,9 +2209,54 @@ export const App: React.FC = () => {
 
         {/* Center Sculpted Floating Stage: Chat OR Full-Screen File Studio OR Full-Screen Git OR Board */}
         <main
-          className="praxis-stage-frame flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:rounded-[14px] md:border"
+          className="praxis-stage-frame relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:rounded-[14px] md:border"
           style={{ borderColor: "var(--border-subtle)" }}
+          onDragEnter={(e) => {
+            if (!isChatStageActive || !e.dataTransfer?.types?.includes("Files")) return;
+            e.preventDefault();
+            chatDragDepthRef.current += 1;
+            setChatFileDragging(true);
+          }}
+          onDragOver={(e) => {
+            if (!isChatStageActive || !e.dataTransfer?.types?.includes("Files")) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = "copy";
+          }}
+          onDragLeave={(e) => {
+            if (!isChatStageActive || !e.dataTransfer?.types?.includes("Files")) return;
+            e.preventDefault();
+            chatDragDepthRef.current = Math.max(0, chatDragDepthRef.current - 1);
+            if (chatDragDepthRef.current === 0) {
+              setChatFileDragging(false);
+            }
+          }}
+          onDrop={(e) => {
+            chatDragDepthRef.current = 0;
+            setChatFileDragging(false);
+            if (!isChatStageActive || e.defaultPrevented) return;
+            const files = e.dataTransfer?.files ? Array.from(e.dataTransfer.files) : [];
+            if (files.length === 0) return;
+            e.preventDefault();
+            e.stopPropagation();
+            window.dispatchEvent(new CustomEvent("praxis:drop-files", { detail: { files } }));
+          }}
         >
+          {isChatStageActive && chatFileDragging && (
+            <div
+              className="pointer-events-none absolute inset-3 z-40 flex flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed backdrop-blur-xs"
+              style={{
+                borderColor: "var(--accent)",
+                background: "color-mix(in srgb, var(--bg-surface) 88%, transparent)",
+                color: "var(--text-primary)",
+              }}
+            >
+              <Upload size={28} style={{ color: "var(--accent)" }} />
+              <div className="text-sm font-semibold">松开以上传文件到当前会话</div>
+              <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
+                文件将自动附加到输入框发送队列
+              </div>
+            </div>
+          )}
           {activeTerminalTab ? (
             <Suspense fallback={<PanelFallback />}>
               <TerminalPanel
@@ -1277,7 +2320,7 @@ export const App: React.FC = () => {
             </Suspense>
           ) : activeSessionId && activeLive ? (
             <>
-              {/* Floating Session Identity Strip + Quick Git Pull/Push (opencode-v2 inspired) */}
+              {/* Floating Session Identity Strip + Compact Git Pill & Orchestration Popover */}
               <div className="relative z-10 shrink-0">
                 <div
                   className="flex items-center justify-between gap-2 px-3 py-1 text-xs sm:px-6 sm:py-2"
@@ -1288,57 +2331,353 @@ export const App: React.FC = () => {
                       {activeSummary?.name || activeSummary?.title || "新对话"}
                     </span>
                     {activeGitStatus?.is_repo && activeGitStatus.branch && (
-                      <button
-                        type="button"
-                        onClick={() => setViewMode("git")}
-                        className="mono inline-flex min-w-0 shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
-                        style={{
-                          borderColor: gitDirtyCount > 0 ? "var(--signal-border)" : "var(--border-subtle)",
-                          background: gitDirtyCount > 0 ? "var(--signal-soft)" : "var(--bg-surface)",
-                          color: gitDirtyCount > 0 ? "var(--signal)" : "var(--text-secondary)",
-                        }}
-                        title="点击打开全屏 Git & Diff 控制中心"
-                      >
-                        <GitBranch size={11} className="shrink-0" />
-                        <span className="max-w-[92px] truncate sm:max-w-[200px]">
-                          {activeGitStatus.branch}
-                        </span>
-                        {gitDirtyCount > 0 && <span className="tabular">· {gitDirtyCount}</span>}
-                        {(activeGitStatus.ahead > 0 || activeGitStatus.behind > 0) && (
-                          <span className="tabular">
-                            ↑{activeGitStatus.ahead}↓{activeGitStatus.behind}
+                      <>
+                        <button
+                          ref={gitPillBtnRef}
+                          type="button"
+                          onClick={() => setGitMenuOpen((v) => !v)}
+                          className="mono inline-flex min-w-0 shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                          style={{
+                            borderColor: gitMenuOpen
+                              ? "var(--accent-border)"
+                              : gitDirtyCount > 0
+                                ? "var(--signal-border)"
+                                : "var(--border-subtle)",
+                            background: gitMenuOpen
+                              ? "var(--accent-soft)"
+                              : gitDirtyCount > 0
+                                ? "var(--signal-soft)"
+                                : "var(--bg-surface)",
+                            color: gitMenuOpen
+                              ? "var(--accent)"
+                              : gitDirtyCount > 0
+                                ? "var(--signal)"
+                                : "var(--text-secondary)",
+                          }}
+                          title="Git 分支操作与 Diff 控制中心"
+                          aria-expanded={gitMenuOpen}
+                        >
+                          <GitBranch size={11} className="shrink-0" />
+                          <span className="max-w-[84px] truncate sm:max-w-[180px]">
+                            {activeGitStatus.branch}
                           </span>
-                        )}
-                      </button>
+                          {gitDirtyCount > 0 && <span className="tabular">· {gitDirtyCount}</span>}
+                          {(activeGitStatus.ahead > 0 || activeGitStatus.behind > 0) && (
+                            <span className="tabular">
+                              ↑{activeGitStatus.ahead}↓{activeGitStatus.behind}
+                            </span>
+                          )}
+                          <ChevronDown size={10} className="shrink-0 opacity-70" />
+                        </button>
+                        {gitMenuOpen &&
+                          gitMenuPortalStyle &&
+                          typeof document !== "undefined" &&
+                          createPortal(
+                            <div
+                              ref={gitMenuPanelRef}
+                              className="praxis-animate-in z-50 rounded-xl border p-1.5 text-xs"
+                              style={{
+                                ...gitMenuPortalStyle,
+                                background: "var(--bg-surface)",
+                                borderColor: "var(--border-strong)",
+                                boxShadow: "var(--shadow-popover)",
+                              }}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setGitMenuOpen(false);
+                                  setViewMode("git");
+                                }}
+                                className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
+                                style={{ color: "var(--text-primary)" }}
+                              >
+                                <FileDiff size={13} style={{ color: "var(--signal)" }} />
+                                <span>打开 Git & Diff 控制中心</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={gitMenuBusy}
+                                onClick={() => {
+                                  setGitMenuOpen(false);
+                                  void quickGitOp("pull");
+                                }}
+                                className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-hover)] disabled:opacity-45"
+                                style={{ color: "var(--text-primary)" }}
+                              >
+                                <span className="flex items-center gap-2">
+                                  <ArrowDownToLine size={13} style={{ color: "var(--accent)" }} />
+                                  <span>Git Pull</span>
+                                </span>
+                                {activeGitStatus.behind > 0 && (
+                                  <span className="mono tabular text-[10px]" style={{ color: "var(--text-muted)" }}>
+                                    ↓{activeGitStatus.behind}
+                                  </span>
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={gitMenuBusy}
+                                onClick={() => {
+                                  setGitMenuOpen(false);
+                                  void quickGitOp("push");
+                                }}
+                                className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-hover)] disabled:opacity-45"
+                                style={{ color: "var(--text-primary)" }}
+                              >
+                                <span className="flex items-center gap-2">
+                                  <ArrowUpFromLine size={13} style={{ color: "var(--accent)" }} />
+                                  <span>Git Push</span>
+                                </span>
+                                {activeGitStatus.ahead > 0 && (
+                                  <span className="mono tabular text-[10px]" style={{ color: "var(--text-muted)" }}>
+                                    ↑{activeGitStatus.ahead}
+                                  </span>
+                                )}
+                              </button>
+                            </div>,
+                            document.body,
+                          )}
+                      </>
                     )}
                   </div>
                   <div className="flex shrink-0 items-center gap-1">
-                    {activeGitStatus?.is_repo && (
-                      <>
-                        <button
-                          type="button"
-                          disabled={gitMenuBusy}
-                          onClick={() => void quickGitOp("pull")}
-                          className="hidden items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)] disabled:opacity-40 sm:inline-flex"
-                          style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
-                          title="快速执行 git pull --ff-only"
+                    <button
+                      ref={orchestrateBtnRef}
+                      type="button"
+                      onClick={() => setOrchestrateOpen((v) => !v)}
+                      className="inline-flex h-7 items-center justify-center gap-1 rounded-md border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)] sm:h-auto"
+                      style={{
+                        borderColor: orchestrateOpen ? "var(--accent-border)" : "var(--border-subtle)",
+                        background: orchestrateOpen ? "var(--accent-soft)" : "transparent",
+                        color: orchestrateOpen ? "var(--accent)" : "var(--text-secondary)",
+                      }}
+                      title="多 Agent 编排：顾问 / 会诊 / 交接 / 沉淀 / 推送"
+                      aria-label="编排"
+                      aria-expanded={orchestrateOpen}
+                    >
+                      <Sparkles size={12} style={{ color: "var(--accent)" }} />
+                      <span>编排</span>
+                      <ChevronDown size={10} style={{ color: "var(--text-muted)" }} />
+                    </button>
+                    {orchestrateOpen &&
+                      orchestratePortalStyle &&
+                      typeof document !== "undefined" &&
+                      createPortal(
+                        <div
+                          ref={orchestratePanelRef}
+                          className="praxis-animate-in z-50 rounded-xl border p-1.5 text-xs"
+                          style={{
+                            ...orchestratePortalStyle,
+                            background: "var(--bg-surface)",
+                            borderColor: "var(--border-strong)",
+                            boxShadow: "var(--shadow-popover)",
+                          }}
                         >
-                          <ArrowDownToLine size={11} />
-                          <span>Pull</span>
-                        </button>
-                        <button
-                          type="button"
-                          disabled={gitMenuBusy}
-                          onClick={() => void quickGitOp("push")}
-                          className="hidden items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)] disabled:opacity-40 sm:inline-flex"
-                          style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
-                          title="快速执行 git push"
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setOrchestrateOpen(false);
+                              setAdvisorMounted(true);
+                              setAdvisorState({ open: true, mode: "advisor" });
+                            }}
+                            className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
+                            style={{ color: "var(--text-primary)" }}
+                          >
+                            <span className="flex items-center gap-2">
+                              <Users size={13} style={{ color: "var(--accent)" }} />
+                              <span>顾问审查 (Advisor)</span>
+                            </span>
+                            <span className="mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+                              /advisor
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setOrchestrateOpen(false);
+                              setAdvisorMounted(true);
+                              setAdvisorState({ open: true, mode: "committee" });
+                            }}
+                            className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
+                            style={{ color: "var(--text-primary)" }}
+                          >
+                            <span className="flex items-center gap-2">
+                              <Users size={13} style={{ color: "var(--signal)" }} />
+                              <span>双专家会诊 (Committee)</span>
+                            </span>
+                            <span className="mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+                              /committee
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setOrchestrateOpen(false);
+                              setHandoffOpen(true);
+                            }}
+                            className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
+                            style={{ color: "var(--text-primary)" }}
+                          >
+                            <span className="flex items-center gap-2">
+                              <Share2 size={13} style={{ color: "var(--signal)" }} />
+                              <span>交接并直开新会话</span>
+                            </span>
+                            <span className="mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+                              /handoff
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setOrchestrateOpen(false);
+                              setDistillState({ open: true });
+                            }}
+                            className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
+                            style={{ color: "var(--text-primary)" }}
+                          >
+                            <span className="flex items-center gap-2">
+                              <Wand2 size={13} style={{ color: "var(--accent)" }} />
+                              <span>沉淀为技能 / 模板</span>
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setOrchestrateOpen(false);
+                              window.dispatchEvent(new CustomEvent("praxis:open-send-im"));
+                            }}
+                            className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
+                            style={{ color: "var(--text-primary)" }}
+                          >
+                            <span className="flex items-center gap-2">
+                              <MessageSquareShare size={13} style={{ color: "var(--text-secondary)" }} />
+                              <span>推送回复到飞书 / IM</span>
+                            </span>
+                          </button>
+                        </div>,
+                        document.body,
+                      )}
+                    <div ref={splitMenuRef} className="relative">
+                      <button
+                        type="button"
+                        onClick={() => setSplitMenuOpen((v) => !v)}
+                        className="inline-flex h-7 items-center justify-center gap-1 rounded-md border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)] sm:h-auto"
+                        style={{
+                          borderColor: splitSecondary
+                            ? "var(--accent-border)"
+                            : "var(--border-subtle)",
+                          background: splitSecondary ? "var(--accent-soft)" : "transparent",
+                          color: splitSecondary ? "var(--accent)" : "var(--text-secondary)",
+                        }}
+                        title="双栏分屏工作台 (/split)"
+                        aria-label="分屏"
+                        aria-expanded={splitMenuOpen}
+                      >
+                        <Columns2 size={12} />
+                        <span className="hidden sm:inline">分屏</span>
+                        <ChevronDown size={10} style={{ color: "var(--text-muted)" }} />
+                      </button>
+                      {splitMenuOpen && (
+                        <div
+                          className="praxis-animate-in absolute right-0 top-full z-50 mt-1 w-44 rounded-lg border p-1 text-xs shadow-xl"
+                          style={{
+                            background: "var(--bg-surface)",
+                            borderColor: "var(--border-strong)",
+                            boxShadow: "var(--shadow-popover)",
+                          }}
                         >
-                          <ArrowUpFromLine size={11} />
-                          <span>Push</span>
-                        </button>
-                      </>
-                    )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSplitSecondary({
+                                kind: "session",
+                                targetId: pickSecondarySessionId(),
+                              });
+                              setSplitMenuOpen(false);
+                            }}
+                            className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                            style={{
+                              color:
+                                splitSecondary?.kind === "session"
+                                  ? "var(--accent)"
+                                  : "var(--text-primary)",
+                            }}
+                          >
+                            <MessageSquare size={12} />
+                            <span>并排会话</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSplitSecondary({ kind: "terminal" });
+                              setSplitMenuOpen(false);
+                            }}
+                            className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                            style={{
+                              color:
+                                splitSecondary?.kind === "terminal"
+                                  ? "var(--accent)"
+                                  : "var(--text-primary)",
+                            }}
+                          >
+                            <Terminal size={12} />
+                            <span>分屏终端</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSplitSecondary({ kind: "files" });
+                              setSplitMenuOpen(false);
+                            }}
+                            className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                            style={{
+                              color:
+                                splitSecondary?.kind === "files"
+                                  ? "var(--accent)"
+                                  : "var(--text-primary)",
+                            }}
+                          >
+                            <FileCode2 size={12} />
+                            <span>工作区文件</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSplitSecondary({ kind: "port", url: splitSecondary?.url });
+                              setSplitMenuOpen(false);
+                            }}
+                            className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                            style={{
+                              color:
+                                splitSecondary?.kind === "port"
+                                  ? "var(--accent)"
+                                  : "var(--text-primary)",
+                            }}
+                          >
+                            <Globe size={12} />
+                            <span>端口实时预览</span>
+                          </button>
+                          {splitSecondary && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSplitSecondary(null);
+                                setSplitMenuOpen(false);
+                              }}
+                              className="mt-1 flex w-full items-center gap-2 border-t px-2 py-1.5 text-left hover:bg-[var(--danger-soft)]"
+                              style={{
+                                borderColor: "var(--border-subtle)",
+                                color: "var(--danger)",
+                              }}
+                            >
+                              <X size={12} />
+                              <span>关闭分屏</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
                     <button
                       type="button"
                       onClick={() => window.dispatchEvent(new CustomEvent("praxis:open-timeline-search"))}
@@ -1349,16 +2688,6 @@ export const App: React.FC = () => {
                     >
                       <Search size={12} />
                       <span className="hidden sm:inline">搜本会话</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setActiveModal("outline")}
-                      className="inline-flex h-7 w-7 items-center justify-center gap-1 rounded-md border text-[11px] hover:bg-[var(--bg-hover)] md:hidden"
-                      style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
-                      title="回复大纲 (/outline)"
-                      aria-label="回复大纲"
-                    >
-                      <ListTree size={12} />
                     </button>
                     <button
                       type="button"
@@ -1413,42 +2742,236 @@ export const App: React.FC = () => {
                 <div className="praxis-scroll-fade pointer-events-none absolute inset-x-0 -bottom-3 h-3" />
               </div>
 
-              <Timeline
-                key={activeSessionId}
-                sessionId={activeSessionId}
-                workspace={activeWorkspace}
-                onLoadOlder={() => void syncRef.current?.loadOlderPage(activeSessionId)}
-                onReloadLatest={() => void syncRef.current?.reloadLatestPage(activeSessionId)}
-              />
-              <BtwDrawer
-                sessionId={activeSessionId}
-                workspace={activeWorkspace}
-                btw={activeLive.btw}
-                onAsk={(q) => void startBtw(q)}
-                onCancel={() => void cancelBtwFor(activeSessionId, false)}
-                onClear={() => void cancelBtwFor(activeSessionId, true)}
-              />
-              <Composer
-                sessionId={activeSessionId}
-                workspace={activeWorkspace}
-                isAcp={activeSummary?.backend === "acp"}
-                currentMode={activeMode}
-                live={activeLive}
-                activeShow={activeShow as Record<string, unknown> | null}
-                activeUsage={activeUsage as Record<string, unknown> | null}
-                onStartBtw={(q) => void startBtw(q)}
-                onJumpToSeq={(sid, seq) => void syncRef.current?.jumpToSeq(sid, seq)}
-                onRefreshSession={() =>
-                  Promise.all([
-                    queryClient.invalidateQueries({ queryKey: ["sessions"] }),
-                    queryClient.invalidateQueries({
-                      queryKey: ["session-show", activeSessionId],
-                    }),
-                    queryClient.invalidateQueries({
-                      queryKey: ["session-usage", activeSessionId],
-                    }),
-                  ])
+              <SplitPaneWorkspace
+                enabled={Boolean(splitSecondary)}
+                secondaryKind={splitSecondary?.kind ?? "session"}
+                onCloseSecondary={() => setSplitSecondary(null)}
+                secondaryHeader={(() => {
+                  if (!splitSecondary) return null;
+                  const kindButtons = (
+                    <div className="inline-flex shrink-0 items-center gap-0.5 rounded border p-0.5 text-[10px]" style={{ borderColor: "var(--border-subtle)" }}>
+                      {(
+                        [
+                          ["session", "会话"],
+                          ["terminal", "终端"],
+                          ["files", "文件"],
+                          ["port", "端口"],
+                        ] as const
+                      ).map(([k, lbl]) => (
+                        <button
+                          key={k}
+                          type="button"
+                          onClick={() =>
+                            setSplitSecondary({
+                              kind: k,
+                              targetId:
+                                k === "session"
+                                  ? pickSecondarySessionId(splitSecondary.targetId)
+                                  : undefined,
+                              url: k === "port" ? splitSecondary.url : undefined,
+                            })
+                          }
+                          className="rounded px-1.5 py-0.5"
+                          style={
+                            splitSecondary.kind === k
+                              ? { background: "var(--accent-soft)", color: "var(--accent)" }
+                              : { color: "var(--text-muted)" }
+                          }
+                        >
+                          {lbl}
+                        </button>
+                      ))}
+                    </div>
+                  );
+                  if (splitSecondary.kind === "session") {
+                    const secSessions = (sessionsData?.sessions ?? []).filter((s) => !s.archived_at);
+                    const secSid =
+                      splitSecondary.targetId &&
+                      secSessions.some((s) => s.session_id === splitSecondary.targetId)
+                        ? splitSecondary.targetId
+                        : pickSecondarySessionId();
+                    return (
+                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                        <select
+                          value={secSid ?? ""}
+                          onChange={(e) =>
+                            setSplitSecondary({
+                              ...splitSecondary,
+                              targetId: e.target.value,
+                            })
+                          }
+                          className="min-w-0 flex-1 truncate rounded border px-1.5 py-0.5 text-[11px]"
+                          style={{
+                            background: "var(--bg-input)",
+                            borderColor: "var(--border-default)",
+                            color: "var(--text-primary)",
+                          }}
+                        >
+                          {secSessions.map((s) => (
+                            <option key={s.session_id} value={s.session_id}>
+                              {s.name || s.title || s.session_id.slice(0, 8)}
+                              {s.session_id === activeSessionId ? " (主栏)" : ""}
+                            </option>
+                          ))}
+                        </select>
+                        {secSid && secSid !== activeSessionId && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              selectSession(secSid);
+                              setViewMode("chat");
+                            }}
+                            className="inline-flex shrink-0 items-center gap-0.5 rounded border px-1.5 py-0.5 text-[10px] hover:bg-[var(--bg-hover)]"
+                            style={{
+                              borderColor: "var(--border-default)",
+                              color: "var(--text-secondary)",
+                            }}
+                            title="在主栏打开此会话"
+                          >
+                            <ArrowUpRight size={10} />
+                            <span>主栏</span>
+                          </button>
+                        )}
+                        {kindButtons}
+                      </div>
+                    );
+                  }
+                  return (
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
+                      <span className="truncate text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                        {splitSecondary.title ||
+                          (splitSecondary.kind === "terminal"
+                            ? shortDir(activeWorkspace || "终端")
+                            : splitSecondary.kind === "files"
+                              ? shortDir(activeWorkspace || "工作区文件")
+                              : splitSecondary.url || "本地端口预览")}
+                      </span>
+                      {kindButtons}
+                    </div>
+                  );
+                })()}
+                primary={
+                  <>
+                    <SubagentTrack
+                      parentSessionId={activeSessionId}
+                      sessions={sessionsData?.sessions ?? []}
+                      decisions={decisions}
+                      onOpenAsTab={(sid) => {
+                        selectSession(sid);
+                        setViewMode("chat");
+                      }}
+                      onJumpToDecision={(sid) => {
+                        selectSession(sid);
+                        openRightTab("decisions");
+                      }}
+                    />
+                    <Timeline
+                      key={activeSessionId}
+                      sessionId={activeSessionId}
+                      workspace={activeWorkspace}
+                      isPrimary
+                      isAcp={activeSummary?.backend === "acp"}
+                      onStartBtw={(q) => void startBtw(q)}
+                      onLoadOlder={() => void syncRef.current?.loadOlderPage(activeSessionId)}
+                      onReloadLatest={() => void syncRef.current?.reloadLatestPage(activeSessionId)}
+                    />
+                    <BtwDrawer
+                      sessionId={activeSessionId}
+                      workspace={activeWorkspace}
+                      btw={activeLive.btw}
+                      onAsk={(q) => void startBtw(q)}
+                      onCancel={() => void cancelBtwFor(activeSessionId, false)}
+                      onClear={() => void cancelBtwFor(activeSessionId, true)}
+                    />
+                    <Composer
+                      sessionId={activeSessionId}
+                      workspace={activeWorkspace}
+                      isPrimary
+                      isAcp={activeSummary?.backend === "acp"}
+                      currentMode={activeMode}
+                      live={activeLive}
+                      activeShow={activeShow as Record<string, unknown> | null}
+                      activeUsage={activeUsage as Record<string, unknown> | null}
+                      onStartBtw={(q) => void startBtw(q)}
+                      onJumpToSeq={(sid, seq) => void syncRef.current?.jumpToSeq(sid, seq)}
+                      onRefreshSession={() =>
+                        Promise.all([
+                          queryClient.invalidateQueries({ queryKey: ["sessions"] }),
+                          queryClient.invalidateQueries({
+                            queryKey: ["session-show", activeSessionId],
+                          }),
+                          queryClient.invalidateQueries({
+                            queryKey: ["session-usage", activeSessionId],
+                          }),
+                        ])
+                      }
+                    />
+                  </>
                 }
+                secondary={(() => {
+                  if (!splitSecondary) return null;
+                  if (splitSecondary.kind === "terminal") {
+                    return (
+                      <Suspense fallback={<PanelFallback />}>
+                        <TerminalPanel
+                          workspace={activeWorkspace}
+                          sessionId={activeSessionId}
+                          autoSpawnIfEmpty
+                        />
+                      </Suspense>
+                    );
+                  }
+                  if (splitSecondary.kind === "files") {
+                    return (
+                      <Suspense fallback={<PanelFallback />}>
+                        <FileWorkbenchPanel
+                          key={`split-fs-${activeWorkspace}`}
+                          sessionId={activeSessionId}
+                          workspace={activeWorkspace}
+                        />
+                      </Suspense>
+                    );
+                  }
+                  if (splitSecondary.kind === "port") {
+                    return (
+                      <SplitSecondaryPortPane
+                        url={splitSecondary.url}
+                        title={splitSecondary.title}
+                        onChangeTarget={(nextUrl, nextTitle) =>
+                          setSplitSecondary({
+                            ...splitSecondary,
+                            kind: "port",
+                            url: nextUrl,
+                            title: nextTitle,
+                          })
+                        }
+                      />
+                    );
+                  }
+                  const secSid = splitSecondary.targetId || pickSecondarySessionId();
+                  if (!secSid) {
+                    return (
+                      <div
+                        className="flex flex-1 items-center justify-center p-6 text-xs"
+                        style={{ color: "var(--text-muted)" }}
+                      >
+                        暂无可分屏的会话。
+                      </div>
+                    );
+                  }
+                  return (
+                    <SplitSecondarySessionPane
+                      sessionId={secSid}
+                      fallbackWorkspace={activeWorkspace}
+                      summary={sessionsById.get(secSid)}
+                      onLoadOlder={(sid) => void syncRef.current?.loadOlderPage(sid)}
+                      onReloadLatest={(sid) => void syncRef.current?.reloadLatestPage(sid)}
+                      onStartBtw={(sid, ws, q) => void startBtwFor(sid, ws, q)}
+                      onCancelBtw={(sid, clear) => void cancelBtwFor(sid, clear)}
+                      onJumpToSeq={(sid, seq) => void syncRef.current?.jumpToSeq(sid, seq)}
+                    />
+                  );
+                })()}
               />
               {/* Dockable Bottom PTY Terminal */}
               {terminalDockOpen && (
@@ -1744,15 +3267,16 @@ export const App: React.FC = () => {
               }}
             >
               <div
-                className="flex items-center justify-between border-b px-2 py-1.5 text-xs"
+                className="flex items-center justify-between gap-1 border-b px-2 py-1.5 text-xs"
                 style={{ borderColor: "var(--border-subtle)" }}
               >
-                <div className="flex items-center gap-0.5 overflow-x-auto">
+                <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto">
                   {drawerTabs.map((tab) => {
                     const active = rightDrawerTab === tab.id;
                     return (
                       <button
                         key={tab.id}
+                        ref={active ? activeDrawerTabRef : undefined}
                         type="button"
                         onClick={() => setRightDrawerTab(tab.id)}
                         className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded px-2 py-1 sm:min-h-0"
@@ -1775,21 +3299,125 @@ export const App: React.FC = () => {
                     );
                   })}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setRightDrawerOpen(false)}
-                  className="inline-flex min-h-9 min-w-9 shrink-0 items-center justify-center rounded p-1.5 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:min-w-0 sm:p-1"
-                  title="收起右侧工作台 (Cmd/Ctrl+\)"
-                  aria-label="收起工作台"
-                >
-                  <PanelRightClose size={14} />
-                </button>
+                <div className="flex shrink-0 items-center gap-0.5">
+                  <button
+                    ref={drawerJumperBtnRef}
+                    type="button"
+                    onClick={() => setDrawerJumperOpen((v) => !v)}
+                    className="inline-flex min-h-9 min-w-9 shrink-0 items-center justify-center rounded p-1.5 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:min-w-0 sm:p-1"
+                    style={{
+                      background: drawerJumperOpen ? "var(--accent-soft)" : "transparent",
+                      color: drawerJumperOpen ? "var(--accent)" : "var(--text-secondary)",
+                    }}
+                    title="全部工作台面板 (10 项直达)"
+                    aria-label="展开所有工作台标签"
+                    aria-expanded={drawerJumperOpen}
+                  >
+                    <ChevronDown size={14} />
+                  </button>
+                  {drawerJumperOpen &&
+                    drawerJumperPortalStyle &&
+                    typeof document !== "undefined" &&
+                    createPortal(
+                      <div
+                        ref={drawerJumperPanelRef}
+                        className="praxis-animate-in z-50 rounded-xl border p-1.5 text-xs"
+                        style={{
+                          ...drawerJumperPortalStyle,
+                          background: "var(--bg-surface)",
+                          borderColor: "var(--border-strong)",
+                          boxShadow: "var(--shadow-popover)",
+                        }}
+                      >
+                        <div
+                          className="mb-1 px-1.5 py-0.5 text-[10px] font-medium"
+                          style={{ color: "var(--text-muted)" }}
+                        >
+                          工作台面板直达
+                        </div>
+                        <div className="grid grid-cols-2 gap-1">
+                          {drawerTabs.map((tab) => {
+                            const active = rightDrawerTab === tab.id;
+                            return (
+                              <button
+                                key={tab.id}
+                                type="button"
+                                onClick={() => {
+                                  setRightDrawerTab(tab.id);
+                                  setDrawerJumperOpen(false);
+                                }}
+                                className="flex items-center justify-between gap-1.5 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                                style={{
+                                  background: active ? "var(--accent-soft)" : "transparent",
+                                  color: active ? "var(--accent)" : "var(--text-primary)",
+                                }}
+                              >
+                                <span className="flex min-w-0 items-center gap-1.5 font-medium">
+                                  <span className="shrink-0">{tab.icon}</span>
+                                  <span className="truncate">{tab.label}</span>
+                                </span>
+                                {tab.badge ? (
+                                  <span
+                                    className="tabular shrink-0 rounded-full px-1.5 text-[10px]"
+                                    style={{ background: "var(--warn)", color: "var(--text-inverse)" }}
+                                  >
+                                    {tab.badge}
+                                  </span>
+                                ) : null}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>,
+                      document.body,
+                    )}
+                  <button
+                    type="button"
+                    onClick={() => setRightDrawerOpen(false)}
+                    className="inline-flex min-h-9 min-w-9 shrink-0 items-center justify-center rounded p-1.5 hover:bg-[var(--bg-hover)] sm:min-h-0 sm:min-w-0 sm:p-1"
+                    title="收起右侧工作台 (Cmd/Ctrl+\)"
+                    aria-label="收起工作台"
+                  >
+                    <PanelRightClose size={14} />
+                  </button>
+                </div>
               </div>
 
               <div className="praxis-right-drawer-body overscroll-contain min-h-0 flex-1 overflow-y-auto">
                 <Suspense fallback={<PanelFallback />}>
                   {rightDrawerTab === "decisions" ? (
                     <DecisionPanel />
+                  ) : rightDrawerTab === "memory" ? (
+                    <MemoryPanel
+                      key={`mem-${activeWorkspace}`}
+                      workspace={activeWorkspace}
+                      sessionId={activeSessionId}
+                      digestTriggerSeq={digestTriggerSeq}
+                      onDigestTriggered={() => setDigestTriggerSeq(0)}
+                      onOpenFile={(path) => {
+                        if (activeWorkspace) {
+                          useAppStore.getState().openWorkspaceFile({
+                            workspace: activeWorkspace,
+                            path,
+                            mode: "preview",
+                          });
+                        }
+                      }}
+                    />
+                  ) : rightDrawerTab === "ports" ? (
+                    <PortsPanel sessionId={activeSessionId} workspace={activeWorkspace} />
+                  ) : rightDrawerTab === "scripts" ? (
+                    <WorkspaceScriptsPanel
+                      workspace={activeWorkspace}
+                      sessionId={activeSessionId}
+                      onOpenTerminalTab={(terminalId) => {
+                        selectTerminalTab(terminalId);
+                        if (window.innerWidth < 1024) {
+                          setRightDrawerOpen(false);
+                        }
+                      }}
+                      onSpawnWithProfile={(profile) => handleSpawnWithProfile(profile)}
+                    />
                   ) : !activeSessionId ? (
                     <div className="p-6 text-center text-xs" style={{ color: "var(--text-muted)" }}>
                       请先选择一个会话。
@@ -1815,6 +3443,12 @@ export const App: React.FC = () => {
                     />
                   ) : rightDrawerTab === "jobs" ? (
                     <JobsArtifactsPanel key={activeSessionId} sessionId={activeSessionId} />
+                  ) : rightDrawerTab === "trace" ? (
+                    <TraceDrawerHost
+                      sessionId={activeSessionId}
+                      usage={activeUsage}
+                      onJumpToSeq={(seq) => void syncRef.current?.jumpToSeq(activeSessionId, seq)}
+                    />
                   ) : (
                     <WebHandoffPanel
                       key={activeSessionId}
@@ -1838,6 +3472,234 @@ export const App: React.FC = () => {
           />
         </Suspense>
       )}
+
+      {promptAppsOpen && (
+        <Suspense fallback={null}>
+          <PromptAppsModal
+            open={promptAppsOpen}
+            onClose={() => setPromptAppsOpen(false)}
+            availableSkills={availablePromptSkills}
+            onRun={(promptText, opts) => void handleRunPromptApp(promptText, opts)}
+            onInsert={(promptText) => {
+              const st = useAppStore.getState();
+              if (!st.activeSessionId) {
+                st.pushToast("warn", "请先选择一个会话");
+                return;
+              }
+              st.appendToDraft(st.activeSessionId, promptText);
+              st.setViewMode("chat");
+            }}
+          />
+        </Suspense>
+      )}
+
+      {shortcutsOpen && (
+        <Suspense fallback={null}>
+          <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+        </Suspense>
+      )}
+
+      {arenaOpen && (
+        <Suspense fallback={null}>
+          <ArenaCompareModal
+            open={arenaOpen}
+            workspace={activeWorkspace}
+            onClose={() => setArenaOpen(false)}
+          />
+        </Suspense>
+      )}
+
+      {pinnedAppsOpen && (
+        <PinnedAppsModal open={pinnedAppsOpen} onClose={() => setPinnedAppsOpen(false)} />
+      )}
+
+      {(advisorState.open || advisorMounted) && (
+        <Suspense fallback={null}>
+          <AdvisorCommitteeModal
+            open={advisorState.open}
+            onClose={() => setAdvisorState((prev) => ({ ...prev, open: false }))}
+            sessionId={activeSessionId}
+            workspace={activeWorkspace}
+            initialMode={advisorState.mode}
+            initialPrompt={advisorState.prompt}
+            onInsertToDraft={(text) => {
+              const st = useAppStore.getState();
+              if (!st.activeSessionId) {
+                st.pushToast("warn", "请先选择一个会话");
+                return;
+              }
+              st.appendToDraft(st.activeSessionId, text);
+              st.setViewMode("chat");
+            }}
+            onOpenSessionTab={(sid) => {
+              selectSession(sid);
+              setViewMode("chat");
+            }}
+          />
+        </Suspense>
+      )}
+
+      {handoffOpen && activeSessionId && (
+        <Suspense fallback={null}>
+          <HandoffLaunchModal
+            open={handoffOpen}
+            onClose={() => setHandoffOpen(false)}
+            sessionId={activeSessionId}
+            workspace={activeWorkspace}
+            onLaunched={(newSid) => {
+              selectSession(newSid);
+              setViewMode("chat");
+            }}
+          />
+        </Suspense>
+      )}
+
+      {distillState.open && (
+        <Suspense fallback={null}>
+          <DistillWizardModal
+            open={distillState.open}
+            onClose={() => setDistillState({ open: false })}
+            sessionId={activeSessionId}
+            workspace={activeWorkspace}
+            defaultGoal={
+              distillState.goal ??
+              (typeof (activeShow.goal as { text?: unknown } | undefined)?.text === "string"
+                ? String((activeShow.goal as { text?: unknown }).text)
+                : undefined)
+            }
+          />
+        </Suspense>
+      )}
+
+      {sendImState.open && (
+        <Suspense fallback={null}>
+          <SendToImModal
+            open={sendImState.open}
+            onClose={() => setSendImState((prev) => ({ ...prev, open: false }))}
+            defaultTitle={sendImState.title}
+            defaultText={sendImState.text}
+            workspace={activeWorkspace}
+            sessionId={activeSessionId}
+          />
+        </Suspense>
+      )}
+
+      {portPreview &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={portPreview.label || "端口预览"}
+            className="fixed inset-0 z-[105] flex items-center justify-center bg-black/75 p-3 backdrop-blur-xs sm:p-5"
+            onClick={() => setPortPreview(null)}
+          >
+            <div
+              className="flex h-[90dvh] w-full max-w-6xl flex-col overflow-hidden rounded-xl border shadow-2xl"
+              style={{
+                background: "var(--bg-surface)",
+                borderColor: "var(--border-strong)",
+                color: "var(--text-primary)",
+              }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div
+                className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-3 py-2 text-xs"
+                style={{ borderColor: "var(--border-subtle)" }}
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <Globe size={14} style={{ color: "var(--accent)" }} />
+                  <span className="truncate font-semibold">
+                    {portPreview.label || "端口预览"}
+                  </span>
+                  <span
+                    className="mono hidden truncate rounded px-1.5 py-0.5 text-[10px] sm:inline"
+                    style={{ background: "var(--bg-elevated)", color: "var(--text-muted)" }}
+                  >
+                    {portPreview.url}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1">
+                  <ResponsiveViewportBar
+                    value={portPreviewViewport}
+                    onChange={setPortPreviewViewport}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      useAppStore.getState().pinApp({
+                        title: portPreview.label || portPreview.url,
+                        kind: "port",
+                        url: portPreview.url,
+                      });
+                      useAppStore.getState().pushToast("ok", "已固定到微应用");
+                    }}
+                    className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+                    style={{ borderColor: "var(--border-default)" }}
+                    title="固定为微应用"
+                  >
+                    <Pin size={12} />
+                    <span>固定为微应用</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPortPreviewNonce((n) => n + 1)}
+                    className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+                    style={{ borderColor: "var(--border-default)" }}
+                    title="重新加载"
+                  >
+                    <RefreshCw size={12} />
+                    <span>刷新</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => window.open(portPreview.url, "_blank", "noopener,noreferrer")}
+                    className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+                    style={{ borderColor: "var(--border-default)" }}
+                  >
+                    <ExternalLink size={12} />
+                    <span>新窗口打开</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPortPreview(null)}
+                    className="rounded border p-1 hover:bg-[var(--bg-hover)]"
+                    style={{ borderColor: "var(--border-default)" }}
+                    title="关闭 (Esc)"
+                    aria-label="关闭端口预览"
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+              </div>
+              <div
+                className={`min-h-0 flex-1 overflow-auto ${portPreviewViewport !== "desktop" ? "p-3" : ""}`}
+                style={{
+                  background: portPreviewViewport === "desktop" ? "#ffffff" : "var(--bg-shell)",
+                }}
+              >
+                <div
+                  className="h-full overflow-hidden rounded bg-white transition-[width]"
+                  style={{
+                    ...viewportContainerStyle(portPreviewViewport),
+                    boxShadow:
+                      portPreviewViewport !== "desktop"
+                        ? "0 8px 28px rgba(0,0,0,0.28)"
+                        : undefined,
+                  }}
+                >
+                  <iframe
+                    key={`${portPreview.url}-${portPreviewNonce}`}
+                    src={portPreview.url}
+                    title={portPreview.label || "Port Preview"}
+                    className="h-full w-full border-0"
+                  />
+                </div>
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
 
       {/* Sonner stacked toast notifications */}
       <Toaster

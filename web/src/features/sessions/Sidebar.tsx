@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useShallow } from "zustand/react/shallow";
 import {
   Archive,
   ArchiveRestore,
@@ -39,6 +40,30 @@ function formatCost(cost: number | null | undefined): string {
   return cost < 0.01 ? `$${cost.toFixed(4)}` : `$${cost.toFixed(2)}`;
 }
 
+function parseLiveMeta(encoded: string | undefined): {
+  busy: boolean;
+  blocked: { reason: string; category: string | null } | null | undefined;
+} {
+  if (!encoded) return { busy: false, blocked: undefined };
+  const sep1 = encoded.indexOf("|");
+  const sep2 = sep1 >= 0 ? encoded.indexOf("|", sep1 + 1) : -1;
+  if (sep1 < 0 || sep2 < 0) return { busy: false, blocked: undefined };
+  const busy = encoded.slice(0, sep1) === "1";
+  const blkPart = encoded.slice(sep2 + 1);
+  if (blkPart === "n") return { busy, blocked: null };
+  if (blkPart.startsWith("b:")) {
+    const rest = blkPart.slice(2);
+    const nul = rest.indexOf("\0");
+    if (nul >= 0) {
+      const category = rest.slice(0, nul) || null;
+      const reason = rest.slice(nul + 1);
+      return { busy, blocked: { reason, category } };
+    }
+    return { busy, blocked: { reason: rest, category: null } };
+  }
+  return { busy, blocked: undefined };
+}
+
 export const Sidebar: React.FC = () => {
   const queryClient = useQueryClient();
   const activeSessionId = useAppStore((s) => s.activeSessionId);
@@ -48,7 +73,22 @@ export const Sidebar: React.FC = () => {
   const defaultWorkspace = useAppStore((s) => s.defaultWorkspace);
   const remoteHost = useAppStore((s) => s.remoteHost);
   const decisions = useAppStore((s) => s.decisions);
-  const liveSessions = useAppStore((s) => s.sessions);
+  // Subscribe only to primitive busy|model|blocked strings so 60Hz streaming deltas never re-render Sidebar.
+  const liveMetaEncoded = useAppStore(
+    useShallow((s) => {
+      const out: Record<string, string> = {};
+      for (const [sid, ls] of Object.entries(s.sessions)) {
+        const blk =
+          ls.blocked === undefined
+            ? "u"
+            : ls.blocked === null
+              ? "n"
+              : `b:${ls.blocked.category ?? ""}\0${ls.blocked.reason}`;
+        out[sid] = `${ls.busy ? 1 : 0}|${ls.model ?? ""}|${blk}`;
+      }
+      return out;
+    }),
+  );
   const selectSession = useAppStore((s) => s.selectSession);
   const openTerminalTab = useAppStore((s) => s.openTerminalTab);
   const setSelectedWorkspace = useAppStore((s) => s.setSelectedWorkspace);
@@ -193,11 +233,11 @@ export const Sidebar: React.FC = () => {
     const archivedBase = baseFiltered.filter((s) => Boolean(s.archived_at));
 
     const isActiveSession = (s: SessionSummary): boolean => {
-      const live = liveSessions[s.session_id];
-      const blocked = live?.blocked !== undefined ? live.blocked : (s.blocked ?? null);
+      const live = parseLiveMeta(liveMetaEncoded[s.session_id]);
+      const blocked = live.blocked !== undefined ? live.blocked : (s.blocked ?? null);
       return (
         s.state !== "idle" ||
-        Boolean(live?.busy) ||
+        live.busy ||
         s.waiting ||
         (waitingBySession.get(s.session_id) ?? 0) > 0 ||
         s.pending > 0 ||
@@ -307,7 +347,7 @@ export const Sidebar: React.FC = () => {
     selectedWorkspace,
     filter,
     sidebarFilter,
-    liveSessions,
+    liveMetaEncoded,
     waitingBySession,
     pinnedSet,
     pinnedSessions,
@@ -508,10 +548,9 @@ export const Sidebar: React.FC = () => {
     const isArchived = Boolean(s.archived_at);
     const isAcp = s.backend === "acp";
     const isWaiting = s.waiting || (waitingBySession.get(s.session_id) ?? 0) > 0;
-    const live = liveSessions[s.session_id];
-    const liveBlocked = live?.blocked;
-    const blocked = liveBlocked !== undefined ? liveBlocked : (s.blocked ?? null);
-    const isRunning = s.state !== "idle" || Boolean(live?.busy);
+    const live = parseLiveMeta(liveMetaEncoded[s.session_id]);
+    const blocked = live.blocked !== undefined ? live.blocked : (s.blocked ?? null);
+    const isRunning = s.state !== "idle" || live.busy;
     const cost = formatCost(s.own_cost_usd);
 
     return (

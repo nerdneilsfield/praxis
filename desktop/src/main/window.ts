@@ -133,7 +133,8 @@ export function isPreviewRoute(urlObj: URL, profileOrigin: string): boolean {
   if (urlObj.origin !== profileOrigin) return false;
   return (
     urlObj.pathname === "/api/files/raw" ||
-    urlObj.pathname.startsWith("/api/artifacts/download")
+    urlObj.pathname.startsWith("/api/artifacts/download") ||
+    urlObj.pathname.startsWith("/api/ports/")
   );
 }
 
@@ -145,7 +146,14 @@ export function isOpaqueOrUntrustedOpener(details: HandlerDetails): boolean {
   // `rel="noreferrer"` from main frame sets policy === "no-referrer".
   // Sandboxed `srcDoc` iframes have opaque `null` origin and emit empty referrer URL
   // without an explicit no-referrer policy.
+  // Note: `HandlerDetails` has no frame reference, so we strictly require an explicit
+  // `"no-referrer"` policy whenever referrer URL is empty.
   return details.referrer?.policy !== "no-referrer";
+}
+
+function isTruthyQueryFlag(raw: string | null): boolean {
+  const normalized = raw?.trim().toLowerCase();
+  return normalized === "1" || normalized === "true";
 }
 
 function encodeProfileMeta(profile: ConnectionProfile): string {
@@ -524,21 +532,27 @@ export class DesktopWindowManager {
       }
 
       if (isPreviewRoute(targetUrl, profileOrigin)) {
-        if (
+        const isArtifactDownload =
           targetUrl.pathname.startsWith("/api/artifacts/download") &&
-          targetUrl.searchParams.get("inline") !== "1"
-        ) {
+          !isTruthyQueryFlag(targetUrl.searchParams.get("inline"));
+        const isRawFileDownload =
+          targetUrl.pathname === "/api/files/raw" &&
+          isTruthyQueryFlag(targetUrl.searchParams.get("download"));
+        if (isArtifactDownload || isRawFileDownload) {
           win.webContents.downloadURL(details.url);
           return { action: "deny" };
         }
 
+        const isPortPreview = targetUrl.pathname.startsWith("/api/ports/");
         return {
           action: "allow",
           overrideBrowserWindowOptions: {
             parent: win,
-            width: 980,
-            height: 740,
-            title: "Praxis Desktop · 文件预览",
+            width: isPortPreview ? 1160 : 980,
+            height: isPortPreview ? 780 : 740,
+            title: isPortPreview
+              ? "Praxis Desktop · 端口预览"
+              : "Praxis Desktop · 文件预览",
             icon: iconPath(),
             webPreferences: {
               partition,

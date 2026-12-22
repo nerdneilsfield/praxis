@@ -9,7 +9,7 @@ use crate::{
     cancel::Cancellation,
     config::{
         Bridge, CatalogUse, Config, Daemon as Settings, Decision, OnTimeout, Options, Permissions,
-        ProjectTrust, Remote,
+        ProjectTrust, Remote, SandboxMode,
     },
     history::{self, Event},
     images::ImageRef,
@@ -479,6 +479,7 @@ pub(crate) struct Service {
     btw_cancels: BtwCancels,
     acp_sessions: Arc<Mutex<HashMap<String, Arc<crate::acp_client::AcpSessionHandle>>>>,
     pub pty: Arc<crate::pty::PtyManager>,
+    pub ports: Arc<crate::ports::PortManager>,
     started: Instant,
     started_at: i64,
     /// Shut down to wake the accept loop; this works even when the socket
@@ -1093,6 +1094,7 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
         btw_cancels: Arc::new(Mutex::new(HashMap::new())),
         acp_sessions: Arc::new(Mutex::new(HashMap::new())),
         pty: Arc::new(crate::pty::PtyManager::new()),
+        ports: Arc::new(crate::ports::PortManager::new()),
         started: Instant::now(),
         started_at: crate::schedule::now_millis(),
         listener: Arc::clone(&listener),
@@ -1183,6 +1185,7 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
     let _ = scheduler.join();
     shutdown_jobs(&svc);
     svc.pty.shutdown_all();
+    svc.ports.shutdown_all();
     shutdown_sessions(&svc);
     if let Some(bridges) = bridges {
         let _ = bridges.join();
@@ -1433,6 +1436,23 @@ fn enrich_acp_launch_spec(
     }
 }
 
+fn effective_acp_mode_for_permissions(
+    svc: &Service,
+    session: &mut Session,
+    perms: &Permissions,
+) -> Mode {
+    let mode = history::session_mode(&svc.state, session.id()).unwrap_or(Mode::Build);
+    if perms.sandbox != SandboxMode::ReadOnly && mode == Mode::Plan {
+        let _ = session.record_event_in(
+            "control",
+            "mode_changed",
+            &json!({"mode": Mode::Build.as_str()}),
+        );
+        return Mode::Build;
+    }
+    mode
+}
+
 fn sync_acp_handle_permissions(
     _svc: &Service,
     handle: &crate::acp_client::AcpSessionHandle,
@@ -1653,6 +1673,20 @@ fn ensure_acp_handle(
         acp_runtime().block_on(handle.close());
         return Err(err);
     }
+    let kind = crate::acp_client::AcpAgentKind::detect(handle.agent_name(), Some(profile));
+    let mode = history::session_mode(&svc.state, session_id).unwrap_or(Mode::Build);
+    let perms = history::session_permissions(&svc.state, session_id)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| config.sandbox.permissions());
+    if let Err(err) = sync_acp_handle_permissions(svc, &handle, session_id, kind, &perms, mode) {
+        tracing::warn!(
+            profile = %profile,
+            session_id = %session_id,
+            error = %err,
+            "failed to restore permissions on reconnected ACP agent"
+        );
+    }
     {
         let mut guard = svc.acp_sessions.lock().unwrap_or_else(|e| e.into_inner());
         if svc.stopping.load(Ordering::Acquire) {
@@ -1807,7 +1841,7 @@ fn run_acp_control(
             let report = session
                 .run_control(config, perms.clone().into())
                 .map_err(OpError::classify)?;
-            let mode = history::session_mode(&svc.state, session.id()).unwrap_or(Mode::Build);
+            let mode = effective_acp_mode_for_permissions(svc, session, &perms);
             if let Some(val) =
                 sync_acp_handle_permissions(svc, &handle, session.id(), kind, &perms, mode)
                     .map_err(|e| OpError::new(crate::rpc::types::RpcErrorCode::Failed, e))?
@@ -1894,8 +1928,9 @@ fn run_acp_control(
                         })?;
                 let perms = Permissions::parse(preset).map_err(OpError::classify)?;
                 let report = session
-                    .run_control(config, perms.into())
+                    .run_control(config, perms.clone().into())
                     .map_err(OpError::classify)?;
+                effective_acp_mode_for_permissions(svc, session, &perms);
                 if let Some((cfg_id, val)) = kind.map_praxis_preset(preset, &options) {
                     let _ = acp_runtime()
                         .block_on(handle.set_config_option(cfg_id, val))
@@ -4943,7 +4978,7 @@ fn flush_pending_acp_controls(
                     gpu,
                     writable_roots,
                 };
-                let mode = history::session_mode(&svc.state, &slot.id).unwrap_or(Mode::Build);
+                let mode = effective_acp_mode_for_permissions(svc, session, &perms);
                 if let Err(err) =
                     sync_acp_handle_permissions(svc, &handle, &slot.id, kind, &perms, mode)
                 {
@@ -7984,11 +8019,72 @@ fn schedule_error_is_permanent(err: &impl std::fmt::Display) -> bool {
         )
 }
 
+fn cleanup_stale_uploads() {
+    let root = std::env::temp_dir().join("praxis-uploads");
+    let Ok(sessions) = fs::read_dir(&root) else {
+        return;
+    };
+    let Some(cutoff) = SystemTime::now().checked_sub(Duration::from_secs(24 * 3600)) else {
+        return;
+    };
+    for session_entry in sessions.flatten() {
+        if !session_entry.file_type().ok().is_some_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        let session_dir = session_entry.path();
+        if let Ok(uploads) = fs::read_dir(&session_dir) {
+            for upload_entry in uploads.flatten() {
+                if !upload_entry.file_type().ok().is_some_and(|ft| ft.is_dir()) {
+                    continue;
+                }
+                let upload_dir = upload_entry.path();
+                if is_upload_dir_older_than(&upload_dir, cutoff) {
+                    let _ = fs::remove_dir_all(&upload_dir);
+                }
+            }
+        }
+        if fs::read_dir(&session_dir)
+            .ok()
+            .is_some_and(|mut it| it.next().is_none())
+        {
+            let _ = fs::remove_dir(&session_dir);
+        }
+    }
+}
+
+fn is_upload_dir_older_than(dir: &Path, cutoff: SystemTime) -> bool {
+    let Ok(meta) = fs::metadata(dir) else {
+        return false;
+    };
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    if modified >= cutoff {
+        return false;
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Ok(em) = entry.metadata()
+                && let Ok(mt) = em.modified()
+                && mt >= cutoff
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn start_scheduler(svc: Service) -> thread::JoinHandle<()> {
     thread::spawn(move || {
+        let mut last_upload_cleanup: Option<Instant> = None;
         loop {
             if svc.stopping.load(Ordering::Acquire) {
                 break;
+            }
+            if last_upload_cleanup.is_none_or(|t| t.elapsed() >= Duration::from_secs(3600)) {
+                last_upload_cleanup = Some(Instant::now());
+                cleanup_stale_uploads();
             }
             {
                 let (lock, _) = &*svc.scheduler_wake;
@@ -10529,6 +10625,7 @@ mod tests {
             btw_cancels: Arc::new(Mutex::new(HashMap::new())),
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
             pty: Arc::new(crate::pty::PtyManager::new()),
+            ports: Arc::new(crate::ports::PortManager::new()),
             started: Instant::now(),
             started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
@@ -10640,6 +10737,7 @@ mod tests {
             btw_cancels: Arc::new(Mutex::new(HashMap::new())),
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
             pty: Arc::new(crate::pty::PtyManager::new()),
+            ports: Arc::new(crate::ports::PortManager::new()),
             started: Instant::now(),
             started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
@@ -10672,6 +10770,7 @@ mod tests {
             btw_cancels: Arc::new(Mutex::new(HashMap::new())),
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
             pty: Arc::new(crate::pty::PtyManager::new()),
+            ports: Arc::new(crate::ports::PortManager::new()),
             started: Instant::now(),
             started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
@@ -10749,6 +10848,7 @@ mod tests {
             btw_cancels: Arc::new(Mutex::new(HashMap::new())),
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
             pty: Arc::new(crate::pty::PtyManager::new()),
+            ports: Arc::new(crate::ports::PortManager::new()),
             started: Instant::now(),
             started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
@@ -10945,6 +11045,7 @@ mod tests {
             btw_cancels: Arc::new(Mutex::new(HashMap::new())),
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
             pty: Arc::new(crate::pty::PtyManager::new()),
+            ports: Arc::new(crate::ports::PortManager::new()),
             started: Instant::now(),
             started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
@@ -11290,6 +11391,7 @@ mod tests {
             btw_cancels: Arc::new(Mutex::new(HashMap::new())),
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
             pty: Arc::new(crate::pty::PtyManager::new()),
+            ports: Arc::new(crate::ports::PortManager::new()),
             started: Instant::now(),
             started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
@@ -11428,6 +11530,7 @@ mod tests {
             btw_cancels: Arc::new(Mutex::new(HashMap::new())),
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
             pty: Arc::new(crate::pty::PtyManager::new()),
+            ports: Arc::new(crate::ports::PortManager::new()),
             started: Instant::now(),
             started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
@@ -11519,6 +11622,7 @@ mod tests {
             btw_cancels: Arc::new(Mutex::new(HashMap::new())),
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
             pty: Arc::new(crate::pty::PtyManager::new()),
+            ports: Arc::new(crate::ports::PortManager::new()),
             started: Instant::now(),
             started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
@@ -11583,6 +11687,7 @@ mod tests {
             btw_cancels: Arc::new(Mutex::new(HashMap::new())),
             acp_sessions: Arc::new(Mutex::new(HashMap::new())),
             pty: Arc::new(crate::pty::PtyManager::new()),
+            ports: Arc::new(crate::ports::PortManager::new()),
             started: Instant::now(),
             started_at: 0,
             listener: Arc::new(UnixListener::bind(state.join("test-helper.sock")).unwrap()),

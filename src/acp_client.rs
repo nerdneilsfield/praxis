@@ -154,6 +154,86 @@ pub enum AcpAgentKind {
     Generic,
 }
 
+fn has_exact_word_or_basename(text: &str, target: &str) -> bool {
+    text.split([
+        '/', '\\', ' ', '\t', '\r', '\n', ':', '(', ')', ',', ';', '-', '_',
+    ])
+    .any(|token| {
+        let clean = token.trim().trim_end_matches(".exe");
+        clean == target
+    })
+}
+
+fn is_thought_level_choice(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "off" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+    )
+}
+
+fn normalize_config_option(opt: &mut AcpConfigOption) {
+    let cat_low = opt.category.as_deref().map(str::to_ascii_lowercase);
+    let is_unset_or_other = matches!(
+        cat_low.as_deref(),
+        None | Some(
+            "other"
+                | "thoughtlevel"
+                | "thought_level"
+                | "thinking"
+                | "reasoning"
+                | "reasoning_effort"
+                | "variant"
+        )
+    );
+    if is_unset_or_other
+        && (opt.id.eq_ignore_ascii_case("thought_level")
+            || opt.id.eq_ignore_ascii_case("thoughtlevel")
+            || opt.id.eq_ignore_ascii_case("thinking")
+            || opt.id.eq_ignore_ascii_case("thinking_level")
+            || opt.id.eq_ignore_ascii_case("thinkinglevel")
+            || opt.id.eq_ignore_ascii_case("effort")
+            || opt.id.eq_ignore_ascii_case("reasoning")
+            || opt.id.eq_ignore_ascii_case("reasoning_effort")
+            || cat_low.as_deref() == Some("thoughtlevel")
+            || (opt.id.eq_ignore_ascii_case("variant")
+                && (cat_low.as_deref().is_some_and(|c| c != "other")
+                    || opt
+                        .options
+                        .iter()
+                        .any(|c| is_thought_level_choice(&c.value)))))
+    {
+        opt.category = Some("thought_level".to_owned());
+        return;
+    }
+
+    if matches!(cat_low.as_deref(), None | Some("other" | "model"))
+        && (opt.id.eq_ignore_ascii_case("model") || opt.id.eq_ignore_ascii_case("models"))
+    {
+        opt.category = Some("model".to_owned());
+        return;
+    }
+
+    if matches!(cat_low.as_deref(), None | Some("other")) {
+        if opt.id.eq_ignore_ascii_case("mode")
+            || (opt.id.eq_ignore_ascii_case("agent")
+                && opt.options.iter().any(|c| {
+                    matches!(
+                        c.value.to_ascii_lowercase().as_str(),
+                        "build" | "plan" | "general"
+                    )
+                }))
+        {
+            opt.category = Some("mode".to_owned());
+        } else if opt.id.eq_ignore_ascii_case("permissions")
+            || opt.id.eq_ignore_ascii_case("approval_mode")
+            || opt.id.eq_ignore_ascii_case("allow_all")
+            || opt.id.eq_ignore_ascii_case("autonomy")
+        {
+            opt.category = Some("permissions".to_owned());
+        }
+    }
+}
+
 impl AcpAgentKind {
     pub fn detect(agent_name: Option<&str>, profile: Option<&str>) -> Self {
         let mut hay = String::new();
@@ -177,7 +257,7 @@ impl AcpAgentKind {
             Self::CommandCode
         } else if p_low == "agy" || hay.contains("antigravity") {
             Self::Agy
-        } else if hay.contains("opencode") {
+        } else if hay.contains("opencode") || hay.contains("open-code") {
             Self::OpenCode
         } else if hay.contains("kimi") {
             Self::Kimi
@@ -203,7 +283,11 @@ impl AcpAgentKind {
             Self::Auggie
         } else if p_low == "amp" || p_low == "amp-acp" || hay.contains("ampcode") {
             Self::Amp
-        } else if p_low == "pi" || hay.contains("pi-acp") {
+        } else if hay.contains("pi-acp")
+            || hay.contains("@openma/pi-acp")
+            || hay.contains("pi-coding-agent")
+            || has_exact_word_or_basename(&hay, "pi")
+        {
             Self::Pi
         } else if hay.contains("praxis") {
             Self::Praxis
@@ -289,6 +373,9 @@ impl AcpAgentKind {
         options: &mut Vec<AcpConfigOption>,
         perms: &crate::config::Permissions,
     ) {
+        for opt in options.iter_mut() {
+            normalize_config_option(opt);
+        }
         if self == Self::Agy {
             if let Some(mode_opt) = options.iter_mut().find(|opt| {
                 opt.category.as_deref() == Some("mode") || opt.id.eq_ignore_ascii_case("mode")
@@ -730,6 +817,10 @@ impl AcpAgentKind {
                 (Self::FactoryDroid, "auto") => &["auto-high", "high", "auto-medium", "medium"],
                 (Self::FactoryDroid, "default") => &["default", "normal", "low", "off"],
                 (Self::FactoryDroid, "read-only") => &["read-only", "off"],
+                (Self::Pi, "full-access") => &["full-access", "yolo", "allow", "bypass", "on"],
+                (Self::Pi, "auto") => &["auto", "auto-edit", "auto_edit"],
+                (Self::Pi, "default") => &["default", "ask", "normal", "off"],
+                (Self::Pi, "read-only") => &["read-only", "plan", "deny", "off"],
                 (_, "full-access") => &[
                     "full-access",
                     "on",
@@ -806,7 +897,21 @@ impl AcpAgentKind {
             (Self::Cursor, "default" | "auto" | "full-access") => &["agent"],
 
             (Self::OpenCode | Self::Kilo, "read-only") => &["plan"],
-            (Self::OpenCode | Self::Kilo, "default" | "auto" | "full-access") => &["build"],
+            (Self::OpenCode | Self::Kilo, "default" | "auto" | "full-access") => {
+                &["build", "general"]
+            }
+
+            (Self::Pi, "read-only") => &["read-only", "plan", "ask"],
+            (Self::Pi, "default") => &["default", "normal", "ask", "build", "code"],
+            (Self::Pi, "auto") => &["auto", "auto-edit", "auto_edit", "build", "code"],
+            (Self::Pi, "full-access") => &[
+                "full-access",
+                "yolo",
+                "bypass",
+                "bypassPermissions",
+                "build",
+                "code",
+            ],
 
             (Self::Kimi, "read-only") => &["plan", "read-only"],
             (Self::Kimi, "default") => &["default", "manual"],
@@ -871,7 +976,11 @@ impl AcpAgentKind {
             return None;
         }
         match self {
-            Self::OpenCode | Self::Kilo | Self::Cursor if is_mode_opt => None,
+            Self::OpenCode | Self::Kilo | Self::Cursor if is_mode_opt => match low.as_str() {
+                "plan" | "ask" | "read-only" => Some("read-only"),
+                "build" | "general" | "agent" | "code" => Some("default"),
+                _ => None,
+            },
             Self::Copilot if is_perm_opt => match low.as_str() {
                 "on" => Some("full-access"),
                 "auto" => Some("auto"),
@@ -899,18 +1008,28 @@ impl AcpAgentKind {
                 "chat" => Some("read-only"),
                 _ => None,
             },
+            Self::Pi => match low.as_str() {
+                "full-access" | "yolo" | "bypass" | "bypasspermissions" | "allow" | "on" => {
+                    Some("full-access")
+                }
+                "auto" | "auto-edit" | "auto_edit" => Some("auto"),
+                "read-only" | "plan" | "deny" => Some("read-only"),
+                "default" | "normal" | "ask" | "off" => Some("default"),
+                _ => None,
+            },
             _ => match low.as_str() {
                 "agent-full-access"
                 | "bypass"
                 | "bypasspermissions"
                 | "yolo"
                 | "full-access"
+                | "allow"
                 | "skip-permissions-unsafe"
                 | "trust-all"
                 | "on" => Some("full-access"),
                 "agent" | "auto" | "dont-ask" | "dontask" | "auto_edit" | "auto-edit"
                 | "auto-high" | "auto-medium" => Some("auto"),
-                "read-only" | "plan" => Some("read-only"),
+                "read-only" | "plan" | "deny" => Some("read-only"),
                 "workspace-write" | "default" | "accept-edits" | "acceptedits" | "auto-accept"
                 | "normal" | "off" => Some("default"),
                 _ => None,
@@ -953,6 +1072,13 @@ impl AcpAgentKind {
             ) {
                 return true;
             }
+            if self == Self::Pi
+                && matches!(cur.as_str(), "auto" | "auto-edit" | "auto_edit")
+                && effective_perms.sandbox == crate::config::SandboxMode::WorkspaceWrite
+                && effective_perms.approval == crate::config::Approval::Never
+            {
+                return true;
+            }
         }
         if let Some(mode_opt) = options.iter().find(|opt| {
             opt.category.as_deref() == Some("mode") || opt.id.eq_ignore_ascii_case("mode")
@@ -961,12 +1087,20 @@ impl AcpAgentKind {
             if self == Self::Goose && cur == "auto" {
                 return true;
             }
+            if self == Self::Pi
+                && matches!(cur.as_str(), "auto" | "auto-edit" | "auto_edit")
+                && effective_perms.sandbox == crate::config::SandboxMode::WorkspaceWrite
+                && effective_perms.approval == crate::config::Approval::Never
+            {
+                return true;
+            }
             return matches!(
                 cur.as_str(),
                 "agent-full-access"
                     | "bypass"
                     | "bypasspermissions"
                     | "yolo"
+                    | "full-access"
                     | "dont-ask"
                     | "dontask"
                     | "skip-permissions-unsafe"
@@ -1393,43 +1527,120 @@ pub fn extract_acp_subagent(
         });
     }
 
-    // 3. Claude / Command Code `Agent` / `Task` subagent calls
+    // 3. Claude / Command Code / OpenCode / Pi `Agent` / `Task` / `Subagent` calls
     let has_subagent_type = raw_input
         .and_then(|v| non_empty_str(v, &["subagent_type", "subagentType"]))
         .is_some();
-    if has_subagent_type
-        || (matches!(norm_tool, "agent" | "task")
-            && raw_input
-                .and_then(|v| non_empty_str(v, &["prompt"]))
-                .is_some())
-    {
-        let desc = raw_input.and_then(|v| non_empty_str(v, &["description"]));
-        let sub_type = raw_input.and_then(|v| non_empty_str(v, &["subagent_type", "subagentType"]));
-        let label = match (desc, sub_type) {
+    let is_delegation_tool = matches!(
+        norm_tool,
+        "agent" | "task" | "subagent" | "delegate" | "spawn_subagent"
+    ) || norm_tool.starts_with("task:")
+        || norm_tool.starts_with("subagent:");
+    let has_delegation_payload = raw_input.is_some_and(|v| {
+        non_empty_str(
+            v,
+            &[
+                "prompt",
+                "task",
+                "instruction",
+                "description",
+                "agent",
+                "subagent",
+            ],
+        )
+        .is_some()
+            || v.get("tasks")
+                .and_then(|t| t.as_array())
+                .is_some_and(|a| !a.is_empty())
+            || v.get("chain")
+                .and_then(|t| t.as_array())
+                .is_some_and(|a| !a.is_empty())
+    });
+    if has_subagent_type || (is_delegation_tool && has_delegation_payload) {
+        let desc = raw_input.and_then(|v| non_empty_str(v, &["description", "title"]));
+        let sub_type = raw_input.and_then(|v| {
+            non_empty_str(
+                v,
+                &["subagent_type", "subagentType", "subagent", "agent", "role"],
+            )
+        });
+        let first_list_item = raw_input.and_then(|v| {
+            v.get("tasks")
+                .or_else(|| v.get("chain"))
+                .and_then(|arr| arr.as_array())
+                .and_then(|arr| arr.first())
+        });
+        let effective_sub_type = sub_type.or_else(|| {
+            first_list_item.and_then(|item| non_empty_str(item, &["agent", "subagent", "role"]))
+        });
+        let label = match (desc, effective_sub_type) {
             (Some(d), Some(t)) => format!("{d} ({t})"),
             (Some(d), None) => d.to_owned(),
             (None, Some(t)) => format!("Subagent ({t})"),
             (None, None) => "Subagent".to_owned(),
         };
         let prompt = raw_input
-            .and_then(|v| non_empty_str(v, &["prompt"]))
+            .and_then(|v| non_empty_str(v, &["prompt", "task", "instruction", "message"]))
+            .or_else(|| {
+                first_list_item
+                    .and_then(|item| non_empty_str(item, &["prompt", "task", "instruction"]))
+            })
             .map(str::to_owned);
         let model = raw_input
             .and_then(|v| non_empty_str(v, &["model"]))
             .map(str::to_owned);
+        let reasoning_effort = raw_input
+            .and_then(|v| {
+                non_empty_str(
+                    v,
+                    &["reasoningEffort", "reasoning_effort", "thinking", "variant"],
+                )
+            })
+            .map(str::to_owned);
+        let mut agents = Vec::new();
+        let mut push_child_id = |id: &str| {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && !agents.iter().any(|c: &AcpSubagentChild| c.id == trimmed) {
+                agents.push(AcpSubagentChild {
+                    id: trimmed.to_owned(),
+                    status: None,
+                    message: None,
+                });
+            }
+        };
+        if let Some(sid) =
+            raw_input.and_then(|v| non_empty_str(v, &["session_id", "sessionId", "task_id"]))
+        {
+            push_child_id(sid);
+        }
+        if let Some(sid) =
+            raw_output.and_then(|v| non_empty_str(v, &["session_id", "sessionId", "task_id", "id"]))
+        {
+            push_child_id(sid);
+        }
+        let action = if raw_input
+            .and_then(|v| non_empty_str(v, &["session_id", "sessionId"]))
+            .is_some()
+        {
+            "resume"
+        } else {
+            "spawn"
+        };
         let provider = match agent_kind {
             AcpAgentKind::Claude => "claude",
             AcpAgentKind::CommandCode => "command-code",
+            AcpAgentKind::OpenCode => "opencode",
+            AcpAgentKind::Pi => "pi",
             _ => "acp",
         };
         return Some(AcpSubagentInfo {
             provider: provider.to_owned(),
-            action: "spawn".to_owned(),
+            action: action.to_owned(),
             label,
             prompt,
             model,
-            reasoning_effort: None,
-            agents: Vec::new(),
+            reasoning_effort,
+            agents,
         });
     }
 
@@ -2574,14 +2785,16 @@ fn convert_config_options(options: Option<Vec<SessionConfigOption>>) -> Vec<AcpC
                 }
                 _ => {}
             }
-            out.push(AcpConfigOption {
+            let mut config_opt = AcpConfigOption {
                 id: (*opt.id.0).to_owned(),
                 name: opt.name,
                 description: opt.description,
                 category,
                 current_value: (*select.current_value.0).to_owned(),
                 options: choices,
-            });
+            };
+            normalize_config_option(&mut config_opt);
+            out.push(config_opt);
         }
     }
     out
@@ -3424,5 +3637,234 @@ mod tests {
         assert!(
             extract_acp_subagent(AcpAgentKind::Codex, "Run command", None, None, None).is_none()
         );
+    }
+
+    #[test]
+    fn pi_and_opencode_detection_normalization_presets_and_subagents() {
+        let mk_opt =
+            |id: &str, category: Option<&str>, current: &str, values: &[&str]| AcpConfigOption {
+                id: id.into(),
+                name: id.into(),
+                description: None,
+                category: category.map(str::to_owned),
+                current_value: current.into(),
+                options: values
+                    .iter()
+                    .map(|v| AcpConfigChoice {
+                        value: (*v).into(),
+                        name: (*v).into(),
+                        description: None,
+                    })
+                    .collect(),
+            };
+
+        // Detection: Pi matches pi-acp / @openma/pi-acp / pi-coding-agent / exact "pi" basename,
+        // and never false-matches "copilot" or "api".
+        assert_eq!(
+            AcpAgentKind::detect(Some("pi-acp"), Some("npx")),
+            AcpAgentKind::Pi
+        );
+        assert_eq!(
+            AcpAgentKind::detect(Some("@openma/pi-acp"), None),
+            AcpAgentKind::Pi
+        );
+        assert_eq!(
+            AcpAgentKind::detect(Some("pi-coding-agent"), Some("custom")),
+            AcpAgentKind::Pi
+        );
+        assert_eq!(
+            AcpAgentKind::detect(None, Some("/opt/homebrew/bin/pi")),
+            AcpAgentKind::Pi
+        );
+        assert_eq!(
+            AcpAgentKind::detect(Some("Pi"), Some("pi")),
+            AcpAgentKind::Pi
+        );
+        assert_eq!(
+            AcpAgentKind::detect(Some("pi-agent"), None),
+            AcpAgentKind::Pi
+        );
+        assert_eq!(AcpAgentKind::detect(None, Some("pi_acp")), AcpAgentKind::Pi);
+        assert_eq!(
+            AcpAgentKind::detect(Some("Copilot"), Some("copilot")),
+            AcpAgentKind::Copilot
+        );
+        assert_eq!(
+            AcpAgentKind::detect(Some("OpenAPI Agent"), Some("api")),
+            AcpAgentKind::Generic
+        );
+        assert_eq!(
+            AcpAgentKind::detect(Some("Rapid Agent"), Some("my-api")),
+            AcpAgentKind::Generic
+        );
+
+        // OpenCode detection, normalization (agent -> mode, variant -> thought_level, model -> model),
+        // preset mapping, and auto-approve behavior.
+        assert_eq!(
+            AcpAgentKind::detect(Some("open-code"), Some("custom")),
+            AcpAgentKind::OpenCode
+        );
+        let oc = AcpAgentKind::detect(Some("OpenCode"), Some("opencode"));
+        assert_eq!(oc, AcpAgentKind::OpenCode);
+        let read_only = crate::config::Permissions::parse("read-only").unwrap();
+        let default_perms = crate::config::Permissions::parse("default").unwrap();
+        let auto_perms = crate::config::Permissions::parse("auto").unwrap();
+        let full_perms = crate::config::Permissions::parse("full-access").unwrap();
+
+        let mut oc_opts = vec![
+            mk_opt("agent", None, "Build", &["Build", "Plan", "General"]),
+            mk_opt(
+                "model",
+                None,
+                "anthropic/claude-sonnet-4-6",
+                &["anthropic/claude-sonnet-4-6"],
+            ),
+            mk_opt("variant", None, "high", &["low", "medium", "high", "max"]),
+        ];
+        oc.augment_config_options(&mut oc_opts, &auto_perms);
+        assert_eq!(oc_opts[0].category.as_deref(), Some("mode"));
+        assert_eq!(oc_opts[1].category.as_deref(), Some("model"));
+        assert_eq!(oc_opts[2].category.as_deref(), Some("thought_level"));
+        assert_eq!(oc_opts[3].id, PRAXIS_PERMISSIONS_CONFIG_ID);
+        assert_eq!(oc_opts[3].current_value, "auto");
+        assert_eq!(
+            oc.map_praxis_preset("read-only", &oc_opts),
+            Some(("agent".into(), "Plan".into()))
+        );
+        assert_eq!(
+            oc.map_praxis_preset("auto", &oc_opts),
+            Some(("agent".into(), "Build".into()))
+        );
+        assert_eq!(
+            oc.map_praxis_preset("full-access", &oc_opts),
+            Some(("agent".into(), "Build".into()))
+        );
+        assert!(oc.should_auto_approve(&oc_opts[..3], &full_perms));
+        assert!(oc.should_auto_approve(&oc_opts[..3], &auto_perms));
+        assert!(!oc.should_auto_approve(&oc_opts[..3], &default_perms));
+        assert!(!oc.should_auto_approve(&oc_opts[..3], &read_only));
+        assert_eq!(
+            oc.sync_praxis_preset_from_option("agent", Some("mode"), "Plan"),
+            Some("read-only")
+        );
+        assert_eq!(
+            oc.sync_praxis_preset_from_option("agent", Some("mode"), "Build"),
+            Some("default")
+        );
+        assert_eq!(
+            oc.sync_praxis_preset_from_option("agent", Some("mode"), "general"),
+            Some("default")
+        );
+        assert_eq!(
+            AcpAgentKind::Cursor.sync_praxis_preset_from_option("mode", Some("mode"), "ask"),
+            Some("read-only")
+        );
+        assert_eq!(
+            AcpAgentKind::Cursor.sync_praxis_preset_from_option("mode", Some("mode"), "agent"),
+            Some("default")
+        );
+        assert_eq!(
+            AcpAgentKind::Kilo.sync_praxis_preset_from_option("mode", Some("mode"), "read-only"),
+            Some("read-only")
+        );
+        assert_eq!(
+            AcpAgentKind::Kilo.sync_praxis_preset_from_option("mode", Some("mode"), "code"),
+            Some("default")
+        );
+
+        // Pi thinking normalization, model option, presets, and auto-approve rules.
+        let pi = AcpAgentKind::detect(Some("@openma/pi-acp"), Some("pi"));
+        let mut pi_opts = vec![
+            mk_opt(
+                "thinking",
+                Some("other"),
+                "medium",
+                &["off", "minimal", "low", "medium", "high", "xhigh"],
+            ),
+            mk_opt(
+                "model",
+                None,
+                "openai/gpt-5",
+                &["openai/gpt-5", "anthropic/claude-opus-4-6"],
+            ),
+        ];
+        pi.augment_config_options(&mut pi_opts, &full_perms);
+        assert_eq!(pi_opts[0].category.as_deref(), Some("thought_level"));
+        assert_eq!(pi_opts[1].category.as_deref(), Some("model"));
+        assert_eq!(pi_opts[2].id, PRAXIS_PERMISSIONS_CONFIG_ID);
+        assert_eq!(pi_opts[2].current_value, "full-access");
+        assert!(pi.should_auto_approve(&pi_opts[..2], &full_perms));
+        assert!(pi.should_auto_approve(&pi_opts[..2], &auto_perms));
+        assert!(!pi.should_auto_approve(&pi_opts[..2], &default_perms));
+        assert!(!pi.should_auto_approve(&pi_opts[..2], &read_only));
+
+        // Pi with native mode/permissions option maps presets and honors auto vs on-request/read-only.
+        let pi_native_auto = vec![mk_opt(
+            "mode",
+            Some("mode"),
+            "auto",
+            &["read-only", "default", "auto", "full-access"],
+        )];
+        assert_eq!(
+            pi.map_praxis_preset("read-only", &pi_native_auto),
+            Some(("mode".into(), "read-only".into()))
+        );
+        assert_eq!(
+            pi.map_praxis_preset("auto", &pi_native_auto),
+            Some(("mode".into(), "auto".into()))
+        );
+        assert_eq!(
+            pi.map_praxis_preset("full-access", &pi_native_auto),
+            Some(("mode".into(), "full-access".into()))
+        );
+        assert_eq!(
+            pi.sync_praxis_preset_from_option("mode", Some("mode"), "auto"),
+            Some("auto")
+        );
+        assert!(pi.should_auto_approve(&pi_native_auto, &auto_perms));
+        assert!(!pi.should_auto_approve(&pi_native_auto, &default_perms));
+        assert!(!pi.should_auto_approve(&pi_native_auto, &read_only));
+
+        // OpenCode `task` subagent extraction (spawn & resume) + Pi `subagent` extraction.
+        let oc_task = serde_json::json!({
+            "subagent_type": "explore",
+            "description": "Find ACP handlers",
+            "prompt": "Search src/ for AcpAgentKind call sites",
+            "session_id": "ses_oc_123"
+        });
+        let oc_sub =
+            extract_acp_subagent(AcpAgentKind::OpenCode, "task", Some(&oc_task), None, None)
+                .expect("opencode task subagent");
+        assert_eq!(oc_sub.provider, "opencode");
+        assert_eq!(oc_sub.action, "resume");
+        assert_eq!(oc_sub.label, "Find ACP handlers (explore)");
+        assert_eq!(
+            oc_sub.prompt.as_deref(),
+            Some("Search src/ for AcpAgentKind call sites")
+        );
+        assert_eq!(oc_sub.agents.len(), 1);
+        assert_eq!(oc_sub.agents[0].id, "ses_oc_123");
+
+        let pi_task = serde_json::json!({
+            "agent": "reviewer",
+            "task": "Audit auth token refresh",
+            "thinking": "high"
+        });
+        let pi_out = serde_json::json!({"session_id": "pi-sub-42"});
+        let pi_sub = extract_acp_subagent(
+            AcpAgentKind::Pi,
+            "subagent",
+            Some(&pi_task),
+            Some(&pi_out),
+            None,
+        )
+        .expect("pi subagent");
+        assert_eq!(pi_sub.provider, "pi");
+        assert_eq!(pi_sub.action, "spawn");
+        assert_eq!(pi_sub.label, "Subagent (reviewer)");
+        assert_eq!(pi_sub.prompt.as_deref(), Some("Audit auth token refresh"));
+        assert_eq!(pi_sub.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(pi_sub.agents.len(), 1);
+        assert_eq!(pi_sub.agents[0].id, "pi-sub-42");
     }
 }

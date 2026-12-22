@@ -10,6 +10,8 @@ import type {
   UiPanelInfo,
 } from "../rpc/types.generated";
 import type { ConnectionState } from "../rpc/client";
+import { abortSessionUploads } from "../rpc/auth";
+import type { DraftComment } from "../components/SelectionCommentBar";
 
 export type ThemeMode = "dark" | "light";
 export type JapanesePaletteId = "kinari" | "seiji" | "rikyu" | "sumi" | "kachi" | "kintsugi";
@@ -19,7 +21,33 @@ export type StatusModalTab = "daemon" | "doctor" | "mcp" | "skills" | "config" |
 export type DetailLevel = 0 | 1 | 2 | 3; // kept for backward compat
 export type DetailPresetId = "text-only" | "compact" | "folded" | "light" | "full" | "custom";
 export type ViewMode = "chat" | "forum" | "files" | "git" | "board" | "terminal";
-export type RightDrawerTab = "overview" | "decisions" | "files" | "diff" | "jobs" | "web";
+export type RightDrawerTab =
+  | "overview"
+  | "decisions"
+  | "files"
+  | "diff"
+  | "jobs"
+  | "web"
+  | "memory"
+  | "ports"
+  | "trace"
+  | "scripts";
+
+export interface SplitSecondaryState {
+  kind: "session" | "terminal" | "port" | "files";
+  targetId?: string;
+  url?: string;
+  title?: string;
+}
+
+export interface PinnedApp {
+  id: string;
+  title: string;
+  kind: "port" | "html";
+  url?: string;
+  html?: string;
+  createdAt: number;
+}
 export type ActiveModal = null | "palette" | "search" | "status" | "help" | "new-acp" | "outline";
 export type SidebarSessionFilter = "all" | "active" | "pinned" | "archived";
 export type TabKey = `session:${string}` | `terminal:${string}`;
@@ -265,9 +293,25 @@ export interface BtwState {
   draft: string;
 }
 
+export interface DraftFile {
+  id: string;
+  name: string;
+  size: number;
+  mime: string;
+  path?: string;
+  uploading?: boolean;
+  uploadId?: string;
+  progress?: number;
+  paused?: boolean;
+  error?: string;
+  fileRef?: File;
+}
+
 export interface SessionDraft {
   text: string;
   images: Array<ImageInput & { previewUrl: string }>;
+  files?: DraftFile[];
+  comments?: DraftComment[];
 }
 
 export interface TodoEntryState {
@@ -314,6 +358,35 @@ export interface OpenFileTarget {
   mode?: "preview" | "source" | "table";
   line?: number | null;
   nonce: number;
+}
+
+export interface DiffTurnTarget {
+  sessionId?: string;
+  turnId: string;
+  nonce: number;
+}
+
+function cleanupSessionDraft(
+  drafts: Record<string, SessionDraft>,
+  sessionIds: string | string[],
+): Record<string, SessionDraft> {
+  const ids = Array.isArray(sessionIds) ? sessionIds : [sessionIds];
+  let next: Record<string, SessionDraft> | null = null;
+  for (const sid of ids) {
+    abortSessionUploads(sid);
+    const draft = drafts[sid];
+    if (!draft) continue;
+    for (const img of draft.images) {
+      try {
+        URL.revokeObjectURL(img.previewUrl);
+      } catch {
+        // ignore
+      }
+    }
+    if (!next) next = { ...drafts };
+    delete next[sid];
+  }
+  return next ?? drafts;
 }
 
 export interface ToastNotice {
@@ -517,7 +590,39 @@ function saveDetailConfig(cfg: TimelineDetailConfig): void {
 }
 
 const PINNED_TABS_KEY = "praxis-pinned-tabs";
+const PINNED_APPS_KEY = "praxis-pinned-apps-v1";
 const WORKSPACE_SCOPED_TABS_KEY = "praxis-workspace-scoped-tabs";
+
+function loadPinnedApps(): PinnedApp[] {
+  try {
+    const raw = localStorage.getItem(PINNED_APPS_KEY);
+    if (raw) {
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr)) {
+        return arr.filter(
+          (x): x is PinnedApp =>
+            Boolean(x) &&
+            typeof x === "object" &&
+            typeof x.id === "string" &&
+            typeof x.title === "string" &&
+            (x.kind === "port" || x.kind === "html") &&
+            typeof x.createdAt === "number",
+        );
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+function savePinnedApps(apps: PinnedApp[]): void {
+  try {
+    localStorage.setItem(PINNED_APPS_KEY, JSON.stringify(apps));
+  } catch {
+    // ignore
+  }
+}
 const TAB_MRU_KEY = "praxis-tab-mru";
 const MAX_TAB_MRU = 100;
 
@@ -713,6 +818,7 @@ interface AppStore {
   palette: JapanesePaletteId;
   density: DensityMode;
   fontScale: FontScale;
+  chatWide: boolean;
   notificationsEnabled: boolean;
   soundEnabled: boolean;
   soundVolume: number;
@@ -732,6 +838,7 @@ interface AppStore {
   rightDrawerTab: RightDrawerTab;
   terminalDockOpen: boolean;
   terminalDockHeight: number;
+  splitSecondary: SplitSecondaryState | null;
   stageNavExpanded: boolean;
   viewMode: ViewMode;
   activeModal: ActiveModal;
@@ -758,13 +865,17 @@ interface AppStore {
   drafts: Record<string, SessionDraft>;
   decisions: Record<string, PendingDecisionItem>;
   openFileTarget: OpenFileTarget | null;
+  diffTurnTarget: DiffTurnTarget | null;
   toasts: ToastNotice[];
+  pinnedApps: PinnedApp[];
 
   setTheme: (theme: ThemeMode) => void;
   toggleTheme: () => void;
   setPalette: (palette: JapanesePaletteId) => void;
   setDensity: (density: DensityMode) => void;
   setFontScale: (fontScale: FontScale) => void;
+  setChatWide: (wide: boolean) => void;
+  toggleChatWide: () => void;
   setNotificationsEnabled: (enabled: boolean) => void;
   setSoundEnabled: (enabled: boolean) => void;
   setSoundVolume: (volume: number) => void;
@@ -794,6 +905,7 @@ interface AppStore {
   toggleTerminalDock: () => void;
   setTerminalDockOpen: (open: boolean) => void;
   setTerminalDockHeight: (height: number) => void;
+  setSplitSecondary: (next: SplitSecondaryState | null) => void;
   setStageNavExpanded: (expanded: boolean) => void;
   setViewMode: (mode: ViewMode) => void;
   toggleStudioFullscreen: (target: "files" | "git" | "terminal") => void;
@@ -871,7 +983,15 @@ interface AppStore {
   appendToDraft: (sessionId: string, snippet: string) => void;
   addDraftImage: (sessionId: string, img: ImageInput & { previewUrl: string }) => void;
   removeDraftImage: (sessionId: string, index: number) => void;
+  addDraftFile: (sessionId: string, file: DraftFile) => void;
+  updateDraftFile: (sessionId: string, id: string, patch: Partial<DraftFile>) => void;
+  removeDraftFile: (sessionId: string, id: string) => void;
+  addDraftComment: (sessionId: string, comment: DraftComment) => void;
+  removeDraftComment: (sessionId: string, id: string) => void;
   clearDraft: (sessionId: string) => void;
+
+  pinApp: (app: Omit<PinnedApp, "id" | "createdAt">) => void;
+  unpinApp: (id: string) => void;
 
   // Decisions
   upsertDecision: (item: PendingDecisionItem) => void;
@@ -880,12 +1000,15 @@ interface AppStore {
   // Files & Toasts
   openWorkspaceFile: (target: Omit<OpenFileTarget, "nonce">) => void;
   clearOpenFileTarget: () => void;
+  openTurnDiff: (turnId: string, sessionId?: string) => void;
+  clearDiffTurnTarget: () => void;
   pushToast: (kind: ToastNotice["kind"], text: string) => void;
   dismissToast: (id: number) => void;
 }
 
 let nextToastId = 1;
 let nextOpenFileNonce = 1;
+let nextDiffTurnNonce = 1;
 let nextNotificationSeq = 1;
 
 export const useAppStore = create<AppStore>((set, get) => {
@@ -898,12 +1021,14 @@ export const useAppStore = create<AppStore>((set, get) => {
   ): { closedTerminalIds: string[] } => {
     const s = get();
     const closedKeys = new Set<string>();
+    const closedSessionIds: string[] = [];
     const closedTerminalIds: string[] = [];
 
     const openTabs = s.openTabs.filter((id) => {
       const key = sessionTabKey(id);
       if (shouldClose(key, s)) {
         closedKeys.add(key);
+        closedSessionIds.push(id);
         return false;
       }
       return true;
@@ -974,12 +1099,15 @@ export const useAppStore = create<AppStore>((set, get) => {
       }
     }
 
+    const drafts = cleanupSessionDraft(s.drafts, closedSessionIds);
+
     set({
       openTabs,
       openTerminalTabs,
       tabMru,
       activeSessionId,
       activeTerminalTabId,
+      ...(drafts !== s.drafts ? { drafts } : {}),
     });
 
     return { closedTerminalIds };
@@ -990,6 +1118,7 @@ export const useAppStore = create<AppStore>((set, get) => {
   palette: loadInitialPalette(),
   density: loadInitialDensity(),
   fontScale: loadInitialFontScale(),
+  chatWide: loadBoolPref("praxis-chat-wide", false),
   notificationsEnabled: loadBoolPref("praxis-notify", false),
   soundEnabled: loadBoolPref("praxis-sound-enabled", true),
   soundVolume: loadNumberPref("praxis-sound-volume", 0.55, 0.05, 1.0),
@@ -1019,6 +1148,7 @@ export const useAppStore = create<AppStore>((set, get) => {
   rightDrawerTab: "overview",
   terminalDockOpen: loadBoolPref("praxis-terminal-dock-open", false),
   terminalDockHeight: loadNumberPref("praxis-terminal-dock-height", 260, 140, 520),
+  splitSecondary: null,
   stageNavExpanded: loadBoolPref("praxis-stage-nav-expanded", false),
   viewMode: "chat",
   activeModal: null,
@@ -1045,7 +1175,9 @@ export const useAppStore = create<AppStore>((set, get) => {
   drafts: {},
   decisions: {},
   openFileTarget: null,
+  diffTurnTarget: null,
   toasts: [],
+  pinnedApps: loadPinnedApps(),
 
   setTheme: (theme) => {
     const nextPalette: JapanesePaletteId =
@@ -1101,6 +1233,17 @@ export const useAppStore = create<AppStore>((set, get) => {
       // ignore
     }
     set({ fontScale });
+  },
+  setChatWide: (chatWide) => {
+    try {
+      localStorage.setItem("praxis-chat-wide", chatWide ? "1" : "0");
+    } catch {
+      // ignore
+    }
+    set({ chatWide });
+  },
+  toggleChatWide: () => {
+    get().setChatWide(!get().chatWide);
   },
   setNotificationsEnabled: (notificationsEnabled) => {
     try {
@@ -1275,6 +1418,7 @@ export const useAppStore = create<AppStore>((set, get) => {
     }
     set({ terminalDockHeight: clamped });
   },
+  setSplitSecondary: (splitSecondary) => set({ splitSecondary }),
   setStageNavExpanded: (stageNavExpanded) => {
     try {
       localStorage.setItem("praxis-stage-nav-expanded", stageNavExpanded ? "1" : "0");
@@ -1412,7 +1556,15 @@ export const useAppStore = create<AppStore>((set, get) => {
         activeTerminalTabId =
           nextTermMru?.id ?? s.openTerminalTabs[s.openTerminalTabs.length - 1].id;
       }
-      return { openTabs, tabMru, pinnedTabs, activeSessionId, activeTerminalTabId };
+      const drafts = cleanupSessionDraft(s.drafts, sessionId);
+      return {
+        openTabs,
+        tabMru,
+        pinnedTabs,
+        activeSessionId,
+        activeTerminalTabId,
+        ...(drafts !== s.drafts ? { drafts } : {}),
+      };
     }),
 
   openTerminalTab: (tab) =>
@@ -2180,13 +2332,104 @@ export const useAppStore = create<AppStore>((set, get) => {
         },
       };
     }),
-  clearDraft: (sessionId) =>
+  addDraftFile: (sessionId, file) =>
+    set((s) => {
+      const prev = s.drafts[sessionId] ?? { text: "", images: [], files: [] };
+      return {
+        drafts: {
+          ...s.drafts,
+          [sessionId]: { ...prev, files: [...(prev.files ?? []), file] },
+        },
+      };
+    }),
+  updateDraftFile: (sessionId, id, patch) =>
+    set((s) => {
+      const prev = s.drafts[sessionId];
+      if (!prev) return s;
+      return {
+        drafts: {
+          ...s.drafts,
+          [sessionId]: {
+            ...prev,
+            files: (prev.files ?? []).map((f) => (f.id === id ? { ...f, ...patch } : f)),
+          },
+        },
+      };
+    }),
+  removeDraftFile: (sessionId, id) =>
+    set((s) => {
+      const prev = s.drafts[sessionId];
+      if (!prev) return s;
+      return {
+        drafts: {
+          ...s.drafts,
+          [sessionId]: {
+            ...prev,
+            files: (prev.files ?? []).filter((f) => f.id !== id),
+          },
+        },
+      };
+    }),
+  addDraftComment: (sessionId, comment) =>
+    set((s) => {
+      const prev = s.drafts[sessionId] ?? { text: "", images: [], files: [], comments: [] };
+      return {
+        drafts: {
+          ...s.drafts,
+          [sessionId]: { ...prev, comments: [...(prev.comments ?? []), comment] },
+        },
+      };
+    }),
+  removeDraftComment: (sessionId, id) =>
+    set((s) => {
+      const prev = s.drafts[sessionId];
+      if (!prev) return s;
+      return {
+        drafts: {
+          ...s.drafts,
+          [sessionId]: {
+            ...prev,
+            comments: (prev.comments ?? []).filter((c) => c.id !== id),
+          },
+        },
+      };
+    }),
+  clearDraft: (sessionId) => {
+    abortSessionUploads(sessionId);
     set((s) => {
       const prev = s.drafts[sessionId];
       if (prev) {
         for (const img of prev.images) URL.revokeObjectURL(img.previewUrl);
       }
-      return { drafts: { ...s.drafts, [sessionId]: { text: "", images: [] } } };
+      return {
+        drafts: {
+          ...s.drafts,
+          [sessionId]: { text: "", images: [], files: [], comments: [] },
+        },
+      };
+    });
+  },
+
+  pinApp: (app) =>
+    set((s) => {
+      const nextItem: PinnedApp = {
+        ...app,
+        id: `app-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        createdAt: Date.now(),
+      };
+      const filtered =
+        app.kind === "port" && app.url
+          ? s.pinnedApps.filter((x) => !(x.kind === "port" && x.url === app.url))
+          : s.pinnedApps;
+      const next = [nextItem, ...filtered];
+      savePinnedApps(next);
+      return { pinnedApps: next };
+    }),
+  unpinApp: (id) =>
+    set((s) => {
+      const next = s.pinnedApps.filter((x) => x.id !== id);
+      savePinnedApps(next);
+      return { pinnedApps: next };
     }),
 
   upsertDecision: (item) =>
@@ -2218,6 +2461,24 @@ export const useAppStore = create<AppStore>((set, get) => {
       };
     }),
   clearOpenFileTarget: () => set({ openFileTarget: null }),
+  openTurnDiff: (turnId, sessionId) => {
+    try {
+      localStorage.setItem("praxis-right-open", "1");
+    } catch {
+      // ignore
+    }
+    set({
+      diffTurnTarget: {
+        ...(sessionId !== undefined ? { sessionId } : {}),
+        turnId,
+        nonce: nextDiffTurnNonce++,
+      },
+      rightDrawerOpen: true,
+      rightDrawerTab: "diff",
+      ...(isMobileViewport() ? { sidebarOpen: false } : {}),
+    });
+  },
+  clearDiffTurnTarget: () => set({ diffTurnTarget: null }),
 
   pushToast: (kind, text) => {
     const id = nextToastId++;

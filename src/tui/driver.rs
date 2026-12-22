@@ -6,7 +6,7 @@
 use super::popup::{Field, Form, FormKind};
 use super::{
     app::{App, Effects, Selection},
-    commands::{HandoffCommand, Query},
+    commands::{HandoffCommand, MemoryCommand, PortsCommand, Query},
     editor::EditorImage,
     popup::{self, JobRequest, JobUpdate, PickerKind, Popup, SessionInfo},
     state::{Effect, HistoryWindowMode, InboxAction, Reply, WorkerConfig},
@@ -22,10 +22,14 @@ use crate::{
             AgentProfileInfo, AgentsProfilesParams, AgentsProfilesResult, ArtifactReadResult,
             ArtifactsReadParams, AuthStatusParams, AuthStatusResult, ConfigShowParams,
             ControlApplyParams, ControlApplyResult, DaemonStatusResult, DecisionAnswerParams,
-            DecisionAnswerResult, DoctorRunParams, GoalBlockInfo, HandoffResult, ImageInput,
-            InboxDismissParams, InboxDismissResult, InboxQueueParams, InboxQueueResult,
-            InboxRedirectParams, InboxRedirectResult, InboxSteerParams, InboxSteerResult,
-            JobsGetParams, JobsListParams, JobsListResult, JobsStopParams, ModelsListParams,
+            DecisionAnswerResult, DoctorRunParams, ForwardedPortInfo, GoalBlockInfo, HandoffFormat,
+            HandoffResult, ImageInput, InboxDismissParams, InboxDismissResult, InboxQueueParams,
+            InboxQueueResult, InboxRedirectParams, InboxRedirectResult, InboxSteerParams,
+            InboxSteerResult, JobsGetParams, JobsListParams, JobsListResult, JobsStopParams,
+            MemoryCreateParams, MemoryDeleteResult, MemoryDigestParams, MemoryDigestResult,
+            MemoryIdParams, MemoryInfo, MemoryListParams, MemoryListResult, MemorySearchParams,
+            MemorySearchResult, MemorySetSettingsParams, MemorySettingsInfo, MemoryUpdateParams,
+            ModelsListParams, PortsForwardParams, PortsIdParams, PortsListParams, PortsListResult,
             QuotaSnapshot, ScheduleAddParams, ScheduleInfo, ScheduleListParams, ScheduleListResult,
             ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult, SessionArchiveParams,
             SessionArchiveResult, SessionBlobParams, SessionBlobResult, SessionBtwCancelParams,
@@ -210,6 +214,20 @@ enum Msg {
         tab: u64,
         result: std::result::Result<
             (HandoffResult, Option<std::result::Result<String, String>>),
+            String,
+        >,
+    },
+    #[allow(clippy::type_complexity)]
+    SessionOpened {
+        tab: u64,
+        result: std::result::Result<
+            (
+                SessionCreateResult,
+                TurnStartResult,
+                Option<String>,
+                bool,
+                Option<String>,
+            ),
             String,
         >,
     },
@@ -1785,8 +1803,74 @@ impl Driver {
             Msg::QueryDone(tab, result) => {
                 if let Some(tab) = self.app.find(tab) {
                     match result {
-                        Ok(text) => tab.notice(text),
+                        Ok(text) => {
+                            if tab.hint.as_deref().is_some_and(|h| h.starts_with("正在")) {
+                                tab.hint = None;
+                            }
+                            tab.notice(text);
+                        }
                         Err(error) => tab.hint = Some(error),
+                    }
+                }
+                Vec::new()
+            }
+            Msg::SessionOpened { tab, result } => {
+                if let Some(source) = self.app.find(tab)
+                    && source
+                        .hint
+                        .as_deref()
+                        .is_some_and(|h| h.starts_with("正在"))
+                {
+                    source.hint = None;
+                }
+                match result {
+                    Ok((created, started, acp_profile, is_advisor, written_note)) => {
+                        let session_id = created.session_id.clone();
+                        let short: String = session_id.chars().take(8).collect();
+                        self.app.note_name(&session_id, created.name.clone());
+                        let label = if let Some(ref profile) = acp_profile {
+                            format!("acp:{profile}")
+                        } else {
+                            started
+                                .model
+                                .clone()
+                                .or(created.model.clone())
+                                .unwrap_or_default()
+                        };
+                        let effects = if let Some(profile) = acp_profile {
+                            self.app
+                                .open_acp_tab(session_id.clone(), created.name, profile)
+                        } else {
+                            self.app.open_tab(
+                                session_id.clone(),
+                                (created.model, created.effort),
+                                Vec::new(),
+                            )
+                        };
+                        self.effects(effects);
+                        self.app.begin(Some(started.turn_id));
+                        self.app.select_model(started.model, started.effort);
+                        if is_advisor {
+                            self.app.mode = crate::mode::Mode::Plan;
+                        }
+                        let suffix = if label.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {label}")
+                        };
+                        let write_note = written_note
+                            .map(|note| format!(" · {note}"))
+                            .unwrap_or_default();
+                        self.app.notice(if is_advisor {
+                            format!("已开启独立顾问会话 {short}{suffix}（只读）")
+                        } else {
+                            format!("已开启交接会话 {short}{suffix}{write_note}")
+                        });
+                    }
+                    Err(error) => {
+                        if let Some(tab) = self.app.find(tab) {
+                            tab.hint = Some(error);
+                        }
                     }
                 }
                 Vec::new()
@@ -3775,68 +3859,191 @@ impl Driver {
             }
             Effect::RefreshWorkspaceFiles => self.refresh_workspace_files(),
             Effect::Handoff { session, command } => {
-                tokio::spawn(async move {
-                    let result = async {
-                        let client = rpc_connect(&target, client)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        let (handoff, output_path): (HandoffResult, Option<String>) = match command
-                        {
-                            HandoffCommand::Create {
-                                through_seq,
-                                before,
-                                after,
-                                files,
-                                format,
-                                note,
-                                output,
-                            } => {
-                                let session_id = session.ok_or_else(|| {
-                                    "当前还没有会话，请先发送一条消息后再生成交接".to_owned()
-                                })?;
-                                let res: HandoffResult = client
-                                    .request(
-                                        "session/handoff",
-                                        SessionHandoffParams {
-                                            session_id,
+                let (default_model, default_effort) = self
+                    .app
+                    .find(tab)
+                    .map(|t| (t.model.clone(), t.effort.clone()))
+                    .unwrap_or((None, None));
+                match command {
+                    HandoffCommand::Open {
+                        through_seq,
+                        before,
+                        after,
+                        files,
+                        format,
+                        note,
+                        output,
+                        target: explicit_target,
+                    } => {
+                        tokio::spawn(async move {
+                            let result = open_handoff_session(
+                                &target,
+                                client,
+                                &cfg,
+                                session,
+                                HandoffOpenRequest {
+                                    through_seq,
+                                    before,
+                                    after,
+                                    files,
+                                    format,
+                                    note,
+                                    output,
+                                    explicit_target,
+                                    advisor_question: None,
+                                    default_model,
+                                    default_effort,
+                                },
+                            )
+                            .await;
+                            let _ = tx.send(Msg::SessionOpened { tab, result });
+                        });
+                    }
+                    command => {
+                        tokio::spawn(async move {
+                            let result = async {
+                                let client = rpc_connect(&target, client)
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                                let (handoff, output_path): (HandoffResult, Option<String>) =
+                                    match command {
+                                        HandoffCommand::Create {
                                             through_seq,
                                             before,
                                             after,
                                             files,
                                             format,
                                             note,
-                                            origin: None,
-                                        },
-                                    )
-                                    .await
-                                    .map_err(|e| rpc_error(e).to_string())?;
-                                (res, output)
+                                            output,
+                                        } => {
+                                            let session_id = session.ok_or_else(|| {
+                                                "当前还没有会话，请先发送一条消息后再生成交接"
+                                                    .to_owned()
+                                            })?;
+                                            let res: HandoffResult = client
+                                                .request(
+                                                    "session/handoff",
+                                                    SessionHandoffParams {
+                                                        session_id,
+                                                        through_seq,
+                                                        before,
+                                                        after,
+                                                        files,
+                                                        format,
+                                                        note,
+                                                        origin: None,
+                                                    },
+                                                )
+                                                .await
+                                                .map_err(|e| rpc_error(e).to_string())?;
+                                            (res, output)
+                                        }
+                                        HandoffCommand::Show { handoff_id, output } => {
+                                            let res: HandoffResult = client
+                                                .request(
+                                                    "session/handoffRead",
+                                                    SessionHandoffReadParams {
+                                                        handoff_id,
+                                                        session_id: None,
+                                                        origin: None,
+                                                    },
+                                                )
+                                                .await
+                                                .map_err(|e| rpc_error(e).to_string())?;
+                                            (res, output)
+                                        }
+                                        HandoffCommand::Open { .. } => unreachable!(),
+                                    };
+                                let written = output_path.map(|path| {
+                                    write_handoff_output(&path, &handoff.prompt)
+                                        .map(|p| p.display().to_string())
+                                });
+                                Ok((handoff, written))
                             }
-                            HandoffCommand::Show { handoff_id, output } => {
-                                let res: HandoffResult = client
-                                    .request(
-                                        "session/handoffRead",
-                                        SessionHandoffReadParams {
-                                            handoff_id,
-                                            session_id: None,
-                                            origin: None,
-                                        },
-                                    )
-                                    .await
-                                    .map_err(|e| rpc_error(e).to_string())?;
-                                (res, output)
-                            }
-                        };
-                        let written = output_path.map(|path| {
-                            write_handoff_output(&path, &handoff.prompt)
-                                .map(|p| p.display().to_string())
+                            .await;
+                            let _ = tx.send(Msg::HandoffDone { tab, result });
                         });
-                        Ok((handoff, written))
                     }
-                    .await;
-                    let _ = tx.send(Msg::HandoffDone { tab, result });
+                }
+            }
+            Effect::Memory(command) => {
+                let current_session = self.app.find(tab).and_then(|t| t.session.clone());
+                tokio::spawn(async move {
+                    let result =
+                        run_memory_command(&target, client, &cfg, current_session, command).await;
+                    let _ = tx.send(Msg::QueryDone(tab, result));
                 });
             }
+            Effect::Digest { session, global } => {
+                tokio::spawn(async move {
+                    let result = async {
+                        let client = rpc_connect(&target, client).await?;
+                        let ws = cfg.workspace.to_string_lossy().into_owned();
+                        let res: MemoryDigestResult = client
+                            .request(
+                                "memory/digest",
+                                MemoryDigestParams {
+                                    session_id: session,
+                                    scope: Some(if global { "global" } else { "project" }.into()),
+                                    save: Some(true),
+                                    workspace: Some(ws),
+                                    origin: None,
+                                },
+                            )
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())?;
+                        if res.memories.is_empty() {
+                            return Ok::<_, String>("未能从当前会话提炼出记忆".to_owned());
+                        }
+                        let mut lines =
+                            vec![format!("已提炼并保存 {} 条记忆：", res.memories.len())];
+                        for m in &res.memories {
+                            lines.push(format!("  {} · {} — {}", m.id, m.title, m.file_path));
+                        }
+                        Ok(lines.join("\n"))
+                    }
+                    .await;
+                    let _ = tx.send(Msg::QueryDone(tab, result));
+                });
+            }
+            Effect::Ports { session, command } => {
+                tokio::spawn(async move {
+                    let result = run_ports_command(&target, client, &cfg, session, command).await;
+                    let _ = tx.send(Msg::QueryDone(tab, result));
+                });
+            }
+            Effect::Advisor {
+                session,
+                target: explicit_target,
+                question,
+                default_model,
+                default_effort,
+            } => {
+                tokio::spawn(async move {
+                    let result = open_handoff_session(
+                        &target,
+                        client,
+                        &cfg,
+                        Some(session),
+                        HandoffOpenRequest {
+                            through_seq: None,
+                            before: None,
+                            after: None,
+                            files: Vec::new(),
+                            format: Some(HandoffFormat::Prompt),
+                            note: None,
+                            output: None,
+                            explicit_target,
+                            advisor_question: Some(question),
+                            default_model,
+                            default_effort,
+                        },
+                    )
+                    .await;
+                    let _ = tx.send(Msg::SessionOpened { tab, result });
+                });
+            }
+            Effect::Attention => {}
             Effect::ReadArtifact(req) => {
                 let id = req.id;
                 let epoch = req.epoch;
@@ -5796,4 +6003,511 @@ async fn subscribe_terminal_task(
         tab_id,
         error: "终端订阅已断开".into(),
     });
+}
+
+async fn run_memory_command(
+    target: &RpcTarget,
+    existing: Option<Arc<RpcClient>>,
+    cfg: &WorkerConfig,
+    current_session: Option<String>,
+    command: MemoryCommand,
+) -> std::result::Result<String, String> {
+    let client = rpc_connect(target, existing).await?;
+    let ws = cfg.workspace.to_string_lossy().into_owned();
+    match command {
+        MemoryCommand::List => {
+            let res: MemoryListResult = client
+                .request(
+                    "memory/list",
+                    MemoryListParams {
+                        workspace: Some(ws),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map_err(|e| rpc_error(e).to_string())?;
+            let mut lines = vec![format!(
+                "记忆模式: {} (max_items={}, max_chars={})",
+                res.settings.mode, res.settings.max_items, res.settings.max_chars
+            )];
+            if res.memories.is_empty() {
+                lines.push("暂无记忆记录".to_owned());
+            } else {
+                for m in &res.memories {
+                    let star = if m.pinned { "★ " } else { "" };
+                    lines.push(format!(
+                        "{star}{} [{} · {}] {} — {}",
+                        m.id, m.scope, m.kind, m.title, m.file_path
+                    ));
+                }
+            }
+            Ok(lines.join("\n"))
+        }
+        MemoryCommand::Mode(mode) => {
+            let res: MemorySettingsInfo = client
+                .request(
+                    "memory/setSettings",
+                    MemorySetSettingsParams {
+                        mode,
+                        max_items: None,
+                        max_chars: None,
+                        workspace: Some(ws),
+                        origin: None,
+                    },
+                )
+                .await
+                .map_err(|e| rpc_error(e).to_string())?;
+            Ok(format!(
+                "记忆模式已设为 {} (max_items={}, max_chars={})",
+                res.mode, res.max_items, res.max_chars
+            ))
+        }
+        MemoryCommand::Search(query) => {
+            let res: MemorySearchResult = client
+                .request(
+                    "memory/search",
+                    MemorySearchParams {
+                        query: query.clone(),
+                        scope: None,
+                        workspace: Some(ws),
+                        kind: None,
+                        limit: Some(20),
+                        origin: None,
+                    },
+                )
+                .await
+                .map_err(|e| rpc_error(e).to_string())?;
+            if res.hits.is_empty() {
+                return Ok(format!("未找到匹配记忆: {query}"));
+            }
+            let mut lines = vec![format!(
+                "记忆搜索 \"{query}\" · {} 条命中：",
+                res.hits.len()
+            )];
+            for hit in &res.hits {
+                let m = &hit.memory;
+                let star = if m.pinned { "★ " } else { "" };
+                lines.push(format!(
+                    "{star}{} [{} · {} · {:.2}] {} ({}) — {}",
+                    m.id, m.scope, m.kind, hit.score, m.title, hit.reason, m.file_path
+                ));
+            }
+            Ok(lines.join("\n"))
+        }
+        MemoryCommand::Add {
+            global,
+            title,
+            content,
+        } => {
+            let scope = if global { "global" } else { "project" }.to_owned();
+            let res: MemoryInfo = client
+                .request(
+                    "memory/create",
+                    MemoryCreateParams {
+                        scope,
+                        workspace: (!global).then_some(ws),
+                        kind: "fact".into(),
+                        title,
+                        content,
+                        tags: None,
+                        importance: None,
+                        pinned: None,
+                        auto_inject: None,
+                        source_session_id: current_session,
+                        origin: None,
+                    },
+                )
+                .await
+                .map_err(|e| rpc_error(e).to_string())?;
+            Ok(format!(
+                "已保存记忆 {} [{}] {} — {}",
+                res.id, res.scope, res.title, res.file_path
+            ))
+        }
+        MemoryCommand::Pin { id, pinned } => {
+            let res: MemoryInfo = client
+                .request(
+                    "memory/update",
+                    MemoryUpdateParams {
+                        id,
+                        scope: None,
+                        workspace: Some(ws),
+                        kind: None,
+                        title: None,
+                        content: None,
+                        tags: None,
+                        importance: None,
+                        pinned: Some(pinned),
+                        auto_inject: None,
+                        origin: None,
+                    },
+                )
+                .await
+                .map_err(|e| rpc_error(e).to_string())?;
+            Ok(format!(
+                "{} {} ({}) — {}",
+                if pinned {
+                    "已置顶"
+                } else {
+                    "已取消置顶"
+                },
+                res.id,
+                res.title,
+                res.file_path
+            ))
+        }
+        MemoryCommand::Delete(id) => {
+            let res: MemoryDeleteResult = client
+                .request(
+                    "memory/delete",
+                    MemoryIdParams {
+                        id: id.clone(),
+                        workspace: Some(ws),
+                        origin: None,
+                    },
+                )
+                .await
+                .map_err(|e| rpc_error(e).to_string())?;
+            Ok(if res.deleted {
+                format!("已删除记忆 {id}")
+            } else {
+                format!("未找到记忆 {id}")
+            })
+        }
+    }
+}
+
+async fn run_ports_command(
+    target: &RpcTarget,
+    existing: Option<Arc<RpcClient>>,
+    cfg: &WorkerConfig,
+    session: Option<String>,
+    command: PortsCommand,
+) -> std::result::Result<String, String> {
+    let client = rpc_connect(target, existing).await?;
+    let ws = cfg.workspace.to_string_lossy().into_owned();
+    match command {
+        PortsCommand::List => {
+            let res: PortsListResult = client
+                .request("ports/list", PortsListParams::default())
+                .await
+                .map_err(|e| rpc_error(e).to_string())?;
+            if res.ports.is_empty() {
+                return Ok("当前没有活跃的端口转发".to_owned());
+            }
+            let lines: Vec<String> = res
+                .ports
+                .iter()
+                .map(|p| {
+                    let label = p.label.as_deref().unwrap_or("-");
+                    format!(
+                        "{} · 127.0.0.1:{} · {label} · {}",
+                        p.id, p.port, p.proxy_path
+                    )
+                })
+                .collect();
+            Ok(lines.join("\n"))
+        }
+        PortsCommand::Forward { port, label } => {
+            let res: ForwardedPortInfo = client
+                .request(
+                    "ports/forward",
+                    PortsForwardParams {
+                        port,
+                        label,
+                        session_id: session,
+                        workspace: Some(ws),
+                        origin: None,
+                    },
+                )
+                .await
+                .map_err(|e| rpc_error(e).to_string())?;
+            let label = res.label.as_deref().unwrap_or("-");
+            Ok(format!(
+                "已转发 {} · 127.0.0.1:{} · {label} · {}",
+                res.id, res.port, res.proxy_path
+            ))
+        }
+        PortsCommand::Close(id) => {
+            let res: ForwardedPortInfo = client
+                .request("ports/close", PortsIdParams { id, origin: None })
+                .await
+                .map_err(|e| rpc_error(e).to_string())?;
+            Ok(format!(
+                "已关闭端口转发 {} (127.0.0.1:{})",
+                res.id, res.port
+            ))
+        }
+    }
+}
+
+enum ResolvedTarget {
+    Default,
+    Model(String),
+    AcpProfile(String),
+}
+
+struct HandoffOpenRequest {
+    through_seq: Option<i64>,
+    before: Option<i64>,
+    after: Option<i64>,
+    files: Vec<String>,
+    format: Option<HandoffFormat>,
+    note: Option<String>,
+    output: Option<String>,
+    explicit_target: Option<String>,
+    advisor_question: Option<String>,
+    default_model: Option<String>,
+    default_effort: Option<String>,
+}
+
+async fn resolve_target_spec(
+    client: &RpcClient,
+    ws: &str,
+    cfg_file: Option<String>,
+    explicit_target: Option<String>,
+    text_opt: Option<String>,
+    allow_bare_target: bool,
+) -> (ResolvedTarget, Option<String>) {
+    let fetch_profiles = || async {
+        client
+            .request::<_, AgentsProfilesResult>(
+                "agents/profiles",
+                AgentsProfilesParams {
+                    workspace: Some(ws.to_owned()),
+                    config: cfg_file.clone(),
+                    origin: None,
+                },
+            )
+            .await
+            .map(|r| r.profiles)
+            .unwrap_or_default()
+    };
+
+    if let Some(raw) = explicit_target {
+        if let Some(profile) = raw.strip_prefix("acp:")
+            && !profile.is_empty()
+        {
+            return (ResolvedTarget::AcpProfile(profile.to_owned()), text_opt);
+        }
+        if raw.contains('/') {
+            return (ResolvedTarget::Model(raw), text_opt);
+        }
+        let profiles = fetch_profiles().await;
+        if let Some(found) = profiles
+            .iter()
+            .find(|p| p.id == raw || p.name.as_deref() == Some(raw.as_str()))
+        {
+            return (ResolvedTarget::AcpProfile(found.id.clone()), text_opt);
+        }
+        return (ResolvedTarget::Model(raw), text_opt);
+    }
+
+    let Some(raw) = text_opt else {
+        return (ResolvedTarget::Default, None);
+    };
+    let (first, rest) = raw
+        .split_once(char::is_whitespace)
+        .map_or((raw.as_str(), ""), |(f, r)| (f, r.trim()));
+    if !allow_bare_target && rest.is_empty() {
+        return (ResolvedTarget::Default, Some(raw));
+    }
+    if let Some(profile) = first.strip_prefix("acp:")
+        && !profile.is_empty()
+    {
+        return (
+            ResolvedTarget::AcpProfile(profile.to_owned()),
+            (!rest.is_empty()).then(|| rest.to_owned()),
+        );
+    }
+    if first.contains('/') {
+        return (
+            ResolvedTarget::Model(first.to_owned()),
+            (!rest.is_empty()).then(|| rest.to_owned()),
+        );
+    }
+    let profiles = fetch_profiles().await;
+    if let Some(found) = profiles
+        .iter()
+        .find(|p| p.id == first || p.name.as_deref() == Some(first))
+    {
+        return (
+            ResolvedTarget::AcpProfile(found.id.clone()),
+            (!rest.is_empty()).then(|| rest.to_owned()),
+        );
+    }
+    (ResolvedTarget::Default, Some(raw))
+}
+
+async fn open_handoff_session(
+    target: &RpcTarget,
+    existing: Option<Arc<RpcClient>>,
+    cfg: &WorkerConfig,
+    session: Option<String>,
+    req: HandoffOpenRequest,
+) -> std::result::Result<
+    (
+        SessionCreateResult,
+        TurnStartResult,
+        Option<String>,
+        bool,
+        Option<String>,
+    ),
+    String,
+> {
+    let session_id =
+        session.ok_or_else(|| "当前还没有会话，请先发送一条消息后再执行该操作".to_owned())?;
+    let client = rpc_connect(target, existing).await?;
+    let ws = cfg.workspace.to_string_lossy().into_owned();
+    let cfg_file = cfg_path(cfg);
+    let is_advisor = req.advisor_question.is_some();
+
+    let (resolved_target, trailing_text) = if is_advisor {
+        resolve_target_spec(
+            &client,
+            &ws,
+            cfg_file.clone(),
+            req.explicit_target,
+            req.advisor_question,
+            false,
+        )
+        .await
+    } else {
+        resolve_target_spec(
+            &client,
+            &ws,
+            cfg_file.clone(),
+            req.explicit_target,
+            req.note,
+            true,
+        )
+        .await
+    };
+
+    let handoff_note = trailing_text.clone();
+    let handoff: HandoffResult = client
+        .request(
+            "session/handoff",
+            SessionHandoffParams {
+                session_id,
+                through_seq: req.through_seq,
+                before: req.before,
+                after: req.after,
+                files: req.files,
+                format: req.format,
+                note: handoff_note,
+                origin: None,
+            },
+        )
+        .await
+        .map_err(|e| rpc_error(e).to_string())?;
+
+    let written_note = req
+        .output
+        .map(|path| match write_handoff_output(&path, &handoff.prompt) {
+            Ok(p) => format!("已写入 {}", p.display()),
+            Err(err) => format!("写入文件失败：{err}"),
+        });
+
+    let (backend, acp_profile, model, effort) = match resolved_target {
+        ResolvedTarget::AcpProfile(profile) => (Some("acp".to_owned()), Some(profile), None, None),
+        ResolvedTarget::Model(model) => (None, None, Some(model), None),
+        ResolvedTarget::Default => (
+            None,
+            None,
+            req.default_model.or_else(|| cfg.model.clone()),
+            req.default_effort.or_else(|| cfg.effort.clone()),
+        ),
+    };
+
+    let created: SessionCreateResult = client
+        .request(
+            "session/create",
+            SessionCreateParams {
+                workspace: ws.clone(),
+                model: model.clone(),
+                effort: effort.clone(),
+                base_url: cfg.base_url.clone(),
+                config: cfg_file.clone(),
+                backend,
+                profile: acp_profile.clone(),
+                worktree: None,
+                branch: None,
+                origin: None,
+            },
+        )
+        .await
+        .map_err(|e| rpc_error(e).to_string())?;
+
+    if is_advisor {
+        let _ = client
+            .request::<_, ControlApplyResult>(
+                "control/apply",
+                ControlApplyParams {
+                    session_id: created.session_id.clone(),
+                    control: ControlOp::SetMode(crate::mode::Mode::Plan),
+                    workspace: Some(ws.clone()),
+                    base_url: cfg.base_url.clone(),
+                    config: cfg_file.clone(),
+                    origin: None,
+                },
+            )
+            .await;
+        if acp_profile.is_some() {
+            client
+                .request::<_, ControlApplyResult>(
+                    "control/apply",
+                    ControlApplyParams {
+                        session_id: created.session_id.clone(),
+                        control: ControlOp::SetPermissions {
+                            sandbox: crate::config::SandboxMode::ReadOnly,
+                            approval: crate::config::Approval::OnRequest,
+                            network: None,
+                            gpu: None,
+                            writable_roots: None,
+                        },
+                        workspace: Some(ws.clone()),
+                        base_url: cfg.base_url.clone(),
+                        config: cfg_file.clone(),
+                        origin: None,
+                    },
+                )
+                .await
+                .map_err(|e| rpc_error(e).to_string())?;
+        }
+    }
+
+    let turn_prompt = if let Some(question) = trailing_text.filter(|_| is_advisor) {
+        format!(
+            "你现在是独立顾问（只读评审角色）。请基于以下交接上下文独立思考并回答用户的问题：\n\
+             - 给出独立判断、审视潜在盲点、指出边界条件与隐含风险；\n\
+             - 仅做只读分析，不要修改工作区文件或执行写入操作；\n\
+             - 严格区分已验证事实与推断。\n\n\
+             ## 顾问问题\n{question}\n\n## 会话上下文交接\n{}",
+            handoff.prompt
+        )
+    } else {
+        handoff.prompt
+    };
+
+    let started: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: ws,
+                turn: TurnOp::Message(turn_prompt),
+                session_id: Some(created.session_id.clone()),
+                model: created.model.clone().or(model),
+                effort: created.effort.clone().or(effort),
+                base_url: cfg.base_url.clone(),
+                config: cfg_file,
+                origin: None,
+                client_msg_id: None,
+                images: Vec::new(),
+            },
+        )
+        .await
+        .map_err(|e| rpc_error(e).to_string())?;
+
+    Ok((created, started, acp_profile, is_advisor, written_note))
 }

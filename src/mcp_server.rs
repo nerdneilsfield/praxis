@@ -644,6 +644,14 @@ When you need workflow details, call `praxis_skills_read` with \"praxis-acp\" \
             "praxis_forum_get" => self.tool_forum_get(&args).await,
             "praxis_forum_post" => self.tool_forum_post(&args).await,
             "praxis_forum_reply" => self.tool_forum_reply(&args).await,
+            "praxis_ports_forward" => self.tool_ports_forward(&args).await,
+            "praxis_ports_list" => self.tool_ports_list().await,
+            "praxis_ports_close" => self.tool_ports_close(&args).await,
+            "praxis_memory_list" => self.tool_memory_list(&args).await,
+            "praxis_memory_search" => self.tool_memory_search(&args).await,
+            "praxis_memory_create" => self.tool_memory_create(&args).await,
+            "praxis_memory_update" => self.tool_memory_update(&args).await,
+            "praxis_memory_delete" => self.tool_memory_delete(&args).await,
             other => return json_err(id, -32602, format!("unknown tool: {other}")),
         };
 
@@ -1349,6 +1357,190 @@ When you need workflow details, call `praxis_skills_read` with \"praxis-acp\" \
             .await?;
         pretty_json(&res)
     }
+
+    async fn tool_ports_forward(&self, args: &Value) -> std::result::Result<String, String> {
+        let port_u64 = args
+            .get("port")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "missing required integer parameter: port".to_owned())?;
+        let port = u16::try_from(port_u64)
+            .ok()
+            .filter(|p| *p > 0)
+            .ok_or_else(|| "parameter port must be between 1 and 65535".to_owned())?;
+        let label = optional_str(args, "label")?;
+        let workspace = self.resolve_bound_workspace().await.ok();
+        let res: Value = self
+            .rpc_request(
+                "ports/forward",
+                json!({
+                    "port": port,
+                    "label": label,
+                    "session_id": self.session_id,
+                    "workspace": workspace,
+                }),
+            )
+            .await?;
+        pretty_json(&res)
+    }
+
+    async fn tool_ports_list(&self) -> std::result::Result<String, String> {
+        let res: Value = self
+            .rpc_request(
+                "ports/list",
+                json!({
+                    "session_id": self.session_id,
+                }),
+            )
+            .await?;
+        pretty_json(&res)
+    }
+
+    async fn tool_ports_close(&self, args: &Value) -> std::result::Result<String, String> {
+        let id = required_str(args, "id")?.to_owned();
+        let res: Value = self.rpc_request("ports/close", json!({ "id": id })).await?;
+        pretty_json(&res)
+    }
+
+    async fn memory_workspace_for(&self, scope: Option<&str>) -> Option<String> {
+        if scope.is_some_and(|s| s.trim().eq_ignore_ascii_case("global")) {
+            None
+        } else {
+            self.resolve_bound_workspace().await.ok()
+        }
+    }
+
+    async fn tool_memory_list(&self, args: &Value) -> std::result::Result<String, String> {
+        let scope = optional_str(args, "scope")?;
+        let kind = optional_str(args, "kind")?;
+        let tag = optional_str(args, "tag")?;
+        let pinned = optional_bool(args, "pinned")?;
+        let auto_inject = optional_bool(args, "auto_inject")?;
+        let query = optional_str(args, "query")?;
+        let limit = optional_u64(args, "limit")?
+            .map(|n| usize::try_from(n).map_err(|_| "parameter limit is too large".to_owned()))
+            .transpose()?;
+        let workspace = self.memory_workspace_for(scope.as_deref()).await;
+        let res: Value = self
+            .rpc_request(
+                "memory/list",
+                json!({
+                    "scope": scope,
+                    "workspace": workspace,
+                    "kind": kind,
+                    "tag": tag,
+                    "pinned": pinned,
+                    "auto_inject": auto_inject,
+                    "query": query,
+                    "limit": limit,
+                }),
+            )
+            .await?;
+        pretty_json(&res)
+    }
+
+    async fn tool_memory_search(&self, args: &Value) -> std::result::Result<String, String> {
+        let query = required_str(args, "query")?.to_owned();
+        let scope = optional_str(args, "scope")?;
+        let kind = optional_str(args, "kind")?;
+        let limit = optional_u64(args, "limit")?
+            .map(|n| usize::try_from(n).map_err(|_| "parameter limit is too large".to_owned()))
+            .transpose()?;
+        let workspace = self.memory_workspace_for(scope.as_deref()).await;
+        let res: Value = self
+            .rpc_request(
+                "memory/search",
+                json!({
+                    "query": query,
+                    "scope": scope,
+                    "workspace": workspace,
+                    "kind": kind,
+                    "limit": limit,
+                }),
+            )
+            .await?;
+        pretty_json(&res)
+    }
+
+    async fn tool_memory_create(&self, args: &Value) -> std::result::Result<String, String> {
+        let title = required_str(args, "title")?.to_owned();
+        let content = required_str(args, "content")?.to_owned();
+        let scope = optional_str(args, "scope")?.unwrap_or_else(|| "project".to_owned());
+        let kind = optional_str(args, "kind")?.unwrap_or_else(|| "fact".to_owned());
+        let tags = optional_str_array(args, "tags")?;
+        let importance = optional_i64(args, "importance")?;
+        let pinned = optional_bool(args, "pinned")?;
+        let auto_inject = optional_bool(args, "auto_inject")?;
+        let workspace = if scope.trim().eq_ignore_ascii_case("global") {
+            None
+        } else {
+            Some(self.resolve_bound_workspace().await?)
+        };
+        let res: Value = self
+            .rpc_request(
+                "memory/create",
+                json!({
+                    "scope": scope,
+                    "workspace": workspace,
+                    "kind": kind,
+                    "title": title,
+                    "content": content,
+                    "tags": tags,
+                    "importance": importance,
+                    "pinned": pinned,
+                    "auto_inject": auto_inject,
+                    "source_session_id": self.session_id,
+                }),
+            )
+            .await?;
+        pretty_json(&res)
+    }
+
+    async fn tool_memory_update(&self, args: &Value) -> std::result::Result<String, String> {
+        let id = required_str(args, "id")?.to_owned();
+        let title = optional_str(args, "title")?;
+        let content = optional_str(args, "content")?;
+        let kind = optional_str(args, "kind")?;
+        let tags = match args.get("tags") {
+            None | Some(Value::Null) => None,
+            Some(_) => Some(optional_str_array(args, "tags")?),
+        };
+        let importance = optional_i64(args, "importance")?;
+        let pinned = optional_bool(args, "pinned")?;
+        let auto_inject = optional_bool(args, "auto_inject")?;
+        let workspace = self.resolve_bound_workspace().await.ok();
+        let res: Value = self
+            .rpc_request(
+                "memory/update",
+                json!({
+                    "id": id,
+                    "workspace": workspace,
+                    "kind": kind,
+                    "title": title,
+                    "content": content,
+                    "tags": tags,
+                    "importance": importance,
+                    "pinned": pinned,
+                    "auto_inject": auto_inject,
+                }),
+            )
+            .await?;
+        pretty_json(&res)
+    }
+
+    async fn tool_memory_delete(&self, args: &Value) -> std::result::Result<String, String> {
+        let id = required_str(args, "id")?.to_owned();
+        let workspace = self.resolve_bound_workspace().await.ok();
+        let res: Value = self
+            .rpc_request(
+                "memory/delete",
+                json!({
+                    "id": id,
+                    "workspace": workspace,
+                }),
+            )
+            .await?;
+        pretty_json(&res)
+    }
 }
 
 fn is_valid_request_id(value: &Value) -> bool {
@@ -2011,6 +2203,224 @@ fn tool_definitions() -> Vec<Value> {
                 "required": ["post_id", "body"],
             },
         }),
+        json!({
+            "name": "praxis_ports_forward",
+            "description": "Forward a local loopback port (e.g. dev server) so the user can preview it via Praxis Web/Desktop.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "port": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 65535,
+                        "description": "Local loopback TCP port to forward."
+                    },
+                    "label": {
+                        "type": "string",
+                        "description": "Optional human-readable label (e.g. \"vite dev\", \"docs\")."
+                    }
+                },
+                "required": ["port"],
+            },
+        }),
+        json!({
+            "name": "praxis_ports_list",
+            "description": "List active forwarded ports for this session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+            },
+        }),
+        json!({
+            "name": "praxis_ports_close",
+            "description": "Close an active forwarded port by ID or unique prefix.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "Forwarded port ID or unique prefix."
+                    }
+                },
+                "required": ["id"],
+            },
+        }),
+        json!({
+            "name": "praxis_memory_list",
+            "description": "List persistent project or global structured memories.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "scope": {
+                        "type": "string",
+                        "enum": ["project", "global"],
+                        "description": "Optional scope filter."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["fact", "preference", "decision", "episode"],
+                        "description": "Optional kind filter."
+                    },
+                    "tag": {
+                        "type": "string",
+                        "description": "Optional tag filter."
+                    },
+                    "pinned": {
+                        "type": "boolean",
+                        "description": "Optional pinned filter."
+                    },
+                    "auto_inject": {
+                        "type": "boolean",
+                        "description": "Optional auto_inject filter."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Optional search query string."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional maximum number of memories to return."
+                    }
+                },
+            },
+        }),
+        json!({
+            "name": "praxis_memory_search",
+            "description": "Search persistent project and global memories by query.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Search query string."
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["project", "global"],
+                        "description": "Optional scope filter."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["fact", "preference", "decision", "episode"],
+                        "description": "Optional kind filter."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional maximum number of hits to return."
+                    }
+                },
+                "required": ["query"],
+            },
+        }),
+        json!({
+            "name": "praxis_memory_create",
+            "description": "Create a persistent project or global structured memory.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": {
+                        "type": "string",
+                        "description": "Concise descriptive memory title."
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Markdown memory content."
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["project", "global"],
+                        "description": "Memory scope: project (default) or global."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["fact", "preference", "decision", "episode"],
+                        "description": "Memory kind: fact (default), preference, decision, or episode."
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of tags."
+                    },
+                    "importance": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 5,
+                        "description": "Importance score 1..5 (default 3)."
+                    },
+                    "pinned": {
+                        "type": "boolean",
+                        "description": "Pin this memory so it is prioritized in recall."
+                    },
+                    "auto_inject": {
+                        "type": "boolean",
+                        "description": "Whether to auto-inject into future turns (default true)."
+                    }
+                },
+                "required": ["title", "content"],
+            },
+        }),
+        json!({
+            "name": "praxis_memory_update",
+            "description": "Update an existing persistent memory by ID or unique prefix.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "Memory ID or unique prefix."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Updated title."
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Updated content."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["fact", "preference", "decision", "episode"],
+                        "description": "Updated memory kind."
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Replacement tags array."
+                    },
+                    "importance": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 5,
+                        "description": "Updated importance 1..5."
+                    },
+                    "pinned": {
+                        "type": "boolean",
+                        "description": "Updated pinned flag."
+                    },
+                    "auto_inject": {
+                        "type": "boolean",
+                        "description": "Updated auto_inject flag."
+                    }
+                },
+                "required": ["id"],
+            },
+        }),
+        json!({
+            "name": "praxis_memory_delete",
+            "description": "Delete a persistent memory by ID or unique prefix.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "Memory ID or unique prefix."
+                    }
+                },
+                "required": ["id"],
+            },
+        }),
     ]
 }
 
@@ -2039,6 +2449,14 @@ mod tests {
             "praxis_forum_get",
             "praxis_forum_post",
             "praxis_forum_reply",
+            "praxis_ports_forward",
+            "praxis_ports_list",
+            "praxis_ports_close",
+            "praxis_memory_list",
+            "praxis_memory_search",
+            "praxis_memory_create",
+            "praxis_memory_update",
+            "praxis_memory_delete",
         ]
         .into_iter()
         .collect();
@@ -2167,7 +2585,7 @@ mod tests {
             }))
             .await
             .expect("tools/list response");
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 16);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 24);
 
         let unknown = server
             .handle_message(json!({

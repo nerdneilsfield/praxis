@@ -208,7 +208,7 @@ max_unattended_wakes = 50
 # [agents.profiles.pi]
 # name = "Pi"
 # command = "npx"
-# args = ["-y", "pi-acp"]
+# args = ["-y", "pi-acp"]  # 或 ["-y", "@openma/pi-acp"]（也可直接 command = "pi-acp"）
 
 [decisions.write]
 on_timeout = "deny"
@@ -253,6 +253,15 @@ on_timeout = "deny"
 
 # 为响应预留的输出上限，须小于 context_window。不设置时按模型目录取值，没有则用 16384。
 # reserve_output_tokens = 16384
+#
+# 本地模型自动探测（无需 API key，服务启动后可在模型列表直接选用）：
+#   ollama              -> http://127.0.0.1:11434/v1
+#   lmstudio            -> http://127.0.0.1:1234/v1
+#   llama-cpp           -> http://127.0.0.1:8080/v1
+#   omlx / splash / vllm -> http://127.0.0.1:8000/v1（按响应头与 owned_by 自动区分）
+#   sglang              -> http://127.0.0.1:30000/v1
+# 若使用自定义端口或局域网地址，可在同目录 `models.json` 的 `providers` 中指定 `baseUrl`（无需 `apiKey`），
+# 例如 `{"providers": {"ollama": {"baseUrl": "http://192.168.1.50:11434/v1"}}}`，或直接设置 `model.base_url` 与 `api_key_env = ""`。
 
 # 按工作区绝对路径覆写该项目的记忆目录，路径相对工作区且不含 ..。不设置表示用项目配置或 .praxis/memories。
 # [workspaces."/absolute/path/to/repo"]

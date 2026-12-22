@@ -38,12 +38,16 @@ pub mod logging;
 mod mcp;
 #[cfg(feature = "local")]
 pub mod mcp_server;
+#[cfg(feature = "local")]
+pub mod memory;
 pub mod mode;
 #[cfg(feature = "local")]
 mod nickname;
 mod ops;
 #[cfg(feature = "local")]
 pub mod portable;
+#[cfg(feature = "local")]
+pub mod ports;
 #[cfg(feature = "local")]
 mod process;
 #[cfg(feature = "local")]

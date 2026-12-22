@@ -308,6 +308,22 @@ pub fn document() -> Value {
     add("session/blob", p, r);
 
     let p = generator
+        .subschema_for::<types::SessionUploadWriteParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::SessionUploadWriteResult>()
+        .to_value();
+    add("session/uploadWrite", p, r);
+
+    let p = generator
+        .subschema_for::<types::SessionUploadStatusParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::SessionUploadStatusResult>()
+        .to_value();
+    add("session/uploadStatus", p, r);
+
+    let p = generator
         .subschema_for::<types::SessionExportParams>()
         .to_value();
     let r = generator
@@ -397,6 +413,14 @@ pub fn document() -> Value {
     add("workspace/fileRead", p, r);
 
     let p = generator
+        .subschema_for::<types::WorkspaceFileReadChunkParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::WorkspaceFileReadChunkResult>()
+        .to_value();
+    add("workspace/fileReadChunk", p, r);
+
+    let p = generator
         .subschema_for::<types::WorkspaceFileWriteParams>()
         .to_value();
     let r = generator
@@ -439,6 +463,15 @@ pub fn document() -> Value {
         .subschema_for::<types::AuthStatusResult>()
         .to_value();
     add("auth/status", p, r);
+
+    let r_empty = generator.subschema_for::<types::EmptyResult>().to_value();
+    let p = generator.subschema_for::<types::AuthUseParams>().to_value();
+    add("auth/use", p, r_empty.clone());
+
+    let p = generator
+        .subschema_for::<types::AuthLogoutParams>()
+        .to_value();
+    add("auth/logout", p, r_empty);
 
     let p = generator
         .subschema_for::<types::SessionResolveParams>()
@@ -885,6 +918,107 @@ pub fn document() -> Value {
         .to_value();
     add("forum/delete", p, r);
 
+    let p = generator
+        .subschema_for::<types::PortsForwardParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::ForwardedPortInfo>()
+        .to_value();
+    add("ports/forward", p, r);
+
+    let p = generator
+        .subschema_for::<types::PortsListParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::PortsListResult>()
+        .to_value();
+    add("ports/list", p, r);
+
+    let p = generator.subschema_for::<types::PortsIdParams>().to_value();
+    let r = generator
+        .subschema_for::<types::ForwardedPortInfo>()
+        .to_value();
+    add("ports/get", p.clone(), r.clone());
+    add("ports/close", p, r);
+
+    let p = generator
+        .subschema_for::<types::PortsTunnelWriteParams>()
+        .to_value();
+    let r = generator.subschema_for::<types::EmptyResult>().to_value();
+    add("ports/tunnelWrite", p, r);
+
+    let p = generator
+        .subschema_for::<types::PortsTunnelCloseParams>()
+        .to_value();
+    let r = generator.subschema_for::<types::EmptyResult>().to_value();
+    add("ports/tunnelClose", p, r);
+
+    let p = generator
+        .subschema_for::<types::MemoryListParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::MemoryListResult>()
+        .to_value();
+    add("memory/list", p, r);
+
+    let p = generator
+        .subschema_for::<types::MemoryIdParams>()
+        .to_value();
+    let r = generator.subschema_for::<types::MemoryInfo>().to_value();
+    add("memory/get", p.clone(), r.clone());
+
+    let del_r = generator
+        .subschema_for::<types::MemoryDeleteResult>()
+        .to_value();
+    add("memory/delete", p, del_r);
+
+    let p = generator
+        .subschema_for::<types::MemoryCreateParams>()
+        .to_value();
+    add("memory/create", p, r.clone());
+
+    let p = generator
+        .subschema_for::<types::MemoryUpdateParams>()
+        .to_value();
+    add("memory/update", p, r);
+
+    let p = generator
+        .subschema_for::<types::MemorySearchParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::MemorySearchResult>()
+        .to_value();
+    add("memory/search", p, r);
+
+    let p = generator
+        .subschema_for::<types::MemorySettingsParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::MemorySettingsInfo>()
+        .to_value();
+    add("memory/settings", p, r.clone());
+
+    let p = generator
+        .subschema_for::<types::MemorySetSettingsParams>()
+        .to_value();
+    add("memory/setSettings", p, r);
+
+    let p = generator
+        .subschema_for::<types::MemoryDigestParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::MemoryDigestResult>()
+        .to_value();
+    add("memory/digest", p, r);
+
+    let p = generator
+        .subschema_for::<types::NotifySendParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::NotifySendResult>()
+        .to_value();
+    add("notify/send", p, r);
+
     let subscriptions = json!({
         "session/subscribe": {
             "unsubscribe": "session/unsubscribe",
@@ -939,6 +1073,12 @@ pub fn document() -> Value {
             "notification_method": "terminal/output",
             "params": generator.subschema_for::<types::TerminalSubscribeParams>().to_value(),
             "notification": generator.subschema_for::<types::TerminalOutputNotification>().to_value(),
+        },
+        "ports/tunnel": {
+            "unsubscribe": "ports/tunnelUnsubscribe",
+            "notification_method": "ports/tunnelData",
+            "params": generator.subschema_for::<types::PortsTunnelParams>().to_value(),
+            "notification": generator.subschema_for::<types::PortsTunnelNotification>().to_value(),
         }
     });
 

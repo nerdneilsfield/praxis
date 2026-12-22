@@ -421,6 +421,7 @@ export class SessionSyncManager {
       const id = String(payload.decision_id ?? "");
       if (id) store.removeDecision(id);
     } else if (notif.kind === "turn_finished") {
+      this.clearBackgroundBusy(store, notif.session_id);
       if (this.watchCaughtUp && this.markNotificationSeen(notif.session_id, notif.seq, notif.kind)) {
         if (store.soundEnabled) {
           playSound("done", { volume: store.soundVolume });
@@ -453,6 +454,7 @@ export class SessionSyncManager {
         );
       }
     } else if (notif.kind === "turn_failed") {
+      this.clearBackgroundBusy(store, notif.session_id);
       if (this.watchCaughtUp && this.markNotificationSeen(notif.session_id, notif.seq, notif.kind)) {
         const label = this.resolveSessionLabel(notif.session_id);
         const errMsg = String(payload.message ?? payload.error ?? payload.reason ?? "回合执行失败");
@@ -478,6 +480,8 @@ export class SessionSyncManager {
           },
         );
       }
+    } else if (notif.kind === "turn_cancelled") {
+      this.clearBackgroundBusy(store, notif.session_id);
     } else if (notif.kind === "goal_blocked") {
       const reason = String(payload.reason ?? "目标已阻塞");
       const category =
@@ -646,6 +650,25 @@ export class SessionSyncManager {
             .catch(() => {});
         }
       }
+    }
+  }
+
+  private clearBackgroundBusy(store: ReturnType<typeof useAppStore.getState>, sessionId: string): void {
+    const existing = store.sessions[sessionId];
+    if (!existing?.busy) return;
+    if (existing.loaded) {
+      store.applySessionState(sessionId, { busy: false, turn_id: null });
+    } else {
+      useAppStore.setState((s) => {
+        const cur = s.sessions[sessionId];
+        if (!cur || !cur.busy) return s;
+        return {
+          sessions: {
+            ...s.sessions,
+            [sessionId]: { ...cur, busy: false, turnId: null, progress: null },
+          },
+        };
+      });
     }
   }
 

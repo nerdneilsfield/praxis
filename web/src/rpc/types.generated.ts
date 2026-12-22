@@ -1560,6 +1560,68 @@ export interface SessionBlobResult {
   data: string;
 }
 /**
+ * Parameters for `session/uploadWrite`: stream a chunk of an uploaded file into the
+ * daemon host's temporary upload directory for a session.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "SessionUploadWriteParams".
+ */
+export interface SessionUploadWriteParams {
+  session_id: string;
+  /**
+   * Stable upload identifier (`[A-Za-z0-9_-]{1,64}`) grouping chunks into one temp folder.
+   */
+  upload_id: string;
+  /**
+   * Original file name (sanitized to a safe single filename component on the daemon).
+   */
+  name: string;
+  /**
+   * Byte offset for this chunk (`0` creates/truncates; `> 0` appends at exact offset).
+   */
+  offset?: number;
+  /**
+   * Base64-encoded chunk bytes (up to 1 MiB decoded per call).
+   */
+  data: string;
+  origin?: Origin | null;
+}
+/**
+ * Result for `session/uploadWrite`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "SessionUploadWriteResult".
+ */
+export interface SessionUploadWriteResult {
+  path: string;
+  name: string;
+  size: number;
+}
+/**
+ * Parameters for `session/uploadStatus`: query an in-progress upload file's current size.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "SessionUploadStatusParams".
+ */
+export interface SessionUploadStatusParams {
+  session_id: string;
+  upload_id: string;
+  name: string;
+  origin?: Origin | null;
+}
+/**
+ * Result for `session/uploadStatus`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "SessionUploadStatusResult".
+ */
+export interface SessionUploadStatusResult {
+  exists: boolean;
+  path: string;
+  name: string;
+  size: number;
+}
+/**
  * Parameters for `session/export`.
  *
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -1909,6 +1971,32 @@ export interface WorkspaceFileReadResult {
   unchanged?: boolean;
 }
 /**
+ * Parameters for `workspace/fileReadChunk`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "WorkspaceFileReadChunkParams".
+ */
+export interface WorkspaceFileReadChunkParams {
+  workspace: string;
+  path: string;
+  offset?: number;
+  limit?: number | null;
+  origin?: Origin | null;
+}
+/**
+ * Result for `workspace/fileReadChunk`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "WorkspaceFileReadChunkResult".
+ */
+export interface WorkspaceFileReadChunkResult {
+  path: string;
+  data: string;
+  size: number;
+  next_offset: number;
+  eof: boolean;
+}
+/**
  * Parameters for `workspace/fileWrite`.
  *
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -2094,6 +2182,30 @@ export interface QuotaWindow {
    * Window reset timestamp in Unix epoch milliseconds.
    */
   resets_at?: number | null;
+}
+/**
+ * Parameters for `auth/use`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "AuthUseParams".
+ */
+export interface AuthUseParams {
+  provider: string;
+  account?: string | null;
+  config?: string | null;
+  origin?: Origin | null;
+}
+/**
+ * Parameters for `auth/logout`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "AuthLogoutParams".
+ */
+export interface AuthLogoutParams {
+  provider: string;
+  account?: string | null;
+  config?: string | null;
+  origin?: Origin | null;
 }
 /**
  * Parameters for `session/resolve`.
@@ -3605,6 +3717,310 @@ export interface ForumDeletePostResult {
   deleted: boolean;
 }
 /**
+ * Parameters for `ports/forward`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "PortsForwardParams".
+ */
+export interface PortsForwardParams {
+  port: number;
+  label?: string | null;
+  session_id?: string | null;
+  workspace?: string | null;
+  origin?: Origin | null;
+}
+/**
+ * Metadata for a daemon-forwarded local loopback port.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "ForwardedPortInfo".
+ */
+export interface ForwardedPortInfo {
+  id: string;
+  port: number;
+  label?: string | null;
+  proxy_path: string;
+  session_id?: string | null;
+  workspace?: string | null;
+  created_at: number;
+}
+/**
+ * Parameters for `ports/list`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "PortsListParams".
+ */
+export interface PortsListParams {
+  session_id?: string | null;
+  origin?: Origin | null;
+}
+/**
+ * Result for `ports/list`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "PortsListResult".
+ */
+export interface PortsListResult {
+  ports: ForwardedPortInfo[];
+}
+/**
+ * Parameters for `ports/get` and `ports/close`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "PortsIdParams".
+ */
+export interface PortsIdParams {
+  id: string;
+  origin?: Origin | null;
+}
+/**
+ * Parameters for `ports/tunnelWrite`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "PortsTunnelWriteParams".
+ */
+export interface PortsTunnelWriteParams {
+  conn_id: string;
+  data_base64: string;
+  origin?: Origin | null;
+}
+/**
+ * Parameters for `ports/tunnelClose`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "PortsTunnelCloseParams".
+ */
+export interface PortsTunnelCloseParams {
+  conn_id: string;
+  origin?: Origin | null;
+}
+/**
+ * Parameters for `memory/list`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "MemoryListParams".
+ */
+export interface MemoryListParams {
+  scope?: string | null;
+  workspace?: string | null;
+  kind?: string | null;
+  tag?: string | null;
+  pinned?: boolean | null;
+  auto_inject?: boolean | null;
+  query?: string | null;
+  limit?: number | null;
+  offset?: number | null;
+  origin?: Origin | null;
+}
+/**
+ * Result for `memory/list`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "MemoryListResult".
+ */
+export interface MemoryListResult {
+  memories: MemoryInfo[];
+  settings: MemorySettingsInfo;
+}
+/**
+ * Persistent memory record returned by `memory/*` RPC methods.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "MemoryInfo".
+ */
+export interface MemoryInfo {
+  id: string;
+  scope: string;
+  workspace?: string | null;
+  kind: string;
+  title: string;
+  content: string;
+  tags?: string[];
+  importance: number;
+  pinned: boolean;
+  auto_inject: boolean;
+  source_session_id?: string | null;
+  file_path: string;
+  is_overview: boolean;
+  created_at: number;
+  updated_at: number;
+  last_accessed_at?: number | null;
+  access_count: number;
+}
+/**
+ * Memory recall settings returned by `memory/settings`, `memory/setSettings`, and `memory/list`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "MemorySettingsInfo".
+ */
+export interface MemorySettingsInfo {
+  mode: string;
+  max_items: number;
+  max_chars: number;
+}
+/**
+ * Parameters for `memory/get` and `memory/delete`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "MemoryIdParams".
+ */
+export interface MemoryIdParams {
+  id: string;
+  workspace?: string | null;
+  origin?: Origin | null;
+}
+/**
+ * Result for `memory/delete`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "MemoryDeleteResult".
+ */
+export interface MemoryDeleteResult {
+  deleted: boolean;
+}
+/**
+ * Parameters for `memory/create`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "MemoryCreateParams".
+ */
+export interface MemoryCreateParams {
+  scope: string;
+  workspace?: string | null;
+  kind: string;
+  title: string;
+  content: string;
+  tags?: string[] | null;
+  importance?: number | null;
+  pinned?: boolean | null;
+  auto_inject?: boolean | null;
+  source_session_id?: string | null;
+  origin?: Origin | null;
+}
+/**
+ * Parameters for `memory/update`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "MemoryUpdateParams".
+ */
+export interface MemoryUpdateParams {
+  id: string;
+  scope?: string | null;
+  workspace?: string | null;
+  kind?: string | null;
+  title?: string | null;
+  content?: string | null;
+  tags?: string[] | null;
+  importance?: number | null;
+  pinned?: boolean | null;
+  auto_inject?: boolean | null;
+  origin?: Origin | null;
+}
+/**
+ * Parameters for `memory/search`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "MemorySearchParams".
+ */
+export interface MemorySearchParams {
+  query: string;
+  scope?: string | null;
+  workspace?: string | null;
+  kind?: string | null;
+  limit?: number | null;
+  origin?: Origin | null;
+}
+/**
+ * Result for `memory/search`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "MemorySearchResult".
+ */
+export interface MemorySearchResult {
+  hits: MemoryHitInfo[];
+}
+/**
+ * Ranked memory hit returned by `memory/search`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "MemoryHitInfo".
+ */
+export interface MemoryHitInfo {
+  memory: MemoryInfo;
+  reason: string;
+  score: number;
+}
+/**
+ * Parameters for `memory/settings`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "MemorySettingsParams".
+ */
+export interface MemorySettingsParams {
+  workspace?: string | null;
+  origin?: Origin | null;
+}
+/**
+ * Parameters for `memory/setSettings`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "MemorySetSettingsParams".
+ */
+export interface MemorySetSettingsParams {
+  mode: string;
+  max_items?: number | null;
+  max_chars?: number | null;
+  workspace?: string | null;
+  origin?: Origin | null;
+}
+/**
+ * Parameters for `memory/digest`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "MemoryDigestParams".
+ */
+export interface MemoryDigestParams {
+  session_id: string;
+  scope?: string | null;
+  save?: boolean | null;
+  workspace?: string | null;
+  origin?: Origin | null;
+}
+/**
+ * Result for `memory/digest`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "MemoryDigestResult".
+ */
+export interface MemoryDigestResult {
+  memories: MemoryInfo[];
+  saved: boolean;
+}
+/**
+ * Parameters for `notify/send`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "NotifySendParams".
+ */
+export interface NotifySendParams {
+  url: string;
+  title?: string | null;
+  text: string;
+  kind?: string | null;
+  origin?: Origin | null;
+}
+/**
+ * Result for `notify/send`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "NotifySendResult".
+ */
+export interface NotifySendResult {
+  ok: boolean;
+  status: number;
+  body: string;
+}
+/**
  * Parameters for `session/subscribe`.
  *
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -3753,6 +4169,28 @@ export interface TerminalOutputNotification {
   exit_code?: number | null;
 }
 /**
+ * Parameters for `ports/tunnel`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "PortsTunnelParams".
+ */
+export interface PortsTunnelParams {
+  id: string;
+  origin?: Origin | null;
+}
+/**
+ * Notification payload sent under `ports/tunnelData`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "PortsTunnelNotification".
+ */
+export interface PortsTunnelNotification {
+  conn_id: string;
+  data_base64: string;
+  closed: boolean;
+  error?: string | null;
+}
+/**
  * Structured error `data` payload for `-32000` business errors.
  *
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -3807,6 +4245,8 @@ export interface RpcMethodMap {
   "session/historyPage": { params: SessionHistoryPageParams; result: SessionHistoryPageResult };
   "session/historyAround": { params: SessionHistoryAroundParams; result: SessionHistoryAroundResult };
   "session/blob": { params: SessionBlobParams; result: SessionBlobResult };
+  "session/uploadWrite": { params: SessionUploadWriteParams; result: SessionUploadWriteResult };
+  "session/uploadStatus": { params: SessionUploadStatusParams; result: SessionUploadStatusResult };
   "session/export": { params: SessionExportParams; result: SessionExportResult };
   "session/importPreview": { params: SessionImportPreviewParams; result: SessionImportPreviewResult };
   "session/import": { params: SessionImportParams; result: SessionImportResult };
@@ -3819,6 +4259,7 @@ export interface RpcMethodMap {
   "workspace/gitAction": { params: WorkspaceGitActionParams; result: WorkspaceGitActionResult };
   "workspace/complete": { params: WorkspaceCompleteParams; result: WorkspaceCompleteResult };
   "workspace/fileRead": { params: WorkspaceFileReadParams; result: WorkspaceFileReadResult };
+  "workspace/fileReadChunk": { params: WorkspaceFileReadChunkParams; result: WorkspaceFileReadChunkResult };
   "workspace/fileWrite": { params: WorkspaceFileWriteParams; result: WorkspaceFileWriteResult };
   "config/show": { params: ConfigShowParams; result: unknown };
   "skills/list": { params: WorkspaceConfigParams; result: unknown };
@@ -3826,6 +4267,8 @@ export interface RpcMethodMap {
   "mcp/list": { params: WorkspaceConfigParams; result: unknown };
   "doctor/run": { params: DoctorRunParams; result: unknown };
   "auth/status": { params: AuthStatusParams; result: AuthStatusResult };
+  "auth/use": { params: AuthUseParams; result: EmptyResult };
+  "auth/logout": { params: AuthLogoutParams; result: EmptyResult };
   "session/resolve": { params: SessionResolveParams; result: SessionResolveResult };
   "session/name": { params: SessionNameParams; result: SessionNameResult };
   "session/archive": { params: SessionArchiveParams; result: SessionArchiveResult };
@@ -3887,6 +4330,22 @@ export interface RpcMethodMap {
   "forum/reply": { params: ForumCreateReplyParams; result: ForumCreateReplyResult };
   "forum/update": { params: ForumUpdatePostParams; result: ForumUpdatePostResult };
   "forum/delete": { params: ForumDeletePostParams; result: ForumDeletePostResult };
+  "ports/forward": { params: PortsForwardParams; result: ForwardedPortInfo };
+  "ports/list": { params: PortsListParams; result: PortsListResult };
+  "ports/get": { params: PortsIdParams; result: ForwardedPortInfo };
+  "ports/close": { params: PortsIdParams; result: ForwardedPortInfo };
+  "ports/tunnelWrite": { params: PortsTunnelWriteParams; result: EmptyResult };
+  "ports/tunnelClose": { params: PortsTunnelCloseParams; result: EmptyResult };
+  "memory/list": { params: MemoryListParams; result: MemoryListResult };
+  "memory/get": { params: MemoryIdParams; result: MemoryInfo };
+  "memory/delete": { params: MemoryIdParams; result: MemoryDeleteResult };
+  "memory/create": { params: MemoryCreateParams; result: MemoryInfo };
+  "memory/update": { params: MemoryUpdateParams; result: MemoryInfo };
+  "memory/search": { params: MemorySearchParams; result: MemorySearchResult };
+  "memory/settings": { params: MemorySettingsParams; result: MemorySettingsInfo };
+  "memory/setSettings": { params: MemorySetSettingsParams; result: MemorySettingsInfo };
+  "memory/digest": { params: MemoryDigestParams; result: MemoryDigestResult };
+  "notify/send": { params: NotifySendParams; result: NotifySendResult };
 }
 
 export interface RpcSubscriptionMap {
@@ -3899,6 +4358,7 @@ export interface RpcSubscriptionMap {
   "agent/events": { unsubscribe: "agent/events/unwatch"; notificationMethod: "agent/events/notification"; params: PeerEventsParams; notification: SessionNotification };
   "session/events": { unsubscribe: "session/events/unwatch"; notificationMethod: "session/events/notification"; params: PeerEventsParams; notification: SessionNotification };
   "terminal/subscribe": { unsubscribe: "terminal/unsubscribe"; notificationMethod: "terminal/output"; params: TerminalSubscribeParams; notification: TerminalOutputNotification };
+  "ports/tunnel": { unsubscribe: "ports/tunnelUnsubscribe"; notificationMethod: "ports/tunnelData"; params: PortsTunnelParams; notification: PortsTunnelNotification };
 }
 
 export const RPC_SUBSCRIPTIONS = {
@@ -3911,6 +4371,7 @@ export const RPC_SUBSCRIPTIONS = {
   "agent/events": { unsubscribe: "agent/events/unwatch", notificationMethod: "agent/events/notification" },
   "session/events": { unsubscribe: "session/events/unwatch", notificationMethod: "session/events/notification" },
   "terminal/subscribe": { unsubscribe: "terminal/unsubscribe", notificationMethod: "terminal/output" },
+  "ports/tunnel": { unsubscribe: "ports/tunnelUnsubscribe", notificationMethod: "ports/tunnelData" },
 } as const;
 
 export type RpcMethodName = keyof RpcMethodMap;

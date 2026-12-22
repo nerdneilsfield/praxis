@@ -50,6 +50,30 @@ pub enum BtwCommand {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MemoryCommand {
+    List,
+    Mode(String),
+    Search(String),
+    Add {
+        global: bool,
+        title: String,
+        content: String,
+    },
+    Pin {
+        id: String,
+        pinned: bool,
+    },
+    Delete(String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PortsCommand {
+    List,
+    Forward { port: u16, label: Option<String> },
+    Close(String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HandoffCommand {
     Create {
         through_seq: Option<i64>,
@@ -59,6 +83,16 @@ pub enum HandoffCommand {
         format: Option<crate::rpc::types::HandoffFormat>,
         note: Option<String>,
         output: Option<String>,
+    },
+    Open {
+        through_seq: Option<i64>,
+        before: Option<i64>,
+        after: Option<i64>,
+        files: Vec<String>,
+        format: Option<crate::rpc::types::HandoffFormat>,
+        note: Option<String>,
+        output: Option<String>,
+        target: Option<String>,
     },
     Show {
         handoff_id: String,
@@ -165,9 +199,28 @@ pub enum Command {
     Terminal,
     /// `/handoff`: create or inspect a cross-agent handoff prompt / bundle.
     Handoff(HandoffCommand),
+    /// `/memory`: inspect and manage persistent memories.
+    Memory(MemoryCommand),
+    /// `/digest [global]`: distill memories from the active session.
+    Digest {
+        global: bool,
+    },
+    /// `/ports`: forward, list, or close local loopback ports.
+    Ports(PortsCommand),
+    /// `/advisor [target] <question>`: open a read-only second-opinion tab.
+    Advisor {
+        target: Option<String>,
+        question: String,
+    },
+    /// `/verify`: fact-check the latest assistant reply via `/btw`.
+    Verify(Option<String>),
+    /// `/trace`: summarize turns, tools, tokens, cache hit rate, and cost.
+    Trace,
+    /// `/attention`: jump to the highest-priority background tab needing input.
+    Attention,
 }
 
-const HANDOFF_USAGE: &str = "用法: /handoff [--file <路径>]... [--output <路径>] [--through-seq <N>] [--before <N>] [--after <N>] [--format prompt|bundle] [说明] | /handoff show <ID> [--output <路径>]";
+const HANDOFF_USAGE: &str = "用法: /handoff [--open [--target <目标>]] [--file <路径>]... [--output <路径>] [--through-seq <N>] [--before <N>] [--after <N>] [--format prompt|bundle] [说明] | /handoff show <ID> [--output <路径>]";
 
 fn handoff_command(arg: &str) -> Result<Command> {
     let mut rest = arg.trim();
@@ -207,6 +260,8 @@ fn handoff_command(arg: &str) -> Result<Command> {
     let mut files = Vec::new();
     let mut format = None;
     let mut output = None;
+    let mut open = false;
+    let mut target = None;
     let mut note_parts = Vec::new();
     let mut end_of_flags = false;
 
@@ -221,6 +276,20 @@ fn handoff_command(arg: &str) -> Result<Command> {
         }
         if !end_of_flags {
             match tok.as_str() {
+                "--open" => {
+                    open = true;
+                    rest = next.trim_start();
+                    continue;
+                }
+                "--target" => {
+                    let (val, tail) = split_word(next.trim_start()).ok_or(HANDOFF_USAGE)?;
+                    if val.is_empty() {
+                        return Err(HANDOFF_USAGE.into());
+                    }
+                    target = Some(val);
+                    rest = tail.trim_start();
+                    continue;
+                }
                 "--file" | "-f" => {
                     let (val, tail) = split_word(next.trim_start()).ok_or(HANDOFF_USAGE)?;
                     files.push(val);
@@ -289,7 +358,22 @@ fn handoff_command(arg: &str) -> Result<Command> {
     if format == Some(crate::rpc::types::HandoffFormat::Prompt) && !files.is_empty() {
         return Err("format=prompt 不能附带 --file；请使用 --format bundle 或省略 --format".into());
     }
+    if target.is_some() && !open {
+        return Err(HANDOFF_USAGE.into());
+    }
     let note = (!note_parts.is_empty()).then(|| note_parts.join(" "));
+    if open {
+        return Ok(Command::Handoff(HandoffCommand::Open {
+            through_seq,
+            before,
+            after,
+            files,
+            format,
+            note,
+            output,
+            target,
+        }));
+    }
     Ok(Command::Handoff(HandoffCommand::Create {
         through_seq,
         before,
@@ -299,6 +383,169 @@ fn handoff_command(arg: &str) -> Result<Command> {
         note,
         output,
     }))
+}
+
+const MEMORY_USAGE: &str = "用法: /memory [list|status|mode <auto|pinned|off>|search <关键词>|add [--global] [<标题> :: ]<内容>|pin <ID>|unpin <ID>|delete <ID>]";
+
+fn memory_command(arg: &str) -> Result<Command> {
+    let rest = arg.trim();
+    if rest.is_empty() {
+        return Ok(Command::Memory(MemoryCommand::List));
+    }
+    let (sub, tail) = rest
+        .split_once(char::is_whitespace)
+        .map_or((rest, ""), |(s, t)| (s, t.trim()));
+    match sub {
+        "list" | "status" if tail.is_empty() => Ok(Command::Memory(MemoryCommand::List)),
+        "mode" => {
+            if !matches!(tail, "auto" | "pinned" | "off") {
+                return Err("用法: /memory mode <auto|pinned|off>".into());
+            }
+            Ok(Command::Memory(MemoryCommand::Mode(tail.to_owned())))
+        }
+        "search" => {
+            if tail.is_empty() {
+                return Err("用法: /memory search <关键词>".into());
+            }
+            Ok(Command::Memory(MemoryCommand::Search(tail.to_owned())))
+        }
+        "add" => {
+            let mut global = false;
+            let mut body = tail;
+            loop {
+                if let Some(after) = body.strip_prefix("--global")
+                    && (after.is_empty() || after.starts_with(char::is_whitespace))
+                {
+                    global = true;
+                    body = after.trim_start();
+                    continue;
+                }
+                if let Some(before) = body.strip_suffix("--global")
+                    && (before.is_empty() || before.ends_with(char::is_whitespace))
+                {
+                    global = true;
+                    body = before.trim_end();
+                    continue;
+                }
+                break;
+            }
+            let body = body.trim();
+            if body.is_empty() {
+                return Err("用法: /memory add [--global] [<标题> :: ]<内容>".into());
+            }
+            let (title, content) = match body.split_once("::") {
+                Some((t, c)) => {
+                    let t = t.trim();
+                    let c = c.trim();
+                    if t.is_empty() || c.is_empty() {
+                        return Err("用法: /memory add [--global] [<标题> :: ]<内容>".into());
+                    }
+                    (t.to_owned(), c.to_owned())
+                }
+                None => {
+                    let first_line = body
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .unwrap_or(body);
+                    let title: String = first_line.chars().take(60).collect();
+                    (title, body.to_owned())
+                }
+            };
+            Ok(Command::Memory(MemoryCommand::Add {
+                global,
+                title,
+                content,
+            }))
+        }
+        "pin" => {
+            if tail.is_empty() || tail.contains(char::is_whitespace) {
+                return Err("用法: /memory pin <ID>".into());
+            }
+            Ok(Command::Memory(MemoryCommand::Pin {
+                id: tail.to_owned(),
+                pinned: true,
+            }))
+        }
+        "unpin" => {
+            if tail.is_empty() || tail.contains(char::is_whitespace) {
+                return Err("用法: /memory unpin <ID>".into());
+            }
+            Ok(Command::Memory(MemoryCommand::Pin {
+                id: tail.to_owned(),
+                pinned: false,
+            }))
+        }
+        "delete" => {
+            if tail.is_empty() || tail.contains(char::is_whitespace) {
+                return Err("用法: /memory delete <ID>".into());
+            }
+            Ok(Command::Memory(MemoryCommand::Delete(tail.to_owned())))
+        }
+        _ => Err(MEMORY_USAGE.into()),
+    }
+}
+
+fn ports_command(arg: &str) -> Result<Command> {
+    const USAGE: &str = "用法: /ports [list|forward <端口> [标签]|close <ID>]";
+    let rest = arg.trim();
+    if rest.is_empty() {
+        return Ok(Command::Ports(PortsCommand::List));
+    }
+    let (sub, tail) = rest
+        .split_once(char::is_whitespace)
+        .map_or((rest, ""), |(s, t)| (s, t.trim()));
+    match sub {
+        "list" if tail.is_empty() => Ok(Command::Ports(PortsCommand::List)),
+        "forward" => {
+            let (port_raw, label_raw) = tail
+                .split_once(char::is_whitespace)
+                .map_or((tail, ""), |(p, l)| (p, l.trim()));
+            let port: u16 = port_raw
+                .parse()
+                .ok()
+                .filter(|&p| p > 0)
+                .ok_or("用法: /ports forward <端口> [标签]")?;
+            let label = (!label_raw.is_empty()).then(|| label_raw.to_owned());
+            Ok(Command::Ports(PortsCommand::Forward { port, label }))
+        }
+        "close" => {
+            if tail.is_empty() || tail.contains(char::is_whitespace) {
+                return Err("用法: /ports close <ID>".into());
+            }
+            Ok(Command::Ports(PortsCommand::Close(tail.to_owned())))
+        }
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn advisor_command(arg: &str) -> Result<Command> {
+    const USAGE: &str = "用法: /advisor [target] <问题>";
+    let mut rest = arg.trim();
+    let mut target = None;
+    while let Some((tok, next)) = split_word(rest) {
+        if matches!(tok.as_str(), "--target" | "-t" | "--model" | "--profile") {
+            let (val, tail) = split_word(next.trim_start()).ok_or(USAGE)?;
+            if val.is_empty() {
+                return Err(USAGE.into());
+            }
+            target = Some(if tok == "--profile" && !val.starts_with("acp:") {
+                format!("acp:{val}")
+            } else {
+                val
+            });
+            rest = tail.trim_start();
+            continue;
+        }
+        break;
+    }
+    if rest.is_empty() {
+        return Err(USAGE.into());
+    }
+    Ok(Command::Advisor {
+        target,
+        question: rest.to_owned(),
+    })
 }
 
 const GOAL_USAGE: &str = "用法: /goal [--check <COMMAND>] [<text>|clear]";
@@ -749,6 +996,17 @@ pub fn parse(input: &str) -> Result<Command> {
             _ => Err("用法: /refine [global]".into()),
         },
         "/handoff" => handoff_command(arg),
+        "/memory" => memory_command(arg),
+        "/digest" => match arg {
+            "" => Ok(Command::Digest { global: false }),
+            "global" | "--global" => Ok(Command::Digest { global: true }),
+            _ => Err("用法: /digest [global]".into()),
+        },
+        "/ports" => ports_command(arg),
+        "/advisor" => advisor_command(arg),
+        "/verify" => Ok(Command::Verify((!arg.is_empty()).then(|| arg.to_owned()))),
+        "/trace" => bare(Command::Trace),
+        "/attention" => bare(Command::Attention),
         "!sh" | "!py" => Ok(Command::Turn(TurnOp::Execute {
             python: name == "!py",
             command: text_arg(&format!("{name} <program>"))?,
@@ -779,6 +1037,11 @@ impl Command {
                 | Command::PreviewFile(_)
                 | Command::EditFile(_)
                 | Command::Handoff(_)
+                | Command::Memory(_)
+                | Command::Digest { .. }
+                | Command::Ports(_)
+                | Command::Advisor { .. }
+                | Command::Verify(_)
         )
     }
 
@@ -1131,8 +1394,43 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "/handoff",
-        "生成或查看跨 Agent 交接总结 · [--file 路径] [--output 路径] [说明] | show <ID>",
-        "通过 daemon 生成紧凑的跨 Agent 交接 prompt（附带 through_seq、CLI 查询指针与可选文件快照），不自动发送也不破坏会话状态。\n用法: `/handoff [--file <路径>]... [--output <路径>] [--through-seq <N>] [--before <N>] [--after <N>] [--format prompt|bundle] [说明]`，或 `/handoff show <ID>`。弹窗内按 `y` 复制。",
+        "生成、打开或查看跨 Agent 交接总结 · [--open [目标]] [--file 路径] [说明] | show <ID>",
+        "通过 daemon 生成紧凑的跨 Agent 交接 prompt（附带 through_seq、CLI 查询指针与可选文件快照）。\n加 `--open [target]` 时自动新建会话（支持模型或 ACP profile）并发送交接 prompt 后切换过去。\n用法: `/handoff [--open [--target <目标>]] [--file <路径>]... [说明]` 或 `/handoff show <ID>`。",
+    ),
+    (
+        "/memory",
+        "管理记忆 · [list|mode|search|add|pin|unpin|delete]",
+        "`/memory` 或 `/memory list` 查看当前注入模式（auto/pinned/off）与记忆列表。\n`/memory mode <auto|pinned|off>` · `/memory search <关键词>` · `/memory add [--global] [<标题> :: ]<内容>` · `/memory pin|unpin|delete <ID>`。",
+    ),
+    (
+        "/digest",
+        "提炼当前会话记忆 · [global]",
+        "从当前会话已提交历史提炼记忆卡片并保存（默认项目级，加 `global` 保存到全局记忆）。",
+    ),
+    (
+        "/ports",
+        "管理本地端口转发 · [list|forward <port> [label]|close <id>]",
+        "`/ports` 或 `/ports list` 列出已转发端口。\n`/ports forward <端口> [标签]` 转发本地回环端口 · `/ports close <ID>` 关闭转发。",
+    ),
+    (
+        "/advisor",
+        "独立顾问第二意见 · [target] <问题>",
+        "收集当前会话紧凑交接上下文，在只读新会话（支持模型或 ACP profile）中给出独立第二意见与评审。\n用法: `/advisor [target] <问题>`。",
+    ),
+    (
+        "/verify",
+        "只读核查最近一条助手回复",
+        "提取当前标签页最近一条助手回复，通过 `/btw` 只读核查其中引用的 `file:line` 路径、符号、命令与 URL。",
+    ),
+    (
+        "/trace",
+        "查看当前会话追踪摘要 · 回合/工具/Token/缓存命中率/费用",
+        "从当前标签页已载入事件与用量汇总展示总回合数、工具执行次数、Token、Prompt Cache 命中率、费用与逐轮摘要。",
+    ),
+    (
+        "/attention",
+        "跳转到最需要处理的后台标签页 · Ctrl+X ! / u",
+        "跳转到优先级最高的后台标签页（优先等待决定的会话，其次未读失败/完成回合）；也可按 `Ctrl+X !` 或 `Ctrl+X u`。",
     ),
     (
         "/goal",
@@ -1219,7 +1517,7 @@ const KEYS: &[(&str, &str)] = &[
     ("Ctrl+D（空输入）/ Ctrl+Q", "退出，后台回合继续运行"),
     (
         "Ctrl+X 前缀键",
-        "n新建 t终端 aAgent w关闭 1-9 h/l切换 e编辑 z高度 p会话 o大纲 q队列 v展开 b旁路",
+        "n新建 t终端 aAgent w关闭 1-9 h/l切换 e编辑 z高度 p会话 o大纲 q队列 v展开 b旁路 !/u待处理",
     ),
     (
         "Ctrl+Tab / Ctrl+Shift+Tab",
@@ -1387,6 +1685,7 @@ pub fn takes_argument(name: &str) -> bool {
             | "/open"
             | "/preview"
             | "/edit"
+            | "/advisor"
     )
 }
 
@@ -1618,6 +1917,39 @@ mod tests {
             Command::Message(text) if text == crate::grill_prompt("缓存设计")
                 && text.contains("praxis.ask_user")
         ));
+        assert!(matches!(
+            parse("/memory").unwrap(),
+            Command::Memory(MemoryCommand::List)
+        ));
+        assert!(matches!(
+            parse("/memory mode pinned").unwrap(),
+            Command::Memory(MemoryCommand::Mode(ref m)) if m == "pinned"
+        ));
+        assert!(matches!(
+            parse("/memory add --global Key :: Value body").unwrap(),
+            Command::Memory(MemoryCommand::Add { global: true, ref title, ref content })
+                if title == "Key" && content == "Value body"
+        ));
+        assert!(matches!(
+            parse("/digest global").unwrap(),
+            Command::Digest { global: true }
+        ));
+        assert!(matches!(
+            parse("/ports forward 3000 dev server").unwrap(),
+            Command::Ports(PortsCommand::Forward { port: 3000, label: Some(ref l) }) if l == "dev server"
+        ));
+        assert!(matches!(
+            parse("/advisor openai/gpt-5.4 check this").unwrap(),
+            Command::Advisor { target: None, ref question } if question == "openai/gpt-5.4 check this"
+        ));
+        assert!(matches!(
+            parse("/handoff --open openai/gpt-5.4 focus tests").unwrap(),
+            Command::Handoff(HandoffCommand::Open { note: Some(ref n), .. })
+                if n == "openai/gpt-5.4 focus tests"
+        ));
+        assert!(matches!(parse("/verify").unwrap(), Command::Verify(None)));
+        assert!(matches!(parse("/trace").unwrap(), Command::Trace));
+        assert!(matches!(parse("/attention").unwrap(), Command::Attention));
     }
 
     #[test]

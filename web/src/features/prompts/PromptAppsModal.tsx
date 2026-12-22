@@ -1,0 +1,872 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
+import {
+  ArrowRight,
+  Blocks,
+  Plus,
+  Send,
+  Sparkles,
+  Trash2,
+  X,
+} from "lucide-react";
+
+export type PromptFieldType = "text" | "textarea" | "select" | "multiselect";
+
+export interface PromptAppField {
+  key: string;
+  label: string;
+  type: PromptFieldType;
+  placeholder?: string;
+  required?: boolean;
+  defaultValue?: string;
+  options?: string[];
+}
+
+export interface PromptAppRecipe {
+  id: string;
+  name: string;
+  description: string;
+  builtin?: boolean;
+  skill?: string;
+  mode?: string;
+  template: string;
+  fields: PromptAppField[];
+}
+
+export interface PromptAppsModalProps {
+  open: boolean;
+  onClose: () => void;
+  onRun: (
+    prompt: string,
+    opts?: { model?: string; mode?: string; autoSend?: boolean },
+  ) => void;
+  onInsert?: (prompt: string) => void;
+  availableSkills?: Array<{ name: string; description?: string }>;
+}
+
+const STORAGE_KEY = "praxis-prompt-apps-v1";
+
+const BUILTIN_RECIPES: PromptAppRecipe[] = [
+  {
+    id: "builtin-code-audit",
+    name: "深度代码审计",
+    description: "按指定维度审查模块或文件，定位真实缺陷与边界问题。",
+    builtin: true,
+    mode: "plan",
+    fields: [
+      {
+        key: "target",
+        label: "目标模块 / 文件",
+        type: "text",
+        placeholder: "例如：src/rpc/handlers.rs 或 web/src/features/chat/",
+        required: true,
+      },
+      {
+        key: "dimensions",
+        label: "关注维度（可多选）",
+        type: "multiselect",
+        options: ["正确性与边界条件", "并发与状态同步", "安全与权限边界", "性能与内存分配", "可维护性与重复逻辑"],
+        defaultValue: "正确性与边界条件, 并发与状态同步",
+      },
+      {
+        key: "output",
+        label: "输出要求",
+        type: "select",
+        options: [
+          "按严重程度列出问题（含文件行号、触发路径、最小修复建议）",
+          "仅列出阻塞发布的高危 Bug 与修复补丁",
+          "输出结构化审阅报告并给出可验证测试用例",
+        ],
+        defaultValue: "按严重程度列出问题（含文件行号、触发路径、最小修复建议）",
+      },
+    ],
+    template:
+      "请对以下目标执行深度代码审计：\n- 目标范围：{{target}}\n- 审查维度：{{dimensions}}\n- 输出要求：{{output}}\n\n要求：先追踪实际调用路径并读取源码再下结论，只报告可给出具体失败场景的问题。",
+  },
+  {
+    id: "builtin-root-cause-fix",
+    name: "根因排查与修复",
+    description: "先复现和定位根因，再按约束实施最小修复。",
+    builtin: true,
+    mode: "build",
+    fields: [
+      {
+        key: "symptom",
+        label: "现象 / 报错日志",
+        type: "textarea",
+        placeholder: "粘贴完整报错堆栈、异常现象或错误表现…",
+        required: true,
+      },
+      {
+        key: "repro",
+        label: "复现命令 / 触发步骤",
+        type: "text",
+        placeholder: "例如：cd web && bun run typecheck",
+      },
+      {
+        key: "constraints",
+        label: "改动约束",
+        type: "select",
+        options: [
+          "最小改动修复，不做无关重构，修复后跑对应测试验证",
+          "先给出根因分析与方案再动手修改",
+          "保留现有对外接口与行为兼容",
+        ],
+        defaultValue: "最小改动修复，不做无关重构，修复后跑对应测试验证",
+      },
+    ],
+    template:
+      "请排查并修复以下问题：\n\n## 现象与日志\n{{symptom}}\n\n## 复现方式\n{{repro}}\n\n## 改动约束\n{{constraints}}\n\n请先定位真实根因，再实施修复并运行验证。",
+  },
+  {
+    id: "builtin-arch-compare",
+    name: "架构方案对比",
+    description: "结合项目约束与参考实现，给出可落地的方案对比与选型。",
+    builtin: true,
+    mode: "plan",
+    fields: [
+      {
+        key: "background",
+        label: "需求背景与目标",
+        type: "textarea",
+        placeholder: "描述需要解决的问题、核心场景与预期收益…",
+        required: true,
+      },
+      {
+        key: "constraints",
+        label: "关键约束条件",
+        type: "text",
+        placeholder: "例如：低延迟、兼容离线运行、零额外运行时依赖",
+      },
+      {
+        key: "refs",
+        label: "参考项目 / 现有模块",
+        type: "text",
+        placeholder: "例如：OpenCode, jcode, 或仓库内 src/ports.rs",
+      },
+    ],
+    template:
+      "请针对以下需求进行架构方案设计与对比：\n- 需求背景：{{background}}\n- 约束条件：{{constraints}}\n- 参考项目/模块：{{refs}}\n\n请比较 2–3 个可行方案的适用条件、数据流与取舍，并给出推荐的最简落地方案。",
+  },
+  {
+    id: "builtin-research",
+    name: "科研 / 技术调研",
+    description: "系统调研技术路线、源码实现或论文方法，可联动已安装 Skill。",
+    builtin: true,
+    fields: [
+      {
+        key: "topic",
+        label: "调研主题",
+        type: "text",
+        placeholder: "例如：Rust 异步工作窃取调度器设计 / 3D Gaussian Splatting 压缩",
+        required: true,
+      },
+      {
+        key: "questions",
+        label: "重点问题",
+        type: "textarea",
+        placeholder: "列出最想搞清楚的 2–4 个关键问题…",
+      },
+      {
+        key: "format",
+        label: "输出格式",
+        type: "select",
+        options: [
+          "结论先行 + 方案对比表 + 关键源码/文献引用",
+          "分步原理解析 + 可运行最小验证思路",
+          "精简备忘录（重点列取舍与坑点）",
+        ],
+        defaultValue: "结论先行 + 方案对比表 + 关键源码/文献引用",
+      },
+      {
+        key: "skill",
+        label: "绑定 Skill（可选）",
+        type: "select",
+        options: ["无"],
+        defaultValue: "无",
+      },
+    ],
+    template:
+      "{{skill_prefix}}请围绕「{{topic}}」开展技术调研。\n\n## 重点关注问题\n{{questions}}\n\n## 输出格式\n{{format}}",
+  },
+];
+
+function loadCustomRecipes(): PromptAppRecipe[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (r): r is PromptAppRecipe =>
+        Boolean(r) &&
+        typeof r === "object" &&
+        typeof r.id === "string" &&
+        typeof r.name === "string" &&
+        typeof r.template === "string" &&
+        Array.isArray(r.fields),
+    );
+  } catch {
+    return [];
+  }
+}
+
+function saveCustomRecipes(items: PromptAppRecipe[]): void {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(items));
+  } catch {
+    // ignore
+  }
+}
+
+function initialValuesForRecipe(recipe: PromptAppRecipe): Record<string, string> {
+  const vals: Record<string, string> = {};
+  for (const f of recipe.fields) {
+    vals[f.key] = f.defaultValue ?? (f.type === "select" && f.options?.[0] ? f.options[0] : "");
+  }
+  return vals;
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function renderTemplate(recipe: PromptAppRecipe, values: Record<string, string>): string {
+  const selectedSkill = values.skill && values.skill !== "无" ? values.skill : recipe.skill;
+  const skillPrefix = selectedSkill ? `$${selectedSkill} ` : "";
+  let out = recipe.template.replace(/\{\{skill_prefix\}\}/g, () => skillPrefix);
+  for (const f of recipe.fields) {
+    const val = (values[f.key] ?? "").trim() || "（未填写）";
+    out = out.replace(new RegExp(`\\{\\{${escapeRegExp(f.key)}\\}\\}`, "g"), () => val);
+  }
+  if (!recipe.template.includes("{{skill_prefix}}") && skillPrefix) {
+    out = `${skillPrefix}${out}`;
+  }
+  return out.trim();
+}
+
+export const PromptAppsModal: React.FC<PromptAppsModalProps> = ({
+  open,
+  onClose,
+  onRun,
+  onInsert,
+  availableSkills = [],
+}) => {
+  const [customRecipes, setCustomRecipes] = useState<PromptAppRecipe[]>(() =>
+    loadCustomRecipes(),
+  );
+  const allRecipes = useMemo(
+    () => [...BUILTIN_RECIPES, ...customRecipes],
+    [customRecipes],
+  );
+
+  const [selectedId, setSelectedId] = useState<string>(BUILTIN_RECIPES[0].id);
+  const [values, setValues] = useState<Record<string, string>>(() =>
+    initialValuesForRecipe(BUILTIN_RECIPES[0]),
+  );
+
+  const [creating, setCreating] = useState(false);
+  const [newName, setNewName] = useState("");
+  const [newDesc, setNewDesc] = useState("");
+  const [newSkill, setNewSkill] = useState("");
+  const [newMode, setNewMode] = useState("");
+  const [newFieldsRaw, setNewFieldsRaw] = useState("target:目标对象:text\nnotes:补充说明:textarea");
+  const [newTemplate, setNewTemplate] = useState("请处理 {{target}}。\n补充要求：{{notes}}");
+
+  useEffect(() => {
+    const reload = (e?: Event) => {
+      const updated = loadCustomRecipes();
+      setCustomRecipes(updated);
+      const createdId = (e as CustomEvent<{ id?: string }> | undefined)?.detail?.id;
+      if (createdId) {
+        const found = updated.find((r) => r.id === createdId);
+        if (found) {
+          setCreating(false);
+          setSelectedId(found.id);
+          setValues(initialValuesForRecipe(found));
+        }
+      }
+    };
+    window.addEventListener("praxis:prompt-apps-updated", reload);
+    return () => window.removeEventListener("praxis:prompt-apps-updated", reload);
+  }, []);
+
+  useEffect(() => {
+    if (open) {
+      setCustomRecipes(loadCustomRecipes());
+    }
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [open, onClose]);
+
+  const activeRecipe = useMemo(
+    () => allRecipes.find((r) => r.id === selectedId) ?? allRecipes[0],
+    [allRecipes, selectedId],
+  );
+
+  const selectRecipe = (recipe: PromptAppRecipe) => {
+    setCreating(false);
+    setSelectedId(recipe.id);
+    setValues(initialValuesForRecipe(recipe));
+  };
+
+  const resolvedFields = useMemo(() => {
+    if (!activeRecipe) return [];
+    return activeRecipe.fields.map((f) => {
+      if (f.key === "skill" && f.type === "select") {
+        const opts = ["无", ...availableSkills.map((s) => s.name)];
+        return { ...f, options: Array.from(new Set(opts)) };
+      }
+      return f;
+    });
+  }, [activeRecipe, availableSkills]);
+
+  const renderedPrompt = useMemo(() => {
+    if (!activeRecipe) return "";
+    return renderTemplate(activeRecipe, values);
+  }, [activeRecipe, values]);
+
+  const toggleMultiselectOption = (key: string, opt: string) => {
+    const current = (values[key] ?? "")
+      .split(/[,，]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const exists = current.includes(opt);
+    const next = exists ? current.filter((x) => x !== opt) : [...current, opt];
+    setValues((prev) => ({ ...prev, [key]: next.join(", ") }));
+  };
+
+  const handleSaveCustom = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newName.trim() || !newTemplate.trim()) return;
+    const fields: PromptAppField[] = newFieldsRaw
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .map((line) => {
+        const [k, lbl, tp] = line.split(":").map((s) => s.trim());
+        const key = (k || "input").replace(/[^\p{L}\p{N}_-]+/gu, "_") || "input";
+        const type: PromptFieldType =
+          tp === "textarea" || tp === "select" ? tp : "text";
+        return {
+          key,
+          label: lbl || key,
+          type,
+        };
+      });
+
+    const created: PromptAppRecipe = {
+      id: `custom-${Date.now()}`,
+      name: newName.trim(),
+      description: newDesc.trim() || "自定义工作流模板",
+      skill: newSkill.trim() || undefined,
+      mode: newMode.trim() || undefined,
+      template: newTemplate.trim(),
+      fields,
+    };
+
+    const next = [...customRecipes, created];
+    setCustomRecipes(next);
+    saveCustomRecipes(next);
+    setCreating(false);
+    setNewName("");
+    setNewDesc("");
+    setNewSkill("");
+    setNewMode("");
+    selectRecipe(created);
+  };
+
+  const handleDeleteCustom = (id: string) => {
+    const next = customRecipes.filter((r) => r.id !== id);
+    setCustomRecipes(next);
+    saveCustomRecipes(next);
+    if (selectedId === id) {
+      selectRecipe(BUILTIN_RECIPES[0]);
+    }
+  };
+
+  const runOpts = useMemo(() => {
+    const mode = activeRecipe?.mode;
+    return mode ? { mode } : undefined;
+  }, [activeRecipe]);
+
+  const handleInsertToComposer = () => {
+    if (!renderedPrompt) return;
+    if (onInsert) {
+      onInsert(renderedPrompt);
+    } else {
+      onRun(renderedPrompt, { ...runOpts, autoSend: false });
+    }
+    onClose();
+  };
+
+  const handleSendDirectly = () => {
+    if (!renderedPrompt) return;
+    onRun(renderedPrompt, { ...runOpts, autoSend: true });
+    onClose();
+  };
+
+  if (!open || typeof document === "undefined") {
+    return null;
+  }
+
+  return createPortal(
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Prompt Apps 参数化工作流"
+      className="fixed inset-0 z-[105] flex items-center justify-center bg-black/70 p-3 backdrop-blur-xs sm:p-6"
+      onClick={onClose}
+    >
+      <div
+        className="praxis-animate-in flex h-[84dvh] max-h-[760px] w-full max-w-5xl flex-col overflow-hidden rounded-xl border shadow-2xl"
+        style={{
+          background: "var(--bg-surface)",
+          borderColor: "var(--border-strong)",
+          color: "var(--text-primary)",
+        }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Header */}
+        <div
+          className="flex shrink-0 items-center justify-between border-b px-4 py-3"
+          style={{ borderColor: "var(--border-subtle)" }}
+        >
+          <div className="flex items-center gap-2">
+            <Blocks size={16} style={{ color: "var(--accent)" }} />
+            <span className="text-sm font-semibold">Prompt Apps · 参数化工作流</span>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded border p-1 hover:bg-[var(--bg-hover)]"
+            style={{ borderColor: "var(--border-default)" }}
+            title="关闭 (Esc)"
+            aria-label="关闭 Prompt Apps"
+          >
+            <X size={14} />
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[auto_minmax(0,1fr)] md:grid-cols-[240px_1fr] md:grid-rows-none">
+          {/* Left recipe list */}
+          <div
+            className="flex max-h-40 min-h-0 flex-col border-b md:max-h-none md:border-r md:border-b-0"
+            style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+          >
+            <div className="flex items-center justify-between px-3 py-2 text-[11px]">
+              <span className="font-semibold" style={{ color: "var(--text-secondary)" }}>
+                模板列表 ({allRecipes.length})
+              </span>
+              <button
+                type="button"
+                onClick={() => setCreating(true)}
+                className="inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium hover:bg-[var(--bg-hover)]"
+                style={{ color: "var(--accent)" }}
+              >
+                <Plus size={12} />
+                <span>新建模板</span>
+              </button>
+            </div>
+
+            <div className="flex-1 space-y-1 overflow-y-auto px-2 pb-2 text-xs">
+              {allRecipes.map((r) => {
+                const active = !creating && activeRecipe?.id === r.id;
+                return (
+                  <div
+                    key={r.id}
+                    className="group flex items-start justify-between gap-1 rounded-lg border p-2 transition-colors"
+                    style={{
+                      borderColor: active ? "var(--accent-border)" : "transparent",
+                      background: active ? "var(--accent-soft)" : "transparent",
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => selectRecipe(r)}
+                      className="min-w-0 flex-1 text-left"
+                    >
+                      <div className="flex items-center gap-1.5">
+                        <Sparkles
+                          size={12}
+                          className="shrink-0"
+                          style={{ color: active ? "var(--accent)" : "var(--text-muted)" }}
+                        />
+                        <span
+                          className="truncate font-medium"
+                          style={{ color: active ? "var(--accent)" : "var(--text-primary)" }}
+                        >
+                          {r.name}
+                        </span>
+                      </div>
+                      <div
+                        className="mt-0.5 line-clamp-2 text-[10px]"
+                        style={{ color: "var(--text-muted)" }}
+                      >
+                        {r.description}
+                      </div>
+                    </button>
+                    {!r.builtin && (
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteCustom(r.id)}
+                        className="shrink-0 rounded p-1 opacity-60 hover:bg-[var(--bg-hover)] hover:opacity-100"
+                        style={{ color: "var(--danger)" }}
+                        title="删除自定义模板"
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Right form or creator */}
+          <div className="flex min-h-0 flex-col overflow-y-auto p-4 text-xs">
+            {creating ? (
+              <form onSubmit={handleSaveCustom} className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-semibold">新建自定义工作流模板</h3>
+                  <button
+                    type="button"
+                    onClick={() => setCreating(false)}
+                    className="rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+                    style={{ borderColor: "var(--border-default)" }}
+                  >
+                    返回
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                      模板名称 *
+                    </label>
+                    <input
+                      required
+                      value={newName}
+                      onChange={(e) => setNewName(e.target.value)}
+                      placeholder="例如：API 接口重构审查"
+                      className="w-full rounded border px-2.5 py-1.5"
+                      style={{ borderColor: "var(--border-default)", background: "var(--bg-input)" }}
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                      简介
+                    </label>
+                    <input
+                      value={newDesc}
+                      onChange={(e) => setNewDesc(e.target.value)}
+                      placeholder="简短说明适用场景"
+                      className="w-full rounded border px-2.5 py-1.5"
+                      style={{ borderColor: "var(--border-default)", background: "var(--bg-input)" }}
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                      绑定 Skill（可选）
+                    </label>
+                    <input
+                      value={newSkill}
+                      onChange={(e) => setNewSkill(e.target.value)}
+                      placeholder="例如：code-review（自动附加 $code-review）"
+                      className="w-full rounded border px-2.5 py-1.5"
+                      style={{ borderColor: "var(--border-default)", background: "var(--bg-input)" }}
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                      默认模式（可选）
+                    </label>
+                    <select
+                      value={newMode}
+                      onChange={(e) => setNewMode(e.target.value)}
+                      className="w-full rounded border px-2.5 py-1.5"
+                      style={{ borderColor: "var(--border-default)", background: "var(--bg-input)" }}
+                    >
+                      <option value="">跟随当前会话</option>
+                      <option value="plan">plan</option>
+                      <option value="build">build</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                    表单字段定义（每行一个：<code className="mono">key:显示名称:text|textarea</code>）
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={newFieldsRaw}
+                    onChange={(e) => setNewFieldsRaw(e.target.value)}
+                    className="mono w-full rounded border px-2.5 py-1.5"
+                    style={{ borderColor: "var(--border-default)", background: "var(--bg-input)" }}
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                    提示词模板 *（使用 <code className="mono">{"{{key}}"}</code> 引用字段）
+                  </label>
+                  <textarea
+                    required
+                    rows={5}
+                    value={newTemplate}
+                    onChange={(e) => setNewTemplate(e.target.value)}
+                    className="mono w-full rounded border px-2.5 py-1.5"
+                    style={{ borderColor: "var(--border-default)", background: "var(--bg-input)" }}
+                  />
+                </div>
+
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="submit"
+                    className="inline-flex items-center gap-1 rounded px-3 py-1.5 font-medium"
+                    style={{ background: "var(--accent)", color: "var(--text-inverse)" }}
+                  >
+                    <Plus size={13} />
+                    <span>保存模板</span>
+                  </button>
+                </div>
+              </form>
+            ) : activeRecipe ? (
+              <div className="flex min-h-0 flex-1 flex-col gap-3">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-sm font-semibold">{activeRecipe.name}</h3>
+                    {activeRecipe.mode && (
+                      <span
+                        className="mono rounded px-1.5 py-0.5 text-[10px]"
+                        style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                      >
+                        mode: {activeRecipe.mode}
+                      </span>
+                    )}
+                    {activeRecipe.skill && (
+                      <span
+                        className="mono rounded px-1.5 py-0.5 text-[10px]"
+                        style={{ background: "var(--signal-soft)", color: "var(--signal)" }}
+                      >
+                        ${activeRecipe.skill}
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-0.5 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    {activeRecipe.description}
+                  </p>
+                </div>
+
+                {/* Structured fields */}
+                <div className="space-y-3">
+                  {resolvedFields.map((field) => {
+                    const val = values[field.key] ?? "";
+                    if (field.type === "multiselect" && field.options) {
+                      const selectedSet = new Set(
+                        val
+                          .split(/[,，]/)
+                          .map((s) => s.trim())
+                          .filter(Boolean),
+                      );
+                      return (
+                        <div key={field.key}>
+                          <label
+                            className="mb-1.5 block font-medium"
+                            style={{ color: "var(--text-secondary)" }}
+                          >
+                            {field.label}
+                          </label>
+                          <div className="flex flex-wrap gap-1.5">
+                            {field.options.map((opt) => {
+                              const checked = selectedSet.has(opt);
+                              return (
+                                <button
+                                  key={opt}
+                                  type="button"
+                                  onClick={() => toggleMultiselectOption(field.key, opt)}
+                                  className="rounded-md border px-2 py-1 text-[11px] transition-colors"
+                                  style={
+                                    checked
+                                      ? {
+                                          borderColor: "var(--accent-border)",
+                                          background: "var(--accent-soft)",
+                                          color: "var(--accent)",
+                                        }
+                                      : {
+                                          borderColor: "var(--border-default)",
+                                          background: "var(--bg-canvas)",
+                                          color: "var(--text-secondary)",
+                                        }
+                                  }
+                                >
+                                  {checked ? "✓ " : ""}
+                                  {opt}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    if (field.type === "select" && field.options) {
+                      return (
+                        <div key={field.key}>
+                          <label
+                            className="mb-1 block font-medium"
+                            style={{ color: "var(--text-secondary)" }}
+                          >
+                            {field.label}
+                          </label>
+                          <select
+                            value={val}
+                            onChange={(e) =>
+                              setValues((prev) => ({ ...prev, [field.key]: e.target.value }))
+                            }
+                            className="w-full rounded-md border px-2.5 py-1.5 text-xs"
+                            style={{
+                              borderColor: "var(--border-default)",
+                              background: "var(--bg-input)",
+                            }}
+                          >
+                            {field.options.map((opt) => (
+                              <option key={opt} value={opt}>
+                                {opt}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      );
+                    }
+
+                    if (field.type === "textarea") {
+                      return (
+                        <div key={field.key}>
+                          <label
+                            className="mb-1 block font-medium"
+                            style={{ color: "var(--text-secondary)" }}
+                          >
+                            {field.label}
+                          </label>
+                          <textarea
+                            rows={3}
+                            value={val}
+                            onChange={(e) =>
+                              setValues((prev) => ({ ...prev, [field.key]: e.target.value }))
+                            }
+                            placeholder={field.placeholder}
+                            className="w-full rounded-md border px-2.5 py-1.5 text-xs"
+                            style={{
+                              borderColor: "var(--border-default)",
+                              background: "var(--bg-input)",
+                            }}
+                          />
+                        </div>
+                      );
+                    }
+
+                    return (
+                      <div key={field.key}>
+                        <label
+                          className="mb-1 block font-medium"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          {field.label}
+                        </label>
+                        <input
+                          value={val}
+                          onChange={(e) =>
+                            setValues((prev) => ({ ...prev, [field.key]: e.target.value }))
+                          }
+                          placeholder={field.placeholder}
+                          className="w-full rounded-md border px-2.5 py-1.5 text-xs"
+                          style={{
+                            borderColor: "var(--border-default)",
+                            background: "var(--bg-input)",
+                          }}
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Live prompt preview */}
+                <div className="mt-auto pt-2">
+                  <div
+                    className="mb-1 text-[11px] font-medium"
+                    style={{ color: "var(--text-secondary)" }}
+                  >
+                    生成提示词预览
+                  </div>
+                  <pre
+                    className="mono max-h-36 overflow-y-auto whitespace-pre-wrap rounded-lg border p-2.5 text-[11px] leading-relaxed"
+                    style={{
+                      borderColor: "var(--border-subtle)",
+                      background: "var(--bg-code)",
+                      color: "var(--text-secondary)",
+                    }}
+                  >
+                    {renderedPrompt}
+                  </pre>
+                </div>
+
+                {/* Footer actions */}
+                <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={onClose}
+                    className="rounded-md border px-3 py-1.5 hover:bg-[var(--bg-hover)]"
+                    style={{ borderColor: "var(--border-default)" }}
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleInsertToComposer}
+                    className="inline-flex items-center gap-1 rounded-md border px-3 py-1.5 font-medium hover:bg-[var(--bg-hover)]"
+                    style={{
+                      borderColor: "var(--accent-border)",
+                      background: "var(--accent-soft)",
+                      color: "var(--accent)",
+                    }}
+                  >
+                    <ArrowRight size={13} />
+                    <span>填入输入框</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSendDirectly}
+                    className="inline-flex items-center gap-1 rounded-md px-3.5 py-1.5 font-medium"
+                    style={{ background: "var(--accent)", color: "var(--text-inverse)" }}
+                  >
+                    <Send size={13} />
+                    <span>直接发送</span>
+                  </button>
+                </div>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+};

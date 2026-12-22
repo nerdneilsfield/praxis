@@ -1,6 +1,6 @@
 ---
 name: praxis-host
-description: Read before calling the host from Bash with `praxis host ...` (outputs, history, background processes, skills, MCP, child agents, context control, schedules, web fetch/scrape/map/crawl/search).
+description: Read before calling the host from Bash with `praxis host ...` (outputs, history, background processes, skills, MCP, child agents, context control, schedules, port forwarding, memory, web fetch/scrape/map/crawl/search).
 ---
 
 # `praxis host` from Bash
@@ -27,6 +27,12 @@ praxis host web scrape [--format FMT]... [--full-page] [--include-tag TAG]... [-
 praxis host web map [--search TEXT] [--limit N] [--include-path PATH]... [--exclude-path PATH]... [--backend BACKEND] URL
 praxis host web crawl [URL] [--job-id ID] [--limit N] [--max-depth N] [--include-path PATH]... [--exclude-path PATH]... [--backend BACKEND]
 praxis host web search [--limit N] [--backend BACKEND] QUERY
+praxis host ports forward PORT [--label LABEL] | list | close ID
+praxis host memory list [--scope project|global] [--kind KIND] [--query QUERY] [-n|--limit N]
+praxis host memory search QUERY [--scope project|global] [--kind KIND] [-n|--limit N]
+praxis host memory create TITLE CONTENT [--scope project|global] [--kind fact|preference|decision|episode] [--tag TAG]... [--importance 1..5] [--pinned] [--no-auto-inject]
+praxis host memory update ID [--title TEXT] [--content TEXT] [--kind KIND] [--tag TAG]... [--importance 1..5] [--pinned BOOL] [--auto-inject BOOL]
+praxis host memory delete ID
 praxis host sleep SECONDS      # rest without using tokens, at most 12 h; a new message for this session ends it early (needs the daemon)
 ```
 
@@ -35,6 +41,9 @@ Examples:
 ```bash
 praxis host output lines out-7 --contains "error" --limit 20     # read the rest of a truncated result
 id=$(praxis host process start "npm run dev" | jq -r .taskId); praxis host process read "$id"
+praxis host ports forward 5173 --label "vite dev"                # expose dev server via proxy_path in Praxis Web/Desktop
+praxis host memory create "Build command" "Use cargo test --lib" --kind fact --tag build
+praxis host memory search "cargo test" --scope project -n 5
 praxis host mcp call files read_file '{"path":"a.txt"}'
 id=$(praxis host agent spawn --name tests "run the tests and report failures" | jq -r .session_id); praxis host agent wait "$id"
 ```

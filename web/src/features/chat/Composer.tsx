@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useQuery } from "@tanstack/react-query";
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   Check,
@@ -8,15 +10,18 @@ import {
   CornerDownLeft,
   Cpu,
   FastForward,
+  FileText,
   Gauge,
   GripVertical,
-  ImagePlus,
+  Loader2,
   Maximize2,
   MessageSquarePlus,
   Minimize2,
+  Paperclip,
   Pause,
   Pencil,
   Play,
+  RotateCcw,
   Search,
   Send,
   Shield,
@@ -26,10 +31,21 @@ import {
   X,
 } from "lucide-react";
 import { rpc, newClientMsgId } from "../../rpc/client";
-import { prepareImageAttachment } from "../../rpc/auth";
+import {
+  abortUploadController,
+  clearUploadController,
+  generateUploadId,
+  isCurrentUploadController,
+  isSupportedVisionImage,
+  prepareImageAttachment,
+  registerUploadController,
+  uploadSessionFileResumable,
+} from "../../rpc/auth";
 import type { InboxEntry } from "../../rpc/types.generated";
-import type { LiveSessionState } from "../../stores/app";
+import type { DraftFile, LiveSessionState, SessionDraft } from "../../stores/app";
 import { useAppStore } from "../../stores/app";
+import { formatDraftComments, type DraftComment } from "../../components/SelectionCommentBar";
+import { ZoomLightbox } from "../../components/ZoomLightbox";
 import { SLASH_COMMANDS, executeSlashOrBang } from "./slashCommands";
 import { ContextRing } from "./ContextRing";
 import { InlineDecisionDock } from "./InlineDecisionDock";
@@ -49,13 +65,14 @@ interface CatalogModel {
   usable?: boolean;
 }
 
-const EFFORT_OPTIONS: Array<{ value: string; label: string }> = [
-  { value: "low", label: "低" },
-  { value: "medium", label: "中" },
-  { value: "high", label: "高" },
-  { value: "xhigh", label: "极高" },
-  { value: "max", label: "最大" },
-];
+const EMPTY_FILES: DraftFile[] = [];
+const EMPTY_COMMENTS: DraftComment[] = [];
+const EMPTY_DRAFT: SessionDraft = {
+  text: "",
+  images: [],
+  files: EMPTY_FILES,
+  comments: EMPTY_COMMENTS,
+};
 
 function shortModelName(model: string): string {
   if (!model) return "选择模型";
@@ -73,10 +90,19 @@ function isCursorOnLastLine(el: HTMLTextAreaElement): boolean {
   return !el.value.slice(el.selectionEnd).includes("\n");
 }
 
+const EFFORT_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: "low", label: "低" },
+  { value: "medium", label: "中" },
+  { value: "high", label: "高" },
+  { value: "xhigh", label: "极高" },
+  { value: "max", label: "最大" },
+];
+
 export interface ComposerProps {
   sessionId: string;
   workspace: string;
   isAcp: boolean;
+  isPrimary?: boolean;
   currentMode?: string;
   activeShow?: Record<string, unknown> | null;
   activeUsage?: Record<string, unknown> | null;
@@ -90,6 +116,7 @@ export const Composer: React.FC<ComposerProps> = ({
   sessionId,
   workspace,
   isAcp,
+  isPrimary = true,
   currentMode,
   activeShow,
   activeUsage,
@@ -98,16 +125,28 @@ export const Composer: React.FC<ComposerProps> = ({
   onRefreshSession,
   onJumpToSeq,
 }) => {
-  const draft = useAppStore((s) => s.drafts[sessionId]) ?? { text: "", images: [] };
+  const draft = useAppStore((s) => s.drafts[sessionId]) ?? EMPTY_DRAFT;
+  const draftFiles = draft.files ?? EMPTY_FILES;
+  const draftComments = draft.comments ?? EMPTY_COMMENTS;
+  const hasUploadingFiles = draftFiles.some((f) => f.uploading);
+  const readyDraftFiles = draftFiles.filter(
+    (f) => !f.uploading && !f.paused && !f.error && Boolean(f.path),
+  );
   const composerHistory = useAppStore((s) => s.composerHistory);
   const pushComposerHistory = useAppStore((s) => s.pushComposerHistory);
   const setDraftText = useAppStore((s) => s.setDraftText);
   const addDraftImage = useAppStore((s) => s.addDraftImage);
   const removeDraftImage = useAppStore((s) => s.removeDraftImage);
+  const addDraftFile = useAppStore((s) => s.addDraftFile);
+  const updateDraftFile = useAppStore((s) => s.updateDraftFile);
+  const removeDraftFile = useAppStore((s) => s.removeDraftFile);
+  const removeDraftComment = useAppStore((s) => s.removeDraftComment);
   const clearDraft = useAppStore((s) => s.clearDraft);
   const setPendingQueue = useAppStore((s) => s.setPendingQueue);
   const setBtwOpen = useAppStore((s) => s.setBtwOpen);
+  const openWorkspaceFile = useAppStore((s) => s.openWorkspaceFile);
   const pushToast = useAppStore((s) => s.pushToast);
+  const chatWide = useAppStore((s) => s.chatWide);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const expandedTextareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -118,6 +157,7 @@ export const Composer: React.FC<ComposerProps> = ({
   const modeMenuRef = useRef<HTMLDivElement | null>(null);
   const extraMenuRef = useRef<HTMLDivElement | null>(null);
   const dragDepthRef = useRef(0);
+  const [lightboxImage, setLightboxImage] = useState<{ url: string; name?: string } | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
   const [slashNavigated, setSlashNavigated] = useState(false);
@@ -127,6 +167,7 @@ export const Composer: React.FC<ComposerProps> = ({
   const [skillIndex, setSkillIndex] = useState(0);
   const [skillDismissed, setSkillDismissed] = useState(false);
   const [editingQueueSeq, setEditingQueueSeq] = useState<number | null>(null);
+  const preQueueEditTextRef = useRef<{ seq: number; text: string } | null>(null);
   const [historyIdx, setHistoryIdx] = useState<number | null>(null);
   const [dragSeq, setDragSeq] = useState<number | null>(null);
   const [dropTarget, setDropTarget] = useState<{ seq: number; pos: "before" | "after" } | null>(null);
@@ -215,6 +256,7 @@ export const Composer: React.FC<ComposerProps> = ({
   // Reset per-session transient composer state when switching sessions.
   useEffect(() => {
     setEditingQueueSeq(null);
+    preQueueEditTextRef.current = null;
     setAtFiles([]);
     setAtIndex(0);
     setSkillIndex(0);
@@ -249,15 +291,17 @@ export const Composer: React.FC<ComposerProps> = ({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") {
+        if (lightboxImage || useAppStore.getState().activeModal !== null) return;
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation();
         setExpandedEditorOpen(false);
         requestAnimationFrame(() => textareaRef.current?.focus());
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [expandedEditorOpen]);
+  }, [expandedEditorOpen, lightboxImage]);
 
   const isCoarse =
     typeof window !== "undefined" && window.matchMedia("(pointer: coarse)").matches;
@@ -421,46 +465,154 @@ export const Composer: React.FC<ComposerProps> = ({
     [draft.text, sessionId, setDraftText],
   );
 
+  const formatFileSize = (bytes: number) => {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  };
+
+  const composeTextWithFiles = (rawText: string, files: DraftFile[]) => {
+    const ready = files.filter((f) => !f.uploading && !f.paused && !f.error && Boolean(f.path));
+    if (ready.length === 0) return rawText;
+    const lines = ready.map((f) => `- ${f.name} (${formatFileSize(f.size)}): ${f.path}`);
+    const block = `[已上传附件]\n${lines.join("\n")}`;
+    return rawText ? `${rawText}\n\n${block}` : block;
+  };
+
+  const startFileUpload = useCallback(
+    (targetSessionId: string, fileId: string, file: File, resumeUploadId?: string) => {
+      const ctrl = new AbortController();
+      registerUploadController(targetSessionId, fileId, ctrl);
+      const effectiveUploadId = resumeUploadId || generateUploadId();
+      const getLiveFile = () =>
+        useAppStore
+          .getState()
+          .drafts[targetSessionId]?.files?.find((f) => f.id === fileId);
+
+      updateDraftFile(targetSessionId, fileId, {
+        uploadId: effectiveUploadId,
+        uploading: true,
+        paused: false,
+        error: undefined,
+      });
+      void (async () => {
+        try {
+          const uploaded = await uploadSessionFileResumable(targetSessionId, file, {
+            uploadId: effectiveUploadId,
+            signal: ctrl.signal,
+            onProgress: ({ pct, uploadId }) => {
+              if (ctrl.signal.aborted || !isCurrentUploadController(fileId, ctrl)) return;
+              const current = getLiveFile();
+              if (!current || current.paused) return;
+              updateDraftFile(targetSessionId, fileId, { progress: pct, uploadId });
+            },
+          });
+          if (!isCurrentUploadController(fileId, ctrl)) return;
+          clearUploadController(fileId, ctrl);
+          if (ctrl.signal.aborted) return;
+          const current = getLiveFile();
+          if (!current || current.paused) return;
+          updateDraftFile(targetSessionId, fileId, {
+            name: uploaded.name,
+            size: uploaded.size,
+            mime: uploaded.mime,
+            path: uploaded.path,
+            uploadId: uploaded.uploadId,
+            progress: 100,
+            uploading: false,
+            paused: false,
+            error: undefined,
+          });
+        } catch (err) {
+          if (!isCurrentUploadController(fileId, ctrl)) return;
+          clearUploadController(fileId, ctrl);
+          const current = getLiveFile();
+          if (!current) return;
+          if (ctrl.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
+            updateDraftFile(targetSessionId, fileId, { uploading: false, paused: true });
+            return;
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          updateDraftFile(targetSessionId, fileId, {
+            uploading: false,
+            paused: false,
+            error: msg,
+          });
+          pushToast("error", `上传 ${file.name || "文件"} 失败: ${msg}`);
+        }
+      })();
+    },
+    [pushToast, updateDraftFile],
+  );
+
+  const pauseFileUpload = useCallback(
+    (fileId: string) => {
+      abortUploadController(fileId);
+      updateDraftFile(sessionId, fileId, { uploading: false, paused: true });
+    },
+    [sessionId, updateDraftFile],
+  );
+
+  const cancelAndRemoveFile = useCallback(
+    (fileId: string) => {
+      abortUploadController(fileId);
+      removeDraftFile(sessionId, fileId);
+    },
+    [removeDraftFile, sessionId],
+  );
+
   const handleFiles = async (files: FileList | File[]) => {
-    for (const f of Array.from(files)) {
-      if (!f.type.startsWith("image/")) continue;
-      try {
-        const prepared = await prepareImageAttachment(f);
-        const previewUrl = URL.createObjectURL(f);
-        addDraftImage(sessionId, { ...prepared, previewUrl });
-      } catch (err) {
-        pushToast("error", `处理图片失败: ${err instanceof Error ? err.message : String(err)}`);
+    const all = Array.from(files);
+    for (const f of all) {
+      if (isSupportedVisionImage(f)) {
+        try {
+          const prepared = await prepareImageAttachment(f);
+          const previewUrl = URL.createObjectURL(f);
+          addDraftImage(sessionId, { ...prepared, previewUrl });
+        } catch (err) {
+          pushToast("error", `处理图片失败: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        continue;
       }
+
+      const id = newClientMsgId();
+      const uploadId = generateUploadId();
+      addDraftFile(sessionId, {
+        id,
+        uploadId,
+        name: f.name || "upload.bin",
+        size: f.size,
+        mime: f.type || "application/octet-stream",
+        uploading: true,
+        progress: 0,
+        paused: false,
+        fileRef: f,
+      });
+      startFileUpload(sessionId, id, f, uploadId);
     }
   };
 
   const handleDroppedFiles = async (fileList: FileList | File[]) => {
-    const all = Array.from(fileList);
-    if (all.length === 0) return;
-
-    const imageFiles: File[] = [];
-    const refFiles: File[] = [];
-
-    for (const f of all) {
-      if (f.type.startsWith("image/")) imageFiles.push(f);
-      else refFiles.push(f);
-    }
-
-    if (imageFiles.length > 0) {
-      await handleFiles(imageFiles);
-    }
-
-    if (refFiles.length > 0) {
-      const refs = refFiles
-        .map((f) => `@${(f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name}`)
-        .join(" ");
-      const cur = useAppStore.getState().drafts[sessionId]?.text ?? "";
-      const sep = cur && !/\s$/.test(cur) ? " " : "";
-      setDraftText(sessionId, `${cur}${sep}${refs} `);
-      textareaRef.current?.focus();
-      pushToast("ok", `已插入文件引用 ${refs}`);
-    }
+    if (fileList.length === 0) return;
+    await handleFiles(fileList);
+    textareaRef.current?.focus();
   };
+
+  const handleDroppedFilesRef = useRef(handleDroppedFiles);
+  handleDroppedFilesRef.current = handleDroppedFiles;
+
+  useEffect(() => {
+    if (!isPrimary) return;
+    const onGlobalDropFiles = (e: Event) => {
+      const ce = e as CustomEvent<{ files?: File[] }>;
+      const dropped = ce.detail?.files;
+      if (dropped && dropped.length > 0) {
+        void handleDroppedFilesRef.current(dropped);
+      }
+    };
+    window.addEventListener("praxis:drop-files", onGlobalDropFiles);
+    return () => window.removeEventListener("praxis:drop-files", onGlobalDropFiles);
+  }, [isPrimary]);
 
   const selectModel = async (modelKey: string) => {
     if (!modelKey || modelBusy) return;
@@ -538,7 +690,18 @@ export const Composer: React.FC<ComposerProps> = ({
   };
 
   const sendAction = async (mode: "auto" | "queue" | "steer" | "redirect") => {
-    const text = draft.text.trim();
+    if (hasUploadingFiles) {
+      pushToast("info", "文件仍在上传中，请稍候");
+      return;
+    }
+    const rawText = draft.text.trim();
+    const commentsBlock = formatDraftComments(draftComments);
+    const textWithComments = commentsBlock
+      ? rawText
+        ? `${rawText}\n\n${commentsBlock}`
+        : commentsBlock
+      : rawText;
+    const text = composeTextWithFiles(textWithComments, draftFiles);
     const images = draft.images.map(({ mime, data, name }) => ({ mime, data, name }));
     if (!text && images.length === 0) return;
 
@@ -556,6 +719,7 @@ export const Composer: React.FC<ComposerProps> = ({
           client_msg_id: newClientMsgId(),
         });
         setEditingQueueSeq(null);
+        preQueueEditTextRef.current = null;
         clearDraft(sessionId);
         const p = await rpc.call("session/pending", { session_id: sessionId });
         setPendingQueue(sessionId, p.pending, p.paused);
@@ -564,8 +728,13 @@ export const Composer: React.FC<ComposerProps> = ({
       }
 
       // Slash commands or !sh / !py
-      if (mode === "auto" && (text.startsWith("/") || text.startsWith("!sh ") || text.startsWith("!py "))) {
-        const handled = await executeSlashOrBang(text, {
+      if (
+        mode === "auto" &&
+        readyDraftFiles.length === 0 &&
+        draftComments.length === 0 &&
+        (rawText.startsWith("/") || rawText.startsWith("!sh ") || rawText.startsWith("!py "))
+      ) {
+        const handled = await executeSlashOrBang(rawText, {
           sessionId,
           workspace,
           busy: live.busy,
@@ -576,7 +745,7 @@ export const Composer: React.FC<ComposerProps> = ({
           onJumpToSeq,
         });
         if (handled) {
-          pushComposerHistory(text);
+          pushComposerHistory(rawText);
           setHistoryIdx(null);
           clearDraft(sessionId);
           return;
@@ -635,7 +804,7 @@ export const Composer: React.FC<ComposerProps> = ({
     if (!text || isAcp) return;
     pushComposerHistory(text);
     setHistoryIdx(null);
-    clearDraft(sessionId);
+    setDraftText(sessionId, "");
     onStartBtw(text);
   };
 
@@ -655,6 +824,7 @@ export const Composer: React.FC<ComposerProps> = ({
       if (e.key !== "Escape" || e.defaultPrevented) return;
       if (e.target === textareaRef.current) return;
       if (useAppStore.getState().activeModal) return;
+      if (lightboxImage || document.body.querySelector('[role="dialog"][aria-modal="true"]')) return;
       if (slashMatches.length > 0 || atFiles.length > 0 || skillMatches.length > 0) return;
       const activeEl = document.activeElement as HTMLElement | null;
       if (
@@ -670,8 +840,10 @@ export const Composer: React.FC<ComposerProps> = ({
       }
       if (editingQueueSeq !== null) {
         e.preventDefault();
+        const prevText = preQueueEditTextRef.current?.text ?? "";
+        preQueueEditTextRef.current = null;
         setEditingQueueSeq(null);
-        clearDraft(sessionId);
+        setDraftText(sessionId, prevText);
         return;
       }
       if (live.busy) {
@@ -684,11 +856,12 @@ export const Composer: React.FC<ComposerProps> = ({
   }, [
     live.busy,
     editingQueueSeq,
+    lightboxImage,
     slashMatches.length,
     atFiles.length,
     skillMatches.length,
     sessionId,
-    clearDraft,
+    setDraftText,
     cancelTurn,
   ]);
 
@@ -713,11 +886,16 @@ export const Composer: React.FC<ComposerProps> = ({
       }
       if (editingQueueSeq !== null) {
         e.preventDefault();
+        const prevText = preQueueEditTextRef.current?.text ?? "";
+        preQueueEditTextRef.current = null;
         setEditingQueueSeq(null);
-        clearDraft(sessionId);
+        setDraftText(sessionId, prevText);
         return;
       }
       if (live.busy) {
+        if (lightboxImage || document.body.querySelector('[role="dialog"][aria-modal="true"]')) {
+          return;
+        }
         e.preventDefault();
         void cancelTurn();
         return;
@@ -934,6 +1112,224 @@ export const Composer: React.FC<ComposerProps> = ({
   const isExternalFileDrag = (e: React.DragEvent) =>
     dragSeq === null && Array.from(e.dataTransfer.types).includes("Files");
 
+  const renderAttachmentsRow = (keyPrefix: string) => {
+    if (draft.images.length === 0 && draftFiles.length === 0) return null;
+    return (
+      <div className="mb-2 flex flex-wrap items-center gap-2">
+        {draft.images.map((img, i) => (
+          <div
+            key={`${keyPrefix}-img-${img.previewUrl}-${i}`}
+            className="relative overflow-hidden rounded border"
+            style={{ borderColor: "var(--border-default)" }}
+          >
+            <button
+              type="button"
+              onClick={() => setLightboxImage({ url: img.previewUrl, name: img.name ?? undefined })}
+              className="block cursor-zoom-in transition-opacity hover:opacity-90"
+              title="点击放大预览"
+            >
+              <img
+                src={img.previewUrl}
+                alt={img.name || "attachment"}
+                className="h-14 w-auto object-cover"
+              />
+            </button>
+            <button
+              type="button"
+              onClick={() => removeDraftImage(sessionId, i)}
+              className="absolute right-0.5 top-0.5 rounded-full bg-black/70 p-0.5 text-white"
+              aria-label="移除图片"
+            >
+              <X size={11} />
+            </button>
+          </div>
+        ))}
+        {draftFiles.map((file) => {
+          const pct = Math.max(0, Math.min(100, file.progress ?? 0));
+          const showProgress = Boolean(file.uploading || file.paused);
+          const hasError = Boolean(file.error);
+          return (
+            <div
+              key={`${keyPrefix}-file-${file.id}`}
+              className="relative inline-flex max-w-[300px] items-center gap-1.5 overflow-hidden rounded-lg border px-2.5 py-1.5 text-xs"
+              style={{
+                borderColor: hasError
+                  ? "var(--danger)"
+                  : file.paused
+                    ? "var(--warn)"
+                    : "var(--border-default)",
+                background: hasError ? "var(--danger-soft)" : "var(--bg-elevated)",
+                color: "var(--text-primary)",
+              }}
+              title={
+                file.error
+                  ? `${file.name}\n错误: ${file.error}`
+                  : file.path
+                    ? `${file.name}\n${file.path}`
+                    : file.name
+              }
+            >
+              {file.uploading ? (
+                <Loader2 size={13} className="shrink-0 animate-spin" style={{ color: "var(--accent)" }} />
+              ) : hasError ? (
+                <AlertTriangle size={13} className="shrink-0" style={{ color: "var(--danger)" }} />
+              ) : (
+                <FileText
+                  size={13}
+                  className="shrink-0"
+                  style={{ color: file.paused ? "var(--warn)" : "var(--accent)" }}
+                />
+              )}
+              <button
+                type="button"
+                disabled={!file.path}
+                onClick={() => {
+                  if (file.path) openWorkspaceFile({ workspace, path: file.path });
+                }}
+                className="min-w-0 truncate text-left hover:underline disabled:no-underline"
+              >
+                {file.name}
+              </button>
+              <span
+                className="mono tabular shrink-0 text-[10px]"
+                style={{
+                  color: hasError
+                    ? "var(--danger)"
+                    : file.paused
+                      ? "var(--warn)"
+                      : "var(--text-muted)",
+                }}
+              >
+                {file.uploading
+                  ? `${pct}%`
+                  : file.paused
+                    ? `已暂停 ${pct}%`
+                    : hasError
+                      ? "失败"
+                      : formatFileSize(file.size)}
+              </span>
+              {file.uploading && (
+                <button
+                  type="button"
+                  onClick={() => pauseFileUpload(file.id)}
+                  className="shrink-0 rounded p-0.5 hover:bg-[var(--bg-hover)]"
+                  style={{ color: "var(--text-secondary)" }}
+                  title="暂停上传"
+                  aria-label="暂停上传"
+                >
+                  <Pause size={11} />
+                </button>
+              )}
+              {(file.paused || hasError) && file.fileRef && (
+                <button
+                  type="button"
+                  onClick={() => startFileUpload(sessionId, file.id, file.fileRef!, file.uploadId)}
+                  className="shrink-0 rounded p-0.5 hover:bg-[var(--bg-hover)]"
+                  style={{ color: "var(--accent)" }}
+                  title={hasError ? "重试上传（断点续传）" : "继续上传"}
+                  aria-label={hasError ? "重试上传" : "继续上传"}
+                >
+                  {hasError ? <RotateCcw size={11} /> : <Play size={11} />}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => cancelAndRemoveFile(file.id)}
+                className="ml-0.5 shrink-0 rounded p-0.5 hover:bg-[var(--bg-hover)]"
+                style={{ color: "var(--text-muted)" }}
+                aria-label="移除文件"
+              >
+                <X size={11} />
+              </button>
+              {showProgress && (
+                <div
+                  className="pointer-events-none absolute inset-x-0 bottom-0 h-0.5"
+                  style={{ background: "var(--border-subtle)" }}
+                >
+                  <div
+                    className="h-full transition-all"
+                    style={{
+                      width: `${pct}%`,
+                      background: file.paused ? "var(--warn)" : "var(--accent)",
+                    }}
+                  />
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
+
+  const renderCommentChips = (keyPrefix: string) => {
+    if (draftComments.length === 0) return null;
+    return (
+      <div className="mb-2 flex flex-wrap gap-1.5">
+        {draftComments.map((c) => {
+          const quoteSnippet = c.quote.trim().replace(/\s*\n+\s*/g, " ");
+          return (
+            <div
+              key={`${keyPrefix}-comment-${c.id}`}
+              className="inline-flex max-w-full items-center gap-1.5 rounded-lg border px-2 py-1 text-xs"
+              style={{
+                borderColor: "var(--accent-border)",
+                background: "var(--accent-soft)",
+                color: "var(--text-primary)",
+              }}
+              title={`${c.context ? `[${c.context}] ` : ""}引用：${c.quote}\n评论：${c.comment}`}
+            >
+              {c.messageSeq !== undefined && (
+                <span
+                  className="mono tabular shrink-0 rounded px-1 py-0.2 text-[10px] font-semibold"
+                  style={{ background: "var(--bg-surface)", color: "var(--accent)" }}
+                >
+                  #{c.messageSeq}
+                </span>
+              )}
+              {c.context && (
+                <span
+                  className="mono max-w-[120px] shrink-0 truncate rounded px-1 py-0.2 text-[10px] font-semibold"
+                  style={{ background: "var(--bg-surface)", color: "var(--signal)" }}
+                >
+                  {c.context}
+                </span>
+              )}
+              <span
+                className="max-w-[140px] truncate text-[11px] italic"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                “{quoteSnippet}”
+              </span>
+              <span className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                →
+              </span>
+              <span className="max-w-[200px] truncate text-[11px] font-medium">
+                {c.comment}
+              </span>
+              <button
+                type="button"
+                onClick={() => removeDraftComment(sessionId, c.id)}
+                className="ml-0.5 shrink-0 rounded p-0.5 hover:bg-[var(--bg-hover)]"
+                style={{ color: "var(--text-muted)" }}
+                title="移除评论"
+                aria-label="移除评论"
+              >
+                <X size={11} />
+              </button>
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
+
+  const hasSendableContent =
+    Boolean(draft.text.trim()) ||
+    draft.images.length > 0 ||
+    readyDraftFiles.length > 0 ||
+    draftComments.length > 0;
+
   return (
     <div
       className="px-2.5 pb-2 pt-1 sm:px-6 sm:pb-3 sm:pt-1.5"
@@ -962,11 +1358,12 @@ export const Composer: React.FC<ComposerProps> = ({
         if (dragSeq !== null) return;
         if (e.dataTransfer.files?.length) {
           e.preventDefault();
+          e.stopPropagation();
           void handleDroppedFiles(e.dataTransfer.files);
         }
       }}
     >
-      <div className="relative mx-auto max-w-4xl">
+      <div className={`relative mx-auto ${chatWide ? "max-w-7xl" : "max-w-4xl"}`}>
         {/* Inline Pending Approval & Question Dock */}
         <InlineDecisionDock sessionId={sessionId} onRefreshSession={onRefreshSession} />
 
@@ -1066,6 +1463,14 @@ export const Composer: React.FC<ComposerProps> = ({
                       <button
                         type="button"
                         onClick={() => {
+                          if (editingQueueSeq === null) {
+                            preQueueEditTextRef.current = { seq: item.seq, text: draft.text };
+                          } else if (preQueueEditTextRef.current) {
+                            preQueueEditTextRef.current = {
+                              seq: item.seq,
+                              text: preQueueEditTextRef.current.text,
+                            };
+                          }
                           setEditingQueueSeq(item.seq);
                           setDraftText(sessionId, item.text);
                           textareaRef.current?.focus();
@@ -1111,6 +1516,14 @@ export const Composer: React.FC<ComposerProps> = ({
                       <button
                         type="button"
                         onClick={() => {
+                          if (editingQueueSeq === null) {
+                            preQueueEditTextRef.current = { seq: item.seq, text: draft.text };
+                          } else if (preQueueEditTextRef.current) {
+                            preQueueEditTextRef.current = {
+                              seq: item.seq,
+                              text: preQueueEditTextRef.current.text,
+                            };
+                          }
                           setEditingQueueSeq(item.seq);
                           setDraftText(sessionId, item.text);
                           textareaRef.current?.focus();
@@ -1303,7 +1716,7 @@ export const Composer: React.FC<ComposerProps> = ({
             >
               <Upload size={18} style={{ color: "var(--accent)" }} />
               <span className="text-xs font-medium" style={{ color: "var(--text-primary)" }}>
-                释放以添加图片附件，或插入文件 @引用
+                释放以上传文件或添加图片附件
               </span>
             </div>
           )}
@@ -1316,8 +1729,10 @@ export const Composer: React.FC<ComposerProps> = ({
               <button
                 type="button"
                 onClick={() => {
+                  const prevText = preQueueEditTextRef.current?.text ?? "";
+                  preQueueEditTextRef.current = null;
                   setEditingQueueSeq(null);
-                  clearDraft(sessionId);
+                  setDraftText(sessionId, prevText);
                 }}
                 className="hover:underline"
               >
@@ -1326,27 +1741,8 @@ export const Composer: React.FC<ComposerProps> = ({
             </div>
           )}
 
-          {draft.images.length > 0 && (
-            <div className="mb-2 flex flex-wrap gap-2">
-              {draft.images.map((img, i) => (
-                <div
-                  key={`${img.previewUrl}-${i}`}
-                  className="relative overflow-hidden rounded border"
-                  style={{ borderColor: "var(--border-default)" }}
-                >
-                  <img src={img.previewUrl} alt={img.name || "attachment"} className="h-14 w-auto object-cover" />
-                  <button
-                    type="button"
-                    onClick={() => removeDraftImage(sessionId, i)}
-                    className="absolute right-0.5 top-0.5 rounded-full bg-black/70 p-0.5 text-white"
-                    aria-label="移除图片"
-                  >
-                    <X size={11} />
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
+          {renderAttachmentsRow("dock")}
+          {renderCommentChips("dock")}
 
           <div className="flex items-start gap-1">
             <textarea
@@ -1367,16 +1763,16 @@ export const Composer: React.FC<ComposerProps> = ({
               onPaste={(e) => {
                 const items = e.clipboardData?.items;
                 if (!items) return;
-                const imgs: File[] = [];
+                const pasted: File[] = [];
                 for (const it of Array.from(items)) {
-                  if (it.type.startsWith("image/")) {
+                  if (it.kind === "file") {
                     const f = it.getAsFile();
-                    if (f) imgs.push(f);
+                    if (f) pasted.push(f);
                   }
                 }
-                if (imgs.length > 0) {
+                if (pasted.length > 0) {
                   e.preventDefault();
-                  void handleFiles(imgs);
+                  void handleFiles(pasted);
                 }
               }}
               placeholder={
@@ -1420,7 +1816,6 @@ export const Composer: React.FC<ComposerProps> = ({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="image/png,image/jpeg,image/gif,image/webp"
                 multiple
                 className="hidden"
                 onChange={(e) => {
@@ -1433,11 +1828,11 @@ export const Composer: React.FC<ComposerProps> = ({
                 onClick={() => fileInputRef.current?.click()}
                 className="inline-flex h-8 w-8 shrink-0 items-center justify-center gap-1 rounded-md text-xs hover:bg-[var(--bg-hover)] sm:h-7 sm:w-auto sm:px-2"
                 style={{ color: "var(--text-secondary)" }}
-                title="添加图片（也支持粘贴或拖拽）"
-                aria-label="添加图片"
+                title="添加文件或图片（也支持粘贴或拖拽）"
+                aria-label="添加文件或图片"
               >
-                <ImagePlus size={14} />
-                <span className="hidden sm:inline">图片</span>
+                <Paperclip size={14} />
+                <span className="hidden sm:inline">附件</span>
               </button>
 
               {/* Inline Model Picker (Native) */}
@@ -2221,7 +2616,12 @@ export const Composer: React.FC<ComposerProps> = ({
                   )}
                   <button
                     type="button"
-                    disabled={submitting || isAcp || (!draft.text.trim() && draft.images.length === 0)}
+                    disabled={
+                      submitting ||
+                      hasUploadingFiles ||
+                      isAcp ||
+                      !hasSendableContent
+                    }
                     onClick={() => void sendAction("steer")}
                     title={
                       isAcp
@@ -2236,7 +2636,11 @@ export const Composer: React.FC<ComposerProps> = ({
                   </button>
                   <button
                     type="button"
-                    disabled={submitting || (!draft.text.trim() && draft.images.length === 0)}
+                    disabled={
+                      submitting ||
+                      hasUploadingFiles ||
+                      !hasSendableContent
+                    }
                     onClick={() => void sendAction("redirect")}
                     title="改道 (Redirect)：立即打断当前回合并转向新目标"
                     className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40 sm:h-7"
@@ -2249,7 +2653,11 @@ export const Composer: React.FC<ComposerProps> = ({
               )}
               <button
                 type="button"
-                disabled={submitting || (!draft.text.trim() && draft.images.length === 0)}
+                disabled={
+                  submitting ||
+                  hasUploadingFiles ||
+                  !hasSendableContent
+                }
                 onClick={() => void sendAction("auto")}
                 className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md px-3 text-xs font-medium disabled:opacity-40 sm:h-7 sm:gap-1.5"
                 style={{
@@ -2272,201 +2680,202 @@ export const Composer: React.FC<ComposerProps> = ({
       </div>
 
       {/* Fullscreen / Expanded Multi-Line Composer Modal */}
-      {expandedEditorOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label="全屏多行编辑"
-          className="fixed inset-0 z-50 flex items-stretch justify-center bg-black/55 sm:items-center sm:p-6"
-          onClick={() => setExpandedEditorOpen(false)}
-        >
+      {expandedEditorOpen &&
+        typeof document !== "undefined" &&
+        createPortal(
           <div
-            className="praxis-animate-in flex h-full w-full flex-col overflow-hidden sm:h-[min(82dvh,760px)] sm:max-w-4xl sm:rounded-2xl sm:border"
-            style={{
-              background: "var(--bg-surface)",
-              borderColor: "var(--border-default)",
-              boxShadow: "var(--shadow-popover)",
-              paddingTop: "env(safe-area-inset-top)",
-              paddingBottom: "env(safe-area-inset-bottom)",
-            }}
-            onClick={(e) => e.stopPropagation()}
+            role="dialog"
+            aria-modal="true"
+            aria-label="全屏多行编辑"
+            className="fixed inset-0 z-50 flex items-stretch justify-center bg-black/55 sm:items-center sm:p-6"
+            onClick={() => setExpandedEditorOpen(false)}
           >
-            {/* Header */}
             <div
-              className="flex shrink-0 items-center justify-between gap-2 border-b px-3 py-2 sm:px-4"
-              style={{ borderColor: "var(--border-subtle)" }}
+              className={`praxis-animate-in flex h-full w-full flex-col overflow-hidden sm:h-[min(82dvh,760px)] sm:rounded-2xl sm:border ${chatWide ? "sm:max-w-6xl" : "sm:max-w-4xl"}`}
+              style={{
+                background: "var(--bg-surface)",
+                borderColor: "var(--border-default)",
+                boxShadow: "var(--shadow-popover)",
+                paddingTop: "env(safe-area-inset-top)",
+                paddingBottom: "env(safe-area-inset-bottom)",
+              }}
+              onClick={(e) => e.stopPropagation()}
             >
-              <div className="flex min-w-0 items-center gap-2">
-                <span className="text-xs font-semibold sm:text-sm">多行编辑</span>
-                <span
-                  className="mono tabular text-[11px]"
-                  style={{ color: "var(--text-muted)" }}
-                >
-                  {draft.text ? draft.text.split("\n").length : 0} 行 · {draft.text.length} 字
-                </span>
-                {currentModel && (
-                  <span
-                    className="mono hidden truncate rounded-full border px-2 py-0.5 text-[10px] sm:inline"
-                    style={{
-                      borderColor: "var(--border-subtle)",
-                      background: "var(--bg-elevated)",
-                      color: "var(--text-secondary)",
-                    }}
-                  >
-                    {shortModelName(currentModel)}
-                  </span>
-                )}
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setExpandedEditorOpen(false);
-                  requestAnimationFrame(() => textareaRef.current?.focus());
-                }}
-                className="inline-flex h-8 items-center gap-1 rounded-md border px-2.5 text-xs hover:bg-[var(--bg-hover)] sm:h-7"
-                style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
-                title="收起全屏编辑（保留草稿，Esc）"
-              >
-                <Minimize2 size={13} />
-                <span>收起</span>
-              </button>
-            </div>
-
-            {/* Attached images */}
-            {draft.images.length > 0 && (
+              {/* Header */}
               <div
-                className="flex shrink-0 flex-wrap gap-2 border-b px-3 py-2 sm:px-4"
+                className="flex shrink-0 items-center justify-between gap-2 border-b px-3 py-2 sm:px-4"
                 style={{ borderColor: "var(--border-subtle)" }}
               >
-                {draft.images.map((img, i) => (
-                  <div
-                    key={`exp-${img.previewUrl}-${i}`}
-                    className="relative overflow-hidden rounded border"
-                    style={{ borderColor: "var(--border-default)" }}
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="text-xs font-semibold sm:text-sm">多行编辑</span>
+                  <span
+                    className="mono tabular text-[11px]"
+                    style={{ color: "var(--text-muted)" }}
                   >
-                    <img
-                      src={img.previewUrl}
-                      alt={img.name || "attachment"}
-                      className="h-14 w-auto object-cover"
-                    />
+                    {draft.text ? draft.text.split("\n").length : 0} 行 · {draft.text.length} 字
+                  </span>
+                  {currentModel && (
+                    <span
+                      className="mono hidden truncate rounded-full border px-2 py-0.5 text-[10px] sm:inline"
+                      style={{
+                        borderColor: "var(--border-subtle)",
+                        background: "var(--bg-elevated)",
+                        color: "var(--text-secondary)",
+                      }}
+                    >
+                      {shortModelName(currentModel)}
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExpandedEditorOpen(false);
+                    requestAnimationFrame(() => textareaRef.current?.focus());
+                  }}
+                  className="inline-flex h-8 items-center gap-1 rounded-md border px-2.5 text-xs hover:bg-[var(--bg-hover)] sm:h-7"
+                  style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
+                  title="收起全屏编辑（保留草稿，Esc）"
+                >
+                  <Minimize2 size={13} />
+                  <span>收起</span>
+                </button>
+              </div>
+
+              {/* Attached images, uploaded files & selection comments */}
+              {(draft.images.length > 0 || draftFiles.length > 0 || draftComments.length > 0) && (
+                <div
+                  className="shrink-0 border-b px-3 pt-2 sm:px-4"
+                  style={{ borderColor: "var(--border-subtle)" }}
+                >
+                  {renderAttachmentsRow("exp")}
+                  {renderCommentChips("exp")}
+                </div>
+              )}
+
+              {/* Full-height multiline textarea */}
+              <textarea
+                ref={expandedTextareaRef}
+                value={draft.text}
+                onChange={(e) => {
+                  setDraftText(sessionId, e.target.value);
+                  setHistoryIdx(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing) return;
+                  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                    e.preventDefault();
+                    void sendAction("auto");
+                  }
+                }}
+                onPaste={(e) => {
+                  const items = e.clipboardData?.items;
+                  if (!items) return;
+                  const pasted: File[] = [];
+                  for (const it of Array.from(items)) {
+                    if (it.kind === "file") {
+                      const f = it.getAsFile();
+                      if (f) pasted.push(f);
+                    }
+                  }
+                  if (pasted.length > 0) {
+                    e.preventDefault();
+                    void handleFiles(pasted);
+                  }
+                }}
+                placeholder="在此自由输入多行内容（Enter 换行，Cmd/Ctrl+Enter 发送，支持粘贴图片、/命令、@文件）..."
+                className="praxis-composer-input min-h-0 flex-1 w-full resize-none bg-transparent px-3 py-3 text-[var(--prose-size)] leading-relaxed focus:outline-none sm:px-5 sm:py-4"
+              />
+
+              {/* Footer */}
+              <div
+                className="flex shrink-0 flex-nowrap items-center justify-between gap-2 border-t px-3 py-2 sm:px-4"
+                style={{ borderColor: "var(--border-subtle)" }}
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2.5 text-xs hover:bg-[var(--bg-hover)] sm:h-7"
+                    style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
+                  >
+                    <Paperclip size={14} />
+                    <span>附件</span>
+                  </button>
+                  <span
+                    className="hidden truncate text-[11px] sm:inline"
+                    style={{ color: "var(--text-muted)" }}
+                  >
+                    Enter 换行 · Cmd/Ctrl+Enter 发送 · Esc 收起
+                  </span>
+                </div>
+                <div className="praxis-no-scrollbar flex shrink-0 flex-nowrap items-center gap-1.5 overflow-x-auto">
+                  {live.busy && !isAcp && (
                     <button
                       type="button"
-                      onClick={() => removeDraftImage(sessionId, i)}
-                      className="absolute right-0.5 top-0.5 rounded-full bg-black/70 p-0.5 text-white"
-                      aria-label="移除图片"
+                      disabled={submitting || hasUploadingFiles || !hasSendableContent}
+                      onClick={() => void sendAction("steer")}
+                      className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2.5 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40 sm:h-7"
+                      style={{ borderColor: "var(--border-default)", color: "var(--warn)" }}
                     >
-                      <X size={11} />
+                      <CornerDownLeft size={12} />
+                      <span>引导</span>
                     </button>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {/* Full-height multiline textarea */}
-            <textarea
-              ref={expandedTextareaRef}
-              value={draft.text}
-              onChange={(e) => {
-                setDraftText(sessionId, e.target.value);
-                setHistoryIdx(null);
-              }}
-              onKeyDown={(e) => {
-                if (e.nativeEvent.isComposing) return;
-                if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-                  e.preventDefault();
-                  void sendAction("auto");
-                }
-              }}
-              onPaste={(e) => {
-                const items = e.clipboardData?.items;
-                if (!items) return;
-                const imgs: File[] = [];
-                for (const it of Array.from(items)) {
-                  if (it.type.startsWith("image/")) {
-                    const f = it.getAsFile();
-                    if (f) imgs.push(f);
-                  }
-                }
-                if (imgs.length > 0) {
-                  e.preventDefault();
-                  void handleFiles(imgs);
-                }
-              }}
-              placeholder="在此自由输入多行内容（Enter 换行，Cmd/Ctrl+Enter 发送，支持粘贴图片、/命令、@文件）..."
-              className="praxis-composer-input min-h-0 flex-1 w-full resize-none bg-transparent px-3 py-3 text-[var(--prose-size)] leading-relaxed focus:outline-none sm:px-5 sm:py-4"
-            />
-
-            {/* Footer */}
-            <div
-              className="flex shrink-0 flex-nowrap items-center justify-between gap-2 border-t px-3 py-2 sm:px-4"
-              style={{ borderColor: "var(--border-subtle)" }}
-            >
-              <div className="flex min-w-0 items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2.5 text-xs hover:bg-[var(--bg-hover)] sm:h-7"
-                  style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
-                >
-                  <ImagePlus size={14} />
-                  <span>图片</span>
-                </button>
-                <span
-                  className="hidden truncate text-[11px] sm:inline"
-                  style={{ color: "var(--text-muted)" }}
-                >
-                  Enter 换行 · Cmd/Ctrl+Enter 发送 · Esc 收起
-                </span>
-              </div>
-              <div className="praxis-no-scrollbar flex shrink-0 flex-nowrap items-center gap-1.5 overflow-x-auto">
-                {live.busy && !isAcp && (
+                  )}
+                  {live.busy && (
+                    <button
+                      type="button"
+                      disabled={submitting || hasUploadingFiles || !hasSendableContent}
+                      onClick={() => void sendAction("redirect")}
+                      className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2.5 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40 sm:h-7"
+                      style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
+                    >
+                      <FastForward size={12} />
+                      <span>改道</span>
+                    </button>
+                  )}
                   <button
                     type="button"
-                    disabled={submitting || (!draft.text.trim() && draft.images.length === 0)}
-                    onClick={() => void sendAction("steer")}
-                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2.5 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40 sm:h-7"
-                    style={{ borderColor: "var(--border-default)", color: "var(--warn)" }}
+                    disabled={submitting || hasUploadingFiles || !hasSendableContent}
+                    onClick={() => void sendAction("auto")}
+                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md px-3.5 text-xs font-medium disabled:opacity-40 sm:h-7"
+                    style={{
+                      background: "var(--accent)",
+                      color: "var(--text-inverse)",
+                    }}
                   >
-                    <CornerDownLeft size={12} />
-                    <span>引导</span>
+                    <Send size={12} />
+                    <span>
+                      {editingQueueSeq !== null
+                        ? "保存修改"
+                        : live.busy
+                          ? "排队"
+                          : "发送"}
+                    </span>
                   </button>
-                )}
-                {live.busy && (
-                  <button
-                    type="button"
-                    disabled={submitting || (!draft.text.trim() && draft.images.length === 0)}
-                    onClick={() => void sendAction("redirect")}
-                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2.5 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40 sm:h-7"
-                    style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
-                  >
-                    <FastForward size={12} />
-                    <span>改道</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  disabled={submitting || (!draft.text.trim() && draft.images.length === 0)}
-                  onClick={() => void sendAction("auto")}
-                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md px-3.5 text-xs font-medium disabled:opacity-40 sm:h-7"
-                  style={{
-                    background: "var(--accent)",
-                    color: "var(--text-inverse)",
-                  }}
-                >
-                  <Send size={12} />
-                  <span>
-                    {editingQueueSeq !== null
-                      ? "保存修改"
-                      : live.busy
-                        ? "排队"
-                        : "发送"}
-                  </span>
-                </button>
+                </div>
               </div>
             </div>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body,
+        )}
+
+      <ZoomLightbox
+        open={Boolean(lightboxImage)}
+        onClose={() => setLightboxImage(null)}
+        title={lightboxImage?.name || "图片预览"}
+        downloadUrl={lightboxImage?.url}
+        downloadName={lightboxImage?.name || "image"}
+      >
+        {lightboxImage && (
+          <img
+            src={lightboxImage.url}
+            alt={lightboxImage.name || "预览"}
+            className="block max-w-none select-none"
+            draggable={false}
+          />
+        )}
+      </ZoomLightbox>
     </div>
   );
 };

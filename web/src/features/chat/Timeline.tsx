@@ -13,20 +13,24 @@ import {
   ChevronUp,
   Clock,
   Copy,
+  Download,
   FileDiff,
   FoldVertical,
   GitFork,
   Loader2,
   MessageSquarePlus,
+  Paperclip,
   Pencil,
   Pin,
+  RotateCcw,
   Search,
+  Share2,
+  ShieldCheck,
   Sparkles,
   Terminal,
-  X,
 } from "lucide-react";
 import { rpc, newClientMsgId } from "../../rpc/client";
-import { blobImageUrl } from "../../rpc/auth";
+import { blobImageUrl, rawWorkspaceFileUrl } from "../../rpc/auth";
 import type { SessionEvent, UiPanelInfo } from "../../rpc/types.generated";
 import {
   useAppStore,
@@ -35,6 +39,8 @@ import {
 import { RichMarkdown } from "../../components/RichMarkdown";
 import { DiffViewer } from "../../components/DiffViewer";
 import { HankoMark } from "../../components/HankoMark";
+import { ZoomLightbox } from "../../components/ZoomLightbox";
+import { SelectionCommentBar } from "../../components/SelectionCommentBar";
 import { copyText } from "@/utils/clipboard";
 import {
   dateDayKey,
@@ -1375,6 +1381,44 @@ const TurnFilesSummaryCard: React.FC<{
 );
 TurnFilesSummaryCard.displayName = "TurnFilesSummaryCard";
 
+interface ParsedUserAttachment {
+  name: string;
+  size: string;
+  path: string;
+}
+
+function parseUserAttachments(text: string): {
+  body: string;
+  attachments: ParsedUserAttachment[];
+} {
+  const trimmed = text.replace(/\s+$/, "");
+  const marker = "[已上传附件]\n";
+  let startIdx = -1;
+  if (trimmed.startsWith(marker)) {
+    startIdx = 0;
+  } else {
+    const nlIdx = trimmed.lastIndexOf(`\n${marker}`);
+    if (nlIdx >= 0) {
+      startIdx = nlIdx + 1;
+    }
+  }
+  if (startIdx < 0) return { body: text, attachments: [] };
+
+  const tail = trimmed.slice(startIdx + marker.length);
+  const lines = tail.split("\n").filter((l) => l.length > 0);
+  if (lines.length === 0) return { body: text, attachments: [] };
+
+  const attachments: ParsedUserAttachment[] = [];
+  for (const line of lines) {
+    const m = /^- (.+) \(([^()]+)\): (.+)$/.exec(line);
+    if (!m) return { body: text, attachments: [] };
+    attachments.push({ name: m[1], size: m[2], path: m[3] });
+  }
+
+  const body = trimmed.slice(0, startIdx).replace(/\n+$/, "");
+  return { body, attachments };
+}
+
 interface TimelineRowProps {
   item: TimelineItem;
   sessionId: string;
@@ -1397,6 +1441,10 @@ interface TimelineRowProps {
   onPinSeq: (seq: number) => void;
   onFoldSeq: (seq: number) => void;
   onAskBtwAbout: (snippet: string) => void;
+  onVerifyMessage: (text: string) => void;
+  onRevertTurn: () => void;
+  execCount?: number;
+  showCheckpoint?: boolean;
 }
 
 const TimelineRow: React.FC<TimelineRowProps> = React.memo(
@@ -1422,6 +1470,10 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
     onPinSeq,
     onFoldSeq,
     onAskBtwAbout,
+    onVerifyMessage,
+    onRevertTurn,
+    execCount = 0,
+    showCheckpoint = false,
   }) => {
     const ringStyle = isSearchActiveMatch
       ? { boxShadow: "0 0 0 2px var(--signal)", borderRadius: "6px" }
@@ -1513,7 +1565,64 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
               </span>
             </div>
           </div>
-          <div className="praxis-chat-text whitespace-pre-wrap break-words">{item.text}</div>
+          {(() => {
+            const { body, attachments } = parseUserAttachments(item.text);
+            return (
+              <>
+                {body && (
+                  <div className="praxis-chat-text whitespace-pre-wrap break-words">{body}</div>
+                )}
+                {attachments.length > 0 && (
+                  <div className={`${body ? "mt-2 " : ""}flex flex-wrap gap-1.5`}>
+                    {attachments.map((att, idx) => (
+                      <div
+                        key={`${att.path}-${idx}`}
+                        className="inline-flex max-w-full items-center overflow-hidden rounded-md border text-xs"
+                        style={{
+                          borderColor: "var(--border-default)",
+                          background: "var(--bg-canvas)",
+                          color: "var(--text-primary)",
+                        }}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => onOpenFile(att.path)}
+                          className="inline-flex min-w-0 items-center gap-1.5 px-2 py-1 text-left hover:bg-[var(--bg-hover)]"
+                          title={`打开 ${att.path}`}
+                        >
+                          <Paperclip
+                            size={12}
+                            className="shrink-0"
+                            style={{ color: "var(--accent)" }}
+                          />
+                          <span className="truncate font-medium">{att.name}</span>
+                          <span
+                            className="tabular shrink-0 text-[10px]"
+                            style={{ color: "var(--text-muted)" }}
+                          >
+                            {att.size}
+                          </span>
+                        </button>
+                        <a
+                          href={rawWorkspaceFileUrl(workspace, att.path, true)}
+                          download={att.name}
+                          className="inline-flex shrink-0 items-center justify-center border-l px-1.5 py-1 hover:bg-[var(--bg-hover)]"
+                          style={{
+                            borderColor: "var(--border-subtle)",
+                            color: "var(--text-secondary)",
+                          }}
+                          title={`下载 ${att.name}`}
+                          aria-label={`下载 ${att.name}`}
+                        >
+                          <Download size={12} />
+                        </a>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </>
+            );
+          })()}
           {item.images.length > 0 && (
             <div className="mt-2 flex flex-wrap gap-2">
               {item.images.map((img, i) => {
@@ -1570,6 +1679,36 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
             <div className="flex shrink-0 items-center gap-0.5">
               <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
                 {item.text && <CopyBtn text={item.text} title="复制 Markdown 回复" label="复制" />}
+                {item.text && (
+                  <button
+                    type="button"
+                    onClick={() => onVerifyMessage(item.text)}
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                    style={{ color: "var(--ok)" }}
+                    title="只读核验本回复引用的路径、符号、命令与 URL (BTW)"
+                  >
+                    <ShieldCheck size={12} />
+                    <span>核验</span>
+                  </button>
+                )}
+                {item.text && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      window.dispatchEvent(
+                        new CustomEvent("praxis:open-send-im", {
+                          detail: { title: `Praxis 回复 #${item.seq}`, text: item.text },
+                        }),
+                      )
+                    }
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                    style={{ color: "var(--text-muted)" }}
+                    title="推送到飞书 / IM / 论坛"
+                  >
+                    <Share2 size={12} />
+                    <span>推送</span>
+                  </button>
+                )}
                 {item.turnId && (
                   <button
                     type="button"
@@ -1616,11 +1755,65 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
             </details>
           )}
           {item.text && (
-            <RichMarkdown
-              content={item.text}
-              workspace={workspace}
-              onOpenWorkspaceLink={onOpenFile}
-            />
+            <div data-commentable-message={item.seq} data-message-seq={item.seq}>
+              <RichMarkdown
+                content={item.text}
+                workspace={workspace}
+                onOpenWorkspaceLink={onOpenFile}
+              />
+            </div>
+          )}
+          {showCheckpoint && execCount > 0 && (
+            <div
+              className="mt-2 inline-flex flex-wrap items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px]"
+              style={{
+                borderColor: "var(--border-subtle)",
+                background: "var(--bg-surface)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              <CheckCircle2 size={11} style={{ color: "var(--ok)" }} />
+              <span className="tabular font-medium">检查点 · {execCount} 次工具调用</span>
+              <span className="h-3 w-px" style={{ background: "var(--border-subtle)" }} />
+              <button
+                type="button"
+                onClick={() =>
+                  window.dispatchEvent(
+                    new CustomEvent("praxis:open-turn-diff", {
+                      detail: { turnId: item.turnId || undefined, sessionId },
+                    }),
+                  )
+                }
+                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
+                style={{ color: "var(--signal)" }}
+                title="在右侧工作台查看本轮 Diff"
+              >
+                <FileDiff size={11} />
+                <span>看本轮 Diff</span>
+              </button>
+              <button
+                type="button"
+                onClick={onRevertTurn}
+                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
+                style={{ color: "var(--warn)" }}
+                title="撤销最近一次文件改动（需在审批中心确认）"
+              >
+                <RotateCcw size={11} />
+                <span>回退到此</span>
+              </button>
+              {item.turnId && (
+                <button
+                  type="button"
+                  onClick={() => onForkAt(item.turnId, "after")}
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
+                  style={{ color: "var(--accent)" }}
+                  title="从此检查点分叉新会话"
+                >
+                  <GitFork size={11} />
+                  <span>从此分叉</span>
+                </button>
+              )}
+            </div>
           )}
         </div>
       );
@@ -2045,15 +2238,23 @@ StreamingTurnTail.displayName = "StreamingTurnTail";
 export interface TimelineProps {
   sessionId: string;
   workspace: string;
+  isPrimary?: boolean;
+  isAcp?: boolean;
   onLoadOlder: () => void;
   onReloadLatest: () => void;
+  onStartBtw?: (question: string) => void;
+  onRevert?: () => void;
 }
 
 export const Timeline: React.FC<TimelineProps> = ({
   sessionId,
   workspace,
+  isPrimary = true,
+  isAcp = false,
   onLoadOlder,
   onReloadLatest,
+  onStartBtw,
+  onRevert,
 }) => {
   const {
     loaded,
@@ -2084,6 +2285,7 @@ export const Timeline: React.FC<TimelineProps> = ({
 
   const detailConfig = useAppStore((s) => s.detailConfig);
   const density = useAppStore((s) => s.density);
+  const chatWide = useAppStore((s) => s.chatWide);
   const toggleCallExpanded = useAppStore((s) => s.toggleCallExpanded);
   const openWorkspaceFile = useAppStore((s) => s.openWorkspaceFile);
   const openRightTab = useAppStore((s) => s.openRightTab);
@@ -2092,6 +2294,8 @@ export const Timeline: React.FC<TimelineProps> = ({
   const setHighlightSeq = useAppStore((s) => s.setHighlightSeq);
   const selectSession = useAppStore((s) => s.selectSession);
   const setDraftText = useAppStore((s) => s.setDraftText);
+  const appendToDraft = useAppStore((s) => s.appendToDraft);
+  const addDraftComment = useAppStore((s) => s.addDraftComment);
   const setBtwOpen = useAppStore((s) => s.setBtwOpen);
   const setBtwDraft = useAppStore((s) => s.setBtwDraft);
   const pushToast = useAppStore((s) => s.pushToast);
@@ -2122,6 +2326,37 @@ export const Timeline: React.FC<TimelineProps> = ({
     () => buildTimelineItems(events, detailConfig),
     [events, detailConfig],
   );
+
+  const turnExecCounts = useMemo(() => {
+    const seenByTurn = new Map<string, Set<string>>();
+    for (const ev of events) {
+      if (!ev.turn_id) continue;
+      if (ev.kind !== "execution_started" && ev.kind !== "execution_finished") continue;
+      const p = (ev.payload ?? {}) as Record<string, unknown>;
+      const callId = String(p.execution_id ?? p.call_id ?? ev.seq);
+      let set = seenByTurn.get(ev.turn_id);
+      if (!set) {
+        set = new Set<string>();
+        seenByTurn.set(ev.turn_id, set);
+      }
+      set.add(callId);
+    }
+    const counts = new Map<string, number>();
+    for (const [tid, set] of seenByTurn) {
+      counts.set(tid, set.size);
+    }
+    return counts;
+  }, [events]);
+
+  const lastAssistantSeqByTurn = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const it of items) {
+      if (it.kind === "assistant" && it.turnId) {
+        map.set(it.turnId, it.seq);
+      }
+    }
+    return map;
+  }, [items]);
 
   // User turn entries for floating ConversationToc rail.
   const tocTurns = useMemo<TocTurnEntry[]>(() => {
@@ -2187,10 +2422,10 @@ export const Timeline: React.FC<TimelineProps> = ({
     overscan: 8,
   });
 
-  // Re-measure virtualized rows when density changes so spacing updates immediately
+  // Re-measure virtualized rows when density or chat width changes so heights update immediately
   useEffect(() => {
     virtualizer.measure();
-  }, [density, virtualizer]);
+  }, [density, chatWide, virtualizer]);
 
   const markUserInteraction = useCallback(() => {
     userInteractingRef.current = true;
@@ -2294,22 +2529,26 @@ export const Timeline: React.FC<TimelineProps> = ({
 
   // Listen to header search trigger event from App.tsx
   useEffect(() => {
+    if (!isPrimary) return;
     const onOpenSearch = () => {
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
       setSearchOpen(true);
       setSearchFocusTrigger((n) => n + 1);
     };
     window.addEventListener("praxis:open-timeline-search", onOpenSearch);
     return () => window.removeEventListener("praxis:open-timeline-search", onOpenSearch);
-  }, []);
+  }, [isPrimary]);
 
   // Cmd/Ctrl+F opens in-conversation search when in chat view and not inside CodeMirror or another search input.
   useEffect(() => {
+    if (!isPrimary) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey || e.key.toLowerCase() !== "f") {
         return;
       }
       const st = useAppStore.getState();
       if (st.viewMode !== "chat" || st.activeModal !== null) return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
       const activeEl = document.activeElement as HTMLElement | null;
       if (activeEl) {
         if (activeEl.closest(".cm-editor")) return;
@@ -2319,7 +2558,7 @@ export const Timeline: React.FC<TimelineProps> = ({
           activeEl instanceof HTMLInputElement &&
           (activeEl.type === "search" ||
             activeEl.getAttribute("role") === "searchbox" ||
-            (activeEl.placeholder && /搜索|filter|search|查找/i.test(activeEl.placeholder)))
+            (activeEl.placeholder && /搜索|过滤|filter|search|查找/i.test(activeEl.placeholder)))
         ) {
           return;
         }
@@ -2330,7 +2569,7 @@ export const Timeline: React.FC<TimelineProps> = ({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [isPrimary]);
 
   // Jump straight to the first match only when search opens or the query actually changes.
   useEffect(() => {
@@ -2580,27 +2819,74 @@ export const Timeline: React.FC<TimelineProps> = ({
   const handleAskBtwAbout = useCallback(
     (snippet: string) => {
       setBtwOpen(sessionId, true);
-      setBtwDraft(sessionId, `关于刚才这段内容，能否进一步解释：\n> ${snippet}\n\n`);
+      const text = `关于刚才这段内容，能否进一步解释：\n> ${snippet}\n\n`;
+      const prev = useAppStore.getState().sessions[sessionId]?.btw?.draft ?? "";
+      setBtwDraft(sessionId, prev.trim() ? `${prev.trimEnd()}\n\n${text}` : text);
     },
     [sessionId, setBtwOpen, setBtwDraft],
   );
 
+  const handleVerifyMessage = useCallback(
+    (text: string) => {
+      if (isAcp) {
+        pushToast("info", "ACP 会话暂不支持旁白核验，可在对话中直接要求核验");
+        return;
+      }
+      const verifyPrompt = [
+        "请以只读核验模式逐项检查下面这条回复中引用的所有事实依据（不要修改任何文件）：",
+        "1. 所有 `file:line` 文件路径与行号是否真实存在且内容吻合；",
+        "2. 所有函数/类型/符号名称拼写与定义位置是否准确；",
+        "3. 所有命令、参数、端口或 URL 是否真实有效且与输出描述一致；",
+        "4. 给出核验结论表（通过 / 存疑 / 不符），并指出任何未验证或推断成分。",
+        "",
+        "待核验回复：",
+        "```markdown",
+        text.slice(0, 6000),
+        "```",
+      ].join("\n");
+      if (onStartBtw) {
+        onStartBtw(verifyPrompt);
+      } else {
+        pushToast("warn", "当前视图暂不支持旁白核验");
+      }
+    },
+    [isAcp, onStartBtw, pushToast],
+  );
+
+  const handleRevertTurn = useCallback(() => {
+    if (onRevert) {
+      onRevert();
+      return;
+    }
+    openRightTab("decisions");
+    pushToast("info", "已发起撤销预览，请在审批中心确认");
+    void rpc
+      .call("session/revert", { session_id: sessionId, workspace })
+      .then((res) => {
+        pushToast("ok", res.text || "撤销完成");
+        onReloadLatest();
+      })
+      .catch((err) => {
+        pushToast("error", err instanceof Error ? err.message : String(err));
+      });
+  }, [onRevert, openRightTab, pushToast, sessionId, workspace, onReloadLatest]);
+
   const virtualRows = virtualizer.getVirtualItems();
+  const visibleStartIndex = virtualizer.range?.startIndex ?? virtualRows[0]?.index ?? 0;
 
   // Derive active TOC turn from the virtualizer's active viewport range.
   const activeTocTurnIdx = useMemo(() => {
     if (tocTurns.length === 0) return -1;
-    const visibleStart = virtualizer.range?.startIndex ?? virtualRows[0]?.index ?? 0;
     let active = 0;
     for (let i = 0; i < tocTurns.length; i++) {
-      if (tocTurns[i].itemIndex <= visibleStart) {
+      if (tocTurns[i].itemIndex <= visibleStartIndex) {
         active = i;
       } else {
         break;
       }
     }
     return active;
-  }, [tocTurns, virtualizer.range?.startIndex, virtualRows]);
+  }, [tocTurns, visibleStartIndex]);
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
@@ -2620,6 +2906,21 @@ export const Timeline: React.FC<TimelineProps> = ({
         turns={tocTurns}
         activeTurnIdx={activeTocTurnIdx}
         onJumpToTurn={handleJumpToTurn}
+      />
+
+      <SelectionCommentBar
+        containerRef={scrollRef}
+        onQuote={(q) => appendToDraft(sessionId, `> ${q.replace(/\n/g, "\n> ")}\n\n`)}
+        onAddComment={(quote, comment, seq) => {
+          addDraftComment(sessionId, {
+            id: newClientMsgId(),
+            quote,
+            comment,
+            messageSeq: seq,
+            createdAt: Date.now(),
+          });
+          pushToast("ok", "已添加划词批注到当前草稿");
+        }}
       />
 
       <div
@@ -2643,7 +2944,23 @@ export const Timeline: React.FC<TimelineProps> = ({
         }}
         className="praxis-timeline-scroll flex-1 overflow-y-auto px-3 py-2 sm:px-6 sm:py-4"
       >
-        <div ref={contentRef} className="mx-auto max-w-4xl">
+        <div
+          ref={contentRef}
+          onClickCapture={(e) => {
+            const target = e.target as HTMLElement | null;
+            const anchor = target?.closest("a[href]") as HTMLAnchorElement | null;
+            if (!anchor) return;
+            const href = anchor.getAttribute("href") ?? "";
+            if (href.startsWith("/api/ports/")) {
+              e.preventDefault();
+              e.stopPropagation();
+              window.dispatchEvent(
+                new CustomEvent("praxis:open-port-preview", { detail: { url: href } }),
+              );
+            }
+          }}
+          className={chatWide ? "mx-auto max-w-7xl lg:pr-8" : "mx-auto max-w-4xl"}
+        >
           {hasMore && (
             <div className="flex justify-center pb-3">
               <button
@@ -2775,6 +3092,15 @@ export const Timeline: React.FC<TimelineProps> = ({
                 );
                 const isSearchActiveMatch = searchOpen && vRow.index === activeMatchItemIndex;
                 const isSearchMatch = searchOpen && searchMatchSet.has(vRow.index);
+                const execCount =
+                  item.kind === "assistant" && item.turnId
+                    ? (turnExecCounts.get(item.turnId) ?? 0)
+                    : 0;
+                const showCheckpoint =
+                  item.kind === "assistant" &&
+                  Boolean(item.turnId) &&
+                  execCount > 0 &&
+                  lastAssistantSeqByTurn.get(item.turnId) === item.seq;
                 return (
                   <div
                     key={vRow.key}
@@ -2811,6 +3137,10 @@ export const Timeline: React.FC<TimelineProps> = ({
                       onPinSeq={handlePinSeq}
                       onFoldSeq={handleFoldSeq}
                       onAskBtwAbout={handleAskBtwAbout}
+                      onVerifyMessage={handleVerifyMessage}
+                      onRevertTurn={handleRevertTurn}
+                      execCount={execCount}
+                      showCheckpoint={showCheckpoint}
                     />
                   </div>
                 );
@@ -2914,28 +3244,22 @@ export const Timeline: React.FC<TimelineProps> = ({
       )}
 
       {/* Image lightbox */}
-      {lightboxUrl && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-6"
-          style={{ background: "rgba(0,0,0,0.8)" }}
-          onClick={() => setLightboxUrl(null)}
-        >
-          <button
-            type="button"
-            onClick={() => setLightboxUrl(null)}
-            className="absolute right-4 top-4 rounded-md p-2 text-white hover:bg-white/10"
-            aria-label="关闭预览"
-          >
-            <X size={20} />
-          </button>
+      <ZoomLightbox
+        open={Boolean(lightboxUrl)}
+        onClose={() => setLightboxUrl(null)}
+        title="图片预览"
+        downloadUrl={lightboxUrl ?? undefined}
+        downloadName="image"
+      >
+        {lightboxUrl && (
           <img
             src={lightboxUrl}
             alt="预览"
-            className="max-h-[90vh] max-w-[92vw] rounded-md object-contain"
-            onClick={(e) => e.stopPropagation()}
+            className="block max-w-none select-none"
+            draggable={false}
           />
-        </div>
-      )}
+        )}
+      </ZoomLightbox>
     </div>
   );
 };

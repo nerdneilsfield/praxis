@@ -2,10 +2,12 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   Activity,
+  Blocks,
   Check,
   ChevronDown,
   ChevronLeft,
   ChevronsLeftRight,
+  Columns2,
   FileCode2,
   FileDiff,
   HelpCircle,
@@ -17,6 +19,7 @@ import {
   Moon,
   MoreHorizontal,
   Settings,
+  Sparkles,
   Sun,
   Terminal,
 } from "lucide-react";
@@ -60,12 +63,13 @@ function renderStageIcon(id: ViewMode, size = 13): React.ReactNode {
   }
 }
 
-function usePopoverAnchor(
+export function usePopoverAnchor(
   open: boolean,
   triggerRef: React.RefObject<HTMLElement | null>,
   panelRef: React.RefObject<HTMLElement | null>,
   preferredWidth: number,
   onClose: () => void,
+  align: "right" | "left" = "right",
 ): React.CSSProperties | null {
   const [pos, setPos] = useState<React.CSSProperties | null>(null);
   const onCloseRef = useRef(onClose);
@@ -83,7 +87,8 @@ function usePopoverAnchor(
       const vw = window.innerWidth;
       const vh = window.innerHeight;
       const width = Math.min(preferredWidth, vw - 16);
-      const left = Math.max(8, Math.min(rect.right - width, vw - width - 8));
+      const rawLeft = align === "left" ? rect.left : rect.right - width;
+      const left = Math.max(8, Math.min(rawLeft, vw - width - 8));
       const top = Math.min(rect.bottom + 6, Math.max(8, vh - 120));
       setPos({
         position: "fixed",
@@ -99,7 +104,7 @@ function usePopoverAnchor(
       window.removeEventListener("resize", update);
       window.removeEventListener("scroll", update, true);
     };
-  }, [open, preferredWidth, triggerRef]);
+  }, [open, preferredWidth, triggerRef, align]);
 
   useEffect(() => {
     if (!open) return;
@@ -114,19 +119,142 @@ function usePopoverAnchor(
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation();
         onCloseRef.current();
       }
     };
     document.addEventListener("pointerdown", onDown);
-    document.addEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
     return () => {
       document.removeEventListener("pointerdown", onDown);
-      document.removeEventListener("keydown", onKey);
+      window.removeEventListener("keydown", onKey, true);
     };
   }, [open, triggerRef, panelRef]);
 
   return pos;
 }
+
+export interface HeaderToolsMenuProps {
+  pinnedAppsCount: number;
+  onOpenPrompts: () => void;
+  onOpenArena: () => void;
+  onOpenPinnedApps: () => void;
+}
+
+export const HeaderToolsMenu: React.FC<HeaderToolsMenuProps> = ({
+  pinnedAppsCount,
+  onOpenPrompts,
+  onOpenArena,
+  onOpenPinnedApps,
+}) => {
+  const [open, setOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+
+  const portalStyle = usePopoverAnchor(open, triggerRef, panelRef, 248, () => setOpen(false));
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="relative inline-flex h-8 shrink-0 items-center justify-center gap-1 rounded-md border px-2 text-xs hover:bg-[var(--bg-hover)] sm:h-7"
+        style={{
+          borderColor: open ? "var(--accent-border)" : "var(--border-subtle)",
+          background: open ? "var(--accent-soft)" : "transparent",
+          color: open ? "var(--accent)" : "var(--text-secondary)",
+        }}
+        title="工作流工具：Prompt Apps / Arena / 微应用"
+        aria-label="工具菜单"
+        aria-expanded={open}
+      >
+        <Blocks size={13} style={{ color: pinnedAppsCount > 0 || open ? "var(--accent)" : "currentColor" }} />
+        <span className="hidden sm:inline">工具</span>
+        {pinnedAppsCount > 0 && (
+          <span
+            className="mono tabular rounded-full px-1 text-[10px] font-semibold leading-4"
+            style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+          >
+            {pinnedAppsCount}
+          </span>
+        )}
+        <ChevronDown size={11} style={{ color: "var(--text-muted)" }} />
+      </button>
+
+      {open &&
+        portalStyle &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={panelRef}
+            className="praxis-animate-in z-50 rounded-xl border p-1.5 text-xs"
+            style={{
+              ...portalStyle,
+              background: "var(--bg-surface)",
+              borderColor: "var(--border-strong)",
+              boxShadow: "var(--shadow-popover)",
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                onOpenPrompts();
+              }}
+              className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
+              style={{ color: "var(--text-primary)" }}
+            >
+              <span className="flex items-center gap-2 font-medium">
+                <Blocks size={13} style={{ color: "var(--accent)" }} />
+                <span>Prompt Apps 模板</span>
+              </span>
+              <span className="mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+                /prompts
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                onOpenArena();
+              }}
+              className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
+              style={{ color: "var(--text-primary)" }}
+            >
+              <span className="flex items-center gap-2 font-medium">
+                <Columns2 size={13} style={{ color: "var(--signal)" }} />
+                <span>Arena 双模型对比</span>
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                onOpenPinnedApps();
+              }}
+              className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
+              style={{ color: "var(--text-primary)" }}
+            >
+              <span className="flex items-center gap-2 font-medium">
+                <Sparkles size={13} style={{ color: "var(--accent)" }} />
+                <span>微应用中心</span>
+              </span>
+              {pinnedAppsCount > 0 && (
+                <span
+                  className="mono tabular rounded-full px-1.5 text-[10px] font-semibold leading-4"
+                  style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                >
+                  {pinnedAppsCount}
+                </span>
+              )}
+            </button>
+          </div>,
+          document.body,
+        )}
+    </>
+  );
+};
 
 export interface DesktopStageNavProps {
   viewMode: ViewMode;
@@ -392,10 +520,12 @@ export const HeaderOverflowMenu: React.FC<HeaderOverflowMenuProps> = ({
   const theme = useAppStore((s) => s.theme);
   const density = useAppStore((s) => s.density);
   const fontScale = useAppStore((s) => s.fontScale);
+  const chatWide = useAppStore((s) => s.chatWide);
   const setPalette = useAppStore((s) => s.setPalette);
   const toggleTheme = useAppStore((s) => s.toggleTheme);
   const setDensity = useAppStore((s) => s.setDensity);
   const setFontScale = useAppStore((s) => s.setFontScale);
+  const setChatWide = useAppStore((s) => s.setChatWide);
 
   const [open, setOpen] = useState(false);
   const [confirmLogout, setConfirmLogout] = useState(false);
@@ -613,6 +743,34 @@ export const HeaderOverflowMenu: React.FC<HeaderOverflowMenuProps> = ({
                   </div>
                 </div>
               </div>
+
+              <div className="mt-2">
+                <div className="mb-1 text-[10px]" style={{ color: "var(--text-muted)" }}>
+                  对话栏宽度
+                </div>
+                <div className="grid grid-cols-2 gap-1">
+                  {(
+                    [
+                      [false, "标准宽度"],
+                      [true, "宽体模式"],
+                    ] as Array<[boolean, string]>
+                  ).map(([wideVal, label]) => (
+                    <button
+                      key={String(wideVal)}
+                      type="button"
+                      onClick={() => setChatWide(wideVal)}
+                      className="rounded border py-0.5 text-[10px]"
+                      style={{
+                        borderColor: chatWide === wideVal ? "var(--accent)" : "var(--border-subtle)",
+                        background: chatWide === wideVal ? "var(--accent-soft)" : "transparent",
+                        color: chatWide === wideVal ? "var(--accent)" : "var(--text-secondary)",
+                      }}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
 
             {/* 3. 快捷入口列表 */}
@@ -691,7 +849,7 @@ export const HeaderOverflowMenu: React.FC<HeaderOverflowMenuProps> = ({
                   <span>快捷键与帮助</span>
                 </span>
                 <span className="mono text-[10px]" style={{ color: "var(--text-muted)" }}>
-                  /help
+                  ?
                 </span>
               </button>
               {onLogout && (

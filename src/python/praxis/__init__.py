@@ -19,7 +19,9 @@ praxis.models() 返回 /models 目录（含价格和可用账户）。praxis.for
 上下文分叉当前会话并返回 Agent；praxis.auto.start()/stop() 请求或关闭自主模式；
 praxis.refine()/praxis.distill() 排队记忆与技能整理；praxis.revert() 经撤销决定
 还原最近改动；praxis.name() 与 praxis.reload() 重命名和重载当前会话；
-praxis.forum.list()/get()/post()/reply()/update() 访问全局多智能体论坛。
+praxis.forum.list()/get()/post()/reply()/update() 访问全局多智能体论坛；
+praxis.ports.forward()/list()/close() 管理本地开发端口代理转发；
+praxis.memory.list()/search()/create()/update()/delete() 读写持久化结构化记忆。
 """
 
 import asyncio
@@ -1934,6 +1936,156 @@ class forum:
             category=category,
             tags=list(tags) if tags is not None else None,
         )
+
+
+@dataclass
+class ForwardedPort:
+    """由 daemon 托管的本地端口转发，可通过 Praxis Web/Desktop 代理访问。"""
+
+    id: str
+    port: int
+    label: str | None = None
+    proxy_path: str | None = None
+    session_id: str | None = None
+    workspace: str | None = None
+    created_at: int = 0
+
+    async def close(self):
+        """关闭此端口转发及其所有活跃连接，返回 ForwardedPort。"""
+        return _take(ForwardedPort, await _call("ports.close", id=self.id))
+
+
+class ports:
+    """本地开发服务器端口转发（需要 Daemon）。"""
+
+    @staticmethod
+    async def forward(port, *, label=None):
+        """注册或更新本地回环端口转发（1..=65535），返回 ForwardedPort（含 proxy_path）。"""
+        return _take(ForwardedPort, await _call("ports.forward", port=port, label=label))
+
+    @staticmethod
+    async def list():
+        """列出当前会话活跃的转发端口。"""
+        data = await _call("ports.list")
+        rows = data.get("ports") or [] if isinstance(data, dict) else data
+        return [_take(ForwardedPort, row) for row in rows]
+
+    @staticmethod
+    async def close(id):
+        """按 ID 或唯一前缀关闭转发端口，返回已关闭的 ForwardedPort。"""
+        return _take(ForwardedPort, await _call("ports.close", id=id))
+
+
+@dataclass
+class MemoryItem:
+    """持久化结构化记忆条目（project 或 global Markdown/索引记忆）。"""
+
+    id: str
+    scope: str
+    kind: str
+    title: str
+    content: str
+    workspace: str | None = None
+    tags: list[str] = field(default_factory=list)
+    importance: int = 3
+    pinned: bool = False
+    auto_inject: bool = True
+    file_path: str | None = None
+    is_overview: bool = False
+    created_at: int = 0
+    updated_at: int = 0
+
+
+class memory:
+    """持久化项目与全局记忆（需要 Daemon）。"""
+
+    @staticmethod
+    async def list(*, scope=None, kind=None, query=None, limit=None):
+        """列出记忆条目（可按 scope、kind、query、limit 筛选）。"""
+        data = await _call(
+            "memory.list",
+            scope=scope,
+            kind=kind,
+            query=query,
+            limit=limit,
+        )
+        rows = data.get("memories") or [] if isinstance(data, dict) else data
+        return [_take(MemoryItem, row) for row in rows]
+
+    @staticmethod
+    async def search(query, *, scope=None, kind=None, limit=None):
+        """检索记忆条目，按相关度返回 MemoryItem 列表。"""
+        data = await _call(
+            "memory.search",
+            query=query,
+            scope=scope,
+            kind=kind,
+            limit=limit,
+        )
+        hits = data.get("hits") or [] if isinstance(data, dict) else data
+        items = []
+        for hit in hits:
+            row = hit["memory"] if isinstance(hit, dict) and "memory" in hit else hit
+            items.append(_take(MemoryItem, row))
+        return items
+
+    @staticmethod
+    async def create(
+        title,
+        content,
+        *,
+        scope="project",
+        kind="fact",
+        tags=None,
+        importance=3,
+        pinned=False,
+        auto_inject=True,
+    ):
+        """创建持久化记忆（scope: project|global；kind: fact|preference|decision|episode）。"""
+        row = await _call(
+            "memory.create",
+            scope=scope,
+            kind=kind,
+            title=title,
+            content=content,
+            tags=list(tags) if tags is not None else [],
+            importance=importance,
+            pinned=pinned,
+            auto_inject=auto_inject,
+        )
+        return _take(MemoryItem, row)
+
+    @staticmethod
+    async def update(
+        id,
+        *,
+        title=None,
+        content=None,
+        kind=None,
+        tags=None,
+        importance=None,
+        pinned=None,
+        auto_inject=None,
+    ):
+        """更新记忆条目（支持 ID 前缀）；省略字段保持不变。"""
+        row = await _call(
+            "memory.update",
+            id=id,
+            title=title,
+            content=content,
+            kind=kind,
+            tags=list(tags) if tags is not None else None,
+            importance=importance,
+            pinned=pinned,
+            auto_inject=auto_inject,
+        )
+        return _take(MemoryItem, row)
+
+    @staticmethod
+    async def delete(id):
+        """按 ID 或唯一前缀删除记忆，返回是否删除成功。"""
+        res = await _call("memory.delete", id=id)
+        return bool(res.get("deleted")) if isinstance(res, dict) else bool(res)
 
 
 class artifacts:

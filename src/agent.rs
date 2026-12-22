@@ -2315,7 +2315,8 @@ impl Session {
     }
 
     /// The view sent with a model request: the working view plus the plan
-    /// rules in plan mode and any transient client surface note.
+    /// rules in plan mode, any transient client surface note, and recalled
+    /// persistent memories.
     fn request_view<'a>(
         &self,
         input: &'a [PromptItem],
@@ -2335,7 +2336,78 @@ impl Session {
                 self.history.turn_id(),
             ));
         }
+        if let Some(note) = self.memory_note(&view)? {
+            view.to_mut().push(note_item(
+                note,
+                self.history.last_seq(),
+                self.history.turn_id(),
+            ));
+        }
         Ok(view)
+    }
+
+    fn latest_user_query(&self, items: &[PromptItem]) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        let from_db: Option<Option<String>> = self
+            .history
+            .db
+            .query_row(
+                "SELECT json_extract(payload, '$.content') FROM events
+                 WHERE session_id=?1 AND kind='user_message'
+                 ORDER BY seq DESC LIMIT 1",
+                [self.id()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(Some(text)) = from_db {
+            return Ok(Some(text));
+        }
+        Ok(items.iter().rev().find_map(|item| {
+            if item.value["role"] != "user"
+                || item.turn.starts_with("context-")
+                || matches!(item.turn.as_str(), "todo" | "mode" | "sandbox")
+            {
+                return None;
+            }
+            let text = item.value["content"].as_str()?;
+            if text.starts_with("<skill ") || text.starts_with("<praxis-memory>") {
+                return None;
+            }
+            Some(text.to_owned())
+        }))
+    }
+
+    fn memory_note(&self, items: &[PromptItem]) -> Result<Option<String>> {
+        let config_dir = self.fixed.config_path.as_deref().and_then(Path::parent);
+        let project_memory_dir = if self.project_trusted {
+            self.cached_snapshot()
+                .ok()
+                .and_then(|cached| context::memory_dir(&cached.snapshot, "project").ok())
+        } else {
+            None
+        };
+        let memory_dir = project_memory_dir
+            .as_deref()
+            .map(|dir| dir.strip_prefix(&self.history.workspace).unwrap_or(dir))
+            .and_then(|path| path.to_str());
+        let ctx = crate::memory::MemoryContext::from_paths(
+            &self.history.state,
+            config_dir,
+            Some(&self.history.workspace),
+            memory_dir,
+            self.project_trusted,
+        );
+        let settings = crate::memory::get_settings(&ctx)?;
+        if settings.mode == crate::memory::MemoryMode::Off {
+            return Ok(None);
+        }
+        let query = self.latest_user_query(items)?.unwrap_or_default();
+        let recalled = crate::memory::recall_for_turn(&ctx, &query)?;
+        if recalled.is_empty() {
+            return Ok(None);
+        }
+        let note = crate::memory::format_recall_note(settings.mode, &recalled);
+        Ok((!note.is_empty()).then_some(note))
     }
 
     fn context_epoch(&self) -> Result<i64> {

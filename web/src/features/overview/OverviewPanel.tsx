@@ -178,6 +178,7 @@ export const OverviewPanel: React.FC<{
   const [newTodoPhase, setNewTodoPhase] = useState("");
   const [collapsedPhases, setCollapsedPhases] = useState<Record<string, boolean>>({});
   const [busyOp, setBusyOp] = useState(false);
+  const [confirmRemoveWorktree, setConfirmRemoveWorktree] = useState(false);
   const [confirmForceWorktree, setConfirmForceWorktree] = useState(false);
   const [recapText, setRecapText] = useState<string | null>(null);
 
@@ -282,8 +283,8 @@ export const OverviewPanel: React.FC<{
 
   const todos: TodoEntry[] = useMemo(() => {
     if (liveTodos && liveTodos.length > 0) return liveTodos;
-    return liveTodos ?? [];
-  }, [liveTodos]);
+    return Array.isArray(show.todos) ? (show.todos as TodoEntry[]) : [];
+  }, [liveTodos, show.todos]);
 
   const catalogModels = useMemo(() => {
     const raw = (modelsData as { models?: CatalogModel[] } | undefined)?.models ?? [];
@@ -410,12 +411,20 @@ export const OverviewPanel: React.FC<{
   };
 
   const removeWorktree = async (force: boolean) => {
+    setBusyOp(true);
     try {
       await rpc.call("session/worktreeRemove", { session_id: sessionId, force });
+      setConfirmRemoveWorktree(false);
+      setConfirmForceWorktree(false);
       void refetchWorktree();
-      pushToast("ok", "已清理 Worktree");
+      void refetchShow();
+      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      void queryClient.invalidateQueries({ queryKey: ["workspaces"] });
+      pushToast("ok", "已移除 Worktree");
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyOp(false);
     }
   };
 
@@ -665,7 +674,7 @@ export const OverviewPanel: React.FC<{
                   className="w-full rounded border px-2 py-1 text-xs"
                   style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
                 >
-                  {["low", "medium", "high", "max"].map((lvl) => (
+                  {["low", "medium", "high", "xhigh", "max"].map((lvl) => (
                     <option key={lvl} value={lvl}>
                       {lvl}
                     </option>
@@ -1218,16 +1227,29 @@ export const OverviewPanel: React.FC<{
           )}
         </div>
 
-        {worktree && Boolean(worktree.workspace) && (() => {
-          const wtBranch = String(worktree.branch ?? "");
-          const wtBase = String(worktree.base_branch ?? worktree.base ?? "").trim();
+        {(() => {
+          const showWorktreeObj =
+            show.worktree && typeof show.worktree === "object"
+              ? (show.worktree as Record<string, unknown>)
+              : null;
+          const activeWorktree =
+            worktree && Boolean(worktree.workspace)
+              ? worktree
+              : showWorktreeObj
+                ? showWorktreeObj
+                : show.worktree
+                  ? { workspace: String(show.worktree) }
+                  : null;
+          if (!activeWorktree) return null;
+          const wtBranch = String(activeWorktree.branch ?? "");
+          const wtBase = String(activeWorktree.base_branch ?? activeWorktree.base ?? "").trim();
           const wtAhead =
-            typeof worktree.ahead === "number"
-              ? worktree.ahead
-              : Array.isArray(worktree.unmerged)
-                ? worktree.unmerged.filter(Boolean).length
+            typeof activeWorktree.ahead === "number"
+              ? activeWorktree.ahead
+              : Array.isArray(activeWorktree.unmerged)
+                ? activeWorktree.unmerged.filter(Boolean).length
                 : 0;
-          const wtDirty = Boolean(worktree.dirty);
+          const wtDirty = Boolean(activeWorktree.dirty);
           const prUrl =
             githubRepo && wtAhead > 0 && wtBranch
               ? `https://github.com/${githubRepo.owner}/${githubRepo.repo}/compare/${encodeURIComponent(wtBase || "main")}...${encodeURIComponent(wtBranch)}?expand=1`
@@ -1287,9 +1309,11 @@ export const OverviewPanel: React.FC<{
                     </button>
                   </div>
                 )}
-                <div className="mono break-all text-[10px]" style={{ color: "var(--text-muted)" }}>
-                  {String(worktree.workspace)}
-                </div>
+                {Boolean(activeWorktree.workspace) && (
+                  <div className="mono break-all text-[10px]" style={{ color: "var(--text-muted)" }}>
+                    {String(activeWorktree.workspace)}
+                  </div>
+                )}
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
                 {prUrl ? (
@@ -1323,23 +1347,50 @@ export const OverviewPanel: React.FC<{
                     <span>在终端中合并</span>
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={() => void removeWorktree(false)}
-                  className="rounded border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
-                  style={{ borderColor: "var(--border-default)" }}
-                >
-                  删除 Worktree
-                </button>
+                {confirmRemoveWorktree ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={busyOp}
+                      onClick={() => void removeWorktree(false)}
+                      className="rounded px-2 py-0.5 text-[11px] font-medium disabled:opacity-50"
+                      style={{ background: "var(--warn)", color: "var(--text-inverse)" }}
+                    >
+                      确认移除?
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmRemoveWorktree(false)}
+                      className="rounded border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                      style={{ borderColor: "var(--border-subtle)", color: "var(--text-muted)" }}
+                    >
+                      取消
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={busyOp}
+                    onClick={() => {
+                      setConfirmForceWorktree(false);
+                      setConfirmRemoveWorktree(true);
+                    }}
+                    className="rounded border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                    style={{ borderColor: "var(--border-default)" }}
+                  >
+                    移除 Worktree
+                  </button>
+                )}
                 {confirmForceWorktree ? (
                   <>
                     <button
                       type="button"
+                      disabled={busyOp}
                       onClick={() => {
                         setConfirmForceWorktree(false);
                         void removeWorktree(true);
                       }}
-                      className="rounded px-2 py-0.5 text-[11px] font-medium"
+                      className="rounded px-2 py-0.5 text-[11px] font-medium disabled:opacity-50"
                       style={{ background: "var(--danger)", color: "var(--text-inverse)" }}
                     >
                       确认强制删除?
@@ -1356,8 +1407,12 @@ export const OverviewPanel: React.FC<{
                 ) : (
                   <button
                     type="button"
-                    onClick={() => setConfirmForceWorktree(true)}
-                    className="rounded border px-2 py-0.5 text-[11px] hover:bg-[var(--danger-soft)]"
+                    disabled={busyOp}
+                    onClick={() => {
+                      setConfirmRemoveWorktree(false);
+                      setConfirmForceWorktree(true);
+                    }}
+                    className="rounded border px-2 py-0.5 text-[11px] hover:bg-[var(--danger-soft)] disabled:opacity-50"
                     style={{ borderColor: "var(--danger)", color: "var(--danger)" }}
                   >
                     强制删除

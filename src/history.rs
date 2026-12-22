@@ -186,7 +186,7 @@ pub(crate) struct History {
 /// Serializes SQLite schema creation/migration inside this process.
 static MIGRATE: Mutex<()> = Mutex::new(());
 
-const SCHEMA_VERSION: i64 = 25;
+const SCHEMA_VERSION: i64 = 26;
 const MAX_POOLED_DBS: usize = 16;
 const MAX_IDLE_PER_DB: usize = 8;
 const MAX_MIGRATED_KEYS: usize = 128;
@@ -378,7 +378,7 @@ fn backfill_projects(db: &Connection) -> Result<()> {
 }
 
 /// Schema steps in order: the first creates version 3, each later one adds one.
-const MIGRATIONS: [&str; 23] = [
+const MIGRATIONS: [&str; 24] = [
     include_str!("../migrations/001.sql"),
     include_str!("../migrations/002.sql"),
     include_str!("../migrations/003.sql"),
@@ -402,6 +402,7 @@ const MIGRATIONS: [&str; 23] = [
     include_str!("../migrations/021.sql"),
     include_str!("../migrations/022.sql"),
     include_str!("../migrations/023.sql"),
+    include_str!("../migrations/024.sql"),
 ];
 
 fn open_configured(db_path: &Path) -> Result<Connection> {
@@ -472,7 +473,7 @@ fn ensure_migrated(db: &mut Connection) -> Result<()> {
             let from_version = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
             let step = match from_version {
                 0 => 0,
-                v @ 3..=24 => v - 2,
+                v @ 3..=25 => v - 2,
                 SCHEMA_VERSION => break,
                 v => {
                     tracing::error!(

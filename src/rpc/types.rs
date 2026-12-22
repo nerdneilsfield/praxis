@@ -1110,6 +1110,51 @@ pub struct SessionBlobResult {
     pub data: String,
 }
 
+/// Parameters for `session/uploadWrite`: stream a chunk of an uploaded file into the
+/// daemon host's temporary upload directory for a session.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionUploadWriteParams {
+    pub session_id: String,
+    /// Stable upload identifier (`[A-Za-z0-9_-]{1,64}`) grouping chunks into one temp folder.
+    pub upload_id: String,
+    /// Original file name (sanitized to a safe single filename component on the daemon).
+    pub name: String,
+    /// Byte offset for this chunk (`0` creates/truncates; `> 0` appends at exact offset).
+    #[serde(default)]
+    pub offset: u64,
+    /// Base64-encoded chunk bytes (up to 1 MiB decoded per call).
+    pub data: String,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `session/uploadWrite`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionUploadWriteResult {
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+}
+
+/// Parameters for `session/uploadStatus`: query an in-progress upload file's current size.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionUploadStatusParams {
+    pub session_id: String,
+    pub upload_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `session/uploadStatus`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SessionUploadStatusResult {
+    pub exists: bool,
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+}
+
 /// Parameters for `models/list`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ModelsListParams {
@@ -1396,6 +1441,32 @@ pub struct WorkspaceFileReadResult {
     pub unchanged: bool,
 }
 
+/// Maximum raw chunk size returned by `workspace/fileReadChunk` (512 KiB).
+pub const MAX_FILE_READ_CHUNK_BYTES: usize = 512 * 1024;
+
+/// Parameters for `workspace/fileReadChunk`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceFileReadChunkParams {
+    pub workspace: String,
+    pub path: String,
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default)]
+    pub limit: Option<u64>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `workspace/fileReadChunk`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceFileReadChunkResult {
+    pub path: String,
+    pub data: String,
+    pub size: u64,
+    pub next_offset: u64,
+    pub eof: bool,
+}
+
 /// Parameters for `workspace/fileWrite`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct WorkspaceFileWriteParams {
@@ -1539,6 +1610,30 @@ pub struct AuthStatusResult {
     pub providers: Vec<AuthProviderStatus>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quotas: Vec<QuotaSnapshot>,
+}
+
+/// Parameters for `auth/use`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AuthUseParams {
+    pub provider: String,
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub config: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Parameters for `auth/logout`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AuthLogoutParams {
+    pub provider: String,
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub config: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
 }
 
 /// Parameters for `session/resolve`.
@@ -3082,4 +3177,317 @@ pub struct ForumDeletePostParams {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ForumDeletePostResult {
     pub deleted: bool,
+}
+
+/// Metadata for a daemon-forwarded local loopback port.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ForwardedPortInfo {
+    pub id: String,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub proxy_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    pub created_at: i64,
+}
+
+/// Parameters for `ports/forward`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PortsForwardParams {
+    pub port: u16,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Parameters for `ports/list`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct PortsListParams {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `ports/list`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PortsListResult {
+    pub ports: Vec<ForwardedPortInfo>,
+}
+
+/// Parameters for `ports/get` and `ports/close`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PortsIdParams {
+    pub id: String,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Parameters for `ports/tunnel`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PortsTunnelParams {
+    pub id: String,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Notification payload sent under `ports/tunnelData`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PortsTunnelNotification {
+    pub conn_id: String,
+    pub data_base64: String,
+    pub closed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Parameters for `ports/tunnelWrite`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PortsTunnelWriteParams {
+    pub conn_id: String,
+    pub data_base64: String,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Parameters for `ports/tunnelClose`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct PortsTunnelCloseParams {
+    pub conn_id: String,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Persistent memory record returned by `memory/*` RPC methods.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct MemoryInfo {
+    pub id: String,
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    pub kind: String,
+    pub title: String,
+    pub content: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub importance: i64,
+    pub pinned: bool,
+    pub auto_inject: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_session_id: Option<String>,
+    pub file_path: String,
+    pub is_overview: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_accessed_at: Option<i64>,
+    pub access_count: i64,
+}
+
+/// Memory recall settings returned by `memory/settings`, `memory/setSettings`, and `memory/list`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct MemorySettingsInfo {
+    pub mode: String,
+    pub max_items: usize,
+    pub max_chars: usize,
+}
+
+/// Parameters for `memory/list`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct MemoryListParams {
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
+    #[serde(default)]
+    pub auto_inject: Option<bool>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub offset: Option<usize>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `memory/list`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct MemoryListResult {
+    pub memories: Vec<MemoryInfo>,
+    pub settings: MemorySettingsInfo,
+}
+
+/// Parameters for `memory/get` and `memory/delete`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct MemoryIdParams {
+    pub id: String,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `memory/delete`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct MemoryDeleteResult {
+    pub deleted: bool,
+}
+
+/// Parameters for `memory/create`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct MemoryCreateParams {
+    pub scope: String,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    pub kind: String,
+    pub title: String,
+    pub content: String,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub importance: Option<i64>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
+    #[serde(default)]
+    pub auto_inject: Option<bool>,
+    #[serde(default)]
+    pub source_session_id: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Parameters for `memory/update`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct MemoryUpdateParams {
+    pub id: String,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub importance: Option<i64>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
+    #[serde(default)]
+    pub auto_inject: Option<bool>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Parameters for `memory/search`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct MemorySearchParams {
+    pub query: String,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Ranked memory hit returned by `memory/search`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct MemoryHitInfo {
+    pub memory: MemoryInfo,
+    pub reason: String,
+    pub score: f64,
+}
+
+/// Result for `memory/search`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct MemorySearchResult {
+    pub hits: Vec<MemoryHitInfo>,
+}
+
+/// Parameters for `memory/settings`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct MemorySettingsParams {
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Parameters for `memory/setSettings`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct MemorySetSettingsParams {
+    pub mode: String,
+    #[serde(default)]
+    pub max_items: Option<usize>,
+    #[serde(default)]
+    pub max_chars: Option<usize>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Parameters for `memory/digest`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct MemoryDigestParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub save: Option<bool>,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `memory/digest`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct MemoryDigestResult {
+    pub memories: Vec<MemoryInfo>,
+    pub saved: bool,
+}
+
+/// Parameters for `notify/send`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct NotifySendParams {
+    pub url: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub text: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `notify/send`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct NotifySendResult {
+    pub ok: bool,
+    pub status: u16,
+    pub body: String,
 }

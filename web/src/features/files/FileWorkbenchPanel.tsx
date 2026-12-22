@@ -31,6 +31,7 @@ import {
   Minimize2,
   Radio,
   RefreshCw,
+  RotateCcw,
   Save,
   Search,
   ShieldCheck,
@@ -46,6 +47,7 @@ import { rawWorkspaceFileUrl } from "../../rpc/auth";
 import { useAppStore } from "../../stores/app";
 import { RichMarkdown } from "../../components/RichMarkdown";
 import { DiffViewer } from "../../components/DiffViewer";
+import { ZoomLightbox, useZoomPan } from "../../components/ZoomLightbox";
 import { JsonTreeViewer } from "./JsonTreeViewer";
 import { FileTree } from "./FileTree";
 import { praxisCodeMirrorTheme } from "./cmTheme";
@@ -513,6 +515,178 @@ function resolveDesktopFilePath(workspace: string, filePath: string): string {
 
 // Preserve open file tabs & dirty buffers per workspace when toggling Drawer <-> Full-Screen Studio
 const workspaceTabCache = new Map<string, { tabs: OpenFileTab[]; activePath: string | null }>();
+
+const InlineImagePreview: React.FC<{
+  src: string;
+  downloadUrl: string;
+  fileName: string;
+  path: string;
+  reloadNonce: number;
+  hasError: boolean;
+  onError: () => void;
+}> = ({ src, downloadUrl, fileName, path, reloadNonce, hasError, onError }) => {
+  const [fullscreen, setFullscreen] = useState(false);
+  const {
+    canvasRef,
+    contentRef,
+    isFit,
+    minZoom,
+    effectiveScale,
+    zoomPercent,
+    pan,
+    dragging,
+    resetToFit,
+    setActualSize,
+    stepZoom,
+    canvasHandlers,
+  } = useZoomPan({
+    active: !hasError,
+    resetKey: `${path}:${reloadNonce}`,
+    padding: 32,
+  });
+
+  return (
+    <div className="flex h-full min-h-[280px] flex-col gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+        <div className="flex flex-wrap items-center gap-1">
+          <button
+            type="button"
+            onClick={() => stepZoom(-0.25)}
+            disabled={effectiveScale <= minZoom + 0.001}
+            className="rounded border p-1 hover:bg-[var(--bg-hover)] disabled:opacity-40"
+            style={{ borderColor: "var(--border-default)" }}
+            title="缩小 (-25%)"
+            aria-label="缩小"
+          >
+            <ZoomOut size={12} />
+          </button>
+          <span
+            className="mono tabular inline-flex min-w-[3rem] items-center justify-center rounded border px-1.5 py-0.5"
+            style={{ borderColor: "var(--border-subtle)" }}
+            title="滚轮缩放，拖拽平移，双击切换适配/150%"
+          >
+            {zoomPercent}%
+          </span>
+          <button
+            type="button"
+            onClick={() => stepZoom(0.25)}
+            disabled={effectiveScale >= 4.999}
+            className="rounded border p-1 hover:bg-[var(--bg-hover)] disabled:opacity-40"
+            style={{ borderColor: "var(--border-default)" }}
+            title="放大 (+25%)"
+            aria-label="放大"
+          >
+            <ZoomIn size={12} />
+          </button>
+          <button
+            type="button"
+            onClick={setActualSize}
+            className="rounded border px-2 py-0.5 hover:bg-[var(--bg-hover)]"
+            style={{
+              borderColor: !isFit && Math.abs(effectiveScale - 1) < 0.01 ? "var(--accent)" : "var(--border-subtle)",
+              background: !isFit && Math.abs(effectiveScale - 1) < 0.01 ? "var(--accent-soft)" : "transparent",
+              color: !isFit && Math.abs(effectiveScale - 1) < 0.01 ? "var(--accent)" : "var(--text-secondary)",
+            }}
+            title="原始尺寸 (100%)"
+          >
+            100%
+          </button>
+          <button
+            type="button"
+            onClick={resetToFit}
+            className="inline-flex items-center gap-1 rounded border px-2 py-0.5 hover:bg-[var(--bg-hover)]"
+            style={{
+              borderColor: isFit ? "var(--accent)" : "var(--border-subtle)",
+              background: isFit ? "var(--accent-soft)" : "transparent",
+              color: isFit ? "var(--accent)" : "var(--text-secondary)",
+            }}
+            title="适配窗口大小"
+          >
+            <RotateCcw size={11} />
+            <span>适配</span>
+          </button>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setFullscreen(true)}
+            disabled={hasError}
+            className="inline-flex items-center gap-1 rounded border px-2 py-0.5 hover:bg-[var(--bg-hover)] disabled:opacity-40"
+            style={{ borderColor: "var(--border-default)", color: "var(--text-secondary)" }}
+            title="全屏查看"
+          >
+            <Maximize2 size={11} />
+            <span>全屏</span>
+          </button>
+          <a
+            href={downloadUrl}
+            download={fileName}
+            className="inline-flex items-center gap-1 rounded border px-2 py-0.5 hover:bg-[var(--bg-hover)]"
+            style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
+            title="下载原始图片"
+          >
+            <Download size={11} />
+            <span>下载</span>
+          </a>
+        </div>
+      </div>
+
+      <div
+        ref={canvasRef}
+        {...canvasHandlers}
+        className={`relative flex min-h-[240px] flex-1 items-center justify-center overflow-hidden rounded border touch-none select-none ${
+          dragging ? "cursor-grabbing" : "cursor-grab"
+        }`}
+        style={{
+          borderColor: "var(--border-subtle)",
+          background: "var(--bg-canvas)",
+        }}
+      >
+        {hasError ? (
+          <div className="p-6 text-center text-xs" style={{ color: "var(--text-muted)" }}>
+            无法加载图片，请点击右上角「下载」查看或检查文件路径。
+          </div>
+        ) : (
+          <div
+            ref={contentRef}
+            className="w-fit shrink-0"
+            style={{
+              transform: `translate(${pan.x}px, ${pan.y}px) scale(${effectiveScale})`,
+              transformOrigin: "center center",
+              willChange: "transform",
+            }}
+          >
+            <img
+              key={`${path}:${reloadNonce}`}
+              src={src}
+              alt={path}
+              className="block select-none"
+              style={{ width: "auto", height: "auto", maxWidth: "none" }}
+              draggable={false}
+              onError={onError}
+            />
+          </div>
+        )}
+      </div>
+
+      <ZoomLightbox
+        open={fullscreen && !hasError}
+        onClose={() => setFullscreen(false)}
+        title={path}
+        downloadUrl={downloadUrl}
+        downloadName={fileName}
+      >
+        <img
+          src={src}
+          alt={path}
+          className="block max-w-none select-none"
+          draggable={false}
+        />
+      </ZoomLightbox>
+    </div>
+  );
+};
 
 export const FileWorkbenchPanel: React.FC<{
   sessionId: string;
@@ -1193,8 +1367,13 @@ export const FileWorkbenchPanel: React.FC<{
       return;
     }
     if (target === "btw") {
+      const insertText = `结合 ${refStr} 帮我说明：`;
+      const prevDraft = useAppStore.getState().sessions[sessionId]?.btw.draft ?? "";
       setBtwOpen(sessionId, true);
-      setBtwDraft(sessionId, `结合 ${refStr} 帮我说明：`);
+      setBtwDraft(
+        sessionId,
+        prevDraft.trim() ? `${prevDraft}\n\n${insertText}` : insertText,
+      );
       pushToast("ok", "已填入 BTW 旁路追问输入框");
       return;
     }
@@ -2058,6 +2237,16 @@ export const FileWorkbenchPanel: React.FC<{
                 )}
               </button>
 
+              <a
+                href={rawWorkspaceFileUrl(workspace, activeTab.path, true)}
+                download={activeTab.path.split("/").pop() || "file"}
+                className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 hover:bg-[var(--bg-hover)]"
+                style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
+                title="下载当前文件"
+              >
+                <Download size={11} />
+                <span>下载</span>
+              </a>
               {!activeTab.isBinary && !activeTab.truncatedInfo && !activeTab.isLossyUtf8 && (
                 <button
                   type="button"
@@ -2270,10 +2459,8 @@ export const FileWorkbenchPanel: React.FC<{
                 </span>
               </span>
               <a
-                href={rawWorkspaceFileUrl(workspace, activeTab.path)}
+                href={rawWorkspaceFileUrl(workspace, activeTab.path, true)}
                 download={activeTab.path.split("/").pop() || "file"}
-                target="_blank"
-                rel="noreferrer"
                 className="inline-flex shrink-0 items-center gap-1 rounded border px-2 py-0.5 font-medium hover:bg-[var(--bg-hover)]"
                 style={{
                   borderColor: "var(--border-default)",
@@ -2313,63 +2500,17 @@ export const FileWorkbenchPanel: React.FC<{
                 读取中...
               </div>
             ) : isRasterImagePath(activeTab.path) || (isSvgPath(activeTab.path) && activeTab.mode === "preview") ? (
-              <div className="space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => patchActiveTab({ imgZoom: Math.max(25, activeTab.imgZoom - 25) })}
-                      className="rounded border p-1 hover:bg-[var(--bg-hover)]"
-                      style={{ borderColor: "var(--border-default)" }}
-                    >
-                      <ZoomOut size={12} />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => patchActiveTab({ imgZoom: 100 })}
-                      className="tabular rounded border px-2 py-0.5 hover:bg-[var(--bg-hover)]"
-                      style={{ borderColor: "var(--border-subtle)" }}
-                      title="重置为 100%"
-                    >
-                      {activeTab.imgZoom}%
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => patchActiveTab({ imgZoom: Math.min(300, activeTab.imgZoom + 25) })}
-                      className="rounded border p-1 hover:bg-[var(--bg-hover)]"
-                      style={{ borderColor: "var(--border-default)" }}
-                    >
-                      <ZoomIn size={12} />
-                    </button>
-                  </div>
-                  <a
-                    href={rawWorkspaceFileUrl(workspace, activeTab.path)}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="text-[11px] underline"
-                    style={{ color: "var(--accent)" }}
-                  >
-                    打开原始图片
-                  </a>
-                </div>
-                <div className="overflow-auto rounded border p-3" style={{ borderColor: "var(--border-subtle)" }}>
-                  {mediaErrorKey === `${activeTab.path}:${activeTab.mediaReloadNonce ?? 0}` ? (
-                    <div className="p-6 text-center text-xs" style={{ color: "var(--text-muted)" }}>
-                      无法加载图片，请点击右上角「打开原始图片」查看或检查文件路径。
-                    </div>
-                  ) : (
-                    <img
-                      key={`${activeTab.path}:${activeTab.mediaReloadNonce ?? 0}`}
-                      src={rawWorkspaceFileUrl(workspace, activeTab.path)}
-                      alt={activeTab.path}
-                      style={{ width: `${activeTab.imgZoom}%`, maxWidth: "none" }}
-                      onError={() =>
-                        setMediaErrorKey(`${activeTab.path}:${activeTab.mediaReloadNonce ?? 0}`)
-                      }
-                    />
-                  )}
-                </div>
-              </div>
+              <InlineImagePreview
+                src={rawWorkspaceFileUrl(workspace, activeTab.path)}
+                downloadUrl={rawWorkspaceFileUrl(workspace, activeTab.path, true)}
+                fileName={activeTab.path.split("/").pop() || "image"}
+                path={activeTab.path}
+                reloadNonce={activeTab.mediaReloadNonce ?? 0}
+                hasError={mediaErrorKey === `${activeTab.path}:${activeTab.mediaReloadNonce ?? 0}`}
+                onError={() =>
+                  setMediaErrorKey(`${activeTab.path}:${activeTab.mediaReloadNonce ?? 0}`)
+                }
+              />
             ) : isPdfPath(activeTab.path) ? (
               <div className="flex h-full flex-col gap-2 md:min-h-[420px]">
                 <div
@@ -2438,10 +2579,8 @@ export const FileWorkbenchPanel: React.FC<{
                     />
                   )}
                   <a
-                    href={rawWorkspaceFileUrl(workspace, activeTab.path)}
+                    href={rawWorkspaceFileUrl(workspace, activeTab.path, true)}
                     download={activeTab.path.split("/").pop() || "audio"}
-                    target="_blank"
-                    rel="noreferrer"
                     className="text-[11px] underline"
                     style={{ color: "var(--accent)" }}
                   >
@@ -2457,10 +2596,8 @@ export const FileWorkbenchPanel: React.FC<{
                 >
                   <span className="mono truncate">{activeTab.path}</span>
                   <a
-                    href={rawWorkspaceFileUrl(workspace, activeTab.path)}
+                    href={rawWorkspaceFileUrl(workspace, activeTab.path, true)}
                     download={activeTab.path.split("/").pop() || "video"}
-                    target="_blank"
-                    rel="noreferrer"
                     className="underline"
                     style={{ color: "var(--accent)" }}
                   >
@@ -2493,10 +2630,8 @@ export const FileWorkbenchPanel: React.FC<{
                 二进制文件暂不支持文本编辑，可直接下载查看。
                 <div className="mt-2">
                   <a
-                    href={rawWorkspaceFileUrl(workspace, activeTab.path)}
+                    href={rawWorkspaceFileUrl(workspace, activeTab.path, true)}
                     download={activeTab.path.split("/").pop() || "file"}
-                    target="_blank"
-                    rel="noreferrer"
                     className="underline"
                     style={{ color: "var(--accent)" }}
                   >
@@ -2611,6 +2746,7 @@ export const FileWorkbenchPanel: React.FC<{
                 {isLogPath(activeTab.path) && (
                   <div className="flex items-center gap-1.5">
                     <input
+                      type="search"
                       value={activeTab.logFilter}
                       onChange={(e) => patchActiveTab({ logFilter: e.target.value })}
                       placeholder="过滤日志行（不修改原文件）..."

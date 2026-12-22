@@ -5,7 +5,8 @@ use super::{
     types::{
         AgentWaitNotification, AgentWaitParams, ClientInfo, ClientSurfaceInfo, DaemonStatusParams,
         EventsWatchParams, GroupWaitNotification, GroupWaitParams, InitializeParams,
-        InitializeResult, Origin, PeerEventsParams, RpcErrorCode, SessionAskNotification,
+        InitializeResult, NotifySendParams, Origin, PeerEventsParams, PortsTunnelNotification,
+        PortsTunnelParams, PortsTunnelWriteParams, RpcErrorCode, SessionAskNotification,
         SessionAskParams, SessionAskUserParams, SessionBtwNotification, SessionBtwParams,
         SessionNotification, SessionSubscribeParams, TerminalOutputNotification,
         TerminalSubscribeParams, WatchNotification,
@@ -202,6 +203,16 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
         handlers::session_history_around,
     );
     register_blocking(&mut module, "session/blob", handlers::session_blob);
+    register_blocking(
+        &mut module,
+        "session/uploadWrite",
+        handlers::session_upload_write,
+    );
+    register_blocking(
+        &mut module,
+        "session/uploadStatus",
+        handlers::session_upload_status,
+    );
     register_blocking(&mut module, "session/export", handlers::session_export);
     register_blocking(
         &mut module,
@@ -236,6 +247,11 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
     );
     register_blocking(
         &mut module,
+        "workspace/fileReadChunk",
+        handlers::workspace_file_read_chunk,
+    );
+    register_blocking(
+        &mut module,
         "workspace/fileWrite",
         handlers::workspace_file_write,
     );
@@ -246,6 +262,8 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
     register_blocking_default(&mut module, "mcp/list", handlers::mcp_list);
     register_blocking_default(&mut module, "doctor/run", handlers::doctor_run);
     register_blocking_default(&mut module, "auth/status", handlers::auth_status);
+    register_blocking(&mut module, "auth/use", handlers::auth_use);
+    register_blocking(&mut module, "auth/logout", handlers::auth_logout);
 
     register_blocking(&mut module, "session/resolve", handlers::session_resolve);
     register_blocking(&mut module, "session/name", handlers::session_name);
@@ -364,6 +382,84 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
     register_blocking(&mut module, "forum/reply", handlers::forum_reply);
     register_blocking(&mut module, "forum/update", handlers::forum_update);
     register_blocking(&mut module, "forum/delete", handlers::forum_delete);
+    register_blocking(&mut module, "ports/forward", handlers::ports_forward);
+    register_blocking_default(&mut module, "ports/list", handlers::ports_list);
+    register_blocking(&mut module, "ports/get", handlers::ports_get);
+    register_blocking(&mut module, "ports/close", handlers::ports_close);
+    register_blocking(
+        &mut module,
+        "ports/tunnelClose",
+        handlers::ports_tunnel_close,
+    );
+    register_blocking_default(&mut module, "memory/list", handlers::memory_list);
+    register_blocking(&mut module, "memory/get", handlers::memory_get);
+    register_blocking(&mut module, "memory/create", handlers::memory_create);
+    register_blocking(&mut module, "memory/update", handlers::memory_update);
+    register_blocking(&mut module, "memory/delete", handlers::memory_delete);
+    register_blocking(&mut module, "memory/search", handlers::memory_search);
+    register_blocking_default(&mut module, "memory/settings", handlers::memory_settings);
+    register_blocking(
+        &mut module,
+        "memory/setSettings",
+        handlers::memory_set_settings,
+    );
+    register_blocking(&mut module, "memory/digest", handlers::memory_digest);
+    module
+        .register_async_method("notify/send", |params, _, _| async move {
+            let parsed: NotifySendParams = params.parse()?;
+            let origin_kind = origin_channel(parsed.origin.as_ref());
+            let res = handlers::notify_send(parsed).await;
+            if let Err(ref err) = res {
+                log_rpc_error("notify/send", &origin_kind, err);
+            }
+            res
+        })
+        .expect("register notify/send");
+    module
+        .register_async_method("ports/tunnelWrite", |params, svc, _| async move {
+            use base64::Engine as _;
+
+            let parsed: PortsTunnelWriteParams = params.parse()?;
+            let origin_kind = origin_channel(parsed.origin.as_ref());
+            if let Err(err) = handlers::reject_remote(parsed.origin.as_ref(), "ports/tunnelWrite") {
+                log_rpc_error("ports/tunnelWrite", &origin_kind, &err);
+                return Err(err);
+            }
+            let max_b64 = crate::ports::MAX_TUNNEL_WRITE_BYTES.div_ceil(3) * 4 + 4;
+            if parsed.data_base64.len() > max_b64 {
+                let err = rpc_error(
+                    RpcErrorCode::Limit,
+                    format!(
+                        "encoded payload exceeds port tunnel write limit ({} raw bytes)",
+                        crate::ports::MAX_TUNNEL_WRITE_BYTES
+                    ),
+                );
+                log_rpc_error("ports/tunnelWrite", &origin_kind, &err);
+                return Err(err);
+            }
+            let bytes = match base64::engine::general_purpose::STANDARD
+                .decode(parsed.data_base64.as_bytes())
+            {
+                Ok(b) => b,
+                Err(e) => {
+                    let err = rpc_error(
+                        RpcErrorCode::Invalid,
+                        format!("invalid base64 payload: {e}"),
+                    );
+                    log_rpc_error("ports/tunnelWrite", &origin_kind, &err);
+                    return Err(err);
+                }
+            };
+            match svc.ports.write_tunnel(&parsed.conn_id, bytes).await {
+                Ok(()) => Ok(super::types::EmptyResult {}),
+                Err(err) => {
+                    let rpc_err = handlers::map_port_err(err);
+                    log_rpc_error("ports/tunnelWrite", &origin_kind, &rpc_err);
+                    Err(rpc_err)
+                }
+            }
+        })
+        .expect("register ports/tunnelWrite");
 
     module
         .register_subscription(
@@ -1293,6 +1389,84 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
             },
         )
         .expect("register terminal/subscribe");
+
+    module
+        .register_subscription(
+            "ports/tunnel",
+            "ports/tunnelData",
+            "ports/tunnelUnsubscribe",
+            |params, pending, svc, _| async move {
+                use base64::Engine as _;
+
+                let params: PortsTunnelParams = match params.parse() {
+                    Ok(params) => params,
+                    Err(err) => {
+                        pending.reject(err).await;
+                        return;
+                    }
+                };
+                let origin_kind = origin_channel(params.origin.as_ref());
+                if let Err(err) = handlers::reject_remote(params.origin.as_ref(), "ports/tunnel") {
+                    log_rpc_error("ports/tunnel", &origin_kind, &err);
+                    pending.reject(err).await;
+                    return;
+                }
+                let (conn_id, mut rx) = match svc.ports.open_tunnel(&params.id).await {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        let rpc_err = handlers::map_port_err(err);
+                        log_rpc_error("ports/tunnel", &origin_kind, &rpc_err);
+                        pending.reject(rpc_err).await;
+                        return;
+                    }
+                };
+                let Ok(sink) = pending.accept().await else {
+                    let _ = svc.ports.close_tunnel(&conn_id);
+                    return;
+                };
+                let initial = PortsTunnelNotification {
+                    conn_id: conn_id.clone(),
+                    data_base64: String::new(),
+                    closed: false,
+                    error: None,
+                };
+                if send_notif(&sink, &initial).await.is_err() {
+                    let _ = svc.ports.close_tunnel(&conn_id);
+                    return;
+                }
+                loop {
+                    tokio::select! {
+                        _ = sink.closed() => break,
+                        ev = rx.recv() => match ev {
+                            Some(crate::ports::TunnelEvent::Data(bytes)) => {
+                                let notif = PortsTunnelNotification {
+                                    conn_id: conn_id.clone(),
+                                    data_base64: base64::engine::general_purpose::STANDARD
+                                        .encode(&bytes),
+                                    closed: false,
+                                    error: None,
+                                };
+                                if send_notif(&sink, &notif).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(crate::ports::TunnelEvent::Closed) | None => {
+                                let notif = PortsTunnelNotification {
+                                    conn_id: conn_id.clone(),
+                                    data_base64: String::new(),
+                                    closed: true,
+                                    error: None,
+                                };
+                                let _ = send_notif(&sink, &notif).await;
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = svc.ports.close_tunnel(&conn_id);
+            },
+        )
+        .expect("register ports/tunnel");
 
     module
 }

@@ -571,20 +571,63 @@ fn tab_bar(app: &App, width: u16) -> (Line<'static>, Vec<(u16, u16)>) {
         ));
     }
     let used = spans_width(&spans);
-    if app.cfg.fullscreen
+    let attention = app.attention_count();
+    let attention_badge = (attention > 0).then(|| {
+        let style = theme::fg(if app.attention_urgent() {
+            theme::palette().error
+        } else {
+            theme::palette().warn
+        })
+        .add_modifier(Modifier::BOLD);
+        (
+            Span::styled(format!("⚠ {attention} 待处理"), style),
+            Span::styled(format!("!{attention}"), style),
+        )
+    });
+    let todo_strip_spans = if app.cfg.fullscreen
         && app.active_file.is_none()
         && app.active_terminal.is_none()
         && !app.todo.is_empty()
-        && let Some(room) = usize::from(width).checked_sub(used + 2)
     {
-        let strip = todo_strip(&app.todo, room);
-        let strip_width = spans_width(&strip);
-        if strip_width <= room {
-            spans.push(Span::raw(
-                " ".repeat(usize::from(width) - used - strip_width),
-            ));
-            spans.extend(strip);
+        let reserve = attention_badge
+            .as_ref()
+            .map_or(0, |(full, _)| full.width() + 2);
+        usize::from(width)
+            .checked_sub(used + 2 + reserve)
+            .map(|room| todo_strip(&app.todo, room))
+            .filter(|strip| {
+                spans_width(strip) + reserve <= usize::from(width).saturating_sub(used + 2)
+            })
+    } else {
+        None
+    };
+    let mut right: Vec<Span<'static>> = Vec::new();
+    if let Some(strip) = todo_strip_spans {
+        right.extend(strip);
+    }
+    if let Some((full_badge, compact_badge)) = attention_badge {
+        let gap = usize::from(!right.is_empty()) * 2;
+        let avail = usize::from(width).saturating_sub(used + 2 + spans_width(&right) + gap);
+        let chosen = if full_badge.width() <= avail {
+            Some(full_badge)
+        } else if compact_badge.width() <= avail {
+            Some(compact_badge)
+        } else {
+            None
+        };
+        if let Some(badge) = chosen {
+            if !right.is_empty() {
+                right.push(Span::raw("  "));
+            }
+            right.push(badge);
         }
+    }
+    let right_width = spans_width(&right);
+    if right_width > 0 && used + 2 + right_width <= usize::from(width) {
+        spans.push(Span::raw(
+            " ".repeat(usize::from(width) - used - right_width),
+        ));
+        spans.extend(right);
     }
     (cut(Line::from(spans), width), spots)
 }
@@ -871,7 +914,7 @@ fn dynamic_line(app: &App, width: u16) -> Option<Line<'static>> {
     let mut segments: Vec<Vec<Span<'static>>> = Vec::new();
     if app.leader {
         segments.push(vec![Span::styled(
-            "^X: k命令 p会话 q队列 o大纲 n新建 w关闭 1-9 h/l切换 e编辑 v展开 b旁路",
+            "^X: k命令 p会话 q队列 o大纲 n新建 w关闭 1-9 h/l切换 e编辑 v展开 b旁路 !/u待处理",
             theme::fg(theme::palette().warn),
         )]);
     }

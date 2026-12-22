@@ -291,6 +291,30 @@ pub(crate) fn capabilities(
             "await praxis.forum.update(post_id, ...) — update forum post status, pin, category, or tags",
             None,
         ),
+        entry(
+            "ports.forward",
+            "await praxis.ports.forward(port, label=None)",
+            daemon
+        ),
+        entry("ports.list", "await praxis.ports.list()", daemon),
+        entry("ports.close", "await praxis.ports.close(id)", daemon),
+        entry("memory.list", "await praxis.memory.list(...)", daemon),
+        entry(
+            "memory.search",
+            "await praxis.memory.search(query, ...)",
+            daemon
+        ),
+        entry(
+            "memory.create",
+            "await praxis.memory.create(title, content, ...)",
+            daemon
+        ),
+        entry(
+            "memory.update",
+            "await praxis.memory.update(id, ...)",
+            daemon
+        ),
+        entry("memory.delete", "await praxis.memory.delete(id)", daemon),
         entry("mcp.tools", "await praxis.mcp.servers()", bridge.or(mcp)),
         entry("process.network", "/permissions", bridge.or(network)),
         entry("workspace.write", "/permissions", bridge.or(write)),
@@ -299,6 +323,14 @@ pub(crate) fn capabilities(
 
 fn default_true() -> bool {
     true
+}
+
+fn default_memory_scope() -> String {
+    "project".to_owned()
+}
+
+fn default_memory_kind() -> String {
+    "fact".to_owned()
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -942,6 +974,74 @@ pub(crate) enum Request {
         #[serde(default)]
         tags: Option<Vec<String>>,
     },
+    #[serde(rename = "ports.forward")]
+    PortsForward {
+        port: u16,
+        #[serde(default)]
+        label: Option<String>,
+    },
+    #[serde(rename = "ports.list")]
+    PortsList,
+    #[serde(rename = "ports.close")]
+    PortsClose { id: String },
+    #[serde(rename = "memory.list")]
+    MemoryList {
+        #[serde(default)]
+        scope: Option<String>,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    #[serde(rename = "memory.search")]
+    MemorySearch {
+        query: String,
+        #[serde(default)]
+        scope: Option<String>,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    #[serde(rename = "memory.create")]
+    MemoryCreate {
+        #[serde(default = "default_memory_scope")]
+        scope: String,
+        #[serde(default = "default_memory_kind")]
+        kind: String,
+        title: String,
+        content: String,
+        #[serde(default)]
+        tags: Vec<String>,
+        #[serde(default)]
+        importance: Option<i64>,
+        #[serde(default)]
+        pinned: Option<bool>,
+        #[serde(default)]
+        auto_inject: Option<bool>,
+    },
+    #[serde(rename = "memory.update")]
+    MemoryUpdate {
+        id: String,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        content: Option<String>,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        tags: Option<Vec<String>>,
+        #[serde(default)]
+        importance: Option<i64>,
+        #[serde(default)]
+        pinned: Option<bool>,
+        #[serde(default)]
+        auto_inject: Option<bool>,
+    },
+    #[serde(rename = "memory.delete")]
+    MemoryDelete { id: String },
 }
 
 #[derive(Subcommand)]
@@ -981,6 +1081,12 @@ pub enum Action {
     /// Fetch a web page
     #[command(subcommand)]
     Web(Web),
+    /// Forward local loopback ports for preview in Praxis Web/Desktop
+    #[command(subcommand)]
+    Ports(Ports),
+    /// List, search, create, update, or delete persistent memories
+    #[command(subcommand)]
+    Memory(Memory),
     /// Rest for up to SECONDS (at most 12 hours); a new message for this session ends it early
     Sleep { seconds: f64 },
 }
@@ -1315,6 +1421,83 @@ pub enum Web {
     },
 }
 
+#[derive(Subcommand)]
+pub enum Ports {
+    /// Forward a local loopback port for preview in Praxis Web/Desktop
+    Forward {
+        port: u16,
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// List active forwarded ports for this session
+    List,
+    /// Close a forwarded port by ID or unique prefix
+    Close { id: String },
+}
+
+#[derive(Subcommand)]
+pub enum Memory {
+    /// List persistent memories
+    List {
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        query: Option<String>,
+        #[arg(short = 'n', long)]
+        limit: Option<usize>,
+    },
+    /// Search persistent memories
+    Search {
+        query: String,
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(short = 'n', long)]
+        limit: Option<usize>,
+    },
+    /// Create a structured project or global memory
+    Create {
+        title: String,
+        content: String,
+        #[arg(long, default_value = "project")]
+        scope: String,
+        #[arg(long, default_value = "fact")]
+        kind: String,
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        #[arg(long)]
+        importance: Option<i64>,
+        #[arg(long)]
+        pinned: bool,
+        /// Disable automatic prompt injection for this memory
+        #[arg(long)]
+        no_auto_inject: bool,
+    },
+    /// Update an existing memory by ID or unique prefix
+    Update {
+        id: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        content: Option<String>,
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long = "tag")]
+        tags: Option<Vec<String>>,
+        #[arg(long)]
+        importance: Option<i64>,
+        #[arg(long)]
+        pinned: Option<bool>,
+        #[arg(long)]
+        auto_inject: Option<bool>,
+    },
+    /// Delete a memory by ID or unique prefix
+    Delete { id: String },
+}
+
 pub const ENDPOINT: &str = "PRAXIS_HOST";
 pub const TOKEN: &str = "PRAXIS_CALL_TOKEN";
 /// The descriptor an interpreter holds its end of the host channel on. It is
@@ -1422,6 +1605,8 @@ pub(crate) fn code_of(message: &str) -> &'static str {
         || message.starts_with("unknown todo id ")
         || message.starts_with("unknown forum ")
         || message.starts_with("unknown parent reply ")
+        || message.starts_with("unknown forwarded port ")
+        || message.starts_with("unknown memory ")
         || message == "Query returned no rows"
     {
         "not_found"
@@ -1441,6 +1626,10 @@ pub(crate) fn code_of(message: &str) -> &'static str {
         || message.starts_with("ambiguous artifact id ")
         || message.starts_with("ambiguous forum ")
         || message.starts_with("invalid forum ")
+        || message.starts_with("ambiguous forwarded port ")
+        || message.starts_with("invalid port")
+        || message.starts_with("ambiguous memory ")
+        || message.starts_with("invalid memory ")
         || message.starts_with("invalid author_kind ")
         || message == "title cannot be empty"
         || message == "body cannot be empty"
@@ -1784,6 +1973,70 @@ fn to_request(action: Action) -> Result<Request> {
             limit,
             backend,
         },
+        Action::Ports(Ports::Forward { port, label }) => Request::PortsForward { port, label },
+        Action::Ports(Ports::List) => Request::PortsList,
+        Action::Ports(Ports::Close { id }) => Request::PortsClose { id },
+        Action::Memory(Memory::List {
+            scope,
+            kind,
+            query,
+            limit,
+        }) => Request::MemoryList {
+            scope,
+            kind,
+            query,
+            limit,
+        },
+        Action::Memory(Memory::Search {
+            query,
+            scope,
+            kind,
+            limit,
+        }) => Request::MemorySearch {
+            query,
+            scope,
+            kind,
+            limit,
+        },
+        Action::Memory(Memory::Create {
+            title,
+            content,
+            scope,
+            kind,
+            tags,
+            importance,
+            pinned,
+            no_auto_inject,
+        }) => Request::MemoryCreate {
+            scope,
+            kind,
+            title,
+            content,
+            tags,
+            importance,
+            pinned: Some(pinned),
+            auto_inject: Some(!no_auto_inject),
+        },
+        Action::Memory(Memory::Update {
+            id,
+            title,
+            content,
+            kind,
+            tags,
+            importance,
+            pinned,
+            auto_inject,
+        }) => Request::MemoryUpdate {
+            id,
+            title,
+            content,
+            kind,
+            tags,
+            importance,
+            pinned,
+            auto_inject,
+        },
+        Action::Memory(Memory::Delete { id }) => Request::MemoryDelete { id },
         Action::Sleep { seconds } => Request::Sleep {
             duration: (seconds * 1000.0) as u64,
         },
@@ -1884,6 +2137,15 @@ mod tests {
         assert_eq!(code_of("invalid sort \"bad\""), "invalid");
         assert_eq!(code_of("unknown parent reply r1"), "not_found");
         assert_eq!(code_of("title cannot be empty"), "invalid");
+        assert_eq!(code_of("unknown forwarded port p-123"), "not_found");
+        assert_eq!(code_of("ambiguous forwarded port p-1"), "invalid");
+        assert_eq!(code_of("invalid port: must be 1..=65535"), "invalid");
+        assert_eq!(code_of("unknown memory m-123"), "not_found");
+        assert_eq!(code_of("ambiguous memory m-1"), "invalid");
+        assert_eq!(
+            code_of("invalid memory scope bad: expected global or project"),
+            "invalid"
+        );
     }
 
     #[test]
@@ -2475,6 +2737,97 @@ mod tests {
                 pinned: Some(true),
                 ..
             } if post_id == "p1" && st == "resolved"
+        ));
+    }
+
+    #[test]
+    fn host_ports_and_memory_cli_and_capabilities() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(subcommand)]
+            action: super::Action,
+        }
+
+        let fg_caps = super::capabilities(
+            super::Access::Foreground,
+            &crate::config::Sandbox::default(),
+            &serde_json::json!([]),
+            &super::WebCapabilities::default(),
+        );
+        let daemon_caps = super::capabilities(
+            super::Access::Daemon,
+            &crate::config::Sandbox::default(),
+            &serde_json::json!([]),
+            &super::WebCapabilities::default(),
+        );
+        fn find<'a>(caps: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+            caps.as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["name"] == name)
+                .unwrap()
+        }
+        for op in [
+            "ports.forward",
+            "ports.list",
+            "ports.close",
+            "memory.list",
+            "memory.search",
+            "memory.create",
+            "memory.update",
+            "memory.delete",
+        ] {
+            assert_eq!(find(&fg_caps, op)["available"], false, "{op} foreground");
+            assert_eq!(find(&fg_caps, op)["reason"], "需要 daemon", "{op} reason");
+            assert_eq!(find(&daemon_caps, op)["available"], true, "{op} daemon");
+        }
+
+        let fwd = Wrapper::try_parse_from(["host", "ports", "forward", "3000", "--label", "web"])
+            .unwrap();
+        assert!(matches!(
+            super::to_request(fwd.action).unwrap(),
+            super::Request::PortsForward {
+                port: 3000,
+                label: Some(lbl)
+            } if lbl == "web"
+        ));
+
+        let mem_create = Wrapper::try_parse_from([
+            "host",
+            "memory",
+            "create",
+            "Auth flow",
+            "Use token refresh",
+            "--scope",
+            "global",
+            "--kind",
+            "decision",
+            "--tag",
+            "auth",
+            "--importance",
+            "5",
+            "--pinned",
+            "--no-auto-inject",
+        ])
+        .unwrap();
+        assert!(matches!(
+            super::to_request(mem_create.action).unwrap(),
+            super::Request::MemoryCreate {
+                scope,
+                kind,
+                title,
+                content,
+                tags,
+                importance: Some(5),
+                pinned: Some(true),
+                auto_inject: Some(false),
+            } if scope == "global"
+                && kind == "decision"
+                && title == "Auth flow"
+                && content == "Use token refresh"
+                && tags == vec!["auth"]
         ));
     }
 }

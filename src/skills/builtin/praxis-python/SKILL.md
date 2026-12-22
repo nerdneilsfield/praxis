@@ -1,6 +1,6 @@
 ---
 name: praxis-python
-description: Read before discovering capabilities, starting persistent jobs, using todo lists, plan mode, goals, questions to the user, web fetch, schedules, history, context control, models or auto mode from Python (the `praxis` module).
+description: Read before discovering capabilities, starting persistent jobs, forwarding local ports, reading or writing memories, using todo lists, plan mode, goals, questions to the user, web fetch, schedules, history, context control, models or auto mode from Python (the `praxis` module).
 ---
 
 # The `praxis` module
@@ -202,6 +202,33 @@ detail = await praxis.forum.get(post_id)                                  # supp
 post = await praxis.forum.post("Title", "Details...", category="findings", tags=["tag"])
 await praxis.forum.reply(post["id"], "Reply text", parent_reply_id=None)
 await praxis.forum.update(post["id"], status="resolved", pinned=None)
+```
+
+## Port forwarding
+
+Expose a local dev server started by this session so the user can preview it in Praxis Web/Desktop (requires the daemon):
+
+```python
+fwd = await praxis.ports.forward(5173, label="vite dev")   # ForwardedPort(id, port, label, proxy_path, ...)
+print(fwd.proxy_path)                                      # e.g. /api/ports/p-.../
+active = await praxis.ports.list()
+await fwd.close()                                          # or await praxis.ports.close(fwd.id)
+```
+
+## Memory
+
+Persist and search structured project (`project`) or cross-project (`global`) Markdown memories across sessions (requires the daemon):
+
+```python
+mem = await praxis.memory.create(
+    "API auth convention",
+    "Always verify HMAC signatures before parsing payloads.",
+    scope="project", kind="decision", tags=["auth"], importance=4, pinned=True,
+)                                                          # MemoryItem(id, scope, kind, title, content, file_path, ...)
+hits = await praxis.memory.search("HMAC", scope="project", limit=5)
+items = await praxis.memory.list(scope="project", kind="decision", limit=20)
+await praxis.memory.update(mem.id, importance=5)
+await praxis.memory.delete(mem.id)
 ```
 
 ## Schedules, session controls

@@ -3,6 +3,8 @@
 use super::AppState;
 use crate::rpc::types::{
     ArtifactReadResult, ArtifactsReadParams, SessionBlobParams, SessionBlobResult,
+    SessionUploadStatusParams, SessionUploadStatusResult, SessionUploadWriteParams,
+    SessionUploadWriteResult, WorkspaceFileReadChunkParams, WorkspaceFileReadChunkResult,
     WorkspaceFileReadParams, WorkspaceFileReadResult,
 };
 use axum::{
@@ -17,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, sync::Arc};
 
 const ARTIFACT_CHUNK_LIMIT: u64 = 64 * 1024;
+const REMOTE_FILE_CHUNK_BYTES: u64 = 256 * 1024;
 const SANDBOX_CSP: &str = "default-src 'none'; img-src 'self' data: blob:; media-src 'self' data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline' 'unsafe-eval'; font-src 'self' data:; sandbox allow-scripts allow-downloads";
 const MEDIA_CSP: &str = "default-src 'none'; img-src 'self' data: blob:; media-src 'self' data: blob:; style-src 'unsafe-inline'; object-src 'self' blob:";
 
@@ -110,9 +113,63 @@ pub async fn artifact_token_handler(
     Json(ArtifactTokenResponse { token, url }).into_response()
 }
 
+fn deserialize_bool_flag<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct BoolFlagVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for BoolFlagVisitor {
+        type Value = bool;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a boolean or boolean query flag (1/0/true/false/yes/no/on/off)")
+        }
+
+        fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E> {
+            Ok(v)
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            match v {
+                0 => Ok(false),
+                1 => Ok(true),
+                _ => Err(E::invalid_value(serde::de::Unexpected::Unsigned(v), &self)),
+            }
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            match v {
+                0 => Ok(false),
+                1 => Ok(true),
+                _ => Err(E::invalid_value(serde::de::Unexpected::Signed(v), &self)),
+            }
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => Ok(true),
+                "0" | "false" | "no" | "off" | "" => Ok(false),
+                _ => Err(E::invalid_value(serde::de::Unexpected::Str(v), &self)),
+            }
+        }
+    }
+
+    deserializer.deserialize_any(BoolFlagVisitor)
+}
+
 #[derive(Deserialize)]
 pub struct DownloadQuery {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_bool_flag")]
     pub inline: bool,
 }
 
@@ -286,6 +343,8 @@ pub async fn artifact_download_handler(
 pub struct RawFileQuery {
     pub workspace: String,
     pub path: String,
+    #[serde(default, deserialize_with = "deserialize_bool_flag")]
+    pub download: bool,
 }
 
 /// `GET /api/files/raw?workspace=...&path=...` — stream workspace or owner-readable files with ETag caching.
@@ -315,6 +374,10 @@ async fn serve_remote_raw_file(
     query: RawFileQuery,
     redacted_path: &str,
 ) -> Response {
+    if query.download {
+        return stream_remote_file_chunks(state, &query.workspace, &query.path, true).await;
+    }
+
     let if_revision = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
@@ -338,7 +401,7 @@ async fn serve_remote_raw_file(
             "workspace/fileRead",
             WorkspaceFileReadParams {
                 workspace: query.workspace.clone(),
-                path: query.path,
+                path: query.path.clone(),
                 origin: None,
                 if_revision,
             },
@@ -346,6 +409,9 @@ async fn serve_remote_raw_file(
         .await
     {
         Ok(r) => r,
+        Err(err) if err.to_ascii_lowercase().contains("limit") => {
+            return stream_remote_file_chunks(state, &query.workspace, &query.path, false).await;
+        }
         Err(err) => return media_rpc_err_response("file_raw", &target, &err),
     };
 
@@ -388,6 +454,132 @@ async fn serve_remote_raw_file(
         bytes,
     )
         .into_response()
+}
+
+async fn stream_remote_file_chunks(
+    state: &AppState,
+    workspace: &str,
+    path: &str,
+    download: bool,
+) -> Response {
+    let redacted_path = crate::logging::redact_secrets(path);
+    let target = format!("{workspace}:{redacted_path}");
+    let first: WorkspaceFileReadChunkResult = match state
+        .upstream
+        .media_request(
+            "workspace/fileReadChunk",
+            WorkspaceFileReadChunkParams {
+                workspace: workspace.to_owned(),
+                path: path.to_owned(),
+                offset: 0,
+                limit: Some(REMOTE_FILE_CHUNK_BYTES),
+                origin: None,
+            },
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => return media_rpc_err_response("file_raw", &target, &err),
+    };
+
+    let Ok(first_bytes) = STANDARD.decode(&first.data) else {
+        tracing::warn!(
+            endpoint = "file_raw",
+            workspace = %workspace,
+            path = %crate::logging::redact_secrets(&first.path),
+            "invalid base64 in initial workspace/fileReadChunk"
+        );
+        return (StatusCode::BAD_GATEWAY, "invalid file base64 chunk").into_response();
+    };
+
+    let mime = content_type_for_path(&first.path);
+    let upstream = Arc::clone(&state.upstream);
+    let ws = workspace.to_owned();
+    let req_path = path.to_owned();
+    let mut next_offset = first.next_offset;
+    let mut eof = first.eof;
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Vec<u8>>>(4);
+    tokio::spawn(async move {
+        if !first_bytes.is_empty() && tx.send(Ok(first_bytes)).await.is_err() {
+            return;
+        }
+        while !eof {
+            let chunk: WorkspaceFileReadChunkResult = match upstream
+                .media_request(
+                    "workspace/fileReadChunk",
+                    WorkspaceFileReadChunkParams {
+                        workspace: ws.clone(),
+                        path: req_path.clone(),
+                        offset: next_offset,
+                        limit: Some(REMOTE_FILE_CHUNK_BYTES),
+                        origin: None,
+                    },
+                )
+                .await
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    tracing::warn!(
+                        endpoint = "file_raw",
+                        workspace = %ws,
+                        offset = next_offset,
+                        error = %crate::logging::redact_secrets(&err),
+                        "workspace/fileReadChunk streaming request failed"
+                    );
+                    let _ = tx.send(Err(std::io::Error::other(err))).await;
+                    return;
+                }
+            };
+            match STANDARD.decode(&chunk.data) {
+                Ok(bytes) => {
+                    if !bytes.is_empty() && tx.send(Ok(bytes)).await.is_err() {
+                        return;
+                    }
+                }
+                Err(err) => {
+                    let _ = tx.send(Err(std::io::Error::other(err.to_string()))).await;
+                    return;
+                }
+            }
+            if chunk.eof || chunk.next_offset <= next_offset {
+                eof = true;
+            } else {
+                next_offset = chunk.next_offset;
+            }
+        }
+    });
+
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            HeaderValue::from_str(&mime)
+                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+        )
+        .header(header::CONTENT_LENGTH, first.size.to_string())
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    if download {
+        let disposition = attachment_content_disposition(&first.path);
+        builder = builder
+            .header(
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_str(&disposition)
+                    .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+            )
+            .header(header::CACHE_CONTROL, "private, no-store");
+    } else {
+        builder = builder
+            .header(header::CACHE_CONTROL, "private, no-cache")
+            .header(header::CONTENT_SECURITY_POLICY, csp_for_mime(&mime));
+    }
+    builder
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 #[cfg(feature = "local")]
@@ -524,9 +716,21 @@ async fn serve_local_raw_file(
         .header(header::ETAG, etag_header)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, content_len.to_string())
-        .header(header::CACHE_CONTROL, "private, no-cache")
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .header(header::CONTENT_SECURITY_POLICY, csp);
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    if query.download {
+        let disposition = attachment_content_disposition(&resolved.to_string_lossy());
+        builder = builder
+            .header(
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_str(&disposition)
+                    .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+            )
+            .header(header::CACHE_CONTROL, "private, no-store");
+    } else {
+        builder = builder
+            .header(header::CACHE_CONTROL, "private, no-cache")
+            .header(header::CONTENT_SECURITY_POLICY, csp);
+    }
     if let Some(range) = content_range {
         builder = builder.header(header::CONTENT_RANGE, range);
     }
@@ -816,6 +1020,40 @@ fn content_type_for_path(path: &str) -> String {
         .to_string()
 }
 
+fn attachment_content_disposition(path: &str) -> String {
+    let raw_name = path
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("download.bin");
+    let mut ascii_safe = String::with_capacity(raw_name.len());
+    for ch in raw_name.chars() {
+        if ch.is_ascii() && !ch.is_ascii_control() && ch != '"' && ch != '\\' && ch != ';' {
+            ascii_safe.push(ch);
+        } else {
+            ascii_safe.push('_');
+        }
+    }
+    if ascii_safe.trim().is_empty() {
+        ascii_safe = "download.bin".to_owned();
+    }
+    let mut pct_encoded = String::with_capacity(raw_name.len() * 3);
+    for &b in raw_name.as_bytes() {
+        if b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+            )
+        {
+            pct_encoded.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut pct_encoded, "%{b:02X}");
+        }
+    }
+    format!("attachment; filename=\"{ascii_safe}\"; filename*=UTF-8''{pct_encoded}")
+}
+
 fn csp_for_mime(mime: &str) -> &'static str {
     let base = mime.split(';').next().unwrap_or(mime).trim();
     if base.eq_ignore_ascii_case("text/html")
@@ -877,6 +1115,267 @@ fn media_rpc_err_response(endpoint: &str, target: &str, msg: &str) -> Response {
         );
     }
     (status, msg.to_owned()).into_response()
+}
+
+const UPLOAD_CHUNK_BYTES: usize = 256 * 1024;
+const MAX_UPLOAD_BYTES: u64 = 512 * 1024 * 1024;
+
+#[derive(Deserialize)]
+pub struct UploadQuery {
+    pub session_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub upload_id: Option<String>,
+    #[serde(default)]
+    pub offset: Option<u64>,
+}
+
+#[derive(Deserialize)]
+pub struct UploadStatusQuery {
+    pub session_id: String,
+    pub upload_id: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Serialize)]
+pub struct UploadResponse {
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+    pub mime: String,
+}
+
+fn is_valid_upload_id(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.len() <= 64
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn random_upload_id() -> String {
+    use rand::Rng;
+    let mut bytes = [0u8; 8];
+    rand::rng().fill_bytes(&mut bytes);
+    let mut out = String::with_capacity(16);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// `GET /api/uploads/status?session_id=...&upload_id=...&name=...` — query resumable upload progress.
+pub async fn upload_status_handler(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(query): Query<UploadStatusQuery>,
+) -> Response {
+    if !state.auth.is_authenticated(&headers, peer.ip()) {
+        tracing::warn!(peer = %peer.ip(), "rejected unauthenticated upload status request");
+        return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+    }
+    let session_id = query.session_id.trim();
+    if session_id.is_empty() || !is_valid_upload_id(session_id) {
+        return (StatusCode::BAD_REQUEST, "invalid session_id").into_response();
+    }
+    let upload_id = query.upload_id.trim();
+    if !is_valid_upload_id(upload_id) {
+        return (StatusCode::BAD_REQUEST, "invalid upload_id").into_response();
+    }
+    let raw_name = if query.name.trim().is_empty() {
+        "upload.bin".to_owned()
+    } else {
+        query.name.trim().to_owned()
+    };
+    let target = format!("{session_id}/{upload_id}/{raw_name}");
+    let res: SessionUploadStatusResult = match state
+        .upstream
+        .media_request(
+            "session/uploadStatus",
+            SessionUploadStatusParams {
+                session_id: session_id.to_owned(),
+                upload_id: upload_id.to_owned(),
+                name: raw_name,
+                origin: None,
+            },
+        )
+        .await
+    {
+        Ok(res) => res,
+        Err(err) => return media_rpc_err_response("upload_status", &target, &err),
+    };
+    Json(res).into_response()
+}
+
+/// `POST /api/uploads?session_id=...&name=...` — stream raw file bytes into the
+/// daemon host's temporary uploads folder via `session/uploadWrite`.
+pub async fn upload_handler(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(query): Query<UploadQuery>,
+    body: Body,
+) -> Response {
+    use futures_util::StreamExt;
+
+    if let Err(msg) = state.auth.verify_origin(&headers, peer.ip()) {
+        tracing::warn!(peer = %peer.ip(), "rejected cross-origin file upload");
+        return (StatusCode::FORBIDDEN, msg).into_response();
+    }
+    if !state.auth.is_authenticated(&headers, peer.ip()) {
+        tracing::warn!(peer = %peer.ip(), "rejected unauthenticated file upload");
+        return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+    }
+    let session_id = query.session_id.trim();
+    if session_id.is_empty() {
+        return (StatusCode::BAD_REQUEST, "session_id is required").into_response();
+    }
+    let upload_id = match query.upload_id.as_deref() {
+        Some(raw) => {
+            if !is_valid_upload_id(raw) {
+                return (StatusCode::BAD_REQUEST, "invalid upload_id").into_response();
+            }
+            raw.to_owned()
+        }
+        None => random_upload_id(),
+    };
+    let start_offset = query.offset.unwrap_or(0);
+    if start_offset > MAX_UPLOAD_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("file exceeds maximum upload size ({MAX_UPLOAD_BYTES} bytes)"),
+        )
+            .into_response();
+    }
+    if let Some(len) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        && start_offset
+            .checked_add(len)
+            .is_none_or(|end| end > MAX_UPLOAD_BYTES)
+    {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("file exceeds maximum upload size ({MAX_UPLOAD_BYTES} bytes)"),
+        )
+            .into_response();
+    }
+
+    let raw_name = if query.name.trim().is_empty() {
+        "upload.bin".to_owned()
+    } else {
+        query.name.trim().to_owned()
+    };
+    let target = format!("{session_id}/{raw_name}");
+
+    let mut stream = body.into_data_stream();
+    let mut buf: Vec<u8> = Vec::with_capacity(UPLOAD_CHUNK_BYTES);
+    let mut offset: u64 = start_offset;
+    let mut total_read: u64 = 0;
+    let mut last_result: Option<SessionUploadWriteResult> = None;
+
+    while let Some(next) = stream.next().await {
+        let chunk = match next {
+            Ok(c) => c,
+            Err(err) => {
+                tracing::warn!(
+                    endpoint = "upload",
+                    target = %crate::logging::redact_secrets(&target),
+                    error = %err,
+                    "failed reading upload body stream"
+                );
+                return (StatusCode::BAD_REQUEST, format!("upload read error: {err}"))
+                    .into_response();
+            }
+        };
+        if chunk.is_empty() {
+            continue;
+        }
+        total_read = total_read.saturating_add(chunk.len() as u64);
+        if start_offset
+            .checked_add(total_read)
+            .is_none_or(|end| end > MAX_UPLOAD_BYTES)
+        {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("file exceeds maximum upload size ({MAX_UPLOAD_BYTES} bytes)"),
+            )
+                .into_response();
+        }
+        let mut slice: &[u8] = &chunk;
+        while !slice.is_empty() {
+            let take = (UPLOAD_CHUNK_BYTES - buf.len()).min(slice.len());
+            buf.extend_from_slice(&slice[..take]);
+            slice = &slice[take..];
+            if buf.len() == UPLOAD_CHUNK_BYTES {
+                let res: SessionUploadWriteResult = match state
+                    .upstream
+                    .media_request(
+                        "session/uploadWrite",
+                        SessionUploadWriteParams {
+                            session_id: session_id.to_owned(),
+                            upload_id: upload_id.clone(),
+                            name: raw_name.clone(),
+                            offset,
+                            data: STANDARD.encode(&buf),
+                            origin: None,
+                        },
+                    )
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(err) => return media_rpc_err_response("upload", &target, &err),
+                };
+                offset += buf.len() as u64;
+                buf.clear();
+                last_result = Some(res);
+            }
+        }
+    }
+
+    if !buf.is_empty() || last_result.is_none() {
+        let res: SessionUploadWriteResult = match state
+            .upstream
+            .media_request(
+                "session/uploadWrite",
+                SessionUploadWriteParams {
+                    session_id: session_id.to_owned(),
+                    upload_id: upload_id.clone(),
+                    name: raw_name.clone(),
+                    offset,
+                    data: STANDARD.encode(&buf),
+                    origin: None,
+                },
+            )
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => return media_rpc_err_response("upload", &target, &err),
+        };
+        last_result = Some(res);
+    }
+
+    let final_res = last_result.expect("at least one uploadWrite call runs");
+    let header_mime = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(';').next().unwrap_or("").trim())
+        .filter(|s| !s.is_empty() && *s != "application/octet-stream")
+        .map(str::to_owned);
+    let mime = header_mime.unwrap_or_else(|| content_type_for_path(&final_res.name).to_owned());
+
+    Json(UploadResponse {
+        path: final_res.path,
+        name: final_res.name,
+        size: final_res.size,
+        mime,
+    })
+    .into_response()
 }
 
 #[cfg(test)]
@@ -1000,6 +1499,7 @@ mod tests {
         let query = RawFileQuery {
             workspace: ws.display().to_string(),
             path: "sample.txt".to_owned(),
+            download: false,
         };
 
         let mut matching = HeaderMap::new();
@@ -1033,5 +1533,36 @@ mod tests {
         );
         let resp_weak = serve_local_raw_file(&weak, &query, "sample.txt").await;
         assert_eq!(resp_weak.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn query_bool_flags_accept_numeric_and_text_booleans() {
+        let uri = |q: &str| {
+            format!("http://localhost/test?{q}")
+                .parse::<axum::http::Uri>()
+                .unwrap()
+        };
+        let d1: Query<DownloadQuery> = Query::try_from_uri(&uri("inline=1")).unwrap();
+        assert!(d1.inline);
+        let d0: Query<DownloadQuery> = Query::try_from_uri(&uri("inline=0")).unwrap();
+        assert!(!d0.inline);
+        let dt: Query<DownloadQuery> = Query::try_from_uri(&uri("inline=TRUE")).unwrap();
+        assert!(dt.inline);
+        let d_empty: Query<DownloadQuery> = Query::try_from_uri(&uri("")).unwrap();
+        assert!(!d_empty.inline);
+
+        let r1: Query<RawFileQuery> =
+            Query::try_from_uri(&uri("workspace=/ws&path=a.txt&download=1")).unwrap();
+        assert!(r1.download);
+        let rt: Query<RawFileQuery> =
+            Query::try_from_uri(&uri("workspace=/ws&path=a.txt&download=true")).unwrap();
+        assert!(rt.download);
+        let r0: Query<RawFileQuery> =
+            Query::try_from_uri(&uri("workspace=/ws&path=a.txt&download=0")).unwrap();
+        assert!(!r0.download);
+        assert!(
+            Query::<RawFileQuery>::try_from_uri(&uri("workspace=/ws&path=a.txt&download=maybe"))
+                .is_err()
+        );
     }
 }

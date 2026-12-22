@@ -1095,6 +1095,18 @@ impl Kernels {
                         Request::HandoffCreate { .. } | Request::HandoffRead { .. } => {
                             serve_handoff(stream, req, history, hosted)?;
                         }
+                        Request::PortsForward { .. }
+                        | Request::PortsList
+                        | Request::PortsClose { .. } => {
+                            serve_ports(stream, req, history, hosted)?;
+                        }
+                        Request::MemoryList { .. }
+                        | Request::MemorySearch { .. }
+                        | Request::MemoryCreate { .. }
+                        | Request::MemoryUpdate { .. }
+                        | Request::MemoryDelete { .. } => {
+                            serve_memory(stream, req, history, hosted)?;
+                        }
                         Request::McpTools { server } => {
                             spawn_scoped(scope, move || {
                                 let result = mcp
@@ -1866,6 +1878,14 @@ impl Kernels {
                                     | Request::ArtifactsRead { .. }
                                     | Request::HandoffCreate { .. }
                                     | Request::HandoffRead { .. }
+                                    | Request::PortsForward { .. }
+                                    | Request::PortsList
+                                    | Request::PortsClose { .. }
+                                    | Request::MemoryList { .. }
+                                    | Request::MemorySearch { .. }
+                                    | Request::MemoryCreate { .. }
+                                    | Request::MemoryUpdate { .. }
+                                    | Request::MemoryDelete { .. }
                                     | Request::WebFetch { .. }
                                     | Request::WebScrape { .. }
                                     | Request::WebMap { .. }
@@ -3908,6 +3928,155 @@ fn serve_jobs(stream: UnixStream, req: Request, history: &History, hosted: bool)
         )
         .and_then(|info| Ok(serde_json::to_value(info)?)),
         _ => Err(host::failure("invalid", "not a jobs request")),
+    };
+    host::respond(stream, result);
+    Ok(())
+}
+
+fn serve_ports(stream: UnixStream, req: Request, history: &History, hosted: bool) -> Result<()> {
+    if !hosted {
+        host::respond(
+            stream,
+            Err(host::failure("denied", "ports requires a daemon")),
+        );
+        return Ok(());
+    }
+    let workspace = history.workspace.to_string_lossy().into_owned();
+    let result = match req {
+        Request::PortsForward { port, label } => daemon_call::<_, Value>(
+            &history.state,
+            "ports/forward",
+            json!({
+                "port": port,
+                "label": label,
+                "session_id": history.session,
+                "workspace": workspace,
+            }),
+        ),
+        Request::PortsList => daemon_call::<_, Value>(
+            &history.state,
+            "ports/list",
+            json!({
+                "session_id": history.session,
+            }),
+        ),
+        Request::PortsClose { id } => {
+            daemon_call::<_, Value>(&history.state, "ports/close", json!({ "id": id }))
+        }
+        _ => Err(host::failure("invalid", "not a ports request")),
+    };
+    host::respond(stream, result);
+    Ok(())
+}
+
+fn memory_workspace(scope: Option<&str>, workspace: &str) -> Option<String> {
+    if scope.is_some_and(|s| s.trim().eq_ignore_ascii_case("global")) {
+        None
+    } else {
+        Some(workspace.to_owned())
+    }
+}
+
+fn serve_memory(stream: UnixStream, req: Request, history: &History, hosted: bool) -> Result<()> {
+    if !hosted {
+        host::respond(
+            stream,
+            Err(host::failure("denied", "memory requires a daemon")),
+        );
+        return Ok(());
+    }
+    let workspace = history.workspace.to_string_lossy().into_owned();
+    let result = match req {
+        Request::MemoryList {
+            scope,
+            kind,
+            query,
+            limit,
+        } => daemon_call::<_, Value>(
+            &history.state,
+            "memory/list",
+            json!({
+                "scope": scope,
+                "workspace": memory_workspace(scope.as_deref(), &workspace),
+                "kind": kind,
+                "query": query,
+                "limit": limit,
+            }),
+        ),
+        Request::MemorySearch {
+            query,
+            scope,
+            kind,
+            limit,
+        } => daemon_call::<_, Value>(
+            &history.state,
+            "memory/search",
+            json!({
+                "query": query,
+                "scope": scope,
+                "workspace": memory_workspace(scope.as_deref(), &workspace),
+                "kind": kind,
+                "limit": limit,
+            }),
+        ),
+        Request::MemoryCreate {
+            scope,
+            kind,
+            title,
+            content,
+            tags,
+            importance,
+            pinned,
+            auto_inject,
+        } => daemon_call::<_, Value>(
+            &history.state,
+            "memory/create",
+            json!({
+                "scope": scope,
+                "workspace": memory_workspace(Some(&scope), &workspace),
+                "kind": kind,
+                "title": title,
+                "content": content,
+                "tags": tags,
+                "importance": importance,
+                "pinned": pinned,
+                "auto_inject": auto_inject,
+                "source_session_id": history.session,
+            }),
+        ),
+        Request::MemoryUpdate {
+            id,
+            title,
+            content,
+            kind,
+            tags,
+            importance,
+            pinned,
+            auto_inject,
+        } => daemon_call::<_, Value>(
+            &history.state,
+            "memory/update",
+            json!({
+                "id": id,
+                "workspace": workspace,
+                "kind": kind,
+                "title": title,
+                "content": content,
+                "tags": tags,
+                "importance": importance,
+                "pinned": pinned,
+                "auto_inject": auto_inject,
+            }),
+        ),
+        Request::MemoryDelete { id } => daemon_call::<_, Value>(
+            &history.state,
+            "memory/delete",
+            json!({
+                "id": id,
+                "workspace": workspace,
+            }),
+        ),
+        _ => Err(host::failure("invalid", "not a memory request")),
     };
     host::respond(stream, result);
     Ok(())

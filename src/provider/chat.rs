@@ -80,6 +80,7 @@ struct Route {
     model_id: String,
     auth_kind: &'static str,
     base_url: Option<String>,
+    is_loopback: bool,
     target: ServiceTarget,
     api: ModelApi,
     max_tokens: usize,
@@ -104,6 +105,7 @@ impl Route {
             None => "none",
         };
         let base_url = config.base_url.clone();
+        let is_loopback = base_url.as_deref().is_some_and(is_loopback_url);
         let api = config.api;
         let max_tokens = config.max_tokens;
         let auth = config.auth.take();
@@ -115,6 +117,7 @@ impl Route {
             model_id,
             auth_kind,
             base_url,
+            is_loopback,
             target,
             api,
             max_tokens,
@@ -161,10 +164,18 @@ static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
         .build()
         .expect("failed to build shared chat runtime")
 });
-static POOLED_CLIENT: LazyLock<Client> =
-    LazyLock::new(|| build_client(true, false).expect("failed to build shared pooled HTTP client"));
+static POOLED_CLIENT: LazyLock<Client> = LazyLock::new(|| {
+    build_client(true, false, false).expect("failed to build shared pooled HTTP client")
+});
 static POOLED_HTTP1_CLIENT: LazyLock<Client> = LazyLock::new(|| {
-    build_client(true, true).expect("failed to build shared HTTP/1.1 pooled HTTP client")
+    build_client(true, true, false).expect("failed to build shared HTTP/1.1 pooled HTTP client")
+});
+static POOLED_LOOPBACK_CLIENT: LazyLock<Client> = LazyLock::new(|| {
+    build_client(true, false, true).expect("failed to build shared loopback pooled HTTP client")
+});
+static POOLED_LOOPBACK_HTTP1_CLIENT: LazyLock<Client> = LazyLock::new(|| {
+    build_client(true, true, true)
+        .expect("failed to build shared loopback HTTP/1.1 pooled HTTP client")
 });
 
 pub struct Chat {
@@ -211,11 +222,32 @@ impl Chat {
     }
 }
 
-fn build_client(pooled: bool, http1_only: bool) -> Result<Client> {
+fn is_loopback_url(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    match url.host() {
+        Some(url::Host::Domain(host)) => {
+            let lower = host.to_ascii_lowercase();
+            lower == "localhost" || lower.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+fn build_client(pooled: bool, http1_only: bool, no_proxy: bool) -> Result<Client> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
         .tcp_keepalive(Some(TCP_KEEPALIVE));
+    if no_proxy {
+        builder = builder.no_proxy();
+    }
     if http1_only {
         builder = builder.http1_only();
     }
@@ -720,14 +752,15 @@ impl Provider for Chat {
                     cancellation.check()?;
                     let attempt_num = attempt + 1;
                     let retry_client = if attempt > 0 || force_refresh {
-                        build_client(false, *force_http1).ok()
+                        build_client(false, *force_http1, route.is_loopback).ok()
                     } else {
                         None
                     };
-                    let pooled_client = if *force_http1 {
-                        &*POOLED_HTTP1_CLIENT
-                    } else {
-                        &*POOLED_CLIENT
+                    let pooled_client = match (route.is_loopback, *force_http1) {
+                        (true, true) => &*POOLED_LOOPBACK_HTTP1_CLIENT,
+                        (true, false) => &*POOLED_LOOPBACK_CLIENT,
+                        (false, true) => &*POOLED_HTTP1_CLIENT,
+                        (false, false) => &*POOLED_CLIENT,
                     };
                     let active_client = retry_client.as_ref().unwrap_or(pooled_client);
                     let refresh_now = std::mem::take(&mut force_refresh);

@@ -3134,7 +3134,11 @@ impl App {
                 }
                 _ => {}
             }
-            if matches!(action, PaletteAction::Draft) && self.active_terminal.is_some() {
+            if matches!(action, PaletteAction::Draft | PaletteAction::Run)
+                && name != "/close"
+                && (self.active_file.is_some() || self.active_terminal.is_some())
+            {
+                self.active_file = None;
                 self.active_terminal = None;
                 self.shown();
             }
@@ -3825,6 +3829,9 @@ impl App {
             KeyCode::Char('t') => return self.open_terminal(None),
             KeyCode::Char('k') => self.open_palette(),
             KeyCode::Char('w') => return self.close(),
+            KeyCode::Char('!') | KeyCode::Char('u') => {
+                self.jump_attention();
+            }
             KeyCode::Char(digit @ '1'..='9') => self.switch_entry(digit as usize - '1' as usize),
             KeyCode::Char('h') | KeyCode::Left => self.step(false),
             KeyCode::Char('l') | KeyCode::Right => self.step(true),
@@ -4540,6 +4547,9 @@ impl App {
                 Effect::OpenArtifact(reference) => out.extend(self.open_artifact_peek(&reference)),
                 Effect::Files => out.extend(self.open_files_picker()),
                 Effect::NewTerminal => out.extend(self.open_terminal(None)),
+                Effect::Attention => {
+                    self.jump_attention();
+                }
                 effect => out.push((id, effect)),
             }
         }
@@ -5458,6 +5468,69 @@ impl App {
             Some("●")
         } else {
             None
+        }
+    }
+
+    fn tab_attention_priority(&self, idx: usize, tab: &Tab) -> Option<u8> {
+        let is_bg =
+            self.active_file.is_some() || self.active_terminal.is_some() || idx != self.active;
+        if !is_bg {
+            return None;
+        }
+        let has_decision = !tab.questions.is_empty()
+            || tab
+                .session
+                .as_deref()
+                .is_some_and(|s| self.waiting.iter().any(|(w, _)| w == s));
+        if has_decision {
+            Some(0)
+        } else if tab.unseen == Some(Unseen::Failed) {
+            Some(1)
+        } else if tab.unseen == Some(Unseen::Done) {
+            Some(2)
+        } else {
+            None
+        }
+    }
+
+    /// Number of background session tabs waiting on a decision/question or with an unread finished turn.
+    pub fn attention_count(&self) -> usize {
+        self.tabs
+            .iter()
+            .enumerate()
+            .filter(|(idx, tab)| self.tab_attention_priority(*idx, tab).is_some())
+            .count()
+    }
+
+    /// Whether any background tab needing attention has a pending decision or failed turn.
+    pub fn attention_urgent(&self) -> bool {
+        self.tabs
+            .iter()
+            .enumerate()
+            .any(|(idx, tab)| matches!(self.tab_attention_priority(idx, tab), Some(0 | 1)))
+    }
+
+    /// Highest-priority background tab index needing attention (pending decision first, then failed, then unread done).
+    pub fn attention_target(&self) -> Option<usize> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, tab)| {
+                self.tab_attention_priority(idx, tab)
+                    .map(|prio| (prio, idx))
+            })
+            .min_by_key(|&(prio, idx)| (prio, idx))
+            .map(|(_, idx)| idx)
+    }
+
+    /// Jump immediately to the highest-priority background tab needing user input.
+    pub fn jump_attention(&mut self) -> bool {
+        if let Some(idx) = self.attention_target() {
+            self.switch(idx);
+            true
+        } else {
+            self.hint = Some("没有待处理的后台标签页".into());
+            false
         }
     }
 
