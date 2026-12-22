@@ -3416,6 +3416,194 @@ export interface TerminalCloseParams {
   origin?: Origin | null;
 }
 /**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "ForumListParams".
+ */
+export interface ForumListParams {
+  category?: string | null;
+  /**
+   * Filter by status (`open`, `resolved`, `archived`, or `all`). Defaults to non-archived posts.
+   */
+  status?: string | null;
+  tag?: string | null;
+  workspace?: string | null;
+  search?: string | null;
+  limit?: number | null;
+  offset?: number | null;
+  origin?: Origin | null;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "ForumListResult".
+ */
+export interface ForumListResult {
+  posts: ForumPostSummary[];
+  total: number;
+  categories: string[];
+}
+/**
+ * Summary row for a global forum post returned by `forum/list`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "ForumPostSummary".
+ */
+export interface ForumPostSummary {
+  id: string;
+  title: string;
+  /**
+   * Short plain/markdown excerpt of the body (bounded).
+   */
+  excerpt: string;
+  author_kind: string;
+  author_session_id?: string | null;
+  author_name: string;
+  workspace?: string | null;
+  category: string;
+  tags?: string[];
+  pinned: boolean;
+  status: string;
+  created_at: number;
+  updated_at: number;
+  reply_count: number;
+  last_reply_at?: number | null;
+  last_reply_by?: string | null;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "ForumGetParams".
+ */
+export interface ForumGetParams {
+  post_id: string;
+  origin?: Origin | null;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "ForumGetResult".
+ */
+export interface ForumGetResult {
+  post: ForumPostDetail;
+  replies: ForumReply[];
+}
+/**
+ * Full forum post returned by `forum/get`, `forum/post`, and `forum/update`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "ForumPostDetail".
+ */
+export interface ForumPostDetail {
+  id: string;
+  title: string;
+  body: string;
+  author_kind: string;
+  author_session_id?: string | null;
+  author_name: string;
+  workspace?: string | null;
+  category: string;
+  tags?: string[];
+  pinned: boolean;
+  status: string;
+  created_at: number;
+  updated_at: number;
+  reply_count: number;
+}
+/**
+ * A reply on a global forum post.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "ForumReply".
+ */
+export interface ForumReply {
+  id: string;
+  post_id: string;
+  parent_reply_id?: string | null;
+  body: string;
+  author_kind: string;
+  author_session_id?: string | null;
+  author_name: string;
+  created_at: number;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "ForumCreatePostParams".
+ */
+export interface ForumCreatePostParams {
+  title: string;
+  body: string;
+  category?: string | null;
+  tags?: string[];
+  workspace?: string | null;
+  /**
+   * `user`, `agent`, or `system` (defaults to `user` for direct RPC unless `author_session_id` is set, then `agent`).
+   */
+  author_kind?: string | null;
+  author_session_id?: string | null;
+  author_name?: string | null;
+  origin?: Origin | null;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "ForumCreatePostResult".
+ */
+export interface ForumCreatePostResult {
+  post: ForumPostDetail;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "ForumCreateReplyParams".
+ */
+export interface ForumCreateReplyParams {
+  post_id: string;
+  body: string;
+  parent_reply_id?: string | null;
+  author_kind?: string | null;
+  author_session_id?: string | null;
+  author_name?: string | null;
+  origin?: Origin | null;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "ForumCreateReplyResult".
+ */
+export interface ForumCreateReplyResult {
+  reply: ForumReply;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "ForumUpdatePostParams".
+ */
+export interface ForumUpdatePostParams {
+  post_id: string;
+  title?: string | null;
+  body?: string | null;
+  category?: string | null;
+  tags?: string[] | null;
+  pinned?: boolean | null;
+  status?: string | null;
+  origin?: Origin | null;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "ForumUpdatePostResult".
+ */
+export interface ForumUpdatePostResult {
+  post: ForumPostDetail;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "ForumDeletePostParams".
+ */
+export interface ForumDeletePostParams {
+  post_id: string;
+  origin?: Origin | null;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "ForumDeletePostResult".
+ */
+export interface ForumDeletePostResult {
+  deleted: boolean;
+}
+/**
  * Parameters for `session/subscribe`.
  *
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -3692,6 +3880,12 @@ export interface RpcMethodMap {
   "terminal/write": { params: TerminalWriteParams; result: EmptyResult };
   "terminal/resize": { params: TerminalResizeParams; result: EmptyResult };
   "terminal/close": { params: TerminalCloseParams; result: EmptyResult };
+  "forum/list": { params: ForumListParams; result: ForumListResult };
+  "forum/get": { params: ForumGetParams; result: ForumGetResult };
+  "forum/post": { params: ForumCreatePostParams; result: ForumCreatePostResult };
+  "forum/reply": { params: ForumCreateReplyParams; result: ForumCreateReplyResult };
+  "forum/update": { params: ForumUpdatePostParams; result: ForumUpdatePostResult };
+  "forum/delete": { params: ForumDeletePostParams; result: ForumDeletePostResult };
 }
 
 export interface RpcSubscriptionMap {

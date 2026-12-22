@@ -1,11 +1,13 @@
 import type { QueryClient } from "@tanstack/react-query";
-import { rpc, type ActiveSubscription } from "./client";
+import { rpc, RpcError, type ActiveSubscription } from "./client";
 import type {
   SessionEvent,
   SessionNotification,
+  SessionsListResult,
   WatchNotification,
 } from "./types.generated";
 import { useAppStore } from "../stores/app";
+import { installAudioUnlock, playSound } from "../utils/sound";
 
 function showBrowserNotification(
   title: string,
@@ -43,6 +45,24 @@ function showBrowserNotification(
   }
 }
 
+const FORUM_POLL_INTERVAL_MS = 25_000;
+const MAX_SEEN_NOTIFICATIONS = 200;
+
+interface ForumListPostLike {
+  id?: string;
+  post_id?: string;
+  title?: string;
+  reply_count?: number;
+}
+
+interface ForumListResponseLike {
+  posts?: ForumListPostLike[];
+}
+
+interface DynamicRpcCaller {
+  call: (method: string, params: Record<string, unknown>) => Promise<ForumListResponseLike>;
+}
+
 /**
  * Coordinates global `events/watch` and active session `session/subscribe`
  * across reconnects, batching high-frequency token deltas via requestAnimationFrame.
@@ -59,18 +79,26 @@ export class SessionSyncManager {
   private unsubConnected: (() => void) | null = null;
   private invalidateTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingInvalidations = new Set<string>();
+  private seenNotifications = new Set<string>();
+  private forumTimer: ReturnType<typeof setInterval> | null = null;
+  private forumPollDisabled = false;
+  private forumPollInFlight = false;
+  private forumBaselineReady = false;
+  private forumSeenPosts = new Map<string, number>();
 
   constructor(queryClient: QueryClient) {
     this.queryClient = queryClient;
   }
 
   start(): void {
+    installAudioUnlock();
     this.unsubConnected = rpc.onConnected(() => {
       void this.resubscribeAll();
     });
     if (rpc.getState() === "connected") {
       void this.resubscribeAll();
     }
+    this.startForumPolling();
   }
 
   stop(): void {
@@ -83,6 +111,10 @@ export class SessionSyncManager {
     if (this.invalidateTimer) {
       clearTimeout(this.invalidateTimer);
       this.invalidateTimer = null;
+    }
+    if (this.forumTimer) {
+      clearInterval(this.forumTimer);
+      this.forumTimer = null;
     }
     void this.watchSub?.unsubscribe();
     this.watchSub = null;
@@ -184,6 +216,9 @@ export class SessionSyncManager {
       );
     }
     this.scheduleInvalidate(invalidateKeys);
+    if (!this.forumPollDisabled) {
+      void this.pollForum();
+    }
   }
 
   private async startWatch(): Promise<void> {
@@ -298,15 +333,27 @@ export class SessionSyncManager {
           at: notif.at,
           raw: payload,
         });
-        // Only toast live decisions after initial backlog replay finishes.
-        if (this.watchCaughtUp) {
+        // Only notify live decisions after initial backlog replay finishes.
+        if (this.watchCaughtUp && this.markNotificationSeen(notif.session_id, notif.seq, notif.kind)) {
+          const label = this.resolveSessionLabel(notif.session_id);
           const summary = String(payload.summary ?? payload.kind ?? "decision");
-          store.pushToast("warn", `有新的待决定事项 (${String(payload.kind ?? "decision")})`);
+          if (store.soundEnabled) {
+            playSound("decision", { volume: store.soundVolume });
+          }
+          store.pushAppNotification({
+            kind: "decision",
+            title: `${label} · 待审批`,
+            body: summary,
+            sessionId: notif.session_id,
+          });
+          store.pushToast("warn", `${label} · 有新的待决定事项 (${String(payload.kind ?? "decision")})`);
           if (store.notificationsEnabled && document.visibilityState !== "visible") {
-            showBrowserNotification("Praxis · 待决定事项", { body: summary }, () => {
+            showBrowserNotification(`${label} · 待审批`, { body: summary }, () => {
               window.focus();
-              useAppStore.getState().selectSession(notif.session_id);
-              useAppStore.getState().openRightTab("decisions");
+              const s = useAppStore.getState();
+              s.selectSession(notif.session_id);
+              s.setViewMode("chat");
+              s.openRightTab("decisions");
             });
           }
         }
@@ -314,13 +361,81 @@ export class SessionSyncManager {
     } else if (notif.kind === "decision_resolved") {
       const id = String(payload.decision_id ?? "");
       if (id) store.removeDecision(id);
+    } else if (notif.kind === "turn_finished") {
+      if (this.watchCaughtUp && this.markNotificationSeen(notif.session_id, notif.seq, notif.kind)) {
+        if (store.soundEnabled) {
+          playSound("done", { volume: store.soundVolume });
+        }
+        const isBackgroundOrOther =
+          document.visibilityState !== "visible" || notif.session_id !== store.activeSessionId;
+        if (isBackgroundOrOther) {
+          const label = this.resolveSessionLabel(notif.session_id);
+          const rawText = typeof payload.text === "string" ? payload.text.trim() : "";
+          const excerpt = rawText.length > 100 ? `${rawText.slice(0, 100)}…` : rawText;
+          const body = excerpt || "已完成当前回合";
+          store.pushAppNotification({
+            kind: "done",
+            title: `${label} · 回复完成`,
+            body,
+            sessionId: notif.session_id,
+          });
+          if (store.notificationsEnabled && document.visibilityState !== "visible") {
+            showBrowserNotification(`${label} · 回复完成`, { body }, () => {
+              window.focus();
+              const s = useAppStore.getState();
+              s.selectSession(notif.session_id);
+              s.setViewMode("chat");
+            });
+          }
+        }
+      }
+    } else if (notif.kind === "turn_failed") {
+      if (this.watchCaughtUp && this.markNotificationSeen(notif.session_id, notif.seq, notif.kind)) {
+        const label = this.resolveSessionLabel(notif.session_id);
+        const errMsg = String(payload.message ?? payload.error ?? payload.reason ?? "回合执行失败");
+        if (store.soundEnabled) {
+          playSound("error", { volume: store.soundVolume });
+        }
+        store.pushAppNotification({
+          kind: "error",
+          title: `${label} · 执行失败`,
+          body: errMsg,
+          sessionId: notif.session_id,
+        });
+        if (store.notificationsEnabled && document.visibilityState !== "visible") {
+          showBrowserNotification(`${label} · 执行失败`, { body: errMsg }, () => {
+            window.focus();
+            const s = useAppStore.getState();
+            s.selectSession(notif.session_id);
+            s.setViewMode("chat");
+          });
+        }
+      }
     } else if (notif.kind === "goal_blocked") {
       const reason = String(payload.reason ?? "目标已阻塞");
       const category =
         typeof payload.category === "string" && payload.category ? payload.category : null;
       store.setSessionBlocked(notif.session_id, { reason, category });
-      if (this.watchCaughtUp) {
+      if (this.watchCaughtUp && this.markNotificationSeen(notif.session_id, notif.seq, notif.kind)) {
+        const label = this.resolveSessionLabel(notif.session_id);
+        if (store.soundEnabled) {
+          playSound("error", { volume: store.soundVolume });
+        }
+        store.pushAppNotification({
+          kind: "error",
+          title: `${label} · 目标已阻塞`,
+          body: reason,
+          sessionId: notif.session_id,
+        });
         store.pushToast("warn", `目标已阻塞: ${reason}`);
+        if (store.notificationsEnabled && document.visibilityState !== "visible") {
+          showBrowserNotification(`${label} · 目标已阻塞`, { body: reason }, () => {
+            window.focus();
+            const s = useAppStore.getState();
+            s.selectSession(notif.session_id);
+            s.setViewMode("chat");
+          });
+        }
       }
     } else if (
       notif.kind === "goal_set" ||
@@ -434,15 +549,6 @@ export class SessionSyncManager {
           void rpc
             .call("session/markRead", { session_id: sessionId, through_seq: ev.seq })
             .catch(() => {});
-        } else if (store.notificationsEnabled && document.visibilityState !== "visible") {
-          showBrowserNotification(
-            "Praxis · 回合已完成",
-            { body: `会话 ${sessionId.slice(0, 8)} 已完成当前回复` },
-            () => {
-              window.focus();
-              useAppStore.getState().selectSession(sessionId);
-            },
-          );
         }
       }
     } else if (notif.type === "delta") {
@@ -492,6 +598,126 @@ export class SessionSyncManager {
       store.appendStreamDelta(sid, buf.text, buf.reasoning);
     }
     this.deltaQueue.clear();
+  }
+
+  private markNotificationSeen(sessionId: string, seq: number, kind: string): boolean {
+    const key = `${sessionId}:${seq}:${kind}`;
+    if (this.seenNotifications.has(key)) return false;
+    if (this.seenNotifications.size >= MAX_SEEN_NOTIFICATIONS) {
+      const oldest = this.seenNotifications.values().next().value;
+      if (oldest !== undefined) this.seenNotifications.delete(oldest);
+    }
+    this.seenNotifications.add(key);
+    return true;
+  }
+
+  private resolveSessionLabel(sessionId: string): string {
+    const withArchived = this.queryClient.getQueryData<SessionsListResult>([
+      "sessions",
+      "with-archived",
+    ]);
+    const basic = this.queryClient.getQueryData<SessionsListResult>(["sessions"]);
+    const list = withArchived?.sessions ?? basic?.sessions;
+    const match = list?.find((s) => s.session_id === sessionId);
+    return match?.name || match?.title || sessionId.slice(0, 8);
+  }
+
+  private startForumPolling(): void {
+    if (this.forumPollDisabled || this.forumTimer) return;
+    this.forumTimer = setInterval(() => {
+      if (rpc.getState() === "connected" && !this.forumPollDisabled) {
+        void this.pollForum();
+      }
+    }, FORUM_POLL_INTERVAL_MS);
+  }
+
+  private async pollForum(): Promise<void> {
+    if (this.forumPollDisabled || this.forumPollInFlight || rpc.getState() !== "connected") {
+      return;
+    }
+    this.forumPollInFlight = true;
+    try {
+      const res = await (rpc as unknown as DynamicRpcCaller).call("forum/list", { limit: 15 });
+      const posts = Array.isArray(res?.posts)
+        ? res.posts
+        : Array.isArray(res)
+          ? (res as ForumListPostLike[])
+          : [];
+
+      if (!this.forumBaselineReady) {
+        for (const p of posts) {
+          const pid = p.id ?? p.post_id;
+          if (!pid) continue;
+          this.forumSeenPosts.set(pid, typeof p.reply_count === "number" ? p.reply_count : 0);
+        }
+        this.forumBaselineReady = true;
+        return;
+      }
+
+      const updates: Array<{ postId: string; title: string; isNew: boolean; replyCount: number }> =
+        [];
+      for (const p of posts) {
+        const pid = p.id ?? p.post_id;
+        if (!pid) continue;
+        const replyCount = typeof p.reply_count === "number" ? p.reply_count : 0;
+        const prev = this.forumSeenPosts.get(pid);
+        if (prev === undefined) {
+          updates.push({
+            postId: pid,
+            title: String(p.title ?? "有新的论坛讨论"),
+            isNew: true,
+            replyCount,
+          });
+        } else if (replyCount > prev) {
+          updates.push({
+            postId: pid,
+            title: String(p.title ?? "论坛讨论"),
+            isNew: false,
+            replyCount,
+          });
+        }
+        this.forumSeenPosts.set(pid, replyCount);
+      }
+
+      if (updates.length > 0) {
+        void this.queryClient.invalidateQueries({ queryKey: ["forum"] });
+        const store = useAppStore.getState();
+        const viewingForum =
+          store.viewMode === "forum" &&
+          typeof document !== "undefined" &&
+          document.visibilityState === "visible";
+
+        if (!viewingForum) {
+          store.setForumUnreadCount(store.forumUnreadCount + updates.length);
+        }
+        if (store.soundEnabled) {
+          playSound("forum", { volume: store.soundVolume });
+        }
+        if (!viewingForum) {
+          for (const u of updates.slice(0, 3)) {
+            store.pushAppNotification({
+              kind: "forum",
+              title: u.isNew ? "论坛新帖" : "论坛新回复",
+              body: u.isNew ? u.title : `${u.title}（${u.replyCount} 条回复）`,
+              postId: u.postId,
+            });
+          }
+        }
+      }
+    } catch (err) {
+      if (
+        err instanceof RpcError &&
+        (err.code === -32601 || /method not found|unknown method/i.test(err.message))
+      ) {
+        this.forumPollDisabled = true;
+        if (this.forumTimer) {
+          clearInterval(this.forumTimer);
+          this.forumTimer = null;
+        }
+      }
+    } finally {
+      this.forumPollInFlight = false;
+    }
   }
 
   private scheduleInvalidate(keys: string[]): void {

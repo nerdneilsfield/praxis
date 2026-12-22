@@ -19,6 +19,7 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   { name: "/help", usage: "/help", desc: "打开快捷键与命令帮助", group: "nav" },
   { name: "/palette", usage: "/palette", desc: "打开命令面板 (Cmd+K)", group: "nav" },
   { name: "/board", usage: "/board", desc: "打开多会话对比看板 (Ctrl+G)", group: "nav" },
+  { name: "/forum", usage: "/forum", desc: "打开全局 Agent 论坛", group: "nav" },
   { name: "/search", usage: "/search <关键词>", desc: "全文搜索会话历史 (FTS5)", group: "nav" },
   { name: "/find", usage: "/find <关键词>", desc: "在当前会话历史中搜索", group: "nav" },
   { name: "/jump", usage: "/jump <seq>", desc: "跳转到指定事件序号", needsArg: true, group: "nav" },
@@ -248,6 +249,9 @@ export async function executeSlashOrBang(
       return true;
     case "/board":
       store.setViewMode("board");
+      return true;
+    case "/forum":
+      store.setViewMode("forum");
       return true;
     case "/search":
     case "/find":

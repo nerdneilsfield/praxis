@@ -1,11 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Bell, BellOff, Check, LogOut, Moon, Palette, Sun } from "lucide-react";
+import { Bell, BellOff, Check, LogOut, Moon, Palette, Sun, Volume2, VolumeX } from "lucide-react";
 import {
   JAPANESE_PALETTES,
   useAppStore,
   type DensityMode,
   type FontScale,
 } from "../stores/app";
+import { playSound } from "../utils/sound";
 
 export const ThemeMenu: React.FC<{ onLogout?: () => Promise<void> | void }> = ({ onLogout }) => {
   const palette = useAppStore((s) => s.palette);
@@ -13,11 +14,14 @@ export const ThemeMenu: React.FC<{ onLogout?: () => Promise<void> | void }> = ({
   const density = useAppStore((s) => s.density);
   const fontScale = useAppStore((s) => s.fontScale);
   const notificationsEnabled = useAppStore((s) => s.notificationsEnabled);
+  const soundEnabled = useAppStore((s) => s.soundEnabled);
+  const soundVolume = useAppStore((s) => s.soundVolume);
   const setPalette = useAppStore((s) => s.setPalette);
   const toggleTheme = useAppStore((s) => s.toggleTheme);
   const setDensity = useAppStore((s) => s.setDensity);
   const setFontScale = useAppStore((s) => s.setFontScale);
   const setNotificationsEnabled = useAppStore((s) => s.setNotificationsEnabled);
+  const setSoundEnabled = useAppStore((s) => s.setSoundEnabled);
   const pushToast = useAppStore((s) => s.pushToast);
 
   const [open, setOpen] = useState(false);
@@ -250,6 +254,34 @@ export const ThemeMenu: React.FC<{ onLogout?: () => Promise<void> | void }> = ({
               }}
             >
               {notificationsEnabled ? "已开启" : "开启"}
+            </button>
+          </div>
+
+          <div
+            className="mt-2 flex items-center justify-between border-t pt-2"
+            style={{ borderColor: "var(--border-subtle)" }}
+          >
+            <div className="flex items-center gap-1.5" style={{ color: "var(--text-secondary)" }}>
+              {soundEnabled ? <Volume2 size={12} /> : <VolumeX size={12} />}
+              <span>提示音</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                const next = !soundEnabled;
+                setSoundEnabled(next);
+                if (next) {
+                  playSound("info", { volume: soundVolume, force: true });
+                }
+              }}
+              className="rounded border px-2 py-0.5 text-[11px]"
+              style={{
+                borderColor: soundEnabled ? "var(--ok)" : "var(--border-default)",
+                background: soundEnabled ? "var(--ok-soft)" : "transparent",
+                color: soundEnabled ? "var(--ok)" : "var(--text-secondary)",
+              }}
+            >
+              {soundEnabled ? "已开启" : "开启"}
             </button>
           </div>
 

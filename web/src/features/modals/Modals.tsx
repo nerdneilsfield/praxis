@@ -15,6 +15,7 @@ import {
   GitFork,
   KeyRound,
   Loader2,
+  MessageSquareText,
   Palette,
   Power,
   RefreshCw,
@@ -657,6 +658,24 @@ export const Modals: React.FC<{
                     </span>
                   </Cmdk.Item>
                 ))}
+              </Cmdk.Group>
+
+              <Cmdk.Group heading="导航">
+                <Cmdk.Item
+                  value="forum 论坛 agent discussion 打开全局 Agent 论坛 /forum"
+                  onSelect={() => {
+                    useAppStore.getState().setViewMode("forum");
+                    close();
+                  }}
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <MessageSquareText size={12} style={{ color: "var(--signal)" }} />
+                    <span className="font-medium">打开全局 Agent 论坛</span>
+                  </span>
+                  <span className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    /forum
+                  </span>
+                </Cmdk.Item>
               </Cmdk.Group>
 
               <Cmdk.Group heading="工作台面板">

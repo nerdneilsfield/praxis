@@ -1,0 +1,457 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  Bell,
+  BellOff,
+  CheckCheck,
+  Info,
+  MessageSquare,
+  Play,
+  Trash2,
+  Volume2,
+  VolumeX,
+  XCircle,
+  CheckCircle2,
+} from "lucide-react";
+import { useAppStore, type AppNotificationItem } from "../stores/app";
+import { playSound } from "../utils/sound";
+
+function formatRelativeTime(createdAt: number): string {
+  const diffSec = Math.max(0, Math.floor((Date.now() - createdAt) / 1000));
+  if (diffSec < 45) return "刚刚";
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin} 分钟前`;
+  const diffHour = Math.floor(diffMin / 60);
+  if (diffHour < 24) return `${diffHour} 小时前`;
+  const diffDay = Math.floor(diffHour / 24);
+  if (diffDay === 1) return "昨天";
+  if (diffDay < 7) return `${diffDay} 天前`;
+  const d = new Date(createdAt);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+function renderKindIcon(kind: AppNotificationItem["kind"]): React.ReactNode {
+  switch (kind) {
+    case "done":
+      return <CheckCircle2 size={14} style={{ color: "var(--ok)" }} />;
+    case "decision":
+      return <AlertTriangle size={14} style={{ color: "var(--warn)" }} />;
+    case "error":
+      return <XCircle size={14} style={{ color: "var(--danger)" }} />;
+    case "forum":
+      return <MessageSquare size={14} style={{ color: "var(--accent)" }} />;
+    default:
+      return <Info size={14} style={{ color: "var(--text-secondary)" }} />;
+  }
+}
+
+export const NotificationCenter: React.FC = () => {
+  const soundEnabled = useAppStore((s) => s.soundEnabled);
+  const soundVolume = useAppStore((s) => s.soundVolume);
+  const notificationsEnabled = useAppStore((s) => s.notificationsEnabled);
+  const appNotifications = useAppStore((s) => s.appNotifications);
+  const setSoundEnabled = useAppStore((s) => s.setSoundEnabled);
+  const setSoundVolume = useAppStore((s) => s.setSoundVolume);
+  const setNotificationsEnabled = useAppStore((s) => s.setNotificationsEnabled);
+  const markNotificationRead = useAppStore((s) => s.markNotificationRead);
+  const markAllNotificationsRead = useAppStore((s) => s.markAllNotificationsRead);
+  const clearAppNotifications = useAppStore((s) => s.clearAppNotifications);
+  const selectSession = useAppStore((s) => s.selectSession);
+  const setViewMode = useAppStore((s) => s.setViewMode);
+  const setActiveForumPostId = useAppStore((s) => s.setActiveForumPostId);
+  const openRightTab = useAppStore((s) => s.openRightTab);
+  const pushToast = useAppStore((s) => s.pushToast);
+
+  const [open, setOpen] = useState(false);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  const unreadCount = useMemo(
+    () => appNotifications.reduce((acc, item) => (item.read ? acc : acc + 1), 0),
+    [appNotifications],
+  );
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: PointerEvent) => {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("pointerdown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  const isSecure = typeof window === "undefined" ? true : window.isSecureContext;
+  const supportsBrowserNotify = typeof window !== "undefined" && "Notification" in window;
+  const permissionGranted = supportsBrowserNotify && Notification.permission === "granted";
+
+  const toggleDesktopNotifications = async () => {
+    if (notificationsEnabled) {
+      setNotificationsEnabled(false);
+      pushToast("info", "已关闭桌面通知");
+      return;
+    }
+    if (!isSecure) {
+      pushToast("info", "局域网 HTTP 仅支持提示音与站内通知");
+      return;
+    }
+    if (!supportsBrowserNotify) {
+      pushToast("warn", "当前浏览器不支持桌面通知");
+      return;
+    }
+    if (Notification.permission === "granted") {
+      setNotificationsEnabled(true);
+      pushToast("ok", "已开启桌面通知");
+      return;
+    }
+    try {
+      const perm = await Notification.requestPermission();
+      if (perm === "granted") {
+        setNotificationsEnabled(true);
+        pushToast("ok", "已开启桌面通知");
+      } else {
+        pushToast("warn", "浏览器未授予通知权限");
+      }
+    } catch (err) {
+      pushToast(
+        "warn",
+        `请求通知权限失败: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  };
+
+  const sendTestDesktopNotification = () => {
+    playSound("info", { volume: soundVolume, force: true });
+    if (!isSecure || !supportsBrowserNotify || Notification.permission !== "granted") {
+      return;
+    }
+    try {
+      new Notification("Praxis · 测试通知", { body: "桌面通知与提示音工作正常" });
+    } catch {
+      pushToast("info", "已发送测试通知");
+    }
+  };
+
+  const handleClickItem = (item: AppNotificationItem) => {
+    markNotificationRead(item.id);
+    setOpen(false);
+    if (item.postId) {
+      setViewMode("forum");
+      setActiveForumPostId(item.postId);
+      return;
+    }
+    if (item.sessionId) {
+      selectSession(item.sessionId);
+      setViewMode("chat");
+      if (item.kind === "decision") {
+        openRightTab("decisions");
+      }
+    }
+  };
+
+  const mutedAll = !soundEnabled && !notificationsEnabled;
+
+  return (
+    <div ref={containerRef} className="relative">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="relative inline-flex h-8 w-8 items-center justify-center rounded border hover:bg-[var(--bg-hover)] sm:h-7 sm:w-7"
+        style={{
+          borderColor: open ? "var(--signal)" : "var(--border-subtle)",
+          color: soundEnabled ? "var(--text-secondary)" : "var(--text-muted)",
+        }}
+        title={
+          unreadCount > 0
+            ? `通知中心（${unreadCount} 条未读）`
+            : soundEnabled
+              ? "通知中心与提示音（已开启）"
+              : "通知中心与提示音（已静音）"
+        }
+        aria-label="通知中心"
+        aria-expanded={open}
+      >
+        {mutedAll ? (
+          <BellOff size={14} />
+        ) : soundEnabled ? (
+          <Bell size={14} />
+        ) : (
+          <VolumeX size={14} />
+        )}
+        {unreadCount > 0 && (
+          <span
+            className="tabular pointer-events-none absolute -right-1 -top-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-semibold leading-none"
+            style={{
+              background: "var(--signal)",
+              color: "var(--text-inverse)",
+              boxShadow: "0 0 0 1.5px var(--bg-canvas)",
+            }}
+          >
+            {unreadCount > 99 ? "99+" : unreadCount}
+          </span>
+        )}
+      </button>
+
+      {open && (
+        <div
+          className="praxis-animate-in fixed inset-x-3 top-14 z-40 max-h-[calc(100dvh-72px)] w-auto overflow-hidden rounded-lg border text-xs sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:mt-1.5 sm:w-80"
+          style={{
+            background: "var(--bg-surface)",
+            borderColor: "var(--border-strong)",
+            boxShadow: "var(--shadow-popover)",
+          }}
+        >
+          {/* Top controls: Sound + Volume + Desktop Notification */}
+          <div
+            className="space-y-2 border-b p-3"
+            style={{ borderColor: "var(--border-subtle)", background: "var(--bg-elevated)" }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5" style={{ color: "var(--text-primary)" }}>
+                {soundEnabled ? (
+                  <Volume2 size={13} style={{ color: "var(--accent)" }} />
+                ) : (
+                  <VolumeX size={13} style={{ color: "var(--text-muted)" }} />
+                )}
+                <span className="font-medium">提示音</span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => playSound("done", { volume: soundVolume, force: true })}
+                  className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                  style={{
+                    borderColor: "var(--border-default)",
+                    color: "var(--text-secondary)",
+                    background: "var(--bg-surface)",
+                  }}
+                  title="试听提示音"
+                >
+                  <Play size={10} />
+                  <span>试听</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !soundEnabled;
+                    setSoundEnabled(next);
+                    if (next) {
+                      playSound("info", { volume: soundVolume, force: true });
+                    }
+                  }}
+                  className="rounded border px-2 py-0.5 text-[11px] font-medium"
+                  style={{
+                    borderColor: soundEnabled ? "var(--ok)" : "var(--border-default)",
+                    background: soundEnabled ? "var(--ok-soft)" : "var(--bg-surface)",
+                    color: soundEnabled ? "var(--ok)" : "var(--text-secondary)",
+                  }}
+                >
+                  {soundEnabled ? "已开启" : "已关闭"}
+                </button>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <span className="w-8 shrink-0 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                音量
+              </span>
+              <input
+                type="range"
+                min={0.05}
+                max={1}
+                step={0.05}
+                value={soundVolume}
+                onChange={(e) => setSoundVolume(Number(e.target.value))}
+                aria-label="提示音音量"
+                className="h-1.5 flex-1 cursor-pointer accent-[var(--signal)]"
+              />
+              <span
+                className="mono tabular w-8 text-right text-[11px]"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                {Math.round(soundVolume * 100)}%
+              </span>
+            </div>
+
+            <div
+              className="flex items-center justify-between gap-2 border-t pt-2"
+              style={{ borderColor: "var(--border-subtle)" }}
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5" style={{ color: "var(--text-primary)" }}>
+                  {notificationsEnabled ? (
+                    <Bell size={12} style={{ color: "var(--ok)" }} />
+                  ) : (
+                    <BellOff size={12} style={{ color: "var(--text-muted)" }} />
+                  )}
+                  <span className="font-medium">桌面通知</span>
+                </div>
+                {!isSecure && (
+                  <div className="mt-0.5 text-[10px]" style={{ color: "var(--text-muted)" }}>
+                    局域网 HTTP 仅支持提示音与站内通知
+                  </div>
+                )}
+              </div>
+
+              {isSecure ? (
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {permissionGranted && notificationsEnabled && (
+                    <button
+                      type="button"
+                      onClick={sendTestDesktopNotification}
+                      className="rounded border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                      style={{
+                        borderColor: "var(--border-default)",
+                        color: "var(--text-secondary)",
+                        background: "var(--bg-surface)",
+                      }}
+                    >
+                      测试通知
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void toggleDesktopNotifications()}
+                    className="rounded border px-2 py-0.5 text-[11px] font-medium"
+                    style={{
+                      borderColor: notificationsEnabled ? "var(--ok)" : "var(--border-default)",
+                      background: notificationsEnabled ? "var(--ok-soft)" : "var(--bg-surface)",
+                      color: notificationsEnabled ? "var(--ok)" : "var(--text-secondary)",
+                    }}
+                  >
+                    {notificationsEnabled ? "已开启" : "开启"}
+                  </button>
+                </div>
+              ) : (
+                <span
+                  className="shrink-0 rounded border px-1.5 py-0.5 text-[10px]"
+                  style={{
+                    borderColor: "var(--border-subtle)",
+                    color: "var(--text-muted)",
+                    background: "var(--bg-surface)",
+                  }}
+                >
+                  HTTP 模式
+                </span>
+              )}
+            </div>
+          </div>
+
+          {/* Notification list header */}
+          <div
+            className="flex items-center justify-between border-b px-3 py-2"
+            style={{ borderColor: "var(--border-subtle)" }}
+          >
+            <div className="flex items-center gap-1.5">
+              <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
+                通知中心
+              </span>
+              {unreadCount > 0 && (
+                <span
+                  className="tabular rounded-full px-1.5 py-0.2 text-[10px] font-medium"
+                  style={{ background: "var(--signal-soft)", color: "var(--signal)" }}
+                >
+                  {unreadCount} 未读
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                disabled={unreadCount === 0}
+                onClick={markAllNotificationsRead}
+                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                style={{ color: "var(--text-secondary)" }}
+                title="全部标为已读"
+              >
+                <CheckCheck size={12} />
+                <span>全部已读</span>
+              </button>
+              <button
+                type="button"
+                disabled={appNotifications.length === 0}
+                onClick={clearAppNotifications}
+                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                style={{ color: "var(--text-muted)" }}
+                title="清空通知"
+              >
+                <Trash2 size={11} />
+                <span>清空</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Notification list */}
+          <div className="max-h-72 overflow-y-auto overscroll-contain">
+            {appNotifications.length === 0 ? (
+              <div
+                className="flex flex-col items-center justify-center gap-1.5 py-8 text-center"
+                style={{ color: "var(--text-muted)" }}
+              >
+                <Bell size={18} className="opacity-45" />
+                <span>暂无新通知</span>
+              </div>
+            ) : (
+              <div className="divide-y" style={{ borderColor: "var(--border-subtle)" }}>
+                {appNotifications.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => handleClickItem(item)}
+                    className="flex w-full items-start gap-2.5 px-3 py-2.5 text-left hover:bg-[var(--bg-hover)]"
+                    style={{
+                      background: item.read ? "transparent" : "var(--accent-soft)",
+                      borderColor: "var(--border-subtle)",
+                    }}
+                  >
+                    <span className="mt-0.5 shrink-0">{renderKindIcon(item.kind)}</span>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span
+                          className="truncate font-medium"
+                          style={{ color: "var(--text-primary)" }}
+                        >
+                          {item.title}
+                        </span>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <span
+                            className="tabular text-[10px]"
+                            style={{ color: "var(--text-muted)" }}
+                          >
+                            {formatRelativeTime(item.createdAt)}
+                          </span>
+                          {!item.read && (
+                            <span
+                              className="inline-block h-2 w-2 rounded-full"
+                              style={{ background: "var(--signal)" }}
+                              aria-label="未读"
+                            />
+                          )}
+                        </div>
+                      </div>
+                      {item.body && (
+                        <p
+                          className="mt-0.5 line-clamp-2 break-words text-[11px] leading-snug"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          {item.body}
+                        </p>
+                      )}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

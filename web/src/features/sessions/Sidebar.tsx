@@ -10,6 +10,7 @@ import {
   GitBranch,
   GitFork,
   LayoutGrid,
+  MessageSquareText,
   PanelLeftClose,
   Pencil,
   Pin,
@@ -52,6 +53,8 @@ export const Sidebar: React.FC = () => {
   const togglePinnedSession = useAppStore((s) => s.togglePinnedSession);
   const setActiveModal = useAppStore((s) => s.setActiveModal);
   const openNewAcpModal = useAppStore((s) => s.openNewAcpModal);
+  const viewMode = useAppStore((s) => s.viewMode);
+  const forumUnreadCount = useAppStore((s) => s.forumUnreadCount);
   const setViewMode = useAppStore((s) => s.setViewMode);
   const setSidebarOpen = useAppStore((s) => s.setSidebarOpen);
   const pushToast = useAppStore((s) => s.pushToast);
@@ -1045,18 +1048,42 @@ export const Sidebar: React.FC = () => {
           })}
         </div>
 
-        <div className="grid grid-cols-2 gap-1.5">
+        <div className="grid grid-cols-3 gap-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              setViewMode("forum");
+              if (window.innerWidth < 768) setSidebarOpen(false);
+            }}
+            className="flex min-w-0 items-center justify-center gap-1 rounded-md border px-1.5 py-1 text-xs hover:bg-[var(--bg-hover)]"
+            style={{
+              borderColor: viewMode === "forum" ? "var(--signal)" : "var(--border-subtle)",
+              background: viewMode === "forum" ? "var(--signal-soft)" : "transparent",
+              color: viewMode === "forum" ? "var(--signal)" : "var(--text-secondary)",
+            }}
+          >
+            <MessageSquareText size={13} className="shrink-0" />
+            <span className="truncate">论坛</span>
+            {forumUnreadCount > 0 && (
+              <span
+                className="tabular shrink-0 rounded-full px-1 text-[10px] font-medium"
+                style={{ background: "var(--signal)", color: "var(--text-inverse)" }}
+              >
+                {forumUnreadCount > 99 ? "99+" : forumUnreadCount}
+              </span>
+            )}
+          </button>
           <button
             type="button"
             onClick={() => {
               setViewMode("board");
               if (window.innerWidth < 768) setSidebarOpen(false);
             }}
-            className="flex items-center justify-center gap-1.5 rounded-md border px-2 py-1 text-xs hover:bg-[var(--bg-hover)]"
+            className="flex min-w-0 items-center justify-center gap-1 rounded-md border px-1.5 py-1 text-xs hover:bg-[var(--bg-hover)]"
             style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
           >
-            <LayoutGrid size={13} />
-            <span>看板</span>
+            <LayoutGrid size={13} className="shrink-0" />
+            <span className="truncate">看板</span>
           </button>
           <button
             type="button"
@@ -1064,11 +1091,11 @@ export const Sidebar: React.FC = () => {
               setActiveModal("search");
               if (window.innerWidth < 768) setSidebarOpen(false);
             }}
-            className="flex items-center justify-center gap-1.5 rounded-md border px-2 py-1 text-xs hover:bg-[var(--bg-hover)]"
+            className="flex min-w-0 items-center justify-center gap-1 rounded-md border px-1.5 py-1 text-xs hover:bg-[var(--bg-hover)]"
             style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
           >
-            <Search size={13} />
-            <span>搜历史</span>
+            <Search size={13} className="shrink-0" />
+            <span className="truncate">搜历史</span>
           </button>
         </div>
       </div>

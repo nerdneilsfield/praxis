@@ -18,7 +18,7 @@ export type FontScale = "sm" | "md" | "lg";
 export type StatusModalTab = "daemon" | "doctor" | "mcp" | "skills" | "config" | "auth" | "logs";
 export type DetailLevel = 0 | 1 | 2 | 3; // kept for backward compat
 export type DetailPresetId = "text-only" | "compact" | "folded" | "light" | "full" | "custom";
-export type ViewMode = "chat" | "files" | "git" | "board" | "terminal";
+export type ViewMode = "chat" | "forum" | "files" | "git" | "board" | "terminal";
 export type RightDrawerTab = "overview" | "decisions" | "files" | "diff" | "jobs" | "web";
 export type ActiveModal = null | "palette" | "search" | "status" | "help" | "new-acp" | "outline";
 export type SidebarSessionFilter = "all" | "active" | "pinned" | "archived";
@@ -291,6 +291,17 @@ export interface ToastNotice {
   id: number;
   kind: "info" | "ok" | "warn" | "error";
   text: string;
+}
+
+export interface AppNotificationItem {
+  id: string;
+  kind: "done" | "decision" | "error" | "forum" | "info";
+  title: string;
+  body: string;
+  sessionId?: string;
+  postId?: string;
+  createdAt: number;
+  read: boolean;
 }
 
 const DEFAULT_BTW: BtwState = {
@@ -587,6 +598,11 @@ interface AppStore {
   density: DensityMode;
   fontScale: FontScale;
   notificationsEnabled: boolean;
+  soundEnabled: boolean;
+  soundVolume: number;
+  activeForumPostId: string | null;
+  forumUnreadCount: number;
+  appNotifications: AppNotificationItem[];
   connectionState: ConnectionState;
   initInfo: InitializeResult | null;
   defaultWorkspace: string | null;
@@ -628,6 +644,14 @@ interface AppStore {
   setDensity: (density: DensityMode) => void;
   setFontScale: (fontScale: FontScale) => void;
   setNotificationsEnabled: (enabled: boolean) => void;
+  setSoundEnabled: (enabled: boolean) => void;
+  setSoundVolume: (volume: number) => void;
+  setActiveForumPostId: (postId: string | null) => void;
+  setForumUnreadCount: (count: number) => void;
+  pushAppNotification: (item: Omit<AppNotificationItem, "id" | "createdAt" | "read">) => void;
+  markNotificationRead: (id: string) => void;
+  markAllNotificationsRead: () => void;
+  clearAppNotifications: () => void;
   setStatusModalTab: (tab: StatusModalTab) => void;
   openStatusTab: (tab: StatusModalTab) => void;
   togglePinnedSession: (sessionId: string) => void;
@@ -726,6 +750,7 @@ interface AppStore {
 
 let nextToastId = 1;
 let nextOpenFileNonce = 1;
+let nextNotificationSeq = 1;
 
 export const useAppStore = create<AppStore>((set, get) => ({
   theme: PALETTE_MODE_MAP[loadInitialPalette()],
@@ -733,6 +758,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
   density: loadInitialDensity(),
   fontScale: loadInitialFontScale(),
   notificationsEnabled: loadBoolPref("praxis-notify", false),
+  soundEnabled: loadBoolPref("praxis-sound-enabled", true),
+  soundVolume: loadNumberPref("praxis-sound-volume", 0.55, 0.05, 1.0),
+  activeForumPostId: null,
+  forumUnreadCount: 0,
+  appNotifications: [],
   connectionState: "disconnected",
   initInfo: null,
   defaultWorkspace: null,
@@ -841,6 +871,55 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
     set({ notificationsEnabled });
   },
+  setSoundEnabled: (soundEnabled) => {
+    try {
+      localStorage.setItem("praxis-sound-enabled", soundEnabled ? "1" : "0");
+    } catch {
+      // ignore
+    }
+    set({ soundEnabled });
+  },
+  setSoundVolume: (volume) => {
+    const clamped = Number.isNaN(volume) ? 0.55 : Math.max(0.05, Math.min(1.0, volume));
+    try {
+      localStorage.setItem("praxis-sound-volume", String(clamped));
+    } catch {
+      // ignore
+    }
+    set({ soundVolume: clamped });
+  },
+  setActiveForumPostId: (activeForumPostId) => set({ activeForumPostId }),
+  setForumUnreadCount: (count) => set({ forumUnreadCount: Math.max(0, Math.floor(count)) }),
+  pushAppNotification: (item) =>
+    set((s) => {
+      const next: AppNotificationItem = {
+        ...item,
+        id: `notif-${Date.now()}-${nextNotificationSeq++}`,
+        createdAt: Date.now(),
+        read: false,
+      };
+      return { appNotifications: [next, ...s.appNotifications].slice(0, 50) };
+    }),
+  markNotificationRead: (id) =>
+    set((s) => {
+      let changed = false;
+      const next = s.appNotifications.map((n) => {
+        if (n.id === id && !n.read) {
+          changed = true;
+          return { ...n, read: true };
+        }
+        return n;
+      });
+      return changed ? { appNotifications: next } : s;
+    }),
+  markAllNotificationsRead: () =>
+    set((s) => {
+      if (!s.appNotifications.some((n) => !n.read)) return s;
+      return {
+        appNotifications: s.appNotifications.map((n) => (n.read ? n : { ...n, read: true })),
+      };
+    }),
+  clearAppNotifications: () => set({ appNotifications: [] }),
   setStatusModalTab: (statusModalTab) => set({ statusModalTab }),
   openStatusTab: (statusModalTab) => set({ statusModalTab, activeModal: "status" }),
   togglePinnedSession: (sessionId) =>
@@ -1661,6 +1740,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     set((s) => {
       const openFileTarget = { ...target, nonce: nextOpenFileNonce++ };
       if (
+        s.viewMode === "forum" ||
         s.viewMode === "files" ||
         s.viewMode === "git" ||
         s.viewMode === "board" ||

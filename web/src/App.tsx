@@ -20,6 +20,7 @@ import {
   ListTree,
   LogOut,
   MessageSquare,
+  MessageSquareText,
   PanelLeft,
   PanelRight,
   PanelRightClose,
@@ -42,6 +43,7 @@ import {
 } from "./stores/app";
 import { LoginView } from "./components/LoginView";
 import { DetailMenu } from "./components/DetailMenu";
+import { NotificationCenter } from "./components/NotificationCenter";
 import { ThemeMenu } from "./components/ThemeMenu";
 import { ResizeHandle } from "./components/ResizeHandle";
 import { Sidebar } from "./features/sessions/Sidebar";
@@ -65,6 +67,7 @@ const DiffPanel = lazy(() => import("./features/diff/DiffPanel"));
 const JobsArtifactsPanel = lazy(() => import("./features/jobs/JobsArtifactsPanel"));
 const WebHandoffPanel = lazy(() => import("./features/webtools/WebHandoffPanel"));
 const BoardView = lazy(() => import("./features/board/BoardView"));
+const ForumView = lazy(() => import("./features/forum/ForumView"));
 const TerminalPanel = lazy(() => import("./features/terminal/TerminalPanel"));
 
 const EMPTY_PENDING: InboxEntry[] = [];
@@ -226,6 +229,7 @@ export const App: React.FC = () => {
   const setTerminalDockHeight = useAppStore((s) => s.setTerminalDockHeight);
   const viewMode = useAppStore((s) => s.viewMode);
   const setViewMode = useAppStore((s) => s.setViewMode);
+  const forumUnreadCount = useAppStore((s) => s.forumUnreadCount);
   const toggleStudioFullscreen = useAppStore((s) => s.toggleStudioFullscreen);
   const activeModal = useAppStore((s) => s.activeModal);
   const setActiveModal = useAppStore((s) => s.setActiveModal);
@@ -717,6 +721,7 @@ export const App: React.FC = () => {
 
   const stageNavItems = [
     ["chat", "对话", <MessageSquare key="c" size={12} />, 0],
+    ["forum", "论坛", <MessageSquareText key="fo" size={12} />, forumUnreadCount],
     ["files", "文件", <FileCode2 key="f" size={12} />, 0],
     ["git", "Git", <FileDiff key="g" size={12} />, gitDirtyCount],
     ["terminal", "终端", <Terminal key="t" size={12} />, 0],
@@ -766,7 +771,7 @@ export const App: React.FC = () => {
                     type="button"
                     onClick={() => {
                       selectSession(tid);
-                      if (viewMode === "board") setViewMode("chat");
+                      if (viewMode === "board" || viewMode === "forum") setViewMode("chat");
                     }}
                     className="flex min-w-0 items-center gap-1.5 truncate text-left"
                   >
@@ -919,6 +924,8 @@ export const App: React.FC = () => {
             <Activity size={14} style={{ color: connColor }} />
           </button>
 
+          <NotificationCenter />
+
           <ThemeMenu onLogout={!auth.no_auth ? handleLogout : undefined} />
 
           <button
@@ -963,7 +970,7 @@ export const App: React.FC = () => {
         style={{ borderColor: "var(--border-subtle)" }}
       >
         <div
-          className="grid w-full grid-cols-5 gap-0.5 rounded-lg border p-0.5"
+          className="grid w-full grid-cols-6 gap-0.5 rounded-lg border p-0.5"
           style={{
             background: "var(--bg-shell)",
             borderColor: "var(--border-default)",
@@ -976,21 +983,23 @@ export const App: React.FC = () => {
                 key={id}
                 type="button"
                 onClick={() => setViewMode(id)}
-                className="inline-flex min-h-8 items-center justify-center gap-1 rounded-md px-1 py-0.5 text-[11px] font-medium sm:px-2 sm:text-xs"
+                className="inline-flex min-h-8 min-w-0 items-center justify-center gap-0.5 rounded-md px-0.5 py-0.5 text-[11px] font-medium sm:gap-1 sm:px-2 sm:text-xs"
                 style={{
                   background: active ? "var(--bg-surface)" : "transparent",
                   color: active ? "var(--text-primary)" : "var(--text-secondary)",
                   boxShadow: active ? "0 1px 2px rgba(0,0,0,0.08)" : "none",
                 }}
               >
-                <span style={{ color: active ? "var(--signal)" : "currentColor" }}>{icon}</span>
+                <span className="shrink-0" style={{ color: active ? "var(--signal)" : "currentColor" }}>
+                  {icon}
+                </span>
                 <span className="truncate">{label}</span>
                 {badge > 0 && (
                   <span
-                    className="tabular rounded-full px-1 text-[10px]"
+                    className="tabular shrink-0 rounded-full px-1 text-[9px] sm:text-[10px]"
                     style={{ background: "var(--signal-soft)", color: "var(--signal)" }}
                   >
-                    {badge}
+                    {badge > 99 ? "99+" : badge}
                   </span>
                 )}
               </button>
@@ -1034,7 +1043,11 @@ export const App: React.FC = () => {
           className="praxis-stage-frame flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:rounded-[14px] md:border"
           style={{ borderColor: "var(--border-subtle)" }}
         >
-          {viewMode === "board" ? (
+          {viewMode === "forum" ? (
+            <Suspense fallback={<PanelFallback />}>
+              <ForumView />
+            </Suspense>
+          ) : viewMode === "board" ? (
             <Suspense fallback={<PanelFallback />}>
               <BoardView />
             </Suspense>
