@@ -3,6 +3,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { resolveBinary } from "./binary";
+import {
+  applyPortProxyAuthHeaders,
+  clampBounds,
+  validateBrowserUrl,
+} from "./browserView";
 import { extractLaunchTargets, parseDeepLink } from "./deeplink";
 import {
   buildGatewayEnv,
@@ -398,6 +403,7 @@ describe("SettingsStore", () => {
       preferredTerminal: "ghostty",
       preventSleepWhenBusy: false,
       openAtLogin: true,
+      idleHibernateMinutes: 0,
     });
 
     const reloaded = new SettingsStore(dir);
@@ -452,6 +458,158 @@ describe("SettingsStore", () => {
     fs.writeFileSync(path.join(dir, "settings.json"), "{broken", "utf8");
     expect(store.getSettings()).toEqual(DEFAULT_DESKTOP_SETTINGS);
     expect(store.getWindowBounds("hub")).toBeUndefined();
+  });
+
+  test("validates and clamps idleHibernateMinutes to [0, 1440] integer", () => {
+    const dir = makeTempDir();
+    const store = new SettingsStore(dir);
+
+    expect(store.getSettings().idleHibernateMinutes).toBe(0);
+
+    expect(store.updateSettings({ idleHibernateMinutes: 30 }).idleHibernateMinutes).toBe(30);
+    expect(store.updateSettings({ idleHibernateMinutes: -10 }).idleHibernateMinutes).toBe(0);
+    expect(store.updateSettings({ idleHibernateMinutes: 9999 }).idleHibernateMinutes).toBe(1440);
+    expect(store.updateSettings({ idleHibernateMinutes: 15.6 }).idleHibernateMinutes).toBe(16);
+
+    expect(() =>
+      store.updateSettings({
+        idleHibernateMinutes: Number.NaN,
+      }),
+    ).toThrow(/有限数字/);
+    expect(() =>
+      store.updateSettings({
+        idleHibernateMinutes: "30" as unknown as number,
+      }),
+    ).toThrow(/有限数字/);
+
+    fs.writeFileSync(
+      path.join(dir, "settings.json"),
+      JSON.stringify({
+        version: 1,
+        settings: { idleHibernateMinutes: 5000 },
+        windowBounds: {},
+      }),
+      "utf8",
+    );
+    expect(new SettingsStore(dir).getSettings().idleHibernateMinutes).toBe(1440);
+  });
+});
+
+describe("browserView helpers", () => {
+  test("validateBrowserUrl normalizes missing schemes and rejects unsafe protocols", () => {
+    expect(validateBrowserUrl("localhost:3000")).toBe("http://localhost:3000/");
+    expect(validateBrowserUrl("127.0.0.1:8080/api")).toBe("http://127.0.0.1:8080/api");
+    expect(validateBrowserUrl("0.0.0.0:3000")).toBe("http://0.0.0.0:3000/");
+    expect(validateBrowserUrl("[::1]:3000")).toBe("http://[::1]:3000/");
+    expect(validateBrowserUrl("example.com")).toBe("https://example.com/");
+    expect(validateBrowserUrl("example.com:8080")).toBe("https://example.com:8080/");
+    expect(validateBrowserUrl("docs.rs/tokio/latest")).toBe("https://docs.rs/tokio/latest");
+    expect(validateBrowserUrl("http://localhost:5173")).toBe("http://localhost:5173/");
+    expect(validateBrowserUrl("https://praxis.example.com/app")).toBe(
+      "https://praxis.example.com/app",
+    );
+
+    expect(() => validateBrowserUrl("")).toThrow(/不能为空/);
+    expect(() => validateBrowserUrl("file:///etc/passwd")).toThrow(/http:\/\/ 或 https:\/\//);
+    expect(() => validateBrowserUrl("javascript:alert(1)")).toThrow(/http:\/\/ 或 https:\/\//);
+    expect(() => validateBrowserUrl("data:text/html,<h1>x</h1>")).toThrow(/http:\/\/ 或 https:\/\//);
+    expect(() => validateBrowserUrl("ftp://example.com")).toThrow(/http:\/\/ 或 https:\/\//);
+    expect(() => validateBrowserUrl("not-a-domain")).toThrow(/无效的 URL/);
+  });
+
+  test("clampBounds keeps coordinates non-negative integers within content size", () => {
+    expect(
+      clampBounds(
+        { x: -10.4, y: 20.6, width: 1400.2, height: 900.8 },
+        { width: 1200, height: 800 },
+      ),
+    ).toEqual({
+      x: 0,
+      y: 21,
+      width: 1200,
+      height: 779,
+    });
+
+    expect(
+      clampBounds(
+        { x: 1500, y: 900, width: 200, height: 200 },
+        { width: 1200, height: 800 },
+      ),
+    ).toEqual({
+      x: 1200,
+      y: 800,
+      width: 0,
+      height: 0,
+    });
+
+    expect(
+      clampBounds(
+        { x: Number.NaN, y: 10, width: -50, height: Number.POSITIVE_INFINITY },
+        { width: 800, height: 600 },
+      ),
+    ).toEqual({
+      x: 0,
+      y: 10,
+      width: 0,
+      height: 0,
+    });
+  });
+
+  test("applyPortProxyAuthHeaders injects auth only on matching origin and /api/ports/*", () => {
+    const auth = {
+      origin: "http://127.0.0.1:39100",
+      authorization: "Bearer secret-token",
+    };
+
+    expect(
+      applyPortProxyAuthHeaders(
+        "http://127.0.0.1:39100/api/ports/3000/index.html",
+        { Accept: "text/html" },
+        auth,
+      ),
+    ).toEqual({
+      Accept: "text/html",
+      Authorization: "Bearer secret-token",
+    });
+
+    // Preserves upstream Authorization header when already present.
+    expect(
+      applyPortProxyAuthHeaders(
+        "http://127.0.0.1:39100/api/ports/3000/api",
+        { authorization: "Bearer upstream" },
+        auth,
+      ),
+    ).toBeNull();
+
+    // Never leaks to third-party origins or other /api/* paths.
+    expect(
+      applyPortProxyAuthHeaders(
+        "https://evil.example.com/api/ports/3000/",
+        {},
+        auth,
+      ),
+    ).toBeNull();
+    expect(
+      applyPortProxyAuthHeaders(
+        "http://127.0.0.1:39100/api/sessions",
+        {},
+        auth,
+      ),
+    ).toBeNull();
+
+    // Cookie mode appends to existing Cookie header without replacing it.
+    expect(
+      applyPortProxyAuthHeaders(
+        "https://praxis.example.com/api/ports/8080/",
+        { cookie: "upstream=1" },
+        {
+          origin: "https://praxis.example.com",
+          cookie: "praxis_web_8443=abc",
+        },
+      ),
+    ).toEqual({
+      Cookie: "upstream=1; praxis_web_8443=abc",
+    });
   });
 });
 
@@ -707,10 +865,12 @@ console.log(JSON.stringify({ url: "http://127.0.0.1:39124", pair_code: "p2", por
     });
     expect(ready2.url).toBe("http://127.0.0.1:39124");
     expect(gw2.isRunning()).toBe(true);
+    expect(gw2.getWebToken()).toMatch(/^[0-9a-f]{64}$/);
 
     await gw2.stop();
     expect(cleanUnexpectedExitCalled).toBe(false);
     expect(gw2.isRunning()).toBe(false);
+    expect(gw2.getWebToken()).toBeNull();
     expect(gw2.getStatus(profile.id).state).toBe("stopped");
   });
 });

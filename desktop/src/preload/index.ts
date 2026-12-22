@@ -3,6 +3,7 @@ import type {
   DesktopBusyState,
   DesktopOpenOptions,
   DesktopProfileKind,
+  DesktopRect,
   DesktopSettings,
   DesktopShortcutAction,
   PraxisDesktopBridge,
@@ -67,6 +68,7 @@ const bridge: PraxisDesktopBridge = {
   profileKind: meta.kind,
   sshHost: meta.sshHost,
   supportsRemoteEditor: meta.kind === "local" || meta.kind === "ssh",
+  supportsNativeBrowser: true,
   titleBarInset: Boolean(meta.titleBarInset),
   titleBarOverlay: Boolean(meta.titleBarOverlay),
   openHub: () => ipcRenderer.invoke("desktop:openHub"),
@@ -100,6 +102,24 @@ const bridge: PraxisDesktopBridge = {
   listProfiles: () => ipcRenderer.invoke("desktop:listProfiles"),
   openProfileWindow: (profileId: string) =>
     ipcRenderer.invoke("desktop:openProfileWindow", profileId),
+  hibernateProfileWindow: (profileId: string) =>
+    ipcRenderer.invoke("desktop:hibernateProfileWindow", profileId),
+  browserOpen: (url: string, bounds: DesktopRect) =>
+    ipcRenderer.invoke("desktop:browserOpen", url, bounds),
+  browserSetBounds: (bounds: DesktopRect) =>
+    ipcRenderer.invoke("desktop:browserSetBounds", bounds),
+  browserHide: () => ipcRenderer.invoke("desktop:browserHide"),
+  browserNavigate: (url: string) =>
+    ipcRenderer.invoke("desktop:browserNavigate", url),
+  browserBack: () => ipcRenderer.invoke("desktop:browserBack"),
+  browserForward: () => ipcRenderer.invoke("desktop:browserForward"),
+  browserReload: () => ipcRenderer.invoke("desktop:browserReload"),
+  browserCaptureScreenshot: () =>
+    ipcRenderer.invoke("desktop:browserCaptureScreenshot"),
+  browserGetConsoleErrors: () =>
+    ipcRenderer.invoke("desktop:browserGetConsoleErrors"),
+  browserClearConsoleErrors: () =>
+    ipcRenderer.invoke("desktop:browserClearConsoleErrors"),
   getGatewayDiagnostics: () =>
     ipcRenderer.invoke("desktop:getGatewayDiagnostics"),
   restartGateway: () => ipcRenderer.invoke("desktop:restartGateway"),

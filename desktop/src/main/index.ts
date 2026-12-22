@@ -161,7 +161,12 @@ if (!gotLock) {
         void winMgr.openHub();
       },
       onFocusProfile: (profileId) => {
-        winMgr.focusProfileWindow(profileId);
+        if (!winMgr.focusProfileWindow(profileId)) {
+          void winMgr.connectProfile(profileId);
+        }
+      },
+      onHibernateAllIdle: () => {
+        winMgr.hibernateAllIdleWindows();
       },
       onQuit: () => {
         app.quit();

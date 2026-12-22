@@ -6,6 +6,7 @@ import { Toaster } from "sonner";
 import {
   Activity,
   AlertTriangle,
+  AppWindow,
   Archive,
   ArchiveRestore,
   ArrowDownToLine,
@@ -76,7 +77,11 @@ import {
   DesktopHostCapsule,
   DesktopSettingsModal,
 } from "./components/DesktopOverlays";
-import type { DesktopBusySessionSummary, DesktopGatewayStatus } from "./types/desktop";
+import { AutomationsModal } from "./components/AutomationsModal";
+import type {
+  DesktopBusySessionSummary,
+  DesktopGatewayStatus,
+} from "./types/desktop";
 import {
   PinnedAppsModal,
   ResponsiveViewportBar,
@@ -109,6 +114,11 @@ const MemoryPanel = lazy(() =>
 );
 const PortsPanel = lazy(() =>
   import("./features/ports/PortsPanel").then((m) => ({ default: m.PortsPanel })),
+);
+const NativeBrowserPanel = lazy(() =>
+  import("./components/NativeBrowserPanel").then((m) => ({
+    default: m.NativeBrowserPanel,
+  })),
 );
 const TracePanel = lazy(() =>
   import("./features/trace/TracePanel").then((m) => ({ default: m.TracePanel })),
@@ -226,6 +236,19 @@ const TraceDrawerHost: React.FC<{
       usage={usage}
       onJumpToSeq={onJumpToSeq}
     />
+  );
+};
+
+const NativeBrowserErrorBadge: React.FC = () => {
+  const errorCount = useAppStore((s) => s.nativeBrowserState?.errorCount ?? 0);
+  if (!errorCount) return null;
+  return (
+    <span
+      className="tabular shrink-0 rounded-full px-1.5 text-[10px]"
+      style={{ background: "var(--warn)", color: "var(--text-inverse)" }}
+    >
+      {errorCount}
+    </span>
   );
 };
 
@@ -791,12 +814,21 @@ export const App: React.FC = () => {
   const openTabs = useAppStore((s) => s.openTabs);
   const pinnedApps = useAppStore((s) => s.pinnedApps);
   const appNotifications = useAppStore((s) => s.appNotifications);
+  const hasGlobalBrowserSuspend = useAppStore((s) => s.nativeBrowserSuspendCount > 0);
   const [promptAppsOpen, setPromptAppsOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const shortcutsOpenRef = useRef(shortcutsOpen);
   shortcutsOpenRef.current = shortcutsOpen;
   const [arenaOpen, setArenaOpen] = useState(false);
   const [pinnedAppsOpen, setPinnedAppsOpen] = useState(false);
+  const [automationsOpen, setAutomationsOpen] = useState(false);
+  const nativeBrowserNonceRef = useRef(0);
+  const [nativeBrowserReq, setNativeBrowserReq] = useState<{ url: string; nonce: number } | null>(
+    null,
+  );
+  const handleInitialUrlHandled = useCallback((nonce: number) => {
+    setNativeBrowserReq((prev) => (prev && prev.nonce === nonce ? null : prev));
+  }, []);
   const [advisorState, setAdvisorState] = useState<{
     open: boolean;
     mode?: "advisor" | "committee";
@@ -1503,6 +1535,10 @@ export const App: React.FC = () => {
         }
         return;
       }
+      if (action.type === "browser-state") {
+        st.setNativeBrowserState(action.state);
+        return;
+      }
       if (action.type === "close-tab") {
         if (!authenticated) {
           void desktopBridge.closeWindow();
@@ -1917,6 +1953,18 @@ export const App: React.FC = () => {
       setPortPreview({ url: detail.url, label: detail.label });
       setPortPreviewNonce((n) => n + 1);
     };
+    const onOpenAutomations = () => setAutomationsOpen(true);
+    const onOpenNativeBrowser = (e: Event) => {
+      const detail = (e as CustomEvent<{ url?: string; label?: string } | undefined>).detail;
+      if (detail?.url) {
+        const nextNonce = ++nativeBrowserNonceRef.current;
+        setNativeBrowserReq({
+          url: detail.url,
+          nonce: nextNonce,
+        });
+      }
+      useAppStore.getState().openRightTab("browser");
+    };
     const onTriggerDigest = (e: Event) => {
       const detail = (
         e as CustomEvent<{ sessionId?: string; workspace?: string } | undefined>
@@ -1965,6 +2013,8 @@ export const App: React.FC = () => {
     window.addEventListener("praxis:open-turn-diff", onOpenTurnDiff);
     window.addEventListener("praxis:toggle-split", onToggleSplit);
     window.addEventListener("praxis:open-port-preview", onOpenPortPreview);
+    window.addEventListener("praxis:open-automations", onOpenAutomations);
+    window.addEventListener("praxis:open-native-browser", onOpenNativeBrowser);
     window.addEventListener("praxis:trigger-memory-digest", onTriggerDigest, true);
     return () => {
       window.removeEventListener("praxis:open-prompts", onOpenPrompts);
@@ -1978,6 +2028,8 @@ export const App: React.FC = () => {
       window.removeEventListener("praxis:open-turn-diff", onOpenTurnDiff);
       window.removeEventListener("praxis:toggle-split", onToggleSplit);
       window.removeEventListener("praxis:open-port-preview", onOpenPortPreview);
+      window.removeEventListener("praxis:open-automations", onOpenAutomations);
+      window.removeEventListener("praxis:open-native-browser", onOpenNativeBrowser);
       window.removeEventListener("praxis:trigger-memory-digest", onTriggerDigest, true);
     };
   }, []);
@@ -2262,7 +2314,13 @@ export const App: React.FC = () => {
         ? "var(--warn)"
         : "var(--danger)";
 
-  const drawerTabs: Array<{ id: RightDrawerTab; label: string; icon: React.ReactNode; badge?: number }> = [
+  const drawerTabs: Array<{
+    id: RightDrawerTab;
+    label: string;
+    icon: React.ReactNode;
+    badge?: number;
+    badgeNode?: React.ReactNode;
+  }> = [
     { id: "overview", label: "概览", icon: <SlidersHorizontal size={13} /> },
     {
       id: "decisions",
@@ -2276,9 +2334,39 @@ export const App: React.FC = () => {
     { id: "web", label: "交接", icon: <Globe size={13} /> },
     { id: "memory", label: "记忆", icon: <BookOpen size={13} /> },
     { id: "ports", label: "端口", icon: <Radio size={13} /> },
+    ...(desktopBridge?.supportsNativeBrowser
+      ? [
+          {
+            id: "browser" as RightDrawerTab,
+            label: "浏览器",
+            icon: <AppWindow size={13} />,
+            badgeNode: <NativeBrowserErrorBadge />,
+          },
+        ]
+      : []),
     { id: "trace", label: "轨迹", icon: <Activity size={13} /> },
     { id: "scripts", label: "脚本", icon: <Play size={13} /> },
   ];
+
+  const nativeBrowserSuspended =
+    hasGlobalBrowserSuspend ||
+    gitMenuOpen ||
+    orchestrateOpen ||
+    splitMenuOpen ||
+    activeModal !== null ||
+    automationsOpen ||
+    promptAppsOpen ||
+    arenaOpen ||
+    pinnedAppsOpen ||
+    diagnosticsOpen ||
+    desktopSettingsOpen ||
+    shortcutsOpen ||
+    advisorState.open ||
+    handoffState.open ||
+    distillState.open ||
+    sendImState.open ||
+    Boolean(portPreview) ||
+    drawerJumperOpen;
 
   const gitDirtyCount =
     (activeGitStatus?.staged?.length ?? 0) +
@@ -2371,6 +2459,7 @@ export const App: React.FC = () => {
             onOpenPrompts={() => setPromptAppsOpen(true)}
             onOpenArena={() => setArenaOpen(true)}
             onOpenPinnedApps={() => setPinnedAppsOpen(true)}
+            onOpenAutomations={() => setAutomationsOpen(true)}
           />
 
           <button
@@ -3599,14 +3688,15 @@ export const App: React.FC = () => {
                       >
                         {tab.icon}
                         <span>{tab.label}</span>
-                        {tab.badge ? (
-                          <span
-                            className="tabular rounded-full px-1.5 text-[10px]"
-                            style={{ background: "var(--warn)", color: "var(--text-inverse)" }}
-                          >
-                            {tab.badge}
-                          </span>
-                        ) : null}
+                        {tab.badgeNode ??
+                          (tab.badge ? (
+                            <span
+                              className="tabular rounded-full px-1.5 text-[10px]"
+                              style={{ background: "var(--warn)", color: "var(--text-inverse)" }}
+                            >
+                              {tab.badge}
+                            </span>
+                          ) : null)}
                       </button>
                     );
                   })}
@@ -3621,7 +3711,7 @@ export const App: React.FC = () => {
                       background: drawerJumperOpen ? "var(--accent-soft)" : "transparent",
                       color: drawerJumperOpen ? "var(--accent)" : "var(--text-secondary)",
                     }}
-                    title="全部工作台面板 (10 项直达)"
+                    title={`全部工作台面板 (${drawerTabs.length} 项直达)`}
                     aria-label="展开所有工作台标签"
                     aria-expanded={drawerJumperOpen}
                   >
@@ -3668,14 +3758,15 @@ export const App: React.FC = () => {
                                   <span className="shrink-0">{tab.icon}</span>
                                   <span className="truncate">{tab.label}</span>
                                 </span>
-                                {tab.badge ? (
-                                  <span
-                                    className="tabular shrink-0 rounded-full px-1.5 text-[10px]"
-                                    style={{ background: "var(--warn)", color: "var(--text-inverse)" }}
-                                  >
-                                    {tab.badge}
-                                  </span>
-                                ) : null}
+                                {tab.badgeNode ??
+                                  (tab.badge ? (
+                                    <span
+                                      className="tabular shrink-0 rounded-full px-1.5 text-[10px]"
+                                      style={{ background: "var(--warn)", color: "var(--text-inverse)" }}
+                                    >
+                                      {tab.badge}
+                                    </span>
+                                  ) : null)}
                               </button>
                             );
                           })}
@@ -3718,6 +3809,15 @@ export const App: React.FC = () => {
                     />
                   ) : rightDrawerTab === "ports" ? (
                     <PortsPanel sessionId={activeSessionId} workspace={activeWorkspace} />
+                  ) : rightDrawerTab === "browser" && desktopBridge?.supportsNativeBrowser ? (
+                    <NativeBrowserPanel
+                      sessionId={activeSessionId}
+                      desktopBridge={desktopBridge}
+                      initialUrl={nativeBrowserReq?.url}
+                      initialUrlNonce={nativeBrowserReq?.nonce}
+                      onInitialUrlHandled={handleInitialUrlHandled}
+                      suspended={nativeBrowserSuspended}
+                    />
                   ) : rightDrawerTab === "scripts" ? (
                     <WorkspaceScriptsPanel
                       workspace={activeWorkspace}
@@ -3823,6 +3923,19 @@ export const App: React.FC = () => {
 
       {pinnedAppsOpen && (
         <PinnedAppsModal open={pinnedAppsOpen} onClose={() => setPinnedAppsOpen(false)} />
+      )}
+
+      {automationsOpen && (
+        <AutomationsModal
+          open={automationsOpen}
+          onClose={() => setAutomationsOpen(false)}
+          activeSessionId={activeSessionId}
+          sessions={sessionsData?.sessions ?? []}
+          onJumpToSession={(sid) => {
+            selectSession(sid);
+            setViewMode("chat");
+          }}
+        />
       )}
 
       {desktopBridge && (

@@ -1401,6 +1401,105 @@ pub struct WorkspaceGitActionResult {
     pub summary: String,
 }
 
+/// Parameters for `workspace/prStatus`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspacePrStatusParams {
+    pub workspace: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// One CI check item returned inside `PrDetails`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PrCheckInfo {
+    pub name: String,
+    pub state: String,
+    pub conclusion: Option<String>,
+    pub url: Option<String>,
+    pub workflow: Option<String>,
+}
+
+/// One PR review or issue comment returned inside `PrDetails`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PrReviewComment {
+    pub author: String,
+    pub body: String,
+    pub state: Option<String>,
+    pub created_at: Option<String>,
+}
+
+/// Pull request status and CI details returned by `workspace/prStatus`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PrDetails {
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    pub state: String,
+    pub is_draft: bool,
+    pub mergeable: Option<String>,
+    pub review_decision: Option<String>,
+    pub head_branch: String,
+    pub base_branch: String,
+    pub checks: Vec<PrCheckInfo>,
+    pub review_comments: Vec<PrReviewComment>,
+}
+
+/// Result for `workspace/prStatus`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspacePrStatusResult {
+    pub gh_available: bool,
+    pub pr: Option<PrDetails>,
+    pub error: Option<String>,
+}
+
+/// Action kind requested through `workspace/prAction`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspacePrActionKind {
+    Create,
+    FailedLogs,
+    Merge,
+}
+
+/// Parameters for `workspace/prAction`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspacePrActionParams {
+    pub workspace: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub action: WorkspacePrActionKind,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub base: Option<String>,
+    #[serde(default)]
+    pub draft: Option<bool>,
+    #[serde(default)]
+    pub merge_method: Option<String>,
+    #[serde(default)]
+    pub delete_branch: Option<bool>,
+    #[serde(default)]
+    pub remove_worktree: Option<bool>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `workspace/prAction`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspacePrActionResult {
+    pub ok: bool,
+    pub message: String,
+    pub url: Option<String>,
+    pub logs: Option<String>,
+    pub worktree_removed: bool,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DiffScope {

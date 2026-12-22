@@ -296,6 +296,14 @@ impl Editor {
         (cursor.0, cursor.1)
     }
 
+    /// Move the cursor to `(row, col)` in characters.
+    pub fn move_cursor_to(&mut self, row: usize, col: usize) {
+        self.area.move_cursor(CursorMove::Jump(
+            u16::try_from(row).unwrap_or(u16::MAX),
+            u16::try_from(col).unwrap_or(u16::MAX),
+        ));
+    }
+
     pub fn lines(&self) -> &[String] {
         self.area.lines()
     }

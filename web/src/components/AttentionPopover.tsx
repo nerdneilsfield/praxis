@@ -15,7 +15,7 @@ import {
 } from "lucide-react";
 import { rpc } from "../rpc/client";
 import type { SessionSummary } from "../rpc/types.generated";
-import { useAppStore, type PendingDecisionItem } from "../stores/app";
+import { useAppStore, useSuspendNativeBrowser, type PendingDecisionItem } from "../stores/app";
 import { workspaceDotColor } from "./TabBar";
 
 export interface AttentionPopoverProps {
@@ -109,6 +109,7 @@ export const AttentionPopover: React.FC<AttentionPopoverProps> = ({
 
   const queryClient = useQueryClient();
   const [open, setOpen] = useState(false);
+  useSuspendNativeBrowser(open);
   const [markingAllRead, setMarkingAllRead] = useState(false);
   const inFlightCountRef = useRef(0);
   const [dismissedSeqBySession, setDismissedSeqBySession] = useState<Record<string, number>>({});

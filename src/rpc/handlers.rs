@@ -26,23 +26,24 @@ use super::{
         MemorySearchParams, MemorySearchResult, MemorySetSettingsParams, MemorySettingsInfo,
         MemorySettingsParams, MemoryUpdateParams, ModelsListParams, NotifySendParams,
         NotifySendResult, Origin, PortsForwardParams, PortsIdParams, PortsListParams,
-        PortsListResult, PortsTunnelCloseParams, RpcErrorCode, RpcErrorData, ScheduleAddParams,
-        ScheduleInfo, ScheduleListParams, ScheduleListResult, ScheduleRemoveParams,
-        ScheduleRunsParams, ScheduleRunsResult, SessionArchiveParams, SessionArchiveResult,
-        SessionAskUserParams, SessionAskUserResult, SessionBlobParams, SessionBlobResult,
-        SessionBtwCancelParams, SessionBtwParams, SessionBtwResult, SessionCreateParams,
-        SessionCreateResult, SessionDiscardResult, SessionEnqueueParams, SessionEvent,
-        SessionExportParams, SessionExportResult, SessionForkParams, SessionForkResult,
-        SessionHandoffParams, SessionHandoffReadParams, SessionHistoryAroundParams,
-        SessionHistoryAroundResult, SessionHistoryPageParams, SessionHistoryPageResult,
-        SessionHistoryParams, SessionHistoryResult, SessionIdParams, SessionImportParams,
-        SessionImportPreviewParams, SessionImportPreviewResult, SessionImportResult,
-        SessionNameParams, SessionNameResult, SessionPeerControlParams, SessionPeerStatusResult,
-        SessionPeersResult, SessionPendingResult, SessionQuestionReplyParams, SessionReplyResult,
-        SessionResolveParams, SessionResolveResult, SessionRevertResult, SessionRunState,
-        SessionSummary, SessionUnwatchParams, SessionUploadStatusParams, SessionUploadStatusResult,
-        SessionUploadWriteParams, SessionUploadWriteResult, SessionWatchInfo, SessionWatchParams,
-        SessionWatchResult, SessionWatchesParams, SessionWatchesResult, SessionWebSearchesParams,
+        PortsListResult, PortsTunnelCloseParams, PrCheckInfo, PrDetails, PrReviewComment,
+        RpcErrorCode, RpcErrorData, ScheduleAddParams, ScheduleInfo, ScheduleListParams,
+        ScheduleListResult, ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult,
+        SessionArchiveParams, SessionArchiveResult, SessionAskUserParams, SessionAskUserResult,
+        SessionBlobParams, SessionBlobResult, SessionBtwCancelParams, SessionBtwParams,
+        SessionBtwResult, SessionCreateParams, SessionCreateResult, SessionDiscardResult,
+        SessionEnqueueParams, SessionEvent, SessionExportParams, SessionExportResult,
+        SessionForkParams, SessionForkResult, SessionHandoffParams, SessionHandoffReadParams,
+        SessionHistoryAroundParams, SessionHistoryAroundResult, SessionHistoryPageParams,
+        SessionHistoryPageResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
+        SessionImportParams, SessionImportPreviewParams, SessionImportPreviewResult,
+        SessionImportResult, SessionNameParams, SessionNameResult, SessionPeerControlParams,
+        SessionPeerStatusResult, SessionPeersResult, SessionPendingResult,
+        SessionQuestionReplyParams, SessionReplyResult, SessionResolveParams, SessionResolveResult,
+        SessionRevertResult, SessionRunState, SessionSummary, SessionUnwatchParams,
+        SessionUploadStatusParams, SessionUploadStatusResult, SessionUploadWriteParams,
+        SessionUploadWriteResult, SessionWatchInfo, SessionWatchParams, SessionWatchResult,
+        SessionWatchesParams, SessionWatchesResult, SessionWebSearchesParams,
         SessionWebSearchesResult, SessionWorktreeRemoveParams, SessionsListParams,
         SessionsListResult, SkillsReadParams, SkillsReadResult, TerminalCloseParams,
         TerminalCreateParams, TerminalInfo, TerminalListParams, TerminalListResult,
@@ -55,8 +56,9 @@ use super::{
         WorkspaceFileReadChunkResult, WorkspaceFileReadParams, WorkspaceFileReadResult,
         WorkspaceFileWriteParams, WorkspaceFileWriteResult, WorkspaceGitActionParams,
         WorkspaceGitActionResult, WorkspaceGitResult, WorkspaceGitStatusParams,
-        WorkspaceGitStatusResult, WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams,
-        WorkspaceTrustResult,
+        WorkspaceGitStatusResult, WorkspaceListParams, WorkspaceListResult, WorkspacePrActionKind,
+        WorkspacePrActionParams, WorkspacePrActionResult, WorkspacePrStatusParams,
+        WorkspacePrStatusResult, WorkspaceTrustParams, WorkspaceTrustResult,
     },
 };
 use crate::{
@@ -1951,6 +1953,15 @@ pub(super) fn workspace_git(
 const MAX_GIT_OUTPUT_BYTES: usize = 256 * 1024;
 const GIT_LOCAL_TIMEOUT: Duration = Duration::from_secs(10);
 const GIT_NETWORK_TIMEOUT: Duration = Duration::from_secs(30);
+const GH_TIMEOUT: Duration = Duration::from_secs(30);
+const GH_MAX_JSON_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+const GH_MAX_FAILED_LOG_READ_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy)]
+enum OutputCap {
+    Head(usize),
+    Tail(usize),
+}
 
 fn read_capped(mut reader: impl std::io::Read, cap: usize) -> Vec<u8> {
     let mut out = Vec::new();
@@ -1971,25 +1982,55 @@ fn read_capped(mut reader: impl std::io::Read, cap: usize) -> Vec<u8> {
     out
 }
 
-fn run_git_cmd(
-    workspace: &Path,
-    args: &[&str],
+fn read_tail_capped(mut reader: impl std::io::Read, cap: usize) -> Vec<u8> {
+    if cap == 0 {
+        let mut sink = std::io::sink();
+        let _ = std::io::copy(&mut reader, &mut sink);
+        return Vec::new();
+    }
+    let mut ring = std::collections::VecDeque::with_capacity(cap);
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let slice = if n >= cap {
+                    ring.clear();
+                    &buf[n - cap..n]
+                } else {
+                    let overflow = (ring.len() + n).saturating_sub(cap);
+                    ring.drain(..overflow);
+                    &buf[..n]
+                };
+                ring.extend(slice);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    Vec::from(ring)
+}
+
+fn read_output_capped(reader: impl std::io::Read, cap: OutputCap) -> Vec<u8> {
+    match cap {
+        OutputCap::Head(n) => read_capped(reader, n),
+        OutputCap::Tail(n) => read_tail_capped(reader, n),
+    }
+}
+
+fn run_cmd_bounded(
+    mut cmd: std::process::Command,
     timeout: Duration,
+    stdout_cap: OutputCap,
+    stderr_cap: OutputCap,
+    label: &str,
 ) -> std::io::Result<std::process::Output> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::time::Instant;
 
-    let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(workspace)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .args(args);
-    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
-        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
-    }
+        .stderr(Stdio::piped());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -2008,10 +2049,10 @@ fn run_git_cmd(
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let stdout_handle = std::thread::spawn(move || {
-        stdout_pipe.map_or_else(Vec::new, |r| read_capped(r, MAX_GIT_OUTPUT_BYTES))
+        stdout_pipe.map_or_else(Vec::new, |r| read_output_capped(r, stdout_cap))
     });
     let stderr_handle = std::thread::spawn(move || {
-        stderr_pipe.map_or_else(Vec::new, |r| read_capped(r, MAX_GIT_OUTPUT_BYTES))
+        stderr_pipe.map_or_else(Vec::new, |r| read_output_capped(r, stderr_cap))
     });
 
     let deadline = Instant::now() + timeout;
@@ -2036,7 +2077,7 @@ fn run_git_cmd(
             let _ = stderr_handle.join();
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                format!("git command timed out after {}s", timeout.as_secs()),
+                format!("{label} command timed out after {}s", timeout.as_secs()),
             ));
         }
         std::thread::sleep((deadline - now).min(poll));
@@ -2050,6 +2091,28 @@ fn run_git_cmd(
         stdout,
         stderr,
     })
+}
+
+fn run_git_cmd(
+    workspace: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> std::io::Result<std::process::Output> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(workspace)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(args);
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+    run_cmd_bounded(
+        cmd,
+        timeout,
+        OutputCap::Head(MAX_GIT_OUTPUT_BYTES),
+        OutputCap::Head(MAX_GIT_OUTPUT_BYTES),
+        "git",
+    )
 }
 
 fn run_git_readonly(workspace: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
@@ -2596,6 +2659,640 @@ fn execute_git_action(
         stderr,
         summary,
     })
+}
+
+const PR_VIEW_JSON_FIELDS: &str = "number,title,url,state,isDraft,mergeable,reviewDecision,headRefName,baseRefName,statusCheckRollup,reviews,comments";
+const PR_MAX_REVIEW_COMMENTS: usize = 20;
+const PR_MAX_COMMENT_CHARS: usize = 2000;
+const PR_MAX_FAILED_LOG_BYTES: usize = 12_000;
+
+fn validate_pr_branch(branch: &str) -> std::result::Result<&str, ErrorObjectOwned> {
+    let trimmed = branch.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            format!("invalid branch name: {branch}"),
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn is_git_worktree(root: &Path) -> bool {
+    root.join(".git").is_file()
+}
+
+fn non_empty_str(v: Option<&Value>) -> Option<String> {
+    v.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    match text.char_indices().nth(max_chars) {
+        Some((idx, _)) => text[..idx].to_owned(),
+        None => text.to_owned(),
+    }
+}
+
+fn tail_utf8_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut start = text.len() - max_bytes;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].to_owned()
+}
+
+fn parse_gh_pr_view_json(bytes: &[u8]) -> std::result::Result<PrDetails, String> {
+    let v: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let number = v
+        .get("number")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "missing pr number".to_owned())?;
+    let title = v
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let url = v
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let state = v
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let is_draft = v.get("isDraft").and_then(Value::as_bool).unwrap_or(false);
+    let mergeable = non_empty_str(v.get("mergeable"));
+    let review_decision = non_empty_str(v.get("reviewDecision"));
+    let head_branch = v
+        .get("headRefName")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let base_branch = v
+        .get("baseRefName")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+
+    let checks = v
+        .get("statusCheckRollup")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let is_status_context = item.get("__typename").and_then(Value::as_str)
+                == Some("StatusContext")
+                || (item.get("name").is_none() && item.get("context").is_some());
+            if is_status_context {
+                let name = non_empty_str(item.get("context"))?;
+                let state = non_empty_str(item.get("state")).unwrap_or_default();
+                let url = non_empty_str(item.get("targetUrl"));
+                Some(PrCheckInfo {
+                    name,
+                    state,
+                    conclusion: None,
+                    url,
+                    workflow: None,
+                })
+            } else {
+                let name = non_empty_str(item.get("name"))
+                    .or_else(|| non_empty_str(item.get("context")))?;
+                let state = non_empty_str(item.get("status"))
+                    .or_else(|| non_empty_str(item.get("state")))
+                    .unwrap_or_default();
+                let conclusion = non_empty_str(item.get("conclusion"));
+                let url = non_empty_str(item.get("detailsUrl"))
+                    .or_else(|| non_empty_str(item.get("targetUrl")));
+                let workflow = non_empty_str(item.get("workflowName"));
+                Some(PrCheckInfo {
+                    name,
+                    state,
+                    conclusion,
+                    url,
+                    workflow,
+                })
+            }
+        })
+        .collect();
+
+    let mut review_comments = Vec::new();
+    for item in v
+        .get("reviews")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let body_raw = item.get("body").and_then(Value::as_str).unwrap_or_default();
+        let state = non_empty_str(item.get("state"));
+        let keep = !body_raw.trim().is_empty()
+            || matches!(state.as_deref(), Some("CHANGES_REQUESTED" | "COMMENTED"));
+        if !keep {
+            continue;
+        }
+        let author = item
+            .pointer("/author/login")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown")
+            .to_owned();
+        let created_at =
+            non_empty_str(item.get("submittedAt")).or_else(|| non_empty_str(item.get("createdAt")));
+        review_comments.push(PrReviewComment {
+            author,
+            body: truncate_chars(body_raw, PR_MAX_COMMENT_CHARS),
+            state,
+            created_at,
+        });
+    }
+    for item in v
+        .get("comments")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let body_raw = item.get("body").and_then(Value::as_str).unwrap_or_default();
+        let author = item
+            .pointer("/author/login")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown")
+            .to_owned();
+        let created_at = non_empty_str(item.get("createdAt"));
+        review_comments.push(PrReviewComment {
+            author,
+            body: truncate_chars(body_raw, PR_MAX_COMMENT_CHARS),
+            state: None,
+            created_at,
+        });
+    }
+    review_comments.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    if review_comments.len() > PR_MAX_REVIEW_COMMENTS {
+        let drop_n = review_comments.len() - PR_MAX_REVIEW_COMMENTS;
+        review_comments.drain(..drop_n);
+    }
+
+    Ok(PrDetails {
+        number,
+        title,
+        url,
+        state,
+        is_draft,
+        mergeable,
+        review_decision,
+        head_branch,
+        base_branch,
+        checks,
+        review_comments,
+    })
+}
+
+fn run_gh_cmd_capped(
+    ws: &Path,
+    args: &[&str],
+    stdout_cap: OutputCap,
+) -> std::io::Result<std::process::Output> {
+    let mut cmd = std::process::Command::new("gh");
+    cmd.current_dir(ws)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(args);
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+    run_cmd_bounded(
+        cmd,
+        GH_TIMEOUT,
+        stdout_cap,
+        OutputCap::Head(MAX_GIT_OUTPUT_BYTES),
+        "gh",
+    )
+}
+
+fn run_gh_cmd(ws: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
+    run_gh_cmd_capped(ws, args, OutputCap::Head(GH_MAX_JSON_OUTPUT_BYTES))
+}
+
+fn gh_output_error(out: &std::process::Output, label: &str) -> String {
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    if !stderr.is_empty() {
+        return stderr;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if !stdout.is_empty() {
+        return stdout;
+    }
+    format!("{label} exited with status {}", out.status)
+}
+
+pub(super) fn workspace_pr_status(
+    svc: &Service,
+    params: WorkspacePrStatusParams,
+) -> std::result::Result<WorkspacePrStatusResult, ErrorObjectOwned> {
+    let ws = expand_path(&params.workspace);
+    check_origin(svc, params.origin.as_ref(), Permission::Read, Some(&ws))?;
+    if !ws.is_dir() {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            format!("workspace directory does not exist: {}", ws.display()),
+        ));
+    }
+    let branch = params
+        .branch
+        .as_deref()
+        .map(validate_pr_branch)
+        .transpose()?;
+
+    let mut args = vec!["pr", "view"];
+    if let Some(b) = branch {
+        args.push(b);
+    }
+    args.extend(["--json", PR_VIEW_JSON_FIELDS]);
+
+    let out = match run_gh_cmd(&ws, &args) {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(WorkspacePrStatusResult {
+                gh_available: false,
+                pr: None,
+                error: Some("未检测到 gh CLI".to_owned()),
+            });
+        }
+        Err(err) => {
+            return Ok(WorkspacePrStatusResult {
+                gh_available: true,
+                pr: None,
+                error: Some(err.to_string()),
+            });
+        }
+    };
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        if stderr
+            .to_ascii_lowercase()
+            .contains("no pull requests found")
+        {
+            return Ok(WorkspacePrStatusResult {
+                gh_available: true,
+                pr: None,
+                error: None,
+            });
+        }
+        return Ok(WorkspacePrStatusResult {
+            gh_available: true,
+            pr: None,
+            error: Some(gh_output_error(&out, "gh pr view")),
+        });
+    }
+
+    match parse_gh_pr_view_json(&out.stdout) {
+        Ok(pr) => Ok(WorkspacePrStatusResult {
+            gh_available: true,
+            pr: Some(pr),
+            error: None,
+        }),
+        Err(err) => Ok(WorkspacePrStatusResult {
+            gh_available: true,
+            pr: None,
+            error: Some(format!("解析 gh pr view 输出失败: {err}")),
+        }),
+    }
+}
+
+pub(super) fn workspace_pr_action(
+    svc: &Service,
+    params: WorkspacePrActionParams,
+) -> std::result::Result<WorkspacePrActionResult, ErrorObjectOwned> {
+    let ws = expand_path(&params.workspace);
+    let needed = match params.action {
+        WorkspacePrActionKind::FailedLogs => Permission::Read,
+        WorkspacePrActionKind::Create | WorkspacePrActionKind::Merge => Permission::Control,
+    };
+    check_origin(svc, params.origin.as_ref(), needed, Some(&ws))?;
+    let root = ws
+        .canonicalize()
+        .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?;
+
+    let run_gh_capped = |args: &[&str],
+                         label: &str,
+                         stdout_cap: OutputCap|
+     -> std::result::Result<std::process::Output, ErrorObjectOwned> {
+        let out = run_gh_cmd_capped(&root, args, stdout_cap).map_err(|e| {
+            let msg = if e.kind() == std::io::ErrorKind::NotFound {
+                "未检测到 gh CLI".to_owned()
+            } else {
+                format!("failed to run {label}: {e}")
+            };
+            rpc_error(RpcErrorCode::Failed, msg)
+        })?;
+        if !out.status.success() {
+            return Err(rpc_error(
+                RpcErrorCode::Failed,
+                gh_output_error(&out, label),
+            ));
+        }
+        Ok(out)
+    };
+    let run_gh = |args: &[&str], label: &str| {
+        run_gh_capped(args, label, OutputCap::Head(GH_MAX_JSON_OUTPUT_BYTES))
+    };
+
+    match params.action {
+        WorkspacePrActionKind::Create => {
+            let base = params
+                .base
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(validate_pr_branch)
+                .transpose()?;
+            let branch = run_git_readonly(&root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                .filter(|b| !b.is_empty())
+                .ok_or_else(|| {
+                    rpc_error(RpcErrorCode::Invalid, "detached HEAD cannot set upstream")
+                })?;
+            let remote = resolve_push_remote(&root, &branch);
+            let push_out =
+                run_git_cmd(&root, &["push", "-u", &remote, "HEAD"], GIT_NETWORK_TIMEOUT)
+                    .map_err(|e| rpc_error(RpcErrorCode::Failed, format!("git push 失败: {e}")))?;
+            if !push_out.status.success() {
+                return Err(rpc_error(
+                    RpcErrorCode::Failed,
+                    gh_output_error(&push_out, "git push"),
+                ));
+            }
+
+            let title = params
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let body = params
+                .body
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut args = vec!["pr", "create"];
+            if let Some(t) = title {
+                args.extend(["--title", t]);
+            }
+            if let Some(b) = body {
+                args.extend(["--body", b]);
+            }
+            if let Some(base) = base {
+                args.extend(["--base", base]);
+            }
+            if title.is_none() || body.is_none() {
+                args.push("--fill");
+            }
+            if params.draft == Some(true) {
+                args.push("--draft");
+            }
+
+            let out = run_gh(&args, "gh pr create")?;
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let url = stdout
+                .lines()
+                .rev()
+                .map(str::trim)
+                .find(|l| l.starts_with("https://") || l.starts_with("http://"))
+                .map(str::to_owned);
+            Ok(WorkspacePrActionResult {
+                ok: true,
+                message: "PR 已创建".to_owned(),
+                url,
+                logs: None,
+                worktree_removed: false,
+            })
+        }
+        WorkspacePrActionKind::FailedLogs => {
+            let pr_out = run_gh(&["pr", "view", "--json", "headRefName"], "gh pr view")?;
+            let pr_json: Value = serde_json::from_slice(&pr_out.stdout).map_err(|e| {
+                rpc_error(RpcErrorCode::Failed, format!("解析 gh pr view 失败: {e}"))
+            })?;
+            let head = pr_json
+                .get("headRefName")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| rpc_error(RpcErrorCode::Failed, "未能获取 PR headRefName"))?;
+            validate_pr_branch(head)?;
+
+            let run_list_out = run_gh(
+                &[
+                    "run",
+                    "list",
+                    "--branch",
+                    head,
+                    "--status",
+                    "failure",
+                    "--limit",
+                    "1",
+                    "--json",
+                    "databaseId,name,url",
+                ],
+                "gh run list",
+            )?;
+            let runs: Vec<Value> = serde_json::from_slice(&run_list_out.stdout).map_err(|e| {
+                rpc_error(RpcErrorCode::Failed, format!("解析 gh run list 失败: {e}"))
+            })?;
+            let Some(run) = runs.first() else {
+                return Ok(WorkspacePrActionResult {
+                    ok: false,
+                    message: format!("分支 {head} 没有失败的 CI 运行"),
+                    url: None,
+                    logs: None,
+                    worktree_removed: false,
+                });
+            };
+            let run_id = run
+                .get("databaseId")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| rpc_error(RpcErrorCode::Failed, "CI 运行缺少 databaseId"))?;
+            let run_url = non_empty_str(run.get("url"));
+            let run_name = non_empty_str(run.get("name"));
+
+            let run_id_str = run_id.to_string();
+            let log_out = run_gh_capped(
+                &["run", "view", &run_id_str, "--log-failed"],
+                "gh run view",
+                OutputCap::Tail(GH_MAX_FAILED_LOG_READ_BYTES),
+            )?;
+            let raw_logs = String::from_utf8_lossy(&log_out.stdout);
+            let logs = tail_utf8_bytes(&raw_logs, PR_MAX_FAILED_LOG_BYTES);
+            let message = match run_name {
+                Some(name) => format!("已获取失败日志: {name} (#{run_id})"),
+                None => format!("已获取失败日志 (#{run_id})"),
+            };
+            Ok(WorkspacePrActionResult {
+                ok: true,
+                message,
+                url: run_url,
+                logs: Some(logs),
+                worktree_removed: false,
+            })
+        }
+        WorkspacePrActionKind::Merge => {
+            let method_flag = match params.merge_method.as_deref().unwrap_or("squash") {
+                "squash" => "--squash",
+                "merge" => "--merge",
+                "rebase" => "--rebase",
+                other => {
+                    return Err(rpc_error(
+                        RpcErrorCode::Invalid,
+                        format!("invalid merge_method: {other}"),
+                    ));
+                }
+            };
+            let sid = params
+                .session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut worktree_ws: Option<PathBuf> = None;
+            let mut parent_dir: Option<PathBuf> = None;
+            if params.remove_worktree == Some(true)
+                && let Some(sid) = sid
+            {
+                let sid_ws =
+                    authorize_session(svc, params.origin.as_ref(), Permission::Control, sid, None)?;
+                let record = history::worktree_record(&svc.state, sid)
+                    .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+                let project = history::project(&svc.state, sid)
+                    .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+                let parent_ws = match record.as_ref().and_then(|r| r.parent.as_deref()) {
+                    Some(parent) => history::workspace(&svc.state, parent)
+                        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?,
+                    None => None,
+                };
+                let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                let matches_root = canon(&sid_ws) == root
+                    || record
+                        .as_ref()
+                        .is_some_and(|r| canon(Path::new(&r.workspace)) == root)
+                    || parent_ws
+                        .as_deref()
+                        .is_some_and(|p| canon(Path::new(p)) == root)
+                    || project
+                        .as_deref()
+                        .is_some_and(|p| canon(Path::new(p)) == root);
+                if !matches_root {
+                    return Err(rpc_error(
+                        RpcErrorCode::Invalid,
+                        "session_id 不属于当前工作区",
+                    ));
+                }
+                worktree_ws = record
+                    .as_ref()
+                    .filter(|r| r.branch.is_some())
+                    .map(|r| PathBuf::from(&r.workspace));
+                parent_dir = parent_ws
+                    .as_deref()
+                    .or(project.as_deref())
+                    .map(PathBuf::from);
+            }
+
+            let in_worktree =
+                is_git_worktree(&root) || (params.remove_worktree == Some(true) && sid.is_some());
+            let remote_branch = if in_worktree && params.delete_branch != Some(false) {
+                let branch_root = worktree_ws.as_deref().unwrap_or(&root);
+                run_git_readonly(branch_root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                    .filter(|b| !b.is_empty())
+                    .map(|branch| {
+                        let remote = resolve_push_remote(branch_root, &branch);
+                        (remote, branch)
+                    })
+            } else {
+                None
+            };
+
+            let mut args = vec!["pr", "merge", method_flag];
+            if !in_worktree && params.delete_branch != Some(false) {
+                args.push("--delete-branch");
+            }
+            run_gh(&args, "gh pr merge")?;
+
+            let mut worktree_removed = false;
+            let mut message = "PR 已合并".to_owned();
+            if params.remove_worktree == Some(true)
+                && let Some(sid) = sid
+            {
+                match history::worktree_record(&svc.state, sid) {
+                    Ok(Some(record)) if record.branch.is_some() => {
+                        let dest = PathBuf::from(&record.workspace);
+                        match crate::worktree::dirty(&dest) {
+                            Ok(true) => {
+                                message = "PR 已合并，但 Worktree 存在未提交改动未清理".to_owned();
+                            }
+                            Ok(false) => match daemon::worktree_remove_op(svc, sid, true) {
+                                Ok(()) => {
+                                    worktree_removed = true;
+                                    message = "PR 已合并，Worktree 已清理".to_owned();
+                                }
+                                Err(err) => {
+                                    message =
+                                        format!("PR 已合并，但 Worktree 清理失败: {}", err.message);
+                                }
+                            },
+                            Err(err) => {
+                                message = format!("PR 已合并，但 Worktree 清理失败: {err}");
+                            }
+                        }
+                    }
+                    Ok(_) => match daemon::worktree_remove_op(svc, sid, true) {
+                        Ok(()) => {
+                            worktree_removed = true;
+                            message = "PR 已合并，Worktree 已清理".to_owned();
+                        }
+                        Err(err) => {
+                            message = format!("PR 已合并，但 Worktree 清理失败: {}", err.message);
+                        }
+                    },
+                    Err(err) => {
+                        message = format!("PR 已合并，但 Worktree 清理失败: {err}");
+                    }
+                }
+            }
+
+            if let Some((remote, branch)) = remote_branch {
+                let delete_dir = parent_dir
+                    .as_deref()
+                    .filter(|p| worktree_removed && p.exists())
+                    .or_else(|| root.exists().then_some(root.as_path()));
+                if let Some(dir) = delete_dir {
+                    let _ = run_git_cmd(
+                        dir,
+                        &["push", &remote, "--delete", &branch],
+                        GIT_NETWORK_TIMEOUT,
+                    );
+                }
+            }
+
+            Ok(WorkspacePrActionResult {
+                ok: true,
+                message,
+                url: None,
+                logs: None,
+                worktree_removed,
+            })
+        }
+    }
 }
 
 fn git_summary(workspace: &std::path::Path) -> WorkspaceGitResult {
@@ -7451,5 +8148,156 @@ mod tests {
 
         let feishu_url = "https://open.feishu.cn/open-apis/bot/v2/hook/abc";
         assert_eq!(super::redact_telegram_bot_token(feishu_url), feishu_url);
+    }
+
+    #[test]
+    fn parse_gh_pr_view_json_handles_checks_reviews_and_limits() {
+        let long_body = "x".repeat(2050);
+        let mut reviews = Vec::new();
+        // Empty APPROVED review should be ignored.
+        reviews.push(serde_json::json!({
+            "author": { "login": "alice" },
+            "body": "",
+            "state": "APPROVED",
+            "submittedAt": "2026-01-01T00:00:00Z"
+        }));
+        // Empty CHANGES_REQUESTED review should be kept.
+        reviews.push(serde_json::json!({
+            "author": { "login": "bob" },
+            "body": "",
+            "state": "CHANGES_REQUESTED",
+            "submittedAt": "2026-01-01T01:00:00Z"
+        }));
+        // 22 issue comments so total = 23 -> truncated to most recent 20.
+        let mut comments = Vec::new();
+        for i in 0..22 {
+            comments.push(serde_json::json!({
+                "author": { "login": format!("user{i}") },
+                "body": if i == 21 { long_body.clone() } else { format!("c{i}") },
+                "createdAt": format!("2026-01-02T{:02}:00:00Z", i)
+            }));
+        }
+
+        let payload = serde_json::json!({
+            "number": 42,
+            "title": "feat: add pr rpc",
+            "url": "https://github.com/org/repo/pull/42",
+            "state": "OPEN",
+            "isDraft": false,
+            "mergeable": "MERGEABLE",
+            "reviewDecision": "CHANGES_REQUESTED",
+            "headRefName": "feat/pr-rpc",
+            "baseRefName": "main",
+            "statusCheckRollup": [
+                {
+                    "__typename": "CheckRun",
+                    "name": "cargo test",
+                    "status": "COMPLETED",
+                    "conclusion": "SUCCESS",
+                    "detailsUrl": "https://github.com/org/repo/actions/runs/1",
+                    "workflowName": "CI"
+                },
+                {
+                    "__typename": "StatusContext",
+                    "context": "lint/clippy",
+                    "state": "FAILURE",
+                    "targetUrl": "https://ci.example.com/2"
+                }
+            ],
+            "reviews": reviews,
+            "comments": comments
+        });
+
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let pr = super::parse_gh_pr_view_json(&bytes).unwrap();
+        assert_eq!(pr.number, 42);
+        assert_eq!(pr.head_branch, "feat/pr-rpc");
+        assert_eq!(pr.base_branch, "main");
+        assert_eq!(pr.checks.len(), 2);
+        assert_eq!(pr.checks[0].name, "cargo test");
+        assert_eq!(pr.checks[0].state, "COMPLETED");
+        assert_eq!(pr.checks[0].conclusion.as_deref(), Some("SUCCESS"));
+        assert_eq!(pr.checks[0].workflow.as_deref(), Some("CI"));
+        assert_eq!(pr.checks[1].name, "lint/clippy");
+        assert_eq!(pr.checks[1].state, "FAILURE");
+        assert_eq!(pr.checks[1].conclusion, None);
+        assert_eq!(
+            pr.checks[1].url.as_deref(),
+            Some("https://ci.example.com/2")
+        );
+
+        assert_eq!(pr.review_comments.len(), 20);
+        // Oldest kept comment should be c2 (after dropping bob + c0 + c1).
+        assert_eq!(pr.review_comments[0].body, "c2");
+        assert_eq!(
+            pr.review_comments.last().unwrap().body.chars().count(),
+            2000
+        );
+
+        assert!(super::validate_pr_branch("feat/ok").is_ok());
+        assert!(super::validate_pr_branch("-bad").is_err());
+        assert!(super::validate_pr_branch("bad\nbranch").is_err());
+
+        let tail = super::tail_utf8_bytes("你好世界abcdef", 8);
+        assert_eq!(tail, "abcdef");
+        let tail_exact = super::tail_utf8_bytes("你好世界abcdef", 9);
+        assert_eq!(tail_exact, "界abcdef");
+
+        let large_log = "prefix-line\n".repeat(10_000) + "FINAL_TAIL_MARKER\n";
+        let tail_bytes = super::read_tail_capped(std::io::Cursor::new(large_log.as_bytes()), 64);
+        let tail_str = String::from_utf8_lossy(&tail_bytes);
+        let final_tail = super::tail_utf8_bytes(&tail_str, 32);
+        assert!(final_tail.ends_with("FINAL_TAIL_MARKER\n"));
+        assert!(final_tail.len() <= 32);
+
+        let mut sleep_cmd = std::process::Command::new("sh");
+        sleep_cmd.args(["-c", "sleep 5"]);
+        let timed_out = super::run_cmd_bounded(
+            sleep_cmd,
+            std::time::Duration::from_millis(50),
+            super::OutputCap::Head(1024),
+            super::OutputCap::Head(1024),
+            "gh",
+        )
+        .unwrap_err();
+        assert_eq!(timed_out.kind(), std::io::ErrorKind::TimedOut);
+
+        let ok_action: super::WorkspacePrActionParams = serde_json::from_value(serde_json::json!({
+            "workspace": "/tmp/ws",
+            "action": "failed_logs"
+        }))
+        .unwrap();
+        assert_eq!(ok_action.action, super::WorkspacePrActionKind::FailedLogs);
+        assert_eq!(ok_action.base, None);
+        let create_with_base: super::WorkspacePrActionParams =
+            serde_json::from_value(serde_json::json!({
+                "workspace": "/tmp/ws",
+                "action": "create",
+                "base": "release/v1"
+            }))
+            .unwrap();
+        assert_eq!(create_with_base.base.as_deref(), Some("release/v1"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let normal_repo = tmp.path().join("repo");
+        std::fs::create_dir_all(normal_repo.join(".git")).unwrap();
+        assert!(!super::is_git_worktree(&normal_repo));
+        let linked_wt = tmp.path().join("wt");
+        std::fs::create_dir_all(&linked_wt).unwrap();
+        std::fs::write(
+            linked_wt.join(".git"),
+            "gitdir: /tmp/repo/.git/worktrees/wt\n",
+        )
+        .unwrap();
+        assert!(super::is_git_worktree(&linked_wt));
+
+        assert!(
+            serde_json::from_value::<super::WorkspacePrActionParams>(serde_json::json!({
+                "workspace": "/tmp/ws",
+                "action": "merge",
+                "extra": true
+            }))
+            .is_err()
+        );
     }
 }

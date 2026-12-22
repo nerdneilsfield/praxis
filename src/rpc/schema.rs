@@ -397,6 +397,22 @@ pub fn document() -> Value {
     add("workspace/gitAction", p, r);
 
     let p = generator
+        .subschema_for::<types::WorkspacePrStatusParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::WorkspacePrStatusResult>()
+        .to_value();
+    add("workspace/prStatus", p, r);
+
+    let p = generator
+        .subschema_for::<types::WorkspacePrActionParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::WorkspacePrActionResult>()
+        .to_value();
+    add("workspace/prAction", p, r);
+
+    let p = generator
         .subschema_for::<types::WorkspaceCompleteParams>()
         .to_value();
     let r = generator

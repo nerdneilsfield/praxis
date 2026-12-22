@@ -18,6 +18,8 @@ if (window.location.protocol === "file:") {
       ipcRenderer.invoke("hub:quickConnectLocal", workspace, opts),
     focusProfileWindow: (id: string) =>
       ipcRenderer.invoke("hub:focusProfileWindow", id),
+    hibernateProfileWindow: (id: string) =>
+      ipcRenderer.invoke("hub:hibernateProfileWindow", id),
     refreshSshHosts: () => ipcRenderer.invoke("hub:refreshSshHosts"),
     pickDirectory: () => ipcRenderer.invoke("hub:pickDirectory"),
     pickBinary: () => ipcRenderer.invoke("hub:pickBinary"),

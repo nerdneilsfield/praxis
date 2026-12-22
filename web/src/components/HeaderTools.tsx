@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronsLeftRight,
+  Clock,
   Columns2,
   FileCode2,
   FileDiff,
@@ -28,6 +29,7 @@ import {
   DETAIL_PRESET_META,
   JAPANESE_PALETTES,
   useAppStore,
+  useSuspendNativeBrowser,
   type DensityMode,
   type FontScale,
   type ViewMode,
@@ -139,6 +141,7 @@ export interface HeaderToolsMenuProps {
   onOpenPrompts: () => void;
   onOpenArena: () => void;
   onOpenPinnedApps: () => void;
+  onOpenAutomations: () => void;
 }
 
 export const HeaderToolsMenu: React.FC<HeaderToolsMenuProps> = ({
@@ -146,8 +149,10 @@ export const HeaderToolsMenu: React.FC<HeaderToolsMenuProps> = ({
   onOpenPrompts,
   onOpenArena,
   onOpenPinnedApps,
+  onOpenAutomations,
 }) => {
   const [open, setOpen] = useState(false);
+  useSuspendNativeBrowser(open);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
 
@@ -165,7 +170,7 @@ export const HeaderToolsMenu: React.FC<HeaderToolsMenuProps> = ({
           background: open ? "var(--accent-soft)" : "transparent",
           color: open ? "var(--accent)" : "var(--text-secondary)",
         }}
-        title="工作流工具：Prompt Apps / Arena / 微应用"
+        title="工作流工具：Prompt Apps / Arena / 微应用 / 定时与自动化"
         aria-label="工具菜单"
         aria-expanded={open}
       >
@@ -249,6 +254,20 @@ export const HeaderToolsMenu: React.FC<HeaderToolsMenuProps> = ({
                 </span>
               )}
             </button>
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                onOpenAutomations();
+              }}
+              className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
+              style={{ color: "var(--text-primary)" }}
+            >
+              <span className="flex items-center gap-2 font-medium">
+                <Clock size={13} style={{ color: "var(--signal)" }} />
+                <span>定时与自动化 (Automations)</span>
+              </span>
+            </button>
           </div>,
           document.body,
         )}
@@ -275,6 +294,7 @@ export const DesktopStageNav: React.FC<DesktopStageNavProps> = ({
   const setStageNavExpanded = useAppStore((s) => s.setStageNavExpanded);
 
   const [open, setOpen] = useState(false);
+  useSuspendNativeBrowser(open && !stageNavExpanded);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
 
@@ -528,6 +548,7 @@ export const HeaderOverflowMenu: React.FC<HeaderOverflowMenuProps> = ({
   const setChatWide = useAppStore((s) => s.setChatWide);
 
   const [open, setOpen] = useState(false);
+  useSuspendNativeBrowser(open);
   const [confirmLogout, setConfirmLogout] = useState(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);

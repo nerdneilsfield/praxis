@@ -38,6 +38,7 @@ export interface DesktopSettings {
   preferredTerminal: string;
   preventSleepWhenBusy: boolean;
   openAtLogin: boolean;
+  idleHibernateMinutes: number;
 }
 
 export interface DesktopSettingsPayload {
@@ -72,6 +73,34 @@ export interface DesktopProfileSummary {
   url?: string;
   workspace?: string;
   active: boolean;
+  hibernated?: boolean;
+  memoryMb?: number;
+  busyCount?: number;
+}
+
+export interface DesktopRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface DesktopBrowserState {
+  visible: boolean;
+  url: string;
+  title: string;
+  loading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  errorCount: number;
+}
+
+export interface DesktopBrowserConsoleEntry {
+  level: "error" | "warn" | "info";
+  message: string;
+  source?: string;
+  line?: number;
+  timestamp: number;
 }
 
 export interface DesktopClipboardData {
@@ -86,7 +115,8 @@ export type DesktopShortcutAction =
   | { type: "switch-tab"; index: number }
   | { type: "focus-session"; sessionId: string }
   | { type: "open-workspace"; workspace: string }
-  | { type: "gateway-status"; status: DesktopGatewayStatus };
+  | { type: "gateway-status"; status: DesktopGatewayStatus }
+  | { type: "browser-state"; state: DesktopBrowserState };
 
 export interface PraxisDesktopBridge {
   readonly isDesktop: true;
@@ -96,6 +126,7 @@ export interface PraxisDesktopBridge {
   readonly profileKind: DesktopProfileKind;
   readonly sshHost?: string;
   readonly supportsRemoteEditor: boolean;
+  readonly supportsNativeBrowser: boolean;
   readonly titleBarInset: boolean;
   readonly titleBarOverlay: boolean;
   openHub(): Promise<void>;
@@ -117,6 +148,30 @@ export interface PraxisDesktopBridge {
   openProfileWindow(
     profileId: string,
   ): Promise<{ ok: boolean; error?: string }>;
+  hibernateProfileWindow(
+    profileId: string,
+  ): Promise<{ ok: boolean; error?: string }>;
+  browserOpen(
+    url: string,
+    bounds: DesktopRect,
+  ): Promise<{ ok: boolean; state?: DesktopBrowserState; error?: string }>;
+  browserSetBounds(bounds: DesktopRect): Promise<void>;
+  browserHide(): Promise<void>;
+  browserNavigate(
+    url: string,
+  ): Promise<{ ok: boolean; error?: string }>;
+  browserBack(): Promise<void>;
+  browserForward(): Promise<void>;
+  browserReload(): Promise<void>;
+  browserCaptureScreenshot(): Promise<{
+    ok: boolean;
+    dataUrl?: string;
+    width?: number;
+    height?: number;
+    error?: string;
+  }>;
+  browserGetConsoleErrors(): Promise<DesktopBrowserConsoleEntry[]>;
+  browserClearConsoleErrors(): Promise<void>;
   getGatewayDiagnostics(): Promise<DesktopGatewayDiagnostics>;
   restartGateway(): Promise<{ ok: boolean; error?: string }>;
   getSettings(): Promise<DesktopSettingsPayload>;
@@ -178,6 +233,8 @@ export interface HubState {
   platform: string;
   profiles: ConnectionProfile[];
   activeProfileIds: string[];
+  hibernatedProfileIds?: string[];
+  profileMemoryMb?: Record<string, number>;
   sshHosts: SshHostEntry[];
   safeStorageAvailable: boolean;
   safeStorageWarning?: string;
@@ -202,6 +259,7 @@ export interface PraxisHubBridge {
     opts?: HubConnectOptions,
   ): Promise<HubConnectResult>;
   focusProfileWindow(id: string): Promise<boolean>;
+  hibernateProfileWindow(id: string): Promise<{ ok: boolean; error?: string }>;
   refreshSshHosts(): Promise<SshHostEntry[]>;
   pickDirectory(): Promise<string | null>;
   pickBinary(): Promise<string | null>;

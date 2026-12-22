@@ -24,6 +24,7 @@ import {
   sessionTabKey,
   terminalTabKey,
   useAppStore,
+  useSuspendNativeBrowser,
   type PendingDecisionItem,
   type StandaloneTerminalTab,
   type TabKey,
@@ -300,6 +301,7 @@ export const TabBar: React.FC<TabBarProps> = ({
   const [managerOpen, setManagerOpen] = useState(false);
   const [managerQuery, setManagerQuery] = useState("");
   const [managerRect, setManagerRect] = useState<DOMRect | null>(null);
+  useSuspendNativeBrowser(Boolean(contextMenu || renameState || managerOpen));
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const activeTabRef = useRef<HTMLDivElement | null>(null);

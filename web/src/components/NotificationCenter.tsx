@@ -14,7 +14,7 @@ import {
   XCircle,
   CheckCircle2,
 } from "lucide-react";
-import { useAppStore, type AppNotificationItem } from "../stores/app";
+import { useAppStore, useSuspendNativeBrowser, type AppNotificationItem } from "../stores/app";
 import { playSound } from "../utils/sound";
 
 function formatRelativeTime(createdAt: number): string {
@@ -64,6 +64,7 @@ export const NotificationCenter: React.FC = () => {
   const pushToast = useAppStore((s) => s.pushToast);
 
   const [open, setOpen] = useState(false);
+  useSuspendNativeBrowser(open);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const [pos, setPos] = useState<React.CSSProperties | null>(null);

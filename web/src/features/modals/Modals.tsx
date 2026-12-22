@@ -13,6 +13,7 @@ import {
   Bot,
   CheckCircle2,
   ChevronsLeftRight,
+  Clock,
   Columns2,
   Command,
   Copy,
@@ -895,6 +896,9 @@ export const Modals: React.FC<{
                     ["web", "交接 Handoff / 网络抓取与引用"],
                     ["memory", "打开记忆面板 (Memory)"],
                     ["ports", "打开端口转发 (Ports)"],
+                    ...(typeof window !== "undefined" && window.praxisDesktop?.supportsNativeBrowser
+                      ? ([["browser", "内置浏览器 (Native Browser)"]] as const)
+                      : []),
                     ["trace", "打开执行轨迹 (Trace)"],
                     ["scripts", "项目脚本与角色包 (Scripts)"],
                   ] as const
@@ -1049,6 +1053,21 @@ export const Modals: React.FC<{
                   </span>
                   <span className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
                     apps
+                  </span>
+                </Cmdk.Item>
+                <Cmdk.Item
+                  value="automations schedule cron 定时 自动化 周期任务"
+                  onSelect={() => {
+                    close();
+                    window.dispatchEvent(new CustomEvent("praxis:open-automations"));
+                  }}
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Clock size={12} style={{ color: "var(--signal)" }} />
+                    <span className="font-medium">打开定时与自动化中心 (Automations / 周期任务)</span>
+                  </span>
+                  <span className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    automations
                   </span>
                 </Cmdk.Item>
                 <Cmdk.Item

@@ -441,6 +441,27 @@ body {
   background: var(--ok);
 }
 
+.memory-tag {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.hibernated-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-weight: 550;
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
 .settings-card {
   padding: 12px 18px;
 }

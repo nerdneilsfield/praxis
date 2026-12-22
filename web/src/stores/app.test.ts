@@ -470,4 +470,90 @@ describe("app store session synchronization invariants", () => {
     expect(useAppStore.getState().activeModal).toBeNull();
     expect(useAppStore.getState().newAcpWorkspace).toBeNull();
   });
+
+  test("nativeBrowserSuspendCount, nativeBrowserState, and pendingComposerAttaches queue behave atomically", () => {
+    const store = useAppStore.getState();
+
+    // Suspend / resume pairing and clamp at 0
+    expect(useAppStore.getState().nativeBrowserSuspendCount).toBe(0);
+    store.resumeNativeBrowser();
+    expect(useAppStore.getState().nativeBrowserSuspendCount).toBe(0);
+    store.suspendNativeBrowser();
+    store.suspendNativeBrowser();
+    expect(useAppStore.getState().nativeBrowserSuspendCount).toBe(2);
+    store.resumeNativeBrowser();
+    expect(useAppStore.getState().nativeBrowserSuspendCount).toBe(1);
+    store.resumeNativeBrowser();
+    expect(useAppStore.getState().nativeBrowserSuspendCount).toBe(0);
+
+    // nativeBrowserState updates in store
+    store.setNativeBrowserState({
+      visible: true,
+      url: "http://127.0.0.1:3000",
+      title: "App",
+      loading: false,
+      canGoBack: false,
+      canGoForward: false,
+      errorCount: 2,
+    });
+    expect(useAppStore.getState().nativeBrowserState?.errorCount).toBe(2);
+
+    // enqueueComposerAttach / consumeComposerAttachesFor atomic filtering
+    store.enqueueComposerAttach({ sessionId: "s1", text: "for s1" });
+    store.enqueueComposerAttach({ sessionId: "s2", text: "for s2" });
+    store.enqueueComposerAttach({ text: "for any" });
+
+    const s1Items = store.consumeComposerAttachesFor("s1");
+    expect(s1Items.map((x) => x.text)).toEqual(["for s1", "for any"]);
+    expect(useAppStore.getState().pendingComposerAttaches.map((x) => x.text)).toEqual(["for s2"]);
+
+    const s1SecondConsume = store.consumeComposerAttachesFor("s1");
+    expect(s1SecondConsume).toHaveLength(0);
+
+    const s2Items = store.consumeComposerAttachesFor("s2");
+    expect(s2Items.map((x) => x.text)).toEqual(["for s2"]);
+    expect(useAppStore.getState().pendingComposerAttaches).toHaveLength(0);
+
+    // enqueueComposerAttach keeps at most 10 newest entries
+    for (let i = 1; i <= 12; i += 1) {
+      store.enqueueComposerAttach({ sessionId: "s-cap", text: `item-${i}` });
+    }
+    expect(useAppStore.getState().pendingComposerAttaches.map((x) => x.text)).toEqual([
+      "item-3",
+      "item-4",
+      "item-5",
+      "item-6",
+      "item-7",
+      "item-8",
+      "item-9",
+      "item-10",
+      "item-11",
+      "item-12",
+    ]);
+    store.consumeComposerAttachesFor("s-cap");
+
+    // closeTab and closeTabsMatching prune pendingComposerAttaches for closed sessions
+    store.selectSession("tab-a");
+    store.selectSession("tab-b");
+    store.selectSession("tab-c");
+    store.enqueueComposerAttach({ sessionId: "tab-a", text: "keep-a" });
+    store.enqueueComposerAttach({ sessionId: "tab-b", text: "drop-b" });
+    store.enqueueComposerAttach({ sessionId: "tab-c", text: "drop-c" });
+    store.enqueueComposerAttach({ text: "keep-global" });
+
+    store.closeTab("tab-b");
+    expect(useAppStore.getState().pendingComposerAttaches.map((x) => x.text)).toEqual([
+      "keep-a",
+      "drop-c",
+      "keep-global",
+    ]);
+
+    store.closeTabsToRight(["session:tab-a", "session:tab-c"], "session:tab-a");
+    expect(useAppStore.getState().pendingComposerAttaches.map((x) => x.text)).toEqual([
+      "keep-a",
+      "keep-global",
+    ]);
+    store.consumeComposerAttachesFor("tab-a");
+    store.closeTab("tab-a");
+  });
 });

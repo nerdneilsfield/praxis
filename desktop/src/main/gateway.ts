@@ -108,6 +108,7 @@ export class ManagedGateway {
   private logBuffer: Buffer = Buffer.alloc(0);
   private _pid: number | undefined;
   private _lastUrl: string | null = null;
+  private _webToken: string | null = null;
   private state: DesktopGatewayState = "stopped";
   private exitCode: number | null | undefined;
   private signal: NodeJS.Signals | null | undefined;
@@ -120,6 +121,10 @@ export class ManagedGateway {
 
   get lastUrl(): string | null {
     return this._lastUrl;
+  }
+
+  getWebToken(): string | null {
+    return this._webToken;
   }
 
   isRunning(): boolean {
@@ -166,12 +171,14 @@ export class ManagedGateway {
     }
 
     const args = buildGatewayArgs(profile);
-    const env = buildGatewayEnv();
+    const webToken = crypto.randomBytes(32).toString("hex");
+    const env = buildGatewayEnv(process.env, webToken);
 
     this.stopping = false;
     this.stderrTail = Buffer.alloc(0);
     this.logBuffer = Buffer.alloc(0);
     this._lastUrl = null;
+    this._webToken = webToken;
     this.exitCode = undefined;
     this.signal = undefined;
     this.statusMessage = undefined;
@@ -226,6 +233,7 @@ export class ManagedGateway {
           this.child = null;
           this._pid = undefined;
           this._lastUrl = null;
+          this._webToken = null;
           this.state = "crashed";
           this.statusMessage = err.message;
           this.updatedAt = Date.now();
@@ -247,6 +255,7 @@ export class ManagedGateway {
           this.child = null;
           this._pid = undefined;
           this._lastUrl = null;
+          this._webToken = null;
         }
 
         if (!settled) {
@@ -353,6 +362,7 @@ export class ManagedGateway {
     this.child = null;
     this._pid = undefined;
     this._lastUrl = null;
+    this._webToken = null;
     this.state = "stopped";
     this.statusMessage = undefined;
     this.updatedAt = Date.now();

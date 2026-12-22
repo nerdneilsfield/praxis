@@ -1042,6 +1042,8 @@ impl Command {
                 | Command::Ports(_)
                 | Command::Advisor { .. }
                 | Command::Verify(_)
+                | Command::Schedules
+                | Command::ScheduleAdd { .. }
         )
     }
 
@@ -1517,7 +1519,7 @@ const KEYS: &[(&str, &str)] = &[
     ("Ctrl+D（空输入）/ Ctrl+Q", "退出，后台回合继续运行"),
     (
         "Ctrl+X 前缀键",
-        "n新建 t终端 aAgent w关闭 1-9 h/l切换 e编辑 z高度 p会话 o大纲 q队列 v展开 b旁路 !/u待处理",
+        "n新建 t终端 aAgent w关闭 1-9 h/l切换 e编辑 z高度 p会话 o大纲 q队列 v展开 b旁路 s定时 !/u待处理",
     ),
     (
         "Ctrl+Tab / Ctrl+Shift+Tab",
@@ -1525,6 +1527,7 @@ const KEYS: &[(&str, &str)] = &[
     ),
     ("Alt+1..9 / Alt+← / Alt+→ / Alt+W", "切换 / 关闭标签页"),
     ("Ctrl+X k", "命令面板 · /palette"),
+    ("Ctrl+X s", "定时/周期发送当前输入，或查看定时列表"),
     (
         "Ctrl+X m",
         "展开图表，Tab 切源码，i/Enter 高清预览，[] 切图，c 复制源码，s 源码，p PNG，v SVG",
@@ -1587,6 +1590,7 @@ pub fn palette_rows() -> Vec<popup::PickerRow> {
                 "/sessions" => "Ctrl+P · Ctrl+X p",
                 "/agent" => "Ctrl+X a",
                 "/queue" => "Ctrl+X q",
+                "/schedule" => "Ctrl+X s",
                 "/new" => "Ctrl+X n",
                 "/terminal" => "Ctrl+X t",
                 "/cancel" => "Ctrl+C",

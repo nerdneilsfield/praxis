@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import {
+  AppWindow,
   Check,
   Copy,
   ExternalLink,
@@ -61,6 +62,8 @@ function buildPortProxyPath(id: string, subPath = "/"): string {
 
 export const PortsPanel: React.FC<PortsPanelProps> = ({ sessionId, workspace }) => {
   const pushToast = useAppStore((s) => s.pushToast);
+  const supportsNativeBrowser =
+    typeof window !== "undefined" && Boolean(window.praxisDesktop?.supportsNativeBrowser);
 
   const [ports, setPorts] = useState<ForwardedPortInfo[]>([]);
   const [loading, setLoading] = useState(false);
@@ -383,6 +386,35 @@ export const PortsPanel: React.FC<PortsPanelProps> = ({ sessionId, workspace }) 
                     <Eye size={12} />
                     <span>{isPreviewOpen ? "收起预览" : "内置预览"}</span>
                   </button>
+                  {supportsNativeBrowser && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const fullUrl =
+                          typeof window !== "undefined"
+                            ? `${window.location.origin}${proxyPath}`
+                            : proxyPath;
+                        window.dispatchEvent(
+                          new CustomEvent("praxis:open-native-browser", {
+                            detail: {
+                              url: fullUrl,
+                              label: item.label || `端口 ${item.port}`,
+                            },
+                          }),
+                        );
+                      }}
+                      className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium hover:bg-[var(--bg-hover)]"
+                      style={{
+                        borderColor: "var(--accent-border)",
+                        background: "var(--accent-soft)",
+                        color: "var(--accent)",
+                      }}
+                      title="在桌面端原生浏览器面板中打开"
+                    >
+                      <AppWindow size={12} />
+                      <span>原生浏览器打开</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => window.open(proxyPath, "_blank", "noopener,noreferrer")}

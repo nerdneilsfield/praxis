@@ -30,6 +30,7 @@ import type {
 import { useAppStore } from "../../stores/app";
 import { copyText } from "@/utils/clipboard";
 import { permissionsPresetControl } from "../chat/slashCommands";
+import { PrStatusCard } from "./PrStatusCard";
 import {
   applyAcpConfigOption,
   findAcpChoiceName,
@@ -215,6 +216,12 @@ export const OverviewPanel: React.FC<{
   const { data: watchesData, refetch: refetchWatches } = useQuery({
     queryKey: ["watches", sessionId],
     queryFn: () => rpc.call("session/watches", { session_id: sessionId }),
+  });
+
+  const { data: gitStatus } = useQuery({
+    queryKey: ["workspace-git-status", workspace],
+    queryFn: () => rpc.call("workspace/gitStatus", { workspace }),
+    enabled: Boolean(workspace),
   });
 
   const usage = (usageRaw ?? {}) as Record<string, unknown>;
@@ -1240,7 +1247,26 @@ export const OverviewPanel: React.FC<{
                 : show.worktree
                   ? { workspace: String(show.worktree) }
                   : null;
-          if (!activeWorktree) return null;
+          if (!activeWorktree) {
+            const branch = gitStatus?.branch ?? "";
+            const isFeatureBranch =
+              Boolean(gitStatus?.is_repo) &&
+              Boolean(branch) &&
+              !["main", "master", "HEAD"].includes(branch) &&
+              ((gitStatus?.ahead ?? 0) > 0 || (gitStatus?.commits?.length ?? 0) > 0);
+            if (!isFeatureBranch) return null;
+            return (
+              <div className="mt-2 border-t pt-2" style={{ borderColor: "var(--border-subtle)" }}>
+                <PrStatusCard
+                  sessionId={sessionId}
+                  workspace={workspace}
+                  branch={branch}
+                  ahead={gitStatus?.ahead ?? 0}
+                  isWorktree={false}
+                />
+              </div>
+            );
+          }
           const wtBranch = String(activeWorktree.branch ?? "");
           const wtBase = String(activeWorktree.base_branch ?? activeWorktree.base ?? "").trim();
           const wtAhead =
@@ -1315,23 +1341,21 @@ export const OverviewPanel: React.FC<{
                   </div>
                 )}
               </div>
+              <PrStatusCard
+                sessionId={sessionId}
+                workspace={String(activeWorktree.workspace || workspace)}
+                branch={wtBranch || undefined}
+                baseBranch={wtBase || undefined}
+                ahead={wtAhead}
+                isWorktree
+                fallbackCompareUrl={prUrl}
+                onWorktreeRemoved={() => {
+                  void refetchWorktree();
+                  void refetchShow();
+                }}
+              />
               <div className="flex flex-wrap items-center gap-1.5">
-                {prUrl ? (
-                  <a
-                    href={prUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium hover:bg-[var(--bg-hover)]"
-                    style={{
-                      borderColor: "var(--accent-border)",
-                      background: "var(--accent-soft)",
-                      color: "var(--accent)",
-                    }}
-                  >
-                    <ExternalLink size={11} />
-                    <span>在 GitHub 开 PR</span>
-                  </a>
-                ) : (
+                {!prUrl && (
                   <button
                     type="button"
                     onClick={() => {

@@ -255,6 +255,7 @@ enum Msg {
         u64,
         std::result::Result<(Vec<ScheduleInfo>, ScheduleRunsResult), String>,
     ),
+    ScheduleAdded(u64, std::result::Result<String, String>, Option<String>),
     ScheduleRemoved(u64, String, std::result::Result<(), String>),
     #[cfg(feature = "local")]
     ProvidersDone(std::result::Result<Vec<popup::PickerRow>, String>),
@@ -2119,6 +2120,12 @@ impl Driver {
                 }
                 Vec::new()
             }
+            Msg::ScheduleAdded(tab, result, restore_prompt) => {
+                if let Some(tab) = self.app.find(tab) {
+                    tab.schedule_added(result, restore_prompt);
+                }
+                Vec::new()
+            }
             Msg::ScheduleRemoved(tab, id, result) => {
                 if let Some(tab) = self.app.find(tab) {
                     tab.schedule_removed(&id, result);
@@ -3290,6 +3297,7 @@ impl Driver {
                 kind,
                 spec,
                 prompt,
+                restore_prompt,
             } => {
                 tokio::spawn(async move {
                     let result = async {
@@ -3315,7 +3323,7 @@ impl Driver {
                         ))
                     }
                     .await;
-                    let _ = tx.send(Msg::QueryDone(tab, result));
+                    let _ = tx.send(Msg::ScheduleAdded(tab, result, restore_prompt));
                 });
             }
             Effect::ScheduleRemove(id) => {

@@ -43,8 +43,9 @@ import {
 } from "../../rpc/auth";
 import type { InboxEntry } from "../../rpc/types.generated";
 import type { DraftFile, LiveSessionState, SessionDraft } from "../../stores/app";
-import { useAppStore } from "../../stores/app";
+import { useAppStore, useSuspendNativeBrowser } from "../../stores/app";
 import { formatDraftComments, type DraftComment } from "../../components/SelectionCommentBar";
+import { ScheduleSendPopover } from "../../components/ScheduleSendPopover";
 import { ZoomLightbox } from "../../components/ZoomLightbox";
 import { SLASH_COMMANDS, executeSlashOrBang } from "./slashCommands";
 import { ContextRing } from "./ContextRing";
@@ -172,6 +173,10 @@ export const Composer: React.FC<ComposerProps> = ({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const expandedTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const sendBtnRef = useRef<HTMLButtonElement | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressTriggeredRef = useRef(false);
+  const pointerDownPosRef = useRef<{ x: number; y: number } | null>(null);
   const sessionIdRef = useRef(sessionId);
   sessionIdRef.current = sessionId;
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
@@ -235,6 +240,35 @@ export const Composer: React.FC<ComposerProps> = ({
   const [openExtraOptId, setOpenExtraOptId] = useState<string | null>(null);
   const [extraOptBusyId, setExtraOptBusyId] = useState<string | null>(null);
   const [expandedEditorOpen, setExpandedEditorOpen] = useState(false);
+  const [schedulePopoverOpen, setSchedulePopoverOpen] = useState(false);
+  useSuspendNativeBrowser(expandedEditorOpen || Boolean(lightboxImage));
+
+  const clearLongPressTimer = useCallback(() => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => clearLongPressTimer, [clearLongPressTimer]);
+
+  useEffect(() => {
+    const onBlur = () => {
+      clearLongPressTimer();
+      longPressTriggeredRef.current = false;
+      pointerDownPosRef.current = null;
+    };
+    window.addEventListener("blur", onBlur);
+    return () => window.removeEventListener("blur", onBlur);
+  }, [clearLongPressTimer]);
+
+  useEffect(() => {
+    if (isEditingQueue || submitting || hasUploadingFiles) {
+      clearLongPressTimer();
+      longPressTriggeredRef.current = false;
+      pointerDownPosRef.current = null;
+    }
+  }, [isEditingQueue, submitting, hasUploadingFiles, clearLongPressTimer]);
 
   const { data: modelsData } = useQuery({
     queryKey: ["models", workspace],
@@ -328,7 +362,11 @@ export const Composer: React.FC<ComposerProps> = ({
     setModeMenuOpen(false);
     setOpenExtraOptId(null);
     setExpandedEditorOpen(false);
-  }, [sessionId]);
+    setSchedulePopoverOpen(false);
+    clearLongPressTimer();
+    longPressTriggeredRef.current = false;
+    pointerDownPosRef.current = null;
+  }, [sessionId, clearLongPressTimer]);
 
   // Focus fullscreen editor textarea when opened and close on Escape.
   useEffect(() => {
@@ -802,6 +840,8 @@ export const Composer: React.FC<ComposerProps> = ({
 
   const handleDroppedFilesRef = useRef(handleDroppedFiles);
   handleDroppedFilesRef.current = handleDroppedFiles;
+  const handleFilesRef = useRef(handleFiles);
+  handleFilesRef.current = handleFiles;
 
   useEffect(() => {
     const onGlobalDropFiles = (e: Event) => {
@@ -817,6 +857,110 @@ export const Composer: React.FC<ComposerProps> = ({
     };
     window.addEventListener("praxis:drop-files", onGlobalDropFiles);
     return () => window.removeEventListener("praxis:drop-files", onGlobalDropFiles);
+  }, [isPrimary, sessionId]);
+
+  const pendingAttachId = useAppStore((s) => {
+    if (!isPrimary) return null;
+    const match = s.pendingComposerAttaches.find(
+      (item) => item.sessionId === sessionId || !item.sessionId,
+    );
+    return match?.id ?? null;
+  });
+
+  const applyAttachItem = useCallback(
+    async (
+      capturedSessionId: string,
+      detail: {
+        text?: string;
+        imageDataUrl?: string;
+        imageName?: string;
+        autoSend?: boolean;
+      },
+    ) => {
+      if (sessionIdRef.current !== capturedSessionId) return;
+
+      if (editingQueueSeqRef.current !== null) {
+        setEditingQueueSeq(null);
+        setEditingQueueText("");
+      }
+
+      if (detail.imageDataUrl) {
+        const imgFile = dataUrlToFile(
+          detail.imageDataUrl,
+          detail.imageName || "attached-image.png",
+        );
+        if (imgFile) {
+          if (sessionIdRef.current !== capturedSessionId) return;
+          await handleFilesRef.current([imgFile]);
+          if (sessionIdRef.current !== capturedSessionId) return;
+        }
+      }
+
+      if (typeof detail.text === "string" && detail.text.length > 0) {
+        const curText = useAppStore.getState().drafts[capturedSessionId]?.text ?? "";
+        const nextText = curText.trim()
+          ? `${curText.replace(/\n+$/, "")}\n\n${detail.text}`
+          : detail.text;
+        setDraftText(capturedSessionId, nextText);
+      }
+
+      requestAnimationFrame(() => {
+        if (sessionIdRef.current !== capturedSessionId) return;
+        const ta = textareaRef.current;
+        if (ta) {
+          ta.focus();
+          const len = ta.value.length;
+          ta.setSelectionRange(len, len);
+        }
+      });
+
+      if (detail.autoSend) {
+        const latestDraft = useAppStore.getState().drafts[capturedSessionId] ?? EMPTY_DRAFT;
+        const hasPendingUploads = (latestDraft.files ?? EMPTY_FILES).some((f) => f.uploading);
+        if (!hasPendingUploads && sessionIdRef.current === capturedSessionId) {
+          void sendActionRef.current("auto");
+        }
+      }
+    },
+    [setDraftText],
+  );
+  const applyAttachItemRef = useRef(applyAttachItem);
+  applyAttachItemRef.current = applyAttachItem;
+
+  useEffect(() => {
+    if (!isPrimary || !pendingAttachId) return;
+    const capturedSessionId = sessionId;
+    const items = useAppStore.getState().consumeComposerAttachesFor(capturedSessionId);
+    if (items.length === 0) return;
+
+    void (async () => {
+      for (const item of items) {
+        if (sessionIdRef.current !== capturedSessionId) return;
+        await applyAttachItemRef.current(capturedSessionId, item);
+      }
+    })();
+  }, [isPrimary, pendingAttachId, sessionId]);
+
+  useEffect(() => {
+    if (!isPrimary) return;
+    const onAttachPrompt = (e: Event) => {
+      if (!isPrimary) return;
+      const ce = e as CustomEvent<{
+        sessionId?: string;
+        text?: string;
+        imageDataUrl?: string;
+        imageName?: string;
+        autoSend?: boolean;
+      }>;
+      const detail = ce.detail;
+      if (!detail) return;
+      const targetSid = detail.sessionId;
+      if (targetSid && targetSid !== sessionId) return;
+      const capturedSessionId = sessionId;
+      void applyAttachItemRef.current(capturedSessionId, detail);
+    };
+    window.addEventListener("praxis:composer-attach-prompt", onAttachPrompt);
+    return () => window.removeEventListener("praxis:composer-attach-prompt", onAttachPrompt);
   }, [isPrimary, sessionId]);
 
   const selectModel = async (modelKey: string) => {
@@ -926,19 +1070,27 @@ export const Composer: React.FC<ComposerProps> = ({
       return;
     }
 
-    if (hasUploadingFiles) {
+    const latestDraft = useAppStore.getState().drafts[sessionId] ?? EMPTY_DRAFT;
+    const latestDraftFiles = latestDraft.files ?? EMPTY_FILES;
+    const latestDraftComments = latestDraft.comments ?? EMPTY_COMMENTS;
+    const latestHasUploadingFiles = latestDraftFiles.some((f) => f.uploading);
+    const latestReadyDraftFiles = latestDraftFiles.filter(
+      (f) => !f.uploading && !f.paused && !f.error && Boolean(f.path),
+    );
+
+    if (latestHasUploadingFiles) {
       pushToast("info", "文件仍在上传中，请稍候");
       return;
     }
-    const rawText = draft.text.trim();
-    const commentsBlock = formatDraftComments(draftComments);
+    const rawText = latestDraft.text.trim();
+    const commentsBlock = formatDraftComments(latestDraftComments);
     const textWithComments = commentsBlock
       ? rawText
         ? `${rawText}\n\n${commentsBlock}`
         : commentsBlock
       : rawText;
-    const text = composeTextWithFiles(textWithComments, draftFiles);
-    const images = draft.images.map(({ mime, data, name }) => ({ mime, data, name }));
+    const text = composeTextWithFiles(textWithComments, latestDraftFiles);
+    const images = latestDraft.images.map(({ mime, data, name }) => ({ mime, data, name }));
     if (!text && images.length === 0) return;
 
     const finishSentDraft = (sentFileIds: Set<string>) => {
@@ -960,8 +1112,8 @@ export const Composer: React.FC<ComposerProps> = ({
       // Slash commands or !sh / !py
       if (
         mode === "auto" &&
-        readyDraftFiles.length === 0 &&
-        draftComments.length === 0 &&
+        latestReadyDraftFiles.length === 0 &&
+        latestDraftComments.length === 0 &&
         (rawText.startsWith("/") || rawText.startsWith("!sh ") || rawText.startsWith("!py "))
       ) {
         const handled = await executeSlashOrBang(rawText, {
@@ -984,7 +1136,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
       const effectiveMode = mode === "auto" ? (live.busy ? "queue" : "start") : mode;
       const client_msg_id = newClientMsgId();
-      const sentFileIds = new Set(readyDraftFiles.map((f) => f.id));
+      const sentFileIds = new Set(latestReadyDraftFiles.map((f) => f.id));
 
       if (effectiveMode === "start") {
         await rpc.call("turn/start", {
@@ -1030,6 +1182,9 @@ export const Composer: React.FC<ComposerProps> = ({
       setSubmitting(false);
     }
   };
+
+  const sendActionRef = useRef(sendAction);
+  sendActionRef.current = sendAction;
 
   const sendBtwFromDraft = () => {
     const text = draft.text.trim();
@@ -2841,14 +2996,78 @@ export const Composer: React.FC<ComposerProps> = ({
                 </>
               )}
               <button
+                ref={sendBtnRef}
                 type="button"
-                disabled={
+                disabled={submitting || (!isEditingQueue && hasUploadingFiles)}
+                aria-disabled={
                   submitting ||
                   (!isEditingQueue && hasUploadingFiles) ||
                   !hasSendableContent
                 }
-                onClick={() => void sendAction("auto")}
-                className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md px-3 text-xs font-medium disabled:opacity-40 sm:h-7 sm:gap-1.5"
+                title={
+                  isEditingQueue
+                    ? "保存修改"
+                    : live.busy
+                      ? "排队发送（长按或右键可定时/周期发送）"
+                      : "发送消息（Enter 发送，长按或右键可定时/周期发送）"
+                }
+                onPointerDown={(e) => {
+                  if (e.pointerType === "mouse" && e.button !== 0) return;
+                  if (isEditingQueue || submitting || hasUploadingFiles) return;
+                  clearLongPressTimer();
+                  longPressTriggeredRef.current = false;
+                  pointerDownPosRef.current = { x: e.clientX, y: e.clientY };
+                  longPressTimerRef.current = window.setTimeout(() => {
+                    longPressTimerRef.current = null;
+                    longPressTriggeredRef.current = true;
+                    pointerDownPosRef.current = null;
+                    setSchedulePopoverOpen(true);
+                  }, 380);
+                }}
+                onPointerMove={(e) => {
+                  const downPos = pointerDownPosRef.current;
+                  if (!downPos || longPressTimerRef.current === null) return;
+                  const dx = e.clientX - downPos.x;
+                  const dy = e.clientY - downPos.y;
+                  if (dx * dx + dy * dy > 64) {
+                    clearLongPressTimer();
+                    pointerDownPosRef.current = null;
+                  }
+                }}
+                onPointerUp={() => {
+                  clearLongPressTimer();
+                  pointerDownPosRef.current = null;
+                }}
+                onPointerLeave={() => {
+                  clearLongPressTimer();
+                  longPressTriggeredRef.current = false;
+                  pointerDownPosRef.current = null;
+                }}
+                onPointerCancel={() => {
+                  clearLongPressTimer();
+                  longPressTriggeredRef.current = false;
+                  pointerDownPosRef.current = null;
+                }}
+                onContextMenu={(e) => {
+                  if (isEditingQueue) return;
+                  e.preventDefault();
+                  clearLongPressTimer();
+                  longPressTriggeredRef.current = false;
+                  pointerDownPosRef.current = null;
+                  setSchedulePopoverOpen(true);
+                }}
+                onClick={(e) => {
+                  if (longPressTriggeredRef.current) {
+                    longPressTriggeredRef.current = false;
+                    e.preventDefault();
+                    return;
+                  }
+                  if (!hasSendableContent) return;
+                  void sendAction("auto");
+                }}
+                className={`inline-flex h-8 shrink-0 items-center gap-1 rounded-md px-3 text-xs font-medium disabled:opacity-40 sm:h-7 sm:gap-1.5 ${
+                  !hasSendableContent ? "opacity-40" : ""
+                }`}
                 style={{
                   background: "var(--accent)",
                   color: "var(--text-inverse)",
@@ -3038,6 +3257,20 @@ export const Composer: React.FC<ComposerProps> = ({
           </div>,
           document.body,
         )}
+
+      <ScheduleSendPopover
+        open={schedulePopoverOpen}
+        anchorEl={sendBtnRef.current}
+        onClose={() => setSchedulePopoverOpen(false)}
+        sessionId={sessionId}
+        initialPrompt={draft.text}
+        onScheduled={(info, usedDraft) => {
+          if (usedDraft) {
+            setDraftText(sessionId, "");
+          }
+          pushToast("ok", `已安排定时发送，下次触发: ${new Date(info.next_at).toLocaleString()}`);
+        }}
+      />
 
       <ZoomLightbox
         open={Boolean(lightboxImage)}

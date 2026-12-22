@@ -234,6 +234,16 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
         "workspace/gitAction",
         handlers::workspace_git_action,
     );
+    register_blocking(
+        &mut module,
+        "workspace/prStatus",
+        handlers::workspace_pr_status,
+    );
+    register_blocking(
+        &mut module,
+        "workspace/prAction",
+        handlers::workspace_pr_action,
+    );
     register_blocking(&mut module, "workspace/diff", handlers::workspace_diff);
     register_blocking(
         &mut module,

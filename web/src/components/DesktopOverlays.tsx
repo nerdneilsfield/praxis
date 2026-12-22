@@ -8,6 +8,7 @@ import {
   Home,
   Loader2,
   Monitor,
+  Moon,
   RefreshCw,
   RotateCcw,
   Settings,
@@ -21,7 +22,7 @@ import type {
   DesktopSettings,
   PraxisDesktopBridge,
 } from "../types/desktop";
-import { useAppStore } from "../stores/app";
+import { useAppStore, useSuspendNativeBrowser } from "../stores/app";
 import { copyText } from "../utils/clipboard";
 
 function formatProfileKind(profile: DesktopProfileSummary): string {
@@ -125,11 +126,25 @@ export const DesktopHostCapsule: React.FC<{
 }> = ({ desktopBridge, onOpenDiagnostics, onOpenSettings }) => {
   const pushToast = useAppStore((s) => s.pushToast);
   const [open, setOpen] = useState(false);
+  useSuspendNativeBrowser(open);
   const [profiles, setProfiles] = useState<DesktopProfileSummary[]>([]);
   const [loadingProfiles, setLoadingProfiles] = useState(false);
+  const [hibernatingId, setHibernatingId] = useState<string | null>(null);
   const [pos, setPos] = useState<React.CSSProperties | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
+
+  const refreshProfiles = useCallback(async () => {
+    setLoadingProfiles(true);
+    try {
+      const list = await desktopBridge.listProfiles();
+      setProfiles(list);
+    } catch {
+      setProfiles([]);
+    } finally {
+      setLoadingProfiles(false);
+    }
+  }, [desktopBridge]);
 
   useEffect(() => {
     if (!open) return;
@@ -160,7 +175,7 @@ export const DesktopHostCapsule: React.FC<{
       const trigger = triggerRef.current;
       if (!trigger) return;
       const rect = trigger.getBoundingClientRect();
-      const width = 264;
+      const width = 308;
       const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
       const bottom = Math.max(8, window.innerHeight - rect.top + 6);
       setPos({
@@ -210,6 +225,24 @@ export const DesktopHostCapsule: React.FC<{
       .catch((err) => {
         pushToast("error", err instanceof Error ? err.message : String(err));
       });
+  };
+
+  const handleHibernateProfile = async (profile: DesktopProfileSummary) => {
+    if (hibernatingId) return;
+    setHibernatingId(profile.id);
+    try {
+      const res = await desktopBridge.hibernateProfileWindow(profile.id);
+      if (!res.ok) {
+        pushToast("error", res.error || `休眠主机 ${profile.name} 失败`);
+        return;
+      }
+      pushToast("ok", `已休眠「${profile.name}」窗口：释放渲染内存，网关保持保活`);
+      await refreshProfiles();
+    } catch (err) {
+      pushToast("error", err instanceof Error ? err.message : String(err));
+    } finally {
+      setHibernatingId(null);
+    }
   };
 
   return (
@@ -267,43 +300,98 @@ export const DesktopHostCapsule: React.FC<{
               ) : (
                 profiles.map((p) => {
                   const isCurrent = p.id === desktopBridge.profileId;
+                  const isHibernated = Boolean(p.hibernated);
+                  const isRunning = p.active && !isHibernated;
+                  const canHibernate = !isCurrent && isRunning && !p.busyCount;
+                  const memLabel =
+                    isRunning && typeof p.memoryMb === "number"
+                      ? `${Math.round(p.memoryMb)} MB`
+                      : null;
                   return (
-                    <button
+                    <div
                       key={p.id}
-                      type="button"
-                      role="menuitem"
-                      disabled={isCurrent}
-                      onClick={() => handleOpenProfile(p)}
-                      className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:cursor-default disabled:hover:bg-transparent"
+                      className="flex items-center gap-1 rounded-lg px-1 py-0.5 hover:bg-[var(--bg-hover)]"
                       style={{
                         background: isCurrent ? "var(--bg-elevated)" : undefined,
                       }}
                     >
-                      <span className="flex min-w-0 items-center gap-2">
-                        <span
-                          className="h-1.5 w-1.5 shrink-0 rounded-full"
-                          style={{
-                            background: p.active ? "var(--ok)" : "var(--text-muted)",
-                            opacity: p.active ? 1 : 0.45,
-                          }}
-                        />
-                        <span className="min-w-0">
-                          <span className="block truncate font-medium">{p.name}</span>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={isCurrent}
+                        onClick={() => handleOpenProfile(p)}
+                        className="flex min-w-0 flex-1 items-center justify-between gap-2 rounded px-1 py-1 text-left disabled:cursor-default"
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
                           <span
-                            className="mono block truncate text-[10px]"
-                            style={{ color: "var(--text-muted)" }}
-                          >
-                            {formatProfileKind(p)}
+                            className="h-1.5 w-1.5 shrink-0 rounded-full"
+                            style={{
+                              background: isRunning
+                                ? "var(--ok)"
+                                : isHibernated
+                                  ? "var(--warn)"
+                                  : "var(--text-muted)",
+                              opacity: isRunning || isHibernated ? 1 : 0.45,
+                            }}
+                          />
+                          <span className="min-w-0">
+                            <span className="block truncate font-medium">{p.name}</span>
+                            <span
+                              className="mono block truncate text-[10px]"
+                              style={{ color: "var(--text-muted)" }}
+                            >
+                              {formatProfileKind(p)}
+                              {memLabel ? ` · ${memLabel}` : ""}
+                            </span>
                           </span>
                         </span>
-                      </span>
-                      <span
-                        className="shrink-0 text-[10px]"
-                        style={{ color: isCurrent ? "var(--signal)" : "var(--text-muted)" }}
-                      >
-                        {isCurrent ? "当前" : "在新窗口打开"}
-                      </span>
-                    </button>
+                        <span
+                          className="shrink-0 text-[10px]"
+                          style={{
+                            color: isCurrent
+                              ? "var(--signal)"
+                              : isHibernated
+                                ? "var(--warn)"
+                                : "var(--text-muted)",
+                          }}
+                        >
+                          {isCurrent ? (
+                            "当前"
+                          ) : isHibernated ? (
+                            <span
+                              className="rounded px-1.5 py-0.5"
+                              style={{ background: "var(--warn-soft)", color: "var(--warn)" }}
+                            >
+                              已休眠 · 唤醒
+                            </span>
+                          ) : p.busyCount ? (
+                            `运行中 (${p.busyCount})`
+                          ) : (
+                            "打开"
+                          )}
+                        </span>
+                      </button>
+                      {canHibernate && (
+                        <button
+                          type="button"
+                          disabled={hibernatingId === p.id}
+                          onClick={() => void handleHibernateProfile(p)}
+                          className="inline-flex shrink-0 items-center gap-0.5 rounded border px-1.5 py-0.5 text-[10px] hover:bg-[var(--bg-surface)] disabled:opacity-50"
+                          style={{
+                            borderColor: "var(--border-default)",
+                            color: "var(--text-secondary)",
+                          }}
+                          title="休眠此窗口以释放渲染内存（网关保活）"
+                        >
+                          {hibernatingId === p.id ? (
+                            <Loader2 size={10} className="animate-spin" />
+                          ) : (
+                            <Moon size={10} />
+                          )}
+                          <span>休眠</span>
+                        </button>
+                      )}
+                    </div>
                   );
                 })
               )}
@@ -810,6 +898,33 @@ export const DesktopSettingsModal: React.FC<{
                       </option>
                     ))}
                   </select>
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="block font-medium">后台空闲自动休眠</span>
+                  <select
+                    value={settings.idleHibernateMinutes ?? 0}
+                    onChange={(e) =>
+                      setSettings((prev) =>
+                        prev
+                          ? { ...prev, idleHibernateMinutes: Number(e.target.value) }
+                          : prev,
+                      )
+                    }
+                    className="w-full rounded-md border px-2.5 py-1.5 text-xs"
+                    style={{
+                      background: "var(--bg-input)",
+                      borderColor: "var(--border-default)",
+                    }}
+                  >
+                    <option value={0}>关闭</option>
+                    <option value={15}>15 分钟</option>
+                    <option value={30}>30 分钟</option>
+                    <option value={60}>60 分钟</option>
+                  </select>
+                  <span className="block text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    非当前且无运行任务的窗口空闲超时后自动休眠释放渲染内存，网关保持运行
+                  </span>
                 </label>
               </div>
             </>

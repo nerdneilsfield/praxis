@@ -3,6 +3,7 @@ import type { IpcMainEvent, IpcMainInvokeEvent } from "electron";
 import type {
   DesktopBusySessionSummary,
   DesktopOpenOptions,
+  DesktopRect,
   DesktopSettings,
   HubConnectOptions,
   ProfileInput,
@@ -45,6 +46,31 @@ export function assertLocalFileAccess(context: WindowContext): {
 
 export function isHubSenderFrameUrl(url: string | undefined): boolean {
   return typeof url === "string" && url.startsWith("file://");
+}
+
+function parseRect(raw: unknown): DesktopRect | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.x !== "number" ||
+    !Number.isFinite(obj.x) ||
+    typeof obj.y !== "number" ||
+    !Number.isFinite(obj.y) ||
+    typeof obj.width !== "number" ||
+    !Number.isFinite(obj.width) ||
+    typeof obj.height !== "number" ||
+    !Number.isFinite(obj.height)
+  ) {
+    return null;
+  }
+  return {
+    x: obj.x,
+    y: obj.y,
+    width: obj.width,
+    height: obj.height,
+  };
 }
 
 function trySpawnEditor(
@@ -168,6 +194,8 @@ export function registerIpcHandlers(
       platform: process.platform,
       profiles: store.listProfiles(),
       activeProfileIds: winMgr.getActiveProfileIds(),
+      hibernatedProfileIds: winMgr.getHibernatedProfileIds(),
+      profileMemoryMb: winMgr.getProfileMemoryMap(true),
       sshHosts: readSshConfig(),
       safeStorageAvailable: safeStatus.available,
       safeStorageWarning: safeStatus.warning,
@@ -191,13 +219,15 @@ export function registerIpcHandlers(
     }
   });
 
-  ipcMain.handle("hub:deleteProfile", (event, id: string) => {
+  ipcMain.handle("hub:deleteProfile", async (event, id: string) => {
     assertHubCaller(event);
     try {
       const deleted = store.deleteProfile(id);
-      return deleted
-        ? { ok: true }
-        : { ok: false, error: "未找到要删除的连接配置" };
+      if (deleted) {
+        await winMgr.handleProfileDeleted(id);
+        return { ok: true };
+      }
+      return { ok: false, error: "未找到要删除的连接配置" };
     } catch (err) {
       return {
         ok: false,
@@ -225,6 +255,14 @@ export function registerIpcHandlers(
   ipcMain.handle("hub:focusProfileWindow", (event, id: string) => {
     assertHubCaller(event);
     return winMgr.focusProfileWindow(id);
+  });
+
+  ipcMain.handle("hub:hibernateProfileWindow", (event, id: unknown) => {
+    assertHubCaller(event);
+    if (typeof id !== "string" || !id.trim()) {
+      return { ok: false, error: "无效的主机 ID" };
+    }
+    return winMgr.hibernateProfileWindow(id.trim());
   });
 
   ipcMain.handle("hub:refreshSshHosts", (event) => {
@@ -479,7 +517,7 @@ export function registerIpcHandlers(
 
   ipcMain.handle("desktop:listProfiles", (event) => {
     if (!resolveProfileEntry(event)) return [];
-    return winMgr.listProfileSummaries();
+    return winMgr.listProfileSummaries(true);
   });
 
   ipcMain.handle(
@@ -494,6 +532,105 @@ export function registerIpcHandlers(
       return winMgr.connectProfile(rawProfileId.trim(), { newWindow: true });
     },
   );
+
+  ipcMain.handle(
+    "desktop:hibernateProfileWindow",
+    (event, rawProfileId: unknown) => {
+      const caller = resolveProfileEntry(event);
+      if (!caller) {
+        return { ok: false, error: "未授权的桌面调用" };
+      }
+      if (typeof rawProfileId !== "string" || !rawProfileId.trim()) {
+        return { ok: false, error: "无效的主机 ID" };
+      }
+      const targetId = rawProfileId.trim();
+      if (targetId === caller.profile.id) {
+        return { ok: false, error: "不能休眠当前所在窗口" };
+      }
+      return winMgr.hibernateProfileWindow(targetId);
+    },
+  );
+
+  ipcMain.handle(
+    "desktop:browserOpen",
+    (event, rawUrl: unknown, rawBounds: unknown) => {
+      const entry = resolveProfileEntry(event);
+      if (!entry) {
+        return { ok: false, error: "未授权的桌面调用" };
+      }
+      if (typeof rawUrl !== "string") {
+        return { ok: false, error: "无效的浏览器 URL" };
+      }
+      const bounds = parseRect(rawBounds);
+      if (!bounds) {
+        return { ok: false, error: "无效的浏览器区域参数" };
+      }
+      return winMgr.browserOpen(entry.profile.id, rawUrl, bounds);
+    },
+  );
+
+  ipcMain.handle("desktop:browserSetBounds", (event, rawBounds: unknown) => {
+    const entry = resolveProfileEntry(event);
+    if (!entry) return;
+    const bounds = parseRect(rawBounds);
+    if (!bounds) return;
+    winMgr.browserSetBounds(entry.profile.id, bounds);
+  });
+
+  ipcMain.handle("desktop:browserHide", (event) => {
+    const entry = resolveProfileEntry(event);
+    if (!entry) return;
+    winMgr.browserHide(entry.profile.id);
+  });
+
+  ipcMain.handle("desktop:browserNavigate", (event, rawUrl: unknown) => {
+    const entry = resolveProfileEntry(event);
+    if (!entry) {
+      return { ok: false, error: "未授权的桌面调用" };
+    }
+    if (typeof rawUrl !== "string") {
+      return { ok: false, error: "无效的浏览器 URL" };
+    }
+    return winMgr.browserNavigate(entry.profile.id, rawUrl);
+  });
+
+  ipcMain.handle("desktop:browserBack", (event) => {
+    const entry = resolveProfileEntry(event);
+    if (!entry) return;
+    winMgr.browserBack(entry.profile.id);
+  });
+
+  ipcMain.handle("desktop:browserForward", (event) => {
+    const entry = resolveProfileEntry(event);
+    if (!entry) return;
+    winMgr.browserForward(entry.profile.id);
+  });
+
+  ipcMain.handle("desktop:browserReload", (event) => {
+    const entry = resolveProfileEntry(event);
+    if (!entry) return;
+    winMgr.browserReload(entry.profile.id);
+  });
+
+  ipcMain.handle("desktop:browserCaptureScreenshot", async (event) => {
+    const entry = resolveProfileEntry(event);
+    if (!entry) {
+      return { ok: false, error: "未授权的桌面调用" };
+    }
+    return winMgr.browserCaptureScreenshot(entry.profile.id);
+  });
+
+  ipcMain.handle("desktop:browserGetConsoleErrors", (event) => {
+    const entry = resolveProfileEntry(event);
+    if (!entry) return [];
+    return winMgr.browserGetConsoleErrors(entry.profile.id);
+  });
+
+  ipcMain.handle("desktop:browserClearConsoleErrors", (event) => {
+    const entry = resolveProfileEntry(event);
+    if (!entry) return;
+    winMgr.browserClearConsoleErrors(entry.profile.id);
+  });
 
   ipcMain.handle("desktop:getGatewayDiagnostics", (event) => {
     const entry = resolveProfileEntry(event);

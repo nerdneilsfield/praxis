@@ -1367,21 +1367,21 @@ fn the_status_line_names_the_waker_and_the_board_groups_sessions() {
     let effects = app.key(key(KeyCode::Enter));
     assert!(matches!(
         effects.as_slice(),
-        [(_, Effect::ScheduleAdd { session, kind: crate::schedule::ScheduleKind::At, spec, prompt })]
+        [(_, Effect::ScheduleAdd { session, kind: crate::schedule::ScheduleKind::At, spec, prompt, .. })]
             if session == "s1" && spec == "10m" && prompt == "check build"
     ));
     app.editor.set("/schedule every:30m ping");
     let effects = app.key(key(KeyCode::Enter));
     assert!(matches!(
         effects.as_slice(),
-        [(_, Effect::ScheduleAdd { session, kind: crate::schedule::ScheduleKind::Every, spec, prompt })]
+        [(_, Effect::ScheduleAdd { session, kind: crate::schedule::ScheduleKind::Every, spec, prompt, .. })]
             if session == "s1" && spec == "30m" && prompt == "ping"
     ));
     app.editor.set("/schedule \"cron:0 9 * * 1-5\" standup");
     let effects = app.key(key(KeyCode::Enter));
     assert!(matches!(
         effects.as_slice(),
-        [(_, Effect::ScheduleAdd { session, kind: crate::schedule::ScheduleKind::Cron, spec, prompt })]
+        [(_, Effect::ScheduleAdd { session, kind: crate::schedule::ScheduleKind::Cron, spec, prompt, .. })]
             if session == "s1" && spec == "0 9 * * 1-5" && prompt == "standup"
     ));
     app.show_picker(
@@ -12407,4 +12407,141 @@ fn runs_during_turn_allows_safe_readonly_fork_and_queued_controls() {
             (_, Effect::Send(super::state::InboxAction::Queue { text, .. }, _)),
         ] if text == "next step"
     ));
+}
+
+#[test]
+fn ctrl_x_s_opens_schedule_list_when_empty_and_preset_menu_with_draft() {
+    let mut app = app();
+
+    // Empty editor -> Ctrl+X s emits Effect::Schedules.
+    app.key(ctrl('x'));
+    let effects = app.key(key(KeyCode::Char('s')));
+    assert!(matches!(
+        effects.as_slice(),
+        [(_, Effect::Schedules(session))] if session == "s1"
+    ));
+
+    // Draft present -> Ctrl+X s opens ScheduleSend picker with presets.
+    app.editor.set("check CI status");
+    app.key(ctrl('x'));
+    assert!(app.key(key(KeyCode::Char('s'))).is_empty());
+    let Some(popup::Popup::Picker(p)) = app.popups.last() else {
+        panic!("expected ScheduleSend picker");
+    };
+    assert!(p.kind == PickerKind::ScheduleSend);
+    assert_eq!(p.rows.len(), 7);
+
+    // Pick second preset (at 30m) -> emits Effect::ScheduleAdd, clears draft, sets hint.
+    assert!(app.key(key(KeyCode::Down)).is_empty());
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(matches!(
+        effects.as_slice(),
+        [(
+            _,
+            Effect::ScheduleAdd {
+                session,
+                kind: crate::schedule::ScheduleKind::At,
+                spec,
+                prompt,
+                restore_prompt,
+            }
+        )] if session == "s1"
+            && spec == "30m"
+            && prompt == "check CI status"
+            && restore_prompt.as_deref() == Some("check CI status")
+    ));
+    assert!(app.editor.text().is_empty());
+    assert!(app.hint.as_deref().is_some_and(|h| h.contains("30 分钟")));
+
+    // RPC failure restores original prompt into empty editor; success remembers in history.
+    let id = app.tabs()[app.active()].id;
+    app.find(id)
+        .unwrap()
+        .schedule_added(Err("daemon error".into()), Some("check CI status".into()));
+    assert_eq!(app.editor.text(), "check CI status");
+    assert_eq!(app.hint.as_deref(), Some("daemon error"));
+    app.editor.clear();
+    app.find(id).unwrap().schedule_added(
+        Ok("已添加定时任务 abc".into()),
+        Some("check CI status".into()),
+    );
+    assert!(app.key(key(KeyCode::Up)).is_empty());
+    assert_eq!(app.editor.text(), "check CI status");
+    app.editor.clear();
+
+    // Pick custom preset -> prefills `/schedule <spec> <draft>` and places cursor on `<spec>`.
+    app.editor.set("run nightly tests");
+    app.key(ctrl('x'));
+    assert!(app.key(key(KeyCode::Char('s'))).is_empty());
+    for _ in 0..6 {
+        assert!(app.key(key(KeyCode::Down)).is_empty());
+    }
+    assert!(app.key(key(KeyCode::Enter)).is_empty());
+    assert_eq!(app.editor.text(), "/schedule <spec> run nightly tests");
+    assert_eq!(app.editor.cursor(), (0, "/schedule ".chars().count()));
+
+    // Inside a popup, Ctrl+X s does not intercept popup keys.
+    app.show_picker(PickerKind::Models, "模型", Vec::new(), 0);
+    app.key(ctrl('x'));
+    assert!(app.key(key(KeyCode::Char('s'))).is_empty());
+    assert!(matches!(
+        app.popups.last(),
+        Some(popup::Popup::Picker(p)) if p.kind == PickerKind::Models
+    ));
+    app.popups.pop();
+
+    // needs_daemon includes Schedules and ScheduleAdd.
+    assert!(super::commands::parse("/schedule").unwrap().needs_daemon());
+    assert!(
+        super::commands::parse("/schedule 10m ping")
+            .unwrap()
+            .needs_daemon()
+    );
+
+    // Offline ScheduleSend preserves draft and triggers reconnect.
+    app.link = Link::Offline("down".into());
+    app.editor.set("keep my draft");
+    app.key(ctrl('x'));
+    assert!(app.key(key(KeyCode::Char('s'))).is_empty());
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(matches!(effects.as_slice(), [(_, Effect::Connect)]));
+    assert!(matches!(app.link, Link::Connecting));
+    assert_eq!(app.editor.text(), "keep my draft");
+    assert_eq!(app.hint.as_deref(), Some("连接中 · 草稿已保留"));
+
+    // Queue edit blocks Ctrl+X s without losing queue_edit.draft.
+    app.link = Link::Ready;
+    app.apply(event(
+        99,
+        "inbox",
+        "inbox_queued",
+        json!({"text": "queued-item"}),
+    ));
+    app.editor.set("unsent-draft");
+    assert!(
+        app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT))
+            .is_empty()
+    );
+    assert!(app.find(id).unwrap().queue_edit.is_some());
+    app.key(ctrl('x'));
+    assert!(app.key(key(KeyCode::Char('s'))).is_empty());
+    assert_eq!(app.hint.as_deref(), Some("请先结束队列编辑"));
+    assert_eq!(
+        app.find(id)
+            .unwrap()
+            .queue_edit
+            .as_ref()
+            .unwrap()
+            .draft
+            .text,
+        "unsent-draft"
+    );
+
+    // Help lines mention Ctrl+X s.
+    let help_text = super::commands::help(false)
+        .into_iter()
+        .map(|l| l.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(help_text.contains("Ctrl+X s"), "{help_text}");
 }

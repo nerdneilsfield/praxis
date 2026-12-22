@@ -914,7 +914,7 @@ fn dynamic_line(app: &App, width: u16) -> Option<Line<'static>> {
     let mut segments: Vec<Vec<Span<'static>>> = Vec::new();
     if app.leader {
         segments.push(vec![Span::styled(
-            "^X: k命令 p会话 q队列 o大纲 n新建 w关闭 1-9 h/l切换 e编辑 v展开 b旁路 !/u待处理",
+            "^X: k命令 p会话 q队列 o大纲 n新建 w关闭 1-9 h/l切换 e编辑 v展开 b旁路 s定时 !/u待处理",
             theme::fg(theme::palette().warn),
         )]);
     }
@@ -1900,7 +1900,10 @@ fn picker_body(
     picker.page.set(size);
     let (entries, at) = picker.entries();
     let mut lines = Vec::new();
-    if picker.kind != PickerKind::Schedules {
+    if !matches!(
+        picker.kind,
+        PickerKind::Schedules | PickerKind::ScheduleSend
+    ) {
         lines.push(if picker.filter.is_empty() {
             Line::styled("搜索: 输入即可搜索", theme::muted())
         } else {
@@ -1998,7 +2001,10 @@ fn picker_lines(
     width: u16,
     palette: Option<&App>,
 ) -> Vec<Line<'static>> {
-    let search = usize::from(picker.kind != PickerKind::Schedules);
+    let search = usize::from(!matches!(
+        picker.kind,
+        PickerKind::Schedules | PickerKind::ScheduleSend
+    ));
     let mut lines = picker_body(picker, room.saturating_sub(2 + search), width, palette);
     lines.insert(
         0,
@@ -2620,7 +2626,10 @@ pub(super) fn draw_picker(
     );
     let lines = picker_body(
         picker,
-        usize::from(body.height).saturating_sub(usize::from(picker.kind != PickerKind::Schedules)),
+        usize::from(body.height).saturating_sub(usize::from(!matches!(
+            picker.kind,
+            PickerKind::Schedules | PickerKind::ScheduleSend
+        ))),
         body.width,
         None,
     );

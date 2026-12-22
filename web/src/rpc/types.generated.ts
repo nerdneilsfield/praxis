@@ -4243,6 +4243,88 @@ export interface RpcErrorData {
   code: RpcErrorCode;
 }
 
+/**
+ * Parameters for `workspace/prStatus`.
+ */
+export interface WorkspacePrStatusParams {
+  workspace: string;
+  branch?: string | null;
+  origin?: Origin | null;
+}
+/**
+ * One CI check status entry returned by `workspace/prStatus`.
+ */
+export interface PrCheckInfo {
+  name: string;
+  state: string;
+  conclusion?: string | null;
+  url?: string | null;
+  workflow?: string | null;
+}
+/**
+ * One PR review comment returned by `workspace/prStatus`.
+ */
+export interface PrReviewComment {
+  author: string;
+  body: string;
+  state?: string | null;
+  created_at?: string | null;
+}
+/**
+ * Pull Request details returned by `workspace/prStatus` and `workspace/prAction`.
+ */
+export interface PrDetails {
+  number: number;
+  title: string;
+  url: string;
+  state: string;
+  is_draft: boolean;
+  mergeable?: string | null;
+  review_decision?: string | null;
+  head_branch: string;
+  base_branch: string;
+  checks: PrCheckInfo[];
+  review_comments: PrReviewComment[];
+}
+/**
+ * Result for `workspace/prStatus`.
+ */
+export interface WorkspacePrStatusResult {
+  gh_available: boolean;
+  pr?: PrDetails | null;
+  error?: string | null;
+}
+/**
+ * Action kind for `workspace/prAction`.
+ */
+export type WorkspacePrActionKind = "create" | "failed_logs" | "merge";
+/**
+ * Parameters for `workspace/prAction`.
+ */
+export interface WorkspacePrActionParams {
+  workspace: string;
+  session_id?: string | null;
+  action: WorkspacePrActionKind;
+  title?: string | null;
+  body?: string | null;
+  base?: string | null;
+  draft?: boolean | null;
+  merge_method?: string | null;
+  delete_branch?: boolean | null;
+  remove_worktree?: boolean | null;
+  origin?: Origin | null;
+}
+/**
+ * Result for `workspace/prAction`.
+ */
+export interface WorkspacePrActionResult {
+  ok: boolean;
+  message: string;
+  url?: string | null;
+  logs?: string | null;
+  worktree_removed: boolean;
+}
+
 export const PRAXIS_PROTOCOL_VERSION = 1 as const;
 
 export interface RpcMethodMap {
@@ -4300,6 +4382,8 @@ export interface RpcMethodMap {
   "workspace/diff": { params: WorkspaceDiffParams; result: WorkspaceDiffResult };
   "workspace/gitStatus": { params: WorkspaceGitStatusParams; result: WorkspaceGitStatusResult };
   "workspace/gitAction": { params: WorkspaceGitActionParams; result: WorkspaceGitActionResult };
+  "workspace/prStatus": { params: WorkspacePrStatusParams; result: WorkspacePrStatusResult };
+  "workspace/prAction": { params: WorkspacePrActionParams; result: WorkspacePrActionResult };
   "workspace/complete": { params: WorkspaceCompleteParams; result: WorkspaceCompleteResult };
   "workspace/fileRead": { params: WorkspaceFileReadParams; result: WorkspaceFileReadResult };
   "workspace/fileReadChunk": { params: WorkspaceFileReadChunkParams; result: WorkspaceFileReadChunkResult };

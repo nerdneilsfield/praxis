@@ -775,6 +775,7 @@ pub enum PickerKind {
     #[cfg_attr(not(feature = "local"), allow(dead_code))]
     Auth,
     Schedules,
+    ScheduleSend,
     Permissions,
     Trust,
     Files,
@@ -1894,4 +1895,56 @@ pub fn schedule_row(id: &str, kind: &str, spec: &str, next_at: &str, prompt: &st
         line,
         group: None,
     }
+}
+
+pub type ScheduleSendPreset = (
+    &'static str,
+    &'static str,
+    Option<(crate::schedule::ScheduleKind, &'static str)>,
+);
+
+pub const SCHEDULE_SEND_PRESETS: &[ScheduleSendPreset] = &[
+    (
+        "at:10m",
+        "10 分钟后发送 (at 10m)",
+        Some((crate::schedule::ScheduleKind::At, "10m")),
+    ),
+    (
+        "at:30m",
+        "30 分钟后发送 (at 30m)",
+        Some((crate::schedule::ScheduleKind::At, "30m")),
+    ),
+    (
+        "at:1h",
+        "1 小时后发送 (at 1h)",
+        Some((crate::schedule::ScheduleKind::At, "1h")),
+    ),
+    (
+        "every:30m",
+        "每 30 分钟周期发送 (every 30m)",
+        Some((crate::schedule::ScheduleKind::Every, "30m")),
+    ),
+    (
+        "every:1h",
+        "每 1 小时周期发送 (every 1h)",
+        Some((crate::schedule::ScheduleKind::Every, "1h")),
+    ),
+    (
+        "cron:0 9 * * 1-5",
+        "工作日 09:00 周期发送 (cron 0 9 * * 1-5)",
+        Some((crate::schedule::ScheduleKind::Cron, "0 9 * * 1-5")),
+    ),
+    ("custom", "自定义时间/周期…", None),
+];
+
+pub fn schedule_send_rows() -> Vec<PickerRow> {
+    SCHEDULE_SEND_PRESETS
+        .iter()
+        .map(|&(id, label, _)| PickerRow {
+            id: id.to_owned(),
+            search: label.to_owned(),
+            line: Line::raw(label),
+            group: None,
+        })
+        .collect()
 }

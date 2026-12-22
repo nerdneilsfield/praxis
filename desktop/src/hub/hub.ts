@@ -70,6 +70,7 @@ const el = {
   settingOpenLogin: mustGet<HTMLInputElement>("setting-open-login"),
   settingEditor: mustGet<HTMLSelectElement>("setting-editor"),
   settingTerminal: mustGet<HTMLSelectElement>("setting-terminal"),
+  settingIdleHibernate: mustGet<HTMLSelectElement>("setting-idle-hibernate"),
   settingGlobalShortcut: mustGet<HTMLInputElement>("setting-global-shortcut"),
   saveShortcutBtn: mustGet<HTMLButtonElement>("save-shortcut-btn"),
 };
@@ -221,9 +222,13 @@ function renderProfiles(): void {
   }
 
   const activeIds = new Set(state.activeProfileIds);
+  const hibernatedIds = new Set(state.hibernatedProfileIds ?? []);
+  const memoryMap = state.profileMemoryMb ?? {};
 
   for (const profile of state.profiles) {
     const isActive = activeIds.has(profile.id);
+    const isHibernated = !isActive && hibernatedIds.has(profile.id);
+    const memoryMb = memoryMap[profile.id];
 
     const row = document.createElement("div");
     row.className = "profile-item";
@@ -250,6 +255,18 @@ function renderProfiles(): void {
       activeEl.className = "active-tag";
       activeEl.textContent = "运行中";
       titleRow.appendChild(activeEl);
+
+      if (typeof memoryMb === "number") {
+        const memEl = document.createElement("span");
+        memEl.className = "memory-tag mono";
+        memEl.textContent = `${memoryMb} MB`;
+        titleRow.appendChild(memEl);
+      }
+    } else if (isHibernated) {
+      const hibEl = document.createElement("span");
+      hibEl.className = "hibernated-tag";
+      hibEl.textContent = "已休眠";
+      titleRow.appendChild(hibEl);
     }
 
     if (profile.kind === "direct" && profile.hasStoredToken) {
@@ -290,6 +307,23 @@ function renderProfiles(): void {
       focusBtn.textContent = "聚焦窗口";
       focusBtn.addEventListener("click", () => void handleFocusProfile(profile.id));
       actions.appendChild(focusBtn);
+
+      const hibBtn = document.createElement("button");
+      hibBtn.type = "button";
+      hibBtn.className = "btn btn-secondary btn-sm";
+      hibBtn.textContent = "休眠";
+      hibBtn.addEventListener(
+        "click",
+        () => void handleHibernateProfile(profile.id),
+      );
+      actions.appendChild(hibBtn);
+    } else if (isHibernated) {
+      const wakeBtn = document.createElement("button");
+      wakeBtn.type = "button";
+      wakeBtn.className = "btn btn-primary btn-sm";
+      wakeBtn.textContent = "唤醒";
+      wakeBtn.addEventListener("click", () => void handleConnectProfile(profile.id));
+      actions.appendChild(wakeBtn);
     } else {
       const connectBtn = document.createElement("button");
       connectBtn.type = "button";
@@ -392,6 +426,17 @@ function renderSettings(): void {
     s.preferredTerminal,
     false,
   );
+  const hibernateVal = String(s.idleHibernateMinutes ?? 0);
+  const hasOption = Array.from(el.settingIdleHibernate.options).some(
+    (opt) => opt.value === hibernateVal,
+  );
+  if (!hasOption) {
+    const customOpt = document.createElement("option");
+    customOpt.value = hibernateVal;
+    customOpt.textContent = `${hibernateVal} 分钟`;
+    el.settingIdleHibernate.appendChild(customOpt);
+  }
+  el.settingIdleHibernate.value = hibernateVal;
   if (document.activeElement !== el.settingGlobalShortcut) {
     el.settingGlobalShortcut.value = s.globalShortcut;
   }
@@ -537,6 +582,21 @@ async function handleFocusProfile(id: string): Promise<void> {
   }
 }
 
+async function handleHibernateProfile(id: string): Promise<void> {
+  if (busy) return;
+  hideError();
+  setBusy(true);
+  try {
+    const res = await hub.hibernateProfileWindow(id);
+    await reloadState();
+    if (!res.ok) {
+      showError(res.error ?? "休眠窗口失败");
+    }
+  } finally {
+    setBusy(false);
+  }
+}
+
 async function handleDeleteProfile(id: string): Promise<void> {
   if (busy) return;
   await hub.deleteProfile(id);
@@ -658,6 +718,13 @@ function wireEvents(): void {
 
   el.settingTerminal.addEventListener("change", () => {
     void saveSettingsPatch({ preferredTerminal: el.settingTerminal.value });
+  });
+
+  el.settingIdleHibernate.addEventListener("change", () => {
+    const minutes = Number.parseInt(el.settingIdleHibernate.value, 10);
+    void saveSettingsPatch({
+      idleHibernateMinutes: Number.isFinite(minutes) ? minutes : 0,
+    });
   });
 
   const commitGlobalShortcut = () => {

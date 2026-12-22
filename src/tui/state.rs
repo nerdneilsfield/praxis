@@ -13,7 +13,7 @@ use super::{
     editor::{Editor, EditorImage, EditorSnapshot},
     markdown,
     popup::{
-        Answered, Ask, BtwView, Confirm, ConfirmKind, FormKind, InboxView, JobsView, Pager,
+        self, Answered, Ask, BtwView, Confirm, ConfirmKind, FormKind, InboxView, JobsView, Pager,
         PagerSource, PermissionsEdit, Picker, PickerKind, PickerRow, Popup, Question, TodoEdit,
     },
 };
@@ -317,6 +317,7 @@ pub enum Effect {
         kind: ScheduleKind,
         spec: String,
         prompt: String,
+        restore_prompt: Option<String>,
     },
     /// `d` in `/schedule` picker
     ScheduleRemove(String),
@@ -2970,7 +2971,9 @@ impl Tab {
                     field.push_str(text.trim());
                 }
             }
-            Some(Popup::Picker(p)) if p.kind != PickerKind::Schedules => {
+            Some(Popup::Picker(p))
+                if !matches!(p.kind, PickerKind::Schedules | PickerKind::ScheduleSend) =>
+            {
                 p.filter.push_str(&text.replace(['\r', '\n'], ""));
                 p.selected = 0;
             }
@@ -3349,7 +3352,7 @@ impl Tab {
             return self.move_queue(key.code == KeyCode::Up);
         }
         if !self.popups.is_empty() {
-            return self.popup_key(key);
+            return self.popup_key(key, link);
         }
         if key.code == KeyCode::Enter
             && key.kind == KeyEventKind::Repeat
@@ -3986,7 +3989,7 @@ impl Tab {
         }
     }
 
-    fn popup_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+    fn popup_key(&mut self, key: KeyEvent, link: &mut Link) -> Vec<Effect> {
         if matches!(self.popups.last(), Some(Popup::Inbox(_))) {
             return self.inbox_popup_key(key);
         }
@@ -4267,6 +4270,7 @@ impl Tab {
                             kind: crate::schedule::ScheduleKind::At,
                             spec: "1s".into(),
                             prompt: run.prompt.clone(),
+                            restore_prompt: None,
                         };
                         self.popups.pop();
                         return vec![effect];
@@ -4388,8 +4392,21 @@ impl Tab {
                         };
                         let kind = picker.kind.clone();
                         self.popups.pop();
+                        if kind == PickerKind::ScheduleSend {
+                            return self.pick_schedule_send(&id, link);
+                        }
                         self.pick(kind, id)
                     }
+                    KeyCode::Char('j' | 'k')
+                        if picker.kind == PickerKind::ScheduleSend
+                            && !key
+                                .modifiers
+                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        picker.step(key.code == KeyCode::Char('j'));
+                        Vec::new()
+                    }
+                    _ if picker.kind == PickerKind::ScheduleSend => Vec::new(),
                     _ => {
                         picker.filter_key(key);
                         Vec::new()
@@ -4420,6 +4437,7 @@ impl Tab {
             PickerKind::Palette
             | PickerKind::Remote
             | PickerKind::Schedules
+            | PickerKind::ScheduleSend
             | PickerKind::Search(_) => Vec::new(),
             PickerKind::Models => vec![Effect::Control {
                 op: ControlOp::SetModel(id),
@@ -5305,6 +5323,81 @@ impl Tab {
         })
     }
 
+    pub fn trigger_schedule_shortcut(&mut self, link: &mut Link) -> Vec<Effect> {
+        if self.queue_edit.is_some() {
+            self.hint = Some("请先结束队列编辑".into());
+            return Vec::new();
+        }
+        if self.editor.is_blank() {
+            let mut effects = self.run("/schedule", link).unwrap_or_else(|error| {
+                self.hint = Some(error);
+                Vec::new()
+            });
+            effects.append(&mut self.side);
+            return effects;
+        }
+        if self.session.is_none() {
+            self.hint = Some("没有活动会话".into());
+            return Vec::new();
+        }
+        self.show_picker(
+            PickerKind::ScheduleSend,
+            "定时 / 周期发送",
+            popup::schedule_send_rows(),
+            0,
+        );
+        Vec::new()
+    }
+
+    fn pick_schedule_send(&mut self, id: &str, link: &mut Link) -> Vec<Effect> {
+        if id == "custom" {
+            let draft = self.editor.text();
+            let trimmed = draft.trim();
+            self.queue_edit = None;
+            self.editor.set(&format!("/schedule <spec> {trimmed}"));
+            self.editor.move_cursor_to(0, "/schedule ".chars().count());
+            self.menu_index = 0;
+            self.menu_off = true;
+            self.hint =
+                Some("请修改 <spec>（如 10m、every:30m、\"cron:0 9 * * 1-5\"）后按 Enter".into());
+            return Vec::new();
+        }
+        let Some(&(_, label, Some((kind, spec)))) = popup::SCHEDULE_SEND_PRESETS
+            .iter()
+            .find(|&&(pid, ..)| pid == id)
+        else {
+            return Vec::new();
+        };
+        if !matches!(link, Link::Ready) {
+            if matches!(link, Link::Offline(_)) {
+                *link = Link::Connecting;
+                self.side.push(Effect::Connect);
+            }
+            self.hint = Some("连接中 · 草稿已保留".into());
+            return std::mem::take(&mut self.side);
+        }
+        let prompt = self.editor.expanded().trim().to_owned();
+        if prompt.is_empty() {
+            return Vec::new();
+        }
+        let Some(session) = self.session.clone() else {
+            self.hint = Some("没有活动会话".into());
+            return Vec::new();
+        };
+        self.queue_edit = None;
+        self.editor.clear();
+        self.menu_index = 0;
+        self.menu_off = false;
+        self.hint = Some(format!("正在添加定时发送（{label}）…"));
+        vec![Effect::ScheduleAdd {
+            session,
+            kind,
+            spec: spec.to_owned(),
+            prompt: prompt.clone(),
+            restore_prompt: Some(prompt),
+        }]
+    }
+
     fn run(&mut self, text: &str, link: &mut Link) -> Result<Vec<Effect>, String> {
         let command = commands::parse(text).map_err(|error| error.to_string())?;
         if self.busy && !command.runs_during_turn() {
@@ -5317,6 +5410,10 @@ impl Tab {
             }
             return Err("连接中 · 草稿已保留".into());
         }
+        self.execute_command(command)
+    }
+
+    fn execute_command(&mut self, command: Command) -> Result<Vec<Effect>, String> {
         Ok(match command {
             Command::Message(message) => {
                 if self.model.is_none() {
@@ -5523,6 +5620,7 @@ impl Tab {
                     kind,
                     spec,
                     prompt,
+                    restore_prompt: None,
                 }]
             }
             Command::Jobs => {
@@ -6020,6 +6118,34 @@ impl Tab {
             },
         };
         Ok(vec![Effect::Send(action, reply)])
+    }
+
+    /// Handle completion of `schedule/add`: record sent prompt on success, or
+    /// restore `original_prompt` when the input box is empty on failure.
+    pub fn schedule_added(
+        &mut self,
+        result: Result<String, String>,
+        restore_prompt: Option<String>,
+    ) {
+        match result {
+            Ok(text) => {
+                if self.hint.as_deref().is_some_and(|h| h.starts_with("正在")) {
+                    self.hint = None;
+                }
+                if let Some(prompt) = restore_prompt {
+                    self.editor.remember(&prompt);
+                }
+                self.notice(text);
+            }
+            Err(error) => {
+                if let Some(prompt) = restore_prompt
+                    && self.editor.is_blank()
+                {
+                    self.editor.set(&prompt);
+                }
+                self.hint = Some(error);
+            }
+        }
     }
 
     /// Handle completion of `schedule/remove`: clear countdown and picker row

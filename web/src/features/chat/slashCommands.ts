@@ -103,6 +103,7 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   { name: "/split", usage: "/split [session|terminal|files|port|off]", desc: "开启或切换双栏分屏工作台", group: "nav" },
   { name: "/wide", usage: "/wide", desc: "切换对话区宽屏 / 标准宽度", group: "nav" },
   { name: "/schedule", usage: "/schedule [every 30m 指令]", desc: "管理或添加会话定时任务", group: "tools" },
+  { name: "/automations", usage: "/automations", desc: "打开定时与周期自动化中心", group: "tools" },
   { name: "/sources", usage: "/sources", desc: "查看本会话网络检索与引用来源", group: "tools" },
   {
     name: "/handoff",
@@ -344,6 +345,9 @@ export async function executeSlashOrBang(
       return true;
     case "/jobs":
     case "/artifacts":
+      store.openRightTab("jobs");
+      return true;
+    case "/automations":
     case "/schedule": {
       if (cmd === "/schedule" && arg) {
         const parts = arg.split(/\s+/);
@@ -358,9 +362,15 @@ export async function executeSlashOrBang(
             prompt,
           });
           store.pushToast("ok", `已添加定时任务 (${kind} ${spec})`);
+          store.openRightTab("jobs");
+          return true;
         }
+        store.pushToast("warn", "用法: /schedule <at|every|cron> <规则> <指令>");
+        return true;
       }
-      store.openRightTab("jobs");
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("praxis:open-automations"));
+      }
       return true;
     }
     case "/sources":

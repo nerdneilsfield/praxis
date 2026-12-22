@@ -8,12 +8,15 @@ export interface TrayHostSummary {
   busyCount: number;
   decisionCount: number;
   gatewayCrashed: boolean;
+  hibernated?: boolean;
+  memoryMb?: number;
 }
 
 export interface TrayCallbacks {
   onShowMain: () => void;
   onOpenHub: () => void;
   onFocusProfile: (profileId: string) => void;
+  onHibernateAllIdle?: () => void;
   onQuit: () => void;
 }
 
@@ -24,17 +27,29 @@ function getElectron(): typeof import("electron") {
 
 function formatHostLabel(host: TrayHostSummary): string {
   const tags: string[] = [];
-  if (host.gatewayCrashed) {
-    tags.push("网关已崩溃");
+  if (host.hibernated) {
+    tags.push("已休眠 · 点击唤醒");
+    if (host.gatewayCrashed) {
+      tags.push("网关已崩溃");
+    }
+  } else {
+    if (host.gatewayCrashed) {
+      tags.push("网关已崩溃");
+    }
+    if (host.busyCount > 0) {
+      tags.push(`${host.busyCount} 运行中`);
+    }
+    if (host.decisionCount > 0) {
+      tags.push(`${host.decisionCount} 待审批`);
+    }
+    if (tags.length === 0) {
+      tags.push("空闲");
+    }
+    if (typeof host.memoryMb === "number") {
+      tags.push(`${host.memoryMb} MB`);
+    }
   }
-  if (host.busyCount > 0) {
-    tags.push(`${host.busyCount} 运行中`);
-  }
-  if (host.decisionCount > 0) {
-    tags.push(`${host.decisionCount} 待审批`);
-  }
-  const suffix = tags.length > 0 ? ` — ${tags.join(" / ")}` : " — 空闲";
-  return `${host.name} (${host.kind})${suffix}`;
+  return `${host.name} (${host.kind}) — ${tags.join(" · ")}`;
 }
 
 export class DesktopTrayManager {
@@ -109,6 +124,16 @@ export class DesktopTrayManager {
       }
       template.push({ type: "separator" });
     }
+
+    const hasHibernatable = hosts.some(
+      (h) => !h.hibernated && h.busyCount === 0 && h.decisionCount === 0,
+    );
+
+    template.push({
+      label: "休眠所有空闲后台窗口",
+      enabled: hasHibernatable,
+      click: () => this.callbacks?.onHibernateAllIdle?.(),
+    });
 
     template.push({
       label: "打开连接中心",

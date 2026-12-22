@@ -10,6 +10,7 @@ export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
   preferredTerminal: "auto",
   preventSleepWhenBusy: true,
   openAtLogin: false,
+  idleHibernateMinutes: 0,
 };
 
 export interface WindowBounds {
@@ -27,6 +28,7 @@ interface StoredSettingsFile {
 }
 
 const MAX_STRING_SETTING_LENGTH = 128;
+const MAX_IDLE_HIBERNATE_MINUTES = 1440;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
 export class SettingsStore {
@@ -88,6 +90,11 @@ export class SettingsStore {
         patch.preferredTerminal,
         "preferredTerminal",
         false,
+      );
+    }
+    if (patch.idleHibernateMinutes !== undefined) {
+      next.idleHibernateMinutes = normalizeIdleHibernateMinutes(
+        patch.idleHibernateMinutes,
       );
     }
 
@@ -200,6 +207,16 @@ function assertBoolean(value: unknown, field: string): boolean {
   return value;
 }
 
+function normalizeIdleHibernateMinutes(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new Error("idleHibernateMinutes 必须为有限数字");
+  }
+  return Math.min(
+    MAX_IDLE_HIBERNATE_MINUTES,
+    Math.max(0, Math.round(value)),
+  );
+}
+
 function normalizeSettingString(
   value: unknown,
   field: string,
@@ -297,6 +314,14 @@ function sanitizeSettings(raw: unknown): DesktopSettings {
       typeof r.openAtLogin === "boolean"
         ? r.openAtLogin
         : DEFAULT_DESKTOP_SETTINGS.openAtLogin,
+    idleHibernateMinutes:
+      typeof r.idleHibernateMinutes === "number" &&
+      Number.isFinite(r.idleHibernateMinutes)
+        ? Math.min(
+            MAX_IDLE_HIBERNATE_MINUTES,
+            Math.max(0, Math.round(r.idleHibernateMinutes)),
+          )
+        : DEFAULT_DESKTOP_SETTINGS.idleHibernateMinutes,
   };
 }
 

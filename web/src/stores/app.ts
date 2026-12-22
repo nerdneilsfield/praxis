@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { create } from "zustand";
 import { toast } from "sonner";
 import type {
@@ -12,6 +13,7 @@ import type {
 import type { ConnectionState } from "../rpc/client";
 import { abortSessionUploads } from "../rpc/auth";
 import type { DraftComment } from "../components/SelectionCommentBar";
+import type { DesktopBrowserState } from "../types/desktop";
 
 export type ThemeMode = "dark" | "light";
 export type JapanesePaletteId = "kinari" | "seiji" | "rikyu" | "sumi" | "kachi" | "kintsugi";
@@ -30,6 +32,7 @@ export type RightDrawerTab =
   | "web"
   | "memory"
   | "ports"
+  | "browser"
   | "trace"
   | "scripts";
 
@@ -394,6 +397,15 @@ export interface ToastNotice {
   id: number;
   kind: "info" | "ok" | "warn" | "error";
   text: string;
+}
+
+export interface PendingComposerAttach {
+  id: string;
+  sessionId?: string;
+  text?: string;
+  imageDataUrl?: string;
+  imageName?: string;
+  autoSend?: boolean;
 }
 
 export interface AppNotificationItem {
@@ -869,6 +881,9 @@ interface AppStore {
   diffTurnTarget: DiffTurnTarget | null;
   toasts: ToastNotice[];
   pinnedApps: PinnedApp[];
+  nativeBrowserSuspendCount: number;
+  nativeBrowserState: DesktopBrowserState | null;
+  pendingComposerAttaches: PendingComposerAttach[];
 
   setTheme: (theme: ThemeMode) => void;
   toggleTheme: () => void;
@@ -1005,12 +1020,21 @@ interface AppStore {
   clearDiffTurnTarget: () => void;
   pushToast: (kind: ToastNotice["kind"], text: string) => void;
   dismissToast: (id: number) => void;
+
+  // Native Browser & Pending Composer Attaches
+  suspendNativeBrowser: () => void;
+  resumeNativeBrowser: () => void;
+  setNativeBrowserState: (state: DesktopBrowserState | null) => void;
+  enqueueComposerAttach: (item: Omit<PendingComposerAttach, "id">) => void;
+  consumeComposerAttachesFor: (sessionId: string) => PendingComposerAttach[];
 }
 
 let nextToastId = 1;
 let nextOpenFileNonce = 1;
 let nextDiffTurnNonce = 1;
 let nextNotificationSeq = 1;
+let nextComposerAttachSeq = 1;
+const MAX_PENDING_COMPOSER_ATTACHES = 10;
 
 export const useAppStore = create<AppStore>((set, get) => {
   const initialOpenTabs = loadSavedTabs();
@@ -1101,6 +1125,13 @@ export const useAppStore = create<AppStore>((set, get) => {
     }
 
     const drafts = cleanupSessionDraft(s.drafts, closedSessionIds);
+    const closedSessionSet = new Set(closedSessionIds);
+    const pendingComposerAttaches =
+      closedSessionSet.size > 0
+        ? s.pendingComposerAttaches.filter(
+            (item) => !item.sessionId || !closedSessionSet.has(item.sessionId),
+          )
+        : s.pendingComposerAttaches;
 
     set({
       openTabs,
@@ -1109,6 +1140,9 @@ export const useAppStore = create<AppStore>((set, get) => {
       activeSessionId,
       activeTerminalTabId,
       ...(drafts !== s.drafts ? { drafts } : {}),
+      ...(pendingComposerAttaches.length !== s.pendingComposerAttaches.length
+        ? { pendingComposerAttaches }
+        : {}),
     });
 
     return { closedTerminalIds };
@@ -1179,6 +1213,9 @@ export const useAppStore = create<AppStore>((set, get) => {
   diffTurnTarget: null,
   toasts: [],
   pinnedApps: loadPinnedApps(),
+  nativeBrowserSuspendCount: 0,
+  nativeBrowserState: null,
+  pendingComposerAttaches: [],
 
   setTheme: (theme) => {
     const nextPalette: JapanesePaletteId =
@@ -1558,6 +1595,9 @@ export const useAppStore = create<AppStore>((set, get) => {
           nextTermMru?.id ?? s.openTerminalTabs[s.openTerminalTabs.length - 1].id;
       }
       const drafts = cleanupSessionDraft(s.drafts, sessionId);
+      const pendingComposerAttaches = s.pendingComposerAttaches.filter(
+        (item) => item.sessionId !== sessionId,
+      );
       return {
         openTabs,
         tabMru,
@@ -1565,6 +1605,9 @@ export const useAppStore = create<AppStore>((set, get) => {
         activeSessionId,
         activeTerminalTabId,
         ...(drafts !== s.drafts ? { drafts } : {}),
+        ...(pendingComposerAttaches.length !== s.pendingComposerAttaches.length
+          ? { pendingComposerAttaches }
+          : {}),
       };
     }),
 
@@ -2502,5 +2545,55 @@ export const useAppStore = create<AppStore>((set, get) => {
   },
   dismissToast: (id) =>
     set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
+
+  suspendNativeBrowser: () =>
+    set((s) => ({ nativeBrowserSuspendCount: s.nativeBrowserSuspendCount + 1 })),
+  resumeNativeBrowser: () =>
+    set((s) => ({ nativeBrowserSuspendCount: Math.max(0, s.nativeBrowserSuspendCount - 1) })),
+  setNativeBrowserState: (nativeBrowserState) => set({ nativeBrowserState }),
+  enqueueComposerAttach: (item) =>
+    set((s) => {
+      const next = [
+        ...s.pendingComposerAttaches,
+        {
+          ...item,
+          id: `attach-${Date.now()}-${nextComposerAttachSeq++}`,
+        },
+      ];
+      return {
+        pendingComposerAttaches:
+          next.length > MAX_PENDING_COMPOSER_ATTACHES
+            ? next.slice(-MAX_PENDING_COMPOSER_ATTACHES)
+            : next,
+      };
+    }),
+  consumeComposerAttachesFor: (sessionId) => {
+    const all = get().pendingComposerAttaches;
+    if (all.length === 0) return [];
+    const matched: PendingComposerAttach[] = [];
+    const remaining: PendingComposerAttach[] = [];
+    for (const item of all) {
+      if (item.sessionId === sessionId || !item.sessionId) {
+        matched.push(item);
+      } else {
+        remaining.push(item);
+      }
+    }
+    if (matched.length > 0) {
+      set({ pendingComposerAttaches: remaining });
+    }
+    return matched;
+  },
   };
 });
+
+export function useSuspendNativeBrowser(active: boolean): void {
+  useEffect(() => {
+    if (!active) return;
+    const { suspendNativeBrowser, resumeNativeBrowser } = useAppStore.getState();
+    suspendNativeBrowser();
+    return () => {
+      resumeNativeBrowser();
+    };
+  }, [active]);
+}

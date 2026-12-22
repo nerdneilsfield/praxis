@@ -3915,6 +3915,10 @@ impl App {
             }
             KeyCode::Char('a') => return vec![(id, Effect::AgentProfiles)],
             KeyCode::Char('b') => self.tabs[self.active].toggle_btw(),
+            KeyCode::Char('s') => {
+                let effects = self.tabs[self.active].trigger_schedule_shortcut(&mut self.link);
+                return self.absorb(id, effects);
+            }
             KeyCode::Char('o') => self.tabs[self.active].open_outline(),
             KeyCode::Char('q') => self.tabs[self.active].open_inbox(),
             KeyCode::Char('v') if self.cfg.fullscreen => self.enter_body(),
