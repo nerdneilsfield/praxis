@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, sync::Arc};
 
 const ARTIFACT_CHUNK_LIMIT: u64 = 64 * 1024;
-const SANDBOX_CSP: &str =
-    "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; sandbox";
+const SANDBOX_CSP: &str = "default-src 'none'; img-src 'self' data: blob:; media-src 'self' data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline' 'unsafe-eval'; font-src 'self' data:; sandbox allow-scripts allow-downloads allow-popups";
+const MEDIA_CSP: &str = "default-src 'none'; img-src 'self' data: blob:; media-src 'self' data: blob:; style-src 'unsafe-inline'; object-src 'self' blob:";
 
 /// `GET /api/blobs/{session_id}/{sha256}` — immutable image blob proxy.
 pub async fn blob_handler(
@@ -92,9 +92,9 @@ pub async fn artifact_token_handler(
     headers: HeaderMap,
     Json(body): Json<ArtifactTokenRequest>,
 ) -> Response {
-    if !state.auth.check_origin(&headers, peer.ip()) {
+    if let Err(msg) = state.auth.verify_origin(&headers, peer.ip()) {
         tracing::warn!(peer = %peer.ip(), "rejected cross-origin artifact token request");
-        return (StatusCode::FORBIDDEN, "cross-origin request rejected").into_response();
+        return (StatusCode::FORBIDDEN, msg).into_response();
     }
     if !state.auth.is_authenticated(&headers, peer.ip()) {
         tracing::warn!(peer = %peer.ip(), "rejected unauthenticated artifact token request");
@@ -272,7 +272,7 @@ pub async fn artifact_download_handler(
                 .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
         )
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .header(header::CONTENT_SECURITY_POLICY, SANDBOX_CSP)
+        .header(header::CONTENT_SECURITY_POLICY, csp_for_mime(&mime))
         .header(header::CACHE_CONTROL, "private, no-store");
     if first.size > 0 && !first.capped {
         builder = builder.header(header::CONTENT_LENGTH, first.size.to_string());
@@ -288,7 +288,7 @@ pub struct RawFileQuery {
     pub path: String,
 }
 
-/// `GET /api/files/raw?workspace=...&path=...` — serve workspace file bytes with ETag caching.
+/// `GET /api/files/raw?workspace=...&path=...` — stream workspace or owner-readable files with ETag caching.
 pub async fn file_raw_handler(
     State(state): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -300,6 +300,21 @@ pub async fn file_raw_handler(
         tracing::warn!(peer = %peer.ip(), workspace = %query.workspace, path = %redacted_path, "rejected unauthenticated raw file request");
         return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
     }
+
+    #[cfg(feature = "local")]
+    if state.remote_host.is_none() {
+        return serve_local_raw_file(&headers, &query, &redacted_path).await;
+    }
+
+    serve_remote_raw_file(&state, &headers, query, &redacted_path).await
+}
+
+async fn serve_remote_raw_file(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: RawFileQuery,
+    redacted_path: &str,
+) -> Response {
     let if_revision = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
@@ -340,11 +355,10 @@ pub async fn file_raw_handler(
         return (StatusCode::BAD_GATEWAY, "invalid file base64").into_response();
     };
 
-    let mime = mime_guess::from_path(&res.path)
-        .first_or_octet_stream()
-        .to_string();
+    let mime = content_type_for_path(&res.path);
     let content_type = HeaderValue::from_str(&mime)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let csp = HeaderValue::from_static(csp_for_mime(&mime));
 
     (
         StatusCode::OK,
@@ -359,14 +373,366 @@ pub async fn file_raw_handler(
                 header::X_CONTENT_TYPE_OPTIONS,
                 HeaderValue::from_static("nosniff"),
             ),
-            (
-                header::CONTENT_SECURITY_POLICY,
-                HeaderValue::from_static(SANDBOX_CSP),
-            ),
+            (header::CONTENT_SECURITY_POLICY, csp),
         ],
         bytes,
     )
         .into_response()
+}
+
+#[cfg(feature = "local")]
+async fn serve_local_raw_file(
+    headers: &HeaderMap,
+    query: &RawFileQuery,
+    redacted_path: &str,
+) -> Response {
+    use std::io::SeekFrom;
+    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+
+    let resolved = match resolve_owner_raw_file(&query.workspace, &query.path).await {
+        Ok(p) => p,
+        Err((status, msg)) => return (status, msg).into_response(),
+    };
+
+    let pre_meta = match tokio::fs::metadata(&resolved).await {
+        Ok(m) => m,
+        Err(err) => {
+            let status = io_error_status(&err);
+            return (status, format!("cannot stat {redacted_path}: {err}")).into_response();
+        }
+    };
+    if !pre_meta.is_file() {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("{redacted_path} is not a regular file"),
+        )
+            .into_response();
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let std_file = match opts.open(&resolved) {
+        Ok(f) => f,
+        Err(err) => {
+            let status = io_error_status(&err);
+            return (status, format!("cannot read {redacted_path}: {err}")).into_response();
+        }
+    };
+    let mut file = tokio::fs::File::from_std(std_file);
+    let meta = match file.metadata().await {
+        Ok(m) => m,
+        Err(err) => {
+            return (
+                io_error_status(&err),
+                format!("cannot stat {redacted_path}: {err}"),
+            )
+                .into_response();
+        }
+    };
+    if !meta.is_file() {
+        return (
+            StatusCode::BAD_REQUEST,
+            format!("{redacted_path} is not a regular file"),
+        )
+            .into_response();
+    }
+
+    let etag_inner = metadata_etag(&meta);
+    let etag_quoted = format!("\"{etag_inner}\"");
+    let etag_header =
+        HeaderValue::from_str(&etag_quoted).unwrap_or_else(|_| HeaderValue::from_static("\"0\""));
+
+    if if_none_match_hits(headers, &etag_inner) {
+        return (StatusCode::NOT_MODIFIED, [(header::ETAG, etag_header)]).into_response();
+    }
+
+    let total_len = meta.len();
+    let mime = content_type_for_path(&resolved.to_string_lossy());
+    let content_type = HeaderValue::from_str(&mime)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let csp = csp_for_mime(&mime);
+
+    let (status, content_len, content_range) = match headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+    {
+        Some(range_raw) if range_raw.trim().starts_with("bytes=") && !range_raw.contains(',') => {
+            match parse_byte_range(range_raw, total_len) {
+                Some((start, end)) => {
+                    if let Err(err) = file.seek(SeekFrom::Start(start)).await {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("cannot seek {redacted_path}: {err}"),
+                        )
+                            .into_response();
+                    }
+                    let len = end - start + 1;
+                    (
+                        StatusCode::PARTIAL_CONTENT,
+                        len,
+                        Some(format!("bytes {start}-{end}/{total_len}")),
+                    )
+                }
+                None => {
+                    return Response::builder()
+                        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                        .header(header::CONTENT_RANGE, format!("bytes */{total_len}"))
+                        .header(header::ACCEPT_RANGES, "bytes")
+                        .body(Body::empty())
+                        .unwrap_or_else(|_| StatusCode::RANGE_NOT_SATISFIABLE.into_response());
+                }
+            }
+        }
+        _ => (StatusCode::OK, total_len, None),
+    };
+
+    let stream =
+        futures_util::stream::try_unfold((file, content_len), |(mut file, remaining)| async move {
+            if remaining == 0 {
+                return Ok::<_, std::io::Error>(None);
+            }
+            let chunk_size = remaining.min(64 * 1024) as usize;
+            let mut buf = vec![0u8; chunk_size];
+            let n = file.read(&mut buf).await?;
+            if n == 0 {
+                return Ok(None);
+            }
+            buf.truncate(n);
+            Ok(Some((buf, (file, remaining - n as u64))))
+        });
+
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::ETAG, etag_header)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, content_len.to_string())
+        .header(header::CACHE_CONTROL, "private, no-cache")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::CONTENT_SECURITY_POLICY, csp);
+    if let Some(range) = content_range {
+        builder = builder.header(header::CONTENT_RANGE, range);
+    }
+    builder
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[cfg(feature = "local")]
+async fn resolve_owner_raw_file(
+    workspace_raw: &str,
+    path_raw: &str,
+) -> std::result::Result<std::path::PathBuf, (StatusCode, String)> {
+    use std::path::{Path, PathBuf};
+
+    if path_raw.is_empty() || path_raw.contains('\0') {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "file path is empty or invalid".to_owned(),
+        ));
+    }
+    let ws_expanded = PathBuf::from(shellexpand::tilde(workspace_raw).as_ref());
+    let root = tokio::fs::canonicalize(&ws_expanded)
+        .await
+        .map_err(|err| (StatusCode::BAD_REQUEST, format!("invalid workspace: {err}")))?;
+
+    let expanded_cow = if path_raw == "~"
+        || path_raw.starts_with("~/")
+        || (cfg!(windows) && path_raw.starts_with("~\\"))
+    {
+        shellexpand::tilde(path_raw)
+    } else {
+        std::borrow::Cow::Borrowed(path_raw)
+    };
+    let raw_path = Path::new(expanded_cow.as_ref());
+
+    let candidate = if raw_path.is_absolute() {
+        if let Ok(rel) = raw_path.strip_prefix(&root) {
+            let clean = clean_owner_rel(rel)?;
+            root.join(clean)
+        } else {
+            raw_path.to_path_buf()
+        }
+    } else {
+        let clean = clean_owner_rel(raw_path)?;
+        root.join(clean)
+    };
+
+    tokio::fs::canonicalize(&candidate).await.map_err(|err| {
+        let status = io_error_status(&err);
+        (status, format!("cannot open {path_raw}: {err}"))
+    })
+}
+
+#[cfg(feature = "local")]
+fn clean_owner_rel(
+    rel: &std::path::Path,
+) -> std::result::Result<std::path::PathBuf, (StatusCode, String)> {
+    use std::path::{Component, PathBuf};
+
+    let mut clean = PathBuf::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => clean.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !clean.pop() {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "file path escapes workspace".to_owned(),
+                    ));
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "file path escapes workspace".to_owned(),
+                ));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "file path is empty".to_owned()));
+    }
+    Ok(clean)
+}
+
+#[cfg(feature = "local")]
+fn io_error_status(err: &std::io::Error) -> StatusCode {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+        std::io::ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
+        _ => StatusCode::BAD_GATEWAY,
+    }
+}
+
+#[cfg(feature = "local")]
+fn metadata_etag(meta: &std::fs::Metadata) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut h = Sha256::new();
+    h.update(meta.len().to_le_bytes());
+    if let Ok(mtime) = meta.modified()
+        && let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH)
+    {
+        h.update(dur.as_secs().to_le_bytes());
+        h.update(dur.subsec_nanos().to_le_bytes());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        h.update(meta.dev().to_le_bytes());
+        h.update(meta.ino().to_le_bytes());
+        h.update(meta.ctime().to_le_bytes());
+        h.update(meta.ctime_nsec().to_le_bytes());
+    }
+    let digest = h.finalize();
+    digest[..12].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(feature = "local")]
+fn if_none_match_hits(headers: &HeaderMap, etag_inner: &str) -> bool {
+    headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| {
+            raw.split(',').any(|item| {
+                let t = item.trim();
+                if t == "*" {
+                    return true;
+                }
+                let t = t.strip_prefix("W/").unwrap_or(t).trim().trim_matches('"');
+                t == etag_inner
+            })
+        })
+}
+
+#[cfg(feature = "local")]
+fn parse_byte_range(raw: &str, total_len: u64) -> Option<(u64, u64)> {
+    if total_len == 0 {
+        return None;
+    }
+    let spec = raw.trim().strip_prefix("bytes=")?.trim();
+    let (start_s, end_s) = spec.split_once('-')?;
+    let start_s = start_s.trim();
+    let end_s = end_s.trim();
+    if start_s.is_empty() {
+        let suffix: u64 = end_s.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total_len.saturating_sub(suffix);
+        return Some((start, total_len - 1));
+    }
+    let start: u64 = start_s.parse().ok()?;
+    if start >= total_len {
+        return None;
+    }
+    let end = if end_s.is_empty() {
+        total_len - 1
+    } else {
+        let parsed: u64 = end_s.parse().ok()?;
+        if parsed < start {
+            return None;
+        }
+        parsed.min(total_len - 1)
+    };
+    Some((start, end))
+}
+
+fn content_type_for_path(path: &str) -> String {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("html" | "htm") => return "text/html; charset=utf-8".to_owned(),
+        Some("css") => return "text/css; charset=utf-8".to_owned(),
+        Some("json") => return "application/json; charset=utf-8".to_owned(),
+        Some(
+            "txt" | "log" | "md" | "markdown" | "ts" | "tsx" | "jsx" | "mts" | "cts" | "rs"
+            | "toml" | "yaml" | "yml" | "sh" | "bash" | "zsh" | "py" | "go" | "c" | "h" | "cpp"
+            | "hpp" | "java" | "kt" | "swift" | "rb" | "php" | "sql" | "ini" | "conf" | "env"
+            | "csv",
+        ) => return "text/plain; charset=utf-8".to_owned(),
+        Some("pdf") => return "application/pdf".to_owned(),
+        Some("webp") => return "image/webp".to_owned(),
+        Some("avif") => return "image/avif".to_owned(),
+        Some("svg") => return "image/svg+xml".to_owned(),
+        Some("mp4") => return "video/mp4".to_owned(),
+        Some("webm") => return "video/webm".to_owned(),
+        Some("mov") => return "video/quicktime".to_owned(),
+        Some("mkv") => return "video/x-matroska".to_owned(),
+        Some("mp3") => return "audio/mpeg".to_owned(),
+        Some("wav") => return "audio/wav".to_owned(),
+        Some("ogg") => return "audio/ogg".to_owned(),
+        Some("flac") => return "audio/flac".to_owned(),
+        Some("m4a") => return "audio/mp4".to_owned(),
+        Some("aac") => return "audio/aac".to_owned(),
+        _ => {}
+    }
+    mime_guess::from_path(path)
+        .first_or_octet_stream()
+        .to_string()
+}
+
+fn csp_for_mime(mime: &str) -> &'static str {
+    let base = mime.split(';').next().unwrap_or(mime).trim();
+    if base.eq_ignore_ascii_case("text/html")
+        || base.eq_ignore_ascii_case("application/xhtml+xml")
+        || base.eq_ignore_ascii_case("image/svg+xml")
+        || base.eq_ignore_ascii_case("application/xml")
+        || base.eq_ignore_ascii_case("text/xml")
+    {
+        SANDBOX_CSP
+    } else {
+        MEDIA_CSP
+    }
 }
 
 fn token_prefix(token: &str) -> &str {
@@ -416,4 +782,71 @@ fn media_rpc_err_response(endpoint: &str, target: &str, msg: &str) -> Response {
         );
     }
     (status, msg.to_owned()).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_type_and_csp_align_for_html_and_media() {
+        assert_eq!(
+            content_type_for_path("index.html"),
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(content_type_for_path("app.ts"), "text/plain; charset=utf-8");
+        assert_eq!(content_type_for_path("doc.pdf"), "application/pdf");
+        assert_eq!(content_type_for_path("clip.mp4"), "video/mp4");
+
+        let html_csp = csp_for_mime("text/html; charset=utf-8");
+        assert!(html_csp.contains("allow-scripts"));
+        assert!(html_csp.contains("allow-downloads"));
+        assert!(html_csp.contains("allow-popups"));
+        assert!(!html_csp.contains("allow-same-origin"));
+
+        let pdf_csp = csp_for_mime("application/pdf");
+        assert!(!pdf_csp.contains("sandbox"));
+    }
+
+    #[cfg(feature = "local")]
+    #[test]
+    fn parse_byte_range_handles_full_open_suffix_and_invalid() {
+        assert_eq!(parse_byte_range("bytes=0-9", 100), Some((0, 9)));
+        assert_eq!(parse_byte_range("bytes=90-", 100), Some((90, 99)));
+        assert_eq!(parse_byte_range("bytes=-10", 100), Some((90, 99)));
+        assert_eq!(parse_byte_range("bytes=50-999", 100), Some((50, 99)));
+        assert_eq!(parse_byte_range("bytes=100-", 100), None);
+        assert_eq!(parse_byte_range("bytes=10-5", 100), None);
+        assert_eq!(parse_byte_range("bytes=0-0", 0), None);
+    }
+
+    #[cfg(all(feature = "local", unix))]
+    #[tokio::test]
+    async fn resolve_owner_raw_file_allows_symlinks_and_external_abs_but_blocks_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let ext = dir.path().join("ext");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(ext.join("log.txt"), "hi").unwrap();
+        std::os::unix::fs::symlink(ext.join("log.txt"), ws.join("link.txt")).unwrap();
+
+        let resolved_link = resolve_owner_raw_file(&ws.display().to_string(), "link.txt")
+            .await
+            .unwrap();
+        assert_eq!(resolved_link, ext.join("log.txt").canonicalize().unwrap());
+
+        let resolved_abs = resolve_owner_raw_file(
+            &ws.display().to_string(),
+            ext.join("log.txt").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved_abs, ext.join("log.txt").canonicalize().unwrap());
+
+        let err = resolve_owner_raw_file(&ws.display().to_string(), "../ext/log.txt")
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+    }
 }

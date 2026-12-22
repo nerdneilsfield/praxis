@@ -675,9 +675,6 @@ fn read_version(path: &Path) -> Result<Option<Version>> {
     if !kind.is_file() {
         return Err(format!("undo refuses special file {}", path.display()).into());
     }
-    if metadata.nlink() != 1 {
-        return Err(format!("undo refuses hard-linked file {}", path.display()).into());
-    }
     if metadata.len() > MAX_FILE_BYTES as u64 {
         return Err(format!(
             "undo refuses file over {MAX_FILE_BYTES} bytes: {}",
@@ -695,7 +692,6 @@ fn read_checked(path: &Path, metadata: &fs::Metadata) -> Result<Version> {
         .open(path)?;
     let opened = file.metadata()?;
     if !opened.file_type().is_file()
-        || opened.nlink() != 1
         || opened.dev() != metadata.dev()
         || opened.ino() != metadata.ino()
         || opened.len() > MAX_FILE_BYTES as u64
@@ -761,10 +757,7 @@ fn scan(root: &Path, state: &Path) -> Result<Scan> {
             scan.excluded.insert(relative.into());
             continue;
         };
-        if !metadata.file_type().is_file()
-            || metadata.nlink() != 1
-            || metadata.len() > MAX_FILE_BYTES as u64
-        {
+        if !metadata.file_type().is_file() || metadata.len() > MAX_FILE_BYTES as u64 {
             scan.excluded.insert(relative.into());
             continue;
         }
@@ -1215,5 +1208,23 @@ mod tests {
         let scan = super::scan(root.path(), &root.path().join("state")).unwrap();
         assert!(scan.included.contains_key("kept"));
         assert!(scan.excluded.contains(Path::new("locked")));
+    }
+
+    #[test]
+    fn hard_links_are_included_while_symlinks_remain_excluded() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.txt");
+        let hard = root.path().join("hard.txt");
+        let link = root.path().join("sym.txt");
+        fs::write(&source, "shared").unwrap();
+        fs::hard_link(&source, &hard).unwrap();
+        std::os::unix::fs::symlink(&source, &link).unwrap();
+
+        let scan = super::scan(root.path(), &root.path().join("state")).unwrap();
+        assert!(scan.included.contains_key("source.txt"));
+        assert!(scan.included.contains_key("hard.txt"));
+        assert!(scan.excluded.contains(Path::new("sym.txt")));
+        assert!(super::read_version(&hard).unwrap().is_some());
+        assert!(super::read_version(&link).is_err());
     }
 }

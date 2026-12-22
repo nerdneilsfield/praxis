@@ -510,7 +510,7 @@ fn a2_refine_confirmation_scope_and_no_tools() -> Result<()> {
     assert_eq!(script.seen.len(), 2);
     assert_eq!(fs::read_to_string(&memory)?, "project memory v3");
 
-    // Paths outside the memory directory, other file types, links and
+    // Paths outside the memory directory, other file types, symlinks and
     // AGENTS.md are refused before anything is shown or written.
     std::os::unix::fs::symlink(workspace.join("AGENTS.md"), memories.join("link.md"))?;
     fs::hard_link(workspace.join("AGENTS.md"), memories.join("hard.md"))?;
@@ -522,7 +522,6 @@ fn a2_refine_confirmation_scope_and_no_tools() -> Result<()> {
         "notes.txt",
         "..",
         "link.md",
-        "hard.md",
         "a\nb.md",
     ] {
         let mut model = once(proposal(json!([{"path": name, "content": "forged"}])));
@@ -531,6 +530,17 @@ fn a2_refine_confirmation_scope_and_no_tools() -> Result<()> {
         assert!(outcome.is_err(), "{name}");
         assert!(script.seen.is_empty(), "{name}");
     }
+    // A regular hard link can be refined atomically (new inode) without altering its sibling link.
+    let mut model = once(proposal(
+        json!([{"path": "hard.md", "content": "detached memory"}]),
+    ));
+    let mut script = Script::new(&[true]);
+    let report = session.refine(&config, &mut model, false, &mut script)?;
+    assert!(report.contains("applied hard.md"), "{report}");
+    assert_eq!(
+        fs::read_to_string(memories.join("hard.md"))?,
+        "detached memory"
+    );
     assert_eq!(
         fs::read_to_string(workspace.join("AGENTS.md"))?,
         "project agents v1"
@@ -645,17 +655,16 @@ fn a2_refine_confirmation_scope_and_no_tools() -> Result<()> {
     fs::rename(memories.with_extension("moved"), &memories)?;
     assert_eq!(fs::read_to_string(&memory)?, "trailing\n");
 
-    // The snapshot is untouched and the proposals stay in the conversation.
+    // Accepted /refine writes auto-reload the snapshot so the next turn sees the latest
+    // accepted memory immediately, while rejected/errored refines do not reload.
     let mut model = once(reply("after"));
     assert_eq!(session.turn(&mut model, "zeta")?, "after");
     let sent = instructions(&model.requests[0]);
     assert!(
-        sent.contains("project memory v1") && sent.contains("global memory v1"),
+        sent.contains("created after approval") && sent.contains("global memory v2"),
         "{sent}"
     );
-    for newer in ["project memory v2", "project memory v3", "global memory v2"] {
-        assert!(!sent.contains(newer), "{sent}");
-    }
+    assert!(!sent.contains("trailing\n"), "{sent}");
     let input = model.requests[0]["input"].as_array().expect("input");
     assert!(
         input.iter().any(|item| item["content"]
@@ -677,7 +686,10 @@ fn a2_refine_confirmation_scope_and_no_tools() -> Result<()> {
         [session.id()],
         |r| r.get(0),
     )?;
-    assert_eq!(snapshots, 1);
+    assert!(
+        snapshots > 1,
+        "expected auto-reload snapshots, got {snapshots}"
+    );
     Ok(())
 }
 
@@ -748,9 +760,16 @@ fn a4_linked_entry_is_refused_before_it_is_read() -> Result<()> {
     );
     assert!(script.seen.is_empty());
     assert_eq!(events()?, before, "the history gained events");
-    assert!(session.reload(&config).is_err(), "reload read the link");
-    assert!(Session::create(&config).is_err(), "create read the link");
-    assert_eq!(events()?, before, "the history gained events");
+    // Reading symlinked instruction/memory entries (e.g. stow/dotfiles) must not break reload or session creation,
+    // while `refine` above still refused to overwrite the symlinked target.
+    assert!(
+        session.reload(&config).is_ok(),
+        "reload should read symlinked entry"
+    );
+    assert!(
+        Session::create(&config).is_ok(),
+        "create should read symlinked entry"
+    );
 
     // The directory that holds it becomes a link instead.
     fs::remove_file(&memory)?;
@@ -777,9 +796,16 @@ fn a4_linked_entry_is_refused_before_it_is_read() -> Result<()> {
     );
     assert!(script.seen.is_empty());
     assert_eq!(events()?, before, "the history gained events");
-    assert!(session.reload(&config).is_err(), "reload read the link");
-    assert!(Session::create(&config).is_err(), "create read the link");
-    assert_eq!(events()?, before, "the history gained events");
+    // Reading symlinked instruction/memory entries (e.g. stow/dotfiles) must not break reload or session creation,
+    // while `refine` above still refused to overwrite the symlinked target.
+    assert!(
+        session.reload(&config).is_ok(),
+        "reload should read symlinked entry"
+    );
+    assert!(
+        Session::create(&config).is_ok(),
+        "create should read symlinked entry"
+    );
 
     // With the real files back the session keeps working.
     fs::remove_file(&memories)?;

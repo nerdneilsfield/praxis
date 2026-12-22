@@ -5226,10 +5226,15 @@ impl Tab {
             }],
             Command::Plan(Some(prompt)) => {
                 if self.busy {
+                    let mut effects = Vec::new();
                     if self.mode != Mode::Plan {
-                        return Err("回合进行中，请等待结束后再切换计划模式".into());
+                        effects.push(Effect::Control {
+                            op: ControlOp::SetMode(Mode::Plan),
+                            session: self.session.clone(),
+                        });
                     }
-                    self.queue(prompt, None, self.editor.attached())?
+                    effects.extend(self.queue(prompt, None, self.editor.attached())?);
+                    effects
                 } else {
                     let images = self.editor.attached();
                     let ensure_mode = (self.mode != Mode::Plan).then_some(Mode::Plan);

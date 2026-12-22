@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::{
     fs,
     io::{self, ErrorKind},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::PermissionsExt,
     path::{Component, Path, PathBuf},
 };
 
@@ -37,15 +37,38 @@ pub trait Approver {
     }
 }
 
+/// Outcome of parsing a batch confirmation line (`[y/N/a(all)/q(quit)]`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BatchAnswer {
+    Yes,
+    No,
+    All,
+    Quit,
+}
+
+/// Parse one line of input for a batch confirmation prompt. Control characters
+/// (including `\r`) always reject the prompt.
+pub fn parse_batch_answer(line: &str) -> BatchAnswer {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    if line.chars().any(char::is_control) {
+        return BatchAnswer::No;
+    }
+    let line = line.trim();
+    if line.eq_ignore_ascii_case("y") || line.eq_ignore_ascii_case("yes") {
+        BatchAnswer::Yes
+    } else if line.eq_ignore_ascii_case("a") || line.eq_ignore_ascii_case("all") {
+        BatchAnswer::All
+    } else if line.eq_ignore_ascii_case("q") || line.eq_ignore_ascii_case("quit") {
+        BatchAnswer::Quit
+    } else {
+        BatchAnswer::No
+    }
+}
+
 /// Only a literal yes on its own line accepts a diff. Anything else, including
 /// a line that carries control characters, leaves the file untouched.
 pub fn accept_answer(line: &str) -> bool {
-    let line = line.strip_suffix('\n').unwrap_or(line);
-    if line.chars().any(char::is_control) {
-        return false;
-    }
-    let line = line.trim();
-    line.eq_ignore_ascii_case("y") || line.eq_ignore_ascii_case("yes")
+    matches!(parse_batch_answer(line), BatchAnswer::Yes)
 }
 
 #[cfg(feature = "local")]
@@ -122,7 +145,7 @@ pub(crate) fn guard(root: &Path, dir: &Path) -> Result<()> {
 
 /// Resolve one proposed name inside the memory directory. Only a plain
 /// Markdown file name of that directory is allowed: no directories, no
-/// traversal, no AGENTS.md, and nothing that is a link or shares its inode.
+/// traversal, no AGENTS.md, and nothing that is a symbolic link or special file.
 #[cfg(feature = "local")]
 pub(crate) fn target(root: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
     let mut parts = Path::new(name).components();
@@ -147,7 +170,7 @@ pub(crate) fn target(root: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// A regular file that nothing else links to, or a name that does not exist.
+/// A regular file, or a name that does not exist.
 #[cfg(feature = "local")]
 pub(crate) fn plain(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
@@ -156,9 +179,6 @@ pub(crate) fn plain(path: &Path) -> Result<()> {
         }
         Ok(meta) if !meta.is_file() => {
             Err(format!("refine refused {}: not a regular file", path.display()).into())
-        }
-        Ok(meta) if meta.nlink() > 1 => {
-            Err(format!("refine refused {}: hard link", path.display()).into())
         }
         Ok(_) => Ok(()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
@@ -421,6 +441,50 @@ pub(crate) fn distill_instruction(goal: &str, global: bool, dir: Option<&Path>) 
     )
 }
 
+/// Resolve the distill root `dir` under `root`. Allows `dir` itself (such as
+/// `~/.config/praxis/skills` -> `~/.agents/skills`) to be a symlink to an
+/// existing directory by canonicalizing `dir`, while refusing `..` traversal,
+/// `.git`, and symlinks in intermediate directories between `root` and `dir`.
+#[cfg(feature = "local")]
+fn resolve_distill_root(root: &Path, dir: &Path) -> Result<PathBuf> {
+    let relative = dir.strip_prefix(root).map_err(|_| {
+        format!(
+            "refine refused {}: outside {}",
+            dir.display(),
+            root.display()
+        )
+    })?;
+    for part in relative.components() {
+        let Component::Normal(name) = part else {
+            return Err(format!("refine refused {}: not a plain directory", dir.display()).into());
+        };
+        if name
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(".git"))
+        {
+            return Err(format!("distill refused {}: .git is protected", dir.display()).into());
+        }
+    }
+    if let Some(parent) = dir.parent()
+        && parent.starts_with(root)
+        && parent != dir
+    {
+        guard(root, parent)?;
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(_) => {
+            let meta =
+                fs::metadata(dir).map_err(|e| format!("refine refused {}: {e}", dir.display()))?;
+            if !meta.is_dir() {
+                return Err(format!("refine refused {}: not a directory", dir.display()).into());
+            }
+            fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()).into())
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(dir.to_path_buf()),
+        Err(e) => Err(format!("{}: {e}", dir.display()).into()),
+    }
+}
+
 /// Validate, preview and write a distill `files` JSON proposal under `dir`
 /// (with `root` checked as the trusted ancestor of `dir`).
 #[cfg(feature = "local")]
@@ -432,18 +496,18 @@ pub(crate) fn apply_distill_in(
     cancellation: &Cancellation,
 ) -> Result<String> {
     cancellation.check()?;
-    guard(root, dir)?;
+    let base = resolve_distill_root(root, dir)?;
     let patches = parse(text)?;
     for patch in &patches {
-        distill_target(dir, &patch.path)?;
+        distill_target(&base, &patch.path)?;
     }
     let mut applied = Vec::new();
     let mut rejected = Vec::new();
     for patch in &patches {
         let outcome = apply_one(
             || {
-                guard(root, dir)?;
-                distill_target(dir, &patch.path)
+                let base = resolve_distill_root(root, dir)?;
+                distill_target(&base, &patch.path)
             },
             patch,
             approver,
@@ -621,16 +685,46 @@ mod tests {
             accept: true,
             seen: Vec::new(),
         };
-        let err = apply_distill_in(
+        let report = apply_distill_in(
             symlinked_cfg.path(),
             &symlinked_cfg.path().join("skills"),
             &ok_proposal,
             &mut check,
             &Cancellation::new(),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("symlink"), "{err}");
-        assert!(check.seen.is_empty());
+        )?;
+        assert!(report.contains("applied s/SKILL.md"), "{report}");
+        assert_eq!(check.seen.len(), 1);
+        assert!(outside.path().join("s/SKILL.md").is_file());
+
+        // Traversal and nested symlinks inside a symlinked skills root remain refused.
+        symlink(outside.path(), outside.path().join("nested-link"))?;
+        for bad in [
+            "../escape/SKILL.md",
+            ".git/config",
+            "AGENTS.md",
+            "nested-link/SKILL.md",
+        ] {
+            let bad_proposal = serde_json::json!({
+                "files": [{"path": bad, "content": "x"}]
+            })
+            .to_string();
+            let mut check = FixedApprover {
+                accept: true,
+                seen: Vec::new(),
+            };
+            assert!(
+                apply_distill_in(
+                    symlinked_cfg.path(),
+                    &symlinked_cfg.path().join("skills"),
+                    &bad_proposal,
+                    &mut check,
+                    &Cancellation::new(),
+                )
+                .is_err(),
+                "{bad} should be refused"
+            );
+            assert!(check.seen.is_empty(), "{bad}");
+        }
         Ok(())
     }
 
@@ -753,6 +847,26 @@ mod tests {
             assert!(target(root.path(), &dir, bad).is_err(), "{bad}");
         }
         assert_eq!(target(root.path(), &dir, "topic.MD")?, dir.join("topic.MD"));
+
+        fs::create_dir_all(&dir)?;
+        let shared = root.path().join("shared.md");
+        fs::write(&shared, "shared")?;
+        fs::hard_link(&shared, dir.join("topic.MD"))?;
+        assert_eq!(target(root.path(), &dir, "topic.MD")?, dir.join("topic.MD"));
         Ok(())
+    }
+
+    #[test]
+    fn parse_batch_answer_handles_yes_no_all_quit_and_control_chars() {
+        assert_eq!(parse_batch_answer("y\n"), BatchAnswer::Yes);
+        assert_eq!(parse_batch_answer("YES"), BatchAnswer::Yes);
+        assert_eq!(parse_batch_answer("a\n"), BatchAnswer::All);
+        assert_eq!(parse_batch_answer("ALL"), BatchAnswer::All);
+        assert_eq!(parse_batch_answer("q\n"), BatchAnswer::Quit);
+        assert_eq!(parse_batch_answer("Quit"), BatchAnswer::Quit);
+        assert_eq!(parse_batch_answer("n\n"), BatchAnswer::No);
+        assert_eq!(parse_batch_answer(""), BatchAnswer::No);
+        assert_eq!(parse_batch_answer("a\r\n"), BatchAnswer::No);
+        assert_eq!(parse_batch_answer("y\u{1b}[1A"), BatchAnswer::No);
     }
 }

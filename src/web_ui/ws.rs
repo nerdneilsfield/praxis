@@ -34,9 +34,9 @@ pub async fn ws_handler(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    if !state.auth.check_origin(&headers, peer.ip()) {
+    if let Err(msg) = state.auth.verify_origin(&headers, peer.ip()) {
         tracing::warn!(peer = %peer.ip(), reason = "cross_origin", "rejected web WebSocket handshake");
-        return (StatusCode::FORBIDDEN, "cross-origin WebSocket rejected").into_response();
+        return (StatusCode::FORBIDDEN, msg).into_response();
     }
     if !state.auth.is_authenticated(&headers, peer.ip()) {
         tracing::warn!(peer = %peer.ip(), reason = "unauthenticated", "rejected unauthenticated web WebSocket upgrade");

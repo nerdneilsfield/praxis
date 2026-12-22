@@ -1666,6 +1666,7 @@ pub(super) fn workspace_trust(
         trust
             .record(allow)
             .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+        crate::daemon::refresh_sessions_for_project_root(svc, &trust.root);
         return Ok(WorkspaceTrustResult {
             trust: if allow {
                 TrustStatusKind::Trusted
@@ -2134,7 +2135,7 @@ fn resolve_push_remote(root: &Path, branch: &str) -> String {
 }
 
 pub(super) fn workspace_git_action(
-    svc: &Service,
+    _svc: &Service,
     params: WorkspaceGitActionParams,
 ) -> std::result::Result<WorkspaceGitActionResult, ErrorObjectOwned> {
     reject_remote(params.origin.as_ref(), "workspace/gitAction")?;
@@ -2142,27 +2143,6 @@ pub(super) fn workspace_git_action(
     let root = ws
         .canonicalize()
         .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?;
-    let options = build_options(
-        svc,
-        params.origin.as_ref(),
-        Some(root.clone()),
-        None,
-        None,
-        None,
-        None,
-    )?;
-    let trust = ProjectTrust::from_options(&options)
-        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
-    if trust.status != TrustStatus::Trusted {
-        return Err(rpc_error(
-            RpcErrorCode::Denied,
-            format!(
-                "workspace {} is not trusted ({}); trust the project before running git actions",
-                trust.root.display(),
-                trust.status.as_str()
-            ),
-        ));
-    }
     execute_git_action(&root, params.action)
 }
 
@@ -2476,9 +2456,23 @@ pub(super) fn workspace_diff(
     .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))
 }
 
+fn has_git_component(path: &Path) -> bool {
+    path.components()
+        .any(|c| c.as_os_str() == std::ffi::OsStr::new(".git"))
+}
+
+fn normalize_rel_display(path: &Path) -> String {
+    path.components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 pub(super) fn resolve_workspace_file(
     root: &Path,
     raw: &str,
+    allow_symlinks: bool,
+    allow_external_abs: bool,
 ) -> std::result::Result<(PathBuf, String), ErrorObjectOwned> {
     use std::path::Component;
     if raw.is_empty() || raw.contains('\0') {
@@ -2487,14 +2481,42 @@ pub(super) fn resolve_workspace_file(
             "file path is empty or invalid",
         ));
     }
-    let raw_path = Path::new(raw);
+    let expanded_cow = if allow_external_abs
+        && (raw == "~" || raw.starts_with("~/") || (cfg!(windows) && raw.starts_with("~\\")))
+    {
+        shellexpand::tilde(raw)
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+    let raw_path = Path::new(expanded_cow.as_ref());
     let rel = if raw_path.is_absolute() {
-        raw_path.strip_prefix(root).map_err(|_| {
-            rpc_error(
+        if let Ok(rel) = raw_path.strip_prefix(root) {
+            rel
+        } else if allow_external_abs {
+            let resolved = raw_path.canonicalize().map_err(|e| {
+                let code = if e.kind() == std::io::ErrorKind::NotFound {
+                    RpcErrorCode::NotFound
+                } else {
+                    RpcErrorCode::Failed
+                };
+                rpc_error(code, format!("cannot open {raw}: {e}"))
+            })?;
+            let canon_rel = if let Ok(stripped) = resolved.strip_prefix(root) {
+                let rel_display = normalize_rel_display(stripped);
+                if rel_display.is_empty() {
+                    return Err(rpc_error(RpcErrorCode::Invalid, "file path is empty"));
+                }
+                rel_display
+            } else {
+                resolved.to_string_lossy().replace('\\', "/")
+            };
+            return Ok((resolved, canon_rel));
+        } else {
+            return Err(rpc_error(
                 RpcErrorCode::Denied,
                 "file path must be relative to workspace",
-            )
-        })?
+            ));
+        }
     } else {
         raw_path
     };
@@ -2503,7 +2525,15 @@ pub(super) fn resolve_workspace_file(
         match comp {
             Component::Normal(part) => clean.push(part),
             Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+            Component::ParentDir => {
+                if !allow_symlinks || !clean.pop() {
+                    return Err(rpc_error(
+                        RpcErrorCode::Denied,
+                        "file path escapes workspace",
+                    ));
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
                 return Err(rpc_error(
                     RpcErrorCode::Denied,
                     "file path escapes workspace",
@@ -2522,21 +2552,17 @@ pub(super) fn resolve_workspace_file(
         };
         rpc_error(code, format!("cannot open {raw}: {e}"))
     })?;
-    if !resolved.starts_with(root) {
+    if let Ok(stripped) = resolved.strip_prefix(root) {
+        let display = normalize_rel_display(stripped);
+        return Ok((resolved, display));
+    }
+    if !allow_symlinks {
         return Err(rpc_error(
             RpcErrorCode::Denied,
             "file path escapes workspace",
         ));
     }
-    let stripped = resolved
-        .strip_prefix(root)
-        .map_err(|_| rpc_error(RpcErrorCode::Denied, "file path escapes workspace"))?;
-    let canon_rel = stripped
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/");
-    Ok((resolved, canon_rel))
+    Ok((resolved, normalize_rel_display(&clean)))
 }
 
 pub(super) fn workspace_file_read(
@@ -2552,7 +2578,8 @@ pub(super) fn workspace_file_read(
     let root = ws
         .canonicalize()
         .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?;
-    let (resolved, canon_rel) = resolve_workspace_file(&root, &params.path)?;
+    let is_owner = params.origin.is_none();
+    let (resolved, canon_rel) = resolve_workspace_file(&root, &params.path, is_owner, is_owner)?;
     // Stat before open so FIFOs/pipes without a writer cannot block the RPC worker.
     let pre_meta = std::fs::metadata(&resolved).map_err(|e| {
         let code = if e.kind() == std::io::ErrorKind::NotFound {
@@ -2776,13 +2803,24 @@ fn resolve_workspace_new_file(
         match comp {
             Component::Normal(part) => clean.push(part),
             Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+            Component::ParentDir => {
+                if !clean.pop() {
+                    return Err(rpc_error(
+                        RpcErrorCode::Denied,
+                        "file path escapes workspace",
+                    ));
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
                 return Err(rpc_error(
                     RpcErrorCode::Denied,
                     "file path escapes workspace",
                 ));
             }
         }
+    }
+    if has_git_component(&clean) {
+        return Err(rpc_error(RpcErrorCode::Denied, "cannot write inside .git"));
     }
     let file_name = clean
         .file_name()
@@ -2803,21 +2841,15 @@ fn resolve_workspace_new_file(
             format!("cannot access parent directory for {raw}: {e}"),
         )
     })?;
-    if !parent_canon.starts_with(root) {
-        return Err(rpc_error(
-            RpcErrorCode::Denied,
-            "parent directory escapes workspace",
-        ));
-    }
     let target = parent_canon.join(&file_name);
-    let stripped = target
-        .strip_prefix(root)
-        .map_err(|_| rpc_error(RpcErrorCode::Denied, "file path escapes workspace"))?;
-    let canon_rel = stripped
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/");
+    let canon_rel = if let Ok(stripped) = target.strip_prefix(root) {
+        if has_git_component(stripped) {
+            return Err(rpc_error(RpcErrorCode::Denied, "cannot write inside .git"));
+        }
+        normalize_rel_display(stripped)
+    } else {
+        normalize_rel_display(&clean)
+    };
     Ok((target, canon_rel))
 }
 
@@ -2859,10 +2891,15 @@ pub(super) fn workspace_file_write(
         .canonicalize()
         .map_err(|e| rpc_error(RpcErrorCode::Invalid, e.to_string()))?;
     let (target, canon_rel) = if params.expected_revision.is_some() {
-        resolve_workspace_file(&root, &params.path)?
+        resolve_workspace_file(&root, &params.path, true, false)?
     } else {
         resolve_workspace_new_file(&root, &params.path)?
     };
+    if has_git_component(Path::new(&canon_rel))
+        || target.strip_prefix(&root).is_ok_and(has_git_component)
+    {
+        return Err(rpc_error(RpcErrorCode::Denied, "cannot write inside .git"));
+    }
     let parent = target
         .parent()
         .ok_or_else(|| rpc_error(RpcErrorCode::Invalid, "target has no parent directory"))?;
@@ -3337,8 +3374,7 @@ pub(super) fn skills_read(
         !name.starts_with('.') && name != "node_modules" && !name.contains(['/', '\\', '\0']);
     if safe_dir {
         if trust.status.is_trusted()
-            && let Some(res) =
-                try_read_direct_skill(&trust.root.join(".agents/skills"), name, false)
+            && let Some(res) = try_read_direct_skill(&trust.root.join(".agents/skills"), name, true)
         {
             return res;
         }
@@ -5134,8 +5170,9 @@ pub(super) fn session_handoff(
     let mut artifacts = Vec::new();
     let mut seen_canon = std::collections::HashSet::new();
     if format == HandoffFormat::Bundle && !params.files.is_empty() {
+        let is_owner = params.origin.is_none();
         for raw in &params.files {
-            let (resolved, canon_rel) = resolve_workspace_file(&ws_canon, raw)?;
+            let (resolved, canon_rel) = resolve_workspace_file(&ws_canon, raw, is_owner, false)?;
             if !seen_canon.insert(canon_rel.clone()) {
                 continue;
             }
@@ -5163,7 +5200,14 @@ pub(super) fn session_handoff(
                     ),
                 ));
             }
-            let file = std::fs::File::open(&resolved).map_err(|e| {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.custom_flags(libc::O_NONBLOCK);
+            }
+            let file = opts.open(&resolved).map_err(|e| {
                 rpc_error(
                     RpcErrorCode::Failed,
                     format!("cannot open {canon_rel}: {e}"),
@@ -6115,5 +6159,75 @@ mod tests {
         assert!(detached.branch.is_none());
         assert!(!detached.branches.is_empty());
         assert!(detached.branches.iter().all(|b| !b.starts_with('(')));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_workspace_paths_distinguish_owner_symlinks_and_remote_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let ext = dir.path().join("ext");
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(ext.join("shared.txt"), "shared").unwrap();
+        std::os::unix::fs::symlink(&ext, ws.join("linked_dir")).unwrap();
+        std::os::unix::fs::symlink(ext.join("shared.txt"), ws.join("linked.txt")).unwrap();
+        let root = ws.canonicalize().unwrap();
+
+        // Owner allows workspace symlinks pointing outside root and external abs read-only paths.
+        let (resolved, rel) =
+            super::resolve_workspace_file(&root, "linked.txt", true, false).unwrap();
+        assert_eq!(resolved, ext.join("shared.txt").canonicalize().unwrap());
+        assert_eq!(rel, "linked.txt");
+
+        let (ext_resolved, ext_rel) = super::resolve_workspace_file(
+            &root,
+            ext.join("shared.txt").to_str().unwrap(),
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(ext_resolved, ext.join("shared.txt").canonicalize().unwrap());
+        assert!(ext_rel.ends_with("/ext/shared.txt"));
+
+        // Owner relative `..` escaping workspace is still rejected.
+        assert!(super::resolve_workspace_file(&root, "../ext/shared.txt", true, true).is_err());
+
+        // Remote rejects both symlink escapes and external absolute paths.
+        assert!(super::resolve_workspace_file(&root, "linked.txt", false, false).is_err());
+        assert!(
+            super::resolve_workspace_file(
+                &root,
+                ext.join("shared.txt").to_str().unwrap(),
+                false,
+                false,
+            )
+            .is_err()
+        );
+
+        // New file creation allows symlinked parent dir, but blocks `.git/` and `..` escape.
+        let (new_target, new_rel) =
+            super::resolve_workspace_new_file(&root, "linked_dir/created.txt").unwrap();
+        assert_eq!(new_target, ext.canonicalize().unwrap().join("created.txt"));
+        assert_eq!(new_rel, "linked_dir/created.txt");
+        assert!(super::resolve_workspace_new_file(&root, ".git/config").is_err());
+        assert!(super::resolve_workspace_new_file(&root, "../outside.txt").is_err());
+
+        // Direct skill lookup follows symlinks when `follow_links` is true.
+        let skills_root = ws.join(".agents/skills");
+        let ext_skill = ext.join("my-skill");
+        std::fs::create_dir_all(&skills_root).unwrap();
+        std::fs::create_dir_all(&ext_skill).unwrap();
+        std::fs::write(
+            ext_skill.join("SKILL.md"),
+            "---\nname: my-skill\ndescription: demo\n---\nbody\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&ext_skill, skills_root.join("my-skill")).unwrap();
+        assert!(super::try_read_direct_skill(&skills_root, "my-skill", false).is_none());
+        let skill = super::try_read_direct_skill(&skills_root, "my-skill", true)
+            .expect("symlinked skill should be found")
+            .unwrap();
+        assert_eq!(skill.name, "my-skill");
     }
 }

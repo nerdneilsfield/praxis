@@ -253,6 +253,17 @@ pub(crate) fn reload_history(
     Ok(report)
 }
 
+/// Reload a session's stored snapshot and config in-place without rejecting
+/// trust downgrades, since reloading is what updates the snapshot to the new
+/// trust state.
+pub(crate) fn reload_session_snapshot(config: &Config, id: &str) -> Result<String> {
+    let mut history = History::open(&config.workspace, &config.state_dir, id, true)?;
+    let mut fixed: SessionConfig = serde_json::from_str(&history.stored_config()?)?;
+    fixed.mcp_env_references = config.mcp_env_references.clone();
+    fixed.context = config.context.clone();
+    reload_history(&mut history, &mut fixed, config)
+}
+
 /// Load the configuration a live session reloads from its stored path.
 pub(crate) fn load_reload_config(history: &History, stored: &SessionConfig) -> Result<Config> {
     Config::load_for(
@@ -789,7 +800,7 @@ impl Session {
     fn open(config: &Config, id: &str, writer: bool) -> Result<Self> {
         let history = History::open(&config.workspace, &config.state_dir, id, writer)?;
         let snapshot = history.snapshot()?;
-        if !config.project_trusted && snapshot.project_trusted {
+        if writer && !config.project_trusted && snapshot.project_trusted {
             return Err(format!(
                 "session {id} was created while this project was trusted, but that trust is now \
                  revoked or unset. Reopen the project after deciding trust before resuming this session"
@@ -1868,6 +1879,20 @@ impl Session {
     /// Re-read the entry files between turns. A new snapshot is recorded only
     /// when a path or the content changed.
     pub fn reload(&mut self, config: &Config) -> Result<String> {
+        let models_path = config.config_path.with_file_name("models.json");
+        match ModelCatalog::load(&models_path, &config.state_dir) {
+            Ok((catalog, _)) => {
+                catalog.add_env_references(&mut self.fixed.model.env_references);
+                self.catalog = catalog;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    path = %models_path.display(),
+                    error = %error,
+                    "failed to reload model catalog; keeping previous catalog"
+                );
+            }
+        }
         self.fixed.mcp_env_references = config.mcp_env_references.clone();
         let report = reload_history(&mut self.history, &mut self.fixed, config)?;
         self.apply_reloaded_config(config)?;
@@ -1890,6 +1915,7 @@ impl Session {
         self.hooks = Hooks::from_config(config);
         self.hook_kernels = None;
         self.mcp = mcp;
+        self.stored_config_cache = None;
         Ok(())
     }
 
@@ -3640,9 +3666,9 @@ impl Session {
     /// patch: tools stay declared and tool_choice=none forbids calling them,
     /// and a call that arrives anyway is recorded and refused, never run.
     /// Every proposed file is shown as a diff and written only after the user
-    /// accepts it against the text that is on disk at that moment. The
-    /// snapshot is left alone, so the proposal becomes part of the prefix
-    /// only after /reload or a new session.
+    /// accepts it against the text that is on disk at that moment. When at
+    /// least one file is written, the session reloads its snapshot and skills
+    /// so the updated memory takes effect immediately.
     pub fn refine(
         &mut self,
         config: &Config,
@@ -3748,6 +3774,15 @@ impl Session {
                 Outcome::Unchanged => {}
             }
         }
+        if !applied.is_empty()
+            && let Err(error) = self.reload(config)
+        {
+            tracing::warn!(
+                session_id = %self.id(),
+                error = %error,
+                "failed to reload session after refine"
+            );
+        }
         let mut report = format!("refine {scope} memory in {}", dir.display());
         for name in &applied {
             report.push_str(&format!("\napplied {name}"));
@@ -3821,6 +3856,18 @@ impl Session {
                 approver,
                 &self.cancellation,
             )?;
+            if report
+                .lines()
+                .skip(1)
+                .any(|line| line.starts_with("applied "))
+                && let Err(error) = self.reload(config)
+            {
+                tracing::warn!(
+                    session_id = %self.id(),
+                    error = %error,
+                    "failed to reload session after distill"
+                );
+            }
             self.history.finish_turn(&json!({"text":report}))?;
             Ok(report)
         })();
@@ -5799,5 +5846,131 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(work.join("bash2")).unwrap(), "NONE");
         assert_eq!(std::fs::read_to_string(work.join("py2")).unwrap(), "NONE");
+    }
+
+    #[test]
+    fn read_only_allows_untrusted_session_while_resume_rejects() {
+        let root = tempfile::tempdir().unwrap();
+        let work = root.path().join("work");
+        let state = root.path().join("state");
+        let cfg_path = root.path().join("config.toml");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(
+            &cfg_path,
+            "[model]\nname='local'\nbase_url='http://127.0.0.1:1/v1'\napi_key_env=''\n",
+        )
+        .unwrap();
+        let opts = Options {
+            workspace: Some(work.clone()),
+            config: Some(cfg_path),
+            state_dir: Some(state.clone()),
+            ..Default::default()
+        };
+        let trust = crate::config::ProjectTrust::from_options(&opts).unwrap();
+        trust.record(true).unwrap();
+        let trusted_cfg = Config::load(opts.clone()).unwrap();
+        assert!(trusted_cfg.project_trusted);
+        let session = Session::create(&trusted_cfg).unwrap();
+        let id = session.id().to_owned();
+        drop(session);
+
+        trust.record(false).unwrap();
+        let untrusted_cfg = Config::load(opts).unwrap();
+        assert!(!untrusted_cfg.project_trusted);
+        assert!(Session::resume(&untrusted_cfg, &id).is_err());
+        let ro = Session::read_only(&untrusted_cfg, &id).unwrap();
+        assert_eq!(ro.id(), id);
+    }
+
+    #[test]
+    fn reload_refreshes_catalog_and_keeps_previous_on_invalid_json() {
+        let root = tempfile::tempdir().unwrap();
+        let work = root.path().join("work");
+        let state = root.path().join("state");
+        let cfg_path = root.path().join("config.toml");
+        let models_path = root.path().join("models.json");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(
+            &cfg_path,
+            "[model]\nname='local'\nbase_url='http://127.0.0.1:1/v1'\napi_key_env=''\n",
+        )
+        .unwrap();
+        let config = Config::load(Options {
+            workspace: Some(work),
+            config: Some(cfg_path),
+            state_dir: Some(state),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut session = Session::create(&config).unwrap();
+        assert!(session.catalog.resolve("reload-gw/m1").is_err());
+
+        std::fs::write(
+            &models_path,
+            r#"{"providers": {"reload-gw": {"baseUrl": "https://reload.invalid/v1", "api": "openai-responses", "models": [{"id": "m1"}]}}}"#,
+        )
+        .unwrap();
+        session.reload(&config).unwrap();
+        assert!(session.catalog.resolve("reload-gw/m1").is_ok());
+
+        std::fs::write(&models_path, "{invalid json").unwrap();
+        session.reload(&config).unwrap();
+        assert!(session.catalog.resolve("reload-gw/m1").is_ok());
+    }
+
+    #[test]
+    fn distill_reloads_snapshot_and_skills_when_files_are_written() {
+        struct AcceptAll;
+        impl Approver for AcceptAll {
+            fn confirm(&mut self, _path: &str, _diff: &str) -> Result<bool> {
+                Ok(true)
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let work = root.path().join("work");
+        let state = root.path().join("state");
+        let cfg_path = root.path().join("config.toml");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(
+            &cfg_path,
+            "[model]\nname='local'\nbase_url='http://127.0.0.1:1/v1'\napi_key_env=''\n",
+        )
+        .unwrap();
+        let opts = Options {
+            workspace: Some(work.clone()),
+            config: Some(cfg_path),
+            state_dir: Some(state),
+            ..Default::default()
+        };
+        crate::config::ProjectTrust::from_options(&opts)
+            .unwrap()
+            .record(true)
+            .unwrap();
+        let config = Config::load(opts).unwrap();
+        let mut session = Session::create(&config).unwrap();
+        let before_snap = session.history.snapshot_id().unwrap();
+        let payload = json!({
+            "files": [{
+                "path": ".agents/skills/auto-reloaded/SKILL.md",
+                "content": "---\nname: auto-reloaded\ndescription: freshly distilled skill\n---\n\nFollow this distilled workflow.\n"
+            }]
+        })
+        .to_string();
+        let mut model = script([vec![text(&payload)]]);
+        let report = session
+            .distill(
+                &config,
+                &mut model,
+                "capture workflow",
+                false,
+                &mut AcceptAll,
+            )
+            .unwrap();
+        assert!(
+            report.contains("applied .agents/skills/auto-reloaded/SKILL.md"),
+            "{report}"
+        );
+        assert_ne!(session.history.snapshot_id().unwrap(), before_snap);
+        assert!(session.skills.read("auto-reloaded").is_ok());
     }
 }

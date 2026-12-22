@@ -1831,14 +1831,18 @@ impl Driver {
                             let word = rpc_format::trust_word(res.trust);
                             match tab_state.session.clone() {
                                 Some(session) => {
-                                    tab_state.notice(format!("{}: {word}，重载会话配置", res.root));
-                                    effects.push((
-                                        tab,
-                                        Effect::Control {
-                                            op: ControlOp::Reload {},
-                                            session: Some(session),
-                                        },
-                                    ));
+                                    if tab_state.busy {
+                                        tab_state.notice(format!(
+                                            "{}: {word}，将在当前回合结束后重载配置",
+                                            res.root
+                                        ));
+                                    } else {
+                                        tab_state.notice(format!(
+                                            "{}: {word}，已重载会话配置",
+                                            res.root
+                                        ));
+                                        effects.push((tab, Effect::SyncSession(session)));
+                                    }
                                 }
                                 None => {
                                     tab_state.notice(format!("{}: {word}，新会话生效", res.root))

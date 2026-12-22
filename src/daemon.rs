@@ -292,6 +292,10 @@ pub(crate) struct Entry {
     /// Messages already taken out of the inbox for delivery. They can no
     /// longer be dismissed, even before their `user_message` is written.
     delivering: HashSet<i64>,
+    /// Set when project trust changes during a turn; reloaded once the turn ends.
+    pub(crate) pending_reload: bool,
+    /// ACP mode/permissions updates queued while an ACP turn is running.
+    pending_acp_controls: VecDeque<ControlOp>,
 }
 
 impl Entry {
@@ -434,11 +438,21 @@ struct JobsState {
     wake_in_flight: HashSet<String>,
 }
 
+#[derive(Default)]
+struct HotSettings {
+    path: Option<PathBuf>,
+    stamp: Option<(Option<SystemTime>, u64)>,
+    loaded: bool,
+    agents: crate::config::Agents,
+    decisions: crate::config::Decisions,
+}
+
 #[derive(Clone)]
 pub(crate) struct Service {
     pub(crate) state: PathBuf,
     config: Option<PathBuf>,
     pub(crate) settings: Arc<Settings>,
+    hot_settings: Arc<Mutex<HotSettings>>,
     pub(crate) registry: Registry,
     pub(crate) watchers: Watchers,
     pub(crate) lifecycle: Arc<Mutex<()>>,
@@ -475,6 +489,48 @@ impl Service {
 
     pub(crate) fn notify_group_change(&self) {
         self.group_notify.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    pub(crate) fn agents(&self) -> crate::config::Agents {
+        self.hot_settings().0
+    }
+
+    pub(crate) fn decisions(&self) -> crate::config::Decisions {
+        self.hot_settings().1
+    }
+
+    fn hot_settings(&self) -> (crate::config::Agents, crate::config::Decisions) {
+        let mut guard = self.hot_settings.lock().unwrap_or_else(|e| e.into_inner());
+        let path = match guard.path.as_ref().or(self.config.as_ref()) {
+            Some(path) => path.clone(),
+            None => return (self.settings.agents.clone(), self.settings.decisions),
+        };
+        let stamp = fs::metadata(&path)
+            .ok()
+            .map(|meta| (meta.modified().ok(), meta.len()));
+        if guard.loaded && stamp == guard.stamp {
+            return (guard.agents.clone(), guard.decisions);
+        }
+        if !guard.loaded {
+            guard.agents = self.settings.agents.clone();
+            guard.decisions = self.settings.decisions;
+        }
+        match Settings::load(self.config.as_deref()) {
+            Ok(fresh) => {
+                guard.agents = fresh.agents;
+                guard.decisions = fresh.decisions;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %error,
+                    "failed to reload config.toml; keeping previous agents and decisions settings"
+                );
+            }
+        }
+        guard.stamp = stamp;
+        guard.loaded = true;
+        (guard.agents.clone(), guard.decisions)
     }
 }
 
@@ -994,10 +1050,25 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
         crate::runtime::remove_stale_dirs(Path::new("/tmp"));
         crate::runtime::remove_stale_dirs(&stale_exec_dir);
     });
+    let hot_path = Config::path(&Options {
+        config: config.map(Path::to_path_buf),
+        ..Default::default()
+    })?;
+    let hot_stamp = fs::metadata(&hot_path)
+        .ok()
+        .map(|meta| (meta.modified().ok(), meta.len()));
+    let hot_settings = Arc::new(Mutex::new(HotSettings {
+        path: Some(hot_path),
+        stamp: hot_stamp,
+        loaded: true,
+        agents: settings.agents.clone(),
+        decisions: settings.decisions,
+    }));
     let svc = Service {
         state,
         config: config.map(Path::to_path_buf),
         settings,
+        hot_settings,
         registry: Arc::new(Mutex::new(HashMap::new())),
         watchers: Arc::new(Mutex::new(Vec::new())),
         lifecycle: Arc::new(Mutex::new(())),
@@ -1593,6 +1664,66 @@ fn evict_acp_handle(
     }
 }
 
+fn apply_acp_handle_mode(
+    handle: &Arc<crate::acp_client::AcpSessionHandle>,
+    profile: &str,
+    session_id: &str,
+    kind: crate::acp_client::AcpAgentKind,
+    mode: Mode,
+) -> std::result::Result<(String, Option<String>), OpError> {
+    let options = handle.config_options();
+    let opt = options
+        .iter()
+        .find(|opt| opt.category.as_deref() == Some("mode") || opt.id.eq_ignore_ascii_case("mode"))
+        .ok_or_else(|| {
+            OpError::new(
+                crate::rpc::types::RpcErrorCode::Invalid,
+                format!("ACP profile `{profile}` does not advertise a mode config option"),
+            )
+        })?;
+    let wanted = mode.as_str();
+    let value = if opt.options.is_empty() {
+        Some(wanted.to_owned())
+    } else {
+        opt.options
+            .iter()
+            .find(|c| c.value.eq_ignore_ascii_case(wanted) || c.name.eq_ignore_ascii_case(wanted))
+            .map(|c| c.value.clone())
+    }
+    .ok_or_else(|| {
+        OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            format!("ACP profile `{profile}` does not support mode `{wanted}`"),
+        )
+    })?;
+    let _ = acp_runtime()
+        .block_on(handle.set_config_option(opt.id.clone(), value.clone()))
+        .map_err(|e| OpError::new(crate::rpc::types::RpcErrorCode::Failed, e))?;
+    for (comp_id, comp_val) in kind.companion_updates_on_option_change(
+        &opt.id,
+        opt.category.as_deref(),
+        &value,
+        &handle.config_options(),
+    ) {
+        if let Err(err) =
+            acp_runtime().block_on(handle.set_config_option(comp_id.clone(), comp_val))
+        {
+            tracing::warn!(
+                session_id = %session_id,
+                profile = %profile,
+                config_id = %comp_id,
+                error = %err,
+                "companion ACP config update failed"
+            );
+        }
+    }
+    let synced = kind
+        .sync_praxis_preset_from_option(&opt.id, opt.category.as_deref(), &value)
+        .or((mode == Mode::Plan).then_some("read-only"))
+        .map(str::to_owned);
+    Ok((value, synced))
+}
+
 fn run_acp_control(
     svc: &Service,
     config: &Config,
@@ -1601,7 +1732,19 @@ fn run_acp_control(
     acp_session_id: Option<&str>,
     op: ControlOp,
 ) -> std::result::Result<String, OpError> {
-    if matches!(&op, ControlOp::SetTodo(_)) {
+    if matches!(
+        &op,
+        ControlOp::SetTodo(_)
+            | ControlOp::SetGoal { .. }
+            | ControlOp::ClearGoal {}
+            | ControlOp::StartAuto { .. }
+            | ControlOp::StopAuto {}
+            | ControlOp::Fold { .. }
+            | ControlOp::Unfold {}
+            | ControlOp::Pin(_)
+            | ControlOp::Unpin(_)
+            | ControlOp::Reload {}
+    ) {
         return session.run_control(config, op).map_err(OpError::classify);
     }
     let handle = ensure_acp_handle(
@@ -1661,50 +1804,16 @@ fn run_acp_control(
             Ok(report)
         }
         ControlOp::SetMode(mode) => {
-            let wanted = mode.as_str();
-            let opt = find_option("mode", "mode").ok_or_else(|| {
-                OpError::new(
-                    crate::rpc::types::RpcErrorCode::Invalid,
-                    format!("ACP profile `{profile}` does not advertise a mode config option"),
-                )
-            })?;
-            let value = resolve_choice(opt, wanted).ok_or_else(|| {
-                OpError::new(
-                    crate::rpc::types::RpcErrorCode::Invalid,
-                    format!("ACP profile `{profile}` does not support mode `{wanted}`"),
-                )
-            })?;
-            let _ = acp_runtime()
-                .block_on(handle.set_config_option(opt.id.clone(), value.clone()))
-                .map_err(|e| OpError::new(crate::rpc::types::RpcErrorCode::Failed, e))?;
-            for (comp_id, comp_val) in kind.companion_updates_on_option_change(
-                &opt.id,
-                opt.category.as_deref(),
-                &value,
-                &handle.config_options(),
-            ) {
-                if let Err(err) =
-                    acp_runtime().block_on(handle.set_config_option(comp_id.clone(), comp_val))
-                {
-                    tracing::warn!(
-                        session_id = %session.id(),
-                        profile = %profile,
-                        config_id = %comp_id,
-                        error = %err,
-                        "companion ACP config update failed"
-                    );
-                }
-            }
+            let (value, synced) =
+                apply_acp_handle_mode(&handle, profile, session.id(), kind, mode)?;
             persist_acp_config_if_changed(&svc.state, session, "control", &handle);
-            let synced = kind
-                .sync_praxis_preset_from_option(&opt.id, opt.category.as_deref(), &value)
-                .or((mode == Mode::Plan).then_some("read-only"));
             if let Some(preset) = synced
-                && let Ok(perms) = Permissions::parse(preset)
+                && let Ok(perms) = Permissions::parse(&preset)
             {
                 let _ = session.run_control(config, perms.into());
             }
-            let _ = session.record_event_in("control", "mode_changed", &json!({"mode": wanted}));
+            let _ =
+                session.record_event_in("control", "mode_changed", &json!({"mode": mode.as_str()}));
             Ok(format!("mode set to {value}"))
         }
         ControlOp::SetModel(model) => {
@@ -2972,6 +3081,7 @@ fn process_stats(uptime: Duration) -> Result<crate::rpc::types::DaemonProcess> {
     Ok(result)
 }
 
+#[derive(Debug)]
 pub(crate) struct OpError {
     pub(crate) code: crate::rpc::types::RpcErrorCode,
     pub(crate) message: String,
@@ -3225,15 +3335,18 @@ pub(crate) fn run_control_op(
         == "acp";
     let working_op = {
         let mut guard = session_slot.entry.lock().unwrap();
-        let allowed_working = matches!(&op, ControlOp::SetTodo(_))
-            || (!is_acp
-                && matches!(
-                    &op,
-                    ControlOp::SetPermissions { .. }
-                        | ControlOp::SetMode(_)
-                        | ControlOp::StartAuto { .. }
-                        | ControlOp::StopAuto {}
-                ));
+        let allowed_working = matches!(
+            &op,
+            ControlOp::SetTodo(_)
+                | ControlOp::SetPermissions { .. }
+                | ControlOp::SetMode(_)
+                | ControlOp::StartAuto { .. }
+                | ControlOp::StopAuto {}
+                | ControlOp::SetGoal { .. }
+                | ControlOp::ClearGoal {}
+                | ControlOp::Pin(_)
+                | ControlOp::Unpin(_)
+        );
         if guard.undoing || (guard.working && !allowed_working) {
             return Err(OpError::new(
                 crate::rpc::types::RpcErrorCode::Busy,
@@ -3254,7 +3367,17 @@ pub(crate) fn run_control_op(
                 queue_user_todo(svc, &session_slot, inputs).map_err(OpError::classify)
             }
             ControlOp::SetMode(mode) => {
-                queue_user_mode(svc, &session_slot, mode).map_err(OpError::classify)
+                let report =
+                    queue_user_mode(svc, &session_slot, mode).map_err(OpError::classify)?;
+                if is_acp {
+                    session_slot
+                        .entry
+                        .lock()
+                        .unwrap()
+                        .pending_acp_controls
+                        .push_back(ControlOp::SetMode(mode));
+                }
+                Ok(report)
             }
             ControlOp::SetPermissions {
                 sandbox,
@@ -3271,8 +3394,29 @@ pub(crate) fn run_control_op(
                     writable_roots,
                 };
                 permissions.normalize().map_err(OpError::classify)?;
-                queue_user_permissions(svc, &session_slot, permissions).map_err(OpError::classify)
+                let report = queue_user_permissions(svc, &session_slot, permissions.clone())
+                    .map_err(OpError::classify)?;
+                if is_acp {
+                    session_slot
+                        .entry
+                        .lock()
+                        .unwrap()
+                        .pending_acp_controls
+                        .push_back(permissions.into());
+                }
+                Ok(report)
             }
+            ControlOp::SetGoal { text, check } => {
+                set_goal_while_working(svc, &session_slot, text, check).map_err(OpError::classify)
+            }
+            ControlOp::ClearGoal {} => {
+                clear_goal_while_working(svc, &session_slot).map_err(OpError::classify)
+            }
+            ControlOp::Pin(seq) => {
+                pin_while_working(svc, &session_slot, &config, seq, true).map_err(OpError::classify)
+            }
+            ControlOp::Unpin(seq) => pin_while_working(svc, &session_slot, &config, seq, false)
+                .map_err(OpError::classify),
             ControlOp::StartAuto {
                 turns,
                 time_ms,
@@ -3325,6 +3469,7 @@ pub(crate) fn run_control_op(
         }
     })();
     drop(flag);
+    flush_pending_idle_reload(svc, &session_slot);
     let report = result?;
     if is_set_model {
         let _ = history::delete_quota_park_schedules(&svc.state, id);
@@ -3333,6 +3478,79 @@ pub(crate) fn run_control_op(
         start_auto_on_idle(svc, id).map_err(OpError::classify)?;
     }
     Ok(report)
+}
+
+fn set_goal_while_working(
+    svc: &Service,
+    slot: &SessionSlot,
+    text: String,
+    check: Option<String>,
+) -> Result<String> {
+    if text.trim().is_empty() {
+        return Err("goal text cannot be empty".into());
+    }
+    let check = check.filter(|command| !command.trim().is_empty());
+    let mut payload = json!({"text": text});
+    if let Some(check) = &check {
+        payload["check"] = json!(check);
+    }
+    let _ = history::delete_quota_park_schedules(&svc.state, &slot.id);
+    let _events = slot.event_lock.lock().unwrap();
+    let mut guard = slot.entry.lock().unwrap();
+    publish_session_event(svc, slot, &mut guard, "goal", "goal_set", &payload)?;
+    Ok(format!("goal {text}"))
+}
+
+fn clear_goal_while_working(svc: &Service, slot: &SessionSlot) -> Result<String> {
+    let _events = slot.event_lock.lock().unwrap();
+    let mut guard = slot.entry.lock().unwrap();
+    if history::auto_state_at(&svc.state, &slot.id)?.is_some() {
+        let _ = history::delete_quota_park_schedules(&svc.state, &slot.id);
+        publish_session_event(
+            svc,
+            slot,
+            &mut guard,
+            "auto",
+            "auto_stopped",
+            &json!({"reason": "goal cleared"}),
+        )?;
+    }
+    publish_session_event(svc, slot, &mut guard, "goal", "goal_cleared", &json!({}))?;
+    Ok("goal cleared".into())
+}
+
+fn pin_while_working(
+    svc: &Service,
+    slot: &SessionSlot,
+    config: &Config,
+    seq: i64,
+    pinned: bool,
+) -> Result<String> {
+    let is_user_message = seq > 0
+        && history::read(&svc.state, &slot.id, seq.saturating_sub(1))?
+            .into_iter()
+            .any(|event| event.seq == seq && event.kind == "user_message");
+    if !is_user_message {
+        return Err(format!("seq {seq} is not a user message of this session").into());
+    }
+    let kind = if pinned {
+        "message_pinned"
+    } else {
+        "message_unpinned"
+    };
+    {
+        let _events = slot.event_lock.lock().unwrap();
+        let mut guard = slot.entry.lock().unwrap();
+        publish_session_event(
+            svc,
+            slot,
+            &mut guard,
+            "context-pin",
+            kind,
+            &json!({"source_seq": seq}),
+        )?;
+    }
+    Session::read_only(config, &slot.id)?.context_report()
 }
 
 fn start_auto_on_idle(svc: &Service, session: &str) -> Result<()> {
@@ -4402,7 +4620,7 @@ pub(crate) fn execute_undo(
         turn: UNDO,
         cancellation: None,
         gone: None,
-        rule: svc.settings.decisions.undo,
+        rule: svc.decisions().undo,
     };
     session.undo(&mut decider)
 }
@@ -4528,15 +4746,270 @@ pub(crate) fn cancel_turn_op(
 
 const OWNER_ENDED: &str = "所有者回合已结束";
 
-fn running_children(svc: &Service) -> std::result::Result<u32, OpError> {
+fn canonical_or_raw(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn slot_matches_project_root(slot: &SessionSlot, target_root: &Path) -> bool {
+    if !slot.project.is_empty() && canonical_or_raw(Path::new(&slot.project)) == target_root {
+        return true;
+    }
+    crate::config::project_root(Path::new(&slot.workspace))
+        .map(|p| canonical_or_raw(&p) == target_root)
+        .unwrap_or(false)
+}
+
+fn load_session_config(svc: &Service, slot: &SessionSlot) -> Result<Config> {
+    let stored = history::stored_config(&svc.state, &slot.id)?;
+    Config::load_for(
+        Options {
+            workspace: Some(PathBuf::from(&slot.workspace)),
+            state_dir: Some(svc.state.clone()),
+            config: stored.config_path.or_else(|| svc.config.clone()),
+            ..Default::default()
+        },
+        Some(CatalogUse::Turn),
+    )
+}
+
+fn reload_idle_slot(svc: &Service, slot: &SessionSlot) {
+    if history::held(&svc.state, &slot.id).unwrap_or(false) {
+        return;
+    }
+    let config = match load_session_config(svc, slot) {
+        Ok(config) => config,
+        Err(error) => {
+            tracing::warn!(
+                session_id = %slot.id,
+                error = %error,
+                "failed to load config while refreshing session"
+            );
+            return;
+        }
+    };
+    if let Err(error) = crate::agent::reload_session_snapshot(&config, &slot.id) {
+        tracing::warn!(
+            session_id = %slot.id,
+            error = %error,
+            "failed to reload session snapshot"
+        );
+    }
+}
+
+fn flush_pending_idle_reload(svc: &Service, slot: &SessionSlot) {
+    let lifecycle = svc.lifecycle.lock().unwrap();
+    if svc.stopping.load(Ordering::Relaxed) {
+        return;
+    }
+    let should_reload = {
+        let mut guard = slot.entry.lock().unwrap();
+        if guard.pending_reload && !guard.working && !guard.undoing {
+            guard.pending_reload = false;
+            guard.undoing = true;
+            true
+        } else {
+            false
+        }
+    };
+    drop(lifecycle);
+    if should_reload {
+        let _flag = UndoFlag {
+            entry: Arc::clone(&slot.entry),
+            turn_notify: svc.turn_notify.clone(),
+        };
+        reload_idle_slot(svc, slot);
+    }
+}
+
+fn flush_pending_session_reload(
+    svc: &Service,
+    slot: &SessionSlot,
+    session: &mut Session,
+    config: &mut Config,
+) {
+    let pending = {
+        let mut guard = slot.entry.lock().unwrap();
+        std::mem::take(&mut guard.pending_reload)
+    };
+    if !pending {
+        return;
+    }
+    match load_session_config(svc, slot) {
+        Ok(fresh_config) => {
+            if let Err(error) = session.reload(&fresh_config) {
+                tracing::warn!(
+                    session_id = %slot.id,
+                    error = %error,
+                    "failed to apply pending reload after turn"
+                );
+            } else {
+                *config = fresh_config;
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                session_id = %slot.id,
+                error = %error,
+                "failed to load config for pending reload after turn"
+            );
+        }
+    }
+}
+
+fn flush_pending_acp_controls(
+    svc: &Service,
+    slot: &SessionSlot,
+    session: &mut Session,
+    config: &Config,
+) {
+    let queued: Vec<_> = {
+        let mut guard = slot.entry.lock().unwrap();
+        guard.pending_acp_controls.drain(..).collect()
+    };
+    if queued.is_empty() {
+        return;
+    }
+    let Ok((backend, Some(profile), acp_session_id)) =
+        history::session_backend(&svc.state, &slot.id)
+    else {
+        return;
+    };
+    if backend != "acp" {
+        return;
+    }
+    let handle = match ensure_acp_handle(
+        svc,
+        config,
+        &slot.id,
+        session.workspace(),
+        &profile,
+        acp_session_id.as_deref(),
+        None,
+    ) {
+        Ok(handle) => handle,
+        Err(error) => {
+            tracing::warn!(
+                session_id = %slot.id,
+                error = %error,
+                "failed to acquire ACP handle for queued control"
+            );
+            return;
+        }
+    };
+    let kind = crate::acp_client::AcpAgentKind::detect(handle.agent_name(), Some(&profile));
+    for op in queued {
+        match op {
+            ControlOp::SetMode(mode) => {
+                if let Err(err) = apply_acp_handle_mode(&handle, &profile, &slot.id, kind, mode) {
+                    tracing::warn!(
+                        session_id = %slot.id,
+                        profile = %profile,
+                        error = %err.message,
+                        "failed to apply queued ACP mode"
+                    );
+                } else {
+                    persist_acp_config_if_changed(&svc.state, session, "control", &handle);
+                }
+            }
+            ControlOp::SetPermissions {
+                sandbox,
+                approval,
+                network,
+                gpu,
+                writable_roots,
+            } => {
+                let perms = Permissions {
+                    sandbox,
+                    approval,
+                    network,
+                    gpu,
+                    writable_roots,
+                };
+                let mode = history::session_mode(&svc.state, &slot.id).unwrap_or(Mode::Build);
+                if let Err(err) =
+                    sync_acp_handle_permissions(svc, &handle, &slot.id, kind, &perms, mode)
+                {
+                    tracing::warn!(
+                        session_id = %slot.id,
+                        profile = %profile,
+                        error = %err,
+                        "failed to apply queued ACP permissions"
+                    );
+                } else {
+                    persist_acp_config_if_changed(&svc.state, session, "control", &handle);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Refresh all open sessions belonging to `root` after a project trust change.
+/// Idle sessions reload immediately; busy sessions are marked `pending_reload`
+/// so they reload cleanly at the end of their active turn.
+pub(crate) fn refresh_sessions_for_project_root(svc: &Service, root: &std::path::Path) {
+    let target_root = canonical_or_raw(root);
+    let slots: Vec<SessionSlot> = svc
+        .registry
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|slot| slot_matches_project_root(slot, &target_root))
+        .cloned()
+        .collect();
+    for session_slot in slots {
+        let lifecycle = svc.lifecycle.lock().unwrap();
+        if svc.stopping.load(Ordering::Relaxed) {
+            return;
+        }
+        let reload_now = {
+            let mut guard = session_slot.entry.lock().unwrap();
+            if guard.working || guard.undoing {
+                guard.pending_reload = true;
+                false
+            } else {
+                guard.undoing = true;
+                true
+            }
+        };
+        drop(lifecycle);
+        if reload_now {
+            let _flag = UndoFlag {
+                entry: Arc::clone(&session_slot.entry),
+                turn_notify: svc.turn_notify.clone(),
+            };
+            reload_idle_slot(svc, &session_slot);
+        }
+    }
+}
+
+fn session_project(svc: &Service, id: &str) -> std::result::Result<String, OpError> {
+    if let Some(slot) = svc.registry.lock().unwrap().get(id) {
+        return Ok(slot.project.clone());
+    }
+    history::slot_meta(&svc.state, id)
+        .map_err(OpError::classify)?
+        .map(|meta| meta.project)
+        .ok_or_else(|| {
+            OpError::new(
+                crate::rpc::types::RpcErrorCode::NotFound,
+                format!("unknown session {id}"),
+            )
+        })
+}
+
+fn running_children(svc: &Service, project: &str) -> std::result::Result<u32, OpError> {
     let forks = history::model_forks(&svc.state).map_err(OpError::classify)?;
+    let target = canonical_or_raw(Path::new(project));
     Ok(svc
         .registry
         .lock()
         .unwrap()
         .iter()
         .filter(|(id, slot)| {
-            (slot.parent.is_some() || forks.contains(id)) && slot.entry.lock().unwrap().working
+            (slot.parent.is_some() || forks.contains(id))
+                && canonical_or_raw(Path::new(&slot.project)) == target
+                && slot.entry.lock().unwrap().working
         })
         .count() as u32)
 }
@@ -4694,20 +5167,22 @@ pub(crate) fn require_fork(
     if !starts_work {
         return Ok(());
     }
-    if svc.settings.agents.max_unattended_wakes == 0 {
+    let agents = svc.agents();
+    if agents.max_unattended_wakes == 0 {
         return Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Limit,
             "max_unattended_wakes 0 forbids a fork with a prompt",
         ));
     }
-    let max = svc.settings.agents.max_running;
-    if running_children(svc)? >= max {
+    let project = session_project(svc, caller)?;
+    let max = agents.max_running;
+    if running_children(svc, &project)? >= max {
         return Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Limit,
             format!("max_running {max} reached"),
         ));
     }
-    let wake_limit = svc.settings.agents.max_wake_depth;
+    let wake_limit = agents.max_wake_depth;
     if sender_depth(svc, caller) >= wake_limit {
         return Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Limit,
@@ -4798,15 +5273,17 @@ pub(crate) fn agent_spawn_op(
             "daemon is stopping",
         ));
     }
-    let max = svc.settings.agents.max_running;
-    if running_children(svc)? >= max {
+    let agents = svc.agents();
+    let project = session_project(svc, caller)?;
+    let max = agents.max_running;
+    if running_children(svc, &project)? >= max {
         return Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Limit,
             format!("max_running {max} reached"),
         ));
     }
     let parent_depth = sender_depth(svc, caller);
-    let wake_limit = svc.settings.agents.max_wake_depth;
+    let wake_limit = agents.max_wake_depth;
     if parent_depth >= wake_limit {
         return Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Limit,
@@ -4880,7 +5357,7 @@ pub(crate) fn agent_spawn_op(
                 "daemon is stopping",
             ));
         }
-        match running_children(svc) {
+        match running_children(svc, &project) {
             Ok(running) if running >= max => {
                 drop(lifecycle);
                 acp_runtime().block_on(handle.close());
@@ -5665,7 +6142,7 @@ fn sender_depth(svc: &Service, id: &str) -> u32 {
 }
 
 fn depth_blocked(svc: &Service, send: &AgentSend<'_>) -> bool {
-    send.sender_depth >= svc.settings.agents.max_wake_depth
+    send.sender_depth >= svc.agents().max_wake_depth
 }
 
 fn claim_or_append_send(
@@ -5745,7 +6222,7 @@ fn publish_unattended_limit(svc: &Service, slot: &SessionSlot, guard: &mut Entry
 
 /// `true` when another session may start one more turn here. At the cap, record the marker.
 fn admit_unattended(svc: &Service, slot: &SessionSlot, guard: &mut Entry) -> Result<bool> {
-    let max = svc.settings.agents.max_unattended_wakes;
+    let max = svc.agents().max_unattended_wakes;
     let count = history::unattended_wakes(&svc.state, &slot.id)?;
     if count >= max {
         publish_unattended_limit(svc, slot, guard)?;
@@ -5757,7 +6234,7 @@ fn admit_unattended(svc: &Service, slot: &SessionSlot, guard: &mut Entry) -> Res
 
 fn over_unattended(svc: &Service, slot: &SessionSlot, guard: &mut Entry) -> Result<bool> {
     let count = history::unattended_wakes(&svc.state, &slot.id)?;
-    if count < svc.settings.agents.max_unattended_wakes {
+    if count < svc.agents().max_unattended_wakes {
         return Ok(false);
     }
     publish_unattended_limit(svc, slot, guard)?;
@@ -5914,11 +6391,12 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
     let is_quota_park = send
         .claim_due_schedule
         .is_some_and(|due| due.created_by.as_deref() == Some(history::QUOTA_PARK_CREATOR));
+    let agents = svc.agents();
     let slot = slot(&svc.registry, &svc.state, id)?;
     let child = slot.parent.is_some() || history::model_forks(&svc.state)?.iter().any(|f| f == id);
     let full = !auto
         && child
-        && running_children(svc).map_err(|e| e.message)? >= svc.settings.agents.max_running;
+        && running_children(svc, &slot.project).map_err(|e| e.message)? >= agents.max_running;
     {
         let _lifecycle = svc.lifecycle.lock().unwrap();
         if svc.stopping.load(Ordering::Relaxed) {
@@ -5980,7 +6458,7 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
         return queue_busy_send(svc, &slot, &mut guard, id, send, depth);
     }
     if full {
-        return Err(format!("max_running {} reached", svc.settings.agents.max_running).into());
+        return Err(format!("max_running {} reached", agents.max_running).into());
     }
     let mut session = Session::resume(&config, id)?;
     let unattended = if !auto && !is_quota_park {
@@ -5988,7 +6466,7 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
     } else {
         None
     };
-    if unattended.is_some_and(|count| count >= svc.settings.agents.max_unattended_wakes) {
+    if unattended.is_some_and(|count| count >= agents.max_unattended_wakes) {
         let posted = retain_send(svc, &slot, &mut guard, send, depth)?;
         if posted.seq > 0 {
             publish_unattended_limit(svc, &slot, &mut guard)?;
@@ -7806,14 +8284,15 @@ pub(crate) fn session_ask_op(
     }
     if posted.retained {
         let _ = history::delete_question(&svc.state, &id);
-        let limit = svc.settings.agents.max_wake_depth;
+        let agents = svc.agents();
+        let limit = agents.max_wake_depth;
         if depth >= limit {
             return Err(OpError::new(
                 crate::rpc::types::RpcErrorCode::Limit,
                 format!("max_wake_depth {limit} reached"),
             ));
         }
-        let cap = svc.settings.agents.max_unattended_wakes;
+        let cap = agents.max_unattended_wakes;
         let wakes = history::unattended_wakes(&svc.state, &target).map_err(OpError::classify)?;
         if wakes >= cap {
             return Err(OpError::new(
@@ -8599,6 +9078,7 @@ impl Drop for DriveGuard {
             guard.delivering.clear();
             guard.queue.clear();
             guard.ops.clear();
+            guard.pending_acp_controls.clear();
             guard.steers.clear();
             guard.held.clear();
             guard.redirect = None;
@@ -8613,7 +9093,13 @@ impl Drop for DriveGuard {
 
 /// Run the turns of a session one after another while it has work: the one
 /// that was submitted, then the queued or redirected ones.
-fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work, svc: Service) {
+fn drive(
+    mut session: Session,
+    mut config: Config,
+    slot: SessionSlot,
+    mut work: Work,
+    svc: Service,
+) {
     let mut exit_guard = DriveGuard {
         slot: slot.clone(),
         turn_notify: svc.turn_notify.clone(),
@@ -8692,7 +9178,7 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
                     turn: &turn.id,
                     cancellation: Some(active.cancellation().clone()),
                     gone: None,
-                    rule: svc.settings.decisions.write,
+                    rule: svc.decisions().write,
                 };
                 let (backend, backend_profile, acp_session_id) =
                     history::session_backend(&svc.state, active.id())?;
@@ -8790,6 +9276,8 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
             Ok(text) => deliver_answers(&svc, &slot.id, &turn_id, text),
             Err(error) => deliver_answers(&svc, &slot.id, &turn_id, &error.to_string()),
         }
+        flush_pending_acp_controls(&svc, &slot, session.as_mut().unwrap(), &config);
+        flush_pending_session_reload(&svc, &slot, session.as_mut().unwrap(), &mut config);
         let (next, auto_prompt) = close(&svc, &slot, &turn, outcome, quota_park, &mut session);
         if let Some((kind, body)) = watch {
             fire_watches(&svc, &slot.id, kind, &body);
@@ -8801,6 +9289,7 @@ fn drive(mut session: Session, config: Config, slot: SessionSlot, mut work: Work
         match next {
             Some(next) => work = next,
             None => {
+                flush_pending_idle_reload(&svc, &slot);
                 exit_guard.armed = false;
                 if let Some(prompt) = auto_prompt
                     && !svc.stopping.load(Ordering::Acquire)
@@ -9088,7 +9577,7 @@ pub(crate) fn ask_user_op(
         cancellation: Some(cancellation),
         gone: Some(&gone_flag),
         rule: Decision {
-            timeout: svc.settings.decisions.question.timeout,
+            timeout: svc.decisions().question.timeout,
             on_timeout: OnTimeout::Deny,
         },
     };
@@ -9114,7 +9603,7 @@ fn asker(svc: &Service, slot: &SessionSlot, turn: &str, cancellation: &Cancellat
             cancellation: Some(cancellation.clone()),
             gone: Some(gone),
             rule: Decision {
-                timeout: svc.settings.decisions.question.timeout,
+                timeout: svc.decisions().question.timeout,
                 on_timeout: OnTimeout::Deny,
             },
         }
@@ -9137,10 +9626,11 @@ fn confirmer(
         cancellation.clone(),
     );
     Arc::new(move |kind, summary, paths, diff, gone| {
+        let decisions = svc.decisions();
         let rule = match kind {
-            "auto" => svc.settings.decisions.auto,
-            "undo" => svc.settings.decisions.undo,
-            _ => svc.settings.decisions.write,
+            "auto" => decisions.auto,
+            "undo" => decisions.undo,
+            _ => decisions.write,
         };
         Decider {
             svc: &svc,
@@ -10013,6 +10503,7 @@ mod tests {
         let svc = Service {
             state: state.clone(),
             settings: Arc::new(Settings::default()),
+            hot_settings: Arc::default(),
             registry: Arc::new(Mutex::new(HashMap::new())),
             watchers: Arc::new(Mutex::new(Vec::new())),
             lifecycle: Arc::new(Mutex::new(())),
@@ -10123,6 +10614,7 @@ mod tests {
         let svc = Service {
             state: state.clone(),
             settings: Arc::new(Settings::default()),
+            hot_settings: Arc::default(),
             registry,
             watchers: Arc::new(Mutex::new(Vec::new())),
             lifecycle: Arc::new(Mutex::new(())),
@@ -10154,6 +10646,7 @@ mod tests {
         let svc = Service {
             state: state.clone(),
             settings: Arc::new(Settings::default()),
+            hot_settings: Arc::default(),
             registry: Arc::new(Mutex::new(HashMap::new())),
             watchers: Arc::new(Mutex::new(Vec::new())),
             lifecycle: Arc::new(Mutex::new(())),
@@ -10230,6 +10723,7 @@ mod tests {
         let svc = Service {
             state: state.clone(),
             settings: Arc::new(Settings::default()),
+            hot_settings: Arc::default(),
             registry: Arc::new(Mutex::new(HashMap::new())),
             watchers: Arc::new(Mutex::new(Vec::new())),
             lifecycle: Arc::new(Mutex::new(())),
@@ -10425,6 +10919,7 @@ mod tests {
         let svc = Service {
             state: state.clone(),
             settings: Arc::new(Settings::default()),
+            hot_settings: Arc::default(),
             registry: Arc::new(Mutex::new(HashMap::new())),
             watchers: Arc::new(Mutex::new(Vec::new())),
             lifecycle: Arc::new(Mutex::new(())),
@@ -10769,6 +11264,7 @@ mod tests {
         let svc = Service {
             state: state.clone(),
             settings: Arc::new(Settings::default()),
+            hot_settings: Arc::default(),
             registry: Arc::new(Mutex::new(HashMap::new())),
             watchers: Arc::new(Mutex::new(Vec::new())),
             lifecycle: Arc::new(Mutex::new(())),
@@ -10906,6 +11402,7 @@ mod tests {
         let svc = Service {
             state: state.clone(),
             settings: Arc::new(Settings::default()),
+            hot_settings: Arc::default(),
             registry: Arc::new(Mutex::new(HashMap::new())),
             watchers: Arc::new(Mutex::new(Vec::new())),
             lifecycle: Arc::new(Mutex::new(())),
@@ -10996,6 +11493,7 @@ mod tests {
         let svc = Service {
             state: state.clone(),
             settings: Arc::new(Settings::default()),
+            hot_settings: Arc::default(),
             registry: Arc::new(Mutex::new(HashMap::new())),
             watchers: Arc::new(Mutex::new(Vec::new())),
             lifecycle: Arc::new(Mutex::new(())),
@@ -11052,6 +11550,235 @@ mod tests {
         assert_eq!(
             stopped.payload["reason"],
             "blocked: waiting on API credentials"
+        );
+    }
+
+    fn test_service(state: &Path, config: Option<PathBuf>) -> Service {
+        Service {
+            state: state.to_path_buf(),
+            config,
+            settings: Arc::new(Settings::default()),
+            hot_settings: Arc::default(),
+            registry: Arc::new(Mutex::new(HashMap::new())),
+            watchers: Arc::new(Mutex::new(Vec::new())),
+            lifecycle: Arc::new(Mutex::new(())),
+            stopping: Arc::new(AtomicBool::new(false)),
+            spawned: Arc::new(Mutex::new(Vec::new())),
+            bridges: Arc::new(Mutex::new(Vec::new())),
+            jobs: Arc::new(Mutex::new(JobsState::default())),
+            btw_cancels: Arc::new(Mutex::new(HashMap::new())),
+            acp_sessions: Arc::new(Mutex::new(HashMap::new())),
+            pty: Arc::new(crate::pty::PtyManager::new()),
+            started: Instant::now(),
+            started_at: 0,
+            listener: Arc::new(UnixListener::bind(state.join("test-helper.sock")).unwrap()),
+            scheduler_wake: Arc::new((Mutex::new(false), Condvar::new())),
+            turn_notify: watch::channel(0).0,
+            question_notify: watch::channel(0).0,
+            group_notify: watch::channel(0).0,
+        }
+    }
+
+    #[test]
+    fn refresh_sessions_for_project_root_reloads_idle_and_marks_busy() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let ws_a = root.path().join("proj-a");
+        let ws_b = root.path().join("proj-b");
+        let cfg_path = root.path().join("config.toml");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&ws_a).unwrap();
+        fs::create_dir_all(&ws_b).unwrap();
+        fs::write(&cfg_path, "").unwrap();
+
+        let svc = test_service(&state, Some(cfg_path.clone()));
+        let make_session = |ws: &Path| {
+            let cfg = Config::load(Options {
+                workspace: Some(ws.to_path_buf()),
+                state_dir: Some(state.clone()),
+                config: Some(cfg_path.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+            let s = Session::create(&cfg).unwrap();
+            s.id().to_owned()
+        };
+        let idle_a = make_session(&ws_a);
+        let busy_a = make_session(&ws_a);
+        let idle_b = make_session(&ws_b);
+
+        let _slot_idle_a = slot(&svc.registry, &svc.state, &idle_a).unwrap();
+        let slot_busy_a = slot(&svc.registry, &svc.state, &busy_a).unwrap();
+        let slot_idle_b = slot(&svc.registry, &svc.state, &idle_b).unwrap();
+        slot_busy_a.entry.lock().unwrap().working = true;
+
+        assert!(
+            !crate::history::snapshot_body(&state, &idle_a).unwrap()["project_trusted"]
+                .as_bool()
+                .unwrap()
+        );
+
+        let trust = ProjectTrust::from_options(&Options {
+            workspace: Some(ws_a.clone()),
+            state_dir: Some(state.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        trust.record(true).unwrap();
+
+        refresh_sessions_for_project_root(&svc, &trust.root);
+
+        assert!(
+            crate::history::snapshot_body(&state, &idle_a).unwrap()["project_trusted"]
+                .as_bool()
+                .unwrap()
+        );
+        assert!(slot_busy_a.entry.lock().unwrap().pending_reload);
+        assert!(!slot_idle_b.entry.lock().unwrap().pending_reload);
+        assert!(
+            !crate::history::snapshot_body(&state, &idle_b).unwrap()["project_trusted"]
+                .as_bool()
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn hot_settings_reload_agents_and_decisions_on_change_and_preserve_on_error() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let cfg_path = root.path().join("config.toml");
+        fs::create_dir_all(&state).unwrap();
+        fs::write(
+            &cfg_path,
+            "[agents]\nmax_running = 3\nmax_wake_depth = 4\nmax_unattended_wakes = 5\n\
+             [decisions.write]\ntimeout = \"12s\"\non_timeout = \"accept\"\n",
+        )
+        .unwrap();
+
+        let svc = test_service(&state, Some(cfg_path.clone()));
+        let agents = svc.agents();
+        assert_eq!(agents.max_running, 3);
+        assert_eq!(agents.max_wake_depth, 4);
+        assert_eq!(agents.max_unattended_wakes, 5);
+        assert_eq!(svc.decisions().write.timeout, Some(Duration::from_secs(12)));
+        assert_eq!(svc.decisions().write.on_timeout, OnTimeout::Accept);
+
+        // Invalid TOML keeps the previously loaded settings.
+        fs::write(&cfg_path, "not valid toml = [").unwrap();
+        assert_eq!(svc.agents().max_running, 3);
+        assert_eq!(svc.decisions().write.timeout, Some(Duration::from_secs(12)));
+
+        // Valid update with changed length/mtime applies on demand.
+        fs::write(
+            &cfg_path,
+            "[agents]\nmax_running = 9\nmax_wake_depth = 7\nmax_unattended_wakes = 11\n\
+             [decisions.write]\ntimeout = \"45s\"\non_timeout = \"deny\"\n",
+        )
+        .unwrap();
+        let updated_agents = svc.agents();
+        assert_eq!(updated_agents.max_running, 9);
+        assert_eq!(updated_agents.max_wake_depth, 7);
+        assert_eq!(updated_agents.max_unattended_wakes, 11);
+        assert_eq!(svc.decisions().write.timeout, Some(Duration::from_secs(45)));
+        assert_eq!(svc.decisions().write.on_timeout, OnTimeout::Deny);
+    }
+
+    #[test]
+    fn running_children_is_scoped_per_project() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+        let svc = test_service(&state, None);
+
+        for (id, project, parent, working) in [
+            ("p-a", "/w/proj-a", None, true),
+            ("c-a1", "/w/proj-a", Some("p-a"), true),
+            ("c-a2", "/w/proj-a", Some("p-a"), false),
+            ("c-b1", "/w/proj-b", Some("p-b"), true),
+            ("c-b2", "/w/proj-b", Some("p-b"), true),
+        ] {
+            svc.registry.lock().unwrap().insert(
+                id.to_owned(),
+                SessionSlot {
+                    id: id.to_owned(),
+                    workspace: project.to_owned(),
+                    project: project.to_owned(),
+                    parent: parent.map(str::to_owned),
+                    entry: Arc::new(Mutex::new(Entry {
+                        working,
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            );
+        }
+
+        assert_eq!(running_children(&svc, "/w/proj-a").unwrap(), 1);
+        assert_eq!(running_children(&svc, "/w/proj-b").unwrap(), 2);
+    }
+
+    #[test]
+    fn run_control_op_allows_mode_todo_goal_and_pin_while_working() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let ws = root.path().join("ws");
+        let cfg_path = root.path().join("config.toml");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(&cfg_path, "").unwrap();
+
+        let opts = Options {
+            workspace: Some(ws.clone()),
+            state_dir: Some(state.clone()),
+            config: Some(cfg_path.clone()),
+            ..Default::default()
+        };
+        let cfg = Config::load(opts.clone()).unwrap();
+        let id = Session::create(&cfg).unwrap().id().to_owned();
+        let msg = crate::history::publish(
+            &state,
+            &id,
+            "t1",
+            "user_message",
+            &json!({"content": "keep this constraint"}),
+            |_| {},
+        )
+        .unwrap();
+
+        let svc = test_service(&state, Some(cfg_path.clone()));
+        let s = slot(&svc.registry, &svc.state, &id).unwrap();
+        s.entry.lock().unwrap().working = true;
+
+        assert!(run_control_op(&svc, &id, ControlOp::SetMode(Mode::Plan), opts.clone()).is_ok());
+        assert!(
+            run_control_op(
+                &svc,
+                &id,
+                ControlOp::SetTodo(vec![crate::todo::TodoInput::Text("ship".into())]),
+                opts.clone(),
+            )
+            .is_ok()
+        );
+        assert!(
+            run_control_op(
+                &svc,
+                &id,
+                ControlOp::SetGoal {
+                    text: "finish".into(),
+                    check: None,
+                },
+                opts.clone(),
+            )
+            .is_ok()
+        );
+        assert!(run_control_op(&svc, &id, ControlOp::Pin(msg.seq), opts.clone()).is_ok());
+        assert!(run_control_op(&svc, &id, ControlOp::Unpin(msg.seq), opts.clone()).is_ok());
+        assert!(run_control_op(&svc, &id, ControlOp::ClearGoal {}, opts.clone()).is_ok());
+        assert_eq!(
+            run_control_op(&svc, &id, ControlOp::Reload {}, opts)
+                .unwrap_err()
+                .code,
+            RpcErrorCode::Busy
         );
     }
 }

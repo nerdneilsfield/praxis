@@ -1,4 +1,4 @@
-//! Authentication, port-scoped HMAC cookies, one-time pairing codes, download tokens,
+//! Authentication, port-scoped HMAC cookies, reusable pairing codes, download tokens,
 //! and strict Origin checks (CSWSH / CSRF defense) for `praxis web`.
 
 use super::AppState;
@@ -15,13 +15,14 @@ use std::{
     collections::HashMap,
     fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
+    path::Path,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use url::Url;
 
 const SESSION_TTL_SECS: u64 = 30 * 24 * 60 * 60;
-const PAIRING_TTL: Duration = Duration::from_secs(5 * 60);
+const PAIRING_TTL: Duration = Duration::from_secs(30 * 60);
 const DOWNLOAD_TOKEN_TTL: Duration = Duration::from_secs(60);
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const RATE_LIMIT_MAX_FAILURES: u32 = 20;
@@ -234,14 +235,22 @@ pub struct AuthManager {
 
 impl AuthManager {
     pub fn new(cfg: AuthConfig) -> (Self, Option<String>, Option<String>) {
+        Self::new_with_state_dir(cfg, None)
+    }
+
+    pub fn new_with_state_dir(
+        cfg: AuthConfig,
+        state_dir: Option<&Path>,
+    ) -> (Self, Option<String>, Option<String>) {
         let effective_no_auth =
             cfg.no_auth || cfg.trusted_clients.iter().any(|r| matches!(r, IpRule::Any));
+        let configured_token = cfg.token.filter(|t| !t.trim().is_empty());
         let mut generated_token = None;
         let effective_token = if effective_no_auth {
             None
         } else {
-            match cfg.token.filter(|t| !t.trim().is_empty()) {
-                Some(tok) => Some(tok),
+            match configured_token.as_ref() {
+                Some(tok) => Some(tok.clone()),
                 None => {
                     let tok = random_b64(24);
                     generated_token = Some(tok.clone());
@@ -251,14 +260,17 @@ impl AuthManager {
         };
 
         let token_hash = effective_token.as_deref().map(sha256_bytes);
-        let signing_key = match effective_token.as_deref() {
-            Some(tok) => {
-                let mut h = Sha256::new();
-                h.update(b"praxis-web-session-key-v1:");
-                h.update(tok.as_bytes());
-                h.finalize().into()
-            }
-            None => random_bytes_32(),
+        let signing_key = if effective_no_auth {
+            random_bytes_32()
+        } else if let Some(tok) = configured_token.as_deref() {
+            let mut h = Sha256::new();
+            h.update(b"praxis-web-session-key-v1:");
+            h.update(tok.as_bytes());
+            h.finalize().into()
+        } else {
+            state_dir
+                .and_then(load_or_create_signing_key)
+                .unwrap_or_else(random_bytes_32)
         };
 
         let mut pairing_codes = HashMap::new();
@@ -335,8 +347,16 @@ impl AuthManager {
     /// Requests without an `Origin` header are allowed (non-browser CLI/test callers),
     /// while any cross-origin browser request is rejected.
     pub fn check_origin(&self, headers: &HeaderMap, peer_ip: IpAddr) -> bool {
+        self.verify_origin(headers, peer_ip).is_ok()
+    }
+
+    pub fn verify_origin(
+        &self,
+        headers: &HeaderMap,
+        peer_ip: IpAddr,
+    ) -> std::result::Result<(), String> {
         let Some(origin_raw) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
-            return true;
+            return Ok(());
         };
         let normalized = origin_raw.trim().trim_end_matches('/');
         if self
@@ -344,17 +364,17 @@ impl AuthManager {
             .iter()
             .any(|allowed| allowed.eq_ignore_ascii_case(normalized))
         {
-            return true;
+            return Ok(());
         }
 
         let trust_proxy = self.is_trusted_proxy(peer_ip);
         let Some(request_host) = self.request_host(headers, trust_proxy) else {
             tracing::warn!(origin = %normalized, peer = %peer_ip, reason = "missing_host", "rejected web request origin");
-            return false;
+            return Err("cross-origin request rejected: missing Host header".to_owned());
         };
         let Ok(origin_url) = Url::parse(normalized) else {
             tracing::warn!(origin = %normalized, peer = %peer_ip, reason = "invalid_origin_url", "rejected web request origin");
-            return false;
+            return Err("cross-origin request rejected: invalid Origin URL".to_owned());
         };
         let expected_scheme = if self.is_https(headers, trust_proxy) {
             "https"
@@ -362,31 +382,31 @@ impl AuthManager {
             "http"
         };
         if !origin_url.scheme().eq_ignore_ascii_case(expected_scheme) {
-            if origin_url.scheme().eq_ignore_ascii_case("https")
-                && expected_scheme == "http"
-                && !trust_proxy
-            {
+            if origin_url.scheme().eq_ignore_ascii_case("https") && expected_scheme == "http" {
                 tracing::warn!(
                     origin = %normalized,
                     host = %request_host,
                     peer = %peer_ip,
-                    "rejected HTTPS Origin on HTTP listener; if accessing via Tailscale Serve or an HTTPS reverse proxy, restart with `--trust-proxy`"
-                );
-            } else {
-                tracing::warn!(
-                    origin = %normalized,
-                    host = %request_host,
-                    peer = %peer_ip,
-                    expected_scheme,
                     trust_proxy,
-                    "rejected web request with mismatched Origin scheme"
+                    "rejected HTTPS Origin on HTTP listener; configure X-Forwarded-Proto: https and `--trust-proxy` or `--trust-proxies <CIDR>`"
                 );
+                return Err(format!(
+                    "cross-origin request rejected: HTTPS Origin ({normalized}) on HTTP listener from {peer_ip}; if accessing via Tailscale Serve or an HTTPS reverse proxy, ensure X-Forwarded-Proto: https is forwarded and configure `--trust-proxy` or `--trust-proxies <CIDR>`"
+                ));
             }
-            return false;
+            tracing::warn!(
+                origin = %normalized,
+                host = %request_host,
+                peer = %peer_ip,
+                expected_scheme,
+                trust_proxy,
+                "rejected web request with mismatched Origin scheme"
+            );
+            return Err("cross-origin request rejected".to_owned());
         }
         let Some(origin_host) = origin_url.host_str() else {
             tracing::warn!(origin = %normalized, peer = %peer_ip, reason = "missing_origin_host", "rejected web request origin");
-            return false;
+            return Err("cross-origin request rejected".to_owned());
         };
         let origin_host_port = match origin_url.port() {
             Some(port) => format_host_port(origin_host, port),
@@ -394,19 +414,19 @@ impl AuthManager {
         };
 
         if origin_host_port.eq_ignore_ascii_case(&request_host) {
-            return true;
+            return Ok(());
         }
         // Handle default ports explicitly written on either side (e.g. :443 or :80).
         if let Some(default_port) = origin_url.port_or_known_default() {
             let explicit = format_host_port(origin_host, default_port);
             if explicit.eq_ignore_ascii_case(&request_host) {
-                return true;
+                return Ok(());
             }
             if let Some((req_h, req_p)) = split_host_port(&request_host)
                 && req_h.eq_ignore_ascii_case(origin_host)
                 && req_p == default_port
             {
-                return true;
+                return Ok(());
             }
         }
         tracing::warn!(
@@ -418,7 +438,7 @@ impl AuthManager {
             trust_proxy,
             "rejected cross-origin web request"
         );
-        false
+        Err("cross-origin request rejected".to_owned())
     }
 
     /// Check whether the request is from a trusted client IP/CIDR or holds a valid session cookie / Bearer token.
@@ -466,10 +486,27 @@ impl AuthManager {
         let now = Instant::now();
         let mut codes = self.pairing_codes.lock().unwrap();
         codes.retain(|_, exp| *exp > now);
-        let Some(exp) = codes.remove(code.trim()) else {
-            return false;
-        };
-        exp > now
+        codes.get(code.trim()).is_some_and(|exp| *exp > now)
+    }
+
+    pub fn generate_pair_code(&self) -> Option<(String, u64)> {
+        if self.no_auth {
+            return None;
+        }
+        let now = Instant::now();
+        let mut codes = self.pairing_codes.lock().unwrap();
+        codes.retain(|_, exp| *exp > now);
+        if codes.len() >= 16
+            && let Some(oldest) = codes
+                .iter()
+                .min_by_key(|(_, exp)| *exp)
+                .map(|(k, _)| k.clone())
+        {
+            codes.remove(&oldest);
+        }
+        let code = random_b64(18);
+        codes.insert(code.clone(), now + PAIRING_TTL);
+        Some((code, PAIRING_TTL.as_secs()))
     }
 
     pub fn issue_session_cookie(&self, headers: &HeaderMap, peer_ip: IpAddr) -> HeaderValue {
@@ -659,8 +696,8 @@ pub async fn pair_handler(
     headers: HeaderMap,
     Json(body): Json<PairRequest>,
 ) -> Response {
-    if !state.auth.check_origin(&headers, peer.ip()) {
-        return (StatusCode::FORBIDDEN, "cross-origin request rejected").into_response();
+    if let Err(msg) = state.auth.verify_origin(&headers, peer.ip()) {
+        return (StatusCode::FORBIDDEN, msg).into_response();
     }
     let client_ip = state.auth.effective_client_ip(&headers, peer.ip());
     if !state.auth.check_rate_limit(client_ip) {
@@ -682,6 +719,32 @@ pub async fn pair_handler(
     resp
 }
 
+pub async fn pair_code_handler(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(msg) = state.auth.verify_origin(&headers, peer.ip()) {
+        return (StatusCode::FORBIDDEN, msg).into_response();
+    }
+    if !state.auth.is_authenticated(&headers, peer.ip()) {
+        return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+    }
+    let Some((code, ttl_secs)) = state.auth.generate_pair_code() else {
+        return Json(serde_json::json!({
+            "no_auth": true,
+            "code": serde_json::Value::Null,
+            "ttl_secs": 0,
+        }))
+        .into_response();
+    };
+    Json(serde_json::json!({
+        "code": code,
+        "ttl_secs": ttl_secs,
+    }))
+    .into_response()
+}
+
 #[derive(Deserialize)]
 pub struct LoginRequest {
     pub token: String,
@@ -693,8 +756,8 @@ pub async fn login_handler(
     headers: HeaderMap,
     Json(body): Json<LoginRequest>,
 ) -> Response {
-    if !state.auth.check_origin(&headers, peer.ip()) {
-        return (StatusCode::FORBIDDEN, "cross-origin request rejected").into_response();
+    if let Err(msg) = state.auth.verify_origin(&headers, peer.ip()) {
+        return (StatusCode::FORBIDDEN, msg).into_response();
     }
     let client_ip = state.auth.effective_client_ip(&headers, peer.ip());
     if !state.auth.check_rate_limit(client_ip) {
@@ -721,8 +784,8 @@ pub async fn logout_handler(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    if !state.auth.check_origin(&headers, peer.ip()) {
-        return (StatusCode::FORBIDDEN, "cross-origin request rejected").into_response();
+    if let Err(msg) = state.auth.verify_origin(&headers, peer.ip()) {
+        return (StatusCode::FORBIDDEN, msg).into_response();
     }
     let mut resp = Json(serde_json::json!({ "authenticated": false })).into_response();
     resp.headers_mut().insert(
@@ -820,6 +883,90 @@ fn random_bytes_32() -> [u8; 32] {
 fn fill_random(buf: &mut [u8]) {
     use rand::Rng;
     rand::rng().fill_bytes(buf);
+}
+
+fn read_signing_key(path: &Path) -> Option<[u8; 32]> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let decoded = URL_SAFE_NO_PAD.decode(raw.trim()).ok()?;
+    decoded.try_into().ok()
+}
+
+fn load_or_create_signing_key(state_dir: &Path) -> Option<[u8; 32]> {
+    let path = state_dir.join("web-signing.key");
+    if let Some(key) = read_signing_key(&path) {
+        return Some(key);
+    }
+    if let Err(err) = std::fs::create_dir_all(state_dir) {
+        tracing::warn!(
+            path = %state_dir.display(),
+            error = %err,
+            "failed to create state_dir for web signing key; using ephemeral in-memory key"
+        );
+        return None;
+    }
+    let key = random_bytes_32();
+    let encoded = URL_SAFE_NO_PAD.encode(key);
+    let mut tmp = match tempfile::NamedTempFile::new_in(state_dir) {
+        Ok(tmp) => tmp,
+        Err(err) => {
+            tracing::warn!(
+                path = %state_dir.display(),
+                error = %err,
+                "state_dir is not writable for web signing key; using ephemeral in-memory key"
+            );
+            return None;
+        }
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Err(err) =
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))
+        {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to set 0600 permissions on web signing key"
+            );
+        }
+    }
+    if let Err(err) = std::io::Write::write_all(&mut tmp, encoded.as_bytes())
+        .and_then(|()| tmp.as_file().sync_all())
+    {
+        tracing::warn!(
+            path = %path.display(),
+            error = %err,
+            "failed to write web signing key; using ephemeral in-memory key"
+        );
+        return None;
+    }
+    match tmp.persist_noclobber(&path) {
+        Ok(_) => Some(key),
+        Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if let Some(existing) = read_signing_key(&path) {
+                return Some(existing);
+            }
+            match err.file.persist(&path) {
+                Ok(_) => Some(key),
+                Err(replace_err) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %replace_err.error,
+                        "failed to persist web signing key; using ephemeral in-memory key"
+                    );
+                    None
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err.error,
+                "failed to persist web signing key; using ephemeral in-memory key"
+            );
+            None
+        }
+    }
 }
 
 /// Render a compact UTF-8 half-block QR code suitable for dark and light terminals.
@@ -959,5 +1106,95 @@ mod tests {
         assert!(!auth.is_authenticated(&spoof, "10.0.0.5".parse().unwrap()));
         // Trusted proxy forwarding a trusted LAN client is allowed.
         assert!(auth.is_authenticated(&spoof, "127.0.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn pair_code_is_reusable_and_regeneratable() {
+        let (auth, _, initial_code) = AuthManager::new(AuthConfig {
+            port: 3847,
+            token: Some("tok".to_owned()),
+            no_auth: false,
+            trusted_proxies: Vec::new(),
+            trusted_clients: Vec::new(),
+            allowed_origins: Vec::new(),
+        });
+        let code = initial_code.expect("pair code");
+        assert!(auth.consume_pair_code(&code));
+        assert!(
+            auth.consume_pair_code(&code),
+            "pair code should be reusable within TTL"
+        );
+
+        let (fresh, ttl) = auth.generate_pair_code().expect("regenerated pair code");
+        assert_eq!(ttl, 30 * 60);
+        assert!(auth.consume_pair_code(&fresh));
+        assert!(auth.consume_pair_code(&code));
+    }
+
+    #[test]
+    fn auto_token_persists_signing_key_across_restarts() {
+        let state = tempfile::tempdir().unwrap();
+        let cfg = || AuthConfig {
+            port: 3847,
+            token: None,
+            no_auth: false,
+            trusted_proxies: Vec::new(),
+            trusted_clients: Vec::new(),
+            allowed_origins: Vec::new(),
+        };
+        let (auth1, tok1, _) = AuthManager::new_with_state_dir(cfg(), Some(state.path()));
+        assert!(tok1.is_some());
+        let key_path = state.path().join("web-signing.key");
+        assert!(key_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let peer: IpAddr = "127.0.0.1".parse().unwrap();
+        let set_cookie = auth1.issue_session_cookie(&HeaderMap::new(), peer);
+        let kv = set_cookie
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let mut req_headers = HeaderMap::new();
+        req_headers.insert(header::COOKIE, HeaderValue::from_str(&kv).unwrap());
+        assert!(auth1.is_authenticated(&req_headers, peer));
+
+        // Restarting with a new auto-generated token reuses the persisted signing key.
+        let (auth2, tok2, _) = AuthManager::new_with_state_dir(cfg(), Some(state.path()));
+        assert_ne!(tok1, tok2);
+        assert!(auth2.is_authenticated(&req_headers, peer));
+    }
+
+    #[test]
+    fn verify_origin_explains_reverse_proxy_flags_on_https_mismatch() {
+        let (auth, _, _) = AuthManager::new(AuthConfig {
+            port: 3847,
+            token: Some("tok".to_owned()),
+            no_auth: false,
+            trusted_proxies: Vec::new(),
+            trusted_clients: Vec::new(),
+            allowed_origins: Vec::new(),
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://praxis.tailnet.ts.net"),
+        );
+        headers.insert(
+            header::HOST,
+            HeaderValue::from_static("praxis.tailnet.ts.net"),
+        );
+        let err = auth
+            .verify_origin(&headers, "10.0.0.5".parse().unwrap())
+            .unwrap_err();
+        assert!(err.contains("--trust-proxy"));
+        assert!(err.contains("--trust-proxies"));
     }
 }

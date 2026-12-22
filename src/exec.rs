@@ -6,7 +6,7 @@ pub mod artifacts;
 
 use crate::{
     Result, TurnOp,
-    refine::{Approver, accept_answer, visible},
+    refine::{Approver, BatchAnswer, accept_answer, parse_batch_answer, visible},
     rpc::{
         client::{RpcClient, RpcClientError, RpcTarget, rpc_error},
         types::{
@@ -43,6 +43,14 @@ pub enum Outcome {
     Cancelled(String),
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum BatchDecision {
+    #[default]
+    Prompt,
+    AcceptAll,
+    QuitAll,
+}
+
 /// Answers the questions of `refine`, `distill` and `revert`. On a terminal it
 /// asks. Without one, nothing is accepted unless `--yes` was given, and every
 /// refusal is listed on standard error. Escalations are asked on a terminal
@@ -50,6 +58,7 @@ pub enum Outcome {
 #[derive(Default)]
 pub struct Confirmer {
     yes: bool,
+    batch: BatchDecision,
     refused: Vec<String>,
 }
 
@@ -57,7 +66,23 @@ impl Confirmer {
     pub fn new(yes: bool) -> Self {
         Self {
             yes,
+            batch: BatchDecision::Prompt,
             refused: Vec::new(),
+        }
+    }
+
+    fn apply_batch_answer(&mut self, answer: BatchAnswer) -> bool {
+        match answer {
+            BatchAnswer::Yes => true,
+            BatchAnswer::No => false,
+            BatchAnswer::All => {
+                self.batch = BatchDecision::AcceptAll;
+                true
+            }
+            BatchAnswer::Quit => {
+                self.batch = BatchDecision::QuitAll;
+                false
+            }
         }
     }
 
@@ -75,6 +100,7 @@ impl Confirmer {
         false
     }
 
+    #[cfg(feature = "local")]
     fn answer(&mut self, what: &str, detail: &str, question: &str) -> Result<bool> {
         if !self.yes && io::stdin().is_terminal() {
             return ask(detail, question);
@@ -90,12 +116,31 @@ impl Confirmer {
     }
 
     fn path(&mut self, path: &str, diff: &str) -> Result<bool> {
-        self.answer(path, &format!("{path}\n{diff}"), &format!("write {path}?"))
+        match self.batch {
+            BatchDecision::AcceptAll => return Ok(true),
+            BatchDecision::QuitAll => return Ok(false),
+            BatchDecision::Prompt => {}
+        }
+        let detail = format!("{path}\n{diff}");
+        if !self.yes && io::stdin().is_terminal() {
+            let answer = ask_batch(&detail, &format!("write {path}?"))?;
+            return Ok(self.apply_batch_answer(answer));
+        }
+        Ok(self.decide_non_interactive(path, &detail))
     }
 
     async fn path_async(&mut self, path: &str, diff: &str) -> Result<bool> {
-        self.answer_async(path, &format!("{path}\n{diff}"), &format!("write {path}?"))
-            .await
+        match self.batch {
+            BatchDecision::AcceptAll => return Ok(true),
+            BatchDecision::QuitAll => return Ok(false),
+            BatchDecision::Prompt => {}
+        }
+        let detail = format!("{path}\n{diff}");
+        if !self.yes && io::stdin().is_terminal() {
+            let answer = ask_batch_async(detail, format!("write {path}?")).await?;
+            return Ok(self.apply_batch_answer(answer));
+        }
+        Ok(self.decide_non_interactive(path, &detail))
     }
 
     #[cfg(feature = "local")]
@@ -175,12 +220,33 @@ fn ask_io(detail: &str, question: &str) -> io::Result<bool> {
     Ok(io::stdin().read_line(&mut answer)? != 0 && accept_answer(&answer))
 }
 
+/// Ask on the terminal for a batch file confirmation (`[y/N/a(all)/q(quit)]`).
+fn ask_batch_io(detail: &str, question: &str) -> io::Result<BatchAnswer> {
+    show(detail);
+    let s = crate::cli_style::Style::stderr();
+    eprint!("{} {} ", s.warn(question), s.dim("[y/N/a(all)/q(quit)]"));
+    io::stderr().flush()?;
+    let mut answer = String::new();
+    if io::stdin().read_line(&mut answer)? == 0 {
+        return Ok(BatchAnswer::No);
+    }
+    Ok(parse_batch_answer(&answer))
+}
+
 fn ask(detail: &str, question: &str) -> Result<bool> {
     Ok(ask_io(detail, question)?)
 }
 
+fn ask_batch(detail: &str, question: &str) -> Result<BatchAnswer> {
+    Ok(ask_batch_io(detail, question)?)
+}
+
 async fn ask_async(detail: String, question: String) -> Result<bool> {
     Ok(tokio::task::spawn_blocking(move || ask_io(&detail, &question)).await??)
+}
+
+async fn ask_batch_async(detail: String, question: String) -> Result<BatchAnswer> {
+    Ok(tokio::task::spawn_blocking(move || ask_batch_io(&detail, &question)).await??)
 }
 
 impl Approver for Confirmer {
@@ -1290,5 +1356,25 @@ fn model_usage_preserves_prior_totals_when_later_event_omits_fields() -> Result<
     printer.apply_event(2, "t", "model_usage", &json!({"input_tokens": 5}))?;
     assert_eq!(printer.usage, [Some(15), Some(4), Some(6)]);
     assert_eq!(printer.cost, Some(0.25));
+    Ok(())
+}
+
+#[test]
+fn confirmer_batch_accept_all_and_quit_apply_to_remaining_paths() -> Result<()> {
+    let mut all = Confirmer::new(false);
+    assert!(!all.apply_batch_answer(BatchAnswer::No));
+    assert_eq!(all.batch, BatchDecision::Prompt);
+    assert!(all.apply_batch_answer(BatchAnswer::Yes));
+    assert_eq!(all.batch, BatchDecision::Prompt);
+    assert!(all.apply_batch_answer(BatchAnswer::All));
+    assert_eq!(all.batch, BatchDecision::AcceptAll);
+    assert!(all.path("second.md", "+ b")?);
+    assert!(all.path("third.md", "+ c")?);
+
+    let mut quit = Confirmer::new(false);
+    assert!(!quit.apply_batch_answer(BatchAnswer::Quit));
+    assert_eq!(quit.batch, BatchDecision::QuitAll);
+    assert!(!quit.path("second.md", "+ b")?);
+    assert!(!quit.path("third.md", "+ c")?);
     Ok(())
 }

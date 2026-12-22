@@ -1090,7 +1090,7 @@ impl Default for Execution {
 
 /// Defaults for the session goal.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Goal {
     /// Command run by `goal.done` when the goal did not name its own check.
     pub check: Option<String>,
@@ -1098,7 +1098,7 @@ pub struct Goal {
 
 /// How Core manages the working context.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Context {
     /// Compact before a model request once remaining tokens in the total
     /// context window fall below this fraction (with a minimum headroom on
@@ -1127,7 +1127,7 @@ pub enum WebMode {
 
 /// Web search configuration (`[web]`). Credentials remain independent from model login.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Web {
     pub mode: WebMode,
     /// Optional Praxis fallback backend id (e.g. `serper`, `tavily`, `brave`).
@@ -1306,7 +1306,7 @@ pub fn parse_custom_api(raw: &str) -> Result<ModelApi> {
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct ModelPrices {
     pub input: Option<f64>,
     pub cached_input: Option<f64>,
@@ -1379,7 +1379,7 @@ pub struct RuntimeModel {
 }
 
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 struct Global {
     model: Model,
     #[serde(deserialize_with = "execution_with_defaults")]
@@ -1420,7 +1420,7 @@ impl LogRotation {
 
 /// How Praxis emits diagnostic logs, set by the user.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Log {
     /// Minimum level for the log file (`off`, `error`, `warn`, `info`, `debug`,
     /// `trace`) or an `EnvFilter` directive.
@@ -1480,7 +1480,7 @@ impl Log {
         };
         let path = Config::path(&options)?;
         let (named, _) = resolve(options.config, "PRAXIS_CONFIG", None, "");
-        let global: Global = read_typed(&path, named.is_none())?;
+        let global = read_global(&path, named.is_none())?;
         validate_log(&global.log, &path)?;
         validate_agents(&global.agents, &path)?;
         Ok(global.log)
@@ -1489,7 +1489,7 @@ impl Log {
 
 /// How the terminal front end draws itself, set by the user.
 #[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Tui {
     /// Take the alternate screen and the mouse for the whole session instead
     /// of writing the conversation into the terminal's scrollback.
@@ -1572,7 +1572,7 @@ impl Tui {
         };
         let path = Config::path(&options)?;
         let (named, _) = resolve(options.config, "PRAXIS_CONFIG", None, "");
-        let global: Global = read_typed(&path, named.is_none())?;
+        let global = read_global(&path, named.is_none())?;
         validate_tui(&global.tui, &path)?;
         Ok(global.tui)
     }
@@ -1581,7 +1581,7 @@ impl Tui {
 /// Where the session's programs may write and whether they reach the
 /// network, set by the user. The interpreters take it when they start.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Sandbox {
     pub mode: SandboxMode,
     pub network: bool,
@@ -1833,7 +1833,7 @@ impl Sandbox {
 
 /// Named external ACP agent launch configuration under `[agents.profiles.<name>]`.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct AcpProfileConfig {
     pub name: Option<String>,
     pub command: String,
@@ -1847,7 +1847,7 @@ pub struct AcpProfileConfig {
 
 /// How many child agents may run at once, set by the user.
 #[derive(Clone, Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Agents {
     #[serde(default = "default_max_running")]
     pub max_running: u32,
@@ -1863,15 +1863,15 @@ pub struct Agents {
 }
 
 fn default_max_running() -> u32 {
-    4
+    12
 }
 
 fn default_max_wake_depth() -> u32 {
-    3
+    6
 }
 
 fn default_max_unattended_wakes() -> u32 {
-    20
+    50
 }
 
 impl Default for Agents {
@@ -1918,7 +1918,7 @@ impl Agents {
         };
         let path = Config::path(&options)?;
         let (named, _) = resolve(options.config, "PRAXIS_CONFIG", None, "");
-        let global: Global = read_typed(&path, named.is_none())?;
+        let global = read_global(&path, named.is_none())?;
         validate_agents(&global.agents, &path)?;
         Ok(global.agents)
     }
@@ -1982,7 +1982,6 @@ pub enum Permission {
 
 /// One user of one channel that reaches the daemon through a bridge.
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Remote {
     pub channel: String,
     pub user: String,
@@ -2015,7 +2014,6 @@ impl HookEvent {
 /// A command the user asks to run when something happens in a session. It
 /// runs in `[execution].shell` with the event as JSON on its standard input.
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Hook {
     pub event: HookEvent,
     pub command: String,
@@ -2023,7 +2021,6 @@ pub struct Hook {
 
 /// A bridge the daemon starts with itself and stops with itself.
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Bridge {
     pub name: String,
     pub command: String,
@@ -2038,7 +2035,7 @@ pub struct Bridge {
 /// How long a kind of decision may wait for a person, and what is answered
 /// when the time is up.
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Decision {
     #[serde(deserialize_with = "duration")]
     pub timeout: Option<Duration>,
@@ -2054,7 +2051,7 @@ pub enum OnTimeout {
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct Decisions {
     pub write: Decision,
     pub undo: Decision,
@@ -2067,7 +2064,7 @@ pub struct Decisions {
 /// How long `praxis.ask_user` waits. An unanswered question is declined: it
 /// has nothing to accept.
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct QuestionDecision {
     #[serde(deserialize_with = "duration")]
     pub timeout: Option<Duration>,
@@ -2106,7 +2103,7 @@ impl Daemon {
         let path = Config::path(&options)?;
         // A configuration the user named must exist, as for every other command.
         let (named, _) = resolve(options.config, "PRAXIS_CONFIG", None, "");
-        let global: Global = read_typed(&path, named.is_none())?;
+        let global = read_global(&path, named.is_none())?;
         validate_log(&global.log, &path)?;
         validate_agents(&global.agents, &path)?;
         for bridge in &global.bridge {
@@ -2172,9 +2169,8 @@ where
         toml::Table::try_from(Execution::default()).map_err(serde::de::Error::custom)?;
     for (key, value) in toml::Table::deserialize(deserializer)? {
         if key != "timeout_ms" && !execution.contains_key(&key) {
-            return Err(serde::de::Error::custom(format!(
-                "unknown execution option {key}"
-            )));
+            tracing::warn!(field = %key, "ignoring unknown execution option in config.toml");
+            continue;
         }
         execution.insert(key, value);
     }
@@ -2182,7 +2178,7 @@ where
 }
 
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 struct Model {
     name: Option<String>,
     effort: Option<String>,
@@ -2195,7 +2191,7 @@ struct Model {
 
 #[cfg(feature = "local")]
 #[derive(Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 struct ModelsFile {
     #[serde(rename = "$schema", skip_serializing_if = "Option::is_none")]
     _schema: Option<String>,
@@ -2204,7 +2200,7 @@ struct ModelsFile {
 
 #[cfg(feature = "local")]
 #[derive(Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 struct ProviderEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
@@ -2225,7 +2221,7 @@ struct ProviderEntry {
 
 #[cfg(feature = "local")]
 #[derive(Clone, Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 struct ModelEntry {
     id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2244,7 +2240,7 @@ struct ModelEntry {
 
 #[cfg(feature = "local")]
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 struct ModelCost {
     #[serde(skip_serializing_if = "Option::is_none")]
     input: Option<f64>,
@@ -2267,14 +2263,13 @@ impl ModelCost {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 #[cfg_attr(not(feature = "local"), allow(dead_code))]
 struct Workspace {
     memory_dir: PathBuf,
 }
 #[cfg(feature = "local")]
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 struct Project {
     memory: ProjectMemory,
     /// Hooks of a trusted project. An untrusted one's file is not read.
@@ -2282,7 +2277,7 @@ struct Project {
 }
 #[cfg(feature = "local")]
 #[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 struct ProjectMemory {
     dir: Option<PathBuf>,
 }
@@ -2312,7 +2307,7 @@ impl TrustStatus {
 
 #[cfg(feature = "local")]
 #[derive(Default, Deserialize, Serialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 struct TrustFile {
     projects: BTreeMap<PathBuf, TrustEntry>,
 }
@@ -2321,7 +2316,6 @@ struct TrustFile {
 /// files continue to deserialize cleanly.
 #[cfg(feature = "local")]
 #[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 struct TrustEntry {
     trusted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2466,13 +2460,78 @@ pub struct Config {
     fields: Vec<(String, String, String)>,
 }
 
-fn read_typed<T: serde::de::DeserializeOwned + Default>(path: &Path, optional: bool) -> Result<T> {
+const GLOBAL_TOP_LEVEL_KEYS: &[&str] = &[
+    "model",
+    "execution",
+    "goal",
+    "context",
+    "web",
+    "workspaces",
+    "decisions",
+    "remote",
+    "bridge",
+    "agents",
+    "tui",
+    "log",
+    "hooks",
+    "sandbox",
+];
+#[cfg(feature = "local")]
+const PROJECT_TOP_LEVEL_KEYS: &[&str] = &["memory", "hooks"];
+#[cfg(feature = "local")]
+const MODELS_TOP_LEVEL_KEYS: &[&str] = &["$schema", "providers"];
+
+fn warn_unknown_top_level<'a>(
+    path: &Path,
+    keys: impl IntoIterator<Item = &'a str>,
+    known: &[&str],
+) {
+    for key in keys {
+        if !known.contains(&key) {
+            tracing::warn!(
+                path = %path.display(),
+                field = %key,
+                "ignoring unknown top-level field in config file"
+            );
+        }
+    }
+}
+
+fn read_typed_checked<T: serde::de::DeserializeOwned + Default>(
+    path: &Path,
+    optional: bool,
+    known_keys: &[&str],
+    warn_unknown: bool,
+) -> Result<T> {
     match fs::read_to_string(path) {
-        Ok(data) => toml::from_str(&data)
-            .map_err(|e: toml::de::Error| format!("{}: {}", path.display(), e.message()).into()),
+        Ok(data) => {
+            let table: toml::Table = data
+                .parse()
+                .map_err(|e: toml::de::Error| format!("{}: {}", path.display(), e.message()))?;
+            if warn_unknown {
+                warn_unknown_top_level(path, table.keys().map(String::as_str), known_keys);
+            }
+            table
+                .try_into()
+                .map_err(|e: toml::de::Error| format!("{}: {}", path.display(), e.message()).into())
+        }
         Err(e) if optional && e.kind() == io::ErrorKind::NotFound => Ok(T::default()),
         Err(e) => Err(format!("{}: {e}", path.display()).into()),
     }
+}
+
+fn read_global(path: &Path, optional: bool) -> Result<Global> {
+    read_typed_checked(path, optional, GLOBAL_TOP_LEVEL_KEYS, true)
+}
+
+#[cfg(feature = "local")]
+fn parse_models_file(path: &Path, text: &str, warn_unknown: bool) -> Result<ModelsFile> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|error| format!("{}: {error}", path.display()))?;
+    if warn_unknown && let Some(obj) = value.as_object() {
+        warn_unknown_top_level(path, obj.keys().map(String::as_str), MODELS_TOP_LEVEL_KEYS);
+    }
+    serde_json::from_value(value).map_err(|error| format!("{}: {error}", path.display()).into())
 }
 #[cfg(feature = "local")]
 fn read(path: &Path, optional: bool) -> Result<toml::Table> {
@@ -3178,8 +3237,7 @@ impl ModelCatalog {
     }
 
     fn merge_json(&mut self, path: &Path, text: &str, mode: MergeMode) -> Result<usize> {
-        let mut file: ModelsFile =
-            serde_json::from_str(text).map_err(|error| format!("{}: {error}", path.display()))?;
+        let mut file = parse_models_file(path, text, mode == MergeMode::User)?;
         if mode == MergeMode::Builtin {
             catalog::add_accounts(&mut file);
         }
@@ -4086,6 +4144,11 @@ impl Config {
             "trust state",
         );
         let table = read(&path, optional)?;
+        warn_unknown_top_level(
+            &path,
+            table.keys().map(String::as_str),
+            GLOBAL_TOP_LEVEL_KEYS,
+        );
         let g: Global = decode(&table, &path)?;
         let origin = |section: &str, key: &str| {
             if table.get(section).and_then(|v| v.get(key)).is_some() {
@@ -4544,11 +4607,12 @@ impl Config {
         }
         let project = project_config(&trust.root);
         let local = project.display().to_string();
-        let p: Project = match read_typed(&project, true) {
-            Ok(project) => project,
-            Err(_) if !project_enabled => Project::default(),
-            Err(error) => return Err(error),
-        };
+        let p: Project =
+            match read_typed_checked(&project, true, PROJECT_TOP_LEVEL_KEYS, project_enabled) {
+                Ok(project) => project,
+                Err(_) if !project_enabled => Project::default(),
+                Err(error) => return Err(error),
+            };
         if let Some(dir) = &p.memory.dir {
             add("project.memory.dir", dir.display().to_string(), &local);
         }
@@ -5997,5 +6061,109 @@ args = ["acp", "--print-logs"]
                 Some(false)
             );
         }
+    }
+
+    #[test]
+    fn agents_defaults_allow_parallel_local_workflows() {
+        let agents = super::Agents::default();
+        assert_eq!(agents.max_running, 12);
+        assert_eq!(agents.max_wake_depth, 6);
+        assert_eq!(agents.max_unattended_wakes, 50);
+    }
+
+    #[test]
+    fn unknown_fields_do_not_block_user_config_project_trust_or_models_loading() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("work");
+        let state = root.path().join("state");
+        fs::create_dir_all(workspace.join(".praxis")).unwrap();
+        fs::create_dir_all(&state).unwrap();
+
+        let config_path = root.path().join("config.toml");
+        fs::write(
+            &config_path,
+            r#"
+top_level_unknown = "ignored"
+[future_section]
+enabled = true
+
+[model]
+name = "custom-gw/m1"
+extra_model_field = 42
+
+[execution]
+result_bytes = 32768
+extra_exec_field = "ignored"
+
+[agents]
+max_running = 16
+future_flag = true
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            workspace.join(".praxis/project.toml"),
+            r#"
+unknown_project_top = true
+[memory]
+dir = ".praxis/custom-memories"
+extra_memory_opt = "x"
+"#,
+        )
+        .unwrap();
+
+        let canonical_ws = workspace.canonicalize().unwrap();
+        fs::write(
+            state.join("trust.toml"),
+            format!(
+                "extra_trust_top = 1\n[projects]\n{:?} = {{ trusted = true, extra_entry_field = \"ok\" }}\n",
+                canonical_ws.display().to_string()
+            ),
+        )
+        .unwrap();
+
+        fs::write(
+            root.path().join("models.json"),
+            r#"{
+              "description": "user models file",
+              "providers": {
+                "custom-gw": {
+                  "description": "Custom gateway",
+                  "baseUrl": "https://gw.invalid/v1",
+                  "api": "openai-responses",
+                  "models": [{
+                    "id": "m1",
+                    "description": "Primary model",
+                    "cost": {
+                      "input": 1.5,
+                      "note": "per million"
+                    }
+                  }]
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let cfg = Config::load(Options {
+            workspace: Some(workspace),
+            config: Some(config_path),
+            state_dir: Some(state),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(cfg.model.as_deref(), Some("custom-gw/m1"));
+        assert_eq!(cfg.execution.result_bytes, 32768);
+        assert_eq!(cfg.agents.max_running, 16);
+        assert_eq!(cfg.agents.max_wake_depth, 6);
+        assert_eq!(cfg.agents.max_unattended_wakes, 50);
+        assert!(cfg.project_trusted);
+        assert_eq!(
+            cfg.memory_dir,
+            std::path::PathBuf::from(".praxis/custom-memories")
+        );
+        let spec = cfg.model_spec("custom-gw/m1").unwrap();
+        assert_eq!(spec.pricing.input, Some(1.5));
     }
 }

@@ -209,7 +209,7 @@ impl Skills {
             discover(root, "global", true, &mut found);
         }
         if let Some(root) = &self.project {
-            discover(root, "project", false, &mut found);
+            discover(root, "project", true, &mut found);
         }
         let mut skills: Vec<Skill> = builtin()
             .iter()
@@ -248,10 +248,15 @@ fn discover(
             continue;
         }
         let skill_file = entry.path().join("SKILL.md");
-        let Ok(meta) = fs::symlink_metadata(&skill_file) else {
+        let meta = if follow_links {
+            fs::metadata(&skill_file)
+        } else {
+            fs::symlink_metadata(&skill_file)
+        };
+        let Ok(meta) = meta else {
             continue;
         };
-        if !meta.is_file() && !(follow_links && meta.file_type().is_symlink()) {
+        if !meta.is_file() {
             continue;
         }
         let Ok(meta) = read_metadata(&skill_file) else {
@@ -448,6 +453,35 @@ mod tests {
         };
         assert_eq!(names(false), ["inner", "outer", "plain"]);
         assert_eq!(names(true), ["inner", "linked", "outer", "plain"]);
+    }
+
+    #[test]
+    fn trusted_project_skills_follow_symlinks_and_handle_cycles() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared/cool-skill");
+        let project = dir.path().join("project/.agents/skills");
+        fs::create_dir_all(&shared).unwrap();
+        fs::create_dir_all(&project).unwrap();
+        fs::write(
+            shared.join("SKILL.md"),
+            "---\nname: cool-skill\ndescription: Shared via symlink\n---\nbody\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&shared, project.join("cool-skill")).unwrap();
+        std::os::unix::fs::symlink(&project, project.join("cycle")).unwrap();
+
+        let skills = Skills {
+            global: Vec::new(),
+            project: Some(project),
+        };
+        let found: Vec<String> = skills
+            .list()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["name"].as_str().map(str::to_owned))
+            .collect();
+        assert!(found.contains(&"cool-skill".to_owned()), "{found:?}");
     }
 
     #[test]

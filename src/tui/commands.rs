@@ -784,30 +784,22 @@ impl Command {
 
     /// Whether it may be sent while a turn runs.
     pub fn runs_during_turn(&self) -> bool {
-        matches!(
-            self,
-            Self::Control(
+        match self {
+            Self::Control(op) => matches!(
+                op,
                 ControlOp::StartAuto { .. }
                     | ControlOp::StopAuto {}
                     | ControlOp::SetPermissions { .. }
-            )
-        ) || !matches!(
-            self,
-            Self::Turn(_)
-                | Self::Control(_)
-                | Self::Revert
-                | Self::Fork(_)
-                | Self::Auth(
-                    AuthCommand::Login { .. }
-                        | AuthCommand::LoginCustom { .. }
-                        | AuthCommand::AddAccount
-                        | AuthCommand::Use { .. }
-                        | AuthCommand::Logout { .. }
-                )
-                | Self::Login
-                | Self::Models { .. }
-                | Self::Trust(_)
-        )
+                    | ControlOp::SetTodo(_)
+                    | ControlOp::SetMode(_)
+                    | ControlOp::SetGoal { .. }
+                    | ControlOp::ClearGoal {}
+                    | ControlOp::Pin(_)
+                    | ControlOp::Unpin(_)
+            ),
+            Self::Turn(_) | Self::Revert => false,
+            _ => true,
+        }
     }
 }
 

@@ -381,13 +381,18 @@ fn custom_http() -> Result<reqwest::Client> {
 }
 
 pub(super) fn read_models_file_optional(path: &Path) -> ModelsFile {
-    read_models_file(path).unwrap_or_default()
+    match read_models_file(path) {
+        Ok(file) => file,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "failed to read models.json; ignoring");
+            ModelsFile::default()
+        }
+    }
 }
 
 fn read_models_file(path: &Path) -> Result<ModelsFile> {
     match fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text)
-            .map_err(|error| format!("{}: {error}", path.display()).into()),
+        Ok(text) => super::parse_models_file(path, &text, true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(ModelsFile::default()),
         Err(error) => Err(format!("{}: {error}", path.display()).into()),
     }
@@ -1034,5 +1039,33 @@ mod tests {
         })
         .unwrap();
         assert!(cfg.model_spec("zai/cached-good").is_ok());
+    }
+
+    #[test]
+    fn read_models_file_optional_tolerates_unknown_fields_and_falls_back_on_broken_json() {
+        let root = tempfile::tempdir().unwrap();
+        let models_path = root.path().join("models.json");
+        fs::write(
+            &models_path,
+            r#"{
+              "description": "extra top-level field",
+              "providers": {
+                "custom-gw": {
+                  "description": "extra provider field",
+                  "baseUrl": "https://gw.invalid/v1",
+                  "api": "openai-responses",
+                  "models": [{"id": "m1", "description": "extra model field"}]
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        let parsed = read_models_file_optional(&models_path);
+        assert!(parsed.providers.contains_key("custom-gw"));
+        assert_eq!(parsed.providers["custom-gw"].models.len(), 1);
+
+        fs::write(&models_path, "{broken json").unwrap();
+        let fallback = read_models_file_optional(&models_path);
+        assert!(fallback.providers.is_empty());
     }
 }

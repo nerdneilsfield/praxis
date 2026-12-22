@@ -59,9 +59,9 @@ rotation = "daily"
 max_files = 7
 
 [agents]
-max_running = 4
-max_wake_depth = 3
-max_unattended_wakes = 20
+max_running = 12
+max_wake_depth = 6
+max_unattended_wakes = 50
 
 # 外部 ACP Agent 配置（供 TUI `/agent`、`Ctrl+X a`、Web 和 `agent.spawn(profile=...)` 使用）。
 # [agents.profiles.opencode]

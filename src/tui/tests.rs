@@ -7696,7 +7696,7 @@ fn palette_uses_live_command_guards_and_never_auto_runs_mutations() {
     app.sidebar_mode = "off".into();
     app.editor.set("/palette");
     assert!(app.key(key(KeyCode::Enter)).is_empty());
-    app.paste("model");
+    app.paste("compact");
     let screen = drawn(&mut app, 80, 8).concat().concat().replace(' ', "");
     assert!(screen.contains("等待当前回合结束"), "{screen}");
     assert!(app.key(key(KeyCode::Enter)).is_empty());
@@ -7704,11 +7704,17 @@ fn palette_uses_live_command_guards_and_never_auto_runs_mutations() {
         matches!(app.popups.last(),Some(popup::Popup::Picker(p)) if p.kind==PickerKind::Palette)
     );
     app.busy = false;
+    assert!(app.key(key(KeyCode::Enter)).is_empty());
+    assert_eq!(app.editor.text(), "/compact ");
+    app.editor.clear();
+    app.busy = true;
+    app.key(ctrl('x'));
+    app.key(key(KeyCode::Char('k')));
+    app.paste("model");
     assert!(matches!(
         app.key(key(KeyCode::Enter)).as_slice(),
         [(_, Effect::Models { preview: false, .. })]
     ));
-    app.busy = true;
     app.key(ctrl('x'));
     app.key(key(KeyCode::Char('k')));
     app.paste("status");
@@ -12325,4 +12331,78 @@ fn terminal_tab_lifecycle_and_vt100_render() {
     assert_eq!(narrow_buf[(1, 0)].symbol(), "b");
     assert_eq!(narrow_buf[(2, 0)].symbol(), " ");
     assert_eq!(narrow_buf[(2, 0)].fg, ratatui::style::Color::Indexed(1));
+}
+
+#[test]
+fn runs_during_turn_allows_safe_readonly_fork_and_queued_controls() {
+    use super::commands::parse;
+    for cmd in [
+        "/models",
+        "/models refresh",
+        "/model",
+        "/login",
+        "/login openai",
+        "/trust",
+        "/trust on",
+        "/trust off",
+        "/skills",
+        "/sessions",
+        "/status",
+        "/help",
+        "/fork",
+        "/fork explore alternative",
+        "/plan",
+        "/plan draft refactor",
+        "/todo",
+        "/goal ship it",
+        "/goal clear",
+        "/pin 3",
+        "/unpin 3",
+        "/auto",
+        "/auto off",
+        "/permissions auto",
+    ] {
+        assert!(
+            parse(cmd).unwrap().runs_during_turn(),
+            "{cmd} should be allowed while a turn is running"
+        );
+    }
+    for cmd in [
+        "/compact",
+        "/refine",
+        "/distill workflow",
+        "!sh ls",
+        "/revert",
+        "/model fast",
+        "/effort high",
+        "/reload",
+        "/fold",
+        "/unfold",
+    ] {
+        assert!(
+            !parse(cmd).unwrap().runs_during_turn(),
+            "{cmd} should stay blocked while a turn is running"
+        );
+    }
+
+    let mut a = app();
+    a.session = Some("s1".into());
+    a.busy = true;
+    a.mode = crate::mode::Mode::Build;
+    a.editor.set("/fork branch");
+    let eff = a.key(key(KeyCode::Enter));
+    assert!(matches!(
+        eff.as_slice(),
+        [(_, Effect::Fork { session, prompt: Some(p), .. })] if session == "s1" && p == "branch"
+    ));
+
+    a.editor.set("/plan next step");
+    let eff = a.key(key(KeyCode::Enter));
+    assert!(matches!(
+        eff.as_slice(),
+        [
+            (_, Effect::Control { op: crate::ControlOp::SetMode(crate::mode::Mode::Plan), .. }),
+            (_, Effect::Send(super::state::InboxAction::Queue { text, .. }, _)),
+        ] if text == "next step"
+    ));
 }

@@ -129,13 +129,15 @@ fn config_sources_and_project_boundary() {
             format!("[{key}]\nbase_url='https://project.invalid'"),
         )
         .unwrap();
-        // A changed project config is not read until it is trusted again.
-        assert!(cli().args(["trust", "allow"]).status().unwrap().success());
+        // Unknown or global-only sections in project.toml are ignored with a warning
+        // and must never override global model/execution settings.
         let out = cli().args(["config", "show"]).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
         let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{key}: {err}");
         assert!(
-            !out.status.success() && err.contains("project.toml") && err.contains(key),
-            "{err}"
+            !stdout.contains("project.invalid"),
+            "{key} leaked into config: {stdout}"
         );
     }
 }
@@ -441,6 +443,7 @@ fn bad_configuration_names_file_and_key_and_leaves_help_and_daemon_status_usable
         all.extend_from_slice(args);
         praxis(&root, &all)
     };
+    // Unknown keys in user config files are tolerated rather than blocking startup.
     for text in [
         "[model]\nbogus_key=1",
         "[execution]\nbogus_key=1",
@@ -449,30 +452,40 @@ fn bad_configuration_names_file_and_key_and_leaves_help_and_daemon_status_usable
         fs::write(&config_path, text).unwrap();
         let out = cli(&["config", "show"]);
         let err = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(1), "{text}: {err}");
-        assert!(out.stdout.is_empty());
-        assert!(
-            err.contains("config.toml") && err.contains("bogus_key"),
-            "{text}: {err}"
-        );
+        assert!(out.status.success(), "{text}: {err}");
     }
     fs::write(&config_path, "").unwrap();
     for text in [
-        r#"{"providers":{"p":{"bogus_key":1}}}"#,
-        r#"{"providers":{"p":{"models":[{"id":"m","bogus_key":1}]}}}"#,
+        r#"{"providers":{"p":{"baseUrl":"http://127.0.0.1:1/v1","api":"openai-completions","bogus_key":1}}}"#,
+        r#"{"providers":{"p":{"baseUrl":"http://127.0.0.1:1/v1","api":"openai-completions","models":[{"id":"m","bogus_key":1}]}}}"#,
     ] {
         fs::write(root.join("models.json"), text).unwrap();
         let out = cli(&["config", "show"]);
         let err = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(out.status.code(), Some(1), "{text}: {err}");
-        assert!(
-            err.contains("models.json") && err.contains("bogus_key"),
-            "{text}: {err}"
-        );
+        assert!(out.status.success(), "{text}: {err}");
     }
 
+    // Syntax and type errors still fail clearly and name the broken file.
+    for text in ["[model]\nname=123\n", "not valid toml =="] {
+        fs::write(&config_path, text).unwrap();
+        let out = cli(&["config", "show"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{text}: {err}");
+        assert!(out.stdout.is_empty());
+        assert!(err.contains("config.toml"), "{text}: {err}");
+    }
+    fs::write(&config_path, "").unwrap();
+    for text in [r#"{"providers":{"p":{"models":"bad"}}}"#, "{broken json"] {
+        fs::write(root.join("models.json"), text).unwrap();
+        let out = cli(&["config", "show"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{text}: {err}");
+        assert!(err.contains("models.json"), "{text}: {err}");
+    }
+    fs::remove_file(root.join("models.json")).unwrap();
+
     // Help, version and background management work with a broken config.
-    fs::write(&config_path, "bogus_key=1").unwrap();
+    fs::write(&config_path, "[model]\nname=123\n").unwrap();
     for args in [&["--help"][..], &["--version"], &["daemon", "status"]] {
         let out = cli(args);
         assert!(

@@ -201,7 +201,8 @@ fn undo_restores_dirty_added_deleted_and_permissions_without_ignored_files() -> 
         [&id],
         |row| row.get(0),
     )?;
-    assert_eq!(paths, 4, "{snapshot_error:?}; changed={changed}");
+    // Regular hard links (`hard.txt` & `source.txt`) are now included in undo snapshots.
+    assert_eq!(paths, 6, "{snapshot_error:?}; changed={changed}");
     let ignored: i64 = db.query_row(
         "SELECT COUNT(*) FROM workspace_files WHERE session_id=?1 AND path='ignored.txt'",
         [&id],
@@ -258,7 +259,7 @@ fn undo_restores_dirty_added_deleted_and_permissions_without_ignored_files() -> 
         fs::read_to_string(workspace.join("ignored.txt"))?,
         "changed\n"
     );
-    assert_eq!(fs::read_to_string(workspace.join("hard.txt"))?, "changed\n");
+    assert_eq!(fs::read_to_string(workspace.join("hard.txt"))?, "linked\n");
     assert_eq!(
         fs::read_to_string(workspace.join("large.txt"))?,
         "small now\n"

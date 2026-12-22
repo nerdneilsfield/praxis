@@ -7963,8 +7963,9 @@ async fn workspace_file_read_respects_boundaries_and_revision() -> Result<()> {
 
     #[cfg(unix)]
     {
-        let err_link = client
-            .request::<_, WorkspaceFileReadResult>(
+        // Local owner (`origin: None`) can read a workspace symlink for preview.
+        let read_link: WorkspaceFileReadResult = client
+            .request(
                 "workspace/fileRead",
                 WorkspaceFileReadParams {
                     workspace: ws_str.clone(),
@@ -7973,10 +7974,29 @@ async fn workspace_file_read_respects_boundaries_and_revision() -> Result<()> {
                     if_revision: None,
                 },
             )
+            .await?;
+        let decoded_link = base64::engine::general_purpose::STANDARD
+            .decode(read_link.bytes_base64.expect("symlink bytes"))?;
+        assert_eq!(std::str::from_utf8(&decoded_link)?, "secret");
+
+        // Remote origins must still be rejected when a symlink escapes the workspace.
+        let err_remote_link = client
+            .request::<_, WorkspaceFileReadResult>(
+                "workspace/fileRead",
+                WorkspaceFileReadParams {
+                    workspace: ws_str.clone(),
+                    path: "escape.txt".into(),
+                    origin: Some(praxis::rpc::types::Origin {
+                        channel: "feishu:c1".into(),
+                        user: "u1".into(),
+                    }),
+                    if_revision: None,
+                },
+            )
             .await
             .unwrap_err();
         assert_eq!(
-            praxis::rpc::client::rpc_error_code(&err_link).as_deref(),
+            praxis::rpc::client::rpc_error_code(&err_remote_link).as_deref(),
             Some("denied")
         );
 
@@ -8019,8 +8039,9 @@ async fn workspace_file_read_respects_boundaries_and_revision() -> Result<()> {
         .await?;
     assert_eq!(read_abs_inside.path, "笔记 目录/测试 计划.md");
 
-    let err_abs = client
-        .request::<_, WorkspaceFileReadResult>(
+    // Local owner (`origin: None`) can preview external absolute paths read-only.
+    let read_abs_outside: WorkspaceFileReadResult = client
+        .request(
             "workspace/fileRead",
             WorkspaceFileReadParams {
                 workspace: ws_str.clone(),
@@ -8029,10 +8050,29 @@ async fn workspace_file_read_respects_boundaries_and_revision() -> Result<()> {
                 if_revision: None,
             },
         )
+        .await?;
+    let decoded_outside = base64::engine::general_purpose::STANDARD
+        .decode(read_abs_outside.bytes_base64.expect("outside bytes"))?;
+    assert_eq!(std::str::from_utf8(&decoded_outside)?, "secret");
+
+    // Remote origins must still be denied external absolute paths.
+    let err_remote_abs = client
+        .request::<_, WorkspaceFileReadResult>(
+            "workspace/fileRead",
+            WorkspaceFileReadParams {
+                workspace: ws_str.clone(),
+                path: outside.display().to_string(),
+                origin: Some(praxis::rpc::types::Origin {
+                    channel: "feishu:c1".into(),
+                    user: "u1".into(),
+                }),
+                if_revision: None,
+            },
+        )
         .await
         .unwrap_err();
     assert_eq!(
-        praxis::rpc::client::rpc_error_code(&err_abs).as_deref(),
+        praxis::rpc::client::rpc_error_code(&err_remote_abs).as_deref(),
         Some("denied")
     );
 

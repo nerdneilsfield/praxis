@@ -3,7 +3,7 @@
 //! Connects to the Praxis Daemon over its local Unix socket (or `--remote` SSH proxy)
 //! in owner mode and exposes:
 //! - `/ws` — 1:1 JSON-RPC 2.0 WebSocket relay with CSWSH origin guard & heartbeat
-//! - `/api/auth/*` — password/token login, one-time pairing codes, port-scoped HttpOnly cookies
+//! - `/api/auth/*` — password/token login, reusable pairing codes, port-scoped HttpOnly cookies
 //! - `/api/blobs/*`, `/api/artifacts/*`, `/api/files/raw` — raw binary media & download streaming
 //! - `/*` — embedded single-binary SPA assets compiled from `web/dist/`
 
@@ -93,6 +93,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/healthz", get(|| async { StatusCode::OK }))
         .route("/api/auth/status", get(auth::status_handler))
         .route("/api/auth/pair", post(auth::pair_handler))
+        .route("/api/auth/pair-code", post(auth::pair_code_handler))
         .route("/api/auth/login", post(auth::login_handler))
         .route("/api/auth/logout", post(auth::logout_handler))
         .route("/ws", get(ws::ws_handler))
@@ -134,8 +135,17 @@ pub async fn prepare(
         proxy_specs.push(val);
     }
     let mut trusted_proxies = parse_ip_rules(&proxy_specs)?;
-    if trust_proxy_all && !trusted_proxies.contains(&IpRule::Any) {
-        trusted_proxies.insert(0, IpRule::Any);
+    if trust_proxy_all {
+        if !trusted_proxies.contains(&IpRule::Any) {
+            trusted_proxies.insert(0, IpRule::Any);
+        }
+    } else {
+        for loopback in ["127.0.0.1", "::1"] {
+            let rule = IpRule::parse(loopback).expect("valid loopback IP rule");
+            if !trusted_proxies.contains(&rule) {
+                trusted_proxies.push(rule);
+            }
+        }
     }
 
     let mut client_specs = args.trust_clients.clone();
@@ -168,14 +178,23 @@ pub async fn prepare(
             .filter(|v| !v.is_empty())
     });
 
-    let (auth_manager, generated_token, pair_code) = AuthManager::new(AuthConfig {
-        port: local_addr.port(),
-        token,
-        no_auth: effective_no_auth,
-        trusted_proxies: trusted_proxies.clone(),
-        trusted_clients: trusted_clients.clone(),
-        allowed_origins,
-    });
+    let state_dir: Option<std::path::PathBuf> = match &target {
+        #[cfg(feature = "local")]
+        RpcTarget::Local { state_dir, .. } => Some(state_dir.clone()),
+        RpcTarget::Remote { .. } => crate::config::resolve_state_dir(None).ok(),
+    };
+
+    let (auth_manager, generated_token, pair_code) = AuthManager::new_with_state_dir(
+        AuthConfig {
+            port: local_addr.port(),
+            token,
+            no_auth: effective_no_auth,
+            trusted_proxies: trusted_proxies.clone(),
+            trusted_clients: trusted_clients.clone(),
+            allowed_origins,
+        },
+        state_dir.as_deref(),
+    );
 
     let remote_host = target.remote_host().map(str::to_owned);
     let upstream = Arc::new(Upstream::new(target));
@@ -373,7 +392,7 @@ fn print_startup_banner(args: &WebArgs, info: &PreparedInfo) -> String {
             };
             eprintln!(
                 "  {} {} {}",
-                s.dim("pair (5m, 1-use):"),
+                s.dim("pair (30m):"),
                 s.ok(&pair_url),
                 s.dim("click to sign in")
             );

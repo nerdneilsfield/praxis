@@ -253,7 +253,7 @@ async fn web_gateway_auth_origin_ws_relay_and_media_endpoints() -> Result<()> {
         "expected 403 on cross-origin WS, got: {evil_ws_err}"
     );
 
-    // 4. Pairing code succeeds once, issues HttpOnly cookie, and cannot be reused.
+    // 4. Pairing code succeeds, issues HttpOnly cookie, and stays reusable within its 30m TTL.
     let pair_resp = http
         .post(format!("{base}/api/auth/pair"))
         .header("Origin", &base)
@@ -274,11 +274,21 @@ async fn web_gateway_auth_origin_ws_relay_and_media_endpoints() -> Result<()> {
         .expect("cookie key=val")
         .to_owned();
 
-    // Second use of the same pairing code must fail.
+    // Second use of the same pairing code within TTL succeeds (e.g. mobile preview + PWA).
     assert_eq!(
         http.post(format!("{base}/api/auth/pair"))
             .header("Origin", &base)
             .json(&json!({ "code": pair_code }))
+            .send()
+            .await?
+            .status(),
+        200
+    );
+    // An invalid pairing code is still rejected.
+    assert_eq!(
+        http.post(format!("{base}/api/auth/pair"))
+            .header("Origin", &base)
+            .json(&json!({ "code": "definitely-wrong-code" }))
             .send()
             .await?
             .status(),

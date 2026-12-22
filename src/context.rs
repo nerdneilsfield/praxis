@@ -1,13 +1,12 @@
 use crate::{
     Result,
     config::{Approval, Config, Sandbox, SandboxMode},
-    refine,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     env, fs, io,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 const BASE: &str = r#"You are Praxis, a coding agent working in the user's workspace. One loop sends you this conversation, runs the programs you submit, and returns their results.
@@ -148,18 +147,45 @@ pub(crate) fn assemble(config: &Config) -> Result<Snapshot> {
     })
 }
 
-/// One entry file of a snapshot. The way to it and the file itself are
-/// checked before it is opened, so a link below a trusted root is refused
-/// instead of read into the prefix.
+/// One entry file of a snapshot. Checks that `dir` is lexically inside `root`
+/// without `..` traversal or `.git`, while allowing symlinks and hard links
+/// (so dotfiles managers and shared instruction links work).
 fn document(scope: &str, kind: &str, root: &Path, dir: &Path, name: &str) -> Result<Document> {
-    refine::guard(root, dir)?;
-    let path = dir.join(name);
-    refine::plain(&path)?;
-    read_document(scope, kind, &path)
+    let relative = dir
+        .strip_prefix(root)
+        .map_err(|_| format!("refused {}: outside {}", dir.display(), root.display()))?;
+    for part in relative.components() {
+        let Component::Normal(segment) = part else {
+            return Err(format!("refused {}: unsafe directory", dir.display()).into());
+        };
+        if segment
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(".git"))
+        {
+            return Err(format!("refused {}: .git is protected", dir.display()).into());
+        }
+    }
+    read_document(scope, kind, &dir.join(name))
 }
 
-/// An entry file as it is; a missing one is empty.
+/// An entry file as it is; a missing one is empty. Follows symlinks and allows
+/// hard links, while refusing non-regular files such as FIFOs or directories.
 fn read_document(scope: &str, kind: &str, path: &Path) -> Result<Document> {
+    match fs::metadata(path) {
+        Ok(meta) if !meta.is_file() => {
+            return Err(format!("refused {}: not a regular file", path.display()).into());
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(Document {
+                scope: scope.to_owned(),
+                kind: kind.to_owned(),
+                path: path.display().to_string(),
+                text: String::new(),
+            });
+        }
+        Err(e) => return Err(format!("{}: {e}", path.display()).into()),
+    }
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
@@ -400,7 +426,9 @@ fn count_value_chars(value: &Value, wide: &mut usize, rest: &mut usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::BASE;
+    use super::{BASE, assemble, document, read_document};
+    use crate::config::{Config, Options, set_project_trust};
+    use std::{fs, path::Path};
 
     #[test]
     fn base_prompt_stays_concise_and_keeps_core_contract() {
@@ -431,5 +459,101 @@ mod tests {
         ] {
             assert!(BASE.contains(required), "missing {required} in BASE");
         }
+    }
+
+    #[test]
+    fn assemble_allows_symlinked_and_hardlinked_instructions_and_memories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let dotfiles = root.join("dotfiles");
+        let global = root.join("config");
+        let workspace = root.join("work");
+        let state = root.join("state");
+        fs::create_dir_all(dotfiles.join("memories")).unwrap();
+        fs::create_dir_all(&global).unwrap();
+        fs::create_dir_all(workspace.join(".praxis/memories")).unwrap();
+
+        fs::write(global.join("config.toml"), "").unwrap();
+        fs::write(dotfiles.join("AGENTS.md"), "global linked agents").unwrap();
+        fs::write(dotfiles.join("memories/MEMORY.md"), "global linked memory").unwrap();
+        std::os::unix::fs::symlink(dotfiles.join("AGENTS.md"), global.join("AGENTS.md")).unwrap();
+        std::os::unix::fs::symlink(dotfiles.join("memories"), global.join("memories")).unwrap();
+
+        fs::write(workspace.join("CLAUDE.md"), "project linked agents").unwrap();
+        std::os::unix::fs::symlink(workspace.join("CLAUDE.md"), workspace.join("AGENTS.md"))
+            .unwrap();
+        fs::write(
+            workspace.join("shared-memory.md"),
+            "project hardlinked memory",
+        )
+        .unwrap();
+        fs::hard_link(
+            workspace.join("shared-memory.md"),
+            workspace.join(".praxis/memories/MEMORY.md"),
+        )
+        .unwrap();
+
+        set_project_trust(&state, &workspace, true).unwrap();
+        let config = Config::load(Options {
+            workspace: Some(workspace),
+            config: Some(global.join("config.toml")),
+            state_dir: Some(state),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let snapshot = assemble(&config).unwrap();
+        let instructions = snapshot.instructions();
+        assert!(
+            instructions.contains("global linked agents"),
+            "{instructions}"
+        );
+        assert!(
+            instructions.contains("global linked memory"),
+            "{instructions}"
+        );
+        assert!(
+            instructions.contains("project linked agents"),
+            "{instructions}"
+        );
+        assert!(
+            instructions.contains("project hardlinked memory"),
+            "{instructions}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn document_rejects_traversal_git_and_non_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert!(
+            document(
+                "project",
+                "memory",
+                root,
+                &root.join("../escape"),
+                "MEMORY.md"
+            )
+            .is_err()
+        );
+        assert!(
+            document(
+                "project",
+                "memory",
+                root,
+                &root.join(".git/hooks"),
+                "MEMORY.md"
+            )
+            .is_err()
+        );
+
+        let fifo = root.join("pipe.md");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0);
+        let err = read_document("project", "agents", &fifo).unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+        assert!(Path::new(&fifo).exists());
     }
 }
