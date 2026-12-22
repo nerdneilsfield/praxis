@@ -504,6 +504,49 @@ export interface DaemonStatusResult {
   sessions: ActiveSessionInfo[];
   bridges?: BridgeStatusInfo[];
   logs?: DaemonLogStats;
+  system?: DaemonSystemStats;
+  runtime?: DaemonRuntimeStats;
+}
+/**
+ * Host system telemetry reported by `daemon/status`.
+ */
+export interface DaemonSystemStats {
+  hostname?: string | null;
+  os_name?: string | null;
+  os_version?: string | null;
+  kernel_version?: string | null;
+  arch: string;
+  cpu_brand?: string | null;
+  physical_cores?: number | null;
+  logical_cores: number;
+  load_avg_1m: number;
+  load_avg_5m: number;
+  load_avg_15m: number;
+  memory_total_bytes: number;
+  memory_used_bytes: number;
+  memory_available_bytes: number;
+  swap_total_bytes: number;
+  swap_used_bytes: number;
+  host_uptime_secs: number;
+  disk_state_total_bytes?: number | null;
+  disk_state_available_bytes?: number | null;
+}
+/**
+ * Daemon runtime resource & limit counters reported by `daemon/status`.
+ */
+export interface DaemonRuntimeStats {
+  state_dir: string;
+  db_bytes: number;
+  open_fds?: number | null;
+  terminals_active: number;
+  terminals_total: number;
+  ports_active: number;
+  acp_sessions_active: number;
+  watchers_active: number;
+  worktrees_count: number;
+  max_running_agents: number;
+  max_wake_depth: number;
+  max_unattended_wakes: number;
 }
 /**
  * The daemon process, and the descendants it owns: interpreters, background

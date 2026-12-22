@@ -65,6 +65,7 @@ import {
 import { collectBusyOrWaitingSessionIds, workspaceDotColor } from "../../components/TabBar";
 import { SLASH_COMMANDS } from "../chat/slashCommands";
 import { copyText } from "@/utils/clipboard";
+import { DaemonStatusView } from "./DaemonStatusView";
 
 type AuthActionRpc = {
   call: (
@@ -1787,45 +1788,9 @@ export const Modals: React.FC<{
 
         <div className="p-3.5 text-xs">
           {statusTab === "daemon" && (
-            <div className="space-y-3">
+            <div>
               {ds ? (
-                <>
-                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-                    {[
-                      ["PID", String(ds.pid ?? "-")],
-                      ["版本", String(ds.version ?? "-")],
-                      ["构建匹配", ds.build_match ? "一致" : "不一致"],
-                      [
-                        "活跃会话",
-                        ds.counts?.sessions_running > 0
-                          ? `${ds.counts.sessions_loaded} (${ds.counts.sessions_running} 运行中)`
-                          : String(ds.counts?.sessions_loaded ?? 0),
-                      ],
-                    ].map(([label, value]) => (
-                      <div
-                        key={label}
-                        className="rounded-md border p-2.5"
-                        style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
-                      >
-                        <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-                          {label}
-                        </div>
-                        <div className="mono tabular mt-0.5 text-sm font-semibold">{value}</div>
-                      </div>
-                    ))}
-                  </div>
-                  <details className="rounded-md border p-2.5" style={{ borderColor: "var(--border-subtle)" }}>
-                    <summary className="cursor-pointer font-medium" style={{ color: "var(--text-secondary)" }}>
-                      完整 Daemon 遥测 JSON
-                    </summary>
-                    <pre
-                      className="mono mt-2 max-h-72 overflow-auto whitespace-pre-wrap rounded p-2 text-[11px]"
-                      style={{ background: "var(--bg-code)" }}
-                    >
-                      {JSON.stringify(ds, null, 2)}
-                    </pre>
-                  </details>
-                </>
+                <DaemonStatusView ds={ds} onNotify={pushToast} />
               ) : (
                 <div className="p-6 text-center" style={{ color: "var(--text-muted)" }}>
                   加载 Daemon 状态中...

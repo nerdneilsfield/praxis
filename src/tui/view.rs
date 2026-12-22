@@ -3717,6 +3717,26 @@ pub(super) fn status_overview_lines(
         ),
         theme::muted(),
     ));
+    for (idx, line) in rpc_format::daemon_system_lines(&status.system)
+        .into_iter()
+        .enumerate()
+    {
+        if idx == 0 {
+            lines.push(Line::raw(format!("  system: {line}")));
+        } else {
+            lines.push(Line::styled(format!("  {line}"), theme::muted()));
+        }
+    }
+    for (idx, line) in rpc_format::daemon_runtime_lines(&status.runtime)
+        .into_iter()
+        .enumerate()
+    {
+        if idx == 0 {
+            lines.push(Line::raw(format!("  runtime: {line}")));
+        } else {
+            lines.push(Line::styled(format!("  {line}"), theme::muted()));
+        }
+    }
     lines.push(Line::raw(format!(
         "  process: memory {} resident · {} virtual · cpu {:.1}% avg ({})",
         rpc_format::format_bytes(process.resident_bytes),

@@ -3020,6 +3020,8 @@ pub(crate) fn status(
         })
         .collect();
     let logs = daemon_log_stats(&svc.state);
+    let system = system_stats(&svc.state);
+    let runtime = runtime_stats(svc, projects.is_some());
     Ok(DaemonStatusResult {
         pid: std::process::id(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -3035,7 +3037,137 @@ pub(crate) fn status(
         sessions,
         bridges,
         logs,
+        system,
+        runtime,
     })
+}
+
+fn system_stats(state: &Path) -> crate::rpc::types::DaemonSystemStats {
+    use sysinfo::{CpuRefreshKind, LoadAvg, System};
+    let mut stats = crate::rpc::types::DaemonSystemStats {
+        hostname: System::host_name().ok().filter(|s| !s.is_empty()),
+        os_name: System::name().ok().filter(|s| !s.is_empty()),
+        os_version: System::os_version().ok().filter(|s| !s.is_empty()),
+        kernel_version: System::kernel_version().ok().filter(|s| !s.is_empty()),
+        arch: System::cpu_arch(),
+        physical_cores: System::physical_core_count().ok(),
+        host_uptime_secs: System::uptime().unwrap_or(0),
+        ..Default::default()
+    };
+    if let Ok(LoadAvg { one, five, fifteen }) = System::load_average() {
+        stats.load_avg_1m = one;
+        stats.load_avg_5m = five;
+        stats.load_avg_15m = fifteen;
+    }
+    if let Ok(mut system) = System::new() {
+        system.refresh_memory();
+        system.refresh_cpu_list(CpuRefreshKind::nothing());
+        let cpus = system.cpus();
+        stats.logical_cores = cpus.len();
+        stats.cpu_brand = cpus
+            .first()
+            .map(|c| c.brand().trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        stats.memory_total_bytes = system.total_memory();
+        stats.memory_used_bytes = system.used_memory();
+        stats.memory_available_bytes = system.available_memory();
+        stats.swap_total_bytes = system.total_swap();
+        stats.swap_used_bytes = system.used_swap();
+    }
+    if stats.logical_cores == 0 {
+        stats.logical_cores =
+            std::thread::available_parallelism().map_or(0, std::num::NonZeroUsize::get);
+    }
+    let (disk_total, disk_avail) = state_disk_stats(state);
+    stats.disk_state_total_bytes = disk_total;
+    stats.disk_state_available_bytes = disk_avail;
+    stats
+}
+
+fn state_disk_stats(state: &Path) -> (Option<u64>, Option<u64>) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = std::ffi::CString::new(state.as_os_str().as_bytes()) else {
+            return (None, None);
+        };
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+            return (None, None);
+        }
+        #[allow(clippy::useless_conversion)]
+        let block_size = u64::from(stat.f_frsize);
+        #[allow(clippy::useless_conversion)]
+        let total = u64::from(stat.f_blocks).saturating_mul(block_size);
+        #[allow(clippy::useless_conversion)]
+        let available = u64::from(stat.f_bavail).saturating_mul(block_size);
+        (Some(total), Some(available))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = state;
+        (None, None)
+    }
+}
+
+fn count_open_fds() -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    let dir = Path::new("/proc/self/fd");
+    #[cfg(target_os = "macos")]
+    let dir = Path::new("/dev/fd");
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    return None;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        fs::read_dir(dir)
+            .ok()
+            .map(|entries| entries.count().saturating_sub(1))
+    }
+}
+
+fn runtime_stats(svc: &Service, remote: bool) -> crate::rpc::types::DaemonRuntimeStats {
+    let db_bytes = ["history.db", "history.db-wal", "history.db-shm"]
+        .into_iter()
+        .map(|name| fs::metadata(svc.state.join(name)).map_or(0, |m| m.len()))
+        .sum();
+    let terminals = svc.pty.list(None);
+    let terminals_total = terminals.len();
+    let terminals_active = terminals.iter().filter(|t| t.alive).count();
+    let ports_active = svc.ports.list(None).len();
+    let acp_sessions_active = svc
+        .acp_sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .len();
+    let watchers_active = svc.watchers.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let worktrees_count = fs::read_dir(svc.state.join("worktrees"))
+        .ok()
+        .map_or(0, |entries| {
+            entries
+                .filter_map(std::result::Result::ok)
+                .filter(|entry| entry.file_type().is_ok_and(|ft| ft.is_dir()))
+                .count()
+        });
+    let agents = svc.agents();
+    crate::rpc::types::DaemonRuntimeStats {
+        state_dir: if remote {
+            String::new()
+        } else {
+            svc.state.display().to_string()
+        },
+        db_bytes,
+        open_fds: count_open_fds(),
+        terminals_active,
+        terminals_total,
+        ports_active,
+        acp_sessions_active,
+        watchers_active,
+        worktrees_count,
+        max_running_agents: agents.max_running,
+        max_wake_depth: agents.max_wake_depth,
+        max_unattended_wakes: agents.max_unattended_wakes,
+    }
 }
 
 fn daemon_log_stats(state: &Path) -> crate::rpc::types::DaemonLogStats {
@@ -10748,6 +10880,80 @@ mod tests {
         };
         let result = status(&svc, true, None).unwrap();
         assert_eq!(result.counts.workspaces, 2);
+    }
+
+    #[test]
+    fn status_collects_system_and_runtime_stats_and_hides_remote_state_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        fs::create_dir_all(state.join("worktrees").join("s1")).unwrap();
+        fs::create_dir_all(state.join("worktrees").join("s2")).unwrap();
+        drop(history::connect(&state).unwrap());
+
+        let svc = Service {
+            state: state.clone(),
+            settings: Arc::new(Settings::default()),
+            hot_settings: Arc::default(),
+            registry: Arc::new(Mutex::new(HashMap::new())),
+            watchers: Arc::new(Mutex::new(Vec::new())),
+            lifecycle: Arc::new(Mutex::new(())),
+            stopping: Arc::new(AtomicBool::new(false)),
+            spawned: Arc::new(Mutex::new(Vec::new())),
+            bridges: Arc::new(Mutex::new(Vec::new())),
+            config: None,
+            jobs: Arc::new(Mutex::new(JobsState::default())),
+            btw_cancels: Arc::new(Mutex::new(HashMap::new())),
+            acp_sessions: Arc::new(Mutex::new(HashMap::new())),
+            pty: Arc::new(crate::pty::PtyManager::new()),
+            ports: Arc::new(crate::ports::PortManager::new()),
+            started: Instant::now(),
+            started_at: 0,
+            listener: Arc::new(UnixListener::bind(state.join("test.sock")).unwrap()),
+            scheduler_wake: Arc::new((Mutex::new(false), Condvar::new())),
+            turn_notify: watch::channel(0).0,
+            question_notify: watch::channel(0).0,
+            group_notify: watch::channel(0).0,
+        };
+
+        let local = status(&svc, true, None).unwrap();
+        assert!(!local.system.arch.is_empty());
+        assert!(local.system.logical_cores >= 1);
+        assert!(local.system.memory_total_bytes > 0);
+        assert!(local.system.disk_state_total_bytes.is_some());
+        assert_eq!(local.runtime.state_dir, state.display().to_string());
+        assert!(local.runtime.db_bytes > 0);
+        assert_eq!(local.runtime.worktrees_count, 2);
+        assert_eq!(
+            local.runtime.max_running_agents,
+            svc.settings.agents.max_running
+        );
+        assert_eq!(
+            local.runtime.max_wake_depth,
+            svc.settings.agents.max_wake_depth
+        );
+        assert_eq!(
+            local.runtime.max_unattended_wakes,
+            svc.settings.agents.max_unattended_wakes
+        );
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert!(local.runtime.open_fds.is_some_and(|n| n > 0));
+
+        let remote = status(&svc, true, Some(&[])).unwrap();
+        assert!(remote.runtime.state_dir.is_empty());
+
+        // Verify runtime_stats sums history.db + -wal + -shm.
+        let sum_root = tempfile::tempdir().unwrap();
+        let sum_state = sum_root.path().join("state");
+        fs::create_dir_all(&sum_state).unwrap();
+        fs::write(sum_state.join("history.db"), vec![0u8; 64]).unwrap();
+        fs::write(sum_state.join("history.db-wal"), vec![0u8; 32]).unwrap();
+        fs::write(sum_state.join("history.db-shm"), vec![0u8; 16]).unwrap();
+        let sum_svc = Service {
+            state: sum_state.clone(),
+            listener: Arc::new(UnixListener::bind(sum_state.join("test.sock")).unwrap()),
+            ..svc
+        };
+        assert_eq!(runtime_stats(&sum_svc, false).db_bytes, 112);
     }
 
     #[test]

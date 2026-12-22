@@ -234,6 +234,47 @@ pub struct DaemonLogsResult {
     pub lines: Vec<String>,
 }
 
+/// Host system statistics reported by `daemon/status`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct DaemonSystemStats {
+    pub hostname: Option<String>,
+    pub os_name: Option<String>,
+    pub os_version: Option<String>,
+    pub kernel_version: Option<String>,
+    pub arch: String,
+    pub cpu_brand: Option<String>,
+    pub physical_cores: Option<usize>,
+    pub logical_cores: usize,
+    pub load_avg_1m: f64,
+    pub load_avg_5m: f64,
+    pub load_avg_15m: f64,
+    pub memory_total_bytes: u64,
+    pub memory_used_bytes: u64,
+    pub memory_available_bytes: u64,
+    pub swap_total_bytes: u64,
+    pub swap_used_bytes: u64,
+    pub host_uptime_secs: u64,
+    pub disk_state_total_bytes: Option<u64>,
+    pub disk_state_available_bytes: Option<u64>,
+}
+
+/// Daemon runtime resource statistics reported by `daemon/status`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct DaemonRuntimeStats {
+    pub state_dir: String,
+    pub db_bytes: u64,
+    pub open_fds: Option<usize>,
+    pub terminals_active: usize,
+    pub terminals_total: usize,
+    pub ports_active: usize,
+    pub acp_sessions_active: usize,
+    pub watchers_active: usize,
+    pub worktrees_count: usize,
+    pub max_running_agents: u32,
+    pub max_wake_depth: u32,
+    pub max_unattended_wakes: u32,
+}
+
 /// Result for `daemon/status`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DaemonStatusResult {
@@ -256,6 +297,10 @@ pub struct DaemonStatusResult {
     pub bridges: Vec<BridgeStatusInfo>,
     #[serde(default)]
     pub logs: DaemonLogStats,
+    #[serde(default)]
+    pub system: DaemonSystemStats,
+    #[serde(default)]
+    pub runtime: DaemonRuntimeStats,
 }
 
 /// Empty result object for `daemon/stop`.

@@ -4131,6 +4131,8 @@ fn compact_bar_stays_within_two_lines_and_status_overview_renders_sections() {
                     trace: 0,
                 },
             },
+            system: Default::default(),
+            runtime: Default::default(),
         },
         show: Some(json!({
             "session_id": "s1",

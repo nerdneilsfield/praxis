@@ -1,6 +1,9 @@
 //! Text report formatters for JSON-RPC query results.
 
-use super::types::{AuthStatusResult, BridgeState, DaemonStatusResult, TrustStatusKind};
+use super::types::{
+    AuthStatusResult, BridgeState, DaemonRuntimeStats, DaemonStatusResult, DaemonSystemStats,
+    TrustStatusKind,
+};
 use serde_json::Value;
 
 pub fn auth_report(status: &AuthStatusResult) -> String {
@@ -350,18 +353,152 @@ pub(crate) fn format_ms(ms: u64) -> String {
     humantime::format_duration(std::time::Duration::from_secs(ms / 1000)).to_string()
 }
 
+pub(crate) fn daemon_system_lines(sys: &DaemonSystemStats) -> Vec<String> {
+    let mut lines = Vec::new();
+
+    let mut head = Vec::new();
+    if let Some(host) = sys
+        .hostname
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        head.push(format!("host {host}"));
+    }
+    let os_main = [sys.os_name.as_deref(), sys.os_version.as_deref()]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let kernel = sys
+        .kernel_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (os_main.is_empty(), kernel) {
+        (false, Some(k)) => head.push(format!("os {os_main} (kernel {k})")),
+        (false, None) => head.push(format!("os {os_main}")),
+        (true, Some(k)) => head.push(format!("kernel {k}")),
+        (true, None) => {}
+    }
+    if !sys.arch.trim().is_empty() {
+        head.push(format!("arch {}", sys.arch.trim()));
+    }
+    if !head.is_empty() {
+        lines.push(head.join(" · "));
+    }
+
+    let mut compute = Vec::new();
+    let cores = match (sys.physical_cores, sys.logical_cores) {
+        (Some(p), l) if l > 0 => Some(format!("{p}c/{l}t")),
+        (None, l) if l > 0 => Some(format!("{l}t")),
+        (Some(p), 0) => Some(format!("{p}c")),
+        _ => None,
+    };
+    let brand = sys
+        .cpu_brand
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (brand, cores) {
+        (Some(b), Some(c)) => compute.push(format!("cpu {b} ({c})")),
+        (Some(b), None) => compute.push(format!("cpu {b}")),
+        (None, Some(c)) => compute.push(format!("cpu {c}")),
+        (None, None) => {}
+    }
+    if sys.logical_cores > 0
+        || sys.load_avg_1m > 0.0
+        || sys.load_avg_5m > 0.0
+        || sys.load_avg_15m > 0.0
+    {
+        compute.push(format!(
+            "load {:.2} {:.2} {:.2}",
+            sys.load_avg_1m, sys.load_avg_5m, sys.load_avg_15m
+        ));
+    }
+    if sys.host_uptime_secs > 0 {
+        compute.push(format!(
+            "host uptime {}",
+            format_ms(sys.host_uptime_secs.saturating_mul(1000))
+        ));
+    }
+    if !compute.is_empty() {
+        lines.push(compute.join(" · "));
+    }
+
+    let mut storage = Vec::new();
+    if sys.memory_total_bytes > 0 {
+        storage.push(format!(
+            "memory {} / {} (avail {})",
+            format_bytes(sys.memory_used_bytes),
+            format_bytes(sys.memory_total_bytes),
+            format_bytes(sys.memory_available_bytes),
+        ));
+    }
+    if sys.swap_total_bytes > 0 {
+        storage.push(format!(
+            "swap {} / {}",
+            format_bytes(sys.swap_used_bytes),
+            format_bytes(sys.swap_total_bytes),
+        ));
+    }
+    match (sys.disk_state_available_bytes, sys.disk_state_total_bytes) {
+        (Some(avail), Some(total)) => storage.push(format!(
+            "state disk {} avail / {} total",
+            format_bytes(avail),
+            format_bytes(total),
+        )),
+        (Some(avail), None) => storage.push(format!("state disk {} avail", format_bytes(avail))),
+        (None, Some(total)) => storage.push(format!("state disk {} total", format_bytes(total))),
+        (None, None) => {}
+    }
+    if !storage.is_empty() {
+        lines.push(storage.join(" · "));
+    }
+
+    lines
+}
+
+pub(crate) fn daemon_runtime_lines(rt: &DaemonRuntimeStats) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut head = Vec::new();
+    if !rt.state_dir.trim().is_empty() {
+        head.push(format!("state {}", rt.state_dir.trim()));
+    }
+    head.push(format!("db {}", format_bytes(rt.db_bytes)));
+    if let Some(fds) = rt.open_fds {
+        head.push(format!("fds {fds}"));
+    }
+    lines.push(head.join(" · "));
+
+    lines.push(format!(
+        "terminals {}/{} · ports {} · acp {} · watchers {} · worktrees {}",
+        rt.terminals_active,
+        rt.terminals_total,
+        rt.ports_active,
+        rt.acp_sessions_active,
+        rt.watchers_active,
+        rt.worktrees_count,
+    ));
+
+    if rt.max_running_agents > 0 || rt.max_wake_depth > 0 || rt.max_unattended_wakes > 0 {
+        lines.push(format!(
+            "agents max_running {} · max_wake_depth {} · max_unattended_wakes {}",
+            rt.max_running_agents, rt.max_wake_depth, rt.max_unattended_wakes,
+        ));
+    }
+    lines
+}
+
 /// The daemon status as `praxis daemon status` and `/status` show it.
 pub fn daemon_status_report(status: &DaemonStatusResult) -> String {
     let process = &status.process;
     let counts = &status.counts;
     let mut report = format!(
         "daemon running · pid {} · version {} · build_match {}\n\
-         started {} · uptime {} · busy {} · last activity {}\n\
-         process\n  \
-         memory {} resident · {} virtual · cpu {:.1}% avg ({})\n  \
-         children {} · {} resident · {} virtual · cpu {}\n\
-         sessions\n  \
-         workspaces {} · trusted projects {} · loaded {} · running {} · auto {} · waiting {} · schedules {} · subscribers {}",
+         started {} · uptime {} · busy {} · last activity {}",
         status.pid,
         status.version,
         status.build_match,
@@ -371,6 +508,29 @@ pub fn daemon_status_report(status: &DaemonStatusResult) -> String {
         status
             .last_activity_at
             .map_or_else(|| "none".into(), crate::schedule::format_local),
+    );
+    let sys_lines = daemon_system_lines(&status.system);
+    if !sys_lines.is_empty() {
+        report.push_str("\nsystem");
+        for line in &sys_lines {
+            report.push_str("\n  ");
+            report.push_str(line);
+        }
+    }
+    let rt_lines = daemon_runtime_lines(&status.runtime);
+    if !rt_lines.is_empty() {
+        report.push_str("\nruntime");
+        for line in &rt_lines {
+            report.push_str("\n  ");
+            report.push_str(line);
+        }
+    }
+    report.push_str(&format!(
+        "\nprocess\n  \
+         memory {} resident · {} virtual · cpu {:.1}% avg ({})\n  \
+         children {} · {} resident · {} virtual · cpu {}\n\
+         sessions\n  \
+         workspaces {} · trusted projects {} · loaded {} · running {} · auto {} · waiting {} · schedules {} · subscribers {}",
         format_bytes(process.resident_bytes),
         format_bytes(process.virtual_bytes),
         process.cpu_percent,
@@ -387,7 +547,7 @@ pub fn daemon_status_report(status: &DaemonStatusResult) -> String {
         counts.sessions_waiting,
         counts.schedules_pending,
         counts.subscribers,
-    );
+    ));
     for session in &status.sessions {
         report.push_str(&format!(
             "\n  {}{} · {} · {} subscribers",
@@ -517,7 +677,12 @@ pub(crate) fn usage_table(windows: &[super::types::UsageWindow]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::compact;
+    use super::{compact, daemon_status_report};
+    use crate::rpc::types::{
+        DaemonCounts, DaemonLogStats, DaemonProcess, DaemonRuntimeStats, DaemonStatusResult,
+        DaemonSystemStats,
+    };
+
     #[test]
     fn compact_token_units() {
         for (value, expected) in [
@@ -531,5 +696,80 @@ mod tests {
         ] {
             assert_eq!(compact(value), expected);
         }
+    }
+
+    #[test]
+    fn daemon_status_report_omits_empty_system_fields_and_formats_runtime() {
+        let mut status = DaemonStatusResult {
+            pid: 7,
+            version: "0.7.1".into(),
+            build: "b".into(),
+            build_match: true,
+            started_at: 0,
+            uptime_ms: 2_000,
+            busy_ms: 500,
+            last_activity_at: None,
+            process: DaemonProcess::default(),
+            counts: DaemonCounts::default(),
+            usage: vec![],
+            sessions: vec![],
+            bridges: vec![],
+            logs: DaemonLogStats::default(),
+            system: DaemonSystemStats::default(),
+            runtime: DaemonRuntimeStats::default(),
+        };
+        let empty = daemon_status_report(&status);
+        assert!(!empty.contains("\nsystem\n"), "{empty}");
+        assert!(empty.contains("\nruntime\n  db 0.0 MiB\n"), "{empty}");
+        assert!(!empty.contains("state "), "{empty}");
+        assert!(!empty.contains("fds "), "{empty}");
+
+        status.system = DaemonSystemStats {
+            hostname: Some("devbox".into()),
+            os_name: Some("macOS".into()),
+            os_version: Some("15.2".into()),
+            kernel_version: Some("24.2.0".into()),
+            arch: "aarch64".into(),
+            cpu_brand: Some("Apple M3 Max".into()),
+            physical_cores: Some(14),
+            logical_cores: 14,
+            load_avg_1m: 1.25,
+            load_avg_5m: 1.10,
+            load_avg_15m: 0.95,
+            memory_total_bytes: 32 * 1024 * 1024 * 1024,
+            memory_used_bytes: 16 * 1024 * 1024 * 1024,
+            memory_available_bytes: 16 * 1024 * 1024 * 1024,
+            swap_total_bytes: 0,
+            swap_used_bytes: 0,
+            host_uptime_secs: 3600,
+            disk_state_total_bytes: Some(500 * 1024 * 1024 * 1024),
+            disk_state_available_bytes: Some(250 * 1024 * 1024 * 1024),
+        };
+        status.runtime = DaemonRuntimeStats {
+            state_dir: "/tmp/praxis".into(),
+            db_bytes: 2 * 1024 * 1024,
+            open_fds: Some(42),
+            terminals_active: 1,
+            terminals_total: 2,
+            ports_active: 3,
+            acp_sessions_active: 1,
+            watchers_active: 4,
+            worktrees_count: 5,
+            max_running_agents: 12,
+            max_wake_depth: 6,
+            max_unattended_wakes: 50,
+        };
+        let full = daemon_status_report(&status);
+        for needle in [
+            "host devbox · os macOS 15.2 (kernel 24.2.0) · arch aarch64",
+            "cpu Apple M3 Max (14c/14t) · load 1.25 1.10 0.95 · host uptime 1h",
+            "memory 16.00 GiB / 32.00 GiB (avail 16.00 GiB) · state disk 250.00 GiB avail / 500.00 GiB total",
+            "state /tmp/praxis · db 2.0 MiB · fds 42",
+            "terminals 1/2 · ports 3 · acp 1 · watchers 4 · worktrees 5",
+            "agents max_running 12 · max_wake_depth 6 · max_unattended_wakes 50",
+        ] {
+            assert!(full.contains(needle), "missing {needle} in:\n{full}");
+        }
+        assert!(!full.contains("swap "), "{full}");
     }
 }
