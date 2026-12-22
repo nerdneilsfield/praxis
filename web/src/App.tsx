@@ -3,7 +3,6 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useShallow } from "zustand/react/shallow";
 import { Toaster } from "sonner";
 import {
-  Activity,
   AlertTriangle,
   Archive,
   ArchiveRestore,
@@ -15,17 +14,14 @@ import {
   FolderGit2,
   GitBranch,
   Globe,
-  HelpCircle,
   LayoutGrid,
   ListTree,
-  LogOut,
   MessageSquare,
   MessageSquareText,
   PanelLeft,
   PanelRight,
   PanelRightClose,
   Search,
-  Settings,
   SlidersHorizontal,
   Terminal,
 } from "lucide-react";
@@ -41,9 +37,8 @@ import {
   type RightDrawerTab,
 } from "./stores/app";
 import { LoginView } from "./components/LoginView";
-import { DetailMenu } from "./components/DetailMenu";
+import { DesktopStageNav, HeaderOverflowMenu, STAGE_VIEWS } from "./components/HeaderTools";
 import { NotificationCenter } from "./components/NotificationCenter";
-import { ThemeMenu } from "./components/ThemeMenu";
 import { ResizeHandle } from "./components/ResizeHandle";
 import { TabBar, computeVisibleTabs } from "./components/TabBar";
 import { Sidebar } from "./features/sessions/Sidebar";
@@ -449,7 +444,7 @@ export const App: React.FC = () => {
       ) {
         e.preventDefault();
         useAppStore.getState().switchMruTab(1);
-      } else if (e.altKey && !e.ctrlKey && !e.metaKey && (/^[1-9]$/.test(e.key) || /^Digit[1-9]$/.test(e.code))) {
+      } else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && /^Digit[1-6]$/.test(e.code)) {
         const activeEl = document.activeElement as HTMLElement | null;
         const isEditable =
           activeEl &&
@@ -458,7 +453,23 @@ export const App: React.FC = () => {
             activeEl.isContentEditable ||
             Boolean(activeEl.closest(".cm-editor")));
         if (!isEditable) {
-          const digit = /^[1-9]$/.test(e.key) ? e.key : e.code.slice("Digit".length);
+          const idx = Number(e.code.slice("Digit".length)) - 1;
+          const stage = STAGE_VIEWS[idx];
+          if (stage) {
+            e.preventDefault();
+            setViewMode(stage.id);
+          }
+        }
+      } else if (e.altKey && !e.ctrlKey && !e.metaKey && (/^[7-9]$/.test(e.key) || /^Digit[7-9]$/.test(e.code))) {
+        const activeEl = document.activeElement as HTMLElement | null;
+        const isEditable =
+          activeEl &&
+          (activeEl.tagName === "INPUT" ||
+            activeEl.tagName === "TEXTAREA" ||
+            activeEl.isContentEditable ||
+            Boolean(activeEl.closest(".cm-editor")));
+        if (!isEditable) {
+          const digit = /^[7-9]$/.test(e.key) ? e.key : e.code.slice("Digit".length);
           const idx = Number(digit) - 1;
           const st = useAppStore.getState();
           const { visible } = computeVisibleTabs({
@@ -894,9 +905,9 @@ export const App: React.FC = () => {
       className="flex h-full min-h-0 w-full flex-col overflow-hidden"
       style={{ background: "var(--bg-shell)" }}
     >
-      {/* Top Bar (translucent architectural hairline header + OpenHands-style center mode switcher) */}
+      {/* Top Bar (translucent architectural hairline header + compact stage & overflow tools) */}
       <header
-        className="glass-surface flex min-h-10 shrink-0 items-center justify-between gap-1.5 border-b px-2 pt-[env(safe-area-inset-top)] pb-0.5 text-xs sm:min-h-11 sm:gap-2 sm:px-2.5 sm:pb-0"
+        className="glass-surface relative z-30 flex min-h-10 shrink-0 items-center justify-between gap-1.5 border-b px-2 pt-[env(safe-area-inset-top)] pb-0.5 text-xs sm:min-h-11 sm:gap-2 sm:px-2.5 sm:pb-0"
         style={{
           borderColor: "var(--border-subtle)",
         }}
@@ -921,61 +932,8 @@ export const App: React.FC = () => {
           />
         </div>
 
-        {/* Center Segmented Workspace Stage Switcher (Chat | Files | Git | Board) */}
-        <nav
-          aria-label="主工作台视图切换"
-          className="hidden shrink-0 items-center gap-0.5 rounded-lg border p-0.5 lg:flex"
-          style={{
-            background: "var(--bg-shell)",
-            borderColor: "var(--border-default)",
-          }}
-        >
-          {stageNavItems.map(([id, label, icon, badge]) => {
-            const active = !activeTerminalTab && viewMode === id;
-            return (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setViewMode(id)}
-                title={label}
-                className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-xs font-medium xl:gap-1.5 xl:px-2.5"
-                style={{
-                  background: active ? "var(--bg-surface)" : "transparent",
-                  color: active ? "var(--text-primary)" : "var(--text-secondary)",
-                  boxShadow: active ? "0 1px 2px rgba(0,0,0,0.08)" : "none",
-                }}
-              >
-                <span style={{ color: active ? "var(--signal)" : "currentColor" }}>{icon}</span>
-                <span>{label}</span>
-                {badge > 0 && (
-                  <span
-                    className="tabular rounded-full px-1.5 text-[10px]"
-                    style={{ background: "var(--signal-soft)", color: "var(--signal)" }}
-                  >
-                    {badge}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </nav>
-
-        {/* Right toolbar controls */}
-        <div className="flex shrink-0 items-center gap-0.5 sm:gap-1 lg:gap-0.5 xl:gap-1">
-          {remoteHost && (
-            <span
-              className="mono hidden max-w-[96px] items-center truncate rounded-md border px-2 py-0.5 text-[11px] xl:inline-flex xl:max-w-[140px]"
-              style={{
-                background: "var(--accent-soft)",
-                borderColor: "var(--accent-border)",
-                color: "var(--accent)",
-              }}
-              title={`远端主机: ${remoteHost}`}
-            >
-              SSH · {remoteHost}
-            </span>
-          )}
-
+        {/* Right toolbar controls (compact stage switcher + high-frequency actions + overflow menu) */}
+        <div className="flex shrink-0 items-center gap-1">
           {decisionCount > 0 && (
             <button
               type="button"
@@ -991,25 +949,17 @@ export const App: React.FC = () => {
             >
               <AlertTriangle size={12} />
               <span className="tabular">{decisionCount}</span>
-              <span className="hidden sm:inline lg:hidden xl:inline">待决定</span>
+              <span className="hidden sm:inline">待决定</span>
             </button>
           )}
 
-          <div className="contents lg:[&>div>button]:w-7 lg:[&>div>button]:px-0 lg:[&>div>button>span]:hidden lg:[&>div>button>svg:last-child]:hidden xl:[&>div>button]:w-auto xl:[&>div>button]:px-2 xl:[&>div>button>span]:inline xl:[&>div>button>svg:last-child]:inline">
-            <DetailMenu />
-          </div>
-
-          {activeSessionId && (
-            <button
-              type="button"
-              onClick={() => setActiveModal("outline")}
-              className="hidden h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)] md:inline-flex"
-              title="回复大纲 (/outline)"
-              aria-label="回复大纲"
-            >
-              <ListTree size={14} />
-            </button>
-          )}
+          <DesktopStageNav
+            viewMode={viewMode}
+            hasActiveTerminalTab={Boolean(activeTerminalTab)}
+            forumUnreadCount={forumUnreadCount}
+            gitDirtyCount={gitDirtyCount}
+            onSelectView={setViewMode}
+          />
 
           <button
             type="button"
@@ -1023,39 +973,18 @@ export const App: React.FC = () => {
             <span className="hidden sm:inline">K</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => openStatusTab("auth")}
-            className="hidden h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)] sm:inline-flex"
-            title="Provider、账户与配额设置 (/auth)"
-            aria-label="Provider 与账户设置"
-          >
-            <Settings size={14} />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveModal("status")}
-            className="hidden h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)] sm:inline-flex"
-            title="系统状态与日志 (/status)"
-            aria-label="系统状态与日志"
-          >
-            <Activity size={14} style={{ color: connColor }} />
-          </button>
-
           <NotificationCenter />
 
-          <ThemeMenu onLogout={!auth.no_auth ? handleLogout : undefined} />
-
-          <button
-            type="button"
-            onClick={() => setActiveModal("help")}
-            className="hidden h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)] sm:inline-flex"
-            title="帮助"
-            aria-label="帮助"
-          >
-            <HelpCircle size={14} />
-          </button>
+          <HeaderOverflowMenu
+            connectionState={connectionState}
+            connColor={connColor}
+            activeSessionId={activeSessionId}
+            onOpenOutline={() => setActiveModal("outline")}
+            onOpenAuth={() => openStatusTab("auth")}
+            onOpenStatus={() => setActiveModal("status")}
+            onOpenHelp={() => setActiveModal("help")}
+            onLogout={!auth.no_auth ? handleLogout : undefined}
+          />
 
           <button
             type="button"
@@ -1067,18 +996,6 @@ export const App: React.FC = () => {
           >
             <PanelRight size={14} />
           </button>
-
-          {!auth.no_auth && (
-            <button
-              type="button"
-              onClick={() => void handleLogout()}
-              className="hidden h-7 w-7 items-center justify-center rounded hover:bg-[var(--bg-hover)] sm:inline-flex"
-              title="退出登录"
-              aria-label="退出登录"
-            >
-              <LogOut size={13} />
-            </button>
-          )}
         </div>
       </header>
 
@@ -1437,6 +1354,19 @@ export const App: React.FC = () => {
                 }}
               >
                 <div className="flex min-w-0 items-center gap-2.5 overflow-hidden">
+                  {remoteHost && (
+                    <span
+                      className="mono inline-flex max-w-[104px] shrink-0 items-center truncate rounded border px-1.5 py-0 text-[10px] leading-4 sm:max-w-[150px]"
+                      style={{
+                        background: "var(--accent-soft)",
+                        borderColor: "var(--accent-border)",
+                        color: "var(--accent)",
+                      }}
+                      title={`远端主机: ${remoteHost}`}
+                    >
+                      SSH · {remoteHost}
+                    </span>
+                  )}
                   {activeWorkspace && (
                     <button
                       type="button"

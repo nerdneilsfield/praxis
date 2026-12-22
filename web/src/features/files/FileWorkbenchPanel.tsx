@@ -20,9 +20,11 @@ import {
   ChevronUp,
   Code2,
   Columns2,
+  Download,
   Eye,
   FilePlus2,
   FolderOpen,
+  Info,
   List,
   Maximize2,
   Minimize2,
@@ -30,7 +32,6 @@ import {
   RefreshCw,
   Save,
   Search,
-  ShieldAlert,
   ShieldCheck,
   Table2,
   Volume2,
@@ -48,20 +49,290 @@ import { JsonTreeViewer } from "./JsonTreeViewer";
 import { FileTree } from "./FileTree";
 import { praxisCodeMirrorTheme } from "./cmTheme";
 import { copyText } from "@/utils/clipboard";
-import { normalizeWorkspacePath } from "../../utils/workspacePath";
+import { isExternalWorkspacePath, normalizeWorkspacePath } from "../../utils/workspacePath";
 
 const CsvTableWorkbench = lazy(() => import("./CsvTableWorkbench"));
 
-function decodeBase64Utf8(b64: string): { ok: true; text: string } | { ok: false } {
+const HTML_SCRIPTS_PREF_KEY = "praxis:html-preview-allow-scripts";
+const OVERSIZED_PREVIEW_BYTES = 256 * 1024;
+
+const KNOWN_BINARY_EXTS = new Set([
+  "zip",
+  "tar",
+  "gz",
+  "bz2",
+  "xz",
+  "7z",
+  "rar",
+  "exe",
+  "dll",
+  "so",
+  "dylib",
+  "a",
+  "o",
+  "bin",
+  "dat",
+  "wasm",
+  "class",
+  "pyc",
+  "jar",
+  "war",
+  "sqlite",
+  "db",
+  "parquet",
+  "arrow",
+  "feather",
+  "npy",
+  "npz",
+  "pt",
+  "pth",
+  "onnx",
+  "safetensors",
+  "woff",
+  "woff2",
+  "ttf",
+  "otf",
+  "eot",
+  "ico",
+  "psd",
+  "ai",
+  "sketch",
+  "fig",
+  "doc",
+  "docx",
+  "xls",
+  "xlsx",
+  "ppt",
+  "pptx",
+  "avi",
+  "mkv",
+  "mov",
+  "m4v",
+  "ogv",
+  "mp4",
+  "webm",
+  "mp3",
+  "wav",
+  "ogg",
+  "flac",
+  "m4a",
+  "aac",
+  "opus",
+  "pdf",
+  "png",
+  "jpg",
+  "jpeg",
+  "gif",
+  "webp",
+  "bmp",
+  "tiff",
+  "avif",
+]);
+
+const KNOWN_TEXT_OR_LOG_EXTS = new Set([
+  "txt",
+  "log",
+  "md",
+  "markdown",
+  "mdx",
+  "csv",
+  "tsv",
+  "json",
+  "jsonc",
+  "jsonl",
+  "ndjson",
+  "yaml",
+  "yml",
+  "toml",
+  "ini",
+  "cfg",
+  "conf",
+  "env",
+  "xml",
+  "html",
+  "htm",
+  "svg",
+  "css",
+  "scss",
+  "less",
+  "js",
+  "jsx",
+  "mjs",
+  "cjs",
+  "ts",
+  "tsx",
+  "rs",
+  "py",
+  "go",
+  "java",
+  "kt",
+  "c",
+  "cc",
+  "cpp",
+  "h",
+  "hpp",
+  "sh",
+  "bash",
+  "zsh",
+  "sql",
+  "rb",
+  "php",
+  "swift",
+  "zig",
+  "lua",
+  "r",
+  "tex",
+  "typ",
+  "diff",
+  "patch",
+  "lock",
+  "out",
+  "err",
+]);
+
+function pathExtension(path: string): string {
+  const base = path.split("/").pop() ?? path;
+  const dot = base.lastIndexOf(".");
+  return dot >= 0 ? base.slice(dot + 1).toLowerCase() : "";
+}
+
+function base64ToBytes(b64: string): Uint8Array | null {
   try {
     const bin = atob(b64);
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    return { ok: true, text };
+    return bytes;
   } catch {
-    return { ok: false };
+    return null;
   }
+}
+
+type DecodedFileContent =
+  | { kind: "utf8"; text: string }
+  | { kind: "lossy"; text: string }
+  | { kind: "binary" };
+
+function decodeFileBytes(bytes: Uint8Array, path: string): DecodedFileContent {
+  const ext = pathExtension(path);
+  if (ext && KNOWN_BINARY_EXTS.has(ext)) {
+    return { kind: "binary" };
+  }
+
+  const sampleLen = Math.min(bytes.length, 65536);
+  let nulCount = 0;
+  for (let i = 0; i < sampleLen; i++) {
+    if (bytes[i] === 0) nulCount++;
+  }
+  const isTextExt = ext !== "" && KNOWN_TEXT_OR_LOG_EXTS.has(ext);
+  if (isTextExt) {
+    if (nulCount > 8 || (sampleLen > 0 && nulCount / sampleLen > 0.01)) {
+      return { kind: "binary" };
+    }
+  } else if (nulCount > 0) {
+    return { kind: "binary" };
+  }
+
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return { kind: "utf8", text };
+  } catch {
+    const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+    return { kind: "lossy", text };
+  }
+}
+
+function decodeBase64ForTab(b64: string, path: string): DecodedFileContent {
+  const bytes = base64ToBytes(b64);
+  if (!bytes) return { kind: "binary" };
+  return decodeFileBytes(bytes, path);
+}
+
+function formatByteSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
+function isRpcSizeLimitError(err: unknown): boolean {
+  if (err instanceof RpcError && err.dataCode === "limit") return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /\b(limit|too large|exceeds)\b/i.test(msg);
+}
+
+async function fetchRawPreviewChunk(
+  workspace: string,
+  path: string,
+  maxBytes = OVERSIZED_PREVIEW_BYTES,
+): Promise<{ bytes: Uint8Array; totalBytes: number | null; truncated: boolean }> {
+  const res = await fetch(rawWorkspaceFileUrl(workspace, path), {
+    credentials: "same-origin",
+    headers: { Range: `bytes=0-${maxBytes - 1}` },
+  });
+  if (!res.ok) {
+    const msg = await res.text().catch(() => "");
+    throw new Error(msg || `HTTP ${res.status}`);
+  }
+
+  let totalBytes: number | null = null;
+  const contentRange = res.headers.get("Content-Range");
+  if (contentRange) {
+    const m = /\/(\d+)\s*$/.exec(contentRange);
+    if (m) totalBytes = Number(m[1]);
+  } else if (res.status === 200) {
+    const cl = res.headers.get("Content-Length");
+    if (cl && /^\d+$/.test(cl)) totalBytes = Number(cl);
+  }
+
+  if (!res.body) {
+    const buf = new Uint8Array(await res.arrayBuffer());
+    const truncated = buf.length > maxBytes || (totalBytes !== null && totalBytes > maxBytes);
+    return {
+      bytes: buf.length > maxBytes ? buf.subarray(0, maxBytes) : buf,
+      totalBytes,
+      truncated,
+    };
+  }
+
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let received = 0;
+  let hitLimit = false;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.length === 0) continue;
+      const remaining = maxBytes - received;
+      if (value.length > remaining) {
+        if (remaining > 0) {
+          chunks.push(value.subarray(0, remaining));
+          received += remaining;
+        }
+        hitLimit = true;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      chunks.push(value);
+      received += value.length;
+      if (received >= maxBytes && res.status === 206) {
+        await reader.cancel().catch(() => {});
+        break;
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const out = new Uint8Array(received);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.length;
+  }
+  const truncated =
+    hitLimit ||
+    (totalBytes !== null ? totalBytes > out.length : res.status === 206 && out.length >= maxBytes);
+  return { bytes: out, totalBytes, truncated };
 }
 
 function encodeUtf8Base64(text: string): string {
@@ -106,7 +377,7 @@ function langExtensions(path: string) {
 }
 
 function isRasterImagePath(path: string): boolean {
-  return /\.(png|jpe?g|gif|webp)$/i.test(path);
+  return /\.(png|jpe?g|gif|webp|bmp|ico|avif)$/i.test(path);
 }
 function isSvgPath(path: string): boolean {
   return /\.svg$/i.test(path);
@@ -130,36 +401,13 @@ function isPdfPath(path: string): boolean {
   return /\.pdf$/i.test(path);
 }
 function isAudioPath(path: string): boolean {
-  return /\.(mp3|wav|ogg|m4a|flac)$/i.test(path);
+  return /\.(mp3|wav|ogg|m4a|flac|aac|opus)$/i.test(path);
 }
-function audioMimeForPath(path: string): string {
-  const ext = path.split(".").pop()?.toLowerCase() ?? "";
-  switch (ext) {
-    case "mp3":
-      return "audio/mpeg";
-    case "wav":
-      return "audio/wav";
-    case "ogg":
-      return "audio/ogg";
-    case "m4a":
-      return "audio/mp4";
-    case "flac":
-      return "audio/flac";
-    default:
-      return "audio/mpeg";
-  }
+function isVideoPath(path: string): boolean {
+  return /\.(mp4|webm|mov|m4v|ogv)$/i.test(path);
 }
-
-function base64ToBlobUrl(b64: string, mime: string): string | null {
-  try {
-    const bin = atob(b64);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    const blob = new Blob([bytes], { type: mime });
-    return URL.createObjectURL(blob);
-  } catch {
-    return null;
-  }
+function isDirectMediaPath(path: string): boolean {
+  return isRasterImagePath(path) || isPdfPath(path) || isAudioPath(path) || isVideoPath(path);
 }
 
 type FileViewMode = "preview" | "split" | "source" | "table" | "tree";
@@ -167,13 +415,14 @@ type FileViewMode = "preview" | "split" | "source" | "table" | "tree";
 interface OpenFileTab {
   path: string;
   revision: string | null;
+  mediaReloadNonce?: number;
   savedContent: string;
   content: string;
-  rawBase64: string | null;
   isBinary: boolean;
+  isLossyUtf8: boolean;
+  truncatedInfo: { previewBytes: number; totalBytes: number | null } | null;
   mode: FileViewMode;
   imgZoom: number;
-  htmlAllowScripts: boolean;
   logFilter: string;
   logFollow: boolean;
   conflictDiskContent: string | null;
@@ -182,6 +431,15 @@ interface OpenFileTab {
   dismissedExternalRev: string | null;
   autoRefreshedAt: number | null;
   pendingLine: number | null;
+}
+
+function isTabReadOnly(tab: OpenFileTab): boolean {
+  return (
+    tab.isBinary ||
+    tab.isLossyUtf8 ||
+    Boolean(tab.truncatedInfo) ||
+    isExternalWorkspacePath(tab.path)
+  );
 }
 
 function defaultModeForPath(path: string, requested?: "preview" | "source" | "table"): FileViewMode {
@@ -195,7 +453,8 @@ function defaultModeForPath(path: string, requested?: "preview" | "source" | "ta
     isRasterImagePath(path) ||
     isHtmlPath(path) ||
     isPdfPath(path) ||
-    isAudioPath(path)
+    isAudioPath(path) ||
+    isVideoPath(path)
   ) {
     return "preview";
   }
@@ -265,7 +524,27 @@ export const FileWorkbenchPanel: React.FC<{
   const [findQuery, setFindQuery] = useState("");
   const [findCaseSensitive, setFindCaseSensitive] = useState(false);
   const [findIndex, setFindIndex] = useState(0);
-  const [mediaBlobUrl, setMediaBlobUrl] = useState<string | null>(null);
+  const [mediaErrorKey, setMediaErrorKey] = useState<string | null>(null);
+  const [htmlAllowScripts, setHtmlAllowScripts] = useState<boolean>(() => {
+    try {
+      return typeof window !== "undefined" && window.localStorage.getItem(HTML_SCRIPTS_PREF_KEY) === "false"
+        ? false
+        : true;
+    } catch {
+      return true;
+    }
+  });
+  const toggleHtmlAllowScripts = () => {
+    setHtmlAllowScripts((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(HTML_SCRIPTS_PREF_KEY, String(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  };
   const panelRef = useRef<HTMLDivElement | null>(null);
   const findInputRef = useRef<HTMLInputElement | null>(null);
   const handoffMenuRef = useRef<HTMLDivElement | null>(null);
@@ -295,7 +574,10 @@ export const FileWorkbenchPanel: React.FC<{
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setHandoffMenuOpen(false);
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setHandoffMenuOpen(false);
+      }
     };
     document.addEventListener("pointerdown", onDown);
     document.addEventListener("keydown", onKey);
@@ -328,13 +610,13 @@ export const FileWorkbenchPanel: React.FC<{
     () => tabs.find((t) => t.path === activePath) ?? null,
     [tabs, activePath],
   );
-  const dirty = Boolean(activeTab && !activeTab.isBinary && activeTab.content !== activeTab.savedContent);
+  const dirty = Boolean(activeTab && !isTabReadOnly(activeTab) && activeTab.content !== activeTab.savedContent);
   const hasAnyDirty = useMemo(
-    () => tabs.some((t) => !t.isBinary && t.content !== t.savedContent),
+    () => tabs.some((t) => !isTabReadOnly(t) && t.content !== t.savedContent),
     [tabs],
   );
   const dirtyPaths = useMemo(
-    () => new Set(tabs.filter((t) => !t.isBinary && t.content !== t.savedContent).map((t) => t.path)),
+    () => new Set(tabs.filter((t) => !isTabReadOnly(t) && t.content !== t.savedContent).map((t) => t.path)),
     [tabs],
   );
 
@@ -392,28 +674,6 @@ export const FileWorkbenchPanel: React.FC<{
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
   }, [hasAnyDirty]);
 
-  // Manage Blob URL lifecycle for PDF and Audio binary previews
-  useEffect(() => {
-    if (!activeTab?.rawBase64) {
-      setMediaBlobUrl(null);
-      return;
-    }
-    const mime = isPdfPath(activeTab.path)
-      ? "application/pdf"
-      : isAudioPath(activeTab.path)
-        ? audioMimeForPath(activeTab.path)
-        : null;
-    if (!mime) {
-      setMediaBlobUrl(null);
-      return;
-    }
-    const url = base64ToBlobUrl(activeTab.rawBase64, mime);
-    setMediaBlobUrl(url);
-    return () => {
-      if (url) URL.revokeObjectURL(url);
-    };
-  }, [activeTab?.path, activeTab?.rawBase64, activeTab?.revision]);
-
   // Auto-clear subtle "synced from disk" badge after 4s
   useEffect(() => {
     if (!activeTab?.autoRefreshedAt) return;
@@ -434,29 +694,33 @@ export const FileWorkbenchPanel: React.FC<{
     if (!workspace) return;
     const reqPath = normalizeWorkspacePath(rawPath, workspace);
     if (!reqPath) return;
-    setLoading(true);
-    try {
-      const res = await rpc.call("workspace/fileRead", { workspace, path: reqPath });
-      const relPath = res.path || reqPath;
-      const raster = isRasterImagePath(relPath);
-      const pdfOrAudio = isPdfPath(relPath) || isAudioPath(relPath);
-      let isBinary = raster || pdfOrAudio;
-      let text = "";
-      if (!isBinary) {
-        const decoded = decodeBase64Utf8(res.bytes_base64 ?? "");
-        if (decoded.ok) text = decoded.text;
-        else isBinary = true;
+
+    const activateTab = (nextTab: OpenFileTab) => {
+      setTabs((prev) => {
+        const exists = prev.some((t) => t.path === nextTab.path);
+        return exists ? prev.map((t) => (t.path === nextTab.path ? nextTab : t)) : [...prev, nextTab];
+      });
+      setActivePath(nextTab.path);
+      setShowBrowser(false);
+      setMediaErrorKey(null);
+      if (typeof window !== "undefined" && window.innerWidth < 768) {
+        setTreePinned(false);
       }
-      const nextTab: OpenFileTab = {
-        path: relPath,
-        revision: res.revision,
-        savedContent: text,
-        content: text,
-        rawBase64: pdfOrAudio ? (res.bytes_base64 ?? null) : null,
-        isBinary,
-        mode: isBinary ? "preview" : defaultModeForPath(relPath, requestedMode),
+    };
+
+    // Stream raster images, PDF, audio, and video directly via /api/files/raw without 6 MiB RPC cap
+    if (isDirectMediaPath(reqPath)) {
+      activateTab({
+        path: reqPath,
+        revision: null,
+        mediaReloadNonce: Date.now(),
+        savedContent: "",
+        content: "",
+        isBinary: true,
+        isLossyUtf8: false,
+        truncatedInfo: null,
+        mode: "preview",
         imgZoom: 100,
-        htmlAllowScripts: false,
         logFilter: "",
         logFollow: false,
         conflictDiskContent: null,
@@ -465,16 +729,75 @@ export const FileWorkbenchPanel: React.FC<{
         dismissedExternalRev: null,
         autoRefreshedAt: null,
         pendingLine: line ?? null,
-      };
-      setTabs((prev) => {
-        const exists = prev.some((t) => t.path === relPath);
-        return exists ? prev.map((t) => (t.path === relPath ? nextTab : t)) : [...prev, nextTab];
       });
-      setActivePath(relPath);
-      setShowBrowser(false);
-      if (typeof window !== "undefined" && window.innerWidth < 768) {
-        setTreePinned(false);
+      return;
+    }
+
+    setLoading(true);
+    try {
+      let relPath = reqPath;
+      let revision: string | null = null;
+      let text = "";
+      let isBinary = false;
+      let isLossyUtf8 = false;
+      let truncatedInfo: OpenFileTab["truncatedInfo"] = null;
+
+      try {
+        const res = await rpc.call("workspace/fileRead", { workspace, path: reqPath });
+        relPath = res.path || reqPath;
+        revision = res.revision;
+        const decoded = decodeBase64ForTab(res.bytes_base64 ?? "", relPath);
+        if (decoded.kind === "utf8") {
+          text = decoded.text;
+        } else if (decoded.kind === "lossy") {
+          text = decoded.text;
+          isLossyUtf8 = true;
+        } else {
+          isBinary = true;
+        }
+      } catch (err) {
+        if (!isRpcSizeLimitError(err)) throw err;
+        const chunk = await fetchRawPreviewChunk(workspace, reqPath, OVERSIZED_PREVIEW_BYTES);
+        const decoded = decodeFileBytes(chunk.bytes, reqPath);
+        if (decoded.kind === "utf8") {
+          text = decoded.text;
+        } else if (decoded.kind === "lossy") {
+          text = decoded.text;
+          isLossyUtf8 = true;
+        } else {
+          isBinary = true;
+        }
+        truncatedInfo = {
+          previewBytes: chunk.bytes.length,
+          totalBytes: chunk.totalBytes,
+        };
       }
+
+      const mode: FileViewMode = isBinary
+        ? "preview"
+        : truncatedInfo
+          ? "source"
+          : defaultModeForPath(relPath, requestedMode);
+
+      activateTab({
+        path: relPath,
+        revision,
+        savedContent: text,
+        content: text,
+        isBinary,
+        isLossyUtf8,
+        truncatedInfo,
+        mode,
+        imgZoom: 100,
+        logFilter: "",
+        logFollow: false,
+        conflictDiskContent: null,
+        conflictDiskRev: null,
+        externalChangedRev: null,
+        dismissedExternalRev: null,
+        autoRefreshedAt: null,
+        pendingLine: line ?? null,
+      });
     } catch (err) {
       pushToast("error", `读取文件失败: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -492,7 +815,7 @@ export const FileWorkbenchPanel: React.FC<{
         : currentTabs.filter((t) => t.path === activePathRef.current);
 
       for (const tab of toCheck) {
-        if (!tab.revision) continue;
+        if (!tab.revision || isDirectMediaPath(tab.path) || tab.truncatedInfo) continue;
         try {
           const res = await rpc.call("workspace/fileRead", {
             workspace,
@@ -503,23 +826,18 @@ export const FileWorkbenchPanel: React.FC<{
 
           const latestTab = tabsRef.current.find((t) => t.path === tab.path);
           if (!latestTab) continue;
-          const isTabDirty = !latestTab.isBinary && latestTab.content !== latestTab.savedContent;
+          const isTabDirty = !isTabReadOnly(latestTab) && latestTab.content !== latestTab.savedContent;
 
           if (!isTabDirty) {
-            const pdfOrAudio = isPdfPath(tab.path) || isAudioPath(tab.path);
-            const raster = isRasterImagePath(tab.path);
-            let nextBinary = raster || pdfOrAudio;
-            let nextText = latestTab.content;
-            if (!nextBinary) {
-              const decoded = decodeBase64Utf8(res.bytes_base64 ?? "");
-              if (decoded.ok) nextText = decoded.text;
-              else nextBinary = true;
-            }
+            const decoded = decodeBase64ForTab(res.bytes_base64 ?? "", tab.path);
+            const nextBinary = decoded.kind === "binary";
+            const nextLossy = decoded.kind === "lossy";
+            const nextText = decoded.kind === "binary" ? latestTab.content : decoded.text;
             setTabs((prev) =>
               prev.map((t) => {
                 if (t.path !== tab.path) return t;
                 // Re-check dirty inside updater to avoid racing user edits
-                if (!t.isBinary && t.content !== t.savedContent) {
+                if (!isTabReadOnly(t) && t.content !== t.savedContent) {
                   return t.dismissedExternalRev === res.revision
                     ? t
                     : { ...t, externalChangedRev: res.revision };
@@ -529,8 +847,8 @@ export const FileWorkbenchPanel: React.FC<{
                   revision: res.revision,
                   savedContent: nextText,
                   content: nextText,
-                  rawBase64: pdfOrAudio ? (res.bytes_base64 ?? null) : null,
                   isBinary: nextBinary,
+                  isLossyUtf8: nextLossy,
                   externalChangedRev: null,
                   autoRefreshedAt: Date.now(),
                 };
@@ -597,7 +915,7 @@ export const FileWorkbenchPanel: React.FC<{
     const relPath = normalizeWorkspacePath(rawPath, workspace);
     if (!relPath) return;
     const existing = tabsRef.current.find((t) => t.path === relPath);
-    if (existing && !existing.isBinary && existing.content !== existing.savedContent) {
+    if (existing && !isTabReadOnly(existing) && existing.content !== existing.savedContent) {
       setActivePath(relPath);
       setShowBrowser(false);
       if (typeof window !== "undefined" && window.innerWidth < 768) {
@@ -648,18 +966,32 @@ export const FileWorkbenchPanel: React.FC<{
 
   // Log follow mode auto-refresh
   useEffect(() => {
-    if (!workspace || !activeTab || !activeTab.logFollow || !isLogPath(activeTab.path)) return;
+    if (
+      !workspace ||
+      !activeTab ||
+      !activeTab.logFollow ||
+      !isLogPath(activeTab.path) ||
+      activeTab.truncatedInfo
+    ) {
+      return;
+    }
     const path = activeTab.path;
     const timer = setInterval(() => {
       void rpc
         .call("workspace/fileRead", { workspace, path })
         .then((res) => {
-          const decoded = decodeBase64Utf8(res.bytes_base64 ?? "");
-          if (!decoded.ok) return;
+          const decoded = decodeBase64ForTab(res.bytes_base64 ?? "", path);
+          if (decoded.kind === "binary") return;
           setTabs((prev) =>
             prev.map((t) =>
               t.path === path && t.content === t.savedContent
-                ? { ...t, revision: res.revision, content: decoded.text, savedContent: decoded.text }
+                ? {
+                    ...t,
+                    revision: res.revision,
+                    content: decoded.text,
+                    savedContent: decoded.text,
+                    isLossyUtf8: decoded.kind === "lossy",
+                  }
                 : t,
             ),
           );
@@ -667,10 +999,10 @@ export const FileWorkbenchPanel: React.FC<{
         .catch(() => {});
     }, 1500);
     return () => clearInterval(timer);
-  }, [activeTab?.path, activeTab?.logFollow, workspace]);
+  }, [activeTab?.path, activeTab?.logFollow, activeTab?.truncatedInfo, workspace]);
 
   const saveFile = async (forceOverwrite = false) => {
-    if (!activeTab || activeTab.isBinary) return;
+    if (!activeTab || isTabReadOnly(activeTab)) return;
     setSaving(true);
     try {
       const expected = forceOverwrite ? activeTab.conflictDiskRev : activeTab.revision;
@@ -697,9 +1029,9 @@ export const FileWorkbenchPanel: React.FC<{
         // Fetch disk copy so user can inspect real diff before overwriting
         try {
           const latest = await rpc.call("workspace/fileRead", { workspace, path: activeTab.path });
-          const decoded = decodeBase64Utf8(latest.bytes_base64 ?? "");
+          const decoded = decodeBase64ForTab(latest.bytes_base64 ?? "", activeTab.path);
           patchActiveTab({
-            conflictDiskContent: decoded.ok ? decoded.text : "(二进制内容)",
+            conflictDiskContent: decoded.kind !== "binary" ? decoded.text : "(二进制内容)",
             conflictDiskRev: latest.revision,
           });
         } catch {
@@ -733,6 +1065,8 @@ export const FileWorkbenchPanel: React.FC<{
         path: nextPath,
         revision: res.revision,
         savedContent: activeTab.content,
+        isLossyUtf8: false,
+        truncatedInfo: null,
         conflictDiskContent: null,
         conflictDiskRev: null,
         externalChangedRev: null,
@@ -762,7 +1096,7 @@ export const FileWorkbenchPanel: React.FC<{
 
   const closeFileTab = (path: string) => {
     const target = tabs.find((t) => t.path === path);
-    if (target && !target.isBinary && target.content !== target.savedContent) {
+    if (target && !isTabReadOnly(target) && target.content !== target.savedContent) {
       if (confirmClosePath === path) {
         performCloseTab(path);
       } else {
@@ -774,7 +1108,7 @@ export const FileWorkbenchPanel: React.FC<{
   };
 
   const toggleMdCheckbox = (targetIdx: number) => {
-    if (!activeTab) return;
+    if (!activeTab || isTabReadOnly(activeTab)) return;
     let seen = 0;
     const lines = activeTab.content.split("\n");
     let inFence = false;
@@ -970,14 +1304,14 @@ export const FileWorkbenchPanel: React.FC<{
   const shortcutStateRef = useRef({
     dirty,
     saving,
-    canSave: Boolean(activeTab && !activeTab.isBinary && (fullScreen || !showBrowser)),
+    canSave: Boolean(activeTab && !isTabReadOnly(activeTab) && (fullScreen || !showBrowser)),
     isCodeEditorVisible,
     fullScreen,
   });
   shortcutStateRef.current = {
     dirty,
     saving,
-    canSave: Boolean(activeTab && !activeTab.isBinary && (fullScreen || !showBrowser)),
+    canSave: Boolean(activeTab && !isTabReadOnly(activeTab) && (fullScreen || !showBrowser)),
     isCodeEditorVisible,
     fullScreen,
   };
@@ -1171,7 +1505,7 @@ export const FileWorkbenchPanel: React.FC<{
         <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
           {tabs.map((t) => {
             const isAct = t.path === activePath && (fullScreen || !showBrowser);
-            const isDirty = !t.isBinary && t.content !== t.savedContent;
+            const isDirty = !isTabReadOnly(t) && t.content !== t.savedContent;
             const shortName = t.path.split("/").pop() || t.path;
             return (
               <div
@@ -1320,41 +1654,59 @@ export const FileWorkbenchPanel: React.FC<{
             {/* Clickable Path Breadcrumbs */}
             <div className="flex min-w-0 flex-wrap items-center gap-0.5" title={activeTab.path}>
               {(() => {
+                const isExternal = isExternalWorkspacePath(activeTab.path);
                 const segs = activeTab.path.split("/").filter(Boolean);
-                return segs.map((seg, i) => {
-                  const isLast = i === segs.length - 1;
-                  const dirPath = segs.slice(0, i + 1).join("/");
-                  return (
-                    <React.Fragment key={`${dirPath}-${i}`}>
-                      {i > 0 && (
-                        <ChevronRight
-                          size={11}
-                          className="shrink-0 opacity-50"
-                          style={{ color: "var(--text-muted)" }}
-                        />
-                      )}
-                      {isLast ? (
-                        <span
-                          className="mono truncate font-medium"
-                          style={{ color: "var(--text-primary)" }}
-                        >
-                          {seg}
-                        </span>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => openFolderFromBreadcrumb(dirPath)}
-                          className="mono rounded px-1 py-0.5 hover:bg-[var(--bg-hover)]"
-                          style={{ color: "var(--text-muted)" }}
-                          title={`在文件树中展开并定位 ${dirPath}/`}
-                        >
-                          {seg}
-                        </button>
-                      )}
-                    </React.Fragment>
-                  );
-                });
+                return (
+                  <>
+                    {activeTab.path.startsWith("/") && (
+                      <span className="mono opacity-60" style={{ color: "var(--text-muted)" }}>
+                        /
+                      </span>
+                    )}
+                    {segs.map((seg, i) => {
+                      const isLast = i === segs.length - 1;
+                      const dirPath = segs.slice(0, i + 1).join("/");
+                      return (
+                        <React.Fragment key={`${dirPath}-${i}`}>
+                          {i > 0 && (
+                            <ChevronRight
+                              size={11}
+                              className="shrink-0 opacity-50"
+                              style={{ color: "var(--text-muted)" }}
+                            />
+                          )}
+                          {isLast || isExternal ? (
+                            <span
+                              className={`mono truncate ${isLast ? "font-medium" : ""}`}
+                              style={{ color: isLast ? "var(--text-primary)" : "var(--text-muted)" }}
+                            >
+                              {seg}
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => openFolderFromBreadcrumb(dirPath)}
+                              className="mono rounded px-1 py-0.5 hover:bg-[var(--bg-hover)]"
+                              style={{ color: "var(--text-muted)" }}
+                              title={`在文件树中展开并定位 ${dirPath}/`}
+                            >
+                              {seg}
+                            </button>
+                          )}
+                        </React.Fragment>
+                      );
+                    })}
+                  </>
+                );
               })()}
+              {isExternalWorkspacePath(activeTab.path) && (
+                <span
+                  className="ml-1 rounded px-1 text-[10px]"
+                  style={{ background: "var(--bg-elevated)", color: "var(--text-muted)" }}
+                >
+                  只读 · 外部路径
+                </span>
+              )}
               {dirty && (
                 <span
                   className="ml-1 rounded px-1 text-[10px]"
@@ -1617,30 +1969,30 @@ export const FileWorkbenchPanel: React.FC<{
                 )}
               </button>
 
-              {!activeTab.isBinary && (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSaveAsPath(activeTab.path);
-                      setSaveAsOpen((v) => !v);
-                    }}
-                    className="rounded p-1 hover:bg-[var(--bg-hover)]"
-                    title="另存为..."
-                  >
-                    <FilePlus2 size={12} />
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!dirty || saving}
-                    onClick={() => void saveFile(false)}
-                    className="inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium disabled:opacity-40"
-                    style={{ background: "var(--accent)", color: "var(--text-inverse)" }}
-                  >
-                    <Save size={11} />
-                    <span>{saving ? "保存中" : "保存"}</span>
-                  </button>
-                </>
+              {!activeTab.isBinary && !activeTab.truncatedInfo && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSaveAsPath(activeTab.path);
+                    setSaveAsOpen((v) => !v);
+                  }}
+                  className="rounded p-1 hover:bg-[var(--bg-hover)]"
+                  title="另存为..."
+                >
+                  <FilePlus2 size={12} />
+                </button>
+              )}
+              {!isTabReadOnly(activeTab) && (
+                <button
+                  type="button"
+                  disabled={!dirty || saving}
+                  onClick={() => void saveFile(false)}
+                  className="inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium disabled:opacity-40"
+                  style={{ background: "var(--accent)", color: "var(--text-inverse)" }}
+                >
+                  <Save size={11} />
+                  <span>{saving ? "保存中" : "保存"}</span>
+                </button>
               )}
             </div>
           </div>
@@ -1660,7 +2012,10 @@ export const FileWorkbenchPanel: React.FC<{
                 onChange={(e) => setSaveAsPath(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") void commitSaveAs();
-                  if (e.key === "Escape") setSaveAsOpen(false);
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    setSaveAsOpen(false);
+                  }
                 }}
                 className="mono flex-1 rounded border px-2 py-0.5 text-xs"
                 style={{ background: "var(--bg-input)", borderColor: "var(--accent)" }}
@@ -1805,6 +2160,57 @@ export const FileWorkbenchPanel: React.FC<{
             </div>
           )}
 
+          {/* Read-only notices for oversized truncated files and lossy non-UTF-8 decoding */}
+          {activeTab.truncatedInfo && (
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 border-b px-2.5 py-1.5 text-[11px]"
+              style={{
+                borderColor: "var(--border-subtle)",
+                background: "var(--bg-surface)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <Info size={13} style={{ color: "var(--accent)" }} />
+                <span>
+                  文件超过 6 MiB
+                  {activeTab.truncatedInfo.totalBytes !== null
+                    ? `（总大小 ${formatByteSize(activeTab.truncatedInfo.totalBytes)}）`
+                    : ""}
+                  ，已以只读模式预览前 {formatByteSize(activeTab.truncatedInfo.previewBytes)}
+                </span>
+              </span>
+              <a
+                href={rawWorkspaceFileUrl(workspace, activeTab.path)}
+                download={activeTab.path.split("/").pop() || "file"}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex shrink-0 items-center gap-1 rounded border px-2 py-0.5 font-medium hover:bg-[var(--bg-hover)]"
+                style={{
+                  borderColor: "var(--border-default)",
+                  background: "var(--bg-canvas)",
+                  color: "var(--accent)",
+                }}
+              >
+                <Download size={11} />
+                <span>打开原始文件 / 下载</span>
+              </a>
+            </div>
+          )}
+          {activeTab.isLossyUtf8 && (
+            <div
+              className="flex items-center gap-1.5 border-b px-2.5 py-1.5 text-[11px]"
+              style={{
+                borderColor: "var(--border-subtle)",
+                background: "var(--bg-surface)",
+                color: "var(--text-muted)",
+              }}
+            >
+              <Info size={13} />
+              <span>检测到非 UTF-8 字节，已以只读兼容模式预览（避免保存破坏原编码）</span>
+            </div>
+          )}
+
           {/* Main File Body */}
           <div
             className={`min-h-0 flex-1 p-2.5 ${
@@ -1819,39 +2225,60 @@ export const FileWorkbenchPanel: React.FC<{
               </div>
             ) : isRasterImagePath(activeTab.path) || (isSvgPath(activeTab.path) && activeTab.mode === "preview") ? (
               <div className="space-y-2">
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => patchActiveTab({ imgZoom: Math.max(25, activeTab.imgZoom - 25) })}
-                    className="rounded border p-1 hover:bg-[var(--bg-hover)]"
-                    style={{ borderColor: "var(--border-default)" }}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => patchActiveTab({ imgZoom: Math.max(25, activeTab.imgZoom - 25) })}
+                      className="rounded border p-1 hover:bg-[var(--bg-hover)]"
+                      style={{ borderColor: "var(--border-default)" }}
+                    >
+                      <ZoomOut size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => patchActiveTab({ imgZoom: 100 })}
+                      className="tabular rounded border px-2 py-0.5 hover:bg-[var(--bg-hover)]"
+                      style={{ borderColor: "var(--border-subtle)" }}
+                      title="重置为 100%"
+                    >
+                      {activeTab.imgZoom}%
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => patchActiveTab({ imgZoom: Math.min(300, activeTab.imgZoom + 25) })}
+                      className="rounded border p-1 hover:bg-[var(--bg-hover)]"
+                      style={{ borderColor: "var(--border-default)" }}
+                    >
+                      <ZoomIn size={12} />
+                    </button>
+                  </div>
+                  <a
+                    href={rawWorkspaceFileUrl(workspace, activeTab.path)}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-[11px] underline"
+                    style={{ color: "var(--accent)" }}
                   >
-                    <ZoomOut size={12} />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => patchActiveTab({ imgZoom: 100 })}
-                    className="tabular rounded border px-2 py-0.5 hover:bg-[var(--bg-hover)]"
-                    style={{ borderColor: "var(--border-subtle)" }}
-                    title="重置为 100%"
-                  >
-                    {activeTab.imgZoom}%
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => patchActiveTab({ imgZoom: Math.min(300, activeTab.imgZoom + 25) })}
-                    className="rounded border p-1 hover:bg-[var(--bg-hover)]"
-                    style={{ borderColor: "var(--border-default)" }}
-                  >
-                    <ZoomIn size={12} />
-                  </button>
+                    打开原始图片
+                  </a>
                 </div>
                 <div className="overflow-auto rounded border p-3" style={{ borderColor: "var(--border-subtle)" }}>
-                  <img
-                    src={rawWorkspaceFileUrl(workspace, activeTab.path)}
-                    alt={activeTab.path}
-                    style={{ width: `${activeTab.imgZoom}%`, maxWidth: "none" }}
-                  />
+                  {mediaErrorKey === `${activeTab.path}:${activeTab.mediaReloadNonce ?? 0}` ? (
+                    <div className="p-6 text-center text-xs" style={{ color: "var(--text-muted)" }}>
+                      无法加载图片，请点击右上角「打开原始图片」查看或检查文件路径。
+                    </div>
+                  ) : (
+                    <img
+                      key={`${activeTab.path}:${activeTab.mediaReloadNonce ?? 0}`}
+                      src={rawWorkspaceFileUrl(workspace, activeTab.path)}
+                      alt={activeTab.path}
+                      style={{ width: `${activeTab.imgZoom}%`, maxWidth: "none" }}
+                      onError={() =>
+                        setMediaErrorKey(`${activeTab.path}:${activeTab.mediaReloadNonce ?? 0}`)
+                      }
+                    />
+                  )}
                 </div>
               </div>
             ) : isPdfPath(activeTab.path) ? (
@@ -1888,18 +2315,13 @@ export const FileWorkbenchPanel: React.FC<{
                     在新标签页打开 PDF
                   </a>
                 </div>
-                {mediaBlobUrl ? (
-                  <iframe
-                    title={activeTab.path}
-                    src={mediaBlobUrl}
-                    className="hidden min-h-0 w-full flex-1 rounded border md:block"
-                    style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
-                  />
-                ) : (
-                  <div className="hidden p-6 text-center md:block" style={{ color: "var(--text-muted)" }}>
-                    无法解析 PDF 预览数据，请使用上方链接打开原始文件。
-                  </div>
-                )}
+                <iframe
+                  key={`${activeTab.path}:${activeTab.mediaReloadNonce ?? 0}`}
+                  title={activeTab.path}
+                  src={rawWorkspaceFileUrl(workspace, activeTab.path)}
+                  className="hidden min-h-0 w-full flex-1 rounded border md:block"
+                  style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
+                />
               </div>
             ) : isAudioPath(activeTab.path) ? (
               <div className="flex h-full flex-col items-center justify-center p-6">
@@ -1908,18 +2330,27 @@ export const FileWorkbenchPanel: React.FC<{
                   style={{ borderColor: "var(--border-subtle)", background: "var(--bg-surface)" }}
                 >
                   <Volume2 size={28} style={{ color: "var(--accent)" }} />
-                  <div className="mono text-center text-xs font-medium" style={{ color: "var(--text-primary)" }}>
+                  <div className="mono break-all text-center text-xs font-medium" style={{ color: "var(--text-primary)" }}>
                     {activeTab.path}
                   </div>
-                  {mediaBlobUrl ? (
-                    <audio controls src={mediaBlobUrl} className="w-full" />
-                  ) : (
+                  {mediaErrorKey === `${activeTab.path}:${activeTab.mediaReloadNonce ?? 0}` ? (
                     <div className="text-xs" style={{ color: "var(--text-muted)" }}>
-                      无法加载音频数据
+                      浏览器无法直接解码此音频，请下载原始文件播放
                     </div>
+                  ) : (
+                    <audio
+                      key={`${activeTab.path}:${activeTab.mediaReloadNonce ?? 0}`}
+                      controls
+                      src={rawWorkspaceFileUrl(workspace, activeTab.path)}
+                      className="w-full"
+                      onError={() =>
+                        setMediaErrorKey(`${activeTab.path}:${activeTab.mediaReloadNonce ?? 0}`)
+                      }
+                    />
                   )}
                   <a
                     href={rawWorkspaceFileUrl(workspace, activeTab.path)}
+                    download={activeTab.path.split("/").pop() || "audio"}
                     target="_blank"
                     rel="noreferrer"
                     className="text-[11px] underline"
@@ -1929,18 +2360,58 @@ export const FileWorkbenchPanel: React.FC<{
                   </a>
                 </div>
               </div>
+            ) : isVideoPath(activeTab.path) ? (
+              <div className="flex h-full flex-col gap-2">
+                <div
+                  className="flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  <span className="mono truncate">{activeTab.path}</span>
+                  <a
+                    href={rawWorkspaceFileUrl(workspace, activeTab.path)}
+                    download={activeTab.path.split("/").pop() || "video"}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="underline"
+                    style={{ color: "var(--accent)" }}
+                  >
+                    下载原始视频文件
+                  </a>
+                </div>
+                <div
+                  className="flex min-h-0 flex-1 items-center justify-center rounded-lg border p-2"
+                  style={{ borderColor: "var(--border-subtle)", background: "var(--bg-surface)" }}
+                >
+                  {mediaErrorKey === `${activeTab.path}:${activeTab.mediaReloadNonce ?? 0}` ? (
+                    <div className="p-6 text-center text-xs" style={{ color: "var(--text-muted)" }}>
+                      浏览器无法直接播放此视频格式，请点击右上角链接下载观看。
+                    </div>
+                  ) : (
+                    <video
+                      key={`${activeTab.path}:${activeTab.mediaReloadNonce ?? 0}`}
+                      controls
+                      src={rawWorkspaceFileUrl(workspace, activeTab.path)}
+                      className="max-h-full max-w-full rounded bg-black"
+                      onError={() =>
+                        setMediaErrorKey(`${activeTab.path}:${activeTab.mediaReloadNonce ?? 0}`)
+                      }
+                    />
+                  )}
+                </div>
+              </div>
             ) : activeTab.isBinary ? (
               <div className="p-6 text-center" style={{ color: "var(--text-muted)" }}>
                 二进制文件暂不支持文本编辑，可直接下载查看。
                 <div className="mt-2">
                   <a
                     href={rawWorkspaceFileUrl(workspace, activeTab.path)}
+                    download={activeTab.path.split("/").pop() || "file"}
                     target="_blank"
                     rel="noreferrer"
                     className="underline"
                     style={{ color: "var(--accent)" }}
                   >
-                    打开原始文件
+                    打开原始文件 / 下载
                   </a>
                 </div>
               </div>
@@ -1949,34 +2420,34 @@ export const FileWorkbenchPanel: React.FC<{
                 <div
                   className="flex flex-wrap items-center justify-between gap-2 rounded border px-2.5 py-1.5 text-[11px]"
                   style={{
-                    borderColor: activeTab.htmlAllowScripts ? "var(--warn)" : "var(--border-subtle)",
-                    background: activeTab.htmlAllowScripts ? "var(--warn-soft)" : "var(--bg-surface)",
-                    color: activeTab.htmlAllowScripts ? "var(--warn)" : "var(--text-muted)",
+                    borderColor: "var(--border-subtle)",
+                    background: "var(--bg-surface)",
+                    color: "var(--text-muted)",
                   }}
                 >
                   <span className="inline-flex items-center gap-1.5">
-                    {activeTab.htmlAllowScripts ? <ShieldAlert size={13} /> : <ShieldCheck size={13} />}
-                    {activeTab.htmlAllowScripts
-                      ? '沙箱脚本已启用（sandbox="allow-scripts" · 隔离 Cookie 与 RPC）'
-                      : "安全沙箱预览（脚本禁用 · 独立不透明源）"}
+                    <ShieldCheck size={13} />
+                    {htmlAllowScripts
+                      ? "安全沙箱预览（脚本已启用 · 独立源隔离）"
+                      : "纯静态预览（脚本已禁用 · 独立不透明源）"}
                   </span>
                   <button
                     type="button"
-                    onClick={() => patchActiveTab({ htmlAllowScripts: !activeTab.htmlAllowScripts })}
+                    onClick={toggleHtmlAllowScripts}
                     className="rounded border px-2 py-0.5 text-[11px] font-medium hover:bg-[var(--bg-hover)]"
                     style={{
-                      borderColor: activeTab.htmlAllowScripts ? "var(--warn)" : "var(--border-default)",
+                      borderColor: "var(--border-default)",
                       background: "var(--bg-canvas)",
-                      color: activeTab.htmlAllowScripts ? "var(--warn)" : "var(--text-secondary)",
+                      color: "var(--text-secondary)",
                     }}
                   >
-                    {activeTab.htmlAllowScripts ? "重新禁用脚本" : "允许脚本（高风险）"}
+                    {htmlAllowScripts ? "切换为纯静态预览" : "允许脚本"}
                   </button>
                 </div>
                 <iframe
-                  key={`${activeTab.path}:${activeTab.htmlAllowScripts ? "js" : "safe"}`}
+                  key={`${activeTab.path}:${htmlAllowScripts ? "js" : "safe"}`}
                   title={activeTab.path}
-                  sandbox={activeTab.htmlAllowScripts ? "allow-scripts" : ""}
+                  sandbox={htmlAllowScripts ? "allow-scripts allow-downloads allow-popups" : ""}
                   srcDoc={activeTab.content}
                   className="min-h-0 w-full flex-1 rounded border bg-white"
                   style={{ borderColor: "var(--border-subtle)" }}
@@ -1990,7 +2461,7 @@ export const FileWorkbenchPanel: React.FC<{
                 onOpenWorkspaceLink={(rel, line) =>
                   openOrActivateFile(rel, line ? "source" : "preview", line)
                 }
-                onToggleCheckbox={toggleMdCheckbox}
+                onToggleCheckbox={isTabReadOnly(activeTab) ? undefined : toggleMdCheckbox}
               />
             ) : activeTab.mode === "split" && isMarkdownPath(activeTab.path) ? (
               <div className="grid h-full min-h-0 grid-cols-1 gap-2 lg:grid-cols-2">
@@ -1999,9 +2470,12 @@ export const FileWorkbenchPanel: React.FC<{
                   <CodeMirror
                     ref={cmRef}
                     value={activeTab.content}
+                    readOnly={isTabReadOnly(activeTab)}
                     theme={cmTheme}
                     extensions={cmExtensions}
-                    onChange={(val) => patchActiveTab({ content: val })}
+                    onChange={(val) => {
+                      if (!isTabReadOnly(activeTab)) patchActiveTab({ content: val });
+                    }}
                     height="100%"
                     basicSetup={{
                       lineNumbers: true,
@@ -2019,7 +2493,7 @@ export const FileWorkbenchPanel: React.FC<{
                     onOpenWorkspaceLink={(rel, line) =>
                       openOrActivateFile(rel, line ? "source" : "preview", line)
                     }
-                    onToggleCheckbox={toggleMdCheckbox}
+                    onToggleCheckbox={isTabReadOnly(activeTab) ? undefined : toggleMdCheckbox}
                   />
                 </div>
               </div>
@@ -2035,7 +2509,10 @@ export const FileWorkbenchPanel: React.FC<{
                   key={activeTab.path}
                   content={activeTab.content}
                   isTsv={activeTab.path.toLowerCase().endsWith(".tsv")}
-                  onChangeContent={(val) => patchActiveTab({ content: val })}
+                  readOnly={isTabReadOnly(activeTab)}
+                  onChangeContent={(val) => {
+                    if (!isTabReadOnly(activeTab)) patchActiveTab({ content: val });
+                  }}
                 />
               </Suspense>
             ) : activeTab.mode === "tree" && isJsonPath(activeTab.path) ? (
@@ -2056,19 +2533,21 @@ export const FileWorkbenchPanel: React.FC<{
                         {filteredLogInfo.count}/{filteredLogInfo.total}
                       </span>
                     )}
-                    <button
-                      type="button"
-                      onClick={() => patchActiveTab({ logFollow: !activeTab.logFollow })}
-                      className="inline-flex shrink-0 items-center gap-1 rounded border px-2 py-1 text-[11px]"
-                      style={{
-                        borderColor: activeTab.logFollow ? "var(--ok)" : "var(--border-default)",
-                        background: activeTab.logFollow ? "var(--ok-soft)" : "transparent",
-                        color: activeTab.logFollow ? "var(--ok)" : "var(--text-secondary)",
-                      }}
-                    >
-                      <Radio size={11} />
-                      <span>{activeTab.logFollow ? "追踪中" : "追踪"}</span>
-                    </button>
+                    {!activeTab.truncatedInfo && (
+                      <button
+                        type="button"
+                        onClick={() => patchActiveTab({ logFollow: !activeTab.logFollow })}
+                        className="inline-flex shrink-0 items-center gap-1 rounded border px-2 py-1 text-[11px]"
+                        style={{
+                          borderColor: activeTab.logFollow ? "var(--ok)" : "var(--border-default)",
+                          background: activeTab.logFollow ? "var(--ok-soft)" : "transparent",
+                          color: activeTab.logFollow ? "var(--ok)" : "var(--text-secondary)",
+                        }}
+                      >
+                        <Radio size={11} />
+                        <span>{activeTab.logFollow ? "追踪中" : "追踪"}</span>
+                      </button>
+                    )}
                   </div>
                 )}
                 <div className="relative min-h-0 flex-1 overflow-hidden rounded border" style={{ borderColor: "var(--border-subtle)" }}>
@@ -2076,11 +2555,11 @@ export const FileWorkbenchPanel: React.FC<{
                   <CodeMirror
                     ref={cmRef}
                     value={filteredLogInfo ? filteredLogInfo.text : activeTab.content}
-                    readOnly={Boolean(filteredLogInfo)}
+                    readOnly={Boolean(filteredLogInfo) || isTabReadOnly(activeTab)}
                     theme={cmTheme}
                     extensions={cmExtensions}
                     onChange={(val) => {
-                      if (!filteredLogInfo) patchActiveTab({ content: val });
+                      if (!filteredLogInfo && !isTabReadOnly(activeTab)) patchActiveTab({ content: val });
                     }}
                     height="100%"
                     basicSetup={{

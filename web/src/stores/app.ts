@@ -732,6 +732,7 @@ interface AppStore {
   rightDrawerTab: RightDrawerTab;
   terminalDockOpen: boolean;
   terminalDockHeight: number;
+  stageNavExpanded: boolean;
   viewMode: ViewMode;
   activeModal: ActiveModal;
   newAcpWorkspace: string | null;
@@ -793,6 +794,7 @@ interface AppStore {
   toggleTerminalDock: () => void;
   setTerminalDockOpen: (open: boolean) => void;
   setTerminalDockHeight: (height: number) => void;
+  setStageNavExpanded: (expanded: boolean) => void;
   setViewMode: (mode: ViewMode) => void;
   toggleStudioFullscreen: (target: "files" | "git" | "terminal") => void;
   setActiveModal: (modal: ActiveModal) => void;
@@ -1017,6 +1019,7 @@ export const useAppStore = create<AppStore>((set, get) => {
   rightDrawerTab: "overview",
   terminalDockOpen: loadBoolPref("praxis-terminal-dock-open", false),
   terminalDockHeight: loadNumberPref("praxis-terminal-dock-height", 260, 140, 520),
+  stageNavExpanded: loadBoolPref("praxis-stage-nav-expanded", false),
   viewMode: "chat",
   activeModal: null,
   newAcpWorkspace: null,
@@ -1271,6 +1274,14 @@ export const useAppStore = create<AppStore>((set, get) => {
       // ignore
     }
     set({ terminalDockHeight: clamped });
+  },
+  setStageNavExpanded: (stageNavExpanded) => {
+    try {
+      localStorage.setItem("praxis-stage-nav-expanded", stageNavExpanded ? "1" : "0");
+    } catch {
+      // ignore
+    }
+    set({ stageNavExpanded });
   },
   setViewMode: (viewMode) => set({ viewMode, activeTerminalTabId: null }),
   toggleStudioFullscreen: (target) =>

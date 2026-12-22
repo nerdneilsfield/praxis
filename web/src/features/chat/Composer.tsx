@@ -57,81 +57,10 @@ const EFFORT_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "max", label: "最大" },
 ];
 
-const TEXT_FILE_EXTS = new Set([
-  "ts",
-  "tsx",
-  "js",
-  "jsx",
-  "mjs",
-  "cjs",
-  "rs",
-  "py",
-  "md",
-  "markdown",
-  "json",
-  "jsonc",
-  "toml",
-  "yaml",
-  "yml",
-  "css",
-  "scss",
-  "html",
-  "htm",
-  "xml",
-  "svg",
-  "sh",
-  "bash",
-  "zsh",
-  "txt",
-  "csv",
-  "tsv",
-  "sql",
-  "go",
-  "java",
-  "kt",
-  "c",
-  "cc",
-  "cpp",
-  "h",
-  "hpp",
-  "rb",
-  "php",
-  "swift",
-  "zig",
-  "lua",
-  "r",
-  "env",
-  "ini",
-  "cfg",
-  "conf",
-  "log",
-  "lock",
-]);
-
 function shortModelName(model: string): string {
   if (!model) return "选择模型";
   const slashIdx = model.lastIndexOf("/");
   return slashIdx >= 0 ? model.slice(slashIdx + 1) : model;
-}
-
-function isLikelyTextFile(file: File): boolean {
-  if (file.type.startsWith("text/")) return true;
-  if (
-    file.type === "application/json" ||
-    file.type === "application/xml" ||
-    file.type === "application/javascript" ||
-    file.type === "application/x-sh" ||
-    file.type === "application/toml"
-  ) {
-    return true;
-  }
-  const dot = file.name.lastIndexOf(".");
-  if (dot >= 0) {
-    const ext = file.name.slice(dot + 1).toLowerCase();
-    if (TEXT_FILE_EXTS.has(ext)) return true;
-  }
-  const lower = file.name.toLowerCase();
-  return lower === "makefile" || lower === "dockerfile" || lower === "readme";
 }
 
 function isCursorOnFirstLine(el: HTMLTextAreaElement): boolean {
@@ -183,7 +112,6 @@ export const Composer: React.FC<ComposerProps> = ({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const expandedTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const cancelArmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const modelSearchRef = useRef<HTMLInputElement | null>(null);
   const effortMenuRef = useRef<HTMLDivElement | null>(null);
@@ -200,7 +128,6 @@ export const Composer: React.FC<ComposerProps> = ({
   const [skillDismissed, setSkillDismissed] = useState(false);
   const [editingQueueSeq, setEditingQueueSeq] = useState<number | null>(null);
   const [historyIdx, setHistoryIdx] = useState<number | null>(null);
-  const [cancelArmed, setCancelArmed] = useState(false);
   const [dragSeq, setDragSeq] = useState<number | null>(null);
   const [dropTarget, setDropTarget] = useState<{ seq: number; pos: "before" | "after" } | null>(null);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
@@ -285,14 +212,6 @@ export const Composer: React.FC<ComposerProps> = ({
     return list.slice(0, 80);
   }, [modelsData, modelSearch, currentModel]);
 
-  const clearCancelArm = useCallback(() => {
-    if (cancelArmTimerRef.current) {
-      clearTimeout(cancelArmTimerRef.current);
-      cancelArmTimerRef.current = null;
-    }
-    setCancelArmed(false);
-  }, []);
-
   // Reset per-session transient composer state when switching sessions.
   useEffect(() => {
     setEditingQueueSeq(null);
@@ -314,8 +233,7 @@ export const Composer: React.FC<ComposerProps> = ({
     setModeMenuOpen(false);
     setOpenExtraOptId(null);
     setExpandedEditorOpen(false);
-    clearCancelArm();
-  }, [sessionId, clearCancelArm]);
+  }, [sessionId]);
 
   // Focus fullscreen editor textarea when opened and close on Escape.
   useEffect(() => {
@@ -381,12 +299,6 @@ export const Composer: React.FC<ComposerProps> = ({
       window.removeEventListener("keydown", onKeyDown, true);
     };
   }, [modelMenuOpen, effortMenuOpen, modeMenuOpen, openExtraOptId, isCoarse]);
-
-  useEffect(() => {
-    if (!live.busy) clearCancelArm();
-  }, [live.busy, clearCancelArm]);
-
-  useEffect(() => () => clearCancelArm(), [clearCancelArm]);
 
   // Auto-resize textarea height (1..10 lines)
   useEffect(() => {
@@ -525,31 +437,26 @@ export const Composer: React.FC<ComposerProps> = ({
     if (all.length === 0) return;
 
     const imageFiles: File[] = [];
-    const textFiles: File[] = [];
-    const unsupportedFiles: File[] = [];
+    const refFiles: File[] = [];
 
     for (const f of all) {
       if (f.type.startsWith("image/")) imageFiles.push(f);
-      else if (isLikelyTextFile(f)) textFiles.push(f);
-      else unsupportedFiles.push(f);
+      else refFiles.push(f);
     }
 
     if (imageFiles.length > 0) {
       await handleFiles(imageFiles);
     }
 
-    if (textFiles.length > 0) {
-      const refs = textFiles.map((f) => `@${f.name}`).join(" ");
+    if (refFiles.length > 0) {
+      const refs = refFiles
+        .map((f) => `@${(f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name}`)
+        .join(" ");
       const cur = useAppStore.getState().drafts[sessionId]?.text ?? "";
       const sep = cur && !/\s$/.test(cur) ? " " : "";
       setDraftText(sessionId, `${cur}${sep}${refs} `);
       textareaRef.current?.focus();
       pushToast("ok", `已插入文件引用 ${refs}`);
-    }
-
-    if (unsupportedFiles.length > 0) {
-      const names = unsupportedFiles.map((f) => f.name).join("、");
-      pushToast("warn", `暂不支持直接附带二进制文件 (${names})，请拖入图片或文本文件`);
     }
   };
 
@@ -731,33 +638,17 @@ export const Composer: React.FC<ComposerProps> = ({
   };
 
   const cancelTurn = useCallback(async () => {
-    clearCancelArm();
     try {
       await rpc.call("turn/cancel", { session_id: sessionId, turn_id: live.turnId });
       pushToast("info", "已请求取消回合");
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : String(err));
     }
-  }, [clearCancelArm, sessionId, live.turnId, pushToast]);
+  }, [sessionId, live.turnId, pushToast]);
 
-  const handleEscapeToCancel = useCallback(() => {
-    if (!live.busy) return false;
-    if (cancelArmed) {
-      void cancelTurn();
-      return true;
-    }
-    setCancelArmed(true);
-    if (cancelArmTimerRef.current) clearTimeout(cancelArmTimerRef.current);
-    cancelArmTimerRef.current = setTimeout(() => {
-      cancelArmTimerRef.current = null;
-      setCancelArmed(false);
-    }, 1500);
-    return true;
-  }, [live.busy, cancelArmed, cancelTurn]);
-
-  // Allow double-Esc to cancel running turn even when textarea isn't focused (when no modal/popup/input active)
+  // Allow single Esc to exit queue edit or cancel running turn when textarea isn't focused (and no modal/popup/input active)
   useEffect(() => {
-    if (!live.busy) return;
+    if (!live.busy && editingQueueSeq === null) return;
     const onWindowKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
       if (e.target === textareaRef.current) return;
@@ -775,12 +666,29 @@ export const Composer: React.FC<ComposerProps> = ({
       ) {
         return;
       }
-      e.preventDefault();
-      handleEscapeToCancel();
+      if (editingQueueSeq !== null) {
+        e.preventDefault();
+        setEditingQueueSeq(null);
+        clearDraft(sessionId);
+        return;
+      }
+      if (live.busy) {
+        e.preventDefault();
+        void cancelTurn();
+      }
     };
     window.addEventListener("keydown", onWindowKey);
     return () => window.removeEventListener("keydown", onWindowKey);
-  }, [live.busy, slashMatches.length, atFiles.length, skillMatches.length, handleEscapeToCancel]);
+  }, [
+    live.busy,
+    editingQueueSeq,
+    slashMatches.length,
+    atFiles.length,
+    skillMatches.length,
+    sessionId,
+    clearDraft,
+    cancelTurn,
+  ]);
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing) return;
@@ -801,9 +709,15 @@ export const Composer: React.FC<ComposerProps> = ({
         setSkillDismissed(true);
         return;
       }
+      if (editingQueueSeq !== null) {
+        e.preventDefault();
+        setEditingQueueSeq(null);
+        clearDraft(sessionId);
+        return;
+      }
       if (live.busy) {
         e.preventDefault();
-        handleEscapeToCancel();
+        void cancelTurn();
         return;
       }
     }
@@ -1387,7 +1301,7 @@ export const Composer: React.FC<ComposerProps> = ({
             >
               <Upload size={18} style={{ color: "var(--accent)" }} />
               <span className="text-xs font-medium" style={{ color: "var(--text-primary)" }}>
-                释放以添加图片附件，或插入文本文件 @引用
+                释放以添加图片附件，或插入文件 @引用
               </span>
             </div>
           )}
@@ -1467,7 +1381,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 live.busy
                   ? isCoarse
                     ? "运行中 — 输入排队、引导或改道..."
-                    : "回合运行中 — Enter 排队，或点击下方「引导」「改道」「旁白」· 双击 Esc 取消..."
+                    : "回合运行中 — Enter 排队，或点击下方「引导」「改道」「旁白」· Esc 取消..."
                   : isCoarse
                     ? "输入消息、/命令、@文件、$技能..."
                     : "输入消息、/命令、@文件、$技能，或 !sh / !py 直接执行..."
@@ -2283,12 +2197,12 @@ export const Composer: React.FC<ComposerProps> = ({
                     style={{
                       borderColor: "var(--danger)",
                       color: "var(--danger)",
-                      background: cancelArmed ? "var(--danger-soft)" : "transparent",
+                      background: "transparent",
                     }}
-                    title="取消当前运行中的回合（或连按两次 Esc）"
+                    title="取消当前运行中的回合 (Esc)"
                   >
                     <Square size={11} />
-                    <span>{cancelArmed ? "再按 Esc 取消" : "取消"}</span>
+                    <span>取消</span>
                   </button>
                   {!isAcp && (
                     <button

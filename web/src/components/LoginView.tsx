@@ -2,6 +2,31 @@ import React, { useEffect, useRef, useState } from "react";
 import { KeyRound, Loader2, Terminal } from "lucide-react";
 import { loginWithToken, pairWithCode } from "../rpc/auth";
 
+function formatAuthError(err: unknown, mode: "pair" | "token"): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const lower = raw.toLowerCase();
+  if (mode === "pair") {
+    if (lower.includes("too many")) {
+      return "尝试次数过多，请稍后再试，或直接在下方输入访问口令 (Token) 登录。";
+    }
+    if (
+      lower.includes("invalid or expired") ||
+      lower.includes("401") ||
+      lower.includes("pairing failed")
+    ) {
+      return "配对链接无效或已过期（配对码 30 分钟内有效，可多次使用）。请从终端或已登录端重新获取，或在下方直接输入访问口令 (Token) 登录。";
+    }
+    return `配对失败：${raw}（可从终端或已登录端重新获取配对链接，或直接输入访问口令登录）`;
+  }
+  if (lower.includes("too many")) {
+    return "尝试次数过多，请稍后再试。";
+  }
+  if (lower.includes("invalid") || lower.includes("401") || lower.includes("unauthorized")) {
+    return "访问口令 (Token) 不正确，请核对启动终端中显示的口令后重试。";
+  }
+  return raw;
+}
+
 export const LoginView: React.FC<{
   version?: string;
   remote?: string | null;
@@ -11,18 +36,25 @@ export const LoginView: React.FC<{
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const pairAttemptedRef = useRef(false);
 
-  useEffect(() => {
+  const focusTokenInput = () => {
     if (window.matchMedia("(pointer: fine)").matches && window.innerWidth >= 768) {
       inputRef.current?.focus();
     }
+  };
+
+  useEffect(() => {
+    focusTokenInput();
   }, []);
 
   useEffect(() => {
+    if (pairAttemptedRef.current) return;
     const params = new URLSearchParams(window.location.search);
     const code = params.get("pair");
     if (!code) return;
-    // Strip one-time code from browser address bar immediately.
+    pairAttemptedRef.current = true;
+    // Strip one-time code from browser address bar immediately so refreshes/re-renders never retry it.
     params.delete("pair");
     const nextUrl =
       window.location.pathname +
@@ -35,7 +67,8 @@ export const LoginView: React.FC<{
     void pairWithCode(code)
       .then(() => onAuthenticated())
       .catch((err) => {
-        setError(err instanceof Error ? err.message : String(err));
+        setError(formatAuthError(err, "pair"));
+        focusTokenInput();
       })
       .finally(() => setBusy(false));
   }, [onAuthenticated]);
@@ -49,7 +82,7 @@ export const LoginView: React.FC<{
       await loginWithToken(token.trim());
       onAuthenticated();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatAuthError(err, "token"));
     } finally {
       setBusy(false);
     }
@@ -88,10 +121,10 @@ export const LoginView: React.FC<{
         </div>
 
         <p className="mb-2 text-sm" style={{ color: "var(--text-secondary)" }}>
-          输入启动终端中显示的访问口令，或直接点击终端打印的一次性配对链接登录。
+          输入启动终端中显示的访问口令，或使用终端 / 已登录端生成的一次性配对链接登录。
         </p>
         <p className="mb-4 text-xs" style={{ color: "var(--text-muted)" }}>
-          若在 iOS 主屏幕 PWA 打开，可直接输入终端打印的访问 token 登录。
+          配对码 30 分钟内有效且仅可使用一次；若在 iOS 主屏幕 PWA 打开或配对已过期，可直接在下方输入 Token 登录。
         </p>
 
         <form onSubmit={(e) => void submit(e)} className="space-y-3">

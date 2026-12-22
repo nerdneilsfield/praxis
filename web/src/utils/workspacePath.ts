@@ -37,13 +37,12 @@ function normalizeAbsolutePath(absPath: string): string {
 }
 
 /**
- * Normalize a file path (relative, workspace-prefixed absolute, or `file://` URL)
+ * Normalize a file path (relative, `~/...`, workspace-prefixed absolute, or `file://` URL)
  * against `workspace` and optional `baseDir` (for relative links inside a file).
  *
  * - Relative paths resolve against `baseDir` without adding a leading `/`.
  * - Absolute paths inside `workspace` are converted to workspace-relative paths.
- * - Absolute paths outside `workspace` keep their leading `/` so they are never
- *   silently mangled into `mnt/...`.
+ * - External `/` and `~/` paths keep their prefix so callers can pass them as read-only paths.
  */
 export function normalizeWorkspacePath(
   raw: string,
@@ -61,6 +60,21 @@ export function normalizeWorkspacePath(
     s = safeDecodeUri(s);
   }
   s = normalizeSlashes(s);
+
+  if (s === "~" || s.startsWith("~/")) {
+    const parts = s.slice(1).split("/");
+    const out: string[] = [];
+    for (const p of parts) {
+      if (!p || p === ".") continue;
+      if (p === "..") {
+        if (out.length > 0 && out[out.length - 1] !== "..") out.pop();
+        else out.push("..");
+      } else {
+        out.push(p);
+      }
+    }
+    return out.length > 0 ? `~/${out.join("/")}` : "~";
+  }
 
   if (s.startsWith("/")) {
     const abs = normalizeAbsolutePath(s);
@@ -84,6 +98,11 @@ export function normalizeWorkspacePath(
     }
   }
   return out.join("/");
+}
+
+export function isExternalWorkspacePath(path: string): boolean {
+  const p = path.trim();
+  return p.startsWith("/") || p === "~" || p.startsWith("~/") || p === ".." || p.startsWith("../");
 }
 
 /**
