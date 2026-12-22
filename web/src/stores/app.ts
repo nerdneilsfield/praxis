@@ -23,6 +23,12 @@ export type RightDrawerTab = "overview" | "decisions" | "files" | "diff" | "jobs
 export type ActiveModal = null | "palette" | "search" | "status" | "help" | "new-acp" | "outline";
 export type SidebarSessionFilter = "all" | "active" | "pinned" | "archived";
 
+export interface StandaloneTerminalTab {
+  id: string;
+  title: string;
+  workspace: string;
+}
+
 export interface JapanesePaletteMeta {
   id: JapanesePaletteId;
   mode: ThemeMode;
@@ -495,6 +501,37 @@ function saveTabs(tabs: string[]): void {
   }
 }
 
+function loadSavedTerminalTabs(): StandaloneTerminalTab[] {
+  try {
+    const raw = localStorage.getItem("praxis-open-terminal-tabs");
+    if (raw) {
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr)) {
+        return arr.filter(
+          (x): x is StandaloneTerminalTab =>
+            Boolean(x) &&
+            typeof x === "object" &&
+            typeof x.id === "string" &&
+            x.id.length > 0 &&
+            typeof x.title === "string" &&
+            typeof x.workspace === "string",
+        );
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+function saveTerminalTabs(tabs: StandaloneTerminalTab[]): void {
+  try {
+    localStorage.setItem("praxis-open-terminal-tabs", JSON.stringify(tabs.slice(0, 24)));
+  } catch {
+    // ignore
+  }
+}
+
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
@@ -627,6 +664,8 @@ interface AppStore {
   sidebarFilter: SidebarSessionFilter;
   openTabs: string[];
   activeSessionId: string | null;
+  openTerminalTabs: StandaloneTerminalTab[];
+  activeTerminalTabId: string | null;
   lastGlobalCursor: number;
   pinnedSessions: string[];
   sessionTags: Record<string, string[]>;
@@ -685,6 +724,12 @@ interface AppStore {
 
   selectSession: (sessionId: string) => void;
   closeTab: (sessionId: string) => void;
+  openTerminalTab: (tab: StandaloneTerminalTab) => void;
+  selectTerminalTab: (terminalId: string) => void;
+  updateTerminalTabTitle: (terminalId: string, title: string) => void;
+  closeTerminalTab: (terminalId: string) => void;
+  replaceTerminalTab: (oldId: string, nextTab: StandaloneTerminalTab) => boolean;
+  pruneTerminalTabs: (liveIds: Set<string>, eligibleIds?: Set<string>) => void;
   setLastGlobalCursor: (cursor: number) => void;
 
   // Session state mutators
@@ -797,6 +842,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
   sidebarFilter: loadInitialSidebarFilter(),
   openTabs: loadSavedTabs(),
   activeSessionId: loadSavedTabs()[0] ?? null,
+  openTerminalTabs: loadSavedTerminalTabs(),
+  activeTerminalTabId: null,
   lastGlobalCursor: 0,
   pinnedSessions: loadStringArray("praxis-pinned-sessions"),
   sessionTags: loadSessionTags(),
@@ -1036,10 +1083,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
     set({ terminalDockHeight: clamped });
   },
-  setViewMode: (viewMode) => set({ viewMode }),
+  setViewMode: (viewMode) => set({ viewMode, activeTerminalTabId: null }),
   toggleStudioFullscreen: (target) =>
     set((s) => ({
       viewMode: s.viewMode === target ? "chat" : target,
+      activeTerminalTabId: null,
     })),
   setActiveModal: (activeModal) =>
     set((s) => ({
@@ -1124,6 +1172,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       return {
         openTabs,
         activeSessionId: sessionId,
+        activeTerminalTabId: null,
         viewMode: "chat",
         sessions,
       };
@@ -1138,6 +1187,84 @@ export const useAppStore = create<AppStore>((set, get) => ({
         activeSessionId = openTabs[openTabs.length - 1] ?? null;
       }
       return { openTabs, activeSessionId };
+    }),
+
+  openTerminalTab: (tab) =>
+    set((s) => {
+      const exists = s.openTerminalTabs.some((t) => t.id === tab.id);
+      const openTerminalTabs = exists
+        ? s.openTerminalTabs.map((t) => (t.id === tab.id ? { ...t, ...tab } : t))
+        : [...s.openTerminalTabs, tab];
+      saveTerminalTabs(openTerminalTabs);
+      return {
+        openTerminalTabs,
+        activeTerminalTabId: tab.id,
+        ...(isMobileViewport() ? { sidebarOpen: false } : {}),
+      };
+    }),
+
+  selectTerminalTab: (terminalId) => set({ activeTerminalTabId: terminalId }),
+
+  updateTerminalTabTitle: (terminalId, title) =>
+    set((s) => {
+      let changed = false;
+      const openTerminalTabs = s.openTerminalTabs.map((t) => {
+        if (t.id === terminalId && t.title !== title) {
+          changed = true;
+          return { ...t, title };
+        }
+        return t;
+      });
+      if (!changed) return s;
+      saveTerminalTabs(openTerminalTabs);
+      return { openTerminalTabs };
+    }),
+
+  closeTerminalTab: (terminalId) =>
+    set((s) => {
+      const openTerminalTabs = s.openTerminalTabs.filter((t) => t.id !== terminalId);
+      saveTerminalTabs(openTerminalTabs);
+      let activeTerminalTabId = s.activeTerminalTabId;
+      if (activeTerminalTabId === terminalId) {
+        activeTerminalTabId = openTerminalTabs[openTerminalTabs.length - 1]?.id ?? null;
+      }
+      return { openTerminalTabs, activeTerminalTabId };
+    }),
+
+  replaceTerminalTab: (oldId, nextTab) => {
+    let replaced = false;
+    set((s) => {
+      if (!s.openTerminalTabs.some((t) => t.id === oldId)) {
+        return s;
+      }
+      replaced = true;
+      const withoutDup = s.openTerminalTabs.filter((t) => t.id !== nextTab.id || t.id === oldId);
+      const openTerminalTabs = withoutDup.map((t) => (t.id === oldId ? nextTab : t));
+      saveTerminalTabs(openTerminalTabs);
+      return {
+        openTerminalTabs,
+        activeTerminalTabId: s.activeTerminalTabId === oldId ? nextTab.id : s.activeTerminalTabId,
+      };
+    });
+    return replaced;
+  },
+
+  pruneTerminalTabs: (liveIds, eligibleIds) =>
+    set((s) => {
+      const openTerminalTabs = s.openTerminalTabs.filter(
+        (t) => liveIds.has(t.id) || (eligibleIds !== undefined && !eligibleIds.has(t.id)),
+      );
+      if (openTerminalTabs.length === s.openTerminalTabs.length) return s;
+      saveTerminalTabs(openTerminalTabs);
+      const activeStillAlive =
+        s.activeTerminalTabId !== null &&
+        openTerminalTabs.some((t) => t.id === s.activeTerminalTabId);
+      return {
+        openTerminalTabs,
+        activeTerminalTabId: activeStillAlive
+          ? s.activeTerminalTabId
+          : (openTerminalTabs[openTerminalTabs.length - 1]?.id ?? null),
+      };
     }),
 
   setLastGlobalCursor: (cursor) =>

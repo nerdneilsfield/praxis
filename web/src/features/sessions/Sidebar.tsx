@@ -16,6 +16,7 @@ import {
   Pin,
   Plus,
   Search,
+  Terminal as TerminalIcon,
   Trash2,
 } from "lucide-react";
 import { rpc } from "../../rpc/client";
@@ -48,6 +49,7 @@ export const Sidebar: React.FC = () => {
   const decisions = useAppStore((s) => s.decisions);
   const liveSessions = useAppStore((s) => s.sessions);
   const selectSession = useAppStore((s) => s.selectSession);
+  const openTerminalTab = useAppStore((s) => s.openTerminalTab);
   const setSelectedWorkspace = useAppStore((s) => s.setSelectedWorkspace);
   const setSidebarFilter = useAppStore((s) => s.setSidebarFilter);
   const togglePinnedSession = useAppStore((s) => s.togglePinnedSession);
@@ -361,6 +363,40 @@ export const Sidebar: React.FC = () => {
       if (window.innerWidth < 768) setSidebarOpen(false);
     } catch (err) {
       pushToast("error", `创建会话失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const createStandaloneTerminal = async (wsOverride?: string) => {
+    const ws = wsOverride || defaultTargetWorkspace;
+    if (!ws) {
+      pushToast(
+        "warn",
+        remoteHost
+          ? "没有可用工作区，可在启动时传入 --workspace <远程路径>，或在远端执行 praxis trust allow"
+          : "没有可用工作区，请先用 praxis trust allow 信任目录",
+      );
+      return;
+    }
+    setCreating(true);
+    try {
+      const info = await rpc.call("terminal/create", {
+        workspace: ws,
+        cols: 120,
+        rows: 32,
+      });
+      const cleanShell = info.shell.replace(/\/+$/, "").split("/").pop() || info.shell || "shell";
+      openTerminalTab({
+        id: info.terminal_id,
+        title: info.title || cleanShell,
+        workspace: info.workspace,
+      });
+      setNewMenuOpen(false);
+      setWorktreeOpen(false);
+      if (window.innerWidth < 768) setSidebarOpen(false);
+    } catch (err) {
+      pushToast("error", `创建终端失败: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setCreating(false);
     }
@@ -930,6 +966,34 @@ export const Sidebar: React.FC = () => {
                           {profilesData?.profiles?.length}
                         </span>
                       )}
+                    </div>
+                  </div>
+                </button>
+
+                <div
+                  className="my-1 border-t"
+                  style={{ borderColor: "var(--border-subtle)" }}
+                />
+
+                <button
+                  type="button"
+                  disabled={creating}
+                  onClick={() =>
+                    void createStandaloneTerminal(createWorkspace || defaultTargetWorkspace)
+                  }
+                  className="flex w-full items-start gap-2 rounded-md px-2 py-1.5 text-left hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                >
+                  <TerminalIcon
+                    size={13}
+                    className="mt-0.5 shrink-0"
+                    style={{ color: "var(--accent)" }}
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="font-medium" style={{ color: "var(--text-primary)" }}>
+                      新建独立终端标签页
+                    </div>
+                    <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                      在顶栏打开跨会话 PTY 终端
                     </div>
                   </div>
                 </button>

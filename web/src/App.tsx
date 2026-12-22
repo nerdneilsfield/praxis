@@ -24,6 +24,7 @@ import {
   PanelLeft,
   PanelRight,
   PanelRightClose,
+  Plus,
   Search,
   Settings,
   SlidersHorizontal,
@@ -84,6 +85,7 @@ const EMPTY_BTW: BtwState = {
 const GLOBAL_PALETTE_COMMANDS = new Set([
   "/forum",
   "/board",
+  "/terminal",
   "/new",
   "/sessions",
   "/resume",
@@ -208,6 +210,12 @@ function shortDir(path: string): string {
   return parts[parts.length - 1] || path;
 }
 
+function shortShell(shell: string): string {
+  const clean = shell.replace(/\/+$/, "");
+  const parts = clean.split("/");
+  return parts[parts.length - 1] || shell || "shell";
+}
+
 function formatCost(cost: number | null | undefined): string {
   if (cost === null || cost === undefined || cost <= 0) return "";
   return cost < 0.01 ? `$${cost.toFixed(4)}` : `$${cost.toFixed(2)}`;
@@ -256,11 +264,20 @@ export const App: React.FC = () => {
   const openStatusTab = useAppStore((s) => s.openStatusTab);
   const cycleDetailLevel = useAppStore((s) => s.cycleDetailLevel);
   const selectedWorkspace = useAppStore((s) => s.selectedWorkspace);
+  const defaultWorkspace = useAppStore((s) => s.defaultWorkspace);
   const storeRemoteHost = useAppStore((s) => s.remoteHost);
   const openTabs = useAppStore((s) => s.openTabs);
   const activeSessionId = useAppStore((s) => s.activeSessionId);
   const selectSession = useAppStore((s) => s.selectSession);
   const closeTab = useAppStore((s) => s.closeTab);
+  const openTerminalTabs = useAppStore((s) => s.openTerminalTabs);
+  const activeTerminalTabId = useAppStore((s) => s.activeTerminalTabId);
+  const openTerminalTab = useAppStore((s) => s.openTerminalTab);
+  const selectTerminalTab = useAppStore((s) => s.selectTerminalTab);
+  const updateTerminalTabTitle = useAppStore((s) => s.updateTerminalTabTitle);
+  const closeTerminalTab = useAppStore((s) => s.closeTerminalTab);
+  const replaceTerminalTab = useAppStore((s) => s.replaceTerminalTab);
+  const pruneTerminalTabs = useAppStore((s) => s.pruneTerminalTabs);
   const decisions = useAppStore((s) => s.decisions);
   // Subscribe only to low-frequency session metadata so streaming token deltas never re-render App/Sidebar/Composer.
   const liveMeta = useAppStore(
@@ -287,7 +304,7 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     activeTabRef.current?.scrollIntoView({ inline: "end", block: "nearest" });
-  }, [activeSessionId, openTabs.length]);
+  }, [activeSessionId, activeTerminalTabId, openTabs.length, openTerminalTabs.length]);
 
   const checkAuth = useCallback(async () => {
     setAuthLoading(true);
@@ -373,12 +390,12 @@ export const App: React.FC = () => {
 
   // Auto-select most recent active session if none active
   useEffect(() => {
-    if (activeSessionId || !sessionsData?.sessions?.length) return;
+    if (activeSessionId || activeTerminalTabId !== null || !sessionsData?.sessions?.length) return;
     const firstActive = sessionsData.sessions.find((s) => !s.archived_at);
     if (firstActive) {
       selectSession(firstActive.session_id);
     }
-  }, [activeSessionId, sessionsData, selectSession]);
+  }, [activeSessionId, activeTerminalTabId, sessionsData, selectSession]);
 
   // Global keyboard shortcuts aligned with TUI & modern desktop agents
   useEffect(() => {
@@ -411,7 +428,10 @@ export const App: React.FC = () => {
       ) {
         e.preventDefault();
         const st = useAppStore.getState();
-        if (st.viewMode === "terminal") {
+        if (st.activeTerminalTabId) {
+          st.setViewMode("chat");
+          st.setTerminalDockOpen(true);
+        } else if (st.viewMode === "terminal") {
           st.setViewMode("chat");
         } else if (st.viewMode !== "chat") {
           st.setViewMode("chat");
@@ -435,10 +455,16 @@ export const App: React.FC = () => {
             Boolean(activeEl.closest(".cm-editor")));
         if (!isEditable) {
           const idx = Number(e.key) - 1;
-          const tabs = useAppStore.getState().openTabs;
-          if (tabs[idx]) {
+          const st = useAppStore.getState();
+          if (idx < st.openTabs.length) {
             e.preventDefault();
-            selectSession(tabs[idx]);
+            selectSession(st.openTabs[idx]);
+          } else {
+            const termTab = st.openTerminalTabs[idx - st.openTabs.length];
+            if (termTab) {
+              e.preventDefault();
+              st.selectTerminalTab(termTab.id);
+            }
           }
         }
       } else if (e.key === "Escape" && useAppStore.getState().activeModal) {
@@ -457,6 +483,86 @@ export const App: React.FC = () => {
   const activeSummary = activeSessionId ? sessionsById.get(activeSessionId) : undefined;
   const activeWorkspace =
     activeSummary?.workspace || selectedWorkspace || auth?.default_workspace || "";
+
+  // Reconcile persisted standalone terminal tabs against live daemon PTYs on connect/reconnect
+  useEffect(() => {
+    if (!auth?.authenticated || connectionState !== "connected") return;
+    const snapshotIds = new Set(useAppStore.getState().openTerminalTabs.map((t) => t.id));
+    if (snapshotIds.size === 0) return;
+    let cancelled = false;
+    void rpc
+      .call("terminal/list", {})
+      .then((res) => {
+        if (cancelled) return;
+        const list = res.terminals ?? [];
+        const byId = new Map(list.map((t) => [t.terminal_id, t]));
+        pruneTerminalTabs(new Set(byId.keys()), snapshotIds);
+        for (const tab of useAppStore.getState().openTerminalTabs) {
+          const info = byId.get(tab.id);
+          if (info) {
+            const nextTitle = info.title || shortShell(info.shell);
+            if (nextTitle && nextTitle !== tab.title) {
+              updateTerminalTabTitle(tab.id, nextTitle);
+            }
+          }
+        }
+      })
+      .catch(() => {
+        // ignore transient failure
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [auth?.authenticated, connectionState, pruneTerminalTabs, updateTerminalTabTitle]);
+
+  const createStandaloneTerminal = useCallback(
+    async (targetWorkspace?: string) => {
+      const workspace =
+        targetWorkspace ||
+        selectedWorkspace ||
+        activeSummary?.workspace ||
+        defaultWorkspace ||
+        auth?.default_workspace ||
+        "";
+      if (!workspace) {
+        useAppStore.getState().pushToast("warn", "没有可用工作区，无法创建终端");
+        return;
+      }
+      try {
+        const info = await rpc.call("terminal/create", {
+          workspace,
+          cols: 120,
+          rows: 32,
+        });
+        openTerminalTab({
+          id: info.terminal_id,
+          title: info.title || shortShell(info.shell),
+          workspace: info.workspace,
+        });
+      } catch (err) {
+        useAppStore
+          .getState()
+          .pushToast("error", `创建终端失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+    [selectedWorkspace, activeSummary?.workspace, defaultWorkspace, auth?.default_workspace, openTerminalTab],
+  );
+
+  const handleCloseTerminalTab = useCallback(
+    (terminalId: string) => {
+      closeTerminalTab(terminalId);
+      void rpc.call("terminal/close", { terminal_id: terminalId }).catch(() => {});
+    },
+    [closeTerminalTab],
+  );
+
+  const activeTerminalTab = useMemo(
+    () =>
+      activeTerminalTabId
+        ? (openTerminalTabs.find((t) => t.id === activeTerminalTabId) ?? null)
+        : null,
+    [activeTerminalTabId, openTerminalTabs],
+  );
   const { data: activeShowRaw } = useQuery({
     queryKey: ["session-show", activeSessionId],
     queryFn: () => rpc.call("session/show", { session_id: activeSessionId! }),
@@ -793,11 +899,11 @@ export const App: React.FC = () => {
             <PanelLeft size={15} />
           </button>
 
-          {/* Open session tabs */}
+          {/* Open session & standalone terminal tabs */}
           <div className="praxis-no-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
             {openTabs.map((tid) => {
               const s = sessionsById.get(tid);
-              const active = tid === activeSessionId;
+              const active = tid === activeSessionId && !activeTerminalTabId;
               return (
                 <div
                   key={tid}
@@ -842,7 +948,59 @@ export const App: React.FC = () => {
                 </div>
               );
             })}
+
+            {openTerminalTabs.map((t) => {
+              const active = t.id === activeTerminalTabId;
+              return (
+                <div
+                  key={t.id}
+                  ref={active ? activeTabRef : undefined}
+                  className={`group flex h-8 max-w-[132px] shrink-0 items-center gap-1 rounded-md border px-2 py-0.5 sm:h-auto sm:max-w-[160px] sm:py-1 ${active ? "praxis-tab-active" : ""}`}
+                  style={{
+                    background: active ? "var(--bg-surface)" : "transparent",
+                    borderColor: active ? "var(--border-default)" : "transparent",
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => selectTerminalTab(t.id)}
+                    className="flex min-w-0 items-center gap-1.5 truncate text-left"
+                    title={`${t.title} · ${t.workspace}`}
+                  >
+                    <Terminal
+                      size={12}
+                      className="shrink-0"
+                      style={{ color: active ? "var(--signal)" : "var(--accent)" }}
+                    />
+                    <span className="mono truncate font-medium">{t.title}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleCloseTerminalTab(t.id);
+                    }}
+                    className="-mr-1 inline-flex h-6 w-6 shrink-0 items-center justify-center rounded opacity-70 hover:bg-[var(--bg-hover)] hover:opacity-100 sm:mr-0 sm:h-5 sm:w-5 sm:opacity-60"
+                    aria-label="关闭终端标签页"
+                  >
+                    <X size={11} />
+                  </button>
+                </div>
+              );
+            })}
           </div>
+
+          <button
+            type="button"
+            onClick={() => void createStandaloneTerminal()}
+            className="inline-flex h-8 shrink-0 items-center justify-center gap-0.5 rounded-md px-1.5 hover:bg-[var(--bg-hover)] sm:h-7"
+            style={{ color: "var(--accent)" }}
+            title="新建独立终端标签页"
+            aria-label="新建独立终端标签页"
+          >
+            <Terminal size={12} />
+            <Plus size={10} />
+          </button>
         </div>
 
         {/* Center Segmented Workspace Stage Switcher (Chat | Files | Git | Board) */}
@@ -855,7 +1013,7 @@ export const App: React.FC = () => {
           }}
         >
           {stageNavItems.map(([id, label, icon, badge]) => {
-            const active = viewMode === id;
+            const active = !activeTerminalTab && viewMode === id;
             return (
               <button
                 key={id}
@@ -1020,7 +1178,7 @@ export const App: React.FC = () => {
           }}
         >
           {stageNavItems.map(([id, label, icon, badge]) => {
-            const active = viewMode === id;
+            const active = !activeTerminalTab && viewMode === id;
             return (
               <button
                 key={id}
@@ -1086,7 +1244,28 @@ export const App: React.FC = () => {
           className="praxis-stage-frame flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:rounded-[14px] md:border"
           style={{ borderColor: "var(--border-subtle)" }}
         >
-          {viewMode === "forum" ? (
+          {activeTerminalTab ? (
+            <Suspense fallback={<PanelFallback />}>
+              <TerminalPanel
+                key={activeTerminalTab.id}
+                workspace={activeTerminalTab.workspace}
+                sessionId={activeSessionId}
+                standaloneTerminalId={activeTerminalTab.id}
+                fullScreen
+                onStandaloneClosed={(id) => handleCloseTerminalTab(id)}
+                onStandaloneReplaced={(oldId, info) => {
+                  const replaced = replaceTerminalTab(oldId, {
+                    id: info.terminal_id,
+                    title: info.title || shortShell(info.shell),
+                    workspace: info.workspace,
+                  });
+                  if (!replaced) {
+                    void rpc.call("terminal/close", { terminal_id: info.terminal_id }).catch(() => {});
+                  }
+                }}
+              />
+            </Suspense>
+          ) : viewMode === "forum" ? (
             <Suspense fallback={<PanelFallback />}>
               <ForumView />
             </Suspense>

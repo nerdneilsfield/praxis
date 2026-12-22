@@ -11,6 +11,7 @@ import {
   Plus,
   Quote,
   RefreshCw,
+  RotateCcw,
   Terminal as TerminalIcon,
   X,
 } from "lucide-react";
@@ -333,19 +334,25 @@ function buildTerminalTheme(palette: JapanesePaletteId, theme: ThemeMode): IThem
 export interface TerminalPanelProps {
   workspace: string;
   sessionId?: string | null;
+  standaloneTerminalId?: string | null;
   fullScreen?: boolean;
   autoSpawnIfEmpty?: boolean;
   onToggleFullScreen?: () => void;
   onCloseDock?: () => void;
+  onStandaloneClosed?: (terminalId: string) => void;
+  onStandaloneReplaced?: (oldId: string, newInfo: TerminalInfo) => void;
 }
 
 export const TerminalPanel: React.FC<TerminalPanelProps> = ({
   workspace,
   sessionId,
+  standaloneTerminalId = null,
   fullScreen = false,
   autoSpawnIfEmpty = false,
   onToggleFullScreen,
   onCloseDock,
+  onStandaloneClosed,
+  onStandaloneReplaced,
 }) => {
   const palette = useAppStore((s) => s.palette);
   const theme = useAppStore((s) => s.theme);
@@ -391,10 +398,14 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     setAltState(next);
   }, []);
 
+  const isStandalone = Boolean(standaloneTerminalId);
+  const effectiveTerminalId = standaloneTerminalId || activeTerminalId;
+
   const activeTerminal = useMemo(
-    () => terminals.find((t) => t.terminal_id === activeTerminalId) ?? null,
-    [terminals, activeTerminalId],
+    () => terminals.find((t) => t.terminal_id === effectiveTerminalId) ?? null,
+    [terminals, effectiveTerminalId],
   );
+  const terminalMounted = Boolean(effectiveTerminalId && activeTerminal);
 
   const createTerminal = useCallback(async () => {
     if (!workspace && !sessionId) {
@@ -429,6 +440,32 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
 
   const refreshTerminals = useCallback(
     async (allowAutoSpawn = false) => {
+      if (standaloneTerminalId) {
+        if (connectionState === "disconnected") {
+          setTerminals([]);
+          return;
+        }
+        if (connectionState !== "connected") {
+          return;
+        }
+        setLoading(true);
+        setError(null);
+        try {
+          const res = await terminalRpc.call("terminal/list", {});
+          const found = (res.terminals ?? []).find((t) => t.terminal_id === standaloneTerminalId);
+          setTerminals(found ? [found] : []);
+          if (!found) {
+            setError("该终端在守护进程中已不存在");
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setError(msg);
+        } finally {
+          setLoading(false);
+        }
+        return;
+      }
+
       if (!workspace || connectionState === "disconnected") {
         setTerminals([]);
         setActiveTerminalId(null);
@@ -468,8 +505,44 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
         setLoading(false);
       }
     },
-    [connectionState, workspace, sessionId, autoSpawnIfEmpty, createTerminal],
+    [standaloneTerminalId, connectionState, workspace, sessionId, autoSpawnIfEmpty, createTerminal],
   );
+
+  const restartStandaloneTerminal = useCallback(async () => {
+    if (!standaloneTerminalId || spawning) return;
+    const targetWs = activeTerminal?.workspace || workspace;
+    if (!targetWs) {
+      pushToast("warn", "没有可用工作区，无法重启终端");
+      return;
+    }
+    setSpawning(true);
+    setError(null);
+    try {
+      const dims = fitAddonRef.current?.proposeDimensions();
+      const cols = dims && dims.cols >= 20 ? dims.cols : 120;
+      const rows = dims && dims.rows >= 6 ? dims.rows : 32;
+      const newInfo = await terminalRpc.call("terminal/create", {
+        workspace: targetWs,
+        cols,
+        rows,
+      });
+      void terminalRpc.call("terminal/close", { terminal_id: standaloneTerminalId }).catch(() => {});
+      onStandaloneReplaced?.(standaloneTerminalId, newInfo);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setError(msg);
+      pushToast("error", `重启终端失败: ${msg}`);
+    } finally {
+      setSpawning(false);
+    }
+  }, [
+    standaloneTerminalId,
+    spawning,
+    activeTerminal?.workspace,
+    workspace,
+    pushToast,
+    onStandaloneReplaced,
+  ]);
 
   // Fetch terminals on mount, workspace change, or reconnect
   useEffect(() => {
@@ -505,7 +578,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
   // Mount xterm.js instance for the active terminal tab (kept alive across transient reconnects)
   useEffect(() => {
     const container = containerRef.current;
-    if (!activeTerminalId || !container) {
+    if (!effectiveTerminalId || !terminalMounted || !container) {
       setHasSelection(false);
       return;
     }
@@ -530,6 +603,13 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     term.loadAddon(fitAddon);
     term.loadAddon(webLinksAddon);
     term.open(container);
+    try {
+      if (container.clientWidth > 0 && container.clientHeight > 0) {
+        fitAddon.fit();
+      }
+    } catch {
+      // Initial fit may fail before layout settles; rAF below retries.
+    }
 
     termRef.current = term;
     fitAddonRef.current = fitAddon;
@@ -543,7 +623,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
       lastRows = rows;
       void terminalRpc
         .call("terminal/resize", {
-          terminal_id: activeTerminalId,
+          terminal_id: effectiveTerminalId,
           cols,
           rows,
         })
@@ -612,7 +692,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
         const startedAt = replayingRef.current ? undefined : Date.now();
         activeCommand = { command, startedAt };
         if (command) {
-          lastCmdByTerminalRef.current[activeTerminalId] = { command };
+          lastCmdByTerminalRef.current[effectiveTerminalId] = { command };
         }
         return true;
       }
@@ -636,7 +716,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
           entry.exitCode !== undefined ||
           entry.durationMs !== undefined
         ) {
-          lastCmdByTerminalRef.current[activeTerminalId] = entry;
+          lastCmdByTerminalRef.current[effectiveTerminalId] = entry;
         }
         activeCommand = null;
         return true;
@@ -671,7 +751,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
           if (disposed) return;
           try {
             await terminalRpc.call("terminal/write", {
-              terminal_id: activeTerminalId,
+              terminal_id: effectiveTerminalId,
               data_base64: bytesToBase64(chunk),
             });
           } catch (err) {
@@ -719,12 +799,12 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
       if (fitAddonRef.current === fitAddon) fitAddonRef.current = null;
       setHasSelection(false);
     };
-  }, [activeTerminalId]);
+  }, [effectiveTerminalId, terminalMounted]);
 
   // Subscribe & re-subscribe terminal output stream whenever connected
   useEffect(() => {
     const term = termRef.current;
-    if (!activeTerminalId || !term || connectionState !== "connected") {
+    if (!effectiveTerminalId || !terminalMounted || !term || connectionState !== "connected") {
       return;
     }
 
@@ -734,7 +814,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     if (term.cols > 0 && term.rows > 0) {
       void terminalRpc
         .call("terminal/resize", {
-          terminal_id: activeTerminalId,
+          terminal_id: effectiveTerminalId,
           cols: term.cols,
           rows: term.rows,
         })
@@ -742,7 +822,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     }
 
     void terminalRpc
-      .subscribe("terminal/subscribe", { terminal_id: activeTerminalId }, (notif) => {
+      .subscribe("terminal/subscribe", { terminal_id: effectiveTerminalId }, (notif) => {
         if (cancelled) return;
         if (notif.replay) {
           term.reset();
@@ -766,7 +846,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
           term.write(`\r\n\x1b[2m[进程已退出 (${codeLabel})]\x1b[0m\r\n`);
           setTerminals((prev) =>
             prev.map((t) =>
-              t.terminal_id === activeTerminalId
+              t.terminal_id === effectiveTerminalId
                 ? { ...t, alive: false, exit_code: notif.exit_code ?? null }
                 : t,
             ),
@@ -795,7 +875,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
         activeSub = null;
       }
     };
-  }, [activeTerminalId, connectionState]);
+  }, [effectiveTerminalId, terminalMounted, connectionState]);
 
   // Track responsive viewport & pointer coarse state for keybar visibility and font size
   useEffect(() => {
@@ -862,7 +942,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
 
   const quoteOutputToChat = useCallback(() => {
     const term = termRef.current;
-    if (!term || !activeTerminalId) return;
+    if (!term || !effectiveTerminalId) return;
     if (!sessionId) {
       pushToast("warn", "请先选择一个对话会话");
       return;
@@ -875,7 +955,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
       pushToast("warn", "终端暂无可引用的输出内容");
       return;
     }
-    const lastCmd = lastCmdByTerminalRef.current[activeTerminalId];
+    const lastCmd = lastCmdByTerminalRef.current[effectiveTerminalId];
     const meta = formatTerminalCommandMeta(lastCmd);
     const body = meta ? `${meta}\n${raw}` : raw;
     const snippet = `\`\`\`terminal\n${body}\n\`\`\``;
@@ -887,7 +967,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
       "ok",
       selecting ? "已引用终端选中内容到对话输入框" : "已引用最近终端输出到对话输入框",
     );
-  }, [sessionId, activeTerminalId, pushToast]);
+  }, [sessionId, effectiveTerminalId, pushToast]);
 
   const handleClear = useCallback(() => {
     termRef.current?.clear();
@@ -914,62 +994,112 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
           borderColor: "var(--border-subtle)",
         }}
       >
-        <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
-          {terminals.map((t) => {
-            const active = t.terminal_id === activeTerminalId;
-            return (
-              <div
-                key={t.terminal_id}
-                className={`group flex max-w-[180px] shrink-0 items-center gap-1.5 rounded-md border px-2 py-0.5 ${active ? "praxis-tab-active" : ""}`}
-                style={{
-                  background: active ? "var(--bg-code)" : "transparent",
-                  borderColor: active ? "var(--border-default)" : "transparent",
-                  color: active ? "var(--text-primary)" : "var(--text-secondary)",
-                }}
+        {isStandalone ? (
+          <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+            <span
+              className="inline-block h-2 w-2 shrink-0 rounded-full"
+              style={{
+                background: activeTerminal?.alive
+                  ? "var(--ok)"
+                  : loading
+                    ? "var(--warn)"
+                    : "var(--text-muted)",
+              }}
+              title={activeTerminal?.alive ? "运行中" : loading ? "连接中" : "已退出"}
+            />
+            <TerminalIcon size={13} className="shrink-0" style={{ color: "var(--accent)" }} />
+            <span
+              className="mono truncate text-xs font-medium"
+              style={{ color: "var(--text-primary)" }}
+            >
+              {activeTerminal?.title ||
+                (activeTerminal ? shortShell(activeTerminal.shell) : "独立终端")}
+            </span>
+            {activeTerminal?.shell &&
+              activeTerminal.title !== shortShell(activeTerminal.shell) && (
+                <span
+                  className="mono hidden shrink-0 rounded px-1.5 py-0.5 text-[10px] sm:inline"
+                  style={{ background: "var(--bg-elevated)", color: "var(--text-muted)" }}
+                >
+                  {shortShell(activeTerminal.shell)}
+                </span>
+              )}
+            {(activeTerminal?.workspace || workspace) && (
+              <span
+                className="mono hidden truncate text-[11px] sm:inline"
+                style={{ color: "var(--text-muted)" }}
+                title={activeTerminal?.workspace || workspace}
               >
-                <button
-                  type="button"
-                  onClick={() => setActiveTerminalId(t.terminal_id)}
-                  className="flex min-w-0 items-center gap-1.5 truncate text-left"
-                  title={`${t.title || shortShell(t.shell)} · ${t.workspace}${t.alive ? "" : ` (已退出${t.exit_code != null ? ` ${t.exit_code}` : ""})`}`}
-                >
-                  <span
-                    className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
-                    style={{ background: t.alive ? "var(--ok)" : "var(--text-muted)" }}
-                  />
-                  <span className="mono truncate text-[11px] font-medium">
-                    {t.title || shortShell(t.shell)}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void closeTerminal(t.terminal_id);
+                {shortDir(activeTerminal?.workspace || workspace)}
+              </span>
+            )}
+            {activeTerminal && !activeTerminal.alive && (
+              <span
+                className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium"
+                style={{ background: "var(--bg-elevated)", color: "var(--text-muted)" }}
+              >
+                已退出{activeTerminal.exit_code != null ? ` (${activeTerminal.exit_code})` : ""}
+              </span>
+            )}
+          </div>
+        ) : (
+          <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+            {terminals.map((t) => {
+              const active = t.terminal_id === activeTerminalId;
+              return (
+                <div
+                  key={t.terminal_id}
+                  className={`group flex max-w-[180px] shrink-0 items-center gap-1.5 rounded-md border px-2 py-0.5 ${active ? "praxis-tab-active" : ""}`}
+                  style={{
+                    background: active ? "var(--bg-code)" : "transparent",
+                    borderColor: active ? "var(--border-default)" : "transparent",
+                    color: active ? "var(--text-primary)" : "var(--text-secondary)",
                   }}
-                  className="inline-flex h-8 w-8 sm:h-4 sm:w-4 items-center justify-center rounded opacity-60 hover:bg-[var(--bg-hover)] hover:opacity-100"
-                  title="关闭此终端"
-                  aria-label="关闭终端"
                 >
-                  <X size={11} />
-                </button>
-              </div>
-            );
-          })}
+                  <button
+                    type="button"
+                    onClick={() => setActiveTerminalId(t.terminal_id)}
+                    className="flex min-w-0 items-center gap-1.5 truncate text-left"
+                    title={`${t.title || shortShell(t.shell)} · ${t.workspace}${t.alive ? "" : ` (已退出${t.exit_code != null ? ` ${t.exit_code}` : ""})`}`}
+                  >
+                    <span
+                      className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
+                      style={{ background: t.alive ? "var(--ok)" : "var(--text-muted)" }}
+                    />
+                    <span className="mono truncate text-[11px] font-medium">
+                      {t.title || shortShell(t.shell)}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void closeTerminal(t.terminal_id);
+                    }}
+                    className="inline-flex h-8 w-8 sm:h-4 sm:w-4 items-center justify-center rounded opacity-60 hover:bg-[var(--bg-hover)] hover:opacity-100"
+                    title="关闭此终端"
+                    aria-label="关闭终端"
+                  >
+                    <X size={11} />
+                  </button>
+                </div>
+              );
+            })}
 
-          <button
-            type="button"
-            disabled={spawning || (!workspace && !sessionId)}
-            onClick={() => void createTerminal()}
-            className="inline-flex h-8 min-w-8 sm:h-6 sm:min-w-0 shrink-0 items-center justify-center gap-1 rounded-md px-2 sm:px-1.5 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40"
-            style={{ color: "var(--accent)" }}
-            title="新建终端标签"
-            aria-label="新建终端"
-          >
-            <Plus size={13} />
-            {terminals.length === 0 && <span>新建终端</span>}
-          </button>
-        </div>
+            <button
+              type="button"
+              disabled={spawning || (!workspace && !sessionId)}
+              onClick={() => void createTerminal()}
+              className="inline-flex h-8 min-w-8 sm:h-6 sm:min-w-0 shrink-0 items-center justify-center gap-1 rounded-md px-2 sm:px-1.5 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40"
+              style={{ color: "var(--accent)" }}
+              title="新建终端标签"
+              aria-label="新建终端"
+            >
+              <Plus size={13} />
+              {terminals.length === 0 && <span>新建终端</span>}
+            </button>
+          </div>
+        )}
 
         {/* Right Terminal Actions */}
         <div className="flex shrink-0 items-center gap-1">
@@ -984,7 +1114,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
             </span>
           )}
 
-          {workspace && (
+          {!isStandalone && workspace && (
             <span
               className="mono hidden max-w-[160px] truncate px-1.5 text-[10px] lg:inline"
               style={{ color: "var(--text-muted)" }}
@@ -994,32 +1124,53 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
             </span>
           )}
 
-          <button
-            type="button"
-            disabled={!activeTerminal || !sessionId}
-            onClick={quoteOutputToChat}
-            className="inline-flex h-8 min-w-8 sm:h-6 sm:min-w-0 items-center justify-center gap-1 rounded-md border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-40"
-            style={{
-              borderColor: hasSelection && sessionId ? "var(--signal-border)" : "var(--border-subtle)",
-              background: hasSelection && sessionId ? "var(--signal-soft)" : "transparent",
-              color: hasSelection && sessionId ? "var(--signal)" : "var(--text-secondary)",
-            }}
-            title={
-              !sessionId
-                ? "请先选择一个对话会话"
-                : !activeTerminal
-                  ? "当前没有激活终端"
-                  : hasSelection
-                    ? "将终端选中文本插入对话草稿"
-                    : "引用最近终端输出（最多 30 行）到对话草稿"
-            }
-            aria-label={hasSelection ? "引用选中到对话" : "引用最近输出"}
-          >
-            <Quote size={12} />
-            <span className="hidden sm:inline">
-              {hasSelection ? "引用选中到对话" : "引用最近输出"}
-            </span>
-          </button>
+          {isStandalone && !loading && (!activeTerminal || !activeTerminal.alive) && (
+            <button
+              type="button"
+              disabled={spawning || !(activeTerminal?.workspace || workspace)}
+              onClick={() => void restartStandaloneTerminal()}
+              className="inline-flex h-8 min-w-8 sm:h-6 sm:min-w-0 items-center justify-center gap-1 rounded-md border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40"
+              style={{
+                borderColor: "var(--signal-border)",
+                background: "var(--signal-soft)",
+                color: "var(--signal)",
+              }}
+              title="在同工作区重建新 PTY 终端"
+              aria-label="重启终端"
+            >
+              <RotateCcw size={12} className={spawning ? "animate-spin" : ""} />
+              <span>重启</span>
+            </button>
+          )}
+
+          {(!isStandalone || Boolean(sessionId)) && (
+            <button
+              type="button"
+              disabled={!activeTerminal || !sessionId}
+              onClick={quoteOutputToChat}
+              className="inline-flex h-8 min-w-8 sm:h-6 sm:min-w-0 items-center justify-center gap-1 rounded-md border px-2 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-40"
+              style={{
+                borderColor: hasSelection && sessionId ? "var(--signal-border)" : "var(--border-subtle)",
+                background: hasSelection && sessionId ? "var(--signal-soft)" : "transparent",
+                color: hasSelection && sessionId ? "var(--signal)" : "var(--text-secondary)",
+              }}
+              title={
+                !sessionId
+                  ? "请先选择一个对话会话"
+                  : !activeTerminal
+                    ? "当前没有激活终端"
+                    : hasSelection
+                      ? "将终端选中文本插入对话草稿"
+                      : "引用最近终端输出（最多 30 行）到对话草稿"
+              }
+              aria-label={hasSelection ? "引用选中到对话" : "引用最近输出"}
+            >
+              <Quote size={12} />
+              <span className="hidden sm:inline">
+                {hasSelection ? "引用选中到对话" : "引用最近输出"}
+              </span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -1048,19 +1199,21 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
             <Eraser size={13} />
           </button>
 
-          <button
-            type="button"
-            disabled={loading}
-            onClick={() => void refreshTerminals(false)}
-            className="inline-flex h-8 w-8 sm:h-6 sm:w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)] disabled:opacity-35"
-            style={{ color: "var(--text-secondary)" }}
-            title="刷新终端列表"
-            aria-label="刷新终端列表"
-          >
-            <RefreshCw size={13} className={loading ? "animate-spin" : ""} />
-          </button>
+          {!isStandalone && (
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => void refreshTerminals(false)}
+              className="inline-flex h-8 w-8 sm:h-6 sm:w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)] disabled:opacity-35"
+              style={{ color: "var(--text-secondary)" }}
+              title="刷新终端列表"
+              aria-label="刷新终端列表"
+            >
+              <RefreshCw size={13} className={loading ? "animate-spin" : ""} />
+            </button>
+          )}
 
-          {onToggleFullScreen && (
+          {!isStandalone && onToggleFullScreen && (
             <button
               type="button"
               onClick={onToggleFullScreen}
@@ -1112,9 +1265,11 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
               <div className="text-xs font-semibold" style={{ color: "var(--text-primary)" }}>
                 {loading || spawning
                   ? "正在准备 PTY 终端..."
-                  : !workspace
-                    ? "尚未选择工作区"
-                    : "当前工作区暂无活动终端"}
+                  : isStandalone
+                    ? "该独立终端已退出或不可用"
+                    : !workspace
+                      ? "尚未选择工作区"
+                      : "当前工作区暂无活动终端"}
               </div>
               {workspace && (
                 <div className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
@@ -1127,20 +1282,54 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
                 </div>
               )}
             </div>
-            <button
-              type="button"
-              disabled={spawning || (!workspace && !sessionId)}
-              onClick={() => void createTerminal()}
-              className="inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40"
-              style={{
-                background: "var(--accent-soft)",
-                borderColor: "var(--accent-border)",
-                color: "var(--accent)",
-              }}
-            >
-              <Plus size={13} />
-              <span>新建终端</span>
-            </button>
+            {isStandalone ? (
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  disabled={spawning || !workspace}
+                  onClick={() => void restartStandaloneTerminal()}
+                  className="inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                  style={{
+                    background: "var(--signal-soft)",
+                    borderColor: "var(--signal-border)",
+                    color: "var(--signal)",
+                  }}
+                >
+                  <RotateCcw size={13} className={spawning ? "animate-spin" : ""} />
+                  <span>重启同工作区终端</span>
+                </button>
+                {onStandaloneClosed && standaloneTerminalId && (
+                  <button
+                    type="button"
+                    onClick={() => onStandaloneClosed(standaloneTerminalId)}
+                    className="inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium hover:bg-[var(--bg-hover)]"
+                    style={{
+                      background: "var(--bg-surface)",
+                      borderColor: "var(--border-default)",
+                      color: "var(--text-secondary)",
+                    }}
+                  >
+                    <X size={13} />
+                    <span>关闭标签页</span>
+                  </button>
+                )}
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={spawning || (!workspace && !sessionId)}
+                onClick={() => void createTerminal()}
+                className="inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40"
+                style={{
+                  background: "var(--accent-soft)",
+                  borderColor: "var(--accent-border)",
+                  color: "var(--accent)",
+                }}
+              >
+                <Plus size={13} />
+                <span>新建终端</span>
+              </button>
+            )}
           </div>
         )}
       </div>

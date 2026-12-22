@@ -24,6 +24,7 @@ import {
   Server,
   Settings,
   Sparkles,
+  Terminal as TerminalIcon,
   Wrench,
   X,
 } from "lucide-react";
@@ -675,6 +676,21 @@ export const Modals: React.FC<{
                   </span>
                   <span className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
                     /forum
+                  </span>
+                </Cmdk.Item>
+                <Cmdk.Item
+                  value="terminal 终端 pty shell 新建独立终端标签页 /terminal"
+                  onSelect={() => {
+                    close();
+                    onRunSlashCommand("/terminal");
+                  }}
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <TerminalIcon size={12} style={{ color: "var(--accent)" }} />
+                    <span className="font-medium">新建独立终端标签页</span>
+                  </span>
+                  <span className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    /terminal
                   </span>
                 </Cmdk.Item>
               </Cmdk.Group>
