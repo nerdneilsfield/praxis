@@ -17,26 +17,14 @@ function sdRoundRect(x, y, cx, cy, hw, hh, r) {
   return Math.hypot(ox, oy) + Math.min(Math.max(dx, dy), 0) - r;
 }
 
-function sdSegment(x, y, x1, y1, x2, y2) {
-  const vx = x2 - x1;
-  const vy = y2 - y1;
-  const wx = x - x1;
-  const wy = y - y1;
-  const c1 = vx * wx + vy * wy;
-  const c2 = vx * vx + vy * vy;
-  const t = c2 > 0 ? Math.max(0, Math.min(1, c1 / c2)) : 0;
-  const px = x1 + t * vx;
-  const py = y1 + t * vy;
-  return Math.hypot(x - px, y - py);
-}
-
-function sdArcRightP(x, y, cx, cy, r) {
-  if (x >= cx) {
-    return Math.abs(Math.hypot(x - cx, y - cy) - r);
-  }
-  const dTop = Math.hypot(x - cx, y - (cy - r));
-  const dBot = Math.hypot(x - cx, y - (cy + r));
-  return Math.min(dTop, dBot);
+function sdBox(x, y, x0, y0, x1, y1) {
+  const cx = (x0 + x1) * 0.5;
+  const cy = (y0 + y1) * 0.5;
+  const hw = (x1 - x0) * 0.5;
+  const hh = (y1 - y0) * 0.5;
+  const dx = Math.abs(x - cx) - hw;
+  const dy = Math.abs(y - cy) - hh;
+  return Math.hypot(Math.max(dx, 0), Math.max(dy, 0)) + Math.min(Math.max(dx, dy), 0);
 }
 
 function blend(dst, src, alpha) {
@@ -49,50 +37,61 @@ function blend(dst, src, alpha) {
   ];
 }
 
-// Japanese pigment palette matching web/public/icon.svg
+// Japanese pigment palette matching web/public/icon.svg & docs/assets/praxis-icon.svg
 const COL_BG = [0xf7, 0xf4, 0xec, 255]; // Kinari washi
-const COL_SEAL_FILL = [0xfb, 0xe6, 0xd9, 255]; // Soft Shu-iro tint
+const COL_INK = [0x1b, 0x1f, 0x26, 255]; // Deep Sumi ink
 const COL_SHU = [0xd9, 0x4e, 0x1f, 255]; // Shu-iro vermilion
 const COL_TRANSPARENT = [0, 0, 0, 0];
+
+const INV_SQRT2 = Math.SQRT1_2;
 
 function sampleColor(u, v) {
   // Normalized 64x64 coordinate space (mirrors web/public/icon.svg)
   const x = u * 64;
   const y = v * 64;
 
-  // Outer squircle card
-  const dOuter = sdRoundRect(x, y, 32, 32, 30, 30, 14);
-  if (dOuter > 0.3) return COL_TRANSPARENT;
+  // Outer squircle card: x=2..62, y=2..62, rx=15
+  const dOuter = sdRoundRect(x, y, 32, 32, 30, 30, 15);
+  if (dOuter > 0.12) return COL_TRANSPARENT;
 
   let col = COL_BG;
-  if (dOuter > -0.3) {
-    const a = Math.max(0, Math.min(1, 0.5 - dOuter / 0.6));
+  if (dOuter > -0.12) {
+    const a = Math.max(0, Math.min(1, (0.12 - dOuter) / 0.24));
     col = [COL_BG[0], COL_BG[1], COL_BG[2], Math.round(255 * a)];
   }
 
-  // Inner seal box
-  const dInner = sdRoundRect(x, y, 32, 32, 24, 24, 9.5);
-  if (dInner <= 0) {
-    col = COL_SEAL_FILL;
-  }
-  const dInnerStroke = Math.abs(dInner) - 1.65;
-  if (dInnerStroke < 0.35) {
-    const a = Math.max(0, Math.min(1, (0.35 - dInnerStroke) / 0.7));
-    col = blend(col, COL_SHU, a);
+  // Subtle architectural border along outer squircle
+  const dBorder = Math.abs(dOuter + 0.55) - 0.5;
+  if (dBorder < 0.12 && dOuter <= 0.05) {
+    const a = Math.max(0, Math.min(1, (0.12 - dBorder) / 0.24)) * 0.18;
+    col = blend(col, COL_INK, a);
   }
 
-  // Geometric vermilion "P" seal glyph
-  const strokeHalf = 2.1;
-  const dStem = sdSegment(x, y, 22, 19.5, 22, 44.5) - strokeHalf;
-  const dTopBar = sdSegment(x, y, 22, 19.5, 33, 19.5) - strokeHalf;
-  const dMidBar = sdSegment(x, y, 22, 33, 33, 33) - strokeHalf;
-  const dBowl = sdArcRightP(x, y, 33, 26.25, 6.75) - strokeHalf;
-  const dBaseFoot = sdSegment(x, y, 19, 44.5, 28, 44.5) - 1.85;
-  const dSealDot = Math.hypot(x - 44.5, y - 43.2) - 2.6;
+  // 1) Deep Sumi Ink left stem + right chevron:
+  //    M 18 14 H 25.5 V 19.5 L 33.5 27.5 L 25.5 35.5 V 50 H 18 Z
+  const dStem = sdBox(x, y, 18, 14, 25.5, 50);
+  // Triangle bounded by x >= 25.5 and (x - 25.5) + |y - 27.5| <= 8.0
+  const dTriLeft = 24.5 - x;
+  const dTriDiag = (x - 25.5 + Math.abs(y - 27.5) - 8.0) * INV_SQRT2;
+  const dTri = Math.max(dTriLeft, dTriDiag);
+  const dInk = Math.min(dStem, dTri);
+  if (dInk < 0.1) {
+    const a = Math.max(0, Math.min(1, (0.1 - dInk) / 0.2));
+    col = blend(col, COL_INK, a);
+  }
 
-  const dGlyph = Math.min(dStem, dTopBar, dMidBar, dBowl, dBaseFoot, dSealDot);
-  if (dGlyph < 0.35) {
-    const a = Math.max(0, Math.min(1, (0.35 - dGlyph) / 0.7));
+  // 2) Shu-iro Vermilion right bowl with carved chevron negative space:
+  //    M 27.8 14 H 39.5 A 8.5 8.5 0 0 1 48 22.5 V 32.5 A 8.5 8.5 0 0 1 39.5 41 H 27.8 L 41.3 27.5 Z
+  // Outer rounded-right box: x in [27.8, 48], y in [14, 41], right corners r=8.5
+  const dBowlOuter =
+    x <= 39.5
+      ? sdBox(x, y, 27.8, 14, 48, 41)
+      : sdRoundRect(x, y, 37.9, 27.5, 10.1, 13.5, 8.5);
+  // Inner chevron cut: keep points where (x - 27.8) + |y - 27.5| >= 13.5
+  const dCut = (13.5 - (x - 27.8 + Math.abs(y - 27.5))) * INV_SQRT2;
+  const dShu = Math.max(dBowlOuter, dCut);
+  if (dShu < 0.1) {
+    const a = Math.max(0, Math.min(1, (0.1 - dShu) / 0.2));
     col = blend(col, COL_SHU, a);
   }
 
@@ -124,14 +123,14 @@ function buildPng(width, height, rgba) {
   const raw = Buffer.alloc(height * (1 + width * 4));
   for (let y = 0; y < height; y++) {
     const rowStart = y * (1 + width * 4);
-    raw[rowStart] = 0; // Filter type 0 (None)
+    raw[rowStart] = 0;
     rgba.copy(raw, rowStart + 1, y * width * 4, (y + 1) * width * 4);
   }
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(width, 0);
   ihdr.writeUInt32BE(height, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 6; // RGBA
+  ihdr[8] = 8;
+  ihdr[9] = 6;
   ihdr[10] = 0;
   ihdr[11] = 0;
   ihdr[12] = 0;

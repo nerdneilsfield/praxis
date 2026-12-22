@@ -196,9 +196,9 @@ Web 网关（`praxis web`）额外读取以下环境变量（命令行同名参�
 | `[log].file` | `<state_dir>/logs/praxis.log` | 日志输出文件基础路径，支持 `~` 与环境变量展开；可由 `PRAXIS_LOG_FILE` 覆盖。文件级别为 `off` 时不创建文件。Unix 下日志目录权限设为 `0700`、日志文件设为 `0600`，文件行内带 `[pid=<N>]` 进程标识；`daemon/logs` RPC 仅限本机访问 |
 | `[log].rotation` | `"daily"` | 日志轮转策略：`"daily"`（按天，生成如 `praxis.2026-12-17.log`）、`"hourly"`（按小时，生成如 `praxis.2026-12-17-21.log`）或 `"never"`（直接写入目标文件名） |
 | `[log].max_files` | `7` | 保留的轮转日志文件数量；`0` 表示不自动清理旧文件 |
-| `[agents].max_running` | `4` | 全局同时运行中的子会话数量上限 |
-| `[agents].max_wake_depth` | `3` | 由用户回合触发的跨会话连锁唤醒深度上限 |
-| `[agents].max_unattended_wakes` | `20` | 自上次用户消息后，允许由其他会话自动唤醒开启回合的最大次数 |
+| `[agents].max_running` | `12` | 全局同时运行中的子会话数量上限 |
+| `[agents].max_wake_depth` | `6` | 由用户回合触发的跨会话连锁唤醒深度上限 |
+| `[agents].max_unattended_wakes` | `50` | 自上次用户消息后，允许由其他会话自动唤醒开启回合的最大次数 |
 | `[agents.profiles.<name>]` | 空 | 命名外部 ACP Agent 配置（`name`、`command`、`args`、`env`、`inject_mcp`），仅从全局配置读取；模型与客户端只能按 profile 名引用，不能传任意命令或密钥。`inject_mcp` 默认 `true`，自动向外部 ACP Agent 注入 Praxis stdio MCP（`praxis mcp serve`），设为 `false` 可禁用 |
 | `[decisions.write].timeout` | 未设置 | 写入审批等待人工应答的超时时长（`humantime` 格式，如 `"20m"`、`"90s"`） |
 | `[decisions.write].on_timeout` | `"deny"` | 写入超时后的自动结论，取 `"accept"` 或 `"deny"` |
@@ -254,9 +254,9 @@ timeout = "10m"
 on_timeout = "deny"
 
 [agents]
-max_running = 4
-max_wake_depth = 3
-max_unattended_wakes = 20
+max_running = 12
+max_wake_depth = 6
+max_unattended_wakes = 50
 
 [agents.profiles.codex]
 name = "Codex CLI"

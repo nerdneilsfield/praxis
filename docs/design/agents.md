@@ -46,7 +46,7 @@ Python 中所有超时参数以秒为单位，库内四舍五入转换为毫秒�
 
 调用方身份完全依据宿主 socket 对应的 `PRAXIS_CALL_TOKEN` 裁决，参数里的 `session_id` 或 `target` 仅用于定位目标会话。任意会话均可对其他会话调用 `session.send`、`session.control` 与 `session.cancel`；模型可通过 `praxis.revert` 经撤销决定回滚自己最近的已完成改动；`agent.*` 除子会话通过 `"parent"` 调用 `agent.send` 外，其余操作仅限调用方自己派生的子会话以及模型经 `praxis.fork` 创建的分叉会话（操作他人子会话返回 `denied`）。
 
-子会话继承父会话的工作区、项目信任状态、模型凭据、默认执行配置、`[sandbox]` 策略与当前模式（父会话处于 `plan` 模式时，子会话同样以 `plan` 模式启动），以及父会话创建时记录的显式配置文件路径（`--config` 或 `PRAXIS_CONFIG`），不会在派生时意外退回用户默认配置。全局 `[agents].max_running`（默认 `4`）限制整个 Daemon（或 `--foreground` 单进程）内同时运行中的子会话总数，超出时 `spawn` 返回 `limit`（脱离运行的未结束子会话同样占用名额）。子会话的用量按各自产生的模型请求独立记账，并在统计父会话时逐级汇总。
+子会话继承父会话的工作区、项目信任状态、模型凭据、默认执行配置、`[sandbox]` 策略与当前模式（父会话处于 `plan` 模式时，子会话同样以 `plan` 模式启动），以及父会话创建时记录的显式配置文件路径（`--config` 或 `PRAXIS_CONFIG`），不会在派生时意外退回用户默认配置。全局 `[agents].max_running`（默认 `12`）限制整个 Daemon（或 `--foreground` 单进程）内同时运行中的子会话总数，超出时 `spawn` 返回 `limit`（脱离运行的未结束子会话同样占用名额）。子会话的用量按各自产生的模型请求独立记账，并在统计父会话时逐级汇总。
 
 默认情况下，子会话与父会话共享同一工作区文件系统；每个会话的撤销快照只覆盖各自实际执行的写入范围，父会话的 `/revert` 不会还原某个子会话修改的文件，需在该子会话中单独执行撤销。多个子会话并发修改同一份文件时会发生覆盖；需要文件级隔离时，可使用 `spawn(..., worktree=True)` 为子会话创建独立 git worktree（见 [Orchestration Worktree](orchestration.md#worktree)）。该 worktree 与主检出属于同一个 `project`（git common dir 设了 `core.worktree` 时按它解析，否则取公共目录上级），共用项目信任、会话列表过滤与远程放行策略。派生检查在创建 worktree 之前完成上限、深度与组归属校验；若建立中途在开始首轮前失败或被拒，系统在放弃会话的同时清理创建的 worktree 目录及其分支。
 
@@ -80,9 +80,9 @@ Python 中所有超时参数以秒为单位，库内四舍五入转换为毫秒�
 
 为避免会话间相互消息造成无限唤醒连锁，Daemon 在跨会话投递与派生时执行三项节奏控制。
 
-唤醒深度受 `[agents].max_wake_depth`（默认 `3`）约束：用户回合深度为 `0`，深度 `d` 的回合发出的消息或派生的子会话启动的回合深度为 `d+1`；由 `notify` 与 `watch` 回调唤醒的回合保持登记该回调时的原始深度而不继续累加。到达上限时，`spawn` 直接报错拒绝（`max_wake_depth N reached`），`queue` 与 `redirect` 改为以 `retained` 留下而不启动新回合（直到用户通过终端或远程渠道接手投递使深度归 `0`）。深度记录于 `turn_started.depth`。
+唤醒深度受 `[agents].max_wake_depth`（默认 `6`）约束：用户回合深度为 `0`，深度 `d` 的回合发出的消息或派生的子会话启动的回合深度为 `d+1`；由 `notify` 与 `watch` 回调唤醒的回合保持登记该回调时的原始深度而不继续累加。到达上限时，`spawn` 直接报错拒绝（`max_wake_depth N reached`），`queue` 与 `redirect` 改为以 `retained` 留下而不启动新回合（直到用户通过终端或远程渠道接手投递使深度归 `0`）。深度记录于 `turn_started.depth`。
 
-无人值守上限 `[agents].max_unattended_wakes`（默认 `20`）统计自上次用户向该会话发消息以来由其他会话或回调开启的回合总数（`queue` 排在运行回合后与 `steer` 不重复计次）。达到上限后，新的跨会话消息以 `retained` 存入收件箱并写入 `unattended_limit` 生命周期事件（正文为 `"已达无人值守上限"`）；用户再次通过本地或远程渠道发消息时计数清零。
+无人值守上限 `[agents].max_unattended_wakes`（默认 `50`）统计自上次用户向该会话发消息以来由其他会话或回调开启的回合总数（`queue` 排在运行回合后与 `steer` 不重复计次）。达到上限后，新的跨会话消息以 `retained` 存入收件箱并写入 `unattended_limit` 生命周期事件（正文为 `"已达无人值守上限"`）；用户再次通过本地或远程渠道发消息时计数清零。
 
 同一发送回合向同一目标以相同 `how` 发送相同文本且前一条尚未送达时只写入第一条，后续返回原 `seq` 与 `duplicate: true`。目标正在等待 `decision` 时，`steer` 与 `redirect` 挂起至待决定事项解决后再按原意图交付；用户手动执行 `cancel`（非模型调用 `session.cancel`）时，未交付的跨会话待办全部转为 `retained` 以避免打断后又被残留消息自动拉起（用户自己的 `redirect` 除外）。
 

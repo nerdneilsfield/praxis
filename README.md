@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/praxis-banner.jpg" alt="Praxis — More intelligence, less harness." width="100%" />
+</p>
+
 # Praxis
 
 > **More intelligence, less harness.**<br>

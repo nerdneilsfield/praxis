@@ -26,7 +26,7 @@ print(await left.wait(), await right.wait())
 done = await praxis.wait([left, right], any=False, timeout=600)   # Agents that finished; any=True returns on the first
 ```
 
-Wait inside the same program that needs the answer: a coroutine unfinished at the end of a program does not continue. A child that is not detached is cancelled when the parent's turn ends; work that must outlive the parent's turn needs `detach=True`. Children are limited by `[agents].max_running` (default 4) and `max_wake_depth` (default 3); `spawn` is refused when either limit is reached (`LimitExceeded` or an error naming the limit).
+Wait inside the same program that needs the answer: a coroutine unfinished at the end of a program does not continue. A child that is not detached is cancelled when the parent's turn ends; work that must outlive the parent's turn needs `detach=True`. Children are limited by `[agents].max_running` (default 12) and `max_wake_depth` (default 6); `spawn` is refused when either limit is reached (`LimitExceeded` or an error naming the limit).
 
 `worktree=True` gives the child its own git worktree and branch (`praxis/<name>`) from the current `HEAD`, so parallel children do not overwrite each other. Uncommitted changes are not carried over. The completion note names the branch and commit count; merging is up to you or the user.
 
