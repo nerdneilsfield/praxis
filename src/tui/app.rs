@@ -13,21 +13,26 @@ use super::{
     pictures::Pictures,
     popup::{self, ConfirmKind, Pager, PagerSource, PickerKind, PickerRow, Popup},
     state::{CatchUp, Effect, InboxAction, Link, Reply, Tab, Unseen, WorkerConfig},
+    terminal_tab::{MIN_TERMINAL_COLS, MIN_TERMINAL_ROWS, TerminalTab},
     theme,
     vector_diagram::{self, DiagramAction, DiagramJob, DiagramOutput, DiagramResult},
 };
 use crate::{
     history::{BoardSession, Event},
-    rpc::types::{GoalBlockInfo, SessionRunState, SessionSummary},
+    rpc::types::{
+        GoalBlockInfo, SessionRunState, SessionSummary, TerminalInfo, TerminalOutputNotification,
+    },
 };
+use base64::Engine as _;
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::{Position, Rect, Size};
 use serde_json::Value;
 use std::{
     collections::HashMap,
     ops::{Deref, DerefMut},
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
@@ -108,11 +113,12 @@ fn apply_file_read_result(
     None
 }
 
-/// Entry shown in the tab bar, keeping session and file tabs in a single stable order.
+/// Entry shown in the tab bar, keeping session, file, and terminal tabs in a single stable order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TabEntry {
     Session(u64),
     File(u64),
+    Terminal(u64),
 }
 
 /// The model and the effort a session was given.
@@ -134,8 +140,12 @@ pub struct Layout {
     pub timeline: Rect,
     /// Right-hand split file pane rect when side-by-side mode is active.
     pub file_pane: Rect,
+    /// Terminal viewport rect when a standalone terminal tab is active.
+    pub terminal_area: Rect,
     /// Last rendered fullscreen width, used to gate 125-column split mode.
     pub screen_width: u16,
+    /// Last rendered terminal height, used to size newly opened terminal tabs.
+    pub screen_height: u16,
     /// The symbols of the timeline's cells, row by row (populated under cfg(test)
     /// for tests that inspect it directly).
     #[cfg(test)]
@@ -193,7 +203,11 @@ pub struct App {
     pub files: Vec<FileDoc>,
     /// When `Some`, focus is on the file with this id while `tabs[active]` stays the fallback session.
     pub active_file: Option<u64>,
-    /// Tab bar order of session and file tabs by stable id.
+    /// Standalone daemon PTY terminal tabs.
+    pub terminals: Vec<TerminalTab>,
+    /// When `Some`, focus is on the terminal tab with this id.
+    pub active_terminal: Option<u64>,
+    /// Tab bar order of session, file, and terminal tabs by stable id.
     entries: Vec<TabEntry>,
     /// Quick-view overlay borrowing an open file tab or holding a doc that moves
     /// into `files` on Enter without re-reading.
@@ -301,6 +315,8 @@ impl App {
             active: 0,
             files: Vec::new(),
             active_file: None,
+            terminals: Vec::new(),
+            active_terminal: None,
             entries: vec![TabEntry::Session(0)],
             file_peek: None,
             standalone: false,
@@ -362,11 +378,22 @@ impl App {
     }
 
     pub fn active_entry(&self) -> usize {
-        let target = match self.active_file {
-            Some(id) => TabEntry::File(id),
-            None => TabEntry::Session(self.tabs[self.active].id),
+        let target = if let Some(id) = self.active_terminal {
+            TabEntry::Terminal(id)
+        } else if let Some(id) = self.active_file {
+            TabEntry::File(id)
+        } else {
+            TabEntry::Session(self.tabs[self.active].id)
         };
         self.entries.iter().position(|e| *e == target).unwrap_or(0)
+    }
+
+    pub fn terminal(&self, id: u64) -> Option<&TerminalTab> {
+        self.terminals.iter().find(|term| term.id == id)
+    }
+
+    pub fn terminal_mut(&mut self, id: u64) -> Option<&mut TerminalTab> {
+        self.terminals.iter_mut().find(|term| term.id == id)
     }
 
     pub fn file(&self, id: u64) -> Option<&FileDoc> {
@@ -604,6 +631,7 @@ impl App {
             self.entries.push(TabEntry::Session(id));
         }
         self.active_file = None;
+        self.active_terminal = None;
         self.shown();
         id
     }
@@ -612,7 +640,7 @@ impl App {
     fn shown(&mut self) {
         let compact = self.compact_inline();
         let tab = &mut self.tabs[self.active];
-        if self.active_file.is_none() {
+        if self.active_file.is_none() && self.active_terminal.is_none() {
             tab.unseen = None;
         }
         if !compact {
@@ -632,7 +660,8 @@ impl App {
         self.peeks.clear();
         self.close_file_popups();
         let left_file = self.active_file.take().is_some();
-        if index < self.tabs.len() && (index != self.active || left_file) {
+        let left_terminal = self.active_terminal.take().is_some();
+        if index < self.tabs.len() && (index != self.active || left_file || left_terminal) {
             self.active = index;
             self.shown();
         }
@@ -667,7 +696,284 @@ impl App {
                 }
             }
             TabEntry::File(id) => self.switch_file(id),
+            TabEntry::Terminal(id) => self.switch_terminal(id),
         }
+    }
+
+    pub fn open_terminal(&mut self, workspace: Option<PathBuf>) -> Effects {
+        self.leave();
+        self.close_board();
+        self.peeks.clear();
+        self.close_file_popups();
+        self.file_peek = None;
+        let id = self.next_id;
+        self.next_id += 1;
+        let ws = workspace.unwrap_or_else(|| self.cfg.workspace.clone());
+        let (rows, cols) = if self.layout.terminal_area.width >= MIN_TERMINAL_COLS
+            && self.layout.terminal_area.height >= MIN_TERMINAL_ROWS
+        {
+            (
+                self.layout.terminal_area.height,
+                self.layout.terminal_area.width,
+            )
+        } else if self.layout.screen_width >= MIN_TERMINAL_COLS
+            && self.layout.screen_height >= MIN_TERMINAL_ROWS + 2
+        {
+            (
+                self.layout.screen_height.saturating_sub(2),
+                self.layout.screen_width,
+            )
+        } else {
+            (24, 80)
+        };
+        let tab = TerminalTab::new(id, ws.clone(), rows, cols);
+        let (rows, cols) = (tab.rows, tab.cols);
+        self.terminals.push(tab);
+        self.entries.push(TabEntry::Terminal(id));
+        self.active_file = None;
+        self.active_terminal = Some(id);
+        self.body = None;
+        if !self.compact_inline() {
+            self.reflow = true;
+        }
+        vec![(
+            id,
+            Effect::OpenTerminal {
+                tab_id: id,
+                workspace: ws,
+                cols,
+                rows,
+            },
+        )]
+    }
+
+    pub fn switch_terminal(&mut self, id: u64) {
+        if !self.terminals.iter().any(|t| t.id == id) {
+            return;
+        }
+        self.leave();
+        self.close_board();
+        self.peeks.clear();
+        self.close_file_popups();
+        let left_file = self.active_file.take().is_some();
+        if self.active_terminal != Some(id) || left_file {
+            self.active_terminal = Some(id);
+            self.body = None;
+            if !self.compact_inline() {
+                self.reflow = true;
+            }
+        }
+    }
+
+    pub fn close_terminal(&mut self, id: u64) -> Effects {
+        let pos = self
+            .entries
+            .iter()
+            .position(|entry| *entry == TabEntry::Terminal(id));
+        let removed_idx = self.terminals.iter().position(|t| t.id == id);
+        let removed = removed_idx.map(|i| self.terminals.remove(i));
+        self.entries
+            .retain(|entry| *entry != TabEntry::Terminal(id));
+        if self.active_terminal == Some(id) {
+            if let Some(idx) = pos
+                && !self.entries.is_empty()
+            {
+                self.switch_entry(idx.min(self.entries.len() - 1));
+            }
+            if self.active_terminal == Some(id) {
+                self.active_terminal = None;
+                self.shown();
+            }
+        }
+        if let Some(term) = removed
+            && let Some(terminal_id) = term.terminal_id
+        {
+            vec![(id, Effect::TerminalClose { terminal_id })]
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn terminal_opened(&mut self, tab_id: u64, info: TerminalInfo) -> Effects {
+        let Some(term) = self.terminal_mut(tab_id) else {
+            return vec![(
+                tab_id,
+                Effect::TerminalClose {
+                    terminal_id: info.terminal_id,
+                },
+            )];
+        };
+        term.terminal_id = Some(info.terminal_id.clone());
+        term.workspace = PathBuf::from(&info.workspace);
+        term.shell = info.shell.clone();
+        term.title = if !info.title.is_empty() {
+            info.title
+        } else {
+            let ws_name = term
+                .workspace
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("终端");
+            if term.shell.is_empty() {
+                format!("终端 · {ws_name}")
+            } else {
+                format!("{} · {ws_name}", term.shell)
+            }
+        };
+        term.alive = info.alive;
+        term.exit_code = info.exit_code;
+        term.error = None;
+        if term.cols != info.cols || term.rows != info.rows {
+            vec![(
+                tab_id,
+                Effect::TerminalResize {
+                    terminal_id: info.terminal_id,
+                    cols: term.cols,
+                    rows: term.rows,
+                },
+            )]
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn terminal_open_failed(&mut self, tab_id: u64, error: String) {
+        if let Some(term) = self.terminal_mut(tab_id) {
+            term.alive = false;
+            term.error = Some(error);
+        }
+    }
+
+    pub fn terminal_disconnected(&mut self, tab_id: u64, error: String) {
+        if let Some(term) = self.terminal_mut(tab_id) {
+            term.error = Some(error);
+        }
+    }
+
+    pub fn terminal_exited(&mut self, tab_id: u64, exit_code: Option<i32>) {
+        if let Some(term) = self.terminal_mut(tab_id) {
+            term.alive = false;
+            term.exit_code = exit_code;
+            term.error = None;
+        }
+    }
+
+    pub fn terminal_closed_remotely(&mut self, tab_id: u64) {
+        if let Some(term) = self.terminal_mut(tab_id) {
+            let was_alive = term.alive;
+            term.alive = false;
+            if was_alive {
+                term.exit_code = None;
+                term.error = Some("终端已关闭".into());
+            } else {
+                term.error = None;
+            }
+        }
+    }
+
+    pub fn terminal_output(&mut self, tab_id: u64, notif: TerminalOutputNotification) {
+        let Some(term) = self.terminal_mut(tab_id) else {
+            return;
+        };
+        term.error = None;
+        if !notif.data_base64.is_empty()
+            && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&notif.data_base64)
+        {
+            if notif.replay {
+                term.reset_parser();
+            }
+            if !bytes.is_empty() {
+                term.feed(&bytes);
+            }
+        }
+        if notif.exited {
+            term.alive = false;
+            term.exit_code = notif.exit_code;
+        }
+    }
+
+    pub fn sync_terminal_size(&mut self, screen: Size) -> Effects {
+        self.layout.screen_width = screen.width;
+        self.layout.screen_height = screen.height;
+        let Some(tid) = self.active_terminal else {
+            return Vec::new();
+        };
+        let rows = screen.height.saturating_sub(2);
+        let cols = screen.width;
+        let Some(term) = self.terminal_mut(tid) else {
+            return Vec::new();
+        };
+        if term.resize(rows, cols)
+            && let Some(terminal_id) = term.terminal_id.clone()
+        {
+            vec![(
+                tid,
+                Effect::TerminalResize {
+                    terminal_id,
+                    cols: term.cols,
+                    rows: term.rows,
+                },
+            )]
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn paste_terminal(&mut self, id: u64, text: &str) -> Effects {
+        let Some(term) = self.terminal_mut(id) else {
+            return Vec::new();
+        };
+        if !term.alive {
+            return Vec::new();
+        }
+        let Some(terminal_id) = term.terminal_id.clone() else {
+            return Vec::new();
+        };
+        term.reset_scroll();
+        let mut data = Vec::new();
+        if term.parser.screen().bracketed_paste() {
+            data.extend_from_slice(b"\x1b[200~");
+            data.extend_from_slice(text.as_bytes());
+            data.extend_from_slice(b"\x1b[201~");
+        } else {
+            data.extend_from_slice(text.as_bytes());
+        }
+        if data.is_empty() {
+            Vec::new()
+        } else {
+            vec![(id, Effect::TerminalWrite { terminal_id, data })]
+        }
+    }
+
+    fn terminal_key(&mut self, id: u64, key: KeyEvent) -> Effects {
+        if key.modifiers.contains(KeyModifiers::SHIFT)
+            && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+        {
+            let page = usize::from(self.layout.terminal_area.height.saturating_sub(1).max(1));
+            if let Some(term) = self.terminal_mut(id) {
+                if key.code == KeyCode::PageUp {
+                    term.scroll_up(page);
+                } else {
+                    term.scroll_down(page);
+                }
+            }
+            return Vec::new();
+        }
+        let Some(term) = self.terminal_mut(id) else {
+            return Vec::new();
+        };
+        if !term.alive {
+            return Vec::new();
+        }
+        let Some(terminal_id) = term.terminal_id.clone() else {
+            return Vec::new();
+        };
+        let Some(data) = TerminalTab::encode_key(key) else {
+            return Vec::new();
+        };
+        term.reset_scroll();
+        vec![(id, Effect::TerminalWrite { terminal_id, data })]
     }
 
     pub fn visible_file_ids(&self) -> Vec<u64> {
@@ -839,7 +1145,8 @@ impl App {
         self.leave();
         self.close_board();
         self.peeks.clear();
-        if self.active_file != Some(id) {
+        let left_terminal = self.active_terminal.take().is_some();
+        if self.active_file != Some(id) || left_terminal {
             self.close_file_popups();
             self.active_file = Some(id);
             if let Some(doc) = self.file_mut(id) {
@@ -862,6 +1169,7 @@ impl App {
         };
         let origin = self.file(fid).and_then(|doc| doc.origin_session);
         self.active_file = None;
+        self.active_terminal = None;
         if let Some(origin_id) = origin
             && let Some(pos) = self.tabs.iter().position(|tab| tab.id == origin_id)
         {
@@ -1160,6 +1468,7 @@ impl App {
                     )
                 };
                 self.active_file = None;
+                self.active_terminal = None;
                 let tab_id = tab.id;
                 tab.hint = Some("正在生成跨 Agent 交接包…".into());
                 return vec![(
@@ -1180,6 +1489,7 @@ impl App {
             }
             "input" => {
                 self.active_file = None;
+                self.active_terminal = None;
                 let existing = self.tabs[self.active].editor.text().to_owned();
                 let next = append_text(&existing, &cite);
                 self.tabs[self.active].editor.set(&next);
@@ -1191,6 +1501,7 @@ impl App {
             }
             "btw" => {
                 self.active_file = None;
+                self.active_terminal = None;
                 self.tabs[self.active].open_btw();
                 if let Some(Popup::Btw(view)) = self.tabs[self.active].popups.last_mut() {
                     let existing = view.editor.text().to_owned();
@@ -1210,6 +1521,7 @@ impl App {
                     _ => cite,
                 };
                 self.active_file = None;
+                self.active_terminal = None;
                 self.new_tab(None);
                 self.tabs[self.active].editor.set(&prompt);
                 self.hint = Some(if ref_only {
@@ -2163,6 +2475,7 @@ impl App {
         if self.active_file == Some(fid) {
             self.active_file = None;
         }
+        self.active_terminal = None;
         let origin = self.file(fid).and_then(|doc| doc.origin_session);
         self.files.retain(|doc| doc.id != fid);
         self.entries.retain(|entry| *entry != TabEntry::File(fid));
@@ -2194,6 +2507,9 @@ impl App {
     pub fn close(&mut self) -> Effects {
         if self.active_file.is_some() {
             return self.close_active_file();
+        }
+        if let Some(tid) = self.active_terminal {
+            return self.close_terminal(tid);
         }
         self.restore_palette_draft();
         let closed_id = self.tabs[self.active].id;
@@ -2758,6 +3074,7 @@ impl App {
             && key.modifiers.is_empty()
             && !self.leader
             && self.active_file.is_none()
+            && self.active_terminal.is_none()
             && self.tabs[self.active].popups.is_empty()
             && self.popups.is_empty()
             && self.board.is_none()
@@ -2773,6 +3090,7 @@ impl App {
             && key.code == KeyCode::Char('d')
             && self.board.is_none()
             && self.active_file.is_none()
+            && self.active_terminal.is_none()
             && self.popups.is_empty()
             && self.tabs[self.active].popups.is_empty()
             && self.tabs[self.active].editor.text().is_empty()
@@ -2815,6 +3133,10 @@ impl App {
                 }
                 _ => {}
             }
+            if matches!(action, PaletteAction::Draft) && self.active_terminal.is_some() {
+                self.active_terminal = None;
+                self.shown();
+            }
             let effects = self.tabs[self.active].palette_command(&name, action, &mut self.link);
             return self.absorb(id, effects);
         }
@@ -2824,6 +3146,7 @@ impl App {
         }
         if ctrl
             && key.code == KeyCode::Char('o')
+            && !(self.active_terminal.is_some() && self.popups.is_empty())
             && !matches!(
                 self.tabs[self.active].popups.last(),
                 Some(Popup::Picker(p)) if matches!(p.kind, PickerKind::Search(_))
@@ -2888,13 +3211,21 @@ impl App {
             && !ctrl
             && !key.modifiers.contains(KeyModifiers::ALT)
             && self.active_file.is_none()
+            && self.active_terminal.is_none()
             && self.popups.is_empty()
             && self.editor.text().is_empty();
-        if key.code == KeyCode::F(1) || question {
+        if (key.code == KeyCode::F(1)
+            && !(self.active_terminal.is_some() && self.popups.is_empty()))
+            || question
+        {
             self.help();
             return Vec::new();
         }
-        if self.cfg.fullscreen && self.popups.is_empty() && self.active_file.is_none() {
+        if self.cfg.fullscreen
+            && self.popups.is_empty()
+            && self.active_file.is_none()
+            && self.active_terminal.is_none()
+        {
             let page = usize::from(self.layout.timeline.height.saturating_sub(1).max(1));
             match key.code {
                 KeyCode::PageUp | KeyCode::PageDown
@@ -2949,6 +3280,12 @@ impl App {
                 KeyCode::Char('w' | 'W') => return self.close(),
                 _ => {}
             }
+        }
+        if let Some(tid) = self.active_terminal
+            && self.popups.is_empty()
+            && self.tabs[self.active].popups.is_empty()
+        {
+            return self.terminal_key(tid, key);
         }
         if let Some(fid) = self.active_file
             && self.popups.is_empty()
@@ -3484,11 +3821,28 @@ impl App {
             KeyCode::Char('n') => {
                 self.new_tab(None);
             }
+            KeyCode::Char('t') => return self.open_terminal(None),
             KeyCode::Char('k') => self.open_palette(),
             KeyCode::Char('w') => return self.close(),
             KeyCode::Char(digit @ '1'..='9') => self.switch_entry(digit as usize - '1' as usize),
             KeyCode::Char('h') | KeyCode::Left => self.step(false),
             KeyCode::Char('l') | KeyCode::Right => self.step(true),
+            KeyCode::Char('x') if self.active_terminal.is_some() => {
+                if let Some(tid) = self.active_terminal
+                    && let Some(term) = self.terminal_mut(tid)
+                    && term.alive
+                    && let Some(terminal_id) = term.terminal_id.clone()
+                {
+                    term.reset_scroll();
+                    return vec![(
+                        tid,
+                        Effect::TerminalWrite {
+                            terminal_id,
+                            data: vec![0x18],
+                        },
+                    )];
+                }
+            }
             KeyCode::Char('m') if self.active_file.is_some() => {
                 self.hint = None;
                 let items = self
@@ -3511,7 +3865,7 @@ impl App {
                     self.popups.push(Popup::Pager(pager));
                 }
             }
-            _ if self.active_file.is_some() => {}
+            _ if self.active_file.is_some() || self.active_terminal.is_some() => {}
             KeyCode::Char('e') => {
                 return vec![(id, Effect::Edit(self.tabs[self.active].editor.expanded()))];
             }
@@ -3768,7 +4122,9 @@ impl App {
             let effects = self.tabs[self.active].click(option);
             return self.absorb(id, effects);
         }
-        if !self.cfg.fullscreen || !self.popups.is_empty() {
+        if (!self.cfg.fullscreen && self.active_terminal.is_none() && self.active_file.is_none())
+            || !self.popups.is_empty()
+        {
             self.tabs[self.active].mouse(mouse);
             return Vec::new();
         }
@@ -3821,6 +4177,29 @@ impl App {
                 }
                 _ => {}
             }
+        }
+        if let Some(tid) = self.active_terminal {
+            match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    if let Some(term) = self.terminal_mut(tid) {
+                        term.scroll_up(3);
+                    }
+                }
+                MouseEventKind::ScrollDown => {
+                    if let Some(term) = self.terminal_mut(tid) {
+                        term.scroll_down(3);
+                    }
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some(&(_, index)) =
+                        self.layout.tabs.iter().find(|(rect, _)| rect.contains(at))
+                    {
+                        self.switch_entry(index);
+                    }
+                }
+                _ => {}
+            }
+            return Vec::new();
         }
         if let Some(fid) = self.active_file {
             let is_table = self.file(fid).is_some_and(|d| {
@@ -3899,6 +4278,7 @@ impl App {
                         self.switch_entry(index);
                     } else if self.layout.file_pane.width > 0 && self.layout.timeline.contains(at) {
                         self.active_file = None;
+                        self.active_terminal = None;
                         self.tabs[self.active].unseen = None;
                     } else if is_table && let Some(doc) = self.file_mut(fid) {
                         let same_cell = doc.table.as_ref().is_some_and(|t| {
@@ -4158,6 +4538,7 @@ impl App {
                 Effect::PreviewFile(target) => out.extend(self.open_file_peek(&target)),
                 Effect::OpenArtifact(reference) => out.extend(self.open_artifact_peek(&reference)),
                 Effect::Files => out.extend(self.open_files_picker()),
+                Effect::NewTerminal => out.extend(self.open_terminal(None)),
                 effect => out.push((id, effect)),
             }
         }
@@ -4886,9 +5267,7 @@ impl App {
             }
             _ => {}
         }
-        let active = self
-            .active_file
-            .is_none()
+        let active = (self.active_file.is_none() && self.active_terminal.is_none())
             .then(|| self.tabs[self.active].id);
         let Some(tab) = self
             .tabs
@@ -5050,6 +5429,7 @@ impl App {
     pub fn visible_read(&mut self) -> Option<crate::rpc::types::MarkReadParams> {
         if self.pending_read == 0
             || self.active_file.is_some()
+            || self.active_terminal.is_some()
             || self.file_peek.is_some()
             || self.pictures.preview.is_some()
             || self.board.is_some()

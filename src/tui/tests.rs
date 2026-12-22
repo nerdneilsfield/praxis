@@ -12149,3 +12149,180 @@ fn archive_commands_and_sessions_picker_toggle() {
     assert!(matches!(effects.as_slice(), [(_, Effect::Sessions)]));
     assert!(!app.sessions_include_archived);
 }
+
+#[test]
+fn terminal_tab_lifecycle_and_vt100_render() {
+    use base64::Engine as _;
+
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    assert!(matches!(
+        super::commands::parse("/term").unwrap(),
+        super::commands::Command::Terminal
+    ));
+
+    // 1. Open standalone terminal via `/terminal`.
+    app.editor.set("/terminal");
+    let eff1 = app.key(key(KeyCode::Enter));
+    let tid1 = match eff1.as_slice() {
+        [(id, Effect::OpenTerminal { tab_id, .. })] => {
+            assert_eq!(id, tab_id);
+            *tab_id
+        }
+        other => panic!("expected OpenTerminal, got {} effects", other.len()),
+    };
+    assert_eq!(app.active_terminal, Some(tid1));
+    assert!(
+        app.entries()
+            .contains(&super::app::TabEntry::Terminal(tid1))
+    );
+
+    // 2. Open a second terminal via `Ctrl+X t`.
+    assert!(
+        app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL))
+            .is_empty()
+    );
+    let eff2 = app.key(key(KeyCode::Char('t')));
+    let tid2 = match eff2.as_slice() {
+        [(id, Effect::OpenTerminal { tab_id, .. })] => {
+            assert_eq!(id, tab_id);
+            *tab_id
+        }
+        other => panic!("expected OpenTerminal, got {} effects", other.len()),
+    };
+    assert_ne!(tid1, tid2);
+    assert_eq!(app.active_terminal, Some(tid2));
+    assert!(
+        app.entries()
+            .contains(&super::app::TabEntry::Terminal(tid2))
+    );
+
+    // 3. Simulate TerminalOpened + ANSI colored TerminalOutput and verify vt100 parse & render.
+    let resize_eff = app.terminal_opened(
+        tid2,
+        crate::rpc::types::TerminalInfo {
+            terminal_id: "pty-2".into(),
+            session_id: None,
+            workspace: "/tmp/work".into(),
+            title: "zsh · work".into(),
+            shell: "zsh".into(),
+            cols: 80,
+            rows: 24,
+            alive: true,
+            exit_code: None,
+        },
+    );
+    assert!(resize_eff.is_empty());
+    let payload = b"\x1b[32mhello\x1b[0m \x1b[1mworld\x1b[0m\r\n";
+    app.terminal_output(
+        tid2,
+        crate::rpc::types::TerminalOutputNotification {
+            terminal_id: "pty-2".into(),
+            data_base64: base64::engine::general_purpose::STANDARD.encode(payload),
+            replay: true,
+            exited: false,
+            exit_code: None,
+        },
+    );
+    let term_state = app.terminal(tid2).unwrap();
+    assert!(
+        term_state
+            .parser
+            .screen()
+            .contents()
+            .contains("hello world")
+    );
+    assert_eq!(
+        term_state.parser.screen().cell(0, 0).unwrap().fgcolor(),
+        vt100::Color::Idx(2)
+    );
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|frame| view::fullscreen(&mut app, frame))
+        .unwrap();
+    let buf = terminal.backend().buffer();
+    let rendered: String = (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("hello world"), "{rendered}");
+    assert!(rendered.contains(">_ zsh · work"), "{rendered}");
+
+    // 4. Key pass-through, Ctrl+X x literal ^X, Ctrl+X h switch back, and Ctrl+X w close.
+    assert!(matches!(
+        app.key(key(KeyCode::Char('l'))).as_slice(),
+        [(_, Effect::TerminalWrite { terminal_id, data })] if terminal_id == "pty-2" && data == b"l"
+    ));
+    assert!(matches!(
+        app.key(key(KeyCode::Up)).as_slice(),
+        [(_, Effect::TerminalWrite { terminal_id, data })] if terminal_id == "pty-2" && data == b"\x1b[A"
+    ));
+    assert!(
+        app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL))
+            .is_empty()
+    );
+    assert!(matches!(
+        app.key(key(KeyCode::Char('x'))).as_slice(),
+        [(_, Effect::TerminalWrite { terminal_id, data })] if terminal_id == "pty-2" && data.as_slice() == [0x18]
+    ));
+
+    // Ctrl+X h steps back to tid1, then Ctrl+X h steps back to Session(0).
+    assert!(
+        app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL))
+            .is_empty()
+    );
+    assert!(app.key(key(KeyCode::Char('h'))).is_empty());
+    assert_eq!(app.active_terminal, Some(tid1));
+    assert!(
+        app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL))
+            .is_empty()
+    );
+    assert!(app.key(key(KeyCode::Char('h'))).is_empty());
+    assert_eq!(app.active_terminal, None);
+
+    // Switch back to tid2 via Ctrl+X 3 and close via Ctrl+X w.
+    assert!(
+        app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL))
+            .is_empty()
+    );
+    assert!(app.key(key(KeyCode::Char('3'))).is_empty());
+    assert_eq!(app.active_terminal, Some(tid2));
+    assert!(
+        app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL))
+            .is_empty()
+    );
+    let close_eff = app.key(key(KeyCode::Char('w')));
+    assert!(matches!(
+        close_eff.as_slice(),
+        [(_, Effect::TerminalClose { terminal_id })] if terminal_id == "pty-2"
+    ));
+    assert!(
+        !app.entries()
+            .contains(&super::app::TabEntry::Terminal(tid2))
+    );
+
+    // 5. Closing the last active terminal switches back to Session(0) and clears Unseen::Done.
+    assert_eq!(app.active_terminal, Some(tid1));
+    let session_id = app.tabs()[0].id;
+    app.find(session_id).unwrap().unseen = Some(super::state::Unseen::Done);
+    assert!(app.close_terminal(tid1).is_empty());
+    assert_eq!(app.active_terminal, None);
+    assert!(app.tabs()[0].unseen.is_none());
+
+    // 6. Narrow TerminalTab::render replaces a trailing wide CJK character with a space.
+    let mut narrow_term =
+        super::terminal_tab::TerminalTab::new(99, std::path::PathBuf::from("/tmp/work"), 2, 10);
+    narrow_term.terminal_id = Some("pty-narrow".into());
+    narrow_term.feed("ab\x1b[31m中文\x1b[0m".as_bytes());
+    let mut narrow_buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 3, 2));
+    narrow_term.render(ratatui::layout::Rect::new(0, 0, 3, 2), &mut narrow_buf);
+    assert_eq!(narrow_buf[(0, 0)].symbol(), "a");
+    assert_eq!(narrow_buf[(1, 0)].symbol(), "b");
+    assert_eq!(narrow_buf[(2, 0)].symbol(), " ");
+    assert_eq!(narrow_buf[(2, 0)].fg, ratatui::style::Color::Indexed(1));
+}

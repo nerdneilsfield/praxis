@@ -36,6 +36,7 @@ mod search;
 mod state;
 mod table;
 mod term;
+mod terminal_tab;
 mod theme;
 mod vector_diagram;
 mod view;

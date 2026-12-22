@@ -161,6 +161,8 @@ pub enum Command {
     EditFile(String),
     /// `/files`: fuzzy-search workspace files and open a peek preview.
     Files,
+    /// `/terminal` (/term): open a standalone daemon PTY terminal tab.
+    Terminal,
     /// `/handoff`: create or inspect a cross-agent handoff prompt / bundle.
     Handoff(HandoffCommand),
 }
@@ -595,6 +597,7 @@ pub fn parse(input: &str) -> Result<Command> {
         "/preview" => Ok(Command::PreviewFile(text_arg("/preview <路径[:行]>")?)),
         "/edit" => Ok(Command::EditFile(text_arg("/edit <路径[:行]>")?)),
         "/files" => bare(Command::Files),
+        "/terminal" | "/term" => bare(Command::Terminal),
         "/fork" => Ok(Command::Fork((!arg.is_empty()).then(|| arg.to_owned()))),
         "/btw" if arg.is_empty() => Ok(Command::Btw(BtwCommand::Open)),
         "/btw" if matches!(arg, "clear" | "new") => Ok(Command::Btw(BtwCommand::Clear)),
@@ -877,6 +880,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "/new",
         "在新标签页开始空会话",
         "在新标签页开始一个空会话，不结束当前标签页。",
+    ),
+    (
+        "/terminal",
+        "新建独立终端标签页",
+        "在独立标签页中打开交互式终端（别名 `/term`），支持完整 VT/xterm 键盘透传、滚轮回滚与窗口自适应。\n按 `Ctrl+X h/l` 切换标签，`Ctrl+X x` 发送字面 `Ctrl+X`，`Ctrl+X w` 关闭终端。",
     ),
     (
         "/close",
@@ -1219,7 +1227,7 @@ const KEYS: &[(&str, &str)] = &[
     ("Ctrl+D（空输入）/ Ctrl+Q", "退出，后台回合继续运行"),
     (
         "Ctrl+X 前缀键",
-        "n新建 aAgent w关闭 1-9 h/l切换 e编辑 z高度 p会话 o大纲 q队列 v展开 b旁路",
+        "n新建 t终端 aAgent w关闭 1-9 h/l切换 e编辑 z高度 p会话 o大纲 q队列 v展开 b旁路",
     ),
     (
         "Ctrl+Tab / Ctrl+Shift+Tab",
@@ -1290,6 +1298,7 @@ pub fn palette_rows() -> Vec<popup::PickerRow> {
                 "/agent" => "Ctrl+X a",
                 "/queue" => "Ctrl+X q",
                 "/new" => "Ctrl+X n",
+                "/terminal" => "Ctrl+X t",
                 "/cancel" => "Ctrl+C",
                 _ => "",
             };
@@ -1404,7 +1413,10 @@ fn split_non_ascii_command(text: &str) -> Option<(&'static str, &str)> {
 pub fn matches(input: &str) -> Vec<(&'static str, &'static str)> {
     // Let the parser handle exact aliases before fuzzy descriptions can steal Enter.
     if input.contains(char::is_whitespace)
-        || matches!(input, "/exit" | "/resume" | "/delete" | "/permission")
+        || matches!(
+            input,
+            "/exit" | "/resume" | "/delete" | "/permission" | "/term"
+        )
         || split_non_ascii_command(input).is_some()
     {
         return Vec::new();

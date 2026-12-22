@@ -396,6 +396,30 @@ pub enum Effect {
     /// Refresh `workspace_files` via `workspace/complete(recursive=true)`.
     RefreshWorkspaceFiles,
     Diff(super::diff::Request),
+    /// `/terminal`: open a standalone terminal tab.
+    NewTerminal,
+    /// Create and subscribe to a daemon PTY terminal for a `TerminalTab`.
+    OpenTerminal {
+        tab_id: u64,
+        workspace: PathBuf,
+        cols: u16,
+        rows: u16,
+    },
+    /// Write input bytes to a daemon PTY terminal.
+    TerminalWrite {
+        terminal_id: String,
+        data: Vec<u8>,
+    },
+    /// Resize a daemon PTY terminal.
+    TerminalResize {
+        terminal_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    /// Close a daemon PTY terminal.
+    TerminalClose {
+        terminal_id: String,
+    },
     /// `/handoff`: create or inspect a cross-agent handoff via the daemon.
     Handoff {
         session: Option<String>,
@@ -4974,6 +4998,7 @@ impl Tab {
                 | Command::Agent(_)
                 | Command::Board
                 | Command::New
+                | Command::Terminal
                 | Command::Close
                 | Command::Login
                 | Command::Models { .. }
@@ -5280,6 +5305,7 @@ impl Tab {
             }
             Command::Quit => vec![Effect::Quit],
             Command::New => vec![Effect::Open(None)],
+            Command::Terminal => vec![Effect::NewTerminal],
             Command::Close => vec![Effect::Close],
             Command::Board => vec![Effect::Board],
             Command::Sessions(archived) => {

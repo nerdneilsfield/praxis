@@ -108,6 +108,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 fast_image_resize = { version = "5", features = ["image"] }
 arboard = { version = "3.7", features = ["wayland-data-control"] }
 ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
+vt100 = "0.18"
 sysinfo = { version = "0.40", default-features = false, features = ["system"], optional = true }
 unicodeit = "0.2.2"
 comfy-table = { version = "8.0.1", default-features = false }
@@ -133,7 +134,6 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = ["c
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 httpmock = { version = "0.9", default-features = false }
 portable-pty = "0.9"
-vt100 = "0.18"
 insta = "1"
 
 [[bench]]

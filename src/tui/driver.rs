@@ -35,12 +35,15 @@ use crate::{
             SessionHistoryPageResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
             SessionNameParams, SessionNameResult, SessionNotification, SessionRevertResult,
             SessionRunState, SessionSummary, SessionWatchesParams, SessionWatchesResult,
-            SessionsListParams, SessionsListResult, TrustStatusKind, TurnCancelParams,
-            TurnCancelResult, TurnStartParams, TurnStartResult, WatchNotification,
-            WorkspaceCompleteParams, WorkspaceCompleteResult, WorkspaceConfigParams,
-            WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceFileReadParams,
-            WorkspaceFileReadResult, WorkspaceFileWriteParams, WorkspaceFileWriteResult,
-            WorkspaceGitResult, WorkspaceTrustParams, WorkspaceTrustResult,
+            SessionsListParams, SessionsListResult, TerminalCloseParams, TerminalCreateParams,
+            TerminalInfo, TerminalListParams, TerminalListResult, TerminalOutputNotification,
+            TerminalResizeParams, TerminalSubscribeParams, TerminalWriteParams, TrustStatusKind,
+            TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
+            WatchNotification, WorkspaceCompleteParams, WorkspaceCompleteResult,
+            WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult,
+            WorkspaceFileReadParams, WorkspaceFileReadResult, WorkspaceFileWriteParams,
+            WorkspaceFileWriteResult, WorkspaceGitResult, WorkspaceTrustParams,
+            WorkspaceTrustResult,
         },
     },
     schedule::format_local,
@@ -97,6 +100,22 @@ type BoardData = (
 );
 
 type InboxWork = (u64, RpcTarget, Option<Arc<RpcClient>>, InboxAction, Reply);
+
+enum PtyWork {
+    Write {
+        target: RpcTarget,
+        client: Option<Arc<RpcClient>>,
+        terminal_id: String,
+        data: Vec<u8>,
+    },
+    Resize {
+        target: RpcTarget,
+        client: Option<Arc<RpcClient>>,
+        terminal_id: String,
+        cols: u16,
+        rows: u16,
+    },
+}
 
 pub(super) struct StatusOverview {
     pub daemon: DaemonStatusResult,
@@ -289,6 +308,26 @@ enum Msg {
     McpCount(usize, usize),
     SkillsLoaded(Vec<(String, String)>),
     WorkspaceFilesLoaded(Vec<String>),
+    TerminalOpened {
+        tab_id: u64,
+        info: TerminalInfo,
+    },
+    TerminalOpenFailed {
+        tab_id: u64,
+        error: String,
+    },
+    TerminalDisconnected {
+        tab_id: u64,
+        error: String,
+    },
+    TerminalsSynced {
+        targets: Vec<(u64, String)>,
+        result: std::result::Result<Vec<TerminalInfo>, String>,
+    },
+    TerminalOutput {
+        tab_id: u64,
+        notif: TerminalOutputNotification,
+    },
     Quit,
 }
 
@@ -304,10 +343,12 @@ struct Driver {
     target: RpcTarget,
     client: Option<Arc<RpcClient>>,
     tab_subs: HashMap<u64, (String, AbortHandle)>,
+    terminal_subs: HashMap<u64, (String, AbortHandle)>,
     btw_tasks: HashMap<u64, BtwTask>,
     tabs_restored: bool,
     tabs_path: Option<PathBuf>,
     inbox_tx: UnboundedSender<InboxWork>,
+    pty_tx: UnboundedSender<PtyWork>,
     term: Term<BufWriter<Stdout>>,
     alt: Option<ratatui::Terminal<CrosstermBackend<Stdout>>>,
     tx: UnboundedSender<Msg>,
@@ -602,6 +643,8 @@ fn run_inner(
     let _guard = Guard;
     theme::init(app.cfg.theme);
     let (width, height, top) = setup(!app.cfg.fullscreen)?;
+    app.layout.screen_width = width;
+    app.layout.screen_height = height;
     if app.cfg.fullscreen {
         app.pictures.detect(app.cfg.images);
     }
@@ -639,6 +682,59 @@ fn run_inner(
             let _ = inbox_msg_tx.send(Msg::Reply(tab, reply, result));
         }
     });
+    let (pty_tx, mut pty_rx) = unbounded_channel::<PtyWork>();
+    let pty_handle = runtime.spawn(async move {
+        while let Some(work) = pty_rx.recv().await {
+            match work {
+                PtyWork::Write {
+                    target,
+                    client,
+                    terminal_id,
+                    data,
+                } => {
+                    if let Ok(client) = rpc_connect(&target, client).await {
+                        let data_base64 = base64::engine::general_purpose::STANDARD.encode(&data);
+                        if let Err(err) = client
+                            .request::<_, crate::rpc::types::EmptyResult>(
+                                "terminal/write",
+                                TerminalWriteParams {
+                                    terminal_id,
+                                    data_base64,
+                                    origin: None,
+                                },
+                            )
+                            .await
+                        {
+                            tracing::warn!(error = %rpc_error(err), "terminal/write failed");
+                        }
+                    }
+                }
+                PtyWork::Resize {
+                    target,
+                    client,
+                    terminal_id,
+                    cols,
+                    rows,
+                } => {
+                    if let Ok(client) = rpc_connect(&target, client).await
+                        && let Err(err) = client
+                            .request::<_, crate::rpc::types::EmptyResult>(
+                                "terminal/resize",
+                                TerminalResizeParams {
+                                    terminal_id,
+                                    cols,
+                                    rows,
+                                    origin: None,
+                                },
+                            )
+                            .await
+                    {
+                        tracing::warn!(error = %rpc_error(err), "terminal/resize failed");
+                    }
+                }
+            }
+        }
+    });
     let watch_handle = (!standalone).then(|| {
         runtime.spawn(watch_loop(
             tx.clone(),
@@ -652,10 +748,12 @@ fn run_inner(
         target,
         client,
         tab_subs: HashMap::new(),
+        terminal_subs: HashMap::new(),
         btw_tasks: HashMap::new(),
         tabs_restored,
         tabs_path,
         inbox_tx,
+        pty_tx,
         term: Term::new(
             BufWriter::with_capacity(1 << 16, io::stdout()),
             Size::new(width, height),
@@ -701,7 +799,11 @@ fn run_inner(
         handle.abort();
     }
     inbox_handle.abort();
+    pty_handle.abort();
     for (_, (_, handle)) in driver.tab_subs.drain() {
+        handle.abort();
+    }
+    for (_, (_, handle)) in driver.terminal_subs.drain() {
         handle.abort();
     }
     driver.alt = None;
@@ -864,7 +966,8 @@ impl Driver {
                 event = events.next() => match event {
                     #[cfg(unix)]
                     Some(Ok(Event::Key(key))) if key.code == KeyCode::Char('z')
-                        && key.modifiers == KeyModifiers::CONTROL && key.kind == KeyEventKind::Press => {
+                        && key.modifiers == KeyModifiers::CONTROL && key.kind == KeyEventKind::Press
+                        && !(self.app.active_terminal.is_some() && self.app.popups.is_empty()) => {
                         drop(events);
                         self.suspend()?;
                         events = EventStream::new();
@@ -1023,6 +1126,7 @@ impl Driver {
             Event::Paste(text) => {
                 self.app.leader = false;
                 self.app.body = None;
+                let mut paste_effects = Vec::new();
                 if let Some(board) = &mut self.app.board {
                     if let Some((_, _, editor)) = &mut board.input {
                         editor.paste(&text);
@@ -1040,8 +1144,14 @@ impl Driver {
                         super::app::FilePrompt::ReplaceFind { find, .. } => find.push_str(&clean),
                         super::app::FilePrompt::ReplaceWith { with, .. } => with.push_str(&clean),
                     }
-                } else if self.app.active_file.is_some() && !self.app.popups.is_empty() {
+                } else if (self.app.active_file.is_some() || self.app.active_terminal.is_some())
+                    && !self.app.popups.is_empty()
+                {
                     self.app.paste(&text);
+                } else if let Some(tid) = self.app.active_terminal
+                    && self.app.popups.is_empty()
+                {
+                    paste_effects = self.app.paste_terminal(tid, &text);
                 } else if let Some(fid) = self.app.active_file
                     && self.app.popups.is_empty()
                     && let Some(doc) = self.app.file_mut(fid)
@@ -1065,7 +1175,7 @@ impl Driver {
                             Err(err) => self.app.hint = Some(err),
                         }
                     }
-                } else if self.app.active_file.is_none() {
+                } else if self.app.active_file.is_none() && self.app.active_terminal.is_none() {
                     // After `/image ` or `/open ` the paste is the argument, not an attachment.
                     let draft = self.app.editor.text();
                     let trimmed = draft.trim_start();
@@ -1079,7 +1189,7 @@ impl Driver {
                         None => self.app.paste(&text),
                     }
                 }
-                Vec::new()
+                paste_effects
             }
             Event::Mouse(mouse) if self.app.board.is_none() => self.app.mouse(mouse),
             Event::Resize(..) => {
@@ -1096,12 +1206,14 @@ impl Driver {
     /// written again; a new height only moves the bottom area.
     fn resized(&mut self) -> Result<()> {
         self.dirty = true;
+        let (width, height) = crossterm::terminal::size()?;
+        let size = Size::new(width, height);
+        let resize_effects = self.app.sync_terminal_size(size);
+        self.effects(resize_effects);
         // The full-screen layout is drawn from the records on every frame.
         if self.app.cfg.fullscreen {
             return Ok(());
         }
-        let (width, height) = crossterm::terminal::size()?;
-        let size = Size::new(width, height);
         if width != self.term.size().width {
             self.term.set_size(size)?;
             if !self.app.compact_inline() {
@@ -1182,6 +1294,36 @@ impl Driver {
                 for (tab_id, session, after, snapshot_only) in reconnect {
                     self.ensure_subscribed(tab_id, &session, after, snapshot_only);
                 }
+                let reconnect_terms: Vec<(u64, String)> = self
+                    .app
+                    .terminals
+                    .iter()
+                    .filter_map(|term| term.terminal_id.as_ref().map(|tid| (term.id, tid.clone())))
+                    .collect();
+                for (tab_id, _) in &reconnect_terms {
+                    if let Some((_, handle)) = self.terminal_subs.remove(tab_id) {
+                        handle.abort();
+                    }
+                }
+                if !reconnect_terms.is_empty() {
+                    let (target, client) = self.rpc_slot();
+                    let tx = self.tx.clone();
+                    tokio::spawn(async move {
+                        let result = async {
+                            let client = rpc_connect(&target, client).await?;
+                            let list: TerminalListResult = client
+                                .request("terminal/list", TerminalListParams::default())
+                                .await
+                                .map_err(|e| rpc_error(e).to_string())?;
+                            Ok::<_, String>(list.terminals)
+                        }
+                        .await;
+                        let _ = tx.send(Msg::TerminalsSynced {
+                            targets: reconnect_terms,
+                            result,
+                        });
+                    });
+                }
                 self.refresh_branch();
                 self.refresh_skills();
                 self.refresh_workspace_files();
@@ -1198,7 +1340,9 @@ impl Driver {
                 effort,
             } => {
                 let mut effects = Vec::new();
-                let is_active = self.app.active_file.is_none() && self.app.id == id;
+                let is_active = self.app.active_file.is_none()
+                    && self.app.active_terminal.is_none()
+                    && self.app.id == id;
                 if let Some(tab) = self.app.find(id)
                     && tab.session.as_deref() == Some(&session)
                 {
@@ -1238,7 +1382,9 @@ impl Driver {
                 effects
             }
             Msg::SubEvent(id, session, event) => {
-                let is_active = self.app.active_file.is_none() && self.app.id == id;
+                let is_active = self.app.active_file.is_none()
+                    && self.app.active_terminal.is_none()
+                    && self.app.id == id;
                 let spawned = (event.kind == "agent_spawned").then(|| event.payload.clone());
                 if let Some(tab) = self.app.find(id)
                     && tab.session.as_deref() == Some(&session)
@@ -1281,8 +1427,11 @@ impl Driver {
                 Vec::new()
             }
             Msg::SubDelta(id, session, turn_id, delta, kind) => {
-                let is_active = self.app.active_file.is_none() && self.app.id == id;
-                let is_visible = (self.app.active_file.is_none()
+                let is_active = self.app.active_file.is_none()
+                    && self.app.active_terminal.is_none()
+                    && self.app.id == id;
+                let is_visible = ((self.app.active_file.is_none()
+                    && self.app.active_terminal.is_none())
                     || self.app.split_doc == self.app.active_file)
                     && self.app.id == id;
                 let board_open = self.app.board.is_some();
@@ -1756,7 +1905,7 @@ impl Driver {
                             self.app.hint = Some(if self.app.sessions_include_archived {
                                 "此工作区没有会话".into()
                             } else {
-                                "此工作区没有未归档会话（可用 /sessions archived 查看）".into()
+                                "此工作区没有会话（可用 /sessions archived 查看归档）".into()
                             });
                         } else {
                             self.app
@@ -2111,6 +2260,79 @@ impl Driver {
                 self.app.set_workspace_files(files);
                 Vec::new()
             }
+            Msg::TerminalOpened { tab_id, info } => {
+                let terminal_id = info.terminal_id.clone();
+                let effects = self.app.terminal_opened(tab_id, info);
+                if self.app.terminal(tab_id).is_some() {
+                    self.ensure_terminal_subscribed(tab_id, &terminal_id);
+                }
+                effects
+            }
+            Msg::TerminalOpenFailed { tab_id, error } => {
+                self.app.terminal_open_failed(tab_id, error);
+                Vec::new()
+            }
+            Msg::TerminalDisconnected { tab_id, error } => {
+                if let Some((_, handle)) = self.terminal_subs.remove(&tab_id) {
+                    handle.abort();
+                }
+                self.app.terminal_disconnected(tab_id, error);
+                Vec::new()
+            }
+            Msg::TerminalsSynced { targets, result } => {
+                match result {
+                    Ok(terminals) => {
+                        let by_id: HashMap<String, TerminalInfo> = terminals
+                            .into_iter()
+                            .map(|t| (t.terminal_id.clone(), t))
+                            .collect();
+                        for (tab_id, terminal_id) in targets {
+                            let Some(term) = self.app.terminal(tab_id) else {
+                                continue;
+                            };
+                            if term.terminal_id.as_deref() != Some(terminal_id.as_str())
+                                || self.terminal_subs.contains_key(&tab_id)
+                            {
+                                continue;
+                            }
+                            match by_id.get(&terminal_id) {
+                                Some(info) if info.alive => {
+                                    self.ensure_terminal_subscribed(tab_id, &terminal_id);
+                                }
+                                Some(info) => {
+                                    self.app.terminal_exited(tab_id, info.exit_code);
+                                }
+                                None => {
+                                    self.app.terminal_closed_remotely(tab_id);
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        for (tab_id, terminal_id) in targets {
+                            let Some(term) = self.app.terminal(tab_id) else {
+                                continue;
+                            };
+                            if term.terminal_id.as_deref() == Some(terminal_id.as_str())
+                                && term.alive
+                                && !self.terminal_subs.contains_key(&tab_id)
+                            {
+                                self.app.terminal_disconnected(tab_id, error.clone());
+                            }
+                        }
+                    }
+                }
+                Vec::new()
+            }
+            Msg::TerminalOutput { tab_id, notif } => {
+                if notif.exited
+                    && let Some((_, handle)) = self.terminal_subs.remove(&tab_id)
+                {
+                    handle.abort();
+                }
+                self.app.terminal_output(tab_id, notif);
+                Vec::new()
+            }
             Msg::Quit => vec![(self.app.id, Effect::Quit)],
         };
         self.effects(effects);
@@ -2157,6 +2379,10 @@ impl Driver {
         self.dirty = false;
         self.last_draw = Instant::now();
         self.sync_alt()?;
+        if let Some(size) = self.alt.as_ref().and_then(|alt| alt.size().ok()) {
+            let resize_effects = self.app.sync_terminal_size(size);
+            self.effects(resize_effects);
+        }
         if let Some(alt) = &mut self.alt {
             alt.draw(|frame| view::fullscreen(&mut self.app, frame))?;
             self.fetch_images();
@@ -2203,6 +2429,7 @@ impl Driver {
         let want = self.app.cfg.fullscreen
             || self.app.board.is_some()
             || self.app.active_file.is_some()
+            || self.app.active_terminal.is_some()
             || self.app.file_peek.is_some()
             || self.app.popups.last().is_some_and(Popup::fullscreen);
         if want && self.alt.is_none() {
@@ -2398,6 +2625,42 @@ impl Driver {
                 handle.abort();
             }
         }
+        let dead_terms: Vec<u64> = self
+            .terminal_subs
+            .keys()
+            .copied()
+            .filter(|id| self.app.terminal(*id).is_none())
+            .collect();
+        for id in dead_terms {
+            if let Some((_, handle)) = self.terminal_subs.remove(&id) {
+                handle.abort();
+            }
+        }
+    }
+
+    fn ensure_terminal_subscribed(&mut self, tab_id: u64, terminal_id: &str) {
+        if self
+            .terminal_subs
+            .get(&tab_id)
+            .is_some_and(|(id, _)| id == terminal_id)
+        {
+            return;
+        }
+        if let Some((_, prev)) = self.terminal_subs.remove(&tab_id) {
+            prev.abort();
+        }
+        let (target, client) = self.rpc_slot();
+        let tx = self.tx.clone();
+        let tid_owned = terminal_id.to_owned();
+        let handle = tokio::spawn(subscribe_terminal_task(
+            tab_id,
+            tid_owned.clone(),
+            target,
+            client,
+            tx,
+        ));
+        self.terminal_subs
+            .insert(tab_id, (tid_owned, handle.abort_handle()));
     }
 
     /// Read an image file synchronously so follow-up keystrokes preserve cursor order.
@@ -3394,7 +3657,83 @@ impl Driver {
             | Effect::EditFile(_)
             | Effect::PreviewFile(_)
             | Effect::OpenArtifact(_)
-            | Effect::Files => {}
+            | Effect::Files
+            | Effect::NewTerminal => {}
+            Effect::OpenTerminal {
+                tab_id,
+                workspace,
+                cols,
+                rows,
+            } => {
+                tokio::spawn(async move {
+                    let res = async {
+                        let client = rpc_connect(&target, client).await?;
+                        let info: TerminalInfo = client
+                            .request(
+                                "terminal/create",
+                                TerminalCreateParams {
+                                    workspace: Some(workspace.to_string_lossy().into_owned()),
+                                    session_id: None,
+                                    cols: Some(cols),
+                                    rows: Some(rows),
+                                    title: None,
+                                    origin: None,
+                                },
+                            )
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())?;
+                        Ok::<_, String>(info)
+                    }
+                    .await;
+                    match res {
+                        Ok(info) => {
+                            let _ = tx.send(Msg::TerminalOpened { tab_id, info });
+                        }
+                        Err(error) => {
+                            let _ = tx.send(Msg::TerminalOpenFailed { tab_id, error });
+                        }
+                    }
+                });
+            }
+            Effect::TerminalWrite { terminal_id, data } => {
+                let _ = self.pty_tx.send(PtyWork::Write {
+                    target,
+                    client,
+                    terminal_id,
+                    data,
+                });
+            }
+            Effect::TerminalResize {
+                terminal_id,
+                cols,
+                rows,
+            } => {
+                let _ = self.pty_tx.send(PtyWork::Resize {
+                    target,
+                    client,
+                    terminal_id,
+                    cols,
+                    rows,
+                });
+            }
+            Effect::TerminalClose { terminal_id } => {
+                if let Some((_, handle)) = self.terminal_subs.remove(&tab) {
+                    handle.abort();
+                }
+                tokio::spawn(async move {
+                    if let Ok(client) = rpc_connect(&target, client).await {
+                        let _ = client
+                            .request::<_, crate::rpc::types::EmptyResult>(
+                                "terminal/close",
+                                TerminalCloseParams {
+                                    terminal_id,
+                                    origin: None,
+                                },
+                            )
+                            .await;
+                    }
+                });
+            }
             Effect::RefreshWorkspaceFiles => self.refresh_workspace_files(),
             Effect::Handoff { session, command } => {
                 tokio::spawn(async move {
@@ -5356,4 +5695,66 @@ fn write_handoff_output(raw_path: &str, prompt: &str) -> std::result::Result<Pat
         )
     })?;
     Ok(out_path)
+}
+
+async fn subscribe_terminal_task(
+    tab_id: u64,
+    terminal_id: String,
+    target: RpcTarget,
+    existing: Option<Arc<RpcClient>>,
+    tx: UnboundedSender<Msg>,
+) {
+    let client = match rpc_connect(&target, existing).await {
+        Ok(client) => client,
+        Err(error) => {
+            let _ = tx.send(Msg::TerminalDisconnected { tab_id, error });
+            return;
+        }
+    };
+    let mut sub = match client
+        .subscribe::<_, TerminalOutputNotification>(
+            "terminal/subscribe",
+            TerminalSubscribeParams {
+                terminal_id: terminal_id.clone(),
+                origin: None,
+            },
+            "terminal/unsubscribe",
+        )
+        .await
+    {
+        Ok(sub) => sub,
+        Err(error) => {
+            let _ = tx.send(Msg::TerminalDisconnected {
+                tab_id,
+                error: rpc_error(error).to_string(),
+            });
+            return;
+        }
+    };
+    while let Some(item) = sub.next().await {
+        match item {
+            Ok(notif) => {
+                let exited = notif.exited;
+                if tx.send(Msg::TerminalOutput { tab_id, notif }).is_err() || exited {
+                    return;
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    terminal_id = %terminal_id,
+                    error = %error,
+                    "terminal subscription stream error"
+                );
+                let _ = tx.send(Msg::TerminalDisconnected {
+                    tab_id,
+                    error: format!("终端订阅中断: {error}"),
+                });
+                return;
+            }
+        }
+    }
+    let _ = tx.send(Msg::TerminalDisconnected {
+        tab_id,
+        error: "终端订阅已断开".into(),
+    });
 }

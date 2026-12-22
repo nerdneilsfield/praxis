@@ -239,6 +239,8 @@ fn tail(tab: &Tab, width: u16, height: Option<u16>) -> Vec<Line<'static>> {
 /// area. `reflow` has been dealt with by the caller.
 pub fn paint<W: std::io::Write>(app: &mut App, term: &mut Term<W>) -> std::io::Result<()> {
     let full = term.size().width;
+    app.layout.screen_width = full;
+    app.layout.screen_height = term.size().height;
     let (x, width) = column(app, full);
     let mut inline_height = None;
     let updates = std::mem::take(&mut app.panel_updates);
@@ -503,6 +505,23 @@ fn tab_bar(app: &App, width: u16) -> (Line<'static>, Vec<(u16, u16)>) {
                 names.push(title);
                 marks.push(mark);
             }
+            super::app::TabEntry::Terminal(id) => {
+                let (title, mark) = app
+                    .terminal(id)
+                    .map(|term| {
+                        let mark = if term.error.is_some() {
+                            Some("!")
+                        } else if !term.alive {
+                            Some("■")
+                        } else {
+                            None
+                        };
+                        (format!(">_ {}", term.title), mark)
+                    })
+                    .unwrap_or_else(|| (">_ 终端".to_owned(), None));
+                names.push(title);
+                marks.push(mark);
+            }
         }
     }
     let count = entries.len().max(1);
@@ -554,6 +573,7 @@ fn tab_bar(app: &App, width: u16) -> (Line<'static>, Vec<(u16, u16)>) {
     let used = spans_width(&spans);
     if app.cfg.fullscreen
         && app.active_file.is_none()
+        && app.active_terminal.is_none()
         && !app.todo.is_empty()
         && let Some(room) = usize::from(width).checked_sub(used + 2)
     {
@@ -3831,6 +3851,33 @@ fn screen(app: &mut App, area: Rect, buffer: &mut Buffer) {
         .collect();
     let m = margin(area.width);
     app.layout.screen_width = area.width;
+    app.layout.screen_height = area.height;
+    if let Some(tid) = app.active_terminal {
+        app.layout.file_pane = Rect::default();
+        app.layout.todo_heads.clear();
+        app.layout.timeline = Rect::default();
+        app.layout.help = Rect::default();
+        app.layout.options.clear();
+        let has_footer = area.height >= 3;
+        let body_h = if has_footer {
+            area.height - 2
+        } else {
+            area.height.saturating_sub(1)
+        };
+        let body = Rect::new(area.x, area.y + 1, area.width, body_h);
+        app.layout.terminal_area = body;
+        if let Some(term) = app.terminals.iter().find(|t| t.id == tid) {
+            term.render(body, buffer);
+            if has_footer {
+                let status_area = Rect::new(area.x, body.bottom(), area.width, 1);
+                draw_terminal_status(term, app.hint.as_deref(), status_area, buffer);
+            }
+        }
+        if app.popups.last().is_some_and(|p| !p.fullscreen()) {
+            draw_inline_overlay(app, body, buffer);
+        }
+        return;
+    }
     let split_id = app.split_doc.filter(|id| {
         !app.standalone && area.width >= SPLIT_MIN_WIDTH && app.files.iter().any(|d| d.id == *id)
     });
@@ -4133,6 +4180,63 @@ pub(super) fn footer(buffer: &mut Buffer, area: Rect, text: &str) {
     let row = Rect::new(area.x + m, area.bottom() - 1, width, 1);
     Line::raw(" ".repeat(usize::from(width))).render(row, buffer);
     cut(Line::styled(text.to_owned(), theme::muted()), width).render(row, buffer);
+}
+
+fn draw_terminal_status(
+    term: &super::terminal_tab::TerminalTab,
+    hint: Option<&str>,
+    area: Rect,
+    buffer: &mut Buffer,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    Line::styled(" ".repeat(usize::from(area.width)), theme::surface()).render(area, buffer);
+    let mut spans = Vec::new();
+    if let Some(err) = &term.error {
+        spans.push(Span::styled(
+            format!("✕ 终端错误: {err} · Ctrl+X w 关闭"),
+            theme::fg(theme::palette().error).bg(theme::code_bg()),
+        ));
+    } else if !term.alive {
+        let code_part = term
+            .exit_code
+            .map(|c| format!(" (code {c})"))
+            .unwrap_or_default();
+        spans.push(Span::styled(
+            format!("■ 终端已退出{code_part} · Ctrl+X w 关闭"),
+            theme::fg(theme::palette().warn).bg(theme::code_bg()),
+        ));
+    } else {
+        let ws = popup::workspace_label(&term.workspace.to_string_lossy());
+        spans.push(Span::styled(
+            ">_ 终端",
+            theme::accent()
+                .bg(theme::code_bg())
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(format!(" · {ws}"), theme::surface()));
+        if !term.shell.is_empty() {
+            spans.push(Span::styled(format!(" · {}", term.shell), theme::surface()));
+        }
+        if term.scroll_offset > 0 {
+            spans.push(Span::styled(
+                format!(" · [回滚 +{} 行]", term.scroll_offset),
+                theme::fg(theme::palette().warn).bg(theme::code_bg()),
+            ));
+        }
+        spans.push(Span::styled(
+            " · Ctrl+X h/l 切标签 · Ctrl+X w 关闭 · Ctrl+X x 发送 ^X",
+            theme::muted().bg(theme::code_bg()),
+        ));
+    }
+    if let Some(hint) = hint.filter(|h| !h.is_empty()) {
+        spans.push(Span::styled(
+            format!(" · {hint}"),
+            theme::fg(theme::palette().warn).bg(theme::code_bg()),
+        ));
+    }
+    cut(Line::from(spans), area.width).render(area, buffer);
 }
 
 #[derive(Default)]
