@@ -275,7 +275,7 @@ fn doctor_lists_a_config_error_as_a_failed_check() {
     let fixture = Fixture::new("doctor");
     fs::write(
         fixture.root.path().join("config.toml"),
-        "[model]\nname='local/m'\nbogus_key=1\n",
+        "[model]\nname=123\n",
     )
     .unwrap();
     let output = fixture.command().arg("doctor").output().unwrap();
@@ -283,7 +283,7 @@ fn doctor_lists_a_config_error_as_a_failed_check() {
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains("FAIL config"), "{text}");
     assert!(
-        text.contains("bogus_key") && text.contains("config.toml"),
+        text.contains("config.toml") && text.contains("name"),
         "{text}"
     );
     assert!(text.contains("workspace"), "{text}");

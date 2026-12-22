@@ -2,7 +2,11 @@
   "name": "praxis-desktop",
   "version": "0.7.0",
   "private": true,
-  "author": "Praxis",
+  "homepage": "https://github.com/nerdneilsfield/praxis",
+  "author": {
+    "name": "Praxis",
+    "email": "praxis@users.noreply.github.com"
+  },
   "description": "Praxis Desktop — cross-platform desktop client & Connection Hub for Praxis",
   "main": "dist/main/index.js",
   "scripts": {
