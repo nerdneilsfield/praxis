@@ -94,15 +94,17 @@ export const Sidebar: React.FC = () => {
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
         setNewMenuOpen(false);
         setWorktreeOpen(false);
       }
     };
     window.addEventListener("pointerdown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
+    document.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("pointerdown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("keydown", onKeyDown);
     };
   }, [newMenuOpen]);
 
@@ -547,7 +549,11 @@ export const Sidebar: React.FC = () => {
               onBlur={() => void commitRename(s.session_id)}
               onKeyDown={(e) => {
                 if (e.key === "Enter") void commitRename(s.session_id);
-                if (e.key === "Escape") setRenamingId(null);
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setRenamingId(null);
+                }
               }}
               className="w-full rounded border px-1.5 py-0.5 text-xs"
               style={{

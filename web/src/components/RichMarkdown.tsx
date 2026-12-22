@@ -479,14 +479,14 @@ const SingleMarkdownBlock: React.FC<{
       : EMPTY_REHYPE_PLUGINS;
 
   const openFileTarget = (rawTarget: string) => {
-    const target = parseWorkspaceLinkTarget(rawTarget, workspace, baseDir, true);
+    const st = useAppStore.getState();
+    const targetWs = workspace || st.selectedWorkspace || st.defaultWorkspace || "";
+    const target = parseWorkspaceLinkTarget(rawTarget, targetWs || undefined, baseDir, true);
     if (!target.path) return;
     if (onOpenWorkspaceLink) {
       onOpenWorkspaceLink(target.path, target.line);
       return;
     }
-    const st = useAppStore.getState();
-    const targetWs = workspace || st.selectedWorkspace || "";
     if (targetWs) {
       st.openWorkspaceFile({
         workspace: targetWs,
@@ -511,20 +511,31 @@ const SingleMarkdownBlock: React.FC<{
           if (!isBlock) {
             const trimmedCode = raw.trim();
             if (/^file:\/\/(?:localhost)?\/\S+$/i.test(trimmedCode)) {
+              const mergedClass = className
+                ? `${className} cursor-pointer underline decoration-dotted underline-offset-2 hover:decoration-solid`
+                : "cursor-pointer underline decoration-dotted underline-offset-2 hover:decoration-solid";
               return (
-                <a
-                  href={trimmedCode}
+                <code
+                  role="link"
+                  tabIndex={0}
                   onClick={(e) => {
                     e.preventDefault();
+                    e.stopPropagation();
                     openFileTarget(trimmedCode);
                   }}
-                  className="cursor-pointer underline decoration-dotted underline-offset-2 hover:decoration-solid"
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      openFileTarget(trimmedCode);
+                    }
+                  }}
+                  className={mergedClass}
                   title="在文件工作台中打开"
+                  {...props}
                 >
-                  <code className={className} {...props}>
-                    {children}
-                  </code>
-                </a>
+                  {children}
+                </code>
               );
             }
             return (

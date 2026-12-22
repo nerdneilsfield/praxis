@@ -380,9 +380,17 @@ export const App: React.FC = () => {
   const sessionsByIdRef = useRef(sessionsById);
   sessionsByIdRef.current = sessionsById;
 
-  // Auto-select most recent active session if none active
+  const initialAutoSelectedRef = useRef(false);
+
+  // Auto-select most recent active session once on initial load if none active
   useEffect(() => {
-    if (activeSessionId || activeTerminalTabId !== null || !sessionsData?.sessions?.length) return;
+    if (initialAutoSelectedRef.current) return;
+    if (activeSessionId || activeTerminalTabId !== null) {
+      initialAutoSelectedRef.current = true;
+      return;
+    }
+    if (!sessionsData?.sessions?.length) return;
+    initialAutoSelectedRef.current = true;
     const firstActive = sessionsData.sessions.find((s) => !s.archived_at);
     if (firstActive) {
       selectSession(firstActive.session_id);
@@ -391,6 +399,14 @@ export const App: React.FC = () => {
 
   // Global keyboard shortcuts aligned with TUI & modern desktop agents
   useEffect(() => {
+    const isEditableTarget = (el: HTMLElement | null): boolean =>
+      Boolean(
+        el &&
+          (el.tagName === "INPUT" ||
+            el.tagName === "TEXTAREA" ||
+            el.isContentEditable ||
+            el.closest(".cm-editor")),
+      );
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "k") {
         e.preventDefault();
@@ -444,17 +460,12 @@ export const App: React.FC = () => {
         !e.shiftKey &&
         (e.key === "/" || e.code === "Slash")
       ) {
-        e.preventDefault();
-        useAppStore.getState().switchMruTab(1);
+        if (!isEditableTarget(document.activeElement as HTMLElement | null)) {
+          e.preventDefault();
+          useAppStore.getState().switchMruTab(1);
+        }
       } else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && /^Digit[1-6]$/.test(e.code)) {
-        const activeEl = document.activeElement as HTMLElement | null;
-        const isEditable =
-          activeEl &&
-          (activeEl.tagName === "INPUT" ||
-            activeEl.tagName === "TEXTAREA" ||
-            activeEl.isContentEditable ||
-            Boolean(activeEl.closest(".cm-editor")));
-        if (!isEditable) {
+        if (!isEditableTarget(document.activeElement as HTMLElement | null)) {
           const idx = Number(e.code.slice("Digit".length)) - 1;
           const stage = STAGE_VIEWS[idx];
           if (stage) {
@@ -463,14 +474,7 @@ export const App: React.FC = () => {
           }
         }
       } else if (e.altKey && !e.ctrlKey && !e.metaKey && (/^[7-9]$/.test(e.key) || /^Digit[7-9]$/.test(e.code))) {
-        const activeEl = document.activeElement as HTMLElement | null;
-        const isEditable =
-          activeEl &&
-          (activeEl.tagName === "INPUT" ||
-            activeEl.tagName === "TEXTAREA" ||
-            activeEl.isContentEditable ||
-            Boolean(activeEl.closest(".cm-editor")));
-        if (!isEditable) {
+        if (!isEditableTarget(document.activeElement as HTMLElement | null)) {
           const digit = /^[7-9]$/.test(e.key) ? e.key : e.code.slice("Digit".length);
           const idx = Number(digit) - 1;
           const st = useAppStore.getState();
@@ -495,6 +499,8 @@ export const App: React.FC = () => {
           }
         }
       } else if (e.key === "Escape" && useAppStore.getState().activeModal) {
+        e.preventDefault();
+        e.stopPropagation();
         setActiveModal(null);
       }
     };
@@ -507,9 +513,25 @@ export const App: React.FC = () => {
     document.title = remoteHost ? `Praxis · ${remoteHost}` : "Praxis · Workbench";
   }, [remoteHost]);
 
+  const openFileTarget = useAppStore((s) => s.openFileTarget);
   const activeSummary = activeSessionId ? sessionsById.get(activeSessionId) : undefined;
   const activeWorkspace =
     activeSummary?.workspace || selectedWorkspace || auth?.default_workspace || "";
+  const [filesTargetWorkspace, setFilesTargetWorkspace] = useState<string | null>(null);
+  useEffect(() => {
+    if (viewMode !== "files") {
+      setFilesTargetWorkspace(null);
+    } else if (openFileTarget?.workspace) {
+      setFilesTargetWorkspace(openFileTarget.workspace);
+    }
+  }, [viewMode, openFileTarget?.nonce, openFileTarget?.workspace]);
+  useEffect(() => {
+    setFilesTargetWorkspace(null);
+  }, [activeWorkspace]);
+  const filesWorkspace =
+    viewMode === "files"
+      ? openFileTarget?.workspace || filesTargetWorkspace || activeWorkspace
+      : activeWorkspace;
 
   // Reconcile persisted standalone terminal tabs against live daemon PTYs on connect/reconnect
   useEffect(() => {
@@ -1224,9 +1246,9 @@ export const App: React.FC = () => {
           ) : viewMode === "files" ? (
             <Suspense fallback={<PanelFallback />}>
               <FileWorkbenchPanel
-                key={`fs-${activeWorkspace}`}
+                key={`fs-${filesWorkspace}`}
                 sessionId={activeSessionId ?? ""}
-                workspace={activeWorkspace}
+                workspace={filesWorkspace}
                 fullScreen
                 onToggleFullScreen={() => toggleStudioFullscreen("files")}
               />

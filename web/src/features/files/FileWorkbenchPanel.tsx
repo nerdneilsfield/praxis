@@ -242,6 +242,25 @@ function decodeFileBytes(bytes: Uint8Array, path: string): DecodedFileContent {
   }
 }
 
+function trimIncompleteTrailingUtf8(bytes: Uint8Array): Uint8Array {
+  const len = bytes.length;
+  if (len === 0) return bytes;
+  let i = len - 1;
+  let cont = 0;
+  while (i > 0 && cont < 3 && (bytes[i] & 0xc0) === 0x80) {
+    i--;
+    cont++;
+  }
+  const lead = bytes[i];
+  if ((lead & 0x80) === 0) return bytes;
+  let expected = 0;
+  if ((lead & 0xe0) === 0xc0 && lead >= 0xc2) expected = 2;
+  else if ((lead & 0xf0) === 0xe0) expected = 3;
+  else if ((lead & 0xf8) === 0xf0 && lead <= 0xf4) expected = 4;
+  else return bytes;
+  return len - i < expected ? bytes.subarray(0, i) : bytes;
+}
+
 function decodeBase64ForTab(b64: string, path: string): DecodedFileContent {
   const bytes = base64ToBytes(b64);
   if (!bytes) return { kind: "binary" };
@@ -776,7 +795,8 @@ export const FileWorkbenchPanel: React.FC<{
       } catch (err) {
         if (!isRpcSizeLimitError(err)) throw err;
         const chunk = await fetchRawPreviewChunk(workspace, reqPath, OVERSIZED_PREVIEW_BYTES);
-        const decoded = decodeFileBytes(chunk.bytes, reqPath);
+        const previewBytes = chunk.truncated ? trimIncompleteTrailingUtf8(chunk.bytes) : chunk.bytes;
+        const decoded = decodeFileBytes(previewBytes, reqPath);
         if (decoded.kind === "utf8") {
           text = decoded.text;
         } else if (decoded.kind === "lossy") {
@@ -786,7 +806,7 @@ export const FileWorkbenchPanel: React.FC<{
           isBinary = true;
         }
         truncatedInfo = {
-          previewBytes: chunk.bytes.length,
+          previewBytes: previewBytes.length,
           totalBytes: chunk.totalBytes,
         };
       }
@@ -1065,7 +1085,15 @@ export const FileWorkbenchPanel: React.FC<{
   };
 
   const commitSaveAs = async () => {
-    if (!activeTab || !saveAsPath.trim()) return;
+    if (
+      !activeTab ||
+      activeTab.isBinary ||
+      activeTab.truncatedInfo ||
+      activeTab.isLossyUtf8 ||
+      !saveAsPath.trim()
+    ) {
+      return;
+    }
     const nextPath = saveAsPath.trim();
     setSaving(true);
     try {
@@ -2030,7 +2058,7 @@ export const FileWorkbenchPanel: React.FC<{
                 )}
               </button>
 
-              {!activeTab.isBinary && !activeTab.truncatedInfo && (
+              {!activeTab.isBinary && !activeTab.truncatedInfo && !activeTab.isLossyUtf8 && (
                 <button
                   type="button"
                   onClick={() => {
@@ -2059,7 +2087,7 @@ export const FileWorkbenchPanel: React.FC<{
           </div>
 
           {/* Save As bar */}
-          {saveAsOpen && (
+          {saveAsOpen && !activeTab.isBinary && !activeTab.truncatedInfo && !activeTab.isLossyUtf8 && (
             <div
               className="flex items-center gap-1.5 border-b px-2.5 py-1.5"
               style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
@@ -2508,7 +2536,7 @@ export const FileWorkbenchPanel: React.FC<{
                 <iframe
                   key={`${activeTab.path}:${htmlAllowScripts ? "js" : "safe"}`}
                   title={activeTab.path}
-                  sandbox={htmlAllowScripts ? "allow-scripts allow-downloads allow-popups" : ""}
+                  sandbox={htmlAllowScripts ? "allow-scripts allow-downloads" : ""}
                   srcDoc={activeTab.content}
                   className="min-h-0 w-full flex-1 rounded border bg-white"
                   style={{ borderColor: "var(--border-subtle)" }}

@@ -1388,6 +1388,7 @@ export const useAppStore = create<AppStore>((set, get) => {
       const tabMru = removeTabKeys(s.tabMru, removeSet, TAB_MRU_KEY, MAX_TAB_MRU);
       const pinnedTabs = removeTabKeys(s.pinnedTabs, removeSet, PINNED_TABS_KEY);
       let activeSessionId = s.activeSessionId;
+      let activeTerminalTabId = s.activeTerminalTabId;
       if (activeSessionId === sessionId) {
         const openSet = new Set(openTabs);
         const nextMru = tabMru
@@ -1395,7 +1396,23 @@ export const useAppStore = create<AppStore>((set, get) => {
           .find((p): p is { kind: "session"; id: string } => p?.kind === "session" && openSet.has(p.id));
         activeSessionId = nextMru?.id ?? openTabs[openTabs.length - 1] ?? null;
       }
-      return { openTabs, tabMru, pinnedTabs, activeSessionId };
+      if (
+        openTabs.length === 0 &&
+        activeSessionId === null &&
+        activeTerminalTabId === null &&
+        s.openTerminalTabs.length > 0
+      ) {
+        const openTermSet = new Set(s.openTerminalTabs.map((t) => t.id));
+        const nextTermMru = tabMru
+          .map(parseTabKey)
+          .find(
+            (p): p is { kind: "terminal"; id: string } =>
+              p?.kind === "terminal" && openTermSet.has(p.id),
+          );
+        activeTerminalTabId =
+          nextTermMru?.id ?? s.openTerminalTabs[s.openTerminalTabs.length - 1].id;
+      }
+      return { openTabs, tabMru, pinnedTabs, activeSessionId, activeTerminalTabId };
     }),
 
   openTerminalTab: (tab) =>

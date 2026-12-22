@@ -358,6 +358,9 @@ export const TabBar: React.FC<TabBarProps> = ({
     ],
   );
 
+  const allSortedRef = useRef(allSorted);
+  allSortedRef.current = allSorted;
+
   // Sync hoverState.tab if metadata updated while card is open
   useEffect(() => {
     setHoverState((prev) => {
@@ -427,18 +430,21 @@ export const TabBar: React.FC<TabBarProps> = ({
 
   const closeSingleTab = useCallback(
     (tab: TabItem) => {
-      setHoverState((prev) => (prev?.tab.key === tab.key ? null : prev));
+      clearHoverTimers();
+      setHoverState(null);
       if (tab.kind === "session") {
         closeTab(tab.id);
       } else {
         onCloseTerminalTab(tab.id);
       }
     },
-    [closeTab, onCloseTerminalTab],
+    [clearHoverTimers, closeTab, onCloseTerminalTab],
   );
 
   const archiveAndCloseSession = useCallback(
     async (sessionId: string) => {
+      clearHoverTimers();
+      setHoverState(null);
       try {
         await rpc.call("session/archive", { session_id: sessionId, archived: true });
         await queryClient.invalidateQueries({ queryKey: ["sessions"] });
@@ -448,7 +454,7 @@ export const TabBar: React.FC<TabBarProps> = ({
         pushToast("error", `归档失败: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [closeTab, pushToast, queryClient],
+    [clearHoverTimers, closeTab, pushToast, queryClient],
   );
 
   const submitRename = useCallback(async () => {
@@ -524,6 +530,8 @@ export const TabBar: React.FC<TabBarProps> = ({
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
         setContextMenu(null);
         setRenameState(null);
         setManagerOpen(false);
@@ -553,7 +561,17 @@ export const TabBar: React.FC<TabBarProps> = ({
       clearHoverTimers();
       const rect = el.getBoundingClientRect();
       hoverOpenTimerRef.current = window.setTimeout(() => {
-        setHoverState({ tab, rect });
+        hoverOpenTimerRef.current = null;
+        if (!el.isConnected) return;
+        const st = useAppStore.getState();
+        const stillOpen =
+          tab.kind === "session"
+            ? st.openTabs.includes(tab.id)
+            : st.openTerminalTabs.some((t) => t.id === tab.id);
+        if (!stillOpen) return;
+        const latest = allSortedRef.current.find((t) => t.key === tab.key);
+        if (!latest) return;
+        setHoverState({ tab: latest, rect });
       }, 240);
     },
     [clearHoverTimers, contextMenu, managerOpen, renameState],
