@@ -290,11 +290,13 @@ jobs:
           mkdir -p tap/Casks tap/bucket
           ./scripts/homebrew-cask.sh "$version" SHA256SUMS > tap/Casks/praxis.rb
           ./scripts/homebrew-cask.sh --remote "$version" SHA256SUMS > tap/Casks/praxis-remote.rb
+          ./scripts/homebrew-cask.sh --desktop "$version" SHA256SUMS > tap/Casks/praxis-desktop.rb
           ./scripts/scoop-manifest.sh "$version" SHA256SUMS > tap/bucket/praxis-remote.json
+          ./scripts/scoop-manifest.sh --desktop "$version" SHA256SUMS > tap/bucket/praxis-desktop.json
           cd tap
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Casks/praxis.rb Casks/praxis-remote.rb bucket/praxis-remote.json
+          git add Casks/praxis.rb Casks/praxis-remote.rb Casks/praxis-desktop.rb bucket/praxis-remote.json bucket/praxis-desktop.json
           if git diff --cached --quiet; then
             echo "cask already at $version"
           else
