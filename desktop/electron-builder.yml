@@ -1,5 +1,5 @@
 appId: ai.praxis.desktop
-productName: Praxis
+productName: Praxis Desktop
 directories:
   output: release
   buildResources: assets
@@ -16,19 +16,28 @@ mac:
   icon: assets/icon.png
   category: public.app-category.developer-tools
   identity: null
+  artifactName: praxis-desktop-${version}-macos-${arch}.${ext}
   target:
     - dmg
 linux:
   icon: assets/icon.png
   category: Development
+  executableName: praxis-desktop
+  artifactName: praxis-desktop-${version}-linux-${arch}.${ext}
+  desktop:
+    entry:
+      Name: Praxis Desktop
+      StartupWMClass: praxis-desktop
   target:
     - AppImage
     - deb
 win:
   icon: assets/icon.png
   signAndEditExecutable: false
+  artifactName: praxis-desktop-${version}-windows-${arch}.${ext}
   target:
     - nsis
 nsis:
   oneClick: false
   allowToChangeInstallationDirectory: true
+  shortcutName: Praxis Desktop

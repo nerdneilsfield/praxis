@@ -21,7 +21,7 @@ export function installApplicationMenu(winMgr: DesktopWindowManager): void {
           {
             role: "appMenu" as const,
             submenu: [
-              { role: "about" as const, label: "关于 Praxis" },
+              { role: "about" as const, label: "关于 Praxis Desktop" },
               { type: "separator" as const },
               { role: "services" as const },
               { type: "separator" as const },
@@ -29,7 +29,7 @@ export function installApplicationMenu(winMgr: DesktopWindowManager): void {
               { role: "hideOthers" as const },
               { role: "unhide" as const },
               { type: "separator" as const },
-              { role: "quit" as const, label: "退出 Praxis" },
+              { role: "quit" as const, label: "退出 Praxis Desktop" },
             ],
           },
         ]

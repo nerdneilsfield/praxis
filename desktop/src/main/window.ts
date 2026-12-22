@@ -222,7 +222,7 @@ export class DesktopWindowManager {
       minWidth: 760,
       minHeight: 560,
       show: false,
-      title: "Praxis · 连接中心",
+      title: "Praxis Desktop · 连接中心",
       icon: iconPath(),
       webPreferences: {
         partition: "persist:hub",
@@ -320,7 +320,7 @@ export class DesktopWindowManager {
       minWidth: 760,
       minHeight: 560,
       show: false,
-      title: `[${profile.name}] Praxis`,
+      title: `[${profile.name}] Praxis Desktop`,
       icon: iconPath(),
       webPreferences: {
         partition,
@@ -481,7 +481,7 @@ export class DesktopWindowManager {
             parent: win,
             width: 980,
             height: 740,
-            title: "Praxis · 文件预览",
+            title: "Praxis Desktop · 文件预览",
             icon: iconPath(),
             webPreferences: {
               partition,

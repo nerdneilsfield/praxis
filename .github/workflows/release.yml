@@ -194,7 +194,8 @@ jobs:
           cd desktop
           bun run stage:bin -- --target "${{ matrix.stage_target }}" --from "../$bin_archive"
           bun run build
-          bun run electron-builder ${{ matrix.builder_args }} --publish never
+          version="${GITHUB_REF_NAME#v}"
+          bun run electron-builder ${{ matrix.builder_args }} "-c.extraMetadata.version=${version}" --publish never
 
       - uses: actions/upload-artifact@v7
         with:

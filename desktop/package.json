@@ -1,8 +1,9 @@
 {
   "name": "praxis-desktop",
-  "version": "0.1.0",
+  "version": "0.6.2",
   "private": true,
-  "description": "Praxis Desktop — thin Electron shell & Connection Hub",
+  "author": "Praxis",
+  "description": "Praxis Desktop — cross-platform desktop client & Connection Hub for Praxis",
   "main": "dist/main/index.js",
   "scripts": {
     "typecheck": "tsc --noEmit",

@@ -21,7 +21,7 @@ if (!gotLock) {
   });
 
   app.whenReady().then(async () => {
-    app.setName("Praxis");
+    app.setName("Praxis Desktop");
 
     const store = new ProfileStore({
       storageDir: app.getPath("userData"),
