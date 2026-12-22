@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,27 +7,49 @@ const desktopRoot = path.resolve(__dirname, "..");
 const distDir = path.join(desktopRoot, "dist");
 const hubOutDir = path.join(distDir, "hub");
 
-const tscBin = path.join(
-  desktopRoot,
-  "node_modules",
-  ".bin",
-  process.platform === "win32" ? "tsc.cmd" : "tsc",
-);
-
+const startedAt = performance.now();
 fs.rmSync(distDir, { recursive: true, force: true });
-execFileSync(tscBin, ["-p", path.join(desktopRoot, "tsconfig.json")], {
-  cwd: desktopRoot,
-  stdio: "inherit",
-});
+fs.mkdirSync(hubOutDir, { recursive: true });
 
-// Remove test artifacts from dist output so packaged app stays minimal.
-for (const entry of fs.readdirSync(path.join(distDir, "main"))) {
-  if (entry.endsWith(".test.js")) {
-    fs.rmSync(path.join(distDir, "main", entry), { force: true });
+const results = await Promise.all([
+  Bun.build({
+    entrypoints: [path.join(desktopRoot, "src", "main", "index.ts")],
+    outdir: path.join(distDir, "main"),
+    target: "node",
+    format: "cjs",
+    external: ["electron"],
+    sourcemap: "none",
+  }),
+  Bun.build({
+    entrypoints: [
+      path.join(desktopRoot, "src", "preload", "index.ts"),
+      path.join(desktopRoot, "src", "preload", "hub.ts"),
+    ],
+    outdir: path.join(distDir, "preload"),
+    target: "node",
+    format: "cjs",
+    external: ["electron"],
+    sourcemap: "none",
+  }),
+  Bun.build({
+    entrypoints: [path.join(desktopRoot, "src", "hub", "hub.ts")],
+    outdir: hubOutDir,
+    target: "browser",
+    format: "iife",
+    minify: true,
+    sourcemap: "none",
+  }),
+]);
+
+for (const res of results) {
+  if (!res.success) {
+    for (const log of res.logs) {
+      console.error(log);
+    }
+    process.exit(1);
   }
 }
 
-fs.mkdirSync(hubOutDir, { recursive: true });
 fs.copyFileSync(
   path.join(desktopRoot, "src", "hub", "index.html"),
   path.join(hubOutDir, "index.html"),
@@ -38,21 +59,5 @@ fs.copyFileSync(
   path.join(hubOutDir, "hub.css"),
 );
 
-// Bundle hub.ts cleanly for browser/file:// renderer without CommonJS globals.
-execFileSync(
-  "bun",
-  [
-    "build",
-    path.join(desktopRoot, "src", "hub", "hub.ts"),
-    "--outfile",
-    path.join(hubOutDir, "hub.js"),
-    "--target",
-    "browser",
-    "--format",
-    "iife",
-  ],
-  {
-    cwd: desktopRoot,
-    stdio: "inherit",
-  },
-);
+const elapsed = Math.round(performance.now() - startedAt);
+console.log(`Built desktop bundles into dist/ in ${elapsed}ms`);

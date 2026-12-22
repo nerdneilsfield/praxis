@@ -17,6 +17,7 @@ const VALID_TARGETS = new Set([
 function parseArgs(argv) {
   let target = `${process.platform}-${process.arch}`;
   let from = "";
+  let force = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--target" && i + 1 < argv.length) {
@@ -27,14 +28,16 @@ function parseArgs(argv) {
       from = argv[++i];
     } else if (arg.startsWith("--from=")) {
       from = arg.slice("--from=".length);
+    } else if (arg === "--force" || arg === "-f") {
+      force = true;
     } else if (arg === "--help" || arg === "-h") {
       console.log(
-        "Usage: node scripts/stage-bin.mjs [--target <darwin-arm64|darwin-x64|linux-x64|win32-x64>] [--from <dir-or-archive>]",
+        "Usage: node scripts/stage-bin.mjs [--target <darwin-arm64|darwin-x64|linux-x64|win32-x64>] [--from <dir-or-archive>] [--force]",
       );
       process.exit(0);
     }
   }
-  return { target, from };
+  return { target, from, force };
 }
 
 function expectedDestName(target) {
@@ -98,7 +101,7 @@ function extractArchive(archivePath, extractDir) {
 }
 
 function main() {
-  const { target, from } = parseArgs(process.argv.slice(2));
+  const { target, from, force } = parseArgs(process.argv.slice(2));
   if (!VALID_TARGETS.has(target)) {
     throw new Error(
       `Unsupported --target "${target}". Expected one of: ${Array.from(VALID_TARGETS).join(", ")}`,
@@ -154,9 +157,22 @@ function main() {
         fs.rmSync(path.join(destDir, oldFile), { force: true });
       }
     }
-    fs.copyFileSync(locatedBinary, destPath);
-    fs.chmodSync(destPath, 0o755);
-    console.log(`Staged ${locatedBinary} -> ${destPath} (0755)`);
+    const srcStat = fs.statSync(locatedBinary);
+    let unchanged = false;
+    if (!force && fs.existsSync(destPath)) {
+      const dstStat = fs.statSync(destPath);
+      unchanged =
+        dstStat.size === srcStat.size &&
+        Math.trunc(dstStat.mtimeMs) === Math.trunc(srcStat.mtimeMs);
+    }
+    if (unchanged) {
+      console.log(`Stage up-to-date: ${destPath} (${srcStat.size} bytes)`);
+    } else {
+      fs.copyFileSync(locatedBinary, destPath);
+      fs.chmodSync(destPath, 0o755);
+      fs.utimesSync(destPath, srcStat.atime, srcStat.mtime);
+      console.log(`Staged ${locatedBinary} -> ${destPath} (0755)`);
+    }
   } finally {
     if (tempDir) {
       fs.rmSync(tempDir, { recursive: true, force: true });

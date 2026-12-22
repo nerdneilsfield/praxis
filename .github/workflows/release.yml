@@ -22,6 +22,12 @@ jobs:
         with:
           persist-credentials: false
       - uses: oven-sh/setup-bun@v2
+      - uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-web-${{ runner.os }}-${{ hashFiles('web/bun.lock') }}
+          restore-keys: |
+            bun-web-${{ runner.os }}-
       - name: Build Web UI
         working-directory: web
         run: bun install --frozen-lockfile && bun run build
@@ -36,20 +42,48 @@ jobs:
     needs: web-dist
     strategy:
       matrix:
-        target:
-          - x86_64-unknown-linux-musl
-          - aarch64-unknown-linux-musl
-          - x86_64-apple-darwin
-          - aarch64-apple-darwin
-        variant: [full, remote]
         include:
           - target: x86_64-unknown-linux-musl
+            variant: full
+            os: ubuntu-latest
+            desktop_target: linux-x64
+            builder_args: --linux --x64
+            electron_cache: |
+              ~/.cache/electron
+              ~/.cache/electron-builder
+              ~/.bun/install/cache
+          - target: x86_64-unknown-linux-musl
+            variant: remote
             os: ubuntu-latest
           - target: aarch64-unknown-linux-musl
+            variant: full
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            variant: remote
             os: ubuntu-latest
           - target: x86_64-apple-darwin
+            variant: full
+            os: macos-latest
+            desktop_target: darwin-x64
+            builder_args: --mac --x64
+            electron_cache: |
+              ~/Library/Caches/electron
+              ~/Library/Caches/electron-builder
+              ~/.bun/install/cache
+          - target: x86_64-apple-darwin
+            variant: remote
             os: macos-latest
           - target: aarch64-apple-darwin
+            variant: full
+            os: macos-latest
+            desktop_target: darwin-arm64
+            builder_args: --mac --arm64
+            electron_cache: |
+              ~/Library/Caches/electron
+              ~/Library/Caches/electron-builder
+              ~/.bun/install/cache
+          - target: aarch64-apple-darwin
+            variant: remote
             os: macos-latest
     runs-on: ${{ matrix.os }}
     steps:
@@ -87,7 +121,7 @@ jobs:
           name: web-dist
           path: web/dist
 
-      - name: Build and package
+      - name: Build and package CLI
         run: |
           if [ "${{ matrix.variant }}" = remote ]; then
             cargo zigbuild --release --locked --no-default-features --features web --target ${{ matrix.target }}
@@ -102,6 +136,36 @@ jobs:
         with:
           name: praxis-${{ matrix.target }}-${{ matrix.variant }}
           path: praxis-*${{ env.VERSION }}-*.tar.gz
+          if-no-files-found: error
+
+      - uses: oven-sh/setup-bun@v2
+        if: github.ref_type == 'tag' && matrix.desktop_target != ''
+
+      - uses: actions/cache@v4
+        if: github.ref_type == 'tag' && matrix.desktop_target != ''
+        with:
+          path: ${{ matrix.electron_cache }}
+          key: desktop-cache-${{ matrix.desktop_target }}-${{ hashFiles('desktop/bun.lock') }}
+          restore-keys: |
+            desktop-cache-${{ matrix.desktop_target }}-
+
+      - name: Package Praxis Desktop directly from built binary
+        if: github.ref_type == 'tag' && matrix.desktop_target != ''
+        working-directory: desktop
+        run: |
+          bun install --frozen-lockfile || bun install
+          bun run stage:bin -- --target "${{ matrix.desktop_target }}" --from "../target/${{ matrix.target }}/release/praxis" --force
+          bun run build
+          bun run electron-builder ${{ matrix.builder_args }} "-c.extraMetadata.version=${{ env.VERSION }}" --publish never
+
+      - uses: actions/upload-artifact@v7
+        if: github.ref_type == 'tag' && matrix.desktop_target != ''
+        with:
+          name: praxis-desktop-${{ matrix.desktop_target }}
+          path: |
+            desktop/release/*.dmg
+            desktop/release/*.AppImage
+            desktop/release/*.deb
           if-no-files-found: error
 
   build-remote-windows:
@@ -133,7 +197,7 @@ jobs:
           name: web-dist
           path: web/dist
 
-      - name: Build and package
+      - name: Build and package CLI
         shell: bash
         run: |
           cargo build --release --locked --no-default-features --features web --target x86_64-pc-windows-msvc
@@ -146,70 +210,40 @@ jobs:
           path: praxis-remote-${{ env.VERSION }}-windows-x86_64.zip
           if-no-files-found: error
 
-  build-desktop:
-    if: github.ref_type == 'tag'
-    needs: [build, build-remote-windows]
-    strategy:
-      matrix:
-        include:
-          - os: macos-latest
-            stage_target: darwin-arm64
-            bin_artifact: praxis-aarch64-apple-darwin-full
-            builder_args: --mac --arm64
-          - os: macos-latest
-            stage_target: darwin-x64
-            bin_artifact: praxis-x86_64-apple-darwin-full
-            builder_args: --mac --x64
-          - os: ubuntu-latest
-            stage_target: linux-x64
-            bin_artifact: praxis-x86_64-unknown-linux-musl-full
-            builder_args: --linux --x64
-          - os: windows-latest
-            stage_target: win32-x64
-            bin_artifact: praxis-remote-x86_64-pc-windows-msvc
-            builder_args: --win --x64
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
       - uses: oven-sh/setup-bun@v2
+        if: github.ref_type == 'tag'
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/cache@v4
+        if: github.ref_type == 'tag'
         with:
-          name: ${{ matrix.bin_artifact }}
-          path: downloaded-bin
+          path: |
+            ~/AppData/Local/electron/Cache
+            ~/AppData/Local/electron-builder/Cache
+            ~/.bun/install/cache
+          key: desktop-cache-win32-x64-${{ hashFiles('desktop/bun.lock') }}
+          restore-keys: |
+            desktop-cache-win32-x64-
 
-      - name: Install desktop dependencies
+      - name: Package Praxis Desktop directly from built binary
+        if: github.ref_type == 'tag'
         working-directory: desktop
         shell: bash
-        run: bun install --frozen-lockfile || bun install
-
-      - name: Stage binary and package desktop app
-        shell: bash
         run: |
-          bin_archive="$(find downloaded-bin -maxdepth 2 -type f \( -name '*.tar.gz' -o -name '*.zip' \) | head -n1)"
-          test -n "$bin_archive"
-          cd desktop
-          bun run stage:bin -- --target "${{ matrix.stage_target }}" --from "../$bin_archive"
+          bun install --frozen-lockfile || bun install
+          bun run stage:bin -- --target win32-x64 --from "../target/x86_64-pc-windows-msvc/release/praxis.exe" --force
           bun run build
-          version="${GITHUB_REF_NAME#v}"
-          bun run electron-builder ${{ matrix.builder_args }} "-c.extraMetadata.version=${version}" --publish never
+          bun run electron-builder --win --x64 "-c.extraMetadata.version=${{ env.VERSION }}" --publish never
 
       - uses: actions/upload-artifact@v7
+        if: github.ref_type == 'tag'
         with:
-          name: praxis-desktop-${{ matrix.stage_target }}
-          path: |
-            desktop/release/*.dmg
-            desktop/release/*.AppImage
-            desktop/release/*.deb
-            desktop/release/*.exe
+          name: praxis-desktop-win32-x64
+          path: desktop/release/*.exe
           if-no-files-found: error
 
   release:
     if: github.ref_type == 'tag'
-    needs: [build, build-remote-windows, build-desktop]
+    needs: [build, build-remote-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write

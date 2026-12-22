@@ -1,5 +1,8 @@
 appId: ai.praxis.desktop
 productName: Praxis Desktop
+npmRebuild: false
+buildDependenciesFromSource: false
+compression: normal
 directories:
   output: release
   buildResources: assets
@@ -7,6 +10,7 @@ files:
   - dist/**/*
   - assets/icon.png
   - package.json
+  - "!node_modules/**/*"
 extraResources:
   - from: resources/bin
     to: bin
