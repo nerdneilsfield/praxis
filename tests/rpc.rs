@@ -10160,8 +10160,8 @@ allow = ["read", "message"]
         .await?;
     assert!(mode_res.report.contains("plan"), "{}", mode_res.report);
 
-    let unsupported = client
-        .request::<_, ControlApplyResult>(
+    let goal_res: ControlApplyResult = client
+        .request(
             "control/apply",
             ControlApplyParams {
                 session_id: sid.clone(),
@@ -10172,12 +10172,8 @@ allow = ["read", "message"]
                 origin: None,
             },
         )
-        .await
-        .unwrap_err();
-    assert!(
-        unsupported.to_string().contains("do not support"),
-        "unexpected error: {unsupported}"
-    );
+        .await?;
+    assert!(goal_res.report.contains("goal"), "{}", goal_res.report);
 
     // 6. Turn 2 runs on the SAME persistent ACP child process with mode=plan.
     let t2: TurnStartResult = client
@@ -10487,8 +10483,8 @@ allow = ["read", "message"]
         !steer_err.to_string().is_empty(),
         "steer on ACP turn must fail explicitly"
     );
-    let busy_perm_err = client
-        .request::<_, ControlApplyResult>(
+    let busy_perm_res: ControlApplyResult = client
+        .request(
             "control/apply",
             ControlApplyParams {
                 session_id: sid.clone(),
@@ -10505,10 +10501,28 @@ allow = ["read", "message"]
                 origin: None,
             },
         )
+        .await?;
+    assert!(
+        busy_perm_res.report.contains("permissions off"),
+        "expected SetPermissions while busy to succeed, got: {}",
+        busy_perm_res.report
+    );
+    let busy_reload_err = client
+        .request::<_, ControlApplyResult>(
+            "control/apply",
+            ControlApplyParams {
+                session_id: sid.clone(),
+                control: ControlOp::Reload {},
+                workspace: Some(ws_str.clone()),
+                base_url: None,
+                config: Some(cfg_str.clone()),
+                origin: None,
+            },
+        )
         .await
         .unwrap_err();
     assert_eq!(
-        praxis::rpc::client::rpc_error_code(&busy_perm_err).as_deref(),
+        praxis::rpc::client::rpc_error_code(&busy_reload_err).as_deref(),
         Some("busy")
     );
     let _: TurnCancelResult = client
