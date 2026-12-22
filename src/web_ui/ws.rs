@@ -48,12 +48,26 @@ pub async fn ws_handler(
 }
 
 async fn handle_socket(socket: WebSocket, state: Arc<AppState>, peer: SocketAddr) {
-    let upstream = match state.upstream.open_raw_stream().await {
-        Ok(u) => u,
-        Err(err) => {
-            tracing::warn!(peer = %peer.ip(), error = %err, "web ws failed to open upstream daemon stream");
+    let mut shutdown = state.shutdown.clone();
+    if *shutdown.borrow_and_update() {
+        let mut socket = socket;
+        let _ = socket.close().await;
+        return;
+    }
+    let upstream = tokio::select! {
+        res = state.upstream.open_raw_stream() => match res {
+            Ok(u) => u,
+            Err(err) => {
+                tracing::warn!(peer = %peer.ip(), error = %err, "web ws failed to open upstream daemon stream");
+                let mut socket = socket;
+                let _ = socket.send(failed_rpc_frame(&err)).await;
+                let _ = socket.close().await;
+                return;
+            }
+        },
+        () = wait_shutdown(&mut shutdown) => {
+            tracing::debug!(peer = %peer.ip(), "web ws cancelled before upstream connected");
             let mut socket = socket;
-            let _ = socket.send(failed_rpc_frame(&err)).await;
             let _ = socket.close().await;
             return;
         }
@@ -184,6 +198,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, peer: SocketAddr
     tokio::select! {
         res = &mut from_upstream => {
             from_browser.abort();
+            let _ = from_browser.await;
             match res {
                 Ok((true, read_err)) => premature_exit = Some(read_err),
                 Ok((false, Some(err))) => {
@@ -200,6 +215,14 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, peer: SocketAddr
         _ = &mut from_browser => {
             tracing::debug!(peer = %peer.ip(), "web ws browser task ended; closing upstream");
             from_upstream.abort();
+            let _ = from_upstream.await;
+        }
+        () = wait_shutdown(&mut shutdown) => {
+            tracing::debug!(peer = %peer.ip(), "web ws closing on server shutdown");
+            from_browser.abort();
+            from_upstream.abort();
+            let _ = from_browser.await;
+            let _ = from_upstream.await;
         }
     }
 
@@ -218,6 +241,18 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, peer: SocketAddr
 
     drop(out_tx);
     let _ = writer_task.await;
+}
+
+async fn wait_shutdown(shutdown: &mut tokio::sync::watch::Receiver<bool>) {
+    if *shutdown.borrow_and_update() {
+        return;
+    }
+    while shutdown.changed().await.is_ok() {
+        if *shutdown.borrow_and_update() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
 }
 
 fn failed_rpc_frame(message: &str) -> Message {

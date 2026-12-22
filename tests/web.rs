@@ -70,6 +70,9 @@ fn default_web_args(bind: SocketAddr) -> WebArgs {
         dev_origin: None,
         allow_daemon_stop: false,
         no_qr: true,
+        ready_json: false,
+        exit_on_stdin_eof: false,
+        fallback_ephemeral: false,
     }
 }
 
@@ -561,6 +564,161 @@ async fn web_gateway_auth_origin_ws_relay_and_media_endpoints() -> Result<()> {
 
     ws.close(None).await?;
     server_task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn web_ready_json_and_stdin_eof_shutdown() -> Result<()> {
+    let scratch = common::Scratch::new("prx-web-ready-");
+    let workspace = scratch.path().join("ws");
+    let state = scratch.path().join("state");
+    let config_path = scratch.path().join("config.toml");
+    fs::create_dir_all(&workspace)?;
+    fs::create_dir_all(&state)?;
+    fs::write(&config_path, "")?;
+
+    let _daemon = spawn_daemon(&state, &config_path)?;
+    let daemon_before = praxis::rpc::client::status_local(&state)
+        .await?
+        .expect("daemon running before praxis web");
+
+    let busy_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let busy_port = busy_listener.local_addr()?.port();
+
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_praxis"))
+        .env("HOME", scratch.path())
+        .env("PRAXIS_LOG_STDOUT", "debug")
+        .arg("--state-dir")
+        .arg(&state)
+        .arg("--config")
+        .arg(&config_path)
+        .arg("--workspace")
+        .arg(&workspace)
+        .args([
+            "web",
+            "--bind",
+            &format!("127.0.0.1:{busy_port}"),
+            "--fallback-ephemeral",
+            "--no-qr",
+            "--ready-json",
+            "--exit-on-stdin-eof",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+
+    let child_stdin = child.stdin.take().expect("piped stdin");
+    let child_stdout = child.stdout.take().expect("piped stdout");
+    let child_stderr = child.stderr.take().expect("piped stderr");
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = String::new();
+        let mut r = child_stderr;
+        let _ = r.read_to_string(&mut buf).await;
+        buf
+    });
+
+    let mut stdout_reader = tokio::io::BufReader::new(child_stdout);
+    let mut first_line = String::new();
+    let n = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::io::AsyncBufReadExt::read_line(&mut stdout_reader, &mut first_line),
+    )
+    .await
+    .map_err(|_| "timed out waiting for --ready-json stdout line")??;
+    assert!(n > 0, "praxis web exited without printing ready JSON");
+
+    let ready: Value = serde_json::from_str(first_line.trim_end_matches(['\r', '\n']))
+        .map_err(|err| format!("invalid ready JSON line {first_line:?}: {err}"))?;
+    let port = ready["port"].as_u64().expect("ready port") as u16;
+    assert_ne!(port, 0);
+    assert_ne!(
+        port, busy_port,
+        "expected fallback ephemeral port != busy_port"
+    );
+    let url = ready["url"].as_str().expect("ready url");
+    assert_eq!(url, format!("http://127.0.0.1:{port}"));
+    assert_eq!(ready["version"].as_str(), Some(env!("CARGO_PKG_VERSION")));
+    assert_eq!(ready["no_auth"].as_bool(), Some(false));
+    assert!(ready["remote"].is_null());
+    let pair_code = ready["pair_code"]
+        .as_str()
+        .expect("ready pair_code")
+        .to_owned();
+    assert!(!pair_code.is_empty());
+
+    let http = reqwest::Client::builder().no_proxy().build()?;
+    assert_eq!(
+        http.get(format!("{url}/healthz")).send().await?.status(),
+        200
+    );
+
+    let pair_resp = http
+        .post(format!("{url}/api/auth/pair"))
+        .header("Origin", url)
+        .json(&json!({ "code": pair_code }))
+        .send()
+        .await?;
+    assert_eq!(pair_resp.status(), 200);
+    let set_cookie = pair_resp
+        .headers()
+        .get("set-cookie")
+        .expect("set-cookie header")
+        .to_str()?
+        .to_owned();
+    let cookie_kv = set_cookie
+        .split(';')
+        .next()
+        .expect("cookie key=val")
+        .to_owned();
+
+    let mut ws_req = format!("ws://127.0.0.1:{port}/ws").into_client_request()?;
+    ws_req
+        .headers_mut()
+        .insert("Origin", HeaderValue::from_str(url)?);
+    ws_req
+        .headers_mut()
+        .insert("Cookie", HeaderValue::from_str(&cookie_kv)?);
+    let (mut ws, _) = connect_async(ws_req).await?;
+
+    ws.send(WsMessage::Text(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "client": { "name": "desktop-test", "version": "0.1.0" } }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await?;
+    let init_resp = recv_json(&mut ws).await?;
+    assert_eq!(init_resp["id"], 1);
+
+    drop(busy_listener);
+    drop(child_stdin);
+
+    let status = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait())
+        .await
+        .map_err(|_| "praxis web did not exit within 2s after stdin EOF")??;
+    assert!(
+        status.success(),
+        "expected exit code 0, got {status:?}; stderr:\n{}",
+        stderr_task.await.unwrap_or_default()
+    );
+
+    let mut trailing_stdout = String::new();
+    stdout_reader.read_to_string(&mut trailing_stdout).await?;
+    assert!(
+        trailing_stdout.is_empty(),
+        "unexpected extra stdout output after ready JSON: {trailing_stdout:?}"
+    );
+
+    let daemon_after = praxis::rpc::client::status_local(&state)
+        .await?
+        .expect("daemon must still be alive after praxis web exits");
+    assert_eq!(daemon_after.pid, daemon_before.pid);
     Ok(())
 }
 

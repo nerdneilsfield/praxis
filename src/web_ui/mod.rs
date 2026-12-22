@@ -75,6 +75,15 @@ pub struct WebArgs {
     /// Do not print a QR code for mobile pairing in the terminal
     #[arg(long)]
     pub no_qr: bool,
+    /// Print a single-line JSON readiness payload to stdout once listening
+    #[arg(long)]
+    pub ready_json: bool,
+    /// Exit cleanly when stdin reaches EOF (for desktop host lifecycle management)
+    #[arg(long)]
+    pub exit_on_stdin_eof: bool,
+    /// Fall back to an OS-assigned ephemeral port on loopback if the requested port is in use
+    #[arg(long)]
+    pub fallback_ephemeral: bool,
 }
 
 #[derive(Clone)]
@@ -85,6 +94,7 @@ pub struct AppState {
     pub default_workspace: Option<String>,
     pub remote_host: Option<String>,
     pub local_url: String,
+    pub shutdown: tokio::sync::watch::Receiver<bool>,
 }
 
 /// Build the Axum router for the Web UI gateway (also used directly by integration tests).
@@ -161,10 +171,32 @@ pub async fn prepare(
     let effective_no_auth =
         no_auth || unsafe_no_auth || trusted_clients.iter().any(|r| matches!(r, IpRule::Any));
 
-    let listener = TcpListener::bind(args.bind).await.map_err(|err| {
-        tracing::error!(bind = %args.bind, error = %err, "failed to bind web server");
-        format!("failed to bind {}: {err}", args.bind)
-    })?;
+    let listener = match TcpListener::bind(args.bind).await {
+        Ok(l) => l,
+        Err(err)
+            if args.fallback_ephemeral
+                && args.bind.ip().is_loopback()
+                && err.kind() == std::io::ErrorKind::AddrInUse =>
+        {
+            let fallback_addr = SocketAddr::new(args.bind.ip(), 0);
+            tracing::warn!(
+                requested = %args.bind,
+                fallback = %fallback_addr,
+                "requested port is in use; falling back to ephemeral port"
+            );
+            TcpListener::bind(fallback_addr).await.map_err(|fb_err| {
+                tracing::error!(bind = %fallback_addr, error = %fb_err, "failed to bind fallback ephemeral port");
+                format!(
+                    "failed to bind {fallback_addr} (fallback from {}): {fb_err}",
+                    args.bind
+                )
+            })?
+        }
+        Err(err) => {
+            tracing::error!(bind = %args.bind, error = %err, "failed to bind web server");
+            return Err(format!("failed to bind {}: {err}", args.bind).into());
+        }
+    };
     let local_addr = listener.local_addr()?;
 
     let mut allowed_origins = args.allowed_origin.clone();
@@ -201,6 +233,7 @@ pub async fn prepare(
     // Warm up daemon connection on startup (starts local daemon if needed).
     upstream.ensure_ready().await?;
 
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let local_url = format!("http://127.0.0.1:{}", local_addr.port());
     let state = Arc::new(AppState {
         auth: Arc::new(auth_manager),
@@ -209,6 +242,7 @@ pub async fn prepare(
         default_workspace,
         remote_host: remote_host.clone(),
         local_url,
+        shutdown: shutdown_rx,
     });
 
     let router = build_router(state);
@@ -220,6 +254,7 @@ pub async fn prepare(
         trusted_proxies,
         trusted_clients,
         remote_host,
+        shutdown_tx,
     };
     Ok((listener, router, info))
 }
@@ -232,6 +267,7 @@ pub struct PreparedInfo {
     pub trusted_proxies: Vec<IpRule>,
     pub trusted_clients: Vec<IpRule>,
     pub remote_host: Option<String>,
+    pub shutdown_tx: tokio::sync::watch::Sender<bool>,
 }
 
 /// Run the `praxis web` server until interrupted by Ctrl+C / SIGTERM.
@@ -260,16 +296,37 @@ pub async fn run(
         "praxis web listening"
     );
     let open_url = print_startup_banner(&args, &info);
+    if args.ready_json {
+        use std::io::Write as _;
+        let payload = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "url": format!("http://127.0.0.1:{}", info.local_addr.port()),
+            "port": info.local_addr.port(),
+            "pair_code": info.pair_code,
+            "no_auth": info.no_auth,
+            "remote": info.remote_host,
+        });
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{payload}")?;
+        out.flush()?;
+    }
 
     if args.open {
         let _ = webbrowser::open(&open_url);
     }
 
+    let shutdown_tx = info.shutdown_tx.clone();
+    let exit_on_stdin_eof = args.exit_on_stdin_eof;
+    let shutdown = async move {
+        shutdown_signal(exit_on_stdin_eof).await;
+        let _ = shutdown_tx.send(true);
+    };
+
     if let Err(err) = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(shutdown)
     .await
     {
         tracing::error!(addr = %info.local_addr, error = %err, "web server error");
@@ -279,7 +336,7 @@ pub async fn run(
     Ok(())
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal(exit_on_stdin_eof: bool) {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -294,9 +351,35 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
 
+    let stdin_eof = async move {
+        if !exit_on_stdin_eof {
+            std::future::pending::<()>().await;
+            return;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let _ = std::thread::Builder::new()
+            .name("praxis-web-stdin-eof".to_owned())
+            .spawn(move || {
+                use std::io::Read as _;
+                let mut stdin = std::io::stdin().lock();
+                let mut buf = [0u8; 256];
+                loop {
+                    match stdin.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+                let _ = tx.send(());
+            });
+        let _ = rx.await;
+    };
+
     tokio::select! {
         () = ctrl_c => {}
         () = terminate => {}
+        () = stdin_eof => {}
     }
 }
 

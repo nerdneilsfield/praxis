@@ -1371,6 +1371,8 @@ fn action_forbids_stdout_logs(action: Option<&Action>, is_tui: bool) -> bool {
             | ForumOp::Delete { json, .. } => *json,
         },
         Some(Action::Logs { .. } | Action::Acp | Action::Open { .. }) => true,
+        #[cfg(feature = "web")]
+        Some(Action::Web(args)) => args.ready_json,
         Some(Action::Daemon(DaemonAction::Status { json })) => *json,
         #[cfg(feature = "local")]
         Some(Action::Daemon(DaemonAction::Proxy | DaemonAction::Schema)) => true,
