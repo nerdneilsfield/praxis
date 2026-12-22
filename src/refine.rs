@@ -330,11 +330,12 @@ pub(crate) fn instruction(root: &Path, scope: &str, dir: &Path) -> Result<String
     Ok(out)
 }
 
-/// Resolve one proposed workspace-relative file path for distill. Allows
-/// ordinary scripts and nested files such as `.agents/skills/<name>/SKILL.md`,
-/// while refusing traversal, `.git`, `AGENTS.md`, links and non-regular files.
+/// Resolve one proposed relative file path for distill under `dir`. Allows
+/// ordinary scripts and nested files such as `.agents/skills/<name>/SKILL.md`
+/// or `<skill-name>/SKILL.md`, while refusing traversal, `.git`, `AGENTS.md`,
+/// links and non-regular files.
 #[cfg(feature = "local")]
-fn distill_target(root: &Path, relative: &str) -> Result<PathBuf> {
+fn distill_target(dir: &Path, relative: &str) -> Result<PathBuf> {
     if relative.is_empty() || relative.chars().any(char::is_control) {
         return Err(format!("distill refused '{relative}': invalid path").into());
     }
@@ -345,9 +346,7 @@ fn distill_target(root: &Path, relative: &str) -> Result<PathBuf> {
     let mut last = None;
     for part in parts {
         let Component::Normal(name) = part else {
-            return Err(
-                format!("distill refused '{relative}': must be a relative workspace path").into(),
-            );
+            return Err(format!("distill refused '{relative}': must be a relative path").into());
         };
         if name == ".git" {
             return Err(format!("distill refused '{relative}': .git is protected").into());
@@ -360,62 +359,89 @@ fn distill_target(root: &Path, relative: &str) -> Result<PathBuf> {
     {
         return Err(format!("distill refused '{relative}': AGENTS.md is protected").into());
     }
-    let path = root.join(relative);
+    let path = dir.join(relative);
     if let Some(parent) = path.parent() {
-        guard(root, parent)?;
+        guard(dir, parent)?;
     }
     plain(&path)?;
     Ok(path)
 }
 
 /// Built-in distill prompt: asks the model to package reusable work from this
-/// session into standalone workspace scripts and/or project Skills using the
-/// existing `files` JSON format.
+/// session into standalone workspace scripts / project Skills (`global == false`)
+/// or global Skills (`global == true`) using the `files` JSON format.
 #[cfg(feature = "local")]
-pub(crate) fn distill_instruction(goal: &str) -> String {
+pub(crate) fn distill_instruction(goal: &str, global: bool, dir: Option<&Path>) -> String {
     let goal = goal.trim();
+    if !global {
+        let goal_line = if goal.is_empty() {
+            "Distill reusable work from this session into a standalone workspace script or Skill.\n"
+                .to_owned()
+        } else {
+            format!("Distill reusable work from this session for this goal: {goal}\n")
+        };
+        return format!(
+            "{goal_line}\
+             Tools are disabled for this turn.\n\
+             Reply with one JSON object and no other text:\n\
+             {{\"files\":[{{\"path\":\"scripts/example.py\",\"content\":\"<the full file text>\"}}]}}\n\
+             Prefer an ordinary standalone script in the workspace (with a shebang when executable, \
+             clear inputs, outputs, usage and an example) that runs without Praxis or session history. \
+             When a reusable workflow or invocation guide helps future sessions, also propose a project \
+             Skill at .agents/skills/<name>/SKILL.md with YAML frontmatter (name and description), \
+             inputs, outputs, invocation and example.\n\
+             Every path must be relative to the workspace root. Absolute paths, '..', '.git' and \
+             AGENTS.md are refused. The host shows every diff to the user and writes only accepted files.\n"
+        );
+    }
+    let target_dir = dir
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "the global skills directory".to_owned());
     let goal_line = if goal.is_empty() {
-        "Distill reusable work from this session into a standalone workspace script or Skill.\n"
-            .to_owned()
+        format!("Distill reusable work from this session into a global Skill under {target_dir}.\n")
     } else {
-        format!("Distill reusable work from this session for this goal: {goal}\n")
+        format!(
+            "Distill reusable work from this session into a global Skill under {target_dir} for this goal: {goal}\n"
+        )
     };
     format!(
         "{goal_line}\
          Tools are disabled for this turn.\n\
          Reply with one JSON object and no other text:\n\
-         {{\"files\":[{{\"path\":\"scripts/example.py\",\"content\":\"<the full file text>\"}}]}}\n\
-         Prefer an ordinary standalone script in the workspace (with a shebang when executable, \
-         clear inputs, outputs, usage and an example) that runs without Praxis or session history. \
-         When a reusable workflow or invocation guide helps future sessions, also propose a project \
-         Skill at .agents/skills/<name>/SKILL.md with YAML frontmatter (name and description), \
-         inputs, outputs, invocation and example.\n\
-         Every path must be relative to the workspace root. Absolute paths, '..', '.git' and \
-         AGENTS.md are refused. The host shows every diff to the user and writes only accepted files.\n"
+         {{\"files\":[{{\"path\":\"example-skill/SKILL.md\",\"content\":\"<the full file text>\"}}]}}\n\
+         Propose a global Skill at <skill-name>/SKILL.md with YAML frontmatter (name and description), \
+         inputs, outputs, invocation and example, plus any executable helper scripts in the same skill \
+         directory such as <skill-name>/scripts/example.py (with a shebang when executable). \
+         Do not prefix paths with '.agents/skills/'.\n\
+         Every path must be relative to {target_dir}. Absolute paths, '..', '.git', AGENTS.md and \
+         symlinks are refused. The host shows every diff to the user for confirmation before writing.\n"
     )
 }
 
-/// Validate, preview and write a distill `files` JSON proposal under `root`.
-/// Every path is validated before any diff is shown; missing parent directories
-/// are created only after acceptance, and files starting with `#!` are marked
-/// executable.
+/// Validate, preview and write a distill `files` JSON proposal under `dir`
+/// (with `root` checked as the trusted ancestor of `dir`).
 #[cfg(feature = "local")]
-pub(crate) fn apply_distill(
+pub(crate) fn apply_distill_in(
     root: &Path,
+    dir: &Path,
     text: &str,
     approver: &mut impl Approver,
     cancellation: &Cancellation,
 ) -> Result<String> {
     cancellation.check()?;
+    guard(root, dir)?;
     let patches = parse(text)?;
     for patch in &patches {
-        distill_target(root, &patch.path)?;
+        distill_target(dir, &patch.path)?;
     }
     let mut applied = Vec::new();
     let mut rejected = Vec::new();
     for patch in &patches {
         let outcome = apply_one(
-            || distill_target(root, &patch.path),
+            || {
+                guard(root, dir)?;
+                distill_target(dir, &patch.path)
+            },
             patch,
             approver,
             cancellation,
@@ -428,7 +454,7 @@ pub(crate) fn apply_distill(
             Outcome::Unchanged => {}
         }
     }
-    let mut report = format!("distill in {}", root.display());
+    let mut report = format!("distill in {}", dir.display());
     for name in &applied {
         report.push_str(&format!("\napplied {name}"));
     }
@@ -439,6 +465,21 @@ pub(crate) fn apply_distill(
         report.push_str("\nnothing to write");
     }
     Ok(report)
+}
+
+/// Validate, preview and write a distill `files` JSON proposal under `root`.
+/// Every path is validated before any diff is shown; missing parent directories
+/// are created only after acceptance, and files starting with `#!` are marked
+/// executable.
+#[cfg(feature = "local")]
+#[allow(dead_code)]
+pub(crate) fn apply_distill(
+    root: &Path,
+    text: &str,
+    approver: &mut impl Approver,
+    cancellation: &Cancellation,
+) -> Result<String> {
+    apply_distill_in(root, root, text, approver, cancellation)
 }
 
 #[cfg(all(test, feature = "local"))]
@@ -460,10 +501,134 @@ mod tests {
 
     #[test]
     fn distill_instruction_includes_goal_and_json_contract() {
-        let prompt = distill_instruction("export stereo calibration check");
+        let prompt = distill_instruction("export stereo calibration check", false, None);
         assert!(prompt.contains("export stereo calibration check"));
         assert!(prompt.contains("\"files\""));
         assert!(prompt.contains(".agents/skills/<name>/SKILL.md"));
+
+        let global_dir = Path::new("/tmp/praxis-cfg/skills");
+        let global_prompt = distill_instruction("release checklist", true, Some(global_dir));
+        assert!(global_prompt.contains("release checklist"));
+        assert!(global_prompt.contains("/tmp/praxis-cfg/skills"));
+        assert!(global_prompt.contains("<skill-name>/SKILL.md"));
+        assert!(global_prompt.contains("Do not prefix paths with '.agents/skills/'"));
+    }
+
+    #[test]
+    fn apply_distill_in_global_skills_is_discovered_and_rejects_traversal_and_symlinks()
+    -> Result<()> {
+        let cfg_dir = tempfile::tempdir()?;
+        let skills_dir = cfg_dir.path().join("skills");
+        let proposal = serde_json::json!({
+            "files": [
+                {
+                    "path": "global-deploy/SKILL.md",
+                    "content": "---\nname: global-deploy\ndescription: Global deploy helper\n---\n\nRun `scripts/deploy.sh`.\n"
+                },
+                {
+                    "path": "global-deploy/scripts/deploy.sh",
+                    "content": "#!/bin/sh\necho deploy\n"
+                }
+            ]
+        })
+        .to_string();
+
+        let mut approver = FixedApprover {
+            accept: true,
+            seen: Vec::new(),
+        };
+        let report = apply_distill_in(
+            cfg_dir.path(),
+            &skills_dir,
+            &proposal,
+            &mut approver,
+            &Cancellation::new(),
+        )?;
+        assert!(
+            report.contains("applied global-deploy/SKILL.md"),
+            "{report}"
+        );
+        assert!(
+            report.contains("applied global-deploy/scripts/deploy.sh"),
+            "{report}"
+        );
+
+        let script = skills_dir.join("global-deploy/scripts/deploy.sh");
+        assert_ne!(fs::metadata(&script)?.permissions().mode() & 0o111, 0);
+
+        let workspace = tempfile::tempdir()?;
+        let state_dir = tempfile::tempdir()?;
+        let config_path = cfg_dir.path().join("config.toml");
+        fs::write(&config_path, "")?;
+        let mut config = crate::config::Config::load(crate::config::Options {
+            workspace: Some(workspace.path().to_path_buf()),
+            config: Some(config_path),
+            state_dir: Some(state_dir.path().to_path_buf()),
+            ..Default::default()
+        })?;
+        config.project_trusted = false;
+        let listed = crate::skills::Skills::from_config(&config).list();
+        assert!(
+            listed
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["name"] == "global-deploy" && item["scope"] == "global"),
+            "{listed}"
+        );
+
+        let outside = tempfile::tempdir()?;
+        symlink(outside.path(), skills_dir.join("linked-skill"))?;
+        for bad in [
+            "../escape/SKILL.md",
+            "/tmp/abs/SKILL.md",
+            ".git/config",
+            "AGENTS.md",
+            "linked-skill/SKILL.md",
+        ] {
+            let bad_proposal = serde_json::json!({
+                "files": [{"path": bad, "content": "x"}]
+            })
+            .to_string();
+            let mut check = FixedApprover {
+                accept: true,
+                seen: Vec::new(),
+            };
+            let err = apply_distill_in(
+                cfg_dir.path(),
+                &skills_dir,
+                &bad_proposal,
+                &mut check,
+                &Cancellation::new(),
+            )
+            .unwrap_err();
+            assert!(
+                check.seen.is_empty(),
+                "path {bad} should be refused before confirmation ({err})"
+            );
+        }
+
+        let symlinked_cfg = tempfile::tempdir()?;
+        symlink(outside.path(), symlinked_cfg.path().join("skills"))?;
+        let ok_proposal = serde_json::json!({
+            "files": [{"path": "s/SKILL.md", "content": "---\nname: s\ndescription: d\n---\n"}]
+        })
+        .to_string();
+        let mut check = FixedApprover {
+            accept: true,
+            seen: Vec::new(),
+        };
+        let err = apply_distill_in(
+            symlinked_cfg.path(),
+            &symlinked_cfg.path().join("skills"),
+            &ok_proposal,
+            &mut check,
+            &Cancellation::new(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(check.seen.is_empty());
+        Ok(())
     }
 
     #[test]

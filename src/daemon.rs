@@ -9098,7 +9098,7 @@ pub(crate) fn enqueue_turn_op(
             "session/enqueue only accepts refine and distill",
         ));
     }
-    if matches!(&op, TurnOp::Distill { goal } if goal.trim().is_empty()) {
+    if matches!(&op, TurnOp::Distill { goal, .. } if goal.trim().is_empty()) {
         return Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Invalid,
             "distill needs a goal",

@@ -16,6 +16,8 @@ pub enum TurnOp {
     },
     Distill {
         goal: String,
+        #[serde(default)]
+        global: bool,
     },
     /// A program the user typed (`!sh`, `!py`), run in the session's
     /// interpreters without asking the model.

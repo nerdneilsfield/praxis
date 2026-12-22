@@ -1053,8 +1053,9 @@ impl Kernels {
                             let result = enqueue_turn(history, hosted, TurnOp::Refine { global });
                             host::respond(stream, result);
                         }
-                        Request::Distill { goal } => {
-                            let result = enqueue_turn(history, hosted, TurnOp::Distill { goal });
+                        Request::Distill { goal, global } => {
+                            let result =
+                                enqueue_turn(history, hosted, TurnOp::Distill { goal, global });
                             host::respond(stream, result);
                         }
                         Request::SessionRevert => {
@@ -3442,7 +3443,7 @@ fn enqueue_turn(history: &History, hosted: bool, op: TurnOp) -> Result<Value> {
             "session.refine and session.distill need the daemon; this turn runs in the foreground",
         ));
     }
-    if matches!(&op, TurnOp::Distill { goal } if goal.trim().is_empty()) {
+    if matches!(&op, TurnOp::Distill { goal, .. } if goal.trim().is_empty()) {
         return Err(host::failure("invalid", "distill needs a goal"));
     }
     let kind = op.kind();

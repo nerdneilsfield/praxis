@@ -266,6 +266,31 @@ pub(crate) fn capabilities(
             bridge.or(daemon),
         ),
         entry("handoff.read", "praxis host handoff show <ID>", daemon),
+        entry(
+            "forum.list",
+            "await praxis.forum.list(...) — list or search global multi-agent forum posts",
+            None,
+        ),
+        entry(
+            "forum.get",
+            "await praxis.forum.get(post_id) — read a forum post and its replies",
+            None,
+        ),
+        entry(
+            "forum.post",
+            "await praxis.forum.post(title, body, ...) — publish a new post to the global forum",
+            None,
+        ),
+        entry(
+            "forum.reply",
+            "await praxis.forum.reply(post_id, body, ...) — reply to a forum post",
+            None,
+        ),
+        entry(
+            "forum.update",
+            "await praxis.forum.update(post_id, ...) — update forum post status, pin, category, or tags",
+            None,
+        ),
         entry("mcp.tools", "await praxis.mcp.servers()", bridge.or(mcp)),
         entry("process.network", "/permissions", bridge.or(network)),
         entry("workspace.write", "/permissions", bridge.or(write)),
@@ -624,7 +649,11 @@ pub(crate) enum Request {
         global: bool,
     },
     #[serde(rename = "session.distill")]
-    Distill { goal: String },
+    Distill {
+        goal: String,
+        #[serde(default)]
+        global: bool,
+    },
     /// Revert the latest recorded workspace changes after a user decision.
     #[serde(rename = "session.revert")]
     SessionRevert,
@@ -2218,6 +2247,17 @@ mod tests {
         );
         assert_eq!(find(&daemon_caps, "handoff.create")["available"], true);
         assert_eq!(find(&daemon_caps, "handoff.read")["available"], true);
+        for op in [
+            "forum.list",
+            "forum.get",
+            "forum.post",
+            "forum.reply",
+            "forum.update",
+        ] {
+            assert_eq!(find(&fg_caps, op)["available"], true, "{op} foreground");
+            assert_eq!(find(&bridge_caps, op)["available"], true, "{op} bridge");
+            assert_eq!(find(&daemon_caps, op)["available"], true, "{op} daemon");
+        }
 
         let created = Wrapper::try_parse_from([
             "host",
@@ -2385,6 +2425,27 @@ mod tests {
             forum_reply,
             super::Request::ForumReply { post_id, body, parent_reply_id: Some(p) }
             if post_id == "p1" && body == "reply body" && p == "r0"
+        ));
+
+        let distill_default: super::Request = serde_json::from_value(serde_json::json!({
+            "op": "session.distill",
+            "goal": "save check"
+        }))
+        .unwrap();
+        assert!(matches!(
+            distill_default,
+            super::Request::Distill { goal, global: false } if goal == "save check"
+        ));
+
+        let distill_global: super::Request = serde_json::from_value(serde_json::json!({
+            "op": "session.distill",
+            "goal": "save global skill",
+            "global": true
+        }))
+        .unwrap();
+        assert!(matches!(
+            distill_global,
+            super::Request::Distill { goal, global: true } if goal == "save global skill"
         ));
 
         let forum_update: super::Request = serde_json::from_value(serde_json::json!({

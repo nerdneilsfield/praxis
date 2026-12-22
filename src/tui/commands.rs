@@ -726,9 +726,20 @@ pub fn parse(input: &str) -> Result<Command> {
         "/grill" => Ok(Command::Message(crate::grill_prompt(&text_arg(
             "/grill <主题>",
         )?))),
-        "/distill" => Ok(Command::Turn(TurnOp::Distill {
-            goal: text_arg("/distill <goal>")?,
-        })),
+        "/distill" => {
+            let (global, goal) = match arg.split_once(char::is_whitespace) {
+                Some(("global" | "--global", rest)) => (true, rest.trim()),
+                None if arg == "global" || arg == "--global" => (true, ""),
+                _ => (false, arg),
+            };
+            if goal.is_empty() {
+                return Err("用法: /distill [global] <goal>".into());
+            }
+            Ok(Command::Turn(TurnOp::Distill {
+                goal: goal.to_owned(),
+                global,
+            }))
+        }
         "/refine" => match arg {
             "" => Ok(Command::Turn(TurnOp::Refine { global: false })),
             "global" => Ok(Command::Turn(TurnOp::Refine { global: true })),
@@ -1145,8 +1156,8 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "/distill",
-        "提炼脚本或技能 · <goal>",
-        "从当前会话提炼脚本或技能 · `/distill <goal>`。\n例如 `/distill 部署脚本`。",
+        "提炼脚本或技能 · [global] <goal>",
+        "从当前会话提炼脚本或技能 · `/distill [global] <goal>`。\n默认写入当前工作区，`global`（或 `--global`）写入全局 skills 目录。例如 `/distill 部署脚本` 或 `/distill global 部署技能`。",
     ),
     (
         "/grill",
@@ -1452,7 +1463,8 @@ mod tests {
             Command::Trust(Some(false)) => "trust off",
             Command::Control(ControlOp::SetPermissions { .. }) => "set-permissions",
             Command::Turn(TurnOp::Refine { global: true }) => "refine global",
-            Command::Turn(TurnOp::Distill { .. }) => "distill",
+            Command::Turn(TurnOp::Distill { global: false, .. }) => "distill",
+            Command::Turn(TurnOp::Distill { global: true, .. }) => "distill global",
             Command::Turn(TurnOp::Execute { python: true, .. }) => "py",
             Command::Turn(TurnOp::Execute { python: false, .. }) => "sh",
             Command::Models { .. } => "models",
@@ -1490,6 +1502,12 @@ mod tests {
         assert_eq!(kind("/effort high"), "set-effort");
         assert_eq!(kind("/refine global"), "refine global");
         assert_eq!(kind(" /distill speed up \n"), "distill");
+        assert_eq!(kind("/distill global release skill"), "distill global");
+        assert_eq!(kind("/distill --global release skill"), "distill global");
+        assert!(matches!(
+            parse("/distill --global  release skill ").unwrap(),
+            Command::Turn(TurnOp::Distill { goal, global: true }) if goal == "release skill"
+        ));
         assert_eq!(kind("/goal"), "goal");
         assert_eq!(kind("/goal ship it"), "set-goal");
         assert_eq!(kind("/goal clear"), "clear-goal");
@@ -1632,6 +1650,8 @@ mod tests {
             "/fold abc",
             "/fold -1",
             "/distill",
+            "/distill global",
+            "/distill --global",
             "/grill",
             "/pin x",
             "/pin",

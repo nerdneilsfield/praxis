@@ -881,9 +881,11 @@ enum SessionOp {
     },
     /// Extract a reusable script or skill
     Distill {
-        goal: String,
+        #[arg(long)]
+        global: bool,
         #[arg(long)]
         yes: bool,
+        goal: String,
     },
     /// Start a new session from this one
     Fork,
@@ -4629,8 +4631,15 @@ fn session_command(
                 }
                 return run_turn(TurnOp::Refine { global: gl }, Confirmer::new(yes)).await;
             }
-            Distill { goal, yes } => {
-                return run_turn(TurnOp::Distill { goal }, Confirmer::new(yes)).await;
+            Distill {
+                global: gl,
+                yes,
+                goal,
+            } => {
+                if !gl && let Some(ws) = ws.as_deref() {
+                    prepare_trust_rpc(&client, ws).await?;
+                }
+                return run_turn(TurnOp::Distill { goal, global: gl }, Confirmer::new(yes)).await;
             }
             Revert { yes } => {
                 let mut confirm = Confirmer::new(yes);

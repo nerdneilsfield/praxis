@@ -1607,9 +1607,9 @@ async def refine(global_=False):
     return await _call("session.refine", **{"global": bool(global_)})
 
 
-async def distill(goal):
-    """在当前回合后排队提炼工作区脚本或技能（/distill）；差异仍由用户接受。需要 Daemon。"""
-    return await _call("session.distill", goal=goal)
+async def distill(goal, global_=False):
+    """在当前回合后排队提炼工作区脚本或技能（/distill）；global_=True 写入全局 skills 目录；差异仍由用户接受。需要 Daemon。"""
+    return await _call("session.distill", goal=goal, **{"global": bool(global_)})
 
 
 async def revert():

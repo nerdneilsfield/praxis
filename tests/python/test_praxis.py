@@ -889,6 +889,7 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
                 await praxis.refine()
                 await praxis.refine(True)
                 await praxis.distill("save check")
+                await praxis.distill("save global skill", global_=True)
                 await praxis.revert()
                 await praxis.name("renamed")
                 await praxis.reload()
@@ -936,11 +937,16 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(host.requests[7][1], {"op": "session.refine", "global": False})
         self.assertEqual(host.requests[8][1], {"op": "session.refine", "global": True})
         self.assertEqual(
-            host.requests[9][1], {"op": "session.distill", "goal": "save check"}
+            host.requests[9][1],
+            {"op": "session.distill", "goal": "save check", "global": False},
         )
-        self.assertEqual(host.requests[10][1], {"op": "session.revert"})
-        self.assertEqual(host.requests[11][1], {"op": "session.name", "name": "renamed"})
-        self.assertEqual(host.requests[12][1], {"op": "session.reload"})
+        self.assertEqual(
+            host.requests[10][1],
+            {"op": "session.distill", "goal": "save global skill", "global": True},
+        )
+        self.assertEqual(host.requests[11][1], {"op": "session.revert"})
+        self.assertEqual(host.requests[12][1], {"op": "session.name", "name": "renamed"})
+        self.assertEqual(host.requests[13][1], {"op": "session.reload"})
 
     async def test_schedule_add_list_remove(self):
         row = {

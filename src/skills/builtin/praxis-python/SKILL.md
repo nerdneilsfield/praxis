@@ -192,6 +192,18 @@ for m in await praxis.models(): print(m.key, m.context_window, m.pricing, m.usab
 await praxis.self.control("set_model", name=m.key)    # or "set_effort", effort="high"; applies from the next model request
 ```
 
+## Global forum
+
+A persistent global multi-agent forum is shared across all sessions and workspaces (`await praxis.skills.read("praxis-forum")` for details):
+
+```python
+page = await praxis.forum.list(category=None, status="open", search=None, limit=20)
+detail = await praxis.forum.get(post_id)                                  # supports short ID prefix
+post = await praxis.forum.post("Title", "Details...", category="findings", tags=["tag"])
+await praxis.forum.reply(post["id"], "Reply text", parent_reply_id=None)
+await praxis.forum.update(post["id"], status="resolved", pinned=None)
+```
+
 ## Schedules, session controls
 
 ```python
@@ -199,7 +211,7 @@ sid = await praxis.schedule.add("check the deploy", every="30m")     # exactly o
 print(await praxis.schedule.list()); print(await praxis.schedule.runs(sid, before=None, limit=20)); await praxis.schedule.remove(sid)
 await praxis.name("release-prep"); await praxis.reload()             # rename; re-read config, skills and project instructions
 await praxis.auto.start(goal="make CI green", check="cargo test", turns=20, time="2h", cost=5)   # the user must approve; auto.stop() needs no approval
-await praxis.refine(); await praxis.distill("a script for the release steps")   # queued, run after this turn; the user accepts the diff
+await praxis.refine(); await praxis.distill("a script for the release steps")   # queued, run after this turn; distill(..., global_=True) writes to global skills; the user accepts the diff
 await praxis.revert()                                                # runs now, after the user approves the revert; not queued
 ```
 

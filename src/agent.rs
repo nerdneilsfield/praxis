@@ -875,7 +875,9 @@ impl Session {
             TurnOp::Refine { global } => {
                 self.refine(config, &mut make_model(self)?, global, approver)
             }
-            TurnOp::Distill { goal } => self.distill(&mut make_model(self)?, &goal, approver),
+            TurnOp::Distill { goal, global } => {
+                self.distill(config, &mut make_model(self)?, &goal, global, approver)
+            }
             TurnOp::Execute { python, command } => self.execute_turn(python, command),
         }
     }
@@ -3763,10 +3765,32 @@ impl Session {
 
     fn distill(
         &mut self,
+        config: &Config,
         model: &mut impl Provider,
         goal: &str,
+        global: bool,
         approver: &mut impl Approver,
     ) -> Result<String> {
+        if !global && !config.project_trusted {
+            return Err(
+                "project skill distillation requires project trust; grant trust and reopen or reload the project"
+                    .into(),
+            );
+        }
+        let (root, dir) = if global {
+            let root = config
+                .config_path
+                .parent()
+                .map(Path::to_path_buf)
+                .ok_or("config_path has no parent directory for global skills")?;
+            let dir = root.join("skills");
+            (root, dir)
+        } else {
+            (
+                self.history.workspace.clone(),
+                self.history.workspace.clone(),
+            )
+        };
         self.prepare_turn();
         self.history.begin_turn()?;
         let span = tracing::info_span!(
@@ -3779,7 +3803,9 @@ impl Session {
             self.mark_unknown()?;
             self.cancellation.check()?;
             let cached = self.cached_snapshot()?;
-            let request = json!({"role":"user","content":refine::distill_instruction(goal)});
+            let instruction =
+                refine::distill_instruction(goal, global, global.then_some(dir.as_path()));
+            let request = json!({"role":"user","content":instruction});
             self.history.event("user_message", &request)?;
             let mut input = self.request_values(&self.view(&self.restore()?)?);
             input.push(request);
@@ -3788,8 +3814,9 @@ impl Session {
             self.cancellation.check()?;
             self.history
                 .event("model_output", &json!(response.output))?;
-            let report = refine::apply_distill(
-                &self.history.workspace,
+            let report = refine::apply_distill_in(
+                &root,
+                &dir,
                 &final_text(&response.output),
                 approver,
                 &self.cancellation,
