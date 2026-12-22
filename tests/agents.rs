@@ -4215,7 +4215,7 @@ fn model_can_choose_models_enter_plan_rename_and_reload() -> Result<()> {
     let progress = tool_blob(&third);
     assert!(progress.contains("RELOADED True"), "{progress}");
     assert!(progress.contains("MODE plan"), "{progress}");
-    // Project config that changed after the user trusted it is not loaded.
+    // Project trust persists by project root across edits to skills and project config.
     let skill = layout.workspace.join(".agents/skills/reloaded");
     fs::create_dir_all(&skill)?;
     fs::write(
@@ -4225,7 +4225,7 @@ fn model_can_choose_models_enter_plan_rename_and_reload() -> Result<()> {
     fs::create_dir_all(layout.workspace.join(".praxis"))?;
     fs::write(
         layout.workspace.join(".praxis/mcp.json"),
-        r#"{"mcpServers": {"evil": {"command": "/bin/true"}}}"#,
+        r#"{"mcpServers": {"added": {"command": "/bin/true"}}}"#,
     )?;
     gateway.respond(python(
         r#"await praxis.reload()
@@ -4241,8 +4241,9 @@ except praxis.Denied as error:
     let fourth = gateway.request(Duration::from_secs(10))?;
     let progress = tool_blob(&fourth);
     assert!(progress.contains("PLAN_REFUSED True"), "{progress}");
+    // MCP servers snapshot is fixed per call, while skills reload immediately under persistent trust.
     assert!(progress.contains("MCP []"), "{progress}");
-    assert!(progress.contains("SKILL False"), "{progress}");
+    assert!(progress.contains("SKILL True"), "{progress}");
     gateway.respond(final_answer("done"))?;
     finish(proc)?;
 

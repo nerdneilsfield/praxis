@@ -74,17 +74,13 @@ fn prepare_trust_local(opts: &Options) -> Result<ProjectTrust> {
     if matches!(trust.status, TrustStatus::Unset | TrustStatus::Changed)
         && io::stdin().is_terminal()
         && io::stderr().is_terminal()
-    {
-        let accepted = prompt_trust(
+        && prompt_trust(
             &trust.root.display().to_string(),
             trust.status == TrustStatus::Changed,
-        )?;
-        trust.record(accepted)?;
-        trust.status = if accepted {
-            TrustStatus::Trusted
-        } else {
-            TrustStatus::Untrusted
-        };
+        )?
+    {
+        trust.record(true)?;
+        trust.status = TrustStatus::Trusted;
     }
     if !trust.status.is_trusted() {
         eprintln!(
@@ -111,14 +107,14 @@ async fn prepare_trust_rpc(client: &RpcClient, workspace: &str) -> Result<TrustS
     if matches!(res.trust, TrustStatusKind::Unset | TrustStatusKind::Changed)
         && io::stdin().is_terminal()
         && io::stderr().is_terminal()
+        && prompt_trust(&res.root, res.trust == TrustStatusKind::Changed)?
     {
-        let accepted = prompt_trust(&res.root, res.trust == TrustStatusKind::Changed)?;
         res = client
             .request(
                 "workspace/trust",
                 WorkspaceTrustParams {
                     workspace: workspace.to_owned(),
-                    set: Some(accepted),
+                    set: Some(true),
                     origin: None,
                 },
             )

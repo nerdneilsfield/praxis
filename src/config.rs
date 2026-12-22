@@ -17,11 +17,6 @@ use std::{
     sync::{Arc, LazyLock, Mutex},
     time::SystemTime,
 };
-#[cfg(feature = "local")]
-use {
-    sha2::{Digest, Sha256},
-    walkdir::WalkDir,
-};
 
 pub const DEFAULT_CONTEXT_WINDOW: usize = 128_000;
 pub const DEFAULT_RESERVE_OUTPUT_TOKENS: usize = 16_384;
@@ -2322,8 +2317,8 @@ struct TrustFile {
     projects: BTreeMap<PathBuf, TrustEntry>,
 }
 
-/// The decision for one project. `digest` is the project config digest at the
-/// time it was trusted.
+/// The decision for one project. `digest` is kept only so older `trust.toml`
+/// files continue to deserialize cleanly.
 #[cfg(feature = "local")]
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -2338,35 +2333,10 @@ pub struct ProjectTrust {
     pub root: PathBuf,
     pub state_dir: PathBuf,
     pub status: TrustStatus,
-    #[cfg(feature = "local")]
-    digest: String,
 }
 
-/// SHA-256 over every file a trusted project loads as code or config, as
-/// (path relative to the project root, bytes).
 #[cfg(feature = "local")]
-fn project_digest(root: &Path) -> Result<String> {
-    let mut hash = Sha256::new();
-    for rel in [
-        ".praxis/project.toml",
-        ".praxis/mcp.json",
-        ".praxis/hooks",
-        ".agents/skills",
-    ] {
-        let walk = WalkDir::new(root.join(rel))
-            .follow_links(true)
-            .sort_by_file_name();
-        for entry in walk.into_iter().flatten().filter(|e| e.path().is_file()) {
-            let name = entry.path().strip_prefix(root)?;
-            let bytes = fs::read(entry.path())?;
-            hash.update(name.as_os_str().as_encoded_bytes());
-            hash.update([0]);
-            hash.update(bytes.len().to_le_bytes());
-            hash.update(&bytes);
-        }
-    }
-    Ok(format!("{:x}", hash.finalize()))
-}
+static TRUST_FILE_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(feature = "local")]
 impl ProjectTrust {
@@ -2384,34 +2354,45 @@ impl ProjectTrust {
 
     pub fn resolve(workspace: PathBuf, state_dir: PathBuf) -> Result<Self> {
         let root = project_root(&workspace)?;
-        let digest = project_digest(&root)?;
         let status = match read_trust_file(&state_dir)?.projects.get(&root) {
+            Some(TrustEntry { trusted: true, .. }) => TrustStatus::Trusted,
             Some(TrustEntry { trusted: false, .. }) => TrustStatus::Untrusted,
-            Some(entry) if entry.digest.as_deref() == Some(&digest) => TrustStatus::Trusted,
-            Some(_) => TrustStatus::Changed,
             None => TrustStatus::Unset,
         };
         Ok(Self {
             root,
             state_dir,
             status,
-            digest,
         })
     }
 
     pub fn record(&self, trusted: bool) -> Result<()> {
-        let mut data = read_trust_file(&self.state_dir)?;
-        data.projects.insert(
-            self.root.clone(),
-            TrustEntry {
-                trusted,
-                digest: trusted.then(|| self.digest.clone()),
-            },
-        );
-        write_atomic(
-            &self.state_dir.join("trust.toml"),
-            toml::to_string(&data)?.as_bytes(),
-        )
+        let _in_proc = TRUST_FILE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        fs::create_dir_all(&self.state_dir)?;
+        let lock_file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(self.state_dir.join("trust.toml.lock"))?;
+        lock_file.lock()?;
+        let result = (|| -> Result<()> {
+            let mut data = read_trust_file(&self.state_dir)?;
+            data.projects.insert(
+                self.root.clone(),
+                TrustEntry {
+                    trusted,
+                    digest: None,
+                },
+            );
+            write_atomic(
+                &self.state_dir.join("trust.toml"),
+                toml::to_string(&data)?.as_bytes(),
+            )
+        })();
+        let _ = lock_file.unlock();
+        result
     }
 
     /// The project roots recorded as trusted whose directories still exist.
@@ -5410,7 +5391,91 @@ mod tests {
         resolve(&main).record(true).unwrap();
         assert_eq!(resolve(&linked).status, super::TrustStatus::Trusted);
         fs::write(main.join(".praxis/project.toml"), "# edited\n").unwrap();
-        assert_eq!(resolve(&linked).status, super::TrustStatus::Changed);
+        assert_eq!(resolve(&linked).status, super::TrustStatus::Trusted);
+    }
+
+    #[test]
+    fn trust_persists_across_config_edits_legacy_digests_and_concurrent_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let project = root.path().join("project");
+        fs::create_dir_all(project.join(".praxis")).unwrap();
+        fs::create_dir_all(project.join(".agents/skills/demo")).unwrap();
+        fs::write(project.join(".praxis/project.toml"), "# initial\n").unwrap();
+        fs::write(
+            project.join(".agents/skills/demo/SKILL.md"),
+            "---\nname: demo\ndescription: initial\n---\nbody\n",
+        )
+        .unwrap();
+
+        let canonical_project = project.canonicalize().unwrap();
+        super::ProjectTrust::resolve(canonical_project.clone(), state.clone())
+            .unwrap()
+            .record(true)
+            .unwrap();
+        fs::write(project.join(".praxis/project.toml"), "# updated\n").unwrap();
+        fs::write(
+            project.join(".agents/skills/demo/SKILL.md"),
+            "---\nname: demo\ndescription: updated\n---\nnew body\n",
+        )
+        .unwrap();
+        assert_eq!(
+            super::ProjectTrust::resolve(canonical_project.clone(), state.clone())
+                .unwrap()
+                .status,
+            super::TrustStatus::Trusted
+        );
+
+        let legacy_trusted = root.path().join("legacy-trusted");
+        let legacy_denied = root.path().join("legacy-denied");
+        fs::create_dir_all(&legacy_trusted).unwrap();
+        fs::create_dir_all(&legacy_denied).unwrap();
+        let legacy_trusted = legacy_trusted.canonicalize().unwrap();
+        let legacy_denied = legacy_denied.canonicalize().unwrap();
+        let legacy_toml = format!(
+            "[projects]\n{:?} = {{ trusted = true, digest = \"deadbeef\" }}\n{:?} = {{ trusted = false, digest = \"cafebabe\" }}\n",
+            legacy_trusted.display().to_string(),
+            legacy_denied.display().to_string(),
+        );
+        fs::write(state.join("trust.toml"), legacy_toml).unwrap();
+        assert_eq!(
+            super::ProjectTrust::resolve(legacy_trusted.clone(), state.clone())
+                .unwrap()
+                .status,
+            super::TrustStatus::Trusted
+        );
+        assert_eq!(
+            super::ProjectTrust::resolve(legacy_denied.clone(), state.clone())
+                .unwrap()
+                .status,
+            super::TrustStatus::Untrusted
+        );
+
+        let concurrent_state = root.path().join("concurrent-state");
+        let projects: Vec<_> = (0..8)
+            .map(|i| {
+                let dir = root.path().join(format!("proj-{i}"));
+                fs::create_dir_all(&dir).unwrap();
+                dir.canonicalize().unwrap()
+            })
+            .collect();
+        std::thread::scope(|scope| {
+            for dir in &projects {
+                let dir = dir.clone();
+                let concurrent_state = concurrent_state.clone();
+                scope.spawn(move || {
+                    super::ProjectTrust::resolve(dir, concurrent_state)
+                        .unwrap()
+                        .record(true)
+                        .unwrap();
+                });
+            }
+        });
+        let recorded = super::ProjectTrust::trusted(&concurrent_state).unwrap();
+        assert_eq!(recorded.len(), projects.len());
+        for dir in &projects {
+            assert!(recorded.contains(dir), "missing {}", dir.display());
+        }
     }
 
     #[test]

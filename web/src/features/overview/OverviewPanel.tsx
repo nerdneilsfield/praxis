@@ -201,7 +201,7 @@ export const OverviewPanel: React.FC<{
     enabled: Boolean(showRaw) && !isAcp,
   });
 
-  const { data: trustData, refetch: refetchTrust } = useQuery({
+  const { data: trustData } = useQuery({
     queryKey: ["trust", workspace],
     queryFn: () => rpc.call("workspace/trust", { workspace }),
   });
@@ -401,7 +401,7 @@ export const OverviewPanel: React.FC<{
   const toggleTrust = async (trusted: boolean) => {
     try {
       await rpc.call("workspace/trust", { workspace, set: trusted });
-      void refetchTrust();
+      void queryClient.invalidateQueries({ queryKey: ["trust"] });
       void queryClient.invalidateQueries({ queryKey: ["workspaces"] });
       pushToast("ok", trusted ? "已信任工作区" : "已取消工作区信任");
     } catch (err) {

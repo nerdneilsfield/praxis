@@ -439,8 +439,8 @@ fn project_skills_and_mcp_servers_load_only_while_the_workspace_is_trusted() -> 
 }
 
 #[test]
-fn changed_project_config_must_be_trusted_again() -> Result<()> {
-    let dir = root("trust-changed");
+fn editing_project_config_and_skills_keeps_existing_trust() -> Result<()> {
+    let dir = root("trust-persist");
     let root = dir.path();
     let home = root.join("home");
     let workspace = root.join("work");
@@ -451,6 +451,9 @@ fn changed_project_config_must_be_trusted_again() -> Result<()> {
     fs::create_dir_all(workspace.join(".praxis"))?;
     let project = workspace.join(".praxis/project.toml");
     fs::write(&project, "[[hooks]]\nevent='turn_end'\ncommand='true'\n")?;
+    fs::create_dir_all(workspace.join(".agents/skills/demo"))?;
+    let skill = workspace.join(".agents/skills/demo/SKILL.md");
+    fs::write(&skill, "---\nname: demo\ndescription: initial\n---\nbody\n")?;
     let run = |args: &[&str]| -> Result<String> {
         let out = output(&mut cli(&home, &workspace, &state, &config), args)?;
         Ok(String::from_utf8(out.stdout)?)
@@ -461,14 +464,15 @@ fn changed_project_config_must_be_trusted_again() -> Result<()> {
     assert!(run(&["config", "show"])?.contains("project.enabled = true"));
 
     fs::write(&project, "[[hooks]]\nevent='turn_end'\ncommand='false'\n")?;
-    assert!(run(&["trust", "status"])?.starts_with("changed:"));
+    fs::write(
+        &skill,
+        "---\nname: demo\ndescription: edited\n---\nupdated body\n",
+    )?;
+    assert!(run(&["trust", "status"])?.starts_with("trusted:"));
     let shown = run(&["config", "show"])?;
     assert!(
-        shown.contains("project.trust = changed") && shown.contains("project.enabled = false"),
+        shown.contains("project.trust = trusted") && shown.contains("project.enabled = true"),
         "{shown}"
     );
-
-    run(&["trust", "allow"])?;
-    assert!(run(&["trust", "status"])?.starts_with("trusted:"));
     Ok(())
 }
