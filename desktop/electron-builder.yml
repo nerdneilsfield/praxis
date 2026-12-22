@@ -24,6 +24,8 @@ mac:
   icon: assets/icon.png
   category: public.app-category.developer-tools
   identity: null
+  extendInfo:
+    NSLocalNetworkUsageDescription: Praxis Desktop needs local network access to connect to remote Praxis hosts and development servers over SSH or HTTP.
   artifactName: praxis-desktop-${version}-macos-${arch}.${ext}
   target:
     - dmg

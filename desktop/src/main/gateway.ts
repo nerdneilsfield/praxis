@@ -100,6 +100,19 @@ function appendRingBuffer(
     : combined;
 }
 
+export function formatGatewayExitMessage(
+  code: number | null,
+  signal: NodeJS.Signals | null,
+  stderr: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const base = `praxis 网关提前退出 (code=${code ?? "null"}, signal=${signal ?? "null"})`;
+  if (platform === "darwin" && /no route to host/i.test(stderr)) {
+    return `${base}。若终端可正常 SSH 但桌面端报 No route to host，通常是 macOS 拦截了本地网络访问：请在「系统设置 → 隐私与安全性 → 本地网络」开启 Praxis Desktop（如已开启请关闭重开），或从终端启动应用。`;
+  }
+  return base;
+}
+
 export class ManagedGateway {
   private child: ChildProcessByStdio<Writable, Readable, Readable> | null = null;
   private stopPromise: Promise<void> | null = null;
@@ -259,21 +272,15 @@ export class ManagedGateway {
         }
 
         if (!settled) {
+          const message = formatGatewayExitMessage(code, signal, stderr);
           if (isCurrent) {
             this.state = this.stopping ? "stopped" : "crashed";
             this.exitCode = code;
             this.signal = signal;
-            this.statusMessage = `praxis 网关提前退出 (code=${code ?? "null"}, signal=${signal ?? "null"})`;
+            this.statusMessage = message;
             this.updatedAt = Date.now();
           }
-          finish(() =>
-            reject(
-              new GatewayStartError(
-                `praxis 网关提前退出 (code=${code ?? "null"}, signal=${signal ?? "null"})`,
-                stderr,
-              ),
-            ),
-          );
+          finish(() => reject(new GatewayStartError(message, stderr)));
           return;
         }
 

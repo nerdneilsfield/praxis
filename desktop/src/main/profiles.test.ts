@@ -11,6 +11,7 @@ import {
 import { extractLaunchTargets, parseDeepLink } from "./deeplink";
 import {
   buildGatewayEnv,
+  formatGatewayExitMessage,
   ManagedGateway,
   STRIPPED_GATEWAY_ENV_VARS,
 } from "./gateway";
@@ -872,5 +873,23 @@ console.log(JSON.stringify({ url: "http://127.0.0.1:39124", pair_code: "p2", por
     expect(gw2.isRunning()).toBe(false);
     expect(gw2.getWebToken()).toBeNull();
     expect(gw2.getStatus(profile.id).state).toBe("stopped");
+  });
+
+  test("formatGatewayExitMessage appends macOS Local Network hint on No route to host", () => {
+    const macMsg = formatGatewayExitMessage(
+      1,
+      null,
+      "ssh: connect to host 192.168.14.13 port 22: No route to host",
+      "darwin",
+    );
+    expect(macMsg).toContain("本地网络");
+
+    const linuxMsg = formatGatewayExitMessage(
+      1,
+      null,
+      "ssh: connect to host 192.168.14.13 port 22: No route to host",
+      "linux",
+    );
+    expect(linuxMsg).not.toContain("本地网络");
   });
 });
