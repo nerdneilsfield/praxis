@@ -179,38 +179,40 @@ button {
 }
 
 /* Subtle cmdk palette styling */
-[cmdk-root] {
-  display: flex;
-  flex-direction: column;
-  width: 100%;
-  overflow: hidden;
-}
-[cmdk-group-heading] {
-  padding: 6px 10px 4px;
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--text-muted);
-}
-[cmdk-item] {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 7px 10px;
-  border-radius: var(--radius-md);
-  font-size: 12px;
-  cursor: pointer;
-  user-select: none;
-  color: var(--text-primary);
-}
-[cmdk-item][data-selected="true"] {
-  background: var(--bg-active);
-}
-[cmdk-empty] {
-  padding: 24px 12px;
-  text-align: center;
-  font-size: 12px;
-  color: var(--text-muted);
+@layer components {
+  [cmdk-root] {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    overflow: hidden;
+  }
+  [cmdk-group-heading] {
+    padding: 6px 10px 4px;
+    font-size: 0.6875rem;
+    font-weight: 500;
+    color: var(--text-muted);
+  }
+  [cmdk-item] {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: var(--radius-md);
+    font-size: 0.75rem;
+    cursor: pointer;
+    user-select: none;
+    color: var(--text-primary);
+  }
+  [cmdk-item][data-selected="true"] {
+    background: var(--bg-active);
+  }
+  [cmdk-empty] {
+    padding: 24px 12px;
+    text-align: center;
+    font-size: 0.75rem;
+    color: var(--text-muted);
+  }
 }
 
 /* Markdown prose & user message body inside chat & preview */

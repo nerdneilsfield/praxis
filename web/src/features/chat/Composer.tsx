@@ -196,6 +196,8 @@ export const Composer: React.FC<ComposerProps> = ({
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [atFiles, setAtFiles] = useState<string[]>([]);
   const [atIndex, setAtIndex] = useState(0);
+  const [skillIndex, setSkillIndex] = useState(0);
+  const [skillDismissed, setSkillDismissed] = useState(false);
   const [editingQueueSeq, setEditingQueueSeq] = useState<number | null>(null);
   const [historyIdx, setHistoryIdx] = useState<number | null>(null);
   const [cancelArmed, setCancelArmed] = useState(false);
@@ -296,6 +298,8 @@ export const Composer: React.FC<ComposerProps> = ({
     setEditingQueueSeq(null);
     setAtFiles([]);
     setAtIndex(0);
+    setSkillIndex(0);
+    setSkillDismissed(false);
     setSlashIndex(0);
     setSlashNavigated(false);
     setSlashDismissed(false);
@@ -438,6 +442,70 @@ export const Composer: React.FC<ComposerProps> = ({
       clearTimeout(timer);
     };
   }, [atToken, workspace]);
+
+  // `$skill` completion
+  const skillToken = useMemo(() => {
+    if (skillDismissed) return null;
+    const match = /(?:^|\s)\$([A-Za-z0-9_.-]*)$/.exec(draft.text);
+    return match ? match[1] : null;
+  }, [draft.text, skillDismissed]);
+
+  const { data: skillsListData } = useQuery({
+    queryKey: ["skills-list", workspace],
+    queryFn: () => rpc.call("skills/list", { workspace: workspace || undefined }),
+    enabled: skillToken !== null,
+    staleTime: 60_000,
+  });
+
+  const skillMatches = useMemo(() => {
+    if (skillToken === null) return [];
+    const raw = (
+      skillsListData as
+        | {
+            skills?: Array<{
+              name?: string;
+              description?: string;
+              scope?: string;
+              model_invocation?: boolean;
+            }>;
+          }
+        | undefined
+    )?.skills;
+    if (!Array.isArray(raw)) return [];
+    const q = skillToken.toLowerCase();
+    const items = raw
+      .filter((s): s is { name: string; description?: string; scope?: string } =>
+        Boolean(s && typeof s.name === "string" && s.name.length > 0),
+      )
+      .filter((s) => {
+        if (!q) return true;
+        return (
+          s.name.toLowerCase().includes(q) ||
+          (s.description ?? "").toLowerCase().includes(q)
+        );
+      });
+    items.sort((a, b) => {
+      const aPre = q ? (a.name.toLowerCase().startsWith(q) ? 0 : 1) : 0;
+      const bPre = q ? (b.name.toLowerCase().startsWith(q) ? 0 : 1) : 0;
+      if (aPre !== bPre) return aPre - bPre;
+      return a.name.localeCompare(b.name);
+    });
+    return items.slice(0, 10);
+  }, [skillToken, skillsListData]);
+
+  useEffect(() => {
+    setSkillIndex(0);
+  }, [skillToken]);
+
+  const applySkillCompletion = useCallback(
+    (skillName: string) => {
+      const next = draft.text.replace(/\$([A-Za-z0-9_.-]*)$/, () => `$${skillName} `);
+      setDraftText(sessionId, next);
+      setSkillIndex(0);
+      setSkillDismissed(false);
+    },
+    [draft.text, sessionId, setDraftText],
+  );
 
   const handleFiles = async (files: FileList | File[]) => {
     for (const f of Array.from(files)) {
@@ -694,7 +762,7 @@ export const Composer: React.FC<ComposerProps> = ({
       if (e.key !== "Escape" || e.defaultPrevented) return;
       if (e.target === textareaRef.current) return;
       if (useAppStore.getState().activeModal) return;
-      if (slashMatches.length > 0 || atFiles.length > 0) return;
+      if (slashMatches.length > 0 || atFiles.length > 0 || skillMatches.length > 0) return;
       const activeEl = document.activeElement as HTMLElement | null;
       if (
         activeEl &&
@@ -712,7 +780,7 @@ export const Composer: React.FC<ComposerProps> = ({
     };
     window.addEventListener("keydown", onWindowKey);
     return () => window.removeEventListener("keydown", onWindowKey);
-  }, [live.busy, slashMatches.length, atFiles.length, handleEscapeToCancel]);
+  }, [live.busy, slashMatches.length, atFiles.length, skillMatches.length, handleEscapeToCancel]);
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing) return;
@@ -726,6 +794,11 @@ export const Composer: React.FC<ComposerProps> = ({
       if (atFiles.length > 0) {
         e.preventDefault();
         setAtFiles([]);
+        return;
+      }
+      if (skillMatches.length > 0) {
+        e.preventDefault();
+        setSkillDismissed(true);
         return;
       }
       if (live.busy) {
@@ -792,6 +865,27 @@ export const Composer: React.FC<ComposerProps> = ({
           const next = draft.text.replace(/@([^\s]*)$/, `@${picked} `);
           setDraftText(sessionId, next);
           setAtFiles([]);
+        }
+        return;
+      }
+    }
+
+    if (skillMatches.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setSkillIndex((i) => (i + 1) % skillMatches.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setSkillIndex((i) => (i - 1 + skillMatches.length) % skillMatches.length);
+        return;
+      }
+      if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+        e.preventDefault();
+        const picked = skillMatches[skillIndex] ?? skillMatches[0];
+        if (picked) {
+          applySkillCompletion(picked.name);
         }
         return;
       }
@@ -1232,6 +1326,56 @@ export const Composer: React.FC<ComposerProps> = ({
               ))}
             </div>
           )}
+
+          {/* $skill completion popover */}
+          {skillMatches.length > 0 && slashMatches.length === 0 && atFiles.length === 0 && (
+            <div
+              className="absolute bottom-full left-0 z-30 mb-1.5 max-h-[35dvh] w-full max-w-lg overflow-y-auto overscroll-contain rounded-md border"
+              style={{
+                background: "var(--bg-surface)",
+                borderColor: "var(--border-default)",
+                boxShadow: "var(--shadow-popover)",
+              }}
+            >
+              {skillMatches.map((skill, idx) => (
+                <button
+                  key={skill.name}
+                  type="button"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    applySkillCompletion(skill.name);
+                    textareaRef.current?.focus();
+                  }}
+                  className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs"
+                  style={{
+                    background: idx === skillIndex ? "var(--bg-active)" : "transparent",
+                  }}
+                >
+                  <div className="flex min-w-0 shrink-0 items-center gap-1.5">
+                    <span className="mono font-medium" style={{ color: "var(--accent)" }}>
+                      ${skill.name}
+                    </span>
+                    {skill.scope && (
+                      <span
+                        className="rounded px-1 text-[10px]"
+                        style={{
+                          background: "var(--bg-elevated)",
+                          color: "var(--text-muted)",
+                        }}
+                      >
+                        {skill.scope}
+                      </span>
+                    )}
+                  </div>
+                  {skill.description && (
+                    <span className="truncate" style={{ color: "var(--text-secondary)" }}>
+                      {skill.description}
+                    </span>
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
           {isDraggingFiles && (
             <div
               className="pointer-events-none absolute inset-0 z-30 flex flex-col items-center justify-center gap-1.5 rounded-2xl border-2 border-dashed"
@@ -1300,6 +1444,8 @@ export const Composer: React.FC<ComposerProps> = ({
                 setSlashIndex(0);
                 setSlashNavigated(false);
                 setSlashDismissed(false);
+                setSkillIndex(0);
+                setSkillDismissed(false);
               }}
               onKeyDown={handleKeyDown}
               onPaste={(e) => {
@@ -1323,8 +1469,8 @@ export const Composer: React.FC<ComposerProps> = ({
                     ? "运行中 — 输入排队、引导或改道..."
                     : "回合运行中 — Enter 排队，或点击下方「引导」「改道」「旁白」· 双击 Esc 取消..."
                   : isCoarse
-                    ? "输入消息、/命令、@文件..."
-                    : "输入消息、/命令、@文件，或 !sh / !py 直接执行..."
+                    ? "输入消息、/命令、@文件、$技能..."
+                    : "输入消息、/命令、@文件、$技能，或 !sh / !py 直接执行..."
               }
               className="praxis-composer-input min-w-0 flex-1 resize-none bg-transparent px-1.5 py-0.5 text-[var(--prose-size)] leading-relaxed focus:outline-none sm:py-1"
             />
@@ -1334,6 +1480,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 setModelMenuOpen(false);
                 setEffortMenuOpen(false);
                 setModeMenuOpen(false);
+                setOpenExtraOptId(null);
                 setExpandedEditorOpen(true);
               }}
               className="mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md opacity-65 hover:bg-[var(--bg-hover)] hover:opacity-100"

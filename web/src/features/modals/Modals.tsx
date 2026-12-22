@@ -570,6 +570,7 @@ export const Modals: React.FC<{
                     onSelect={() => {
                       close();
                       if (c.needsArg && activeSessionId) {
+                        useAppStore.getState().setViewMode("chat");
                         setDraftText(activeSessionId, `${c.name} `);
                       } else {
                         onRunSlashCommand(c.name);

@@ -201,7 +201,7 @@ export const NotificationCenter: React.FC = () => {
 
       {open && (
         <div
-          className="praxis-animate-in fixed inset-x-3 top-14 z-40 max-h-[calc(100dvh-72px)] w-auto overflow-hidden rounded-lg border text-xs sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:mt-1.5 sm:w-80"
+          className="praxis-animate-in fixed inset-x-3 top-[calc(3rem+env(safe-area-inset-top))] z-40 flex max-h-[calc(100dvh-72px-env(safe-area-inset-top))] w-auto flex-col overflow-hidden rounded-lg border text-xs sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:mt-1.5 sm:max-h-[calc(100dvh-72px)] sm:w-80"
           style={{
             background: "var(--bg-surface)",
             borderColor: "var(--border-strong)",
@@ -210,7 +210,7 @@ export const NotificationCenter: React.FC = () => {
         >
           {/* Top controls: Sound + Volume + Desktop Notification */}
           <div
-            className="space-y-2 border-b p-3"
+            className="shrink-0 space-y-2 border-b p-3"
             style={{ borderColor: "var(--border-subtle)", background: "var(--bg-elevated)" }}
           >
             <div className="flex items-center justify-between gap-2">
@@ -346,7 +346,7 @@ export const NotificationCenter: React.FC = () => {
 
           {/* Notification list header */}
           <div
-            className="flex items-center justify-between border-b px-3 py-2"
+            className="flex shrink-0 items-center justify-between border-b px-3 py-2"
             style={{ borderColor: "var(--border-subtle)" }}
           >
             <div className="flex items-center gap-1.5">
@@ -389,7 +389,7 @@ export const NotificationCenter: React.FC = () => {
           </div>
 
           {/* Notification list */}
-          <div className="max-h-72 overflow-y-auto overscroll-contain">
+          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain sm:max-h-72">
             {appNotifications.length === 0 ? (
               <div
                 className="flex flex-col items-center justify-center gap-1.5 py-8 text-center"

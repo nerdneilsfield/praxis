@@ -34,6 +34,9 @@ function getAudioContextCtor(): AudioContextCtor | null {
 
 function ensureAudioContext(): AudioContextLike | null {
   try {
+    if (sharedCtx?.state === "closed") {
+      sharedCtx = null;
+    }
     if (sharedCtx) return sharedCtx;
     const Ctor = getAudioContextCtor();
     if (!Ctor) return null;
@@ -45,8 +48,8 @@ function ensureAudioContext(): AudioContextLike | null {
 }
 
 /**
- * Registers one-time `pointerdown` and `keydown` listeners to unlock Web Audio
- * on the first user gesture, avoiding browser autoplay blocks.
+ * Registers gesture listeners (`pointerdown`, `touchend`, `keydown`, `click`)
+ * to unlock Web Audio and keeps them active until `ctx.state === "running"`.
  */
 export function installAudioUnlock(): void {
   if (unlockInstalled || typeof window === "undefined" || typeof document === "undefined") {
@@ -54,13 +57,30 @@ export function installAudioUnlock(): void {
   }
   unlockInstalled = true;
 
-  const unlock = () => {
+  const removeListeners = () => {
     document.removeEventListener("pointerdown", unlock, true);
+    document.removeEventListener("touchend", unlock, true);
     document.removeEventListener("keydown", unlock, true);
+    document.removeEventListener("click", unlock, true);
+  };
+
+  const unlock = () => {
     try {
       const ctx = ensureAudioContext();
-      if (ctx && ctx.state === "suspended" && typeof ctx.resume === "function") {
-        void ctx.resume().catch(() => {});
+      if (!ctx) return;
+      if (ctx.state === "running") {
+        removeListeners();
+        return;
+      }
+      if (typeof ctx.resume === "function") {
+        void ctx
+          .resume()
+          .then(() => {
+            if (ctx.state === "running") {
+              removeListeners();
+            }
+          })
+          .catch(() => {});
       }
     } catch {
       // Ignore audio unlock errors on restricted environments.
@@ -68,7 +88,9 @@ export function installAudioUnlock(): void {
   };
 
   document.addEventListener("pointerdown", unlock, { capture: true, passive: true });
+  document.addEventListener("touchend", unlock, { capture: true, passive: true });
   document.addEventListener("keydown", unlock, { capture: true, passive: true });
+  document.addEventListener("click", unlock, { capture: true, passive: true });
 }
 
 interface ToneStep {
@@ -129,6 +151,14 @@ const SOUND_PATTERNS: Record<SoundKind, ToneStep[]> = {
   ],
 };
 
+function schedulePattern(ctx: AudioContextLike, kind: SoundKind, volume: number): void {
+  const steps = SOUND_PATTERNS[kind];
+  const baseTime = ctx.currentTime + 0.01;
+  for (const step of steps) {
+    scheduleTone(ctx, baseTime, volume, step);
+  }
+}
+
 /**
  * Plays a short, restrained Web Audio synthesized cue without external audio assets.
  * Silently degrades in unsupported environments (e.g., jsdom).
@@ -144,18 +174,28 @@ export function playSound(kind: SoundKind, opts?: { volume?: number; force?: boo
     const ctx = ensureAudioContext();
     if (!ctx) return;
 
-    lastPlayedAt[kind] = now;
-
-    if (ctx.state === "suspended" && typeof ctx.resume === "function") {
-      void ctx.resume().catch(() => {});
-    }
-
     const volume = clampVolume(opts?.volume);
-    const steps = SOUND_PATTERNS[kind];
-    const baseTime = ctx.currentTime + 0.01;
-    for (const step of steps) {
-      scheduleTone(ctx, baseTime, volume, step);
+
+    if (ctx.state !== "running") {
+      if (!opts?.force) {
+        return;
+      }
+      lastPlayedAt[kind] = now;
+      if (typeof ctx.resume === "function") {
+        void ctx
+          .resume()
+          .then(() => {
+            if (ctx.state === "running") {
+              schedulePattern(ctx, kind, volume);
+            }
+          })
+          .catch(() => {});
+      }
+      return;
     }
+
+    lastPlayedAt[kind] = now;
+    schedulePattern(ctx, kind, volume);
   } catch {
     // Graceful no-op if Web Audio fails or is unavailable.
   }

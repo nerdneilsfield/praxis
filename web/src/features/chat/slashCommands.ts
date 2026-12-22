@@ -207,9 +207,9 @@ export async function executeSlashOrBang(
 
   if (!trimmed.startsWith("/")) return false;
 
-  const spaceIdx = trimmed.indexOf(" ");
-  const cmd = (spaceIdx >= 0 ? trimmed.slice(0, spaceIdx) : trimmed).toLowerCase();
-  const arg = spaceIdx >= 0 ? trimmed.slice(spaceIdx + 1).trim() : "";
+  const match = trimmed.match(/^(\S+)(?:\s+([\s\S]*))?$/);
+  const cmd = (match ? match[1] : trimmed).toLowerCase();
+  const arg = (match?.[2] ?? "").trim();
 
   const applyControl = async (control: ControlOp) => {
     const res = await rpc.call("control/apply", {
@@ -448,8 +448,13 @@ export async function executeSlashOrBang(
         store.setActiveModal("new-acp");
         return true;
       }
+      const ws = ctx.workspace || store.selectedWorkspace || store.defaultWorkspace;
+      if (!ws) {
+        store.pushToast("warn", "没有可用工作区");
+        return true;
+      }
       const created = await rpc.call("session/create", {
-        workspace: ctx.workspace,
+        workspace: ws,
         backend: "acp",
         profile: arg,
       });
@@ -566,17 +571,9 @@ export async function executeSlashOrBang(
       return true;
     case "/distill": {
       const trimmed = arg.trim();
-      let isGlobal = false;
-      let goal = trimmed;
-      if (trimmed === "global" || trimmed === "--global") {
-        goal = "";
-      } else if (trimmed.startsWith("global ")) {
-        isGlobal = true;
-        goal = trimmed.slice("global ".length).trim();
-      } else if (trimmed.startsWith("--global ")) {
-        isGlobal = true;
-        goal = trimmed.slice("--global ".length).trim();
-      }
+      const m = /^(?:--)?global(?:\s+([\s\S]*))?$/.exec(trimmed);
+      const isGlobal = Boolean(m);
+      const goal = m ? (m[1] ?? "").trim() : trimmed;
       if (!goal) {
         store.pushToast("warn", "用法: /distill [global] <目标>");
         return true;

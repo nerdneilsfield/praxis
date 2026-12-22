@@ -64,6 +64,7 @@ interface AcpSubagentInfo {
 interface ExecPair {
   kind: "exec";
   seq: number;
+  startSeq?: number;
   turnId: string;
   at?: string;
   callId: string;
@@ -579,6 +580,7 @@ function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailConfig): 
           const prev = raw[existingIdx] as ExecPair;
           raw[existingIdx] = {
             ...finished,
+            startSeq: prev.startSeq ?? prev.seq,
             command: finished.command || prev.command,
             tool: finished.tool || prev.tool,
             subagent: mergeAcpSubagent(prev.subagent, finished.subagent),
@@ -1625,7 +1627,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
     }
 
     if (item.kind === "exec") {
-      const key = `${item.seq}:${item.callId}`;
+      const key = `${item.startSeq ?? item.seq}:${item.callId}`;
       return (
         <div id={`seq-${sessionId}-${item.seq}`} style={ringStyle}>
           {item.subagent ? (
@@ -1683,7 +1685,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
           {isOpen && (
             <div className="mt-1 pl-2">
               {item.items.map((sub) => {
-                const key = `${sub.seq}:${sub.callId}`;
+                const key = `${sub.startSeq ?? sub.seq}:${sub.callId}`;
                 return (
                   <ExecCard
                     key={key}

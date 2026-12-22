@@ -53,6 +53,7 @@ interface ForumListPostLike {
   post_id?: string;
   title?: string;
   reply_count?: number;
+  created_at?: number;
 }
 
 interface ForumListResponseLike {
@@ -61,6 +62,12 @@ interface ForumListResponseLike {
 
 interface DynamicRpcCaller {
   call: (method: string, params: Record<string, unknown>) => Promise<ForumListResponseLike>;
+}
+
+let activeSyncManager: SessionSyncManager | null = null;
+
+export function ackForumPost(postId: string, replyCount: number, createdAt?: number): void {
+  activeSyncManager?.ackForumPost(postId, replyCount, createdAt);
 }
 
 /**
@@ -84,6 +91,7 @@ export class SessionSyncManager {
   private forumPollDisabled = false;
   private forumPollInFlight = false;
   private forumBaselineReady = false;
+  private forumBaselineMaxCreatedAt = 0;
   private forumSeenPosts = new Map<string, number>();
 
   constructor(queryClient: QueryClient) {
@@ -91,6 +99,7 @@ export class SessionSyncManager {
   }
 
   start(): void {
+    activeSyncManager = this;
     installAudioUnlock();
     this.unsubConnected = rpc.onConnected(() => {
       void this.resubscribeAll();
@@ -102,6 +111,9 @@ export class SessionSyncManager {
   }
 
   stop(): void {
+    if (activeSyncManager === this) {
+      activeSyncManager = null;
+    }
     this.unsubConnected?.();
     this.unsubConnected = null;
     if (this.rafId !== null) {
@@ -197,9 +209,18 @@ export class SessionSyncManager {
     }
   }
 
+  ackForumPost(postId: string, replyCount: number, createdAt?: number): void {
+    const prevReplies = this.forumSeenPosts.get(postId);
+    const nextReplies =
+      prevReplies !== undefined ? Math.max(prevReplies, replyCount) : replyCount;
+    this.forumSeenPosts.set(postId, nextReplies);
+    if (typeof createdAt === "number" && Number.isFinite(createdAt)) {
+      this.forumBaselineMaxCreatedAt = Math.max(this.forumBaselineMaxCreatedAt, createdAt);
+    }
+  }
+
   private async resubscribeAll(): Promise<void> {
     this.watchSub = null;
-    this.watchCaughtUp = false;
     this.sessionSub = null;
     const gen = ++this.attachGen;
     await this.startWatch();
@@ -223,6 +244,7 @@ export class SessionSyncManager {
 
   private async startWatch(): Promise<void> {
     const after = useAppStore.getState().lastGlobalCursor;
+    this.watchCaughtUp = after > 0;
     try {
       this.watchSub = await rpc.subscribe(
         "events/watch",
@@ -637,7 +659,7 @@ export class SessionSyncManager {
     }
     this.forumPollInFlight = true;
     try {
-      const res = await (rpc as unknown as DynamicRpcCaller).call("forum/list", { limit: 15 });
+      const res = await (rpc as unknown as DynamicRpcCaller).call("forum/list", { limit: 100 });
       const posts = Array.isArray(res?.posts)
         ? res.posts
         : Array.isArray(res)
@@ -648,26 +670,36 @@ export class SessionSyncManager {
         for (const p of posts) {
           const pid = p.id ?? p.post_id;
           if (!pid) continue;
+          const createdAt =
+            typeof p.created_at === "number" && Number.isFinite(p.created_at) ? p.created_at : 0;
+          this.forumBaselineMaxCreatedAt = Math.max(this.forumBaselineMaxCreatedAt, createdAt);
           this.forumSeenPosts.set(pid, typeof p.reply_count === "number" ? p.reply_count : 0);
         }
         this.forumBaselineReady = true;
         return;
       }
 
+      const baselineMaxCreatedAt = this.forumBaselineMaxCreatedAt;
+      let nextMaxCreatedAt = baselineMaxCreatedAt;
       const updates: Array<{ postId: string; title: string; isNew: boolean; replyCount: number }> =
         [];
       for (const p of posts) {
         const pid = p.id ?? p.post_id;
         if (!pid) continue;
         const replyCount = typeof p.reply_count === "number" ? p.reply_count : 0;
+        const createdAt =
+          typeof p.created_at === "number" && Number.isFinite(p.created_at) ? p.created_at : 0;
+        nextMaxCreatedAt = Math.max(nextMaxCreatedAt, createdAt);
         const prev = this.forumSeenPosts.get(pid);
         if (prev === undefined) {
-          updates.push({
-            postId: pid,
-            title: String(p.title ?? "有新的论坛讨论"),
-            isNew: true,
-            replyCount,
-          });
+          if (createdAt > baselineMaxCreatedAt) {
+            updates.push({
+              postId: pid,
+              title: String(p.title ?? "有新的论坛讨论"),
+              isNew: true,
+              replyCount,
+            });
+          }
         } else if (replyCount > prev) {
           updates.push({
             postId: pid,
@@ -676,8 +708,12 @@ export class SessionSyncManager {
             replyCount,
           });
         }
-        this.forumSeenPosts.set(pid, replyCount);
+        this.forumSeenPosts.set(
+          pid,
+          prev !== undefined ? Math.max(prev, replyCount) : replyCount,
+        );
       }
+      this.forumBaselineMaxCreatedAt = Math.max(this.forumBaselineMaxCreatedAt, nextMaxCreatedAt);
 
       if (updates.length > 0) {
         void this.queryClient.invalidateQueries({ queryKey: ["forum"] });
@@ -689,11 +725,9 @@ export class SessionSyncManager {
 
         if (!viewingForum) {
           store.setForumUnreadCount(store.forumUnreadCount + updates.length);
-        }
-        if (store.soundEnabled) {
-          playSound("forum", { volume: store.soundVolume });
-        }
-        if (!viewingForum) {
+          if (store.soundEnabled) {
+            playSound("forum", { volume: store.soundVolume });
+          }
           for (const u of updates.slice(0, 3)) {
             store.pushAppNotification({
               kind: "forum",

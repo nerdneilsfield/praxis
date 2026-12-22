@@ -28,6 +28,7 @@ import {
   X,
 } from "lucide-react";
 import { rpc } from "../../rpc/client";
+import { ackForumPost } from "../../rpc/sync";
 import type { ForumPostDetail, ForumPostSummary, ForumReply } from "../../rpc/types.generated";
 import { useAppStore } from "../../stores/app";
 import { RichMarkdown } from "../../components/RichMarkdown";
@@ -202,6 +203,8 @@ export const ForumView: React.FC = () => {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deletingPost, setDeletingPost] = useState(false);
   const replyTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const activePostIdRef = useRef<string | null>(activePostId);
+  activePostIdRef.current = activePostId;
 
   // New post modal state
   const [createOpen, setCreateOpen] = useState(false);
@@ -215,11 +218,20 @@ export const ForumView: React.FC = () => {
   const [newPreview, setNewPreview] = useState(false);
   const [submittingPost, setSubmittingPost] = useState(false);
 
-  // Clear unread badge on mount and whenever entering / viewing forum
+  // Clear unread badge when viewing forum in a visible tab
   useEffect(() => {
-    if (forumUnreadCount !== 0) {
-      setForumUnreadCount(0);
-    }
+    const clearIfVisible = () => {
+      if (
+        (typeof document === "undefined" || document.visibilityState === "visible") &&
+        useAppStore.getState().forumUnreadCount !== 0
+      ) {
+        setForumUnreadCount(0);
+      }
+    };
+    clearIfVisible();
+    if (typeof document === "undefined") return;
+    document.addEventListener("visibilitychange", clearIfVisible);
+    return () => document.removeEventListener("visibilitychange", clearIfVisible);
   }, [forumUnreadCount, setForumUnreadCount]);
 
   // Debounce search input
@@ -367,7 +379,7 @@ export const ForumView: React.FC = () => {
       await rpc.call("forum/update", { post_id: postId, ...patch });
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["forum"] }),
-        queryClient.invalidateQueries({ queryKey: ["forum-post", postId] }),
+        queryClient.invalidateQueries({ queryKey: ["forum", "post", postId] }),
       ]);
       pushToast("ok", successMsg);
     } catch (err) {
@@ -396,23 +408,28 @@ export const ForumView: React.FC = () => {
   };
 
   const handleSubmitReply = async () => {
-    if (!activePostId || submittingReply) return;
+    const targetPostId = activePostId;
+    if (!targetPostId || submittingReply) return;
     const body = replyBody.trim();
     if (!body) return;
+    const nextReplyCount = Math.max(activePost?.reply_count ?? 0, replies.length) + 1;
     setSubmittingReply(true);
     try {
       await rpc.call("forum/reply", {
-        post_id: activePostId,
+        post_id: targetPostId,
         body,
         parent_reply_id: replyingTo?.id ?? undefined,
         author_kind: "user",
       });
-      setReplyBody("");
-      setReplyPreview(false);
-      setReplyingTo(null);
+      ackForumPost(targetPostId, nextReplyCount);
+      if (activePostIdRef.current === targetPostId) {
+        setReplyBody("");
+        setReplyPreview(false);
+        setReplyingTo(null);
+      }
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["forum"] }),
-        queryClient.invalidateQueries({ queryKey: ["forum-post", activePostId] }),
+        queryClient.invalidateQueries({ queryKey: ["forum", "post", targetPostId] }),
       ]);
       pushToast("ok", "回复已发布");
     } catch (err) {
@@ -450,6 +467,7 @@ export const ForumView: React.FC = () => {
         workspace: newWorkspace.trim() || undefined,
         author_kind: "user",
       });
+      ackForumPost(res.post.id, res.post.reply_count, res.post.created_at);
       setCreateOpen(false);
       setNewTitle("");
       setNewCategory("general");

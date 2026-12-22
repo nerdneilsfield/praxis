@@ -81,6 +81,26 @@ const EMPTY_BTW: BtwState = {
   draft: "",
 };
 
+const GLOBAL_PALETTE_COMMANDS = new Set([
+  "/forum",
+  "/board",
+  "/new",
+  "/sessions",
+  "/resume",
+  "/help",
+  "/palette",
+  "/status",
+  "/doctor",
+  "/mcp",
+  "/skills",
+  "/config",
+  "/auth",
+  "/settings",
+  "/agent",
+  "/search",
+  "/theme",
+]);
+
 const PanelFallback: React.FC = () => (
   <div className="flex h-full items-center justify-center p-6 text-xs" style={{ color: "var(--text-muted)" }}>
     加载面板中...
@@ -646,28 +666,49 @@ export const App: React.FC = () => {
 
   const runSlashFromPalette = useCallback(
     (cmdText: string) => {
-      if (!activeSessionId || !activeLive) return;
+      const trimmed = cmdText.trim();
+      const spaceIdx = trimmed.indexOf(" ");
+      const cmd = (spaceIdx >= 0 ? trimmed.slice(0, spaceIdx) : trimmed).toLowerCase();
+      const isGlobal = GLOBAL_PALETTE_COMMANDS.has(cmd);
+      if ((!activeSessionId || !activeLive) && !isGlobal) return;
+      const sid = activeSessionId ?? "";
+      const ws = activeWorkspace || selectedWorkspace || auth?.default_workspace || "";
       void executeSlashOrBang(cmdText, {
-        sessionId: activeSessionId,
-        workspace: activeWorkspace,
-        busy: activeLive.busy,
-        turnId: activeLive.turnId,
+        sessionId: sid,
+        workspace: ws,
+        busy: activeLive?.busy ?? false,
+        turnId: activeLive?.turnId ?? null,
         currentMode: activeMode,
         onStartBtw: (q) => void startBtw(q),
-        onRefreshSession: () =>
-          Promise.all([
+        onRefreshSession: () => {
+          const tasks: Array<Promise<unknown>> = [
             queryClient.invalidateQueries({ queryKey: ["sessions"] }),
-            queryClient.invalidateQueries({ queryKey: ["session-show", activeSessionId] }),
-            queryClient.invalidateQueries({ queryKey: ["session-usage", activeSessionId] }),
-          ]),
-        onJumpToSeq: (sid, seq) => void syncRef.current?.jumpToSeq(sid, seq),
+          ];
+          if (sid) {
+            tasks.push(
+              queryClient.invalidateQueries({ queryKey: ["session-show", sid] }),
+              queryClient.invalidateQueries({ queryKey: ["session-usage", sid] }),
+            );
+          }
+          return Promise.all(tasks);
+        },
+        onJumpToSeq: (targetSid, seq) => void syncRef.current?.jumpToSeq(targetSid, seq),
       }).catch((err) => {
         useAppStore
           .getState()
           .pushToast("error", err instanceof Error ? err.message : String(err));
       });
     },
-    [activeSessionId, activeLive, activeWorkspace, activeMode, startBtw, queryClient],
+    [
+      activeSessionId,
+      activeLive,
+      activeWorkspace,
+      selectedWorkspace,
+      auth?.default_workspace,
+      activeMode,
+      startBtw,
+      queryClient,
+    ],
   );
 
   const handleLogout = useCallback(async () => {
@@ -821,7 +862,7 @@ export const App: React.FC = () => {
                 type="button"
                 onClick={() => setViewMode(id)}
                 title={label}
-                className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium"
+                className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-xs font-medium xl:gap-1.5 xl:px-2.5"
                 style={{
                   background: active ? "var(--bg-surface)" : "transparent",
                   color: active ? "var(--text-primary)" : "var(--text-secondary)",
@@ -844,10 +885,10 @@ export const App: React.FC = () => {
         </nav>
 
         {/* Right toolbar controls */}
-        <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
+        <div className="flex shrink-0 items-center gap-0.5 sm:gap-1 lg:gap-0.5 xl:gap-1">
           {remoteHost && (
             <span
-              className="mono hidden max-w-[140px] items-center truncate rounded-md border px-2 py-0.5 text-[11px] sm:inline-flex"
+              className="mono hidden max-w-[96px] items-center truncate rounded-md border px-2 py-0.5 text-[11px] xl:inline-flex xl:max-w-[140px]"
               style={{
                 background: "var(--accent-soft)",
                 borderColor: "var(--accent-border)",
@@ -874,11 +915,13 @@ export const App: React.FC = () => {
             >
               <AlertTriangle size={12} />
               <span className="tabular">{decisionCount}</span>
-              <span className="hidden sm:inline">待决定</span>
+              <span className="hidden sm:inline lg:hidden xl:inline">待决定</span>
             </button>
           )}
 
-          <DetailMenu />
+          <div className="contents lg:[&>div>button]:w-7 lg:[&>div>button]:px-0 lg:[&>div>button>span]:hidden lg:[&>div>button>svg:last-child]:hidden xl:[&>div>button]:w-auto xl:[&>div>button]:px-2 xl:[&>div>button>span]:inline xl:[&>div>button>svg:last-child]:inline">
+            <DetailMenu />
+          </div>
 
           {activeSessionId && (
             <button

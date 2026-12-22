@@ -407,13 +407,13 @@ export const Sidebar: React.FC = () => {
   const archiveSession = async (sessionId: string, archived: boolean) => {
     try {
       await rpc.call("session/archive", { session_id: sessionId, archived });
+      await queryClient.invalidateQueries({ queryKey: ["sessions"] });
       if (archived) {
         const state = useAppStore.getState();
         if (state.activeSessionId === sessionId || state.openTabs.includes(sessionId)) {
           state.closeTab(sessionId);
         }
       }
-      await queryClient.invalidateQueries({ queryKey: ["sessions"] });
       pushToast("info", archived ? "已归档会话" : "已取消归档");
     } catch (err) {
       pushToast(
