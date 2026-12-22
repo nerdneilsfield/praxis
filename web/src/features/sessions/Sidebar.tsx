@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronRight,
   FolderGit2,
+  FolderOpen,
   GitBranch,
   GitFork,
   LayoutGrid,
@@ -60,6 +61,10 @@ export const Sidebar: React.FC = () => {
   const setViewMode = useAppStore((s) => s.setViewMode);
   const setSidebarOpen = useAppStore((s) => s.setSidebarOpen);
   const pushToast = useAppStore((s) => s.pushToast);
+  const localDesktop =
+    typeof window !== "undefined" && window.praxisDesktop?.profileKind === "local"
+      ? window.praxisDesktop
+      : undefined;
 
   const [filter, setFilter] = useState("");
   const [expandedParents, setExpandedParents] = useState<Record<string, boolean>>({});
@@ -120,11 +125,12 @@ export const Sidebar: React.FC = () => {
   const workspaces = useMemo(() => {
     const set = new Set<string>(workspacesData?.workspaces ?? []);
     if (defaultWorkspace) set.add(defaultWorkspace);
+    if (selectedWorkspace) set.add(selectedWorkspace);
     for (const s of allSessions) {
       if (s.project) set.add(s.project);
     }
     return Array.from(set);
-  }, [workspacesData, defaultWorkspace, allSessions]);
+  }, [workspacesData, defaultWorkspace, selectedWorkspace, allSessions]);
 
   const activeSessionSummary = useMemo(
     () => (activeSessionId ? allSessions.find((s) => s.session_id === activeSessionId) : undefined),
@@ -304,6 +310,31 @@ export const Sidebar: React.FC = () => {
     pinnedSet,
     pinnedSessions,
   ]);
+
+  const handlePickLocalDirectory = async () => {
+    if (!localDesktop) return;
+    try {
+      const dir = await localDesktop.pickDirectory();
+      if (!dir) return;
+      const trustRes = await rpc.call("workspace/trust", { workspace: dir });
+      if (trustRes.trust !== "trusted") {
+        const msg =
+          trustRes.trust === "changed"
+            ? `工作区配置已变更，是否重新信任该项目目录？\n${dir}`
+            : `是否信任该项目目录以加载项目级配置与工具？\n${dir}`;
+        if (window.confirm(msg)) {
+          await rpc.call("workspace/trust", { workspace: dir, set: true });
+        }
+      }
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["workspaces"] }),
+        queryClient.invalidateQueries({ queryKey: ["trust"] }),
+      ]);
+      setSelectedWorkspace(dir);
+    } catch (err) {
+      pushToast("error", `选择目录失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
 
   const createNewSession = async (opts?: {
     workspace?: string;
@@ -1018,22 +1049,40 @@ export const Sidebar: React.FC = () => {
         className="space-y-2 border-b p-2.5"
         style={{ borderColor: "var(--border-subtle)" }}
       >
-        <select
-          value={selectedWorkspace ?? ""}
-          onChange={(e) => setSelectedWorkspace(e.target.value || null)}
-          className="w-full rounded-md border px-2 py-1.5 text-xs"
-          style={{
-            background: "var(--bg-input)",
-            borderColor: "var(--border-default)",
-          }}
-        >
-          <option value="">全部工作区 ({workspaces.length})</option>
-          {workspaces.map((ws) => (
-            <option key={ws} value={ws}>
-              {shortDir(ws)} — {ws}
-            </option>
-          ))}
-        </select>
+        <div className={localDesktop ? "flex items-center gap-1.5" : undefined}>
+          <select
+            value={selectedWorkspace ?? ""}
+            onChange={(e) => setSelectedWorkspace(e.target.value || null)}
+            className={`${localDesktop ? "min-w-0 flex-1" : "w-full"} rounded-md border px-2 py-1.5 text-xs`}
+            style={{
+              background: "var(--bg-input)",
+              borderColor: "var(--border-default)",
+            }}
+          >
+            <option value="">全部工作区 ({workspaces.length})</option>
+            {workspaces.map((ws) => (
+              <option key={ws} value={ws}>
+                {shortDir(ws)} — {ws}
+              </option>
+            ))}
+          </select>
+          {localDesktop && (
+            <button
+              type="button"
+              onClick={() => void handlePickLocalDirectory()}
+              className="inline-flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-md border hover:bg-[var(--bg-hover)]"
+              style={{
+                background: "var(--bg-input)",
+                borderColor: "var(--border-default)",
+                color: "var(--text-secondary)",
+              }}
+              title="选择本地文件夹作为工作区"
+              aria-label="选择本地文件夹作为工作区"
+            >
+              <FolderOpen size={13} />
+            </button>
+          )}
+        </div>
 
         <div className="relative">
           <Search

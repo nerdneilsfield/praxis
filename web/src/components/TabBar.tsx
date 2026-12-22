@@ -5,7 +5,9 @@ import {
   Archive,
   Check,
   ChevronDown,
+  ExternalLink,
   Filter,
+  FolderOpen,
   Pencil,
   Pin,
   PinOff,
@@ -272,6 +274,10 @@ export const TabBar: React.FC<TabBarProps> = ({
   const closeIdleSessionTabs = useAppStore((s) => s.closeIdleSessionTabs);
   const closeAllUnpinnedTabs = useAppStore((s) => s.closeAllUnpinnedTabs);
   const pushToast = useAppStore((s) => s.pushToast);
+  const localDesktop =
+    typeof window !== "undefined" && window.praxisDesktop?.profileKind === "local"
+      ? window.praxisDesktop
+      : undefined;
 
   // Subscribe only to primitive per-tab metadata so streaming token deltas never re-render TabBar
   const liveMetaEncoded = useAppStore(
@@ -654,8 +660,10 @@ export const TabBar: React.FC<TabBarProps> = ({
   // Compute clamped context menu coordinates
   const contextMenuStyle = useMemo<React.CSSProperties | null>(() => {
     if (!contextMenu || typeof window === "undefined") return null;
-    const width = 188;
-    const height = contextMenu.tab.kind === "session" ? 236 : 164;
+    const hasLocalActions = Boolean(localDesktop && contextMenu.tab.workspace);
+    const width = hasLocalActions ? 216 : 188;
+    const baseHeight = contextMenu.tab.kind === "session" ? 236 : 164;
+    const height = baseHeight + (hasLocalActions ? 68 : 0);
     const left = Math.max(8, Math.min(contextMenu.x, window.innerWidth - width - 8));
     const top = Math.max(8, Math.min(contextMenu.y, window.innerHeight - height - 8));
     return {
@@ -667,7 +675,7 @@ export const TabBar: React.FC<TabBarProps> = ({
       borderColor: "var(--border-strong)",
       boxShadow: "var(--shadow-popover)",
     };
-  }, [contextMenu]);
+  }, [contextMenu, localDesktop]);
 
   // Compute desktop clamped popover coordinates for Tab Manager
   const managerDesktopStyle = useMemo<React.CSSProperties>(() => {
@@ -1145,6 +1153,51 @@ export const TabBar: React.FC<TabBarProps> = ({
               >
                 <Archive size={12} style={{ color: "var(--text-secondary)" }} />
                 <span>归档并关闭</span>
+              </button>
+            </>
+          )}
+
+          {localDesktop && contextMenu.tab.workspace && (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const ws = contextMenu.tab.workspace;
+                  setContextMenu(null);
+                  void localDesktop
+                    .revealInFolder(ws)
+                    .then((res) => {
+                      if (!res.ok) pushToast("error", res.error || "无法在文件管理器中显示工作区");
+                    })
+                    .catch((err) => {
+                      pushToast("error", err instanceof Error ? err.message : String(err));
+                    });
+                }}
+                className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+              >
+                <FolderOpen size={12} style={{ color: "var(--text-secondary)" }} />
+                <span>在文件管理器中显示工作区</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const ws = contextMenu.tab.workspace;
+                  setContextMenu(null);
+                  void localDesktop
+                    .openInEditor(ws)
+                    .then((res) => {
+                      if (!res.ok) pushToast("error", res.error || "无法在编辑器中打开工作区");
+                    })
+                    .catch((err) => {
+                      pushToast("error", err instanceof Error ? err.message : String(err));
+                    });
+                }}
+                className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+              >
+                <ExternalLink size={12} style={{ color: "var(--text-secondary)" }} />
+                <span>在编辑器中打开工作区</span>
               </button>
             </>
           )}

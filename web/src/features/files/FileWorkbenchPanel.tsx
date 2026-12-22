@@ -21,6 +21,7 @@ import {
   Code2,
   Columns2,
   Download,
+  ExternalLink,
   Eye,
   FilePlus2,
   FolderOpen,
@@ -478,6 +479,19 @@ function extractMarkdownHeadings(content: string): Array<{ level: number; text: 
   return headings;
 }
 
+function resolveDesktopFilePath(workspace: string, filePath: string): string {
+  if (
+    filePath.startsWith("/") ||
+    filePath === "~" ||
+    filePath.startsWith("~/") ||
+    /^[a-zA-Z]:[\\/]/.test(filePath)
+  ) {
+    return filePath;
+  }
+  const cleanWs = workspace.replace(/\/+$/, "");
+  return cleanWs ? `${cleanWs}/${filePath}` : filePath;
+}
+
 // Preserve open file tabs & dirty buffers per workspace when toggling Drawer <-> Full-Screen Studio
 const workspaceTabCache = new Map<string, { tabs: OpenFileTab[]; activePath: string | null }>();
 
@@ -496,6 +510,10 @@ export const FileWorkbenchPanel: React.FC<{
   const selectSession = useAppStore((s) => s.selectSession);
   const openRightTab = useAppStore((s) => s.openRightTab);
   const pushToast = useAppStore((s) => s.pushToast);
+  const localDesktop =
+    typeof window !== "undefined" && window.praxisDesktop?.profileKind === "local"
+      ? window.praxisDesktop
+      : undefined;
 
   const queryClient = useQueryClient();
   const liveEvents = useAppStore((s) => (sessionId ? s.sessions[sessionId]?.events : undefined));
@@ -1926,6 +1944,49 @@ export const FileWorkbenchPanel: React.FC<{
                   </div>
                 )}
               </div>
+
+              {localDesktop && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const fullPath = resolveDesktopFilePath(workspace, activeTab.path);
+                      void localDesktop
+                        .revealInFolder(fullPath)
+                        .then((res) => {
+                          if (!res.ok) pushToast("error", res.error || "无法在文件管理器中显示");
+                        })
+                        .catch((err) => {
+                          pushToast("error", err instanceof Error ? err.message : String(err));
+                        });
+                    }}
+                    className="rounded p-1 hover:bg-[var(--bg-hover)]"
+                    title="在文件管理器中显示"
+                    aria-label="在文件管理器中显示"
+                  >
+                    <FolderOpen size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const fullPath = resolveDesktopFilePath(workspace, activeTab.path);
+                      void localDesktop
+                        .openInEditor(fullPath)
+                        .then((res) => {
+                          if (!res.ok) pushToast("error", res.error || "无法在编辑器中打开");
+                        })
+                        .catch((err) => {
+                          pushToast("error", err instanceof Error ? err.message : String(err));
+                        });
+                    }}
+                    className="rounded p-1 hover:bg-[var(--bg-hover)]"
+                    title="在编辑器中打开"
+                    aria-label="在编辑器中打开"
+                  >
+                    <ExternalLink size={12} />
+                  </button>
+                </>
+              )}
 
               <button
                 type="button"

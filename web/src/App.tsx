@@ -18,6 +18,7 @@ import {
   ListTree,
   MessageSquare,
   MessageSquareText,
+  Monitor,
   PanelLeft,
   PanelRight,
   PanelRightClose,
@@ -292,6 +293,7 @@ export const App: React.FC = () => {
   const btwSubsRef = useRef<Map<string, { sub: ActiveSubscription | null; gen: number }>>(
     new Map(),
   );
+  const desktopBridge = typeof window !== "undefined" ? window.praxisDesktop : undefined;
 
   const checkAuth = useCallback(async () => {
     setAuthLoading(true);
@@ -703,6 +705,117 @@ export const App: React.FC = () => {
     [activeSessionId, liveMeta],
   );
   const decisionCount = Object.keys(decisions).length;
+
+  useEffect(() => {
+    if (!desktopBridge) return;
+    try {
+      if (window.localStorage.getItem("praxis-notify") === null) {
+        useAppStore.getState().setNotificationsEnabled(true);
+      }
+    } catch {
+      // ignore
+    }
+  }, [desktopBridge]);
+
+  useEffect(() => {
+    desktopBridge?.setBadgeCount(decisionCount);
+  }, [desktopBridge, decisionCount]);
+
+  useEffect(() => {
+    if (!desktopBridge) return;
+    return () => {
+      desktopBridge.setBadgeCount(0);
+    };
+  }, [desktopBridge]);
+
+  const authRef = useRef(auth);
+  authRef.current = auth;
+  const createStandaloneTerminalRef = useRef(createStandaloneTerminal);
+  createStandaloneTerminalRef.current = createStandaloneTerminal;
+  const handleCloseTerminalTabRef = useRef(handleCloseTerminalTab);
+  handleCloseTerminalTabRef.current = handleCloseTerminalTab;
+
+  useEffect(() => {
+    if (!desktopBridge) return;
+    return desktopBridge.onAction((action) => {
+      const st = useAppStore.getState();
+      const authenticated = Boolean(authRef.current?.authenticated);
+      if (action.type === "close-tab") {
+        if (!authenticated) {
+          void desktopBridge.closeWindow();
+          return;
+        }
+        if (st.activeTerminalTabId) {
+          handleCloseTerminalTabRef.current(st.activeTerminalTabId);
+        } else if (st.activeSessionId && st.openTabs.length > 0) {
+          st.closeTab(st.activeSessionId);
+        } else {
+          void desktopBridge.closeWindow();
+        }
+      } else if (action.type === "new-tab") {
+        if (!authenticated) return;
+        if (st.activeTerminalTabId !== null || st.viewMode === "terminal") {
+          const activeTerm = st.activeTerminalTabId
+            ? st.openTerminalTabs.find((t) => t.id === st.activeTerminalTabId)
+            : undefined;
+          void createStandaloneTerminalRef.current(activeTerm?.workspace);
+          return;
+        }
+        const summary = st.activeSessionId ? sessionsByIdRef.current.get(st.activeSessionId) : undefined;
+        const ws =
+          st.selectedWorkspace ||
+          summary?.project ||
+          summary?.workspace ||
+          st.defaultWorkspace ||
+          authRef.current?.default_workspace ||
+          "";
+        if (!ws) {
+          st.pushToast("warn", "没有可用工作区");
+          return;
+        }
+        void rpc
+          .call("session/create", { workspace: ws })
+          .then((created) => {
+            useAppStore.getState().selectSession(created.session_id);
+            void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+          })
+          .catch((err) => {
+            useAppStore
+              .getState()
+              .pushToast(
+                "error",
+                `创建会话失败: ${err instanceof Error ? err.message : String(err)}`,
+              );
+          });
+      } else if (action.type === "switch-tab") {
+        if (!authenticated) return;
+        const idx = action.index - 1;
+        if (idx < 0) return;
+        const { visible } = computeVisibleTabs({
+          openTabs: st.openTabs,
+          openTerminalTabs: st.openTerminalTabs,
+          pinnedTabs: st.pinnedTabs,
+          activeSessionId: st.activeSessionId,
+          activeTerminalTabId: st.activeTerminalTabId,
+          workspaceScopedTabs: st.workspaceScopedTabs,
+          selectedWorkspace: st.selectedWorkspace,
+          sessionsById: sessionsByIdRef.current,
+        });
+        const target = visible[idx];
+        if (target) {
+          if (target.kind === "session") {
+            st.selectSession(target.id);
+          } else {
+            st.selectTerminalTab(target.id);
+          }
+        }
+      } else if (action.type === "focus-session") {
+        if (!authenticated) return;
+        st.selectSession(action.sessionId);
+        st.setViewMode("chat");
+      }
+    });
+  }, [desktopBridge, queryClient]);
 
   const cancelBtwFor = useCallback(async (sessionId: string, clearTopic = false) => {
     const entry = btwSubsRef.current.get(sessionId);
@@ -1354,6 +1467,23 @@ export const App: React.FC = () => {
                 }}
               >
                 <div className="flex min-w-0 items-center gap-2.5 overflow-hidden">
+                  {desktopBridge && (
+                    <button
+                      type="button"
+                      onClick={() => void desktopBridge.openHub()}
+                      className="mono inline-flex max-w-[140px] shrink-0 items-center gap-1 truncate rounded border px-1.5 py-0 text-[10px] leading-4 hover:bg-[var(--bg-hover)] sm:max-w-[180px]"
+                      style={{
+                        background: "var(--bg-elevated)",
+                        borderColor: "var(--border-default)",
+                        color: "var(--text-primary)",
+                      }}
+                      title="切换主机 / 连接中心 (Cmd/Ctrl+Shift+H)"
+                      aria-label="切换主机 / 连接中心"
+                    >
+                      <Monitor size={10} className="shrink-0" style={{ color: "var(--signal)" }} />
+                      <span className="truncate">{desktopBridge.profileName}</span>
+                    </button>
+                  )}
                   {remoteHost && (
                     <span
                       className="mono inline-flex max-w-[104px] shrink-0 items-center truncate rounded border px-1.5 py-0 text-[10px] leading-4 sm:max-w-[150px]"

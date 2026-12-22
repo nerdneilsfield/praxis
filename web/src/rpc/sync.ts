@@ -45,6 +45,39 @@ function showBrowserNotification(
   }
 }
 
+function isDesktopUnfocused(): boolean {
+  if (typeof document === "undefined") return false;
+  return !document.hasFocus() || document.visibilityState !== "visible";
+}
+
+function isDesktopNotifyAllowed(notificationsEnabled: boolean): boolean {
+  if (typeof window === "undefined" || !window.praxisDesktop) return false;
+  if (notificationsEnabled) return true;
+  try {
+    return window.localStorage.getItem("praxis-notify") !== "0";
+  } catch {
+    return true;
+  }
+}
+
+function dispatchExternalNotification(
+  title: string,
+  body: string,
+  sessionId: string,
+  notificationsEnabled: boolean,
+  onBrowserClick: () => void,
+): void {
+  if (typeof window !== "undefined" && window.praxisDesktop) {
+    if (isDesktopNotifyAllowed(notificationsEnabled) && isDesktopUnfocused()) {
+      window.praxisDesktop.notify({ title, body, sessionId });
+    }
+    return;
+  }
+  if (notificationsEnabled && document.visibilityState !== "visible") {
+    showBrowserNotification(title, { body }, onBrowserClick);
+  }
+}
+
 const FORUM_POLL_INTERVAL_MS = 25_000;
 const MAX_SEEN_NOTIFICATIONS = 200;
 
@@ -369,15 +402,19 @@ export class SessionSyncManager {
             sessionId: notif.session_id,
           });
           store.pushToast("warn", `${label} · 有新的待决定事项 (${String(payload.kind ?? "decision")})`);
-          if (store.notificationsEnabled && document.visibilityState !== "visible") {
-            showBrowserNotification(`${label} · 待审批`, { body: summary }, () => {
+          dispatchExternalNotification(
+            `${label} · 待审批`,
+            summary,
+            notif.session_id,
+            store.notificationsEnabled,
+            () => {
               window.focus();
               const s = useAppStore.getState();
               s.selectSession(notif.session_id);
               s.setViewMode("chat");
               s.openRightTab("decisions");
-            });
-          }
+            },
+          );
         }
       }
     } else if (notif.kind === "decision_resolved") {
@@ -388,28 +425,32 @@ export class SessionSyncManager {
         if (store.soundEnabled) {
           playSound("done", { volume: store.soundVolume });
         }
+        const label = this.resolveSessionLabel(notif.session_id);
+        const rawText = typeof payload.text === "string" ? payload.text.trim() : "";
+        const excerpt = rawText.length > 100 ? `${rawText.slice(0, 100)}…` : rawText;
+        const body = excerpt || "已完成当前回合";
         const isBackgroundOrOther =
           document.visibilityState !== "visible" || notif.session_id !== store.activeSessionId;
         if (isBackgroundOrOther) {
-          const label = this.resolveSessionLabel(notif.session_id);
-          const rawText = typeof payload.text === "string" ? payload.text.trim() : "";
-          const excerpt = rawText.length > 100 ? `${rawText.slice(0, 100)}…` : rawText;
-          const body = excerpt || "已完成当前回合";
           store.pushAppNotification({
             kind: "done",
             title: `${label} · 回复完成`,
             body,
             sessionId: notif.session_id,
           });
-          if (store.notificationsEnabled && document.visibilityState !== "visible") {
-            showBrowserNotification(`${label} · 回复完成`, { body }, () => {
-              window.focus();
-              const s = useAppStore.getState();
-              s.selectSession(notif.session_id);
-              s.setViewMode("chat");
-            });
-          }
         }
+        dispatchExternalNotification(
+          `${label} · 回复完成`,
+          body,
+          notif.session_id,
+          store.notificationsEnabled,
+          () => {
+            window.focus();
+            const s = useAppStore.getState();
+            s.selectSession(notif.session_id);
+            s.setViewMode("chat");
+          },
+        );
       }
     } else if (notif.kind === "turn_failed") {
       if (this.watchCaughtUp && this.markNotificationSeen(notif.session_id, notif.seq, notif.kind)) {
@@ -424,14 +465,18 @@ export class SessionSyncManager {
           body: errMsg,
           sessionId: notif.session_id,
         });
-        if (store.notificationsEnabled && document.visibilityState !== "visible") {
-          showBrowserNotification(`${label} · 执行失败`, { body: errMsg }, () => {
+        dispatchExternalNotification(
+          `${label} · 执行失败`,
+          errMsg,
+          notif.session_id,
+          store.notificationsEnabled,
+          () => {
             window.focus();
             const s = useAppStore.getState();
             s.selectSession(notif.session_id);
             s.setViewMode("chat");
-          });
-        }
+          },
+        );
       }
     } else if (notif.kind === "goal_blocked") {
       const reason = String(payload.reason ?? "目标已阻塞");
@@ -450,14 +495,18 @@ export class SessionSyncManager {
           sessionId: notif.session_id,
         });
         store.pushToast("warn", `目标已阻塞: ${reason}`);
-        if (store.notificationsEnabled && document.visibilityState !== "visible") {
-          showBrowserNotification(`${label} · 目标已阻塞`, { body: reason }, () => {
+        dispatchExternalNotification(
+          `${label} · 目标已阻塞`,
+          reason,
+          notif.session_id,
+          store.notificationsEnabled,
+          () => {
             window.focus();
             const s = useAppStore.getState();
             s.selectSession(notif.session_id);
             s.setViewMode("chat");
-          });
-        }
+          },
+        );
       }
     } else if (
       notif.kind === "goal_set" ||
