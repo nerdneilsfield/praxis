@@ -205,6 +205,7 @@ export const WebHandoffPanel: React.FC<{
                 value={lookupId}
                 onChange={(e) => setLookupId(e.target.value)}
                 onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
                   if (e.key === "Enter") void readHandoffById();
                 }}
                 placeholder="按 handoff_id 读取历史交接..."
@@ -293,6 +294,7 @@ export const WebHandoffPanel: React.FC<{
                 value={webInput}
                 onChange={(e) => setWebInput(e.target.value)}
                 onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
                   if (e.key === "Enter") void runWebTool();
                 }}
                 placeholder={

@@ -3525,6 +3525,7 @@ fn serve_agent(
                         name,
                         model,
                         effort,
+                        mode: None,
                         profile,
                         detach: Some(detach),
                         notify,

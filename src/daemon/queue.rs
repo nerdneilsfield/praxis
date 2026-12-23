@@ -37,6 +37,9 @@ pub(crate) fn queue_control(
             if sender.is_some() {
                 return Err("only the user may pause the queue".into());
             }
+            if !paused && history::worktree_removed(&svc.state, id)? {
+                return Err(format!("session {id} worktree was removed").into());
+            }
             if guard.queue_paused != paused {
                 let start =
                     if !paused && !guard.working && !guard.user_paused && !guard.queue.is_empty() {
@@ -117,9 +120,10 @@ pub(crate) fn queue_control(
                                 "failed to bind notify for queued delivery"
                             );
                         }
-                        let turn = Turn::new(next, true, message.depth);
+                        let turn = Turn::new(next, !is_acp_session(&svc.state, id), message.depth);
                         guard.active = Some(turn.clone());
                         guard.working = true;
+                        svc.notify_turn_change();
                         session.set_event_lock(slot.event_lock.clone());
                         observe(&mut session, &slot, svc);
                         let surface = guard.surfaces.remove(&message.seq);

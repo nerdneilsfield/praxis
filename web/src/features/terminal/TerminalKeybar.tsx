@@ -495,6 +495,7 @@ export const TerminalKeybar: React.FC<TerminalKeybarProps> = ({
             value={pasteText}
             onChange={(e) => setPasteText(e.target.value)}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
               if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
                 submitPasteText();

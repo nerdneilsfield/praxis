@@ -30,6 +30,10 @@ import type {
 import { useAppStore } from "../../stores/app";
 import { copyText } from "@/utils/clipboard";
 import { permissionsPresetControl } from "../chat/slashCommands";
+import {
+  clearWorkspaceTabCache,
+  hasUnsavedFileEditsForWorkspace,
+} from "../files/fileWorkbenchCache";
 import { PrStatusCard } from "./PrStatusCard";
 import {
   applyAcpConfigOption,
@@ -208,7 +212,7 @@ export const OverviewPanel: React.FC<{
     queryFn: () => rpc.call("workspace/trust", { workspace }),
   });
 
-  const { data: worktreeRaw, refetch: refetchWorktree } = useQuery({
+  const { data: worktreeRaw } = useQuery({
     queryKey: ["worktree", sessionId],
     queryFn: () => rpc.call("session/worktree", { session_id: sessionId }),
   });
@@ -417,16 +421,60 @@ export const OverviewPanel: React.FC<{
     }
   };
 
+  const syncWorktreeRemovedState = () => {
+    queryClient.setQueryData(["worktree", sessionId], null);
+    queryClient.setQueryData<Record<string, unknown> | undefined>(
+      ["session-show", sessionId],
+      (prev) => (prev && "worktree" in prev ? { ...prev, worktree: null } : prev),
+    );
+    void queryClient.invalidateQueries({ queryKey: ["session-show", sessionId] });
+    if (worktreeWorkspace) {
+      useAppStore.getState().replaceSessionWorkspacePath(worktreeWorkspace, worktreeProject);
+      clearWorkspaceTabCache(worktreeWorkspace);
+      const st = useAppStore.getState();
+      const matchingTerminals = st.openTerminalTabs.filter(
+        (t) => t.workspace === worktreeWorkspace,
+      );
+      if (matchingTerminals.length > 0) {
+        for (const term of matchingTerminals) {
+          st.closeTerminalTab(term.id);
+          void rpc.call("terminal/close", { terminal_id: term.id }).catch(() => {});
+        }
+        pushToast("info", "已关闭原 Worktree 目录的终端");
+      }
+    }
+    void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+    void queryClient.invalidateQueries({ queryKey: ["workspaces"] });
+    void queryClient.invalidateQueries({ queryKey: ["workspace-git"] });
+    void queryClient.invalidateQueries({ queryKey: ["workspace-git-status"] });
+    void queryClient.invalidateQueries({ queryKey: ["workspace-diff"] });
+    void queryClient.invalidateQueries({ queryKey: ["workspace-diff-file"] });
+    void queryClient.invalidateQueries({ queryKey: ["workspace-files"] });
+  };
+
   const removeWorktree = async (force: boolean) => {
+    const targetWorktreeWorkspace =
+      worktreeWorkspace ||
+      (show.worktree && typeof show.worktree === "object"
+        ? String((show.worktree as Record<string, unknown>).workspace ?? "")
+        : typeof show.worktree === "string"
+          ? show.worktree
+          : "");
+    if (
+      targetWorktreeWorkspace &&
+      hasUnsavedFileEditsForWorkspace(targetWorktreeWorkspace) &&
+      !window.confirm(
+        "该 Worktree 目录下仍有未保存的文件编辑，移除后将丢失内存中的修改，确定要继续移除吗？",
+      )
+    ) {
+      return;
+    }
     setBusyOp(true);
     try {
       await rpc.call("session/worktreeRemove", { session_id: sessionId, force });
       setConfirmRemoveWorktree(false);
       setConfirmForceWorktree(false);
-      void refetchWorktree();
-      void refetchShow();
-      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
-      void queryClient.invalidateQueries({ queryKey: ["workspaces"] });
+      syncWorktreeRemovedState();
       pushToast("ok", "已移除 Worktree");
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : String(err));
@@ -1268,7 +1316,8 @@ export const OverviewPanel: React.FC<{
             );
           }
           const wtBranch = String(activeWorktree.branch ?? "");
-          const wtBase = String(activeWorktree.base_branch ?? activeWorktree.base ?? "").trim();
+          const wtBaseBranch = String(activeWorktree.base_branch ?? "").trim();
+          const wtBase = wtBaseBranch || String(activeWorktree.base ?? "").trim();
           const wtAhead =
             typeof activeWorktree.ahead === "number"
               ? activeWorktree.ahead
@@ -1345,13 +1394,12 @@ export const OverviewPanel: React.FC<{
                 sessionId={sessionId}
                 workspace={String(activeWorktree.workspace || workspace)}
                 branch={wtBranch || undefined}
-                baseBranch={wtBase || undefined}
+                baseBranch={wtBaseBranch || undefined}
                 ahead={wtAhead}
                 isWorktree
                 fallbackCompareUrl={prUrl}
                 onWorktreeRemoved={() => {
-                  void refetchWorktree();
-                  void refetchShow();
+                  syncWorktreeRemovedState();
                 }}
               />
               <div className="flex flex-wrap items-center gap-1.5">

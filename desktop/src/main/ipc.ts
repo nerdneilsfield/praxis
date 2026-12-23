@@ -353,6 +353,10 @@ export function registerIpcHandlers(
       Number.isFinite(obj.decisionCount)
         ? Math.max(0, Math.floor(obj.decisionCount))
         : 0;
+    const hasUnsavedEdits =
+      typeof obj.hasUnsavedEdits === "boolean"
+        ? obj.hasUnsavedEdits
+        : undefined;
     const activeSessions = Array.isArray(obj.activeSessions)
       ? obj.activeSessions.filter(
           (item): item is DesktopBusySessionSummary =>
@@ -363,6 +367,7 @@ export function registerIpcHandlers(
     winMgr.updateBusyState(entry.profile.id, {
       busyCount,
       decisionCount,
+      hasUnsavedEdits,
       activeSessions,
     });
   });

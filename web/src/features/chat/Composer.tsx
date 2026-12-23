@@ -151,6 +151,11 @@ export const Composer: React.FC<ComposerProps> = ({
   const draftFiles = draft.files ?? EMPTY_FILES;
   const draftComments = draft.comments ?? EMPTY_COMMENTS;
   const hasUploadingFiles = draftFiles.some((f) => f.uploading);
+  const pendingImageAdds = useAppStore((s) => s.pendingImageAddsBySession[sessionId] ?? 0);
+  const beginPendingImageAdd = useAppStore((s) => s.beginPendingImageAdd);
+  const endPendingImageAdd = useAppStore((s) => s.endPendingImageAdd);
+  const hasPendingImages = pendingImageAdds > 0;
+  const hasPendingAttachments = hasUploadingFiles || hasPendingImages;
   const readyDraftFiles = draftFiles.filter(
     (f) => !f.uploading && !f.paused && !f.error && Boolean(f.path),
   );
@@ -163,7 +168,7 @@ export const Composer: React.FC<ComposerProps> = ({
   const updateDraftFile = useAppStore((s) => s.updateDraftFile);
   const removeDraftFile = useAppStore((s) => s.removeDraftFile);
   const removeDraftComment = useAppStore((s) => s.removeDraftComment);
-  const clearDraft = useAppStore((s) => s.clearDraft);
+  const consumeSubmittedDraft = useAppStore((s) => s.consumeSubmittedDraft);
   const setPendingQueue = useAppStore((s) => s.setPendingQueue);
   const setBtwOpen = useAppStore((s) => s.setBtwOpen);
   const openWorkspaceFile = useAppStore((s) => s.openWorkspaceFile);
@@ -263,12 +268,12 @@ export const Composer: React.FC<ComposerProps> = ({
   }, [clearLongPressTimer]);
 
   useEffect(() => {
-    if (isEditingQueue || submitting || hasUploadingFiles) {
+    if (isEditingQueue || submitting || hasPendingAttachments) {
       clearLongPressTimer();
       longPressTriggeredRef.current = false;
       pointerDownPosRef.current = null;
     }
-  }, [isEditingQueue, submitting, hasUploadingFiles, clearLongPressTimer]);
+  }, [isEditingQueue, submitting, hasPendingAttachments, clearLongPressTimer]);
 
   const { data: modelsData } = useQuery({
     queryKey: ["models", workspace],
@@ -452,7 +457,9 @@ export const Composer: React.FC<ComposerProps> = ({
     if (slashDismissed || !t.startsWith("/") || t.includes("\n")) return null;
     const firstSpace = t.indexOf(" ");
     const hasSpace = firstSpace >= 0;
-    const token = (hasSpace ? t.slice(0, firstSpace) : t).toLowerCase();
+    const rawToken = hasSpace ? t.slice(0, firstSpace) : t;
+    if (rawToken.slice(1).includes("/")) return null;
+    const token = rawToken.toLowerCase();
     const exact = SLASH_COMMANDS.find((c) => c.name === token) ?? null;
     if (hasSpace && exact) {
       return { token, hasSpace, exact, matches: [] as typeof SLASH_COMMANDS };
@@ -662,15 +669,19 @@ export const Composer: React.FC<ComposerProps> = ({
   );
 
   const handleFiles = async (files: FileList | File[]) => {
+    const targetSid = sessionId;
     const all = Array.from(files);
     for (const f of all) {
       if (isSupportedVisionImage(f)) {
+        beginPendingImageAdd(targetSid);
         try {
           const prepared = await prepareImageAttachment(f);
           const previewUrl = URL.createObjectURL(f);
-          addDraftImage(sessionId, { ...prepared, previewUrl });
+          addDraftImage(targetSid, { ...prepared, previewUrl });
         } catch (err) {
           pushToast("error", `处理图片失败: ${err instanceof Error ? err.message : String(err)}`);
+        } finally {
+          endPendingImageAdd(targetSid);
         }
         continue;
       }
@@ -800,6 +811,10 @@ export const Composer: React.FC<ComposerProps> = ({
     }
     if (pasted.length > 0) {
       e.preventDefault();
+      if (editingQueueSeqRef.current !== null) {
+        pushToast("info", "编辑队列消息期间暂不支持粘贴图片/文件");
+        return;
+      }
       void handleFiles(pasted);
       return;
     }
@@ -816,16 +831,19 @@ export const Composer: React.FC<ComposerProps> = ({
     const capturedQueueSeq = editingQueueSeqRef.current;
     const selStart = targetEl?.selectionStart ?? null;
     const selEnd = targetEl?.selectionEnd ?? null;
+    beginPendingImageAdd(capturedSessionId);
     void desktopBridge
       .readClipboard()
       .then((clip) => {
         if (sessionIdRef.current !== capturedSessionId) return;
         if (clip.hasImage && clip.imageDataUrl) {
-          if (editingQueueSeqRef.current !== null) return;
+          if (editingQueueSeqRef.current !== null) {
+            pushToast("info", "编辑队列消息期间暂不支持粘贴图片/文件");
+            return;
+          }
           const imgFile = dataUrlToFile(clip.imageDataUrl, "clipboard-image.png");
           if (imgFile) {
-            void handleFiles([imgFile]);
-            return;
+            return handleFiles([imgFile]);
           }
         }
         if (clip.text) {
@@ -835,6 +853,9 @@ export const Composer: React.FC<ComposerProps> = ({
       })
       .catch(() => {
         // Ignore clipboard IPC failures
+      })
+      .finally(() => {
+        endPendingImageAdd(capturedSessionId);
       });
   };
 
@@ -917,7 +938,11 @@ export const Composer: React.FC<ComposerProps> = ({
       if (detail.autoSend) {
         const latestDraft = useAppStore.getState().drafts[capturedSessionId] ?? EMPTY_DRAFT;
         const hasPendingUploads = (latestDraft.files ?? EMPTY_FILES).some((f) => f.uploading);
-        if (!hasPendingUploads && sessionIdRef.current === capturedSessionId) {
+        if (
+          !hasPendingUploads &&
+          (useAppStore.getState().pendingImageAddsBySession[capturedSessionId] ?? 0) === 0 &&
+          sessionIdRef.current === capturedSessionId
+        ) {
           void sendActionRef.current("auto");
         }
       }
@@ -1078,11 +1103,17 @@ export const Composer: React.FC<ComposerProps> = ({
       (f) => !f.uploading && !f.paused && !f.error && Boolean(f.path),
     );
 
+    if ((useAppStore.getState().pendingImageAddsBySession[sessionId] ?? 0) > 0) {
+      pushToast("info", "图片仍在处理中，请稍候");
+      return;
+    }
     if (latestHasUploadingFiles) {
       pushToast("info", "文件仍在上传中，请稍候");
       return;
     }
-    const rawText = latestDraft.text.trim();
+    const submittedText = latestDraft.text;
+    const submittedImages = latestDraft.images.slice();
+    const rawText = submittedText.trim();
     const commentsBlock = formatDraftComments(latestDraftComments);
     const textWithComments = commentsBlock
       ? rawText
@@ -1090,11 +1121,19 @@ export const Composer: React.FC<ComposerProps> = ({
         : commentsBlock
       : rawText;
     const text = composeTextWithFiles(textWithComments, latestDraftFiles);
-    const images = latestDraft.images.map(({ mime, data, name }) => ({ mime, data, name }));
+    const images = submittedImages.map(({ mime, data, name }) => ({ mime, data, name }));
     if (!text && images.length === 0) return;
 
-    const finishSentDraft = (sentFileIds: Set<string>) => {
-      clearDraft(sessionId, { sentFileIds });
+    const sentFileIds = new Set(latestReadyDraftFiles.map((f) => f.id));
+    const sentCommentIds = new Set(latestDraftComments.map((c) => c.id));
+
+    const finishSentDraft = () => {
+      consumeSubmittedDraft(sessionId, {
+        text: submittedText,
+        images: submittedImages,
+        fileIds: sentFileIds,
+        commentIds: sentCommentIds,
+      });
       const remainingUnfinished = (
         useAppStore.getState().drafts[sessionId]?.files ?? EMPTY_FILES
       ).filter((f) => f.paused || Boolean(f.error));
@@ -1116,27 +1155,41 @@ export const Composer: React.FC<ComposerProps> = ({
         latestDraftComments.length === 0 &&
         (rawText.startsWith("/") || rawText.startsWith("!sh ") || rawText.startsWith("!py "))
       ) {
+        let consumedImages = false;
+        let keepDraft = false;
         const handled = await executeSlashOrBang(rawText, {
           sessionId,
           workspace,
           busy: live.busy,
           turnId: live.turnId,
+          isAcp,
           currentMode,
+          images,
+          onConsumeImages: () => {
+            consumedImages = true;
+          },
+          onKeepDraft: () => {
+            keepDraft = true;
+          },
           onStartBtw,
           onRefreshSession,
           onJumpToSeq,
         });
         if (handled) {
-          pushComposerHistory(rawText);
-          setHistoryIdx(null);
-          finishSentDraft(new Set());
+          if (!keepDraft) {
+            pushComposerHistory(rawText);
+            setHistoryIdx(null);
+            consumeSubmittedDraft(sessionId, {
+              text: submittedText,
+              images: consumedImages ? submittedImages : undefined,
+            });
+          }
           return;
         }
       }
 
       const effectiveMode = mode === "auto" ? (live.busy ? "queue" : "start") : mode;
       const client_msg_id = newClientMsgId();
-      const sentFileIds = new Set(latestReadyDraftFiles.map((f) => f.id));
 
       if (effectiveMode === "start") {
         await rpc.call("turn/start", {
@@ -1173,8 +1226,10 @@ export const Composer: React.FC<ComposerProps> = ({
       }
       if (rawText) pushComposerHistory(rawText);
       setHistoryIdx(null);
-      finishSentDraft(sentFileIds);
-      setExpandedEditorOpen(false);
+      finishSentDraft();
+      if ((useAppStore.getState().drafts[sessionId]?.text ?? "") === "") {
+        setExpandedEditorOpen(false);
+      }
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : String(err));
     } finally {
@@ -1187,11 +1242,12 @@ export const Composer: React.FC<ComposerProps> = ({
   sendActionRef.current = sendAction;
 
   const sendBtwFromDraft = () => {
-    const text = draft.text.trim();
+    const submittedText = draft.text;
+    const text = submittedText.trim();
     if (!text || isAcp) return;
     pushComposerHistory(text);
     setHistoryIdx(null);
-    setDraftText(sessionId, "");
+    consumeSubmittedDraft(sessionId, { text: submittedText });
     onStartBtw(text);
   };
 
@@ -1251,7 +1307,7 @@ export const Composer: React.FC<ComposerProps> = ({
   ]);
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.nativeEvent.isComposing) return;
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
 
     if (e.key === "Escape") {
       if (slashMatches.length > 0) {
@@ -1497,9 +1553,22 @@ export const Composer: React.FC<ComposerProps> = ({
     dragSeq === null && Array.from(e.dataTransfer.types).includes("Files");
 
   const renderAttachmentsRow = (keyPrefix: string) => {
-    if (draft.images.length === 0 && draftFiles.length === 0) return null;
+    if (draft.images.length === 0 && draftFiles.length === 0 && pendingImageAdds === 0) return null;
     return (
       <div className="mb-2 flex flex-wrap items-center gap-2">
+        {pendingImageAdds > 0 && (
+          <div
+            className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs"
+            style={{
+              borderColor: "var(--border-default)",
+              background: "var(--bg-elevated)",
+              color: "var(--text-secondary)",
+            }}
+          >
+            <Loader2 size={13} className="shrink-0 animate-spin" style={{ color: "var(--accent)" }} />
+            <span>正在处理图片…</span>
+          </div>
+        )}
         {draft.images.map((img, i) => (
           <div
             key={`${keyPrefix}-img-${img.previewUrl}-${i}`}
@@ -2961,7 +3030,7 @@ export const Composer: React.FC<ComposerProps> = ({
                     disabled={
                       submitting ||
                       isEditingQueue ||
-                      hasUploadingFiles ||
+                      hasPendingAttachments ||
                       isAcp ||
                       !hasSendableContent
                     }
@@ -2982,7 +3051,7 @@ export const Composer: React.FC<ComposerProps> = ({
                     disabled={
                       submitting ||
                       isEditingQueue ||
-                      hasUploadingFiles ||
+                      hasPendingAttachments ||
                       !hasSendableContent
                     }
                     onClick={() => void sendAction("redirect")}
@@ -2998,22 +3067,26 @@ export const Composer: React.FC<ComposerProps> = ({
               <button
                 ref={sendBtnRef}
                 type="button"
-                disabled={submitting || (!isEditingQueue && hasUploadingFiles)}
+                disabled={submitting || (!isEditingQueue && hasPendingAttachments)}
                 aria-disabled={
                   submitting ||
-                  (!isEditingQueue && hasUploadingFiles) ||
+                  (!isEditingQueue && hasPendingAttachments) ||
                   !hasSendableContent
                 }
                 title={
                   isEditingQueue
                     ? "保存修改"
-                    : live.busy
-                      ? "排队发送（长按或右键可定时/周期发送）"
-                      : "发送消息（Enter 发送，长按或右键可定时/周期发送）"
+                    : hasPendingImages
+                      ? "图片处理中，请稍候"
+                      : hasUploadingFiles
+                        ? "文件上传中，请稍候"
+                        : live.busy
+                          ? "排队发送（长按或右键可定时/周期发送）"
+                          : "发送消息（Enter 发送，长按或右键可定时/周期发送）"
                 }
                 onPointerDown={(e) => {
                   if (e.pointerType === "mouse" && e.button !== 0) return;
-                  if (isEditingQueue || submitting || hasUploadingFiles) return;
+                  if (isEditingQueue || submitting || hasPendingAttachments) return;
                   clearLongPressTimer();
                   longPressTriggeredRef.current = false;
                   pointerDownPosRef.current = { x: e.clientX, y: e.clientY };
@@ -3155,7 +3228,10 @@ export const Composer: React.FC<ComposerProps> = ({
 
               {/* Attached images, uploaded files & selection comments */}
               {!isEditingQueue &&
-                (draft.images.length > 0 || draftFiles.length > 0 || draftComments.length > 0) && (
+                (draft.images.length > 0 ||
+                  draftFiles.length > 0 ||
+                  draftComments.length > 0 ||
+                  pendingImageAdds > 0) && (
                 <div
                   className="shrink-0 border-b px-3 pt-2 sm:px-4"
                   style={{ borderColor: "var(--border-subtle)" }}
@@ -3174,7 +3250,7 @@ export const Composer: React.FC<ComposerProps> = ({
                   setHistoryIdx(null);
                 }}
                 onKeyDown={(e) => {
-                  if (e.nativeEvent.isComposing) return;
+                  if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
                   if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                     e.preventDefault();
                     void sendAction("auto");
@@ -3211,7 +3287,7 @@ export const Composer: React.FC<ComposerProps> = ({
                   {live.busy && !isAcp && (
                     <button
                       type="button"
-                      disabled={submitting || isEditingQueue || hasUploadingFiles || !hasSendableContent}
+                      disabled={submitting || isEditingQueue || hasPendingAttachments || !hasSendableContent}
                       onClick={() => void sendAction("steer")}
                       className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2.5 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40 sm:h-7"
                       style={{ borderColor: "var(--border-default)", color: "var(--warn)" }}
@@ -3223,7 +3299,7 @@ export const Composer: React.FC<ComposerProps> = ({
                   {live.busy && (
                     <button
                       type="button"
-                      disabled={submitting || isEditingQueue || hasUploadingFiles || !hasSendableContent}
+                      disabled={submitting || isEditingQueue || hasPendingAttachments || !hasSendableContent}
                       onClick={() => void sendAction("redirect")}
                       className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2.5 text-xs font-medium hover:bg-[var(--bg-hover)] disabled:opacity-40 sm:h-7"
                       style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
@@ -3234,7 +3310,7 @@ export const Composer: React.FC<ComposerProps> = ({
                   )}
                   <button
                     type="button"
-                    disabled={submitting || (!isEditingQueue && hasUploadingFiles) || !hasSendableContent}
+                    disabled={submitting || (!isEditingQueue && hasPendingAttachments) || !hasSendableContent}
                     onClick={() => void sendAction("auto")}
                     className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md px-3.5 text-xs font-medium disabled:opacity-40 sm:h-7"
                     style={{
@@ -3266,7 +3342,7 @@ export const Composer: React.FC<ComposerProps> = ({
         initialPrompt={draft.text}
         onScheduled={(info, usedDraft) => {
           if (usedDraft) {
-            setDraftText(sessionId, "");
+            consumeSubmittedDraft(sessionId, { text: draft.text });
           }
           pushToast("ok", `已安排定时发送，下次触发: ${new Date(info.next_at).toLocaleString()}`);
         }}

@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useShallow } from "zustand/react/shallow";
 import {
@@ -7,8 +8,10 @@ import {
   Bot,
   ChevronDown,
   ChevronRight,
+  Copy,
   FolderGit2,
   FolderOpen,
+  FolderPlus,
   GitBranch,
   GitFork,
   LayoutGrid,
@@ -16,6 +19,7 @@ import {
   PanelLeftClose,
   Pencil,
   Pin,
+  PinOff,
   Plus,
   Search,
   Terminal as TerminalIcon,
@@ -23,8 +27,14 @@ import {
 } from "lucide-react";
 import { rpc } from "../../rpc/client";
 import type { SessionSummary } from "../../rpc/types.generated";
-import { useAppStore, type SidebarSessionFilter } from "../../stores/app";
+import {
+  useAppStore,
+  useSuspendNativeBrowser,
+  type SidebarSessionFilter,
+} from "../../stores/app";
 import { HankoMark } from "../../components/HankoMark";
+import { workspaceDotColor } from "../../components/TabBar";
+import { copyText } from "../../utils/clipboard";
 
 function shortDir(path: string): string {
   const parts = path.replace(/\/+$/, "").split("/");
@@ -40,33 +50,52 @@ function formatCost(cost: number | null | undefined): string {
   return cost < 0.01 ? `$${cost.toFixed(4)}` : `$${cost.toFixed(2)}`;
 }
 
+function formatArchivedTime(epochSec: number | null | undefined): string {
+  if (!epochSec) return "";
+  try {
+    return new Date(epochSec * 1000).toLocaleString("zh-CN", {
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch {
+    return "";
+  }
+}
+
 function parseLiveMeta(encoded: string | undefined): {
   busy: boolean;
+  model: string | null;
   blocked: { reason: string; category: string | null } | null | undefined;
 } {
-  if (!encoded) return { busy: false, blocked: undefined };
+  if (!encoded) return { busy: false, model: null, blocked: undefined };
   const sep1 = encoded.indexOf("|");
   const sep2 = sep1 >= 0 ? encoded.indexOf("|", sep1 + 1) : -1;
-  if (sep1 < 0 || sep2 < 0) return { busy: false, blocked: undefined };
+  if (sep1 < 0 || sep2 < 0) return { busy: false, model: null, blocked: undefined };
   const busy = encoded.slice(0, sep1) === "1";
+  const model = encoded.slice(sep1 + 1, sep2) || null;
   const blkPart = encoded.slice(sep2 + 1);
-  if (blkPart === "n") return { busy, blocked: null };
+  if (blkPart === "n") return { busy, model, blocked: null };
   if (blkPart.startsWith("b:")) {
     const rest = blkPart.slice(2);
     const nul = rest.indexOf("\0");
     if (nul >= 0) {
       const category = rest.slice(0, nul) || null;
       const reason = rest.slice(nul + 1);
-      return { busy, blocked: { reason, category } };
+      return { busy, model, blocked: { reason, category } };
     }
-    return { busy, blocked: { reason: rest, category: null } };
+    return { busy, model, blocked: { reason: rest, category: null } };
   }
-  return { busy, blocked: undefined };
+  return { busy, model, blocked: undefined };
 }
 
 export const Sidebar: React.FC = () => {
   const queryClient = useQueryClient();
   const activeSessionId = useAppStore((s) => s.activeSessionId);
+  const activeSessionWorkspace = useAppStore((s) =>
+    s.activeSessionId ? s.sessionWorkspaces[s.activeSessionId] : undefined,
+  );
   const selectedWorkspace = useAppStore((s) => s.selectedWorkspace);
   const sidebarFilter = useAppStore((s) => s.sidebarFilter);
   const pinnedSessions = useAppStore((s) => s.pinnedSessions);
@@ -115,8 +144,84 @@ export const Sidebar: React.FC = () => {
   const [createWorkspace, setCreateWorkspace] = useState("");
   const [worktreeOpen, setWorktreeOpen] = useState(false);
   const [worktreeBranch, setWorktreeBranch] = useState("");
+  const [addWsOpen, setAddWsOpen] = useState(false);
+  const [addWsPath, setAddWsPath] = useState("");
+  const [addWsGitInit, setAddWsGitInit] = useState(false);
+  const [addWsStartSession, setAddWsStartSession] = useState(true);
+  const [addWsSubmitting, setAddWsSubmitting] = useState(false);
+  const [hoverState, setHoverState] = useState<{ sessionId: string; rect: DOMRect } | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    sessionId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  useSuspendNativeBrowser(Boolean(contextMenu));
   const newMenuRef = useRef<HTMLDivElement | null>(null);
   const worktreeInputRef = useRef<HTMLInputElement | null>(null);
+  const addWsRef = useRef<HTMLDivElement | null>(null);
+  const addWsInputRef = useRef<HTMLInputElement | null>(null);
+  const contextMenuRef = useRef<HTMLDivElement | null>(null);
+  const wsFormSessionRef = useRef(0);
+  const addWsPathRef = useRef(addWsPath);
+  addWsPathRef.current = addWsPath;
+  const hoverOpenTimerRef = useRef<number | null>(null);
+  const hoverCloseTimerRef = useRef<number | null>(null);
+
+  const clearHoverTimers = useCallback(() => {
+    if (hoverOpenTimerRef.current !== null) {
+      window.clearTimeout(hoverOpenTimerRef.current);
+      hoverOpenTimerRef.current = null;
+    }
+    if (hoverCloseTimerRef.current !== null) {
+      window.clearTimeout(hoverCloseTimerRef.current);
+      hoverCloseTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => clearHoverTimers(), [clearHoverTimers]);
+
+  useEffect(() => {
+    clearHoverTimers();
+    setHoverState(null);
+    setContextMenu(null);
+  }, [clearHoverTimers, newMenuOpen, addWsOpen, renamingId, sidebarFilter, selectedWorkspace, filter]);
+
+  const scheduleHoverOpen = useCallback(
+    (sessionId: string, el: HTMLElement) => {
+      if (typeof window === "undefined") return;
+      if (!window.matchMedia("(pointer: fine)").matches) return;
+      if (newMenuOpen || addWsOpen || renamingId || contextMenu) return;
+      clearHoverTimers();
+      hoverOpenTimerRef.current = window.setTimeout(() => {
+        hoverOpenTimerRef.current = null;
+        if (!el.isConnected) return;
+        setHoverState({ sessionId, rect: el.getBoundingClientRect() });
+      }, 240);
+    },
+    [addWsOpen, clearHoverTimers, contextMenu, newMenuOpen, renamingId],
+  );
+
+  const scheduleHoverClose = useCallback(() => {
+    if (typeof window === "undefined") return;
+    if (hoverOpenTimerRef.current !== null) {
+      window.clearTimeout(hoverOpenTimerRef.current);
+      hoverOpenTimerRef.current = null;
+    }
+    if (hoverCloseTimerRef.current !== null) {
+      window.clearTimeout(hoverCloseTimerRef.current);
+    }
+    hoverCloseTimerRef.current = window.setTimeout(() => {
+      hoverCloseTimerRef.current = null;
+      setHoverState(null);
+    }, 120);
+  }, []);
+
+  const cancelHoverClose = useCallback(() => {
+    if (hoverCloseTimerRef.current !== null) {
+      window.clearTimeout(hoverCloseTimerRef.current);
+      hoverCloseTimerRef.current = null;
+    }
+  }, []);
 
   useEffect(() => {
     if (!worktreeOpen) return;
@@ -148,6 +253,32 @@ export const Sidebar: React.FC = () => {
     };
   }, [newMenuOpen]);
 
+  useEffect(() => {
+    if (!addWsOpen) return;
+    if (typeof window === "undefined" || !window.matchMedia("(pointer: coarse)").matches) {
+      requestAnimationFrame(() => addWsInputRef.current?.focus());
+    }
+    const onPointerDown = (e: PointerEvent) => {
+      if (addWsRef.current && !addWsRef.current.contains(e.target as Node)) {
+        setAddWsOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setAddWsOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [addWsOpen]);
+
   const { data: workspacesData } = useQuery({
     queryKey: ["workspaces"],
     queryFn: () => rpc.call("workspace/list", {}),
@@ -164,6 +295,105 @@ export const Sidebar: React.FC = () => {
   });
 
   const allSessions = sessionsData?.sessions ?? [];
+  const sessionsById = useMemo(() => {
+    const map = new Map<string, SessionSummary>();
+    for (const s of allSessions) map.set(s.session_id, s);
+    return map;
+  }, [allSessions]);
+
+  const hoveredSession = hoverState ? sessionsById.get(hoverState.sessionId) ?? null : null;
+  const contextMenuSession = contextMenu ? sessionsById.get(contextMenu.sessionId) ?? null : null;
+
+  const copySessionField = useCallback(
+    async (text: string, label: string) => {
+      const ok = await copyText(text);
+      if (ok) {
+        pushToast("ok", `已复制${label}`);
+      } else {
+        pushToast("error", `复制${label}失败`);
+      }
+    },
+    [pushToast],
+  );
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (contextMenuRef.current && !contextMenuRef.current.contains(e.target as Node)) {
+        setContextMenu(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setContextMenu(null);
+        return;
+      }
+      if (
+        contextMenuSession &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === "c"
+      ) {
+        const el = e.target as HTMLElement | null;
+        if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable)) {
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        const label = sessionLabel(contextMenuSession);
+        const sid = contextMenuSession.session_id;
+        const text = label && label !== sid ? `${label} (${sid})` : sid;
+        setContextMenu(null);
+        void copySessionField(text, "名称与 Session ID");
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [contextMenu, contextMenuSession, copySessionField]);
+
+  const contextMenuStyle = useMemo<React.CSSProperties | null>(() => {
+    if (!contextMenu || !contextMenuSession || typeof window === "undefined") return null;
+    const width = 208;
+    const height = 286;
+    const left = Math.max(8, Math.min(contextMenu.x, window.innerWidth - width - 8));
+    const top = Math.max(8, Math.min(contextMenu.y, window.innerHeight - height - 8));
+    return {
+      position: "fixed",
+      left: `${left}px`,
+      top: `${top}px`,
+      width: `${width}px`,
+      background: "var(--bg-surface)",
+      borderColor: "var(--border-strong)",
+      boxShadow: "var(--shadow-popover)",
+    };
+  }, [contextMenu, contextMenuSession]);
+  const hoverCardStyle = useMemo<React.CSSProperties | null>(() => {
+    if (!hoverState || !hoveredSession || typeof window === "undefined") return null;
+    const width = Math.min(300, window.innerWidth - 16);
+    const preferredLeft = hoverState.rect.right + 8;
+    const left =
+      preferredLeft + width <= window.innerWidth - 8
+        ? preferredLeft
+        : Math.max(8, window.innerWidth - width - 8);
+    const estimatedHeight = 270;
+    const top = Math.max(8, Math.min(hoverState.rect.top, window.innerHeight - estimatedHeight - 8));
+    return {
+      position: "fixed",
+      left: `${left}px`,
+      top: `${top}px`,
+      width: `${width}px`,
+      background: "var(--bg-surface)",
+      borderColor: "var(--border-default)",
+      boxShadow: "var(--shadow-popover)",
+    };
+  }, [hoverState, hoveredSession]);
   const workspaces = useMemo(() => {
     const set = new Set<string>(workspacesData?.workspaces ?? []);
     if (defaultWorkspace) set.add(defaultWorkspace);
@@ -182,6 +412,7 @@ export const Sidebar: React.FC = () => {
     selectedWorkspace ||
     activeSessionSummary?.project ||
     activeSessionSummary?.workspace ||
+    activeSessionWorkspace ||
     defaultWorkspace ||
     workspaces[0] ||
     "";
@@ -222,7 +453,8 @@ export const Sidebar: React.FC = () => {
       }
       if (!q) return true;
       return (
-        sessionLabel(s).toLowerCase().includes(q) ||
+        (s.name ?? "").toLowerCase().includes(q) ||
+        (s.title ?? "").toLowerCase().includes(q) ||
         s.session_id.toLowerCase().includes(q) ||
         s.workspace.toLowerCase().includes(q) ||
         (s.backend_profile ?? "").toLowerCase().includes(q)
@@ -378,6 +610,73 @@ export const Sidebar: React.FC = () => {
     }
   };
 
+  const handleCreateOrAddWorkspace = async () => {
+    const trimmedPath = addWsPath.trim();
+    if (!trimmedPath || addWsSubmitting) return;
+    const formSession = wsFormSessionRef.current;
+    setAddWsSubmitting(true);
+    try {
+      const res = await (
+        rpc as unknown as {
+          call: (
+            method: "workspace/create",
+            params: { path: string; git_init?: boolean; trust?: boolean },
+          ) => Promise<{
+            workspace: string;
+            created: boolean;
+            git_initialized: boolean;
+            trusted: boolean;
+          }>;
+        }
+      ).call("workspace/create", {
+        path: trimmedPath,
+        git_init: addWsGitInit,
+        trust: true,
+      });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["workspaces"] }),
+        queryClient.invalidateQueries({ queryKey: ["trust"] }),
+      ]);
+      setSelectedWorkspace(res.workspace);
+      const summaryParts = [
+        res.created ? "已创建工作区目录" : "已添加现有工作区",
+        res.git_initialized ? "已初始化 Git 仓库" : null,
+      ].filter(Boolean);
+      pushToast("ok", `${summaryParts.join("，")}：${res.workspace}`);
+      if (
+        wsFormSessionRef.current === formSession &&
+        addWsPathRef.current.trim() === trimmedPath
+      ) {
+        setAddWsOpen(false);
+        setAddWsPath("");
+        setAddWsGitInit(false);
+      }
+      if (addWsStartSession) {
+        await createNewSession({ workspace: res.workspace });
+      }
+    } catch (err) {
+      pushToast(
+        "error",
+        `添加工作区失败: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      setAddWsSubmitting(false);
+    }
+  };
+
+  const handleBrowseWorkspaceDir = async () => {
+    if (!localDesktop) return;
+    try {
+      const dir = await localDesktop.pickDirectory();
+      if (dir) {
+        setAddWsPath(dir);
+        requestAnimationFrame(() => addWsInputRef.current?.focus());
+      }
+    } catch (err) {
+      pushToast("error", `选择目录失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
   const createNewSession = async (opts?: {
     workspace?: string;
     worktree?: boolean;
@@ -419,7 +718,15 @@ export const Sidebar: React.FC = () => {
           ? { workspace: ws, worktree: true, branch: trimmedBranch }
           : { workspace: ws },
       );
-      selectSession(created.session_id);
+      selectSession(created.session_id, {
+        workspace: created.workspace || ws,
+      });
+      if (sidebarFilter !== "all") {
+        setSidebarFilter("all");
+      }
+      if (filter.trim()) {
+        setFilter("");
+      }
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
       if (isWorktree) {
         void queryClient.invalidateQueries({ queryKey: ["workspaces"] });
@@ -442,7 +749,11 @@ export const Sidebar: React.FC = () => {
   };
 
   const createStandaloneTerminal = async (wsOverride?: string) => {
-    const ws = wsOverride || defaultTargetWorkspace;
+    const ws =
+      wsOverride ||
+      activeSessionSummary?.workspace ||
+      activeSessionWorkspace ||
+      defaultTargetWorkspace;
     if (!ws) {
       pushToast(
         "warn",
@@ -491,7 +802,9 @@ export const Sidebar: React.FC = () => {
     try {
       const res = await rpc.call("session/discard", { session_id: sessionId });
       if (res.discarded) {
-        useAppStore.getState().closeTab(sessionId);
+        const state = useAppStore.getState();
+        state.closeTab(sessionId);
+        state.removeSessionUiState(sessionId, { purge: true });
         void queryClient.invalidateQueries({ queryKey: ["sessions"] });
         pushToast("ok", "已清理空会话");
       } else {
@@ -503,9 +816,26 @@ export const Sidebar: React.FC = () => {
   };
 
   const forkSession = async (sessionId: string) => {
+    const sourceWorkspace =
+      allSessions.find((s) => s.session_id === sessionId)?.workspace ||
+      useAppStore.getState().sessionWorkspaces[sessionId] ||
+      selectedWorkspace ||
+      defaultWorkspace ||
+      undefined;
     try {
-      const res = await rpc.call("session/fork", { session_id: sessionId });
-      selectSession(res.session_id);
+      const res = await rpc.call("session/fork", {
+        session_id: sessionId,
+        workspace: sourceWorkspace,
+      });
+      selectSession(res.session_id, {
+        workspace: res.workspace || sourceWorkspace,
+      });
+      if (sidebarFilter !== "all") {
+        setSidebarFilter("all");
+      }
+      if (filter.trim()) {
+        setFilter("");
+      }
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
       pushToast("ok", "已分叉出新会话");
     } catch (err) {
@@ -522,6 +852,7 @@ export const Sidebar: React.FC = () => {
         if (state.activeSessionId === sessionId || state.openTabs.includes(sessionId)) {
           state.closeTab(sessionId);
         }
+        state.removeSessionUiState(sessionId, { purge: false });
       }
       pushToast("info", archived ? "已归档会话" : "已取消归档");
     } catch (err) {
@@ -556,6 +887,15 @@ export const Sidebar: React.FC = () => {
     return (
       <div key={s.session_id}>
         <div
+          onMouseEnter={(e) => scheduleHoverOpen(s.session_id, e.currentTarget)}
+          onMouseLeave={scheduleHoverClose}
+          onContextMenu={(e) => {
+            if (renamingId === s.session_id) return;
+            e.preventDefault();
+            clearHoverTimers();
+            setHoverState(null);
+            setContextMenu({ sessionId: s.session_id, x: e.clientX, y: e.clientY });
+          }}
           className="group flex items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-xs"
           style={{
             paddingLeft: `${8 + depth * 14}px`,
@@ -587,6 +927,7 @@ export const Sidebar: React.FC = () => {
               onChange={(e) => setRenameText(e.target.value)}
               onBlur={() => void commitRename(s.session_id)}
               onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                 if (e.key === "Enter") void commitRename(s.session_id);
                 if (e.key === "Escape") {
                   e.preventDefault();
@@ -605,7 +946,9 @@ export const Sidebar: React.FC = () => {
             <button
               type="button"
               onClick={() => {
-                selectSession(s.session_id);
+                clearHoverTimers();
+                setHoverState(null);
+                selectSession(s.session_id, { workspace: s.workspace });
                 if (window.innerWidth < 768) setSidebarOpen(false);
               }}
               className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
@@ -730,7 +1073,7 @@ export const Sidebar: React.FC = () => {
                   >
                     <Pin size={11} />
                   </button>
-                  {s.last_seq > 0 && (
+                  {!isAcp && s.last_seq > 0 && (
                     <button
                       type="button"
                       onClick={(e) => {
@@ -1094,11 +1437,11 @@ export const Sidebar: React.FC = () => {
         className="space-y-2 border-b p-2.5"
         style={{ borderColor: "var(--border-subtle)" }}
       >
-        <div className={localDesktop ? "flex items-center gap-1.5" : undefined}>
+        <div ref={addWsRef} className="relative flex items-center gap-1.5">
           <select
             value={selectedWorkspace ?? ""}
             onChange={(e) => setSelectedWorkspace(e.target.value || null)}
-            className={`${localDesktop ? "min-w-0 flex-1" : "w-full"} rounded-md border px-2 py-1.5 text-xs`}
+            className="min-w-0 flex-1 rounded-md border px-2 py-1.5 text-xs"
             style={{
               background: "var(--bg-input)",
               borderColor: "var(--border-default)",
@@ -1111,6 +1454,34 @@ export const Sidebar: React.FC = () => {
               </option>
             ))}
           </select>
+          <button
+            type="button"
+            onClick={() => {
+              const next = !addWsOpen;
+              if (next) {
+                wsFormSessionRef.current += 1;
+                if (!addWsPath && defaultTargetWorkspace) {
+                  const normalized = defaultTargetWorkspace.replace(/\/+$/, "");
+                  const lastSlash = normalized.lastIndexOf("/");
+                  if (lastSlash > 0) {
+                    setAddWsPath(`${normalized.slice(0, lastSlash)}/`);
+                  }
+                }
+              }
+              setAddWsOpen(next);
+            }}
+            className="inline-flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-md border hover:bg-[var(--bg-hover)]"
+            style={{
+              background: addWsOpen ? "var(--accent-soft)" : "var(--bg-input)",
+              borderColor: addWsOpen ? "var(--accent)" : "var(--border-default)",
+              color: addWsOpen ? "var(--accent)" : "var(--text-secondary)",
+            }}
+            title="新建 / 添加工作区"
+            aria-label="新建或添加工作区"
+            aria-expanded={addWsOpen}
+          >
+            <FolderPlus size={13} />
+          </button>
           {localDesktop && (
             <button
               type="button"
@@ -1126,6 +1497,134 @@ export const Sidebar: React.FC = () => {
             >
               <FolderOpen size={13} />
             </button>
+          )}
+
+          {addWsOpen && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleCreateOrAddWorkspace();
+              }}
+              className="praxis-animate-in absolute left-0 right-0 top-full z-40 mt-1.5 space-y-2 rounded-lg border p-2.5 text-xs md:right-auto md:w-80"
+              style={{
+                background: "var(--bg-surface)",
+                borderColor: "var(--border-default)",
+                boxShadow: "var(--shadow-popover)",
+              }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium" style={{ color: "var(--text-primary)" }}>
+                  新建 / 添加工作区
+                </span>
+                <span className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                  不存在的目录将自动创建
+                </span>
+              </div>
+
+              <div className="space-y-1">
+                <label className="block text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                  工作区路径（绝对路径或 ~/...）
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    ref={addWsInputRef}
+                    value={addWsPath}
+                    onChange={(e) => setAddWsPath(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) {
+                        if (e.key === "Enter") e.preventDefault();
+                        return;
+                      }
+                      if (e.key === "Escape") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setAddWsOpen(false);
+                      }
+                    }}
+                    placeholder={
+                      defaultTargetWorkspace
+                        ? `${defaultTargetWorkspace.replace(/\/+$/, "").replace(/\/[^/]+$/, "")}/my-project`
+                        : "~/Source/my-project"
+                    }
+                    className="mono min-w-0 flex-1 rounded border px-2 py-1 text-[11px]"
+                    style={{
+                      background: "var(--bg-input)",
+                      borderColor: "var(--border-default)",
+                      color: "var(--text-primary)",
+                    }}
+                  />
+                  {localDesktop && (
+                    <button
+                      type="button"
+                      onClick={() => void handleBrowseWorkspaceDir()}
+                      className="shrink-0 rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+                      style={{
+                        background: "var(--bg-input)",
+                        borderColor: "var(--border-default)",
+                        color: "var(--text-secondary)",
+                      }}
+                    >
+                      浏览…
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  className="flex cursor-pointer items-center gap-1.5 text-[11px]"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={addWsGitInit}
+                    onChange={(e) => setAddWsGitInit(e.target.checked)}
+                    className="rounded"
+                  />
+                  <span>
+                    初始化 Git 仓库 (<code className="mono">git init</code>)
+                  </span>
+                </label>
+                <label
+                  className="flex cursor-pointer items-center gap-1.5 text-[11px]"
+                  style={{ color: "var(--text-secondary)" }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={addWsStartSession}
+                    onChange={(e) => setAddWsStartSession(e.target.checked)}
+                    className="rounded"
+                  />
+                  <span>创建后立即新建会话</span>
+                </label>
+              </div>
+
+              <div className="flex items-center justify-end gap-1.5 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => setAddWsOpen(false)}
+                  className="rounded border px-2.5 py-1 text-[11px] hover:bg-[var(--bg-hover)]"
+                  style={{
+                    borderColor: "var(--border-default)",
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  disabled={addWsSubmitting || !addWsPath.trim()}
+                  className="inline-flex items-center gap-1 rounded px-2.5 py-1 text-[11px] font-medium disabled:opacity-50"
+                  style={{
+                    background: "var(--accent)",
+                    color: "var(--text-inverse)",
+                  }}
+                >
+                  <FolderPlus size={11} />
+                  <span>{addWsSubmitting ? "处理中..." : "确定"}</span>
+                </button>
+              </div>
+            </form>
           )}
         </div>
 
@@ -1259,7 +1758,15 @@ export const Sidebar: React.FC = () => {
       </div>
 
       {/* Grouped sessions list */}
-      <div className="flex-1 overflow-y-auto p-2">
+      <div
+        className="flex-1 overflow-y-auto p-2"
+        onScroll={() => {
+          if (hoverState) {
+            clearHoverTimers();
+            setHoverState(null);
+          }
+        }}
+      >
         {isLoading ? (
           <div className="space-y-2 p-2">
             {[1, 2, 3, 4].map((i) => (
@@ -1376,6 +1883,434 @@ export const Sidebar: React.FC = () => {
           </>
         )}
       </div>
+
+      {/* Hover Preview Card (desktop pointer: fine, matches TabBar hover card) */}
+      {hoverState &&
+        hoveredSession &&
+        hoverCardStyle &&
+        typeof document !== "undefined" &&
+        createPortal(
+          (() => {
+            const s = hoveredSession;
+            const live = parseLiveMeta(liveMetaEncoded[s.session_id]);
+            const blocked = live.blocked !== undefined ? live.blocked : (s.blocked ?? null);
+            const isWaiting = s.waiting || (waitingBySession.get(s.session_id) ?? 0) > 0;
+            const isRunning = s.state !== "idle" || live.busy;
+            const isArchived = Boolean(s.archived_at);
+            const isPinned = pinnedSet.has(s.session_id);
+            const isAcp = s.backend === "acp";
+            const isWorktree = Boolean(s.workspace && s.project && s.workspace !== s.project);
+            const cost = formatCost(s.own_cost_usd);
+            const archivedLabel = formatArchivedTime(s.archived_at);
+            const statusPill = blocked ? (
+              <span
+                className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium"
+                style={{ background: "var(--danger-soft)", color: "var(--danger)" }}
+              >
+                阻塞
+              </span>
+            ) : isWaiting ? (
+              <span
+                className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium"
+                style={{ background: "var(--warn-soft)", color: "var(--warn)" }}
+              >
+                待审批
+              </span>
+            ) : isRunning ? (
+              <span
+                className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium"
+                style={{ background: "var(--signal-soft)", color: "var(--signal)" }}
+              >
+                运行中
+              </span>
+            ) : isArchived ? (
+              <span
+                className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium"
+                style={{ background: "var(--bg-elevated)", color: "var(--text-muted)" }}
+              >
+                已归档
+              </span>
+            ) : s.failed ? (
+              <span
+                className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium"
+                style={{ background: "var(--danger-soft)", color: "var(--danger)" }}
+              >
+                失败
+              </span>
+            ) : (
+              <span
+                className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium"
+                style={{ background: "var(--ok-soft)", color: "var(--ok)" }}
+              >
+                空闲
+              </span>
+            );
+
+            return (
+              <div
+                onMouseEnter={cancelHoverClose}
+                onMouseLeave={scheduleHoverClose}
+                className="praxis-animate-in z-[110] rounded-lg border p-2.5 text-xs"
+                style={hoverCardStyle}
+              >
+                <div className="space-y-2">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        {isPinned && !isArchived && (
+                          <Pin size={11} className="shrink-0" style={{ color: "var(--signal)" }} />
+                        )}
+                        <span
+                          className="break-words font-semibold"
+                          style={{ color: "var(--text-primary)" }}
+                        >
+                          {sessionLabel(s)}
+                        </span>
+                      </div>
+                      {s.name && s.title && s.title !== s.name && (
+                        <div
+                          className="mt-0.5 line-clamp-2 break-words text-[11px]"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          {s.title}
+                        </div>
+                      )}
+                    </div>
+                    {statusPill}
+                  </div>
+
+                  {s.workspace && (
+                    <div
+                      className="flex items-start gap-1.5 text-[11px]"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      <span
+                        className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full"
+                        style={{ background: workspaceDotColor(s.workspace) }}
+                      />
+                      <span className="mono break-all">{s.workspace}</span>
+                    </div>
+                  )}
+
+                  {blocked && (
+                    <div
+                      className="rounded px-2 py-1 text-[11px]"
+                      style={{ background: "var(--danger-soft)", color: "var(--danger)" }}
+                    >
+                      {blocked.category ? `[${blocked.category}] ` : ""}
+                      {blocked.reason}
+                    </div>
+                  )}
+
+                  <div
+                    className="flex flex-wrap items-center gap-1.5 text-[11px]"
+                    style={{ color: "var(--text-muted)" }}
+                  >
+                    {isAcp ? (
+                      <span
+                        className="mono rounded px-1.5 py-0.5 text-[10px]"
+                        style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                      >
+                        acp:{s.backend_profile || "acp"}
+                      </span>
+                    ) : live.model ? (
+                      <span
+                        className="mono rounded px-1.5 py-0.5 text-[10px]"
+                        style={{ background: "var(--bg-elevated)", color: "var(--text-secondary)" }}
+                      >
+                        {live.model}
+                      </span>
+                    ) : null}
+                    {isWorktree && (
+                      <span
+                        className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px]"
+                        style={{ background: "var(--bg-elevated)", color: "var(--text-secondary)" }}
+                      >
+                        <GitBranch size={10} />
+                        worktree
+                      </span>
+                    )}
+                    <span className="mono tabular">#{s.last_seq}</span>
+                    <span className="mono text-[10px]">{s.session_id.slice(0, 8)}</span>
+                    {cost && <span className="mono tabular">{cost}</span>}
+                    {s.children > 0 && (
+                      <span className="tabular">{s.children} 子会话</span>
+                    )}
+                    {s.pending > 0 && (
+                      <span
+                        className="tabular rounded px-1.5 py-0.5 text-[10px]"
+                        style={{ background: "var(--bg-elevated)", color: "var(--text-secondary)" }}
+                      >
+                        Q{s.pending} 待交付
+                      </span>
+                    )}
+                    {s.unread_count > 0 && (
+                      <span
+                        className="tabular rounded-full px-1.5 py-0.5 text-[10px] font-medium"
+                        style={{ background: "var(--signal-soft)", color: "var(--signal)" }}
+                      >
+                        {s.unread_count} 未读
+                      </span>
+                    )}
+                    {archivedLabel && (
+                      <span className="tabular text-[10px]">归档于 {archivedLabel}</span>
+                    )}
+                  </div>
+
+                  <div
+                    className="flex flex-wrap items-center gap-1 border-t pt-2"
+                    style={{ borderColor: "var(--border-subtle)" }}
+                  >
+                    {!isArchived ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => togglePinnedSession(s.session_id)}
+                          className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                          style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
+                        >
+                          {isPinned ? <PinOff size={11} /> : <Pin size={11} />}
+                          <span>{isPinned ? "取消置顶" : "置顶"}</span>
+                        </button>
+                        {!isAcp && s.last_seq > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              clearHoverTimers();
+                              setHoverState(null);
+                              void forkSession(s.session_id);
+                            }}
+                            className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                            style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
+                          >
+                            <GitFork size={11} />
+                            <span>分叉</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            clearHoverTimers();
+                            setHoverState(null);
+                            setRenamingId(s.session_id);
+                            setRenameText(s.name || "");
+                          }}
+                          className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                          style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
+                        >
+                          <Pencil size={11} />
+                          <span>重命名</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            clearHoverTimers();
+                            setHoverState(null);
+                            void archiveSession(s.session_id, true);
+                          }}
+                          className="ml-auto inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                          style={{ borderColor: "var(--border-subtle)", color: "var(--text-muted)" }}
+                        >
+                          <Archive size={11} />
+                          <span>归档</span>
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          clearHoverTimers();
+                          setHoverState(null);
+                          void archiveSession(s.session_id, false);
+                        }}
+                        className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                        style={{ borderColor: "var(--border-subtle)", color: "var(--accent)" }}
+                      >
+                        <ArchiveRestore size={11} />
+                        <span>取消归档</span>
+                      </button>
+                    )}
+                    {s.last_seq === 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          clearHoverTimers();
+                          setHoverState(null);
+                          void discardSession(s.session_id);
+                        }}
+                        className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                        style={{ borderColor: "var(--border-subtle)", color: "var(--danger)" }}
+                      >
+                        <Trash2 size={11} />
+                        <span>清理</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })(),
+          document.body,
+        )}
+      {/* Right-click Context Menu for Sidebar Sessions */}
+      {contextMenu &&
+        contextMenuSession &&
+        contextMenuStyle &&
+        typeof document !== "undefined" &&
+        createPortal(
+          (() => {
+            const s = contextMenuSession;
+            const label = sessionLabel(s);
+            const sid = s.session_id;
+            const isArchived = Boolean(s.archived_at);
+            const isPinned = pinnedSet.has(sid);
+            const isAcp = s.backend === "acp";
+            return (
+              <div
+                ref={contextMenuRef}
+                role="menu"
+                className="praxis-animate-in z-[110] rounded-lg border p-1 text-xs"
+                style={contextMenuStyle}
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const text = label && label !== sid ? `${label} (${sid})` : sid;
+                    setContextMenu(null);
+                    void copySessionField(text, "名称与 Session ID");
+                  }}
+                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                >
+                  <Copy size={12} style={{ color: "var(--accent)" }} />
+                  <span className="flex-1">复制名称与 ID</span>
+                  <kbd
+                    className="mono rounded border px-1 text-[10px]"
+                    style={{ borderColor: "var(--border-subtle)", color: "var(--text-muted)" }}
+                  >
+                    C
+                  </kbd>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setContextMenu(null);
+                    void copySessionField(label, "会话名称");
+                  }}
+                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                >
+                  <Copy size={12} style={{ color: "var(--text-secondary)" }} />
+                  <span>复制名称</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setContextMenu(null);
+                    void copySessionField(sid, "Session ID");
+                  }}
+                  className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                >
+                  <Copy size={12} style={{ color: "var(--text-secondary)" }} />
+                  <span>复制 Session ID</span>
+                </button>
+
+                <div className="my-1 border-t" style={{ borderColor: "var(--border-subtle)" }} />
+
+                {!isArchived ? (
+                  <>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setContextMenu(null);
+                        togglePinnedSession(sid);
+                      }}
+                      className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                    >
+                      {isPinned ? (
+                        <PinOff size={12} style={{ color: "var(--signal)" }} />
+                      ) : (
+                        <Pin size={12} style={{ color: "var(--signal)" }} />
+                      )}
+                      <span>{isPinned ? "取消置顶" : "置顶对话"}</span>
+                    </button>
+                    {!isAcp && s.last_seq > 0 && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setContextMenu(null);
+                          void forkSession(sid);
+                        }}
+                        className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                      >
+                        <GitFork size={12} style={{ color: "var(--text-secondary)" }} />
+                        <span>分叉新会话</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setContextMenu(null);
+                        setRenamingId(sid);
+                        setRenameText(s.name || "");
+                      }}
+                      className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                    >
+                      <Pencil size={12} style={{ color: "var(--accent)" }} />
+                      <span>重命名</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setContextMenu(null);
+                        void archiveSession(sid, true);
+                      }}
+                      className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                    >
+                      <Archive size={12} style={{ color: "var(--text-secondary)" }} />
+                      <span>归档会话</span>
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setContextMenu(null);
+                      void archiveSession(sid, false);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                  >
+                    <ArchiveRestore size={12} style={{ color: "var(--accent)" }} />
+                    <span>取消归档</span>
+                  </button>
+                )}
+
+                {s.last_seq === 0 && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setContextMenu(null);
+                      void discardSession(sid);
+                    }}
+                    className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+                    style={{ color: "var(--danger)" }}
+                  >
+                    <Trash2 size={12} />
+                    <span>清理空会话</span>
+                  </button>
+                )}
+              </div>
+            );
+          })(),
+          document.body,
+        )}
     </aside>
   );
 };

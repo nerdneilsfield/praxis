@@ -1,15 +1,9 @@
 import path from "node:path";
-import {
-  app,
+import type {
   BrowserWindow,
-  clipboard,
-  Menu,
-  nativeTheme,
-  session,
-  shell,
-  type CookiesSetDetails,
-  type HandlerDetails,
-  type MenuItemConstructorOptions,
+  CookiesSetDetails,
+  HandlerDetails,
+  MenuItemConstructorOptions,
 } from "electron";
 import type {
   ConnectionProfile,
@@ -47,6 +41,7 @@ export interface ProfileWindowEntry {
   browser: EmbeddedBrowserController | null;
   previewWindows: Set<BrowserWindow>;
   busyState: DesktopBusyState;
+  hasUnsavedEdits: boolean;
   gatewayStatus: DesktopGatewayStatus;
   pendingActions: DesktopShortcutAction[];
   restarting: boolean;
@@ -55,6 +50,11 @@ export interface ProfileWindowEntry {
   loaded: boolean;
   rendererReady: boolean;
   forceDestroy: boolean;
+}
+
+function getElectron(): typeof import("electron") {
+  // Lazy-load so pure helpers remain unit-testable under Bun without Electron.
+  return require("electron") as typeof import("electron");
 }
 
 export interface HibernatedProfileEntry {
@@ -95,6 +95,100 @@ function areActiveSessionsEqual(
     }
   }
   return true;
+}
+
+export function resolveNextBusyState(
+  prev: { busyState: DesktopBusyState; hasUnsavedEdits: boolean },
+  next: DesktopBusyState,
+): {
+  busyState: DesktopBusyState;
+  hasUnsavedEdits: boolean;
+  changed: boolean;
+} {
+  const nextBusyCount = Math.max(0, Math.floor(next.busyCount || 0));
+  const nextDecisionCount = Math.max(0, Math.floor(next.decisionCount || 0));
+  const nextHasUnsavedEdits =
+    typeof next.hasUnsavedEdits === "boolean"
+      ? next.hasUnsavedEdits
+      : prev.hasUnsavedEdits;
+  const unchanged =
+    prev.busyState.busyCount === nextBusyCount &&
+    prev.busyState.decisionCount === nextDecisionCount &&
+    prev.hasUnsavedEdits === nextHasUnsavedEdits &&
+    areActiveSessionsEqual(prev.busyState.activeSessions, next.activeSessions);
+  return {
+    busyState: {
+      busyCount: nextBusyCount,
+      decisionCount: nextDecisionCount,
+      hasUnsavedEdits: nextHasUnsavedEdits,
+      activeSessions: next.activeSessions,
+    },
+    hasUnsavedEdits: nextHasUnsavedEdits,
+    changed: !unchanged,
+  };
+}
+
+export function isIdleHibernationCandidate(
+  entry: {
+    window: { isDestroyed(): boolean; isFocused(): boolean };
+    previewWindows: Iterable<{ isDestroyed(): boolean; isFocused(): boolean }>;
+    busyState: DesktopBusyState;
+    hasUnsavedEdits: boolean;
+    lastFocusedAt: number;
+  },
+  now: number,
+  thresholdMs: number,
+): boolean {
+  if (entry.window.isDestroyed()) return false;
+  if (entry.window.isFocused()) return false;
+  for (const pw of entry.previewWindows) {
+    if (!pw.isDestroyed() && pw.isFocused()) return false;
+  }
+  if (entry.busyState.busyCount > 0 || entry.busyState.decisionCount > 0) {
+    return false;
+  }
+  if (entry.hasUnsavedEdits) {
+    return false;
+  }
+  return now - entry.lastFocusedAt >= thresholdMs;
+}
+
+export function confirmUnsavedHibernate(
+  entry: {
+    profile: Pick<ConnectionProfile, "id" | "name">;
+    window: BrowserWindow;
+    hasUnsavedEdits: boolean;
+  },
+  deps: {
+    showMessageBoxSync: (
+      win: BrowserWindow,
+      options: Electron.MessageBoxSyncOptions,
+    ) => number;
+    focusWindow: (profileId: string) => boolean;
+  },
+): { ok: boolean; error?: string } {
+  if (!entry.hasUnsavedEdits) {
+    return { ok: true };
+  }
+  const choice = deps.showMessageBoxSync(entry.window, {
+    type: "warning",
+    title: "确认休眠主机窗口",
+    message: `主机「${entry.profile.name}」存在未保存的文件编辑或消息草稿`,
+    detail:
+      "休眠会释放渲染进程内存，未保存的文件编辑和未发送的消息草稿将会丢失。建议先返回保存后再休眠。",
+    buttons: ["取消并返回保存", "仍要休眠"],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+  });
+  if (choice !== 1) {
+    deps.focusWindow(entry.profile.id);
+    return {
+      ok: false,
+      error: "该主机存在未保存的文件编辑或消息草稿，已取消休眠",
+    };
+  }
+  return { ok: true };
 }
 
 export function parseSetCookie(
@@ -237,7 +331,7 @@ function resolveWindowThemeColors(): {
   backgroundColor: string;
   symbolColor: string;
 } {
-  const isDark = nativeTheme.shouldUseDarkColors;
+  const isDark = getElectron().nativeTheme.shouldUseDarkColors;
   return {
     backgroundColor: isDark ? "#131519" : "#fbfaf5",
     symbolColor: isDark ? "#f2f0ea" : "#262626",
@@ -304,19 +398,19 @@ function encodeProfileMeta(profile: ConnectionProfile): string {
 }
 
 function iconPath(): string {
-  return path.join(app.getAppPath(), "assets", "icon.png");
+  return path.join(getElectron().app.getAppPath(), "assets", "icon.png");
 }
 
 function hubHtmlPath(): string {
-  return path.join(app.getAppPath(), "dist", "hub", "index.html");
+  return path.join(getElectron().app.getAppPath(), "dist", "hub", "index.html");
 }
 
 function hubPreloadPath(): string {
-  return path.join(app.getAppPath(), "dist", "preload", "hub.js");
+  return path.join(getElectron().app.getAppPath(), "dist", "preload", "hub.js");
 }
 
 function workbenchPreloadPath(): string {
-  return path.join(app.getAppPath(), "dist", "preload", "index.js");
+  return path.join(getElectron().app.getAppPath(), "dist", "preload", "index.js");
 }
 
 function hubHtmlUrl(): string {
@@ -354,7 +448,7 @@ export class DesktopWindowManager {
     private readonly settingsStore: SettingsStore,
     private readonly callbacks?: { onStateChanged?: () => void },
   ) {
-    nativeTheme.on("updated", this.onThemeUpdated);
+    getElectron().nativeTheme.on("updated", this.onThemeUpdated);
     this.idleCheckTimer = setInterval(() => {
       this.checkIdleHibernation();
     }, IDLE_HIBERNATE_CHECK_INTERVAL_MS);
@@ -372,7 +466,7 @@ export class DesktopWindowManager {
   }
 
   getMainWindow(): BrowserWindow | null {
-    const focused = BrowserWindow.getFocusedWindow();
+    const focused = getElectron().BrowserWindow.getFocusedWindow();
     if (focused && !focused.isDestroyed()) {
       if (this.hubWindow === focused) return focused;
       for (const entry of this.profileWindows.values()) {
@@ -390,7 +484,7 @@ export class DesktopWindowManager {
   }
 
   getFocusedProfileEntry(): ProfileWindowEntry | undefined {
-    const focused = BrowserWindow.getFocusedWindow();
+    const focused = getElectron().BrowserWindow.getFocusedWindow();
     if (focused && !focused.isDestroyed()) {
       if (this.hubWindow === focused) {
         return undefined;
@@ -405,7 +499,7 @@ export class DesktopWindowManager {
   }
 
   isFocusedProfileWindow(): boolean {
-    const focused = BrowserWindow.getFocusedWindow();
+    const focused = getElectron().BrowserWindow.getFocusedWindow();
     if (!focused || focused.isDestroyed()) {
       return Boolean(this.getMostRecentProfileEntry());
     }
@@ -452,7 +546,7 @@ export class DesktopWindowManager {
       return result;
     }
 
-    const metrics = app.getAppMetrics();
+    const metrics = getElectron().app.getAppMetrics();
     const memoryByPid = new Map<number, number>();
     for (const metric of metrics) {
       memoryByPid.set(
@@ -546,7 +640,8 @@ export class DesktopWindowManager {
 
   private async createHubWindow(): Promise<void> {
     const saved = this.settingsStore.getWindowBounds("hub");
-    const win = new BrowserWindow({
+    const { BrowserWindow: ElectronBrowserWindow } = getElectron();
+    const win = new ElectronBrowserWindow({
       width: saved?.width ?? DEFAULT_WIDTH,
       height: saved?.height ?? DEFAULT_HEIGHT,
       x: saved?.x,
@@ -686,7 +781,7 @@ export class DesktopWindowManager {
                 Boolean(hibernated.gateway?.isRunning());
           if (canReuseTunnel) {
             let wakeUrl = hibernated.targetUrl;
-            const ses = session.fromPartition(hibernated.partition);
+            const ses = getElectron().session.fromPartition(hibernated.partition);
             if (profile.kind === "direct") {
               const token = this.store.getDecryptedToken(profile.id);
               if (token) {
@@ -752,7 +847,7 @@ export class DesktopWindowManager {
     opts?: HubConnectOptions,
   ): Promise<HubConnectResult> {
     const partition = `persist:profile-${profile.id}`;
-    const ses = session.fromPartition(partition);
+    const ses = getElectron().session.fromPartition(partition);
 
     let gateway: ManagedGateway | null = null;
     let targetUrl: string;
@@ -763,8 +858,8 @@ export class DesktopWindowManager {
         gateway = new ManagedGateway();
         const binaryPath = resolveBinary({
           profileBinaryPath: profile.binaryPath,
-          isPackaged: app.isPackaged,
-          desktopRoot: app.getAppPath(),
+          isPackaged: getElectron().app.isPackaged,
+          desktopRoot: getElectron().app.getAppPath(),
         });
         const ready = await gateway.start(profile, binaryPath, {
           onUnexpectedExit: ({ code, signal, stderr }) => {
@@ -842,7 +937,8 @@ export class DesktopWindowManager {
     }
     const savedBounds = this.settingsStore.getWindowBounds(profile.id);
 
-    const win = new BrowserWindow({
+    const { BrowserWindow: ElectronBrowserWindow } = getElectron();
+    const win = new ElectronBrowserWindow({
       width: savedBounds?.width ?? DEFAULT_WIDTH,
       height: savedBounds?.height ?? DEFAULT_HEIGHT,
       x: savedBounds?.x,
@@ -872,7 +968,8 @@ export class DesktopWindowManager {
       gateway,
       browser: null,
       previewWindows: new Set<BrowserWindow>(),
-      busyState: { busyCount: 0, decisionCount: 0 },
+      busyState: { busyCount: 0, decisionCount: 0, hasUnsavedEdits: false },
+      hasUnsavedEdits: false,
       gatewayStatus,
       pendingActions: [],
       restarting: false,
@@ -883,45 +980,7 @@ export class DesktopWindowManager {
       forceDestroy: false,
     };
 
-    entry.browser = new EmbeddedBrowserController(
-      win,
-      profile.id,
-      (browserState: DesktopBrowserState) => {
-        this.sendActionToEntry(entry, {
-          type: "browser-state",
-          state: browserState,
-        });
-      },
-      {
-        getPortProxyAuth: async () => {
-          if (entry.profile.kind === "direct") {
-            const token = this.store.getDecryptedToken(entry.profile.id);
-            if (token) {
-              return {
-                origin: entry.origin,
-                authorization: `Bearer ${token}`,
-              };
-            }
-            const cookies = await session
-              .fromPartition(entry.partition)
-              .cookies.get({ url: entry.origin });
-            const praxisCookies = cookies
-              .filter((c) => c.name.startsWith("praxis_web_"))
-              .map((c) => `${c.name}=${c.value}`);
-            return {
-              origin: entry.origin,
-              cookie:
-                praxisCookies.length > 0 ? praxisCookies.join("; ") : undefined,
-            };
-          }
-          const webToken = entry.gateway?.getWebToken();
-          return {
-            origin: entry.origin,
-            authorization: webToken ? `Bearer ${webToken}` : undefined,
-          };
-        },
-      },
-    );
+    entry.browser = this.createEmbeddedBrowser(entry);
 
     this.profileWindows.set(profile.id, entry);
     this.wireProfileWindowLifecycle(entry);
@@ -1014,6 +1073,8 @@ export class DesktopWindowManager {
     win.webContents.on("did-start-loading", () => {
       entry.loaded = false;
       entry.rendererReady = false;
+      entry.hasUnsavedEdits = false;
+      entry.busyState = { ...entry.busyState, hasUnsavedEdits: false };
     });
 
     win.webContents.on("did-navigate", () => {
@@ -1051,6 +1112,7 @@ export class DesktopWindowManager {
         this.profileWindows.size === 1
       ) {
         event.preventDefault();
+        entry.browser?.hide();
         win.hide();
       }
     });
@@ -1135,6 +1197,15 @@ export class DesktopWindowManager {
       };
     }
 
+    const confirmRes = confirmUnsavedHibernate(entry, {
+      showMessageBoxSync: (win, options) =>
+        getElectron().dialog.showMessageBoxSync(win, options),
+      focusWindow: (id) => this.focusProfileWindow(id),
+    });
+    if (!confirmRes.ok) {
+      return confirmRes;
+    }
+
     this.saveWindowBoundsNow(entry.window, profileId);
 
     let currentUrl = "";
@@ -1208,20 +1279,7 @@ export class DesktopWindowManager {
     const allowHibernateAll = settings.minimizeToTrayOnClose;
 
     const candidates = Array.from(this.profileWindows.values())
-      .filter((entry) => {
-        if (entry.window.isDestroyed()) return false;
-        if (entry.window.isFocused()) return false;
-        for (const pw of entry.previewWindows) {
-          if (!pw.isDestroyed() && pw.isFocused()) return false;
-        }
-        if (
-          entry.busyState.busyCount > 0 ||
-          entry.busyState.decisionCount > 0
-        ) {
-          return false;
-        }
-        return now - entry.lastFocusedAt >= thresholdMs;
-      })
+      .filter((entry) => isIdleHibernationCandidate(entry, now, thresholdMs))
       .sort((a, b) => a.lastFocusedAt - b.lastFocusedAt);
 
     for (const entry of candidates) {
@@ -1385,7 +1443,7 @@ export class DesktopWindowManager {
         template.push({
           label: "在浏览器中搜索",
           click: () => {
-            void shell.openExternal(
+            void getElectron().shell.openExternal(
               `https://www.google.com/search?q=${encodeURIComponent(selected)}`,
             );
           },
@@ -1406,13 +1464,13 @@ export class DesktopWindowManager {
               {
                 label: "复制链接地址",
                 click: () => {
-                  clipboard.writeText(params.linkURL);
+                  getElectron().clipboard.writeText(params.linkURL);
                 },
               },
               {
                 label: "在系统浏览器中打开",
                 click: () => {
-                  void shell.openExternal(params.linkURL);
+                  void getElectron().shell.openExternal(params.linkURL);
                 },
               },
             );
@@ -1422,7 +1480,7 @@ export class DesktopWindowManager {
         }
       }
 
-      if (!app.isPackaged) {
+      if (!getElectron().app.isPackaged) {
         if (template.length > 0) {
           template.push({ type: "separator" });
         }
@@ -1437,7 +1495,7 @@ export class DesktopWindowManager {
       }
 
       if (template.length > 0) {
-        Menu.buildFromTemplate(template).popup({ window: win });
+        getElectron().Menu.buildFromTemplate(template).popup({ window: win });
       }
     });
   }
@@ -1525,6 +1583,7 @@ export class DesktopWindowManager {
     this.callbacks?.onStateChanged?.();
 
     try {
+      this.closeEntryPreviews(entry);
       if (entry.gateway) {
         await entry.gateway.stop();
       }
@@ -1541,8 +1600,8 @@ export class DesktopWindowManager {
 
       const binaryPath = resolveBinary({
         profileBinaryPath: profile.binaryPath,
-        isPackaged: app.isPackaged,
-        desktopRoot: app.getAppPath(),
+        isPackaged: getElectron().app.isPackaged,
+        desktopRoot: getElectron().app.getAppPath(),
       });
 
       const ready = await nextGateway.start(profile, binaryPath, {
@@ -1563,7 +1622,12 @@ export class DesktopWindowManager {
       }
 
       entry.profile = profile;
-      entry.origin = new URL(ready.url).origin;
+      const nextOrigin = new URL(ready.url).origin;
+      if (nextOrigin !== prevOrigin) {
+        entry.browser?.dispose();
+        entry.browser = this.createEmbeddedBrowser(entry);
+      }
+      entry.origin = nextOrigin;
       const runningStatus = nextGateway.getStatus(profileId);
       entry.gatewayStatus = runningStatus;
 
@@ -1628,16 +1692,20 @@ export class DesktopWindowManager {
     const hibernatedTargets = Array.from(this.hibernatedProfiles.entries());
     await Promise.allSettled([
       ...targets.map(async ([profileId, entry]) => {
-        if (
-          entry.window.isDestroyed() ||
-          !entry.gateway ||
-          entry.restarting
-        ) {
+        if (entry.window.isDestroyed() || entry.restarting) {
           return;
         }
-        const healthy = await entry.gateway.checkHealth();
-        if (!healthy) {
-          await this.restartGateway(profileId);
+        if (entry.gateway) {
+          const healthy = await entry.gateway.checkHealth();
+          if (!healthy) {
+            await this.restartGateway(profileId);
+            return;
+          }
+        }
+        if (!entry.window.isDestroyed() && entry.loaded) {
+          void entry.window.webContents
+            .executeJavaScript('window.dispatchEvent(new Event("online"))')
+            .catch(() => {});
         }
       }),
       ...hibernatedTargets.map(async ([profileId, entry]) => {
@@ -1661,19 +1729,10 @@ export class DesktopWindowManager {
   updateBusyState(profileId: string, state: DesktopBusyState): void {
     const entry = this.profileWindows.get(profileId);
     if (!entry) return;
-    const nextBusyCount = Math.max(0, Math.floor(state.busyCount || 0));
-    const nextDecisionCount = Math.max(0, Math.floor(state.decisionCount || 0));
-    const prev = entry.busyState;
-    const unchanged =
-      prev.busyCount === nextBusyCount &&
-      prev.decisionCount === nextDecisionCount &&
-      areActiveSessionsEqual(prev.activeSessions, state.activeSessions);
-    entry.busyState = {
-      busyCount: nextBusyCount,
-      decisionCount: nextDecisionCount,
-      activeSessions: state.activeSessions,
-    };
-    if (unchanged) return;
+    const resolved = resolveNextBusyState(entry, state);
+    entry.busyState = resolved.busyState;
+    entry.hasUnsavedEdits = resolved.hasUnsavedEdits;
+    if (!resolved.changed) return;
     this.syncBadgeAndNotify();
   }
 
@@ -1893,7 +1952,7 @@ export class DesktopWindowManager {
   }
 
   async closeFocusedWindow(opts?: { destroy?: boolean }): Promise<void> {
-    const focused = BrowserWindow.getFocusedWindow();
+    const focused = getElectron().BrowserWindow.getFocusedWindow();
     const target =
       focused && !focused.isDestroyed() ? focused : this.getMainWindow();
     if (!target || target.isDestroyed()) return;
@@ -1917,7 +1976,7 @@ export class DesktopWindowManager {
       clearInterval(this.idleCheckTimer);
       this.idleCheckTimer = null;
     }
-    nativeTheme.removeListener("updated", this.onThemeUpdated);
+    getElectron().nativeTheme.removeListener("updated", this.onThemeUpdated);
     const entries = Array.from(this.profileWindows.values());
     this.profileWindows.clear();
     const hibernatedEntries = Array.from(this.hibernatedProfiles.values());
@@ -1976,11 +2035,55 @@ export class DesktopWindowManager {
       }
     }
     try {
-      app.setBadgeCount(totalDecisions);
+      getElectron().app.setBadgeCount(totalDecisions);
     } catch {
       // Ignore badge failures on unsupported desktops.
     }
     this.callbacks?.onStateChanged?.();
+  }
+
+  private createEmbeddedBrowser(
+    entry: ProfileWindowEntry,
+  ): EmbeddedBrowserController {
+    return new EmbeddedBrowserController(
+      entry.window,
+      entry.profile.id,
+      (browserState: DesktopBrowserState) => {
+        this.sendActionToEntry(entry, {
+          type: "browser-state",
+          state: browserState,
+        });
+      },
+      {
+        getPortProxyAuth: async () => {
+          if (entry.profile.kind === "direct") {
+            const token = this.store.getDecryptedToken(entry.profile.id);
+            if (token) {
+              return {
+                origin: entry.origin,
+                authorization: `Bearer ${token}`,
+              };
+            }
+            const cookies = await getElectron()
+              .session.fromPartition(entry.partition)
+              .cookies.get({ url: entry.origin });
+            const praxisCookies = cookies
+              .filter((c) => c.name.startsWith("praxis_web_"))
+              .map((c) => `${c.name}=${c.value}`);
+            return {
+              origin: entry.origin,
+              cookie:
+                praxisCookies.length > 0 ? praxisCookies.join("; ") : undefined,
+            };
+          }
+          const webToken = entry.gateway?.getWebToken();
+          return {
+            origin: entry.origin,
+            authorization: webToken ? `Bearer ${webToken}` : undefined,
+          };
+        },
+      },
+    );
   }
 
   private closeEntryPreviews(entry: ProfileWindowEntry): void {
@@ -1999,7 +2102,7 @@ export class DesktopWindowManager {
       try {
         const parsed = new URL(details.url);
         if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-          void shell.openExternal(details.url);
+          void getElectron().shell.openExternal(details.url);
         }
       } catch {
         // Ignore invalid URL
@@ -2086,7 +2189,7 @@ export class DesktopWindowManager {
       }
 
       if (targetUrl.origin !== profileOrigin) {
-        void shell.openExternal(details.url);
+        void getElectron().shell.openExternal(details.url);
       }
       return { action: "deny" };
     });
@@ -2123,7 +2226,7 @@ export class DesktopWindowManager {
               (parsed.protocol === "http:" || parsed.protocol === "https:") &&
               parsed.origin !== entry.origin
             ) {
-              void shell.openExternal(openDetails.url);
+              void getElectron().shell.openExternal(openDetails.url);
             }
           } catch {
             // Ignore invalid URL.
@@ -2157,7 +2260,7 @@ export class DesktopWindowManager {
             parsed.origin !== entry.origin &&
             (parsed.protocol === "http:" || parsed.protocol === "https:")
           ) {
-            void shell.openExternal(rawUrl);
+            void getElectron().shell.openExternal(rawUrl);
           }
         } catch {
           event.preventDefault();

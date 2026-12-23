@@ -12545,3 +12545,873 @@ fn ctrl_x_s_opens_schedule_list_when_empty_and_preset_menu_with_draft() {
         .join("\n");
     assert!(help_text.contains("Ctrl+X s"), "{help_text}");
 }
+
+#[test]
+fn preview_fork_handles_out_of_bounds_and_invalid_ids_safely() {
+    let mut app = app();
+    app.load(history("question", "answer"));
+    app.show_picker(
+        PickerKind::Rewind,
+        "重新提问",
+        vec![PickerRow {
+            id: "999".into(),
+            search: "oob".into(),
+            group: None,
+            line: Line::raw("oob"),
+        }],
+        0,
+    );
+    assert!(app.key(key(KeyCode::Enter)).is_empty());
+    assert!(matches!(
+        app.popups.last(),
+        Some(popup::Popup::Picker(p)) if matches!(p.kind, PickerKind::Fork(..))
+    ));
+    app.popups.pop();
+
+    app.show_picker(
+        PickerKind::Rewind,
+        "重新提问",
+        vec![PickerRow {
+            id: "not-a-number".into(),
+            search: "bad".into(),
+            group: None,
+            line: Line::raw("bad"),
+        }],
+        0,
+    );
+    assert!(app.key(key(KeyCode::Enter)).is_empty());
+    assert_eq!(app.hint.as_deref(), Some("没有可定位的原问题"));
+}
+
+#[test]
+fn close_tab_during_queue_edit_preserves_original_draft_and_clears_file_peek() {
+    let mut app = app();
+    app.set_workspace_files(vec!["src/main.rs".into()]);
+    app.apply(event(
+        10,
+        "inbox",
+        "inbox_queued",
+        json!({"text": "queued-msg"}),
+    ));
+    app.editor.set("unsent-original-draft");
+    assert!(
+        app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT))
+            .is_empty()
+    );
+    assert_eq!(app.editor.text(), "queued-msg");
+    assert!(app.open_file_peek("src/main.rs").len() == 1);
+    assert!(app.file_peek.is_some());
+
+    app.open_tab("s2".into(), (None, None), Vec::new());
+    app.switch(0);
+    assert!(app.file_peek.is_none());
+    app.close();
+    app.open_tab("s1".into(), (None, None), Vec::new());
+    assert_eq!(app.editor.text(), "unsent-original-draft");
+}
+
+#[test]
+fn file_peek_clears_on_switch_terminal_and_switch_file() {
+    let mut app = app();
+    app.set_workspace_files(vec!["a.rs".into(), "b.rs".into()]);
+    let _ = app.open_file("a.rs");
+    let fid = app.active_file.unwrap();
+    app.active_file = None;
+
+    let _ = app.open_terminal(None);
+    let tid = app.active_terminal.unwrap();
+    app.active_terminal = None;
+
+    let _ = app.open_file_peek("b.rs");
+    assert!(app.file_peek.is_some());
+    app.switch_file(fid);
+    assert!(app.file_peek.is_none());
+
+    app.active_file = None;
+    let _ = app.open_file_peek("b.rs");
+    assert!(app.file_peek.is_some());
+    app.switch_terminal(tid);
+    assert!(app.file_peek.is_none());
+}
+
+#[test]
+fn plan_with_prompt_checks_login_and_queues_when_paused() {
+    let mut app = app();
+    app.model = None;
+    app.editor.set("/plan 设计方案");
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(matches!(effects.as_slice(), [(_, Effect::Providers)]));
+    assert_eq!(app.hint.as_deref(), Some("尚未选择模型 · 请先登录"));
+
+    app.model = Some("local/model".into());
+    app.queue_paused = true;
+    app.editor.set("/plan 设计方案");
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(matches!(
+        effects.as_slice(),
+        [
+            (
+                _,
+                Effect::Control {
+                    op: crate::ControlOp::SetMode(crate::mode::Mode::Plan),
+                    ..
+                }
+            ),
+            (
+                _,
+                Effect::Send(
+                    super::state::InboxAction::Queue { text, .. },
+                    _
+                )
+            )
+        ] if text == "设计方案"
+    ));
+}
+
+#[test]
+fn palette_ctrl_t_and_o_leave_terminal_focus() {
+    let mut app = app();
+    let _ = app.open_terminal(None);
+    assert!(app.active_terminal.is_some());
+    let prev_detail = app.detail;
+
+    app.key(ctrl('x'));
+    app.key(key(KeyCode::Char('k')));
+    app.paste("Ctrl+O");
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(effects.is_empty());
+    assert!(app.active_terminal.is_none());
+    assert_ne!(app.detail, prev_detail);
+
+    let tid = app.terminals[0].id;
+    app.switch_terminal(tid);
+    assert!(app.active_terminal.is_some());
+    app.key(ctrl('x'));
+    app.key(key(KeyCode::Char('k')));
+    app.paste("Ctrl+T");
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(effects.is_empty());
+    assert!(app.active_terminal.is_none());
+    assert!(matches!(
+        app.popups.last(),
+        Some(popup::Popup::Pager(p)) if matches!(p.source, popup::PagerSource::Transcript)
+    ));
+}
+
+#[test]
+fn cross_workspace_search_project_and_files_stay_isolated() {
+    let mut app = app();
+    let _ = app.open_tab_in(
+        "s2".into(),
+        (None, None),
+        Vec::new(),
+        Some(std::path::PathBuf::from("/tmp/other-ws")),
+    );
+    app.set_workspace_files_for(std::path::Path::new("/tmp/work"), vec!["root.rs".into()]);
+    assert!(app.tabs()[1].workspace_files.is_empty());
+    assert_eq!(app.tabs()[0].workspace_files.as_ref(), &["root.rs"]);
+
+    app.set_workspace_files_for(
+        std::path::Path::new("/tmp/other-ws"),
+        vec!["other.rs".into()],
+    );
+    assert_eq!(app.tabs()[1].workspace_files.as_ref(), &["other.rs"]);
+    assert_eq!(app.tabs()[0].workspace_files.as_ref(), &["root.rs"]);
+
+    app.editor.set("/search");
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(effects.is_empty());
+    let Some(popup::Popup::Picker(p)) = app.popups.last() else {
+        panic!("expected search picker");
+    };
+    let PickerKind::Search(ref s) = p.kind else {
+        panic!("expected Search kind");
+    };
+    assert_eq!(s.current_project.as_deref(), Some("/tmp/other-ws"));
+}
+
+#[test]
+fn accepted_turn_is_cleared_by_turn_started_and_terminal_events() {
+    let mut app = app();
+    let id = app.tabs()[app.active()].id;
+    let tab = app.find(id).unwrap();
+    tab.accepted_turn = Some("t9".into());
+    tab.apply(event(1, "t9", "turn_started", json!({"kind": "message"})));
+    assert!(tab.accepted_turn.is_none());
+
+    tab.accepted_turn = Some("t10".into());
+    tab.apply(event(2, "t10", "turn_finished", json!({"text": "done"})));
+    assert!(tab.accepted_turn.is_none());
+}
+
+#[test]
+fn board_message_and_steer_expand_long_pastes() {
+    use crate::history::BoardSession;
+    let mut app = app();
+    app.key(ctrl('g'));
+    app.board_data(
+        vec![BoardSession {
+            id: "p1".into(),
+            title: "running task".into(),
+            ..Default::default()
+        }],
+        vec![("p1".into(), Some("t9".into()))],
+    );
+    let pasted = "log line\n".repeat(12);
+
+    app.key(key(KeyCode::Char('m')));
+    let Some((_, _, editor)) = &mut app.board.as_mut().unwrap().input else {
+        panic!("expected board message input");
+    };
+    editor.paste(&pasted);
+    assert!(editor.text().starts_with("[粘贴 #1"));
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [(
+                _,
+                Effect::Send(
+                    super::state::InboxAction::Queue { session, text, .. },
+                    Reply::Told
+                )
+            )] if session == "p1" && text == &pasted
+        ),
+        "expected Queue with expanded paste"
+    );
+
+    app.key(key(KeyCode::Char('s')));
+    let Some((_, _, editor)) = &mut app.board.as_mut().unwrap().input else {
+        panic!("expected board steer input");
+    };
+    editor.paste(&pasted);
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [(
+                _,
+                Effect::Send(
+                    super::state::InboxAction::Steer { session, text, turn, .. },
+                    Reply::Told
+                )
+            )] if session == "p1" && turn == "t9" && text == &pasted
+        ),
+        "expected Steer with expanded paste"
+    );
+}
+
+#[test]
+fn btw_fork_after_closing_overlay_expands_pasted_draft() {
+    let mut app = app();
+    let pasted = "trace line\n".repeat(12);
+
+    app.editor.set("/btw");
+    assert!(app.key(key(KeyCode::Enter)).is_empty());
+    app.paste(&pasted);
+    let Some(popup::Popup::Btw(view)) = app.popups.last() else {
+        panic!("expected Popup::Btw");
+    };
+    assert!(view.editor.text().starts_with("[粘贴 #1"));
+
+    app.key(key(KeyCode::Esc));
+    assert!(app.popups.is_empty());
+    assert!(app.btw.draft.is_some());
+
+    app.editor.set("/btw fork");
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [(
+                _,
+                Effect::Fork {
+                    draft: Some(draft),
+                    from_btw: true,
+                    ..
+                }
+            )] if draft == &pasted
+        ),
+        "expected Effect::Fork with expanded btw draft"
+    );
+}
+
+#[test]
+fn external_editor_preserves_image_markers_after_deleting_earlier_image() {
+    let mut app = app();
+    let image = |name: &str| crate::rpc::types::ImageInput {
+        mime: "image/png".into(),
+        data: name.into(),
+        name: None,
+    };
+    app.editor.attach(image("a"));
+    app.editor.attach(image("b"));
+    app.editor.set("[image #2]\n");
+    let pasted = "paste line\n".repeat(12);
+    app.editor.paste(&pasted);
+
+    app.key(ctrl('x'));
+    let effects = app.key(key(KeyCode::Char('e')));
+    let [(_, Effect::Edit(edit_text))] = effects.as_slice() else {
+        panic!("expected Effect::Edit");
+    };
+    let expected_edit = format!("[image #2]\n{pasted}");
+    assert_eq!(edit_text, &expected_edit);
+
+    app.editor.replace(&format!("{edit_text} edited"));
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [(
+                _,
+                Effect::Turn {
+                    op: crate::TurnOp::Message(sent),
+                    images,
+                    ..
+                }
+            )] if sent == &format!("[image #1]\n{pasted} edited")
+                && images == &[super::editor::EditorImage::Inline(image("b"))]
+        ),
+        "expected sent message to renumber image #2 -> #1 and attach only image b"
+    );
+}
+
+#[test]
+fn workspace_command_emits_create_workspace_and_new_tab_in_switches_workspace() {
+    let mut app = app();
+    app.editor.set("/workspace /tmp/new-ws --git");
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [(_, Effect::CreateWorkspace { path, git_init: true })] if path == "/tmp/new-ws"
+        ),
+        "expected Effect::CreateWorkspace, got {} effects",
+        effects.len()
+    );
+
+    let ws_path = std::path::PathBuf::from("/tmp/new-ws");
+    app.new_tab_in(None, Some(ws_path.clone()));
+    assert_eq!(app.tabs().len(), 2);
+    assert_eq!(app.active_workspace(), ws_path.as_path());
+}
+
+#[test]
+fn star_and_fav_collect_answer_or_error_when_missing() {
+    let mut app = app();
+    app.editor.set("/star");
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(effects.is_empty());
+    assert_eq!(app.hint.as_deref(), Some("当前没有可收藏的助手回答"));
+
+    app.load(vec![
+        event(
+            1,
+            "t1",
+            "user_message",
+            json!({"role": "user", "content": "first q"}),
+        ),
+        event(
+            2,
+            "t1",
+            "model_output",
+            json!([{"type": "message", "role": "assistant",
+                    "content": [{"type": "output_text", "text": "first a"}]}]),
+        ),
+        event(3, "t1", "turn_finished", json!({"text": "first a"})),
+        event(
+            4,
+            "t2",
+            "user_message",
+            json!({"role": "user", "content": "second q"}),
+        ),
+        event(
+            5,
+            "t2",
+            "model_output",
+            json!([{"type": "message", "role": "assistant",
+                    "content": [{"type": "output_text", "text": "second a"}]}]),
+        ),
+        event(6, "t2", "turn_finished", json!({"text": "second a"})),
+    ]);
+
+    app.editor.set("/star");
+    let effects = app.key(key(KeyCode::Enter));
+    let [
+        (
+            _,
+            Effect::FavoriteAnswer {
+                workspace,
+                session_id,
+                seq,
+                question,
+                answer,
+            },
+        ),
+    ] = effects.as_slice()
+    else {
+        panic!(
+            "expected Effect::FavoriteAnswer, got {} effects",
+            effects.len()
+        );
+    };
+    assert_eq!(workspace, "/tmp/work");
+    assert_eq!(session_id.as_deref(), Some("s1"));
+    assert_eq!(*seq, Some(6));
+    assert_eq!(question.as_deref(), Some("second q"));
+    assert_eq!(answer, "second a");
+
+    app.editor.set("/fav #3");
+    let effects = app.key(key(KeyCode::Enter));
+    let [
+        (
+            _,
+            Effect::FavoriteAnswer {
+                seq,
+                question,
+                answer,
+                ..
+            },
+        ),
+    ] = effects.as_slice()
+    else {
+        panic!("expected Effect::FavoriteAnswer for /fav #3");
+    };
+    assert_eq!(*seq, Some(3));
+    assert_eq!(question.as_deref(), Some("first q"));
+    assert_eq!(answer, "first a");
+
+    app.editor.set("/star 999");
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(effects.is_empty());
+    assert!(
+        app.hint
+            .as_deref()
+            .is_some_and(|h| h.contains("未找到 seq 999"))
+    );
+}
+
+#[test]
+fn search_forum_renders_favorites_and_reply_excerpt_and_opens_post_pager() {
+    let mut app = app();
+    app.editor.set("/search forum 缓存");
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [(_, Effect::SearchForum { query, offset: 0 })] if query == "缓存"
+        ),
+        "expected Effect::SearchForum, got {} effects",
+        effects.len()
+    );
+    assert!(matches!(
+        app.popups.last(),
+        Some(popup::Popup::Picker(p)) if matches!(p.kind, PickerKind::ForumSearch(_))
+    ));
+
+    let list_res: crate::rpc::types::ForumListResult = serde_json::from_value(json!({
+        "posts": [
+            {
+                "id": "p1",
+                "title": "工作区收藏",
+                "excerpt": "主帖摘要",
+                "author_kind": "user",
+                "author_session_id": null,
+                "author_name": "dengqi",
+                "workspace": "/tmp/work",
+                "category": "favorites",
+                "tags": ["star"],
+                "pinned": false,
+                "status": "open",
+                "created_at": 1,
+                "updated_at": 2,
+                "reply_count": 1,
+                "last_reply_at": 2,
+                "last_reply_by": "dengqi",
+                "matched_reply_id": "r1",
+                "matched_reply_excerpt": "命中的回复缓存片段"
+            },
+            {
+                "id": "p2",
+                "title": "架构讨论",
+                "excerpt": "普通主帖摘要",
+                "author_kind": "user",
+                "author_session_id": null,
+                "author_name": "dengqi",
+                "workspace": null,
+                "category": "discussion",
+                "tags": [],
+                "pinned": false,
+                "status": "open",
+                "created_at": 1,
+                "updated_at": 1,
+                "reply_count": 0,
+                "last_reply_at": null,
+                "last_reply_by": null,
+                "matched_reply_id": null,
+                "matched_reply_excerpt": null
+            }
+        ],
+        "total": 2,
+        "categories": ["favorites", "discussion"]
+    }))
+    .unwrap();
+    app.forum_search_page("缓存".into(), 0, Ok(list_res));
+
+    let Some(popup::Popup::Picker(p)) = app.popups.last() else {
+        panic!("expected ForumSearch picker");
+    };
+    assert_eq!(p.rows.len(), 2);
+    let first_row_text: String = p.rows[0]
+        .line
+        .spans
+        .iter()
+        .map(|s| s.content.as_ref())
+        .collect();
+    assert!(first_row_text.contains("[收藏]"));
+    assert!(first_row_text.contains("命中的回复缓存片段"));
+    assert!(!first_row_text.contains("主帖摘要"));
+
+    let effects = app.key(key(KeyCode::Enter));
+    let [(_, Effect::ReadForumPost { req_id, post_id })] = effects.as_slice() else {
+        panic!(
+            "expected Effect::ReadForumPost, got {} effects",
+            effects.len()
+        );
+    };
+    let req_id = *req_id;
+    assert_eq!(post_id, "p1");
+    assert!(matches!(app.popups.last(), Some(popup::Popup::Picker(_))));
+
+    let detail_res: crate::rpc::types::ForumGetResult = serde_json::from_value(json!({
+        "post": {
+            "id": "p1",
+            "title": "工作区收藏",
+            "body": "主帖正文",
+            "author_kind": "user",
+            "author_session_id": null,
+            "author_name": "dengqi",
+            "workspace": "/tmp/work",
+            "category": "favorites",
+            "tags": ["star"],
+            "pinned": false,
+            "status": "open",
+            "created_at": 1,
+            "updated_at": 2,
+            "reply_count": 1
+        },
+        "replies": [
+            {
+                "id": "r1",
+                "post_id": "p1",
+                "parent_reply_id": null,
+                "body": "完整回复内容",
+                "author_kind": "user",
+                "author_session_id": null,
+                "author_name": "dengqi",
+                "created_at": 2
+            }
+        ]
+    }))
+    .unwrap();
+    app.show_forum_post(req_id, Ok(detail_res));
+    let Some(popup::Popup::Pager(pager)) = app.popups.last() else {
+        panic!("expected Pager popup for forum post");
+    };
+    let popup::PagerSource::Message(ref body) = pager.source else {
+        panic!("expected PagerSource::Message");
+    };
+    assert!(body.contains("主帖正文"));
+    assert!(body.contains("完整回复内容"));
+}
+
+#[test]
+fn new_tab_and_ctrl_x_n_inherit_active_workspace_files_and_skills() {
+    let mut app = app();
+    let ws_a = std::path::Path::new("/tmp/work");
+    let ws_b = std::path::PathBuf::from("/tmp/other-ws");
+    app.set_workspace_files_for(ws_a, vec!["a.rs".into()]);
+    app.set_skills_for(ws_a, vec![("skill-a".into(), "A".into())]);
+
+    app.new_tab_in(None, Some(ws_b.clone()));
+    app.set_workspace_files_for(&ws_b, vec!["b.rs".into()]);
+    app.set_skills_for(&ws_b, vec![("skill-b".into(), "B".into())]);
+
+    app.editor.set("/new");
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(effects.is_empty());
+    assert_eq!(app.tabs().len(), 3);
+    assert_eq!(app.active_workspace(), ws_b.as_path());
+    assert_eq!(app.tabs()[app.active()].workspace_files.as_ref(), &["b.rs"]);
+    assert_eq!(
+        app.tabs()[app.active()].skills,
+        vec![("skill-b".into(), "B".into())]
+    );
+
+    app.key(ctrl('x'));
+    let effects = app.key(key(KeyCode::Char('n')));
+    assert!(effects.is_empty());
+    assert_eq!(app.tabs().len(), 4);
+    assert_eq!(app.active_workspace(), ws_b.as_path());
+    assert_eq!(app.tabs()[app.active()].workspace_files.as_ref(), &["b.rs"]);
+    assert_eq!(
+        app.tabs()[app.active()].skills,
+        vec![("skill-b".into(), "B".into())]
+    );
+}
+
+#[test]
+fn cross_workspace_git_skills_and_mcp_stay_isolated_across_tabs() {
+    let mut app = app();
+    app.cfg.fullscreen = true;
+    let ws_a = std::path::Path::new("/tmp/work");
+    let ws_b = std::path::PathBuf::from("/tmp/other-ws");
+    app.set_workspace_git(
+        ws_a,
+        crate::rpc::types::WorkspaceGitResult {
+            branch: Some("main".into()),
+            commit: Some("aaaa111".into()),
+            subject: Some("root commit".into()),
+            added: 1,
+            removed: 2,
+        },
+    );
+    app.set_skills_for(ws_a, vec![("only-a".into(), "A".into())]);
+    app.set_mcp_count_for(ws_a, 1, 2);
+
+    app.new_tab_in(None, Some(ws_b.clone()));
+    assert_eq!(app.active_git(), Default::default());
+    assert!(app.active_mcp_count().is_none());
+    assert!(app.active_skills().is_empty());
+
+    app.set_workspace_git(
+        &ws_b,
+        crate::rpc::types::WorkspaceGitResult {
+            branch: Some("develop".into()),
+            commit: Some("bbbb222".into()),
+            subject: Some("other commit".into()),
+            added: 5,
+            removed: 3,
+        },
+    );
+    app.set_skills_for(
+        &ws_b,
+        vec![
+            ("only-b".into(), "B".into()),
+            ("second-b".into(), "B2".into()),
+        ],
+    );
+    app.set_mcp_count_for(&ws_b, 3, 4);
+
+    app.editor.set("$only");
+    let (items, _) = app.menu_items();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].0, "$only-b");
+
+    let text_b: String = drawn(&mut app, 180, 50)
+        .into_iter()
+        .map(|r| r.concat())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text_b.contains("develop"), "{text_b}");
+    assert!(!text_b.contains("main"), "{text_b}");
+    assert!(text_b.contains("MCP 3/4 · Skills 2"), "{text_b}");
+
+    app.switch(0);
+    let text_a: String = drawn(&mut app, 180, 50)
+        .into_iter()
+        .map(|r| r.concat())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text_a.contains("main"), "{text_a}");
+    assert!(!text_a.contains("develop"), "{text_a}");
+    assert!(text_a.contains("MCP 1/2 · Skills 1"), "{text_a}");
+}
+
+#[test]
+fn forum_search_paginates_via_load_more_row_and_appends_next_page() {
+    let mut app = app();
+    app.editor.set("/search forum 缓存");
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(matches!(
+        effects.as_slice(),
+        [(_, Effect::SearchForum { query, offset: 0 })] if query == "缓存"
+    ));
+
+    let make_post = |id: &str, title: &str| {
+        json!({
+            "id": id,
+            "title": title,
+            "excerpt": "摘要",
+            "author_kind": "user",
+            "author_session_id": null,
+            "author_name": "dengqi",
+            "workspace": null,
+            "category": "discussion",
+            "tags": [],
+            "pinned": false,
+            "status": "open",
+            "created_at": 1,
+            "updated_at": 1,
+            "reply_count": 0,
+            "last_reply_at": null,
+            "last_reply_by": null,
+            "matched_reply_id": null,
+            "matched_reply_excerpt": null
+        })
+    };
+
+    let page1: crate::rpc::types::ForumListResult = serde_json::from_value(json!({
+        "posts": [make_post("p1", "帖子1"), make_post("p2", "帖子2")],
+        "total": 3,
+        "categories": ["discussion"]
+    }))
+    .unwrap();
+    app.forum_search_page("缓存".into(), 0, Ok(page1));
+
+    let Some(popup::Popup::Picker(p)) = app.popups.last() else {
+        panic!("expected ForumSearch picker");
+    };
+    assert_eq!(p.rows.len(), 3);
+    assert_eq!(p.rows[2].id, super::search::FORUM_LOAD_MORE_ID);
+
+    app.key(key(KeyCode::Down));
+    app.key(key(KeyCode::Down));
+    let effects = app.key(key(KeyCode::Enter));
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [(_, Effect::SearchForum { query, offset: 2 })] if query == "缓存"
+        ),
+        "expected offset 2 SearchForum, got {} effects",
+        effects.len()
+    );
+
+    let page2: crate::rpc::types::ForumListResult = serde_json::from_value(json!({
+        "posts": [make_post("p3", "帖子3")],
+        "total": 3,
+        "categories": ["discussion"]
+    }))
+    .unwrap();
+    app.forum_search_page("缓存".into(), 2, Ok(page2));
+
+    let Some(popup::Popup::Picker(p)) = app.popups.last() else {
+        panic!("expected ForumSearch picker");
+    };
+    assert_eq!(p.rows.len(), 3);
+    assert_eq!(p.rows[0].id, "p1");
+    assert_eq!(p.rows[1].id, "p2");
+    assert_eq!(p.rows[2].id, "p3");
+    assert_eq!(p.selected, 2);
+}
+
+#[test]
+fn closing_forum_search_discards_late_forum_post_response() {
+    let mut app = app();
+    app.editor.set("/search forum");
+    let _ = app.key(key(KeyCode::Enter));
+    let list_res: crate::rpc::types::ForumListResult = serde_json::from_value(json!({
+        "posts": [{
+            "id": "p1",
+            "title": "延迟帖子",
+            "excerpt": "摘要",
+            "author_kind": "user",
+            "author_session_id": null,
+            "author_name": "dengqi",
+            "workspace": null,
+            "category": "discussion",
+            "tags": [],
+            "pinned": false,
+            "status": "open",
+            "created_at": 1,
+            "updated_at": 1,
+            "reply_count": 0,
+            "last_reply_at": null,
+            "last_reply_by": null,
+            "matched_reply_id": null,
+            "matched_reply_excerpt": null
+        }],
+        "total": 1,
+        "categories": ["discussion"]
+    }))
+    .unwrap();
+    app.forum_search_page(String::new(), 0, Ok(list_res));
+
+    let effects = app.key(key(KeyCode::Enter));
+    let [(_, Effect::ReadForumPost { req_id, .. })] = effects.as_slice() else {
+        panic!("expected Effect::ReadForumPost");
+    };
+    let req_id = *req_id;
+
+    app.key(key(KeyCode::Esc));
+    assert!(app.popups.is_empty());
+
+    let detail_res: crate::rpc::types::ForumGetResult = serde_json::from_value(json!({
+        "post": {
+            "id": "p1",
+            "title": "延迟帖子",
+            "body": "正文",
+            "author_kind": "user",
+            "author_session_id": null,
+            "author_name": "dengqi",
+            "workspace": null,
+            "category": "discussion",
+            "tags": [],
+            "pinned": false,
+            "status": "open",
+            "created_at": 1,
+            "updated_at": 1,
+            "reply_count": 0
+        },
+        "replies": []
+    }))
+    .unwrap();
+    app.show_forum_post(req_id, Ok(detail_res));
+    assert!(app.popups.is_empty());
+}
+
+#[test]
+fn star_collects_streamed_assistant_chunks_without_extra_newlines() {
+    let mut app = app();
+    app.apply(event(
+        1,
+        "t1",
+        "user_message",
+        json!({"role": "user", "content": "解释一下"}),
+    ));
+    app.busy = true;
+    delta(&mut app, "# 标题\n");
+    delta(&mut app, "正文第一句");
+    app.apply(event(
+        2,
+        "t1",
+        "model_output",
+        json!([{"type": "message", "role": "assistant", "content": [{
+            "type": "output_text",
+            "text": "# 标题\n正文第一句"
+        }]}]),
+    ));
+    app.apply(event(
+        3,
+        "t1",
+        "turn_finished",
+        json!({"text": "# 标题\n正文第一句"}),
+    ));
+
+    app.editor.set("/star");
+    let effects = app.key(key(KeyCode::Enter));
+    let [
+        (
+            _,
+            Effect::FavoriteAnswer {
+                question, answer, ..
+            },
+        ),
+    ] = effects.as_slice()
+    else {
+        panic!("expected Effect::FavoriteAnswer");
+    };
+    assert_eq!(question.as_deref(), Some("解释一下"));
+    assert_eq!(answer, "# 标题\n正文第一句");
+}

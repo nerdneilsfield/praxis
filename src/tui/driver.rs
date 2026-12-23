@@ -22,19 +22,21 @@ use crate::{
             AgentProfileInfo, AgentsProfilesParams, AgentsProfilesResult, ArtifactReadResult,
             ArtifactsReadParams, AuthStatusParams, AuthStatusResult, ConfigShowParams,
             ControlApplyParams, ControlApplyResult, DaemonStatusResult, DecisionAnswerParams,
-            DecisionAnswerResult, DoctorRunParams, ForwardedPortInfo, GoalBlockInfo, HandoffFormat,
-            HandoffResult, ImageInput, InboxDismissParams, InboxDismissResult, InboxQueueParams,
-            InboxQueueResult, InboxRedirectParams, InboxRedirectResult, InboxSteerParams,
-            InboxSteerResult, JobsGetParams, JobsListParams, JobsListResult, JobsStopParams,
-            MemoryCreateParams, MemoryDeleteResult, MemoryDigestParams, MemoryDigestResult,
-            MemoryIdParams, MemoryInfo, MemoryListParams, MemoryListResult, MemorySearchParams,
-            MemorySearchResult, MemorySetSettingsParams, MemorySettingsInfo, MemoryUpdateParams,
-            ModelsListParams, PortsForwardParams, PortsIdParams, PortsListParams, PortsListResult,
-            QuotaSnapshot, ScheduleAddParams, ScheduleInfo, ScheduleListParams, ScheduleListResult,
-            ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult, SessionArchiveParams,
-            SessionArchiveResult, SessionBlobParams, SessionBlobResult, SessionBtwCancelParams,
-            SessionBtwNotification, SessionBtwParams, SessionCreateParams, SessionCreateResult,
-            SessionForkParams, SessionForkResult, SessionHandoffParams, SessionHandoffReadParams,
+            DecisionAnswerResult, DoctorRunParams, ForumFavoriteParams, ForumFavoriteResult,
+            ForumGetParams, ForumGetResult, ForumListParams, ForumListResult, ForwardedPortInfo,
+            GoalBlockInfo, HandoffFormat, HandoffResult, ImageInput, InboxDismissParams,
+            InboxDismissResult, InboxQueueParams, InboxQueueResult, InboxRedirectParams,
+            InboxRedirectResult, InboxSteerParams, InboxSteerResult, JobsGetParams, JobsListParams,
+            JobsListResult, JobsStopParams, MemoryCreateParams, MemoryDeleteResult,
+            MemoryDigestParams, MemoryDigestResult, MemoryIdParams, MemoryInfo, MemoryListParams,
+            MemoryListResult, MemorySearchParams, MemorySearchResult, MemorySetSettingsParams,
+            MemorySettingsInfo, MemoryUpdateParams, ModelsListParams, PortsForwardParams,
+            PortsIdParams, PortsListParams, PortsListResult, QuotaSnapshot, ScheduleAddParams,
+            ScheduleInfo, ScheduleListParams, ScheduleListResult, ScheduleRemoveParams,
+            ScheduleRunsParams, ScheduleRunsResult, SessionArchiveParams, SessionArchiveResult,
+            SessionBlobParams, SessionBlobResult, SessionBtwCancelParams, SessionBtwNotification,
+            SessionBtwParams, SessionCreateParams, SessionCreateResult, SessionForkParams,
+            SessionForkResult, SessionHandoffParams, SessionHandoffReadParams,
             SessionHistoryAroundParams, SessionHistoryAroundResult, SessionHistoryPageParams,
             SessionHistoryPageResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
             SessionNameParams, SessionNameResult, SessionNotification, SessionRevertResult,
@@ -44,10 +46,10 @@ use crate::{
             TerminalResizeParams, TerminalSubscribeParams, TerminalWriteParams, TrustStatusKind,
             TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
             WatchNotification, WorkspaceCompleteParams, WorkspaceCompleteResult,
-            WorkspaceConfigParams, WorkspaceDiffParams, WorkspaceDiffResult,
-            WorkspaceFileReadParams, WorkspaceFileReadResult, WorkspaceFileWriteParams,
-            WorkspaceFileWriteResult, WorkspaceGitResult, WorkspaceTrustParams,
-            WorkspaceTrustResult,
+            WorkspaceConfigParams, WorkspaceCreateParams, WorkspaceCreateResult,
+            WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceFileReadParams,
+            WorkspaceFileReadResult, WorkspaceFileWriteParams, WorkspaceFileWriteResult,
+            WorkspaceGitResult, WorkspaceTrustParams, WorkspaceTrustResult,
         },
     },
     schedule::format_local,
@@ -158,7 +160,7 @@ enum Msg {
     SessionSynced(u64, String, Value),
     /// A live piece of the reply.
     SubDelta(u64, String, Option<String>, String, DeltaKind),
-    SubClosed(u64, String),
+    SubClosed(u64, String, u64),
     Resubscribe(u64, String),
     TurnAccepted(u64, u64, TurnStartResult),
     UndoDone(u64, u64, std::result::Result<String, String>),
@@ -202,6 +204,15 @@ enum Msg {
         crate::rpc::types::SearchHit,
         std::result::Result<crate::rpc::types::SessionEvent, String>,
     ),
+    ForumSearchDone(
+        u64,
+        String,
+        usize,
+        std::result::Result<ForumListResult, String>,
+    ),
+    ForumPostDone(u64, u64, std::result::Result<ForumGetResult, String>),
+    WorkspaceCreated(u64, std::result::Result<WorkspaceCreateResult, String>),
+    FavoriteDone(u64, std::result::Result<ForumFavoriteResult, String>),
     #[allow(clippy::type_complexity)]
     HistoryWindowLoaded(
         u64,
@@ -323,10 +334,10 @@ enum Msg {
     AnswerFailed(String, String),
     Hint(String),
     /// The git branch of the workspace.
-    Branch(WorkspaceGitResult),
-    McpCount(usize, usize),
-    SkillsLoaded(Vec<(String, String)>),
-    WorkspaceFilesLoaded(Vec<String>),
+    Branch(PathBuf, WorkspaceGitResult),
+    McpCount(PathBuf, usize, usize),
+    SkillsLoaded(PathBuf, Vec<(String, String)>),
+    WorkspaceFilesLoaded(PathBuf, Vec<String>),
     TerminalOpened {
         tab_id: u64,
         info: TerminalInfo,
@@ -337,6 +348,7 @@ enum Msg {
     },
     TerminalDisconnected {
         tab_id: u64,
+        sub_id: u64,
         error: String,
     },
     TerminalsSynced {
@@ -361,8 +373,9 @@ struct Driver {
     app: App,
     target: RpcTarget,
     client: Option<Arc<RpcClient>>,
-    tab_subs: HashMap<u64, (String, AbortHandle)>,
-    terminal_subs: HashMap<u64, (String, AbortHandle)>,
+    tab_subs: HashMap<u64, (String, u64, AbortHandle)>,
+    terminal_subs: HashMap<u64, (String, u64, AbortHandle)>,
+    next_sub_id: u64,
     btw_tasks: HashMap<u64, BtwTask>,
     tabs_restored: bool,
     tabs_path: Option<PathBuf>,
@@ -768,6 +781,7 @@ fn run_inner(
         client,
         tab_subs: HashMap::new(),
         terminal_subs: HashMap::new(),
+        next_sub_id: 0,
         btw_tasks: HashMap::new(),
         tabs_restored,
         tabs_path,
@@ -851,10 +865,10 @@ fn run_inner(
     }
     inbox_handle.abort();
     pty_handle.abort();
-    for (_, (_, handle)) in driver.tab_subs.drain() {
+    for (_, (_, _, handle)) in driver.tab_subs.drain() {
         handle.abort();
     }
-    for (_, (_, handle)) in driver.terminal_subs.drain() {
+    for (_, (_, _, handle)) in driver.terminal_subs.drain() {
         handle.abort();
     }
     driver.alt = None;
@@ -1063,7 +1077,7 @@ impl Driver {
             if let Some(text) = self.editing.take() {
                 // The editor reads the terminal, so the event stream stops.
                 drop(events);
-                self.edit(&text)?;
+                self.edit(&text).await?;
                 events = EventStream::new();
             }
             if self.app.animated() && self.last_draw.elapsed() >= TICK {
@@ -1112,7 +1126,7 @@ impl Driver {
     /// Give the terminal to `$VISUAL` or `$EDITOR` (`vi` on Unix,
     /// `notepad.exe` on Windows) on a temp file holding the draft, then take it
     /// back and put the result in the draft.
-    fn edit(&mut self, text: &str) -> Result<()> {
+    async fn edit(&mut self, text: &str) -> Result<()> {
         let default = if cfg!(windows) { "notepad.exe" } else { "vi" };
         let editor = ["VISUAL", "EDITOR"]
             .iter()
@@ -1125,22 +1139,22 @@ impl Driver {
         self.alt = None;
         restore();
         #[cfg(not(windows))]
-        let status = std::process::Command::new("sh")
+        let status = tokio::process::Command::new("sh")
             .arg("-c")
             .arg(format!("{editor} \"$1\""))
             .arg("sh")
             .arg(file.path())
-            .status();
+            .status()
+            .await;
         #[cfg(windows)]
         let status = {
             use std::os::windows::process::CommandExt;
             let mut command = std::ffi::OsString::from(format!("\"{editor} \""));
             command.push(file.path());
             command.push("\"\"");
-            std::process::Command::new("cmd")
-                .args(["/S", "/C"])
-                .raw_arg(command)
-                .status()
+            let mut std_cmd = std::process::Command::new("cmd");
+            std_cmd.args(["/S", "/C"]).raw_arg(command);
+            tokio::process::Command::from(std_cmd).status().await
         };
         setup(false)?;
         // The scrollback stays; only the live area is painted again.
@@ -1159,6 +1173,7 @@ impl Driver {
 
     fn terminal_event(&mut self, event: Event) {
         self.dirty = true;
+        let prev_ws = self.app.active_workspace().to_path_buf();
         let effects = match event {
             Event::Key(key)
                 if key.code == KeyCode::Esc
@@ -1250,6 +1265,9 @@ impl Driver {
             _ => Vec::new(),
         };
         self.effects(effects);
+        if self.app.active_workspace() != prev_ws.as_path() {
+            self.refresh_active_workspace();
+        }
         self.prune_tab_subs();
     }
 
@@ -1300,6 +1318,8 @@ impl Driver {
         if set_dirty {
             self.dirty = true;
         }
+        let prev_ws = self.app.active_workspace().to_path_buf();
+        let skip_ws_refresh = matches!(&msg, Msg::WatchReady(..));
         let effects = match msg {
             Msg::WatchReady(client, sessions) => {
                 self.client = Some(client);
@@ -1334,7 +1354,7 @@ impl Driver {
                         if self
                             .tab_subs
                             .get(&tab.id)
-                            .is_some_and(|(s, _)| s == session)
+                            .is_some_and(|(s, _, _)| s == session)
                         {
                             return None;
                         }
@@ -1352,7 +1372,7 @@ impl Driver {
                     .filter_map(|term| term.terminal_id.as_ref().map(|tid| (term.id, tid.clone())))
                     .collect();
                 for (tab_id, _) in &reconnect_terms {
-                    if let Some((_, handle)) = self.terminal_subs.remove(tab_id) {
+                    if let Some((_, _, handle)) = self.terminal_subs.remove(tab_id) {
                         handle.abort();
                     }
                 }
@@ -1402,7 +1422,7 @@ impl Driver {
                         .filter(|event| event.kind == "agent_spawned")
                         .map(|event| event.payload.clone())
                         .collect();
-                    if !events.is_empty() {
+                    if !events.is_empty() && tab.history_window.is_none() && !tab.snapshot_pending {
                         effects = tab.load(events).into_iter().map(|e| (id, e)).collect();
                     }
                     tab.select_model(model, effort);
@@ -1419,7 +1439,12 @@ impl Driver {
                         } else if tab.busy && tab.turn_id == turn_id {
                             tab.ended(None);
                         }
-                    } else if tab.busy && (tab.turn_id.is_some() || !tab.submitting) {
+                    } else if tab.busy
+                        && (tab.turn_id.is_some() || !tab.submitting)
+                        && !tab.accepted_turn.as_deref().is_some_and(|t| {
+                            tab.turn_id.as_deref() == Some(t) && !tab.ended_turns.contains(t)
+                        })
+                    {
                         tab.ended(None);
                     }
                     if is_active {
@@ -1446,7 +1471,7 @@ impl Driver {
                     }
                     // A turn may have changed the branch.
                     if over && fresh {
-                        self.refresh_branch();
+                        self.refresh_branch_for(self.app.tab_workspace(id).to_path_buf());
                     }
                     if let Some(payload) = spawned {
                         self.app.note_spawned(&session, &payload);
@@ -1461,6 +1486,12 @@ impl Driver {
                 }
             }
             Msg::SessionSynced(id, session, mut shown) => {
+                let shown_ws = shown["workspace"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from);
+                let default_ws = self.app.cfg.workspace.clone();
+                let synced_skills = shown_ws.as_deref().map(|p| self.app.skills_for(p));
                 if let Some(tab) = self.app.find(id)
                     && tab.session.as_deref() == Some(&session)
                 {
@@ -1471,6 +1502,16 @@ impl Driver {
                     tab.context_window = shown["context_window"].as_u64().map(|n| n as usize);
                     tab.context_threshold = shown["context"]["auto_compact_at"].as_u64();
                     tab.capabilities = shown["capabilities"].take();
+                    if let Some(path) = shown_ws {
+                        let next_ws = (path != default_ws).then_some(path);
+                        if tab.workspace != next_ws {
+                            tab.workspace = next_ws;
+                            tab.workspace_files = Default::default();
+                            if let Some(skills) = synced_skills {
+                                tab.skills = skills;
+                            }
+                        }
+                    }
                     if let Ok(permissions) = serde_json::from_value(shown["permissions"].take()) {
                         tab.permissions_default = permissions;
                     }
@@ -1505,8 +1546,12 @@ impl Driver {
                 }
                 Vec::new()
             }
-            Msg::SubClosed(id, session) => {
-                if self.tab_subs.get(&id).is_some_and(|(s, _)| s == &session) {
+            Msg::SubClosed(id, session, sub_id) => {
+                if self
+                    .tab_subs
+                    .get(&id)
+                    .is_some_and(|(s, sid, _)| s == &session && *sid == sub_id)
+                {
                     self.tab_subs.remove(&id);
                     let tx = self.tx.clone();
                     tokio::spawn(async move {
@@ -1541,6 +1586,9 @@ impl Driver {
                             .as_deref()
                             .is_none_or(|cur| cur == started.turn_id)
                     {
+                        if tab.turn_id.is_none() {
+                            tab.accepted_turn = Some(started.turn_id.clone());
+                        }
                         tab.begin(Some(started.turn_id));
                     }
                     tab.select_model(started.model, started.effort);
@@ -1749,6 +1797,73 @@ impl Driver {
                 }
                 Vec::new()
             }
+            Msg::ForumSearchDone(tab, query, offset, result) => {
+                if let Some(tab) = self.app.find(tab) {
+                    tab.forum_search_page(query, offset, result);
+                }
+                Vec::new()
+            }
+            Msg::ForumPostDone(tab, req_id, result) => {
+                if let Some(tab) = self.app.find(tab) {
+                    tab.show_forum_post(req_id, result);
+                }
+                Vec::new()
+            }
+            Msg::WorkspaceCreated(tab, result) => {
+                if let Some(source) = self.app.find(tab)
+                    && source
+                        .hint
+                        .as_deref()
+                        .is_some_and(|h| h.starts_with("正在准备工作区"))
+                {
+                    source.hint = None;
+                }
+                match result {
+                    Ok(res) => {
+                        let ws_path = PathBuf::from(&res.workspace);
+                        self.open_in(None, Some(ws_path));
+                        let action = if res.created {
+                            "已创建工作区"
+                        } else {
+                            "已切换到工作区"
+                        };
+                        let git_note = if res.git_initialized {
+                            " (git init)"
+                        } else {
+                            ""
+                        };
+                        let trust_note = if res.trusted { "" } else { "（未信任）" };
+                        let msg = format!("{action} {}{git_note}{trust_note}", res.workspace);
+                        self.app.hint = Some(msg.clone());
+                        self.app.notice(msg);
+                    }
+                    Err(error) => {
+                        if let Some(tab) = self.app.find(tab) {
+                            tab.hint = Some(format!("工作区操作失败 · {error}"));
+                        }
+                    }
+                }
+                Vec::new()
+            }
+            Msg::FavoriteDone(tab, result) => {
+                if let Some(tab) = self.app.find(tab) {
+                    match result {
+                        Ok(res) => {
+                            let msg = if res.created_post {
+                                format!("已收藏到工作区论坛帖（新建收藏帖 {}）", res.post_id)
+                            } else {
+                                format!("已追加到工作区收藏帖 {}", res.post_id)
+                            };
+                            tab.hint = Some(msg.clone());
+                            tab.notice(msg);
+                        }
+                        Err(error) => {
+                            tab.hint = Some(format!("收藏失败 · {error}"));
+                        }
+                    }
+                }
+                Vec::new()
+            }
             Msg::HistoryWindowLoaded(tab_id, session, mode, result) => {
                 let fullscreen = self.app.cfg.fullscreen;
                 if let Some(tab) = self.app.find(tab_id)
@@ -1838,17 +1953,29 @@ impl Driver {
                                 .or(created.model.clone())
                                 .unwrap_or_default()
                         };
-                        let effects = if let Some(profile) = acp_profile {
-                            self.app
-                                .open_acp_tab(session_id.clone(), created.name, profile)
-                        } else {
-                            self.app.open_tab(
+                        let fallback_ws = (self.app.tab_workspace(tab)
+                            != self.app.cfg.workspace.as_path())
+                        .then(|| self.app.tab_workspace(tab).to_path_buf());
+                        let opened_workspace = created
+                            .workspace
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .map(PathBuf::from)
+                            .map(|ws| {
+                                (ws.as_path() != self.app.cfg.workspace.as_path()).then_some(ws)
+                            })
+                            .unwrap_or(fallback_ws);
+                        if let Some(profile) = acp_profile {
+                            let effects = self.app.open_acp_tab_in(
                                 session_id.clone(),
-                                (created.model, created.effort),
-                                Vec::new(),
-                            )
-                        };
-                        self.effects(effects);
+                                created.name,
+                                profile,
+                                opened_workspace,
+                            );
+                            self.effects(effects);
+                        } else {
+                            self.open_in(Some(session_id.clone()), opened_workspace);
+                        }
                         self.app.begin(Some(started.turn_id));
                         self.app.select_model(started.model, started.effort);
                         if is_advisor {
@@ -2206,7 +2333,14 @@ impl Driver {
                         {
                             let _ = source.clear_btw();
                         }
-                        self.open(Some(fork.clone()));
+                        let source_ws = self.app.tab_workspace(source_tab);
+                        let fork_workspace = (!result.workspace.is_empty())
+                            .then(|| PathBuf::from(&result.workspace))
+                            .filter(|ws| {
+                                ws.as_path() != source_ws
+                                    || ws.as_path() != self.app.cfg.workspace.as_path()
+                            });
+                        self.open_in(Some(fork.clone()), fork_workspace);
                         if prompt.is_some() {
                             self.app.initial = prompt;
                             self.app.initial_literal = true;
@@ -2367,24 +2501,20 @@ impl Driver {
                 self.app.hint = Some(error);
                 Vec::new()
             }
-            Msg::McpCount(enabled, total) => {
-                self.app.mcp_count = Some((enabled, total));
+            Msg::McpCount(ws, enabled, total) => {
+                self.app.set_mcp_count_for(&ws, enabled, total);
                 Vec::new()
             }
-            Msg::Branch(value) => {
-                self.app.changes = (value.branch.is_some() || value.commit.is_some())
-                    .then_some((value.added, value.removed));
-                self.app.branch = value.branch;
-                self.app.git_commit = value.commit;
-                self.app.git_subject = value.subject;
+            Msg::Branch(ws, value) => {
+                self.app.set_workspace_git(&ws, value);
                 Vec::new()
             }
-            Msg::SkillsLoaded(skills) => {
-                self.app.set_skills(skills);
+            Msg::SkillsLoaded(ws, skills) => {
+                self.app.set_skills_for(&ws, skills);
                 Vec::new()
             }
-            Msg::WorkspaceFilesLoaded(files) => {
-                self.app.set_workspace_files(files);
+            Msg::WorkspaceFilesLoaded(workspace, files) => {
+                self.app.set_workspace_files_for(&workspace, files);
                 Vec::new()
             }
             Msg::TerminalOpened { tab_id, info } => {
@@ -2402,11 +2532,21 @@ impl Driver {
                 self.app.terminal_open_failed(tab_id, error);
                 Vec::new()
             }
-            Msg::TerminalDisconnected { tab_id, error } => {
-                if let Some((_, handle)) = self.terminal_subs.remove(&tab_id) {
-                    handle.abort();
+            Msg::TerminalDisconnected {
+                tab_id,
+                sub_id,
+                error,
+            } => {
+                if self
+                    .terminal_subs
+                    .get(&tab_id)
+                    .is_some_and(|(_, sid, _)| *sid == sub_id)
+                {
+                    if let Some((_, _, handle)) = self.terminal_subs.remove(&tab_id) {
+                        handle.abort();
+                    }
+                    self.app.terminal_disconnected(tab_id, error);
                 }
-                self.app.terminal_disconnected(tab_id, error);
                 Vec::new()
             }
             Msg::TerminalsSynced { targets, result } => {
@@ -2456,7 +2596,7 @@ impl Driver {
             }
             Msg::TerminalOutput { tab_id, notif } => {
                 if notif.exited
-                    && let Some((_, handle)) = self.terminal_subs.remove(&tab_id)
+                    && let Some((_, _, handle)) = self.terminal_subs.remove(&tab_id)
                 {
                     handle.abort();
                 }
@@ -2466,6 +2606,9 @@ impl Driver {
             Msg::Quit => vec![(self.app.id, Effect::Quit)],
         };
         self.effects(effects);
+        if !skip_ws_refresh && self.app.active_workspace() != prev_ws.as_path() {
+            self.refresh_active_workspace();
+        }
         self.prune_tab_subs();
     }
 
@@ -2721,17 +2864,24 @@ impl Driver {
     }
 
     fn ensure_subscribed(&mut self, tab: u64, session: &str, after: i64, snapshot_only: bool) {
-        if self.tab_subs.get(&tab).is_some_and(|(s, _)| s == session) {
+        if self
+            .tab_subs
+            .get(&tab)
+            .is_some_and(|(s, _, _)| s == session)
+        {
             return;
         }
-        if let Some((_, prev)) = self.tab_subs.remove(&tab) {
+        if let Some((_, _, prev)) = self.tab_subs.remove(&tab) {
             prev.abort();
         }
+        self.next_sub_id = self.next_sub_id.wrapping_add(1);
+        let sub_id = self.next_sub_id;
         let (target, client) = self.rpc_slot();
         let tx = self.tx.clone();
         let session_owned = session.to_owned();
         let handle = tokio::spawn(subscribe_session_task(
             tab,
+            sub_id,
             session_owned.clone(),
             after,
             snapshot_only,
@@ -2740,7 +2890,7 @@ impl Driver {
             tx,
         ));
         self.tab_subs
-            .insert(tab, (session_owned, handle.abort_handle()));
+            .insert(tab, (session_owned, sub_id, handle.abort_handle()));
     }
 
     fn prune_tab_subs(&mut self) {
@@ -2751,7 +2901,7 @@ impl Driver {
             .filter(|id| !self.app.has_tab(*id))
             .collect();
         for id in dead {
-            if let Some((_, handle)) = self.tab_subs.remove(&id) {
+            if let Some((_, _, handle)) = self.tab_subs.remove(&id) {
                 handle.abort();
             }
         }
@@ -2762,7 +2912,7 @@ impl Driver {
             .filter(|id| self.app.terminal(*id).is_none())
             .collect();
         for id in dead_terms {
-            if let Some((_, handle)) = self.terminal_subs.remove(&id) {
+            if let Some((_, _, handle)) = self.terminal_subs.remove(&id) {
                 handle.abort();
             }
         }
@@ -2772,25 +2922,28 @@ impl Driver {
         if self
             .terminal_subs
             .get(&tab_id)
-            .is_some_and(|(id, _)| id == terminal_id)
+            .is_some_and(|(id, _, _)| id == terminal_id)
         {
             return;
         }
-        if let Some((_, prev)) = self.terminal_subs.remove(&tab_id) {
+        if let Some((_, _, prev)) = self.terminal_subs.remove(&tab_id) {
             prev.abort();
         }
+        self.next_sub_id = self.next_sub_id.wrapping_add(1);
+        let sub_id = self.next_sub_id;
         let (target, client) = self.rpc_slot();
         let tx = self.tx.clone();
         let tid_owned = terminal_id.to_owned();
         let handle = tokio::spawn(subscribe_terminal_task(
             tab_id,
+            sub_id,
             tid_owned.clone(),
             target,
             client,
             tx,
         ));
         self.terminal_subs
-            .insert(tab_id, (tid_owned, handle.abort_handle()));
+            .insert(tab_id, (tid_owned, sub_id, handle.abort_handle()));
     }
 
     /// Read an image file synchronously so follow-up keystrokes preserve cursor order.
@@ -2806,7 +2959,10 @@ impl Driver {
     }
 
     fn effect(&mut self, tab: u64, effect: Effect) {
-        let cfg = self.app.cfg.clone();
+        let mut cfg = self.app.cfg.clone();
+        if let Some(ws) = self.app.find(tab).and_then(|t| t.workspace.as_ref()) {
+            cfg.workspace = ws.clone();
+        }
         let tx = self.tx.clone();
         let (target, client) = self.rpc_slot();
         match effect {
@@ -3025,6 +3181,11 @@ impl Driver {
                 });
             }
             Effect::SyncSession(session) => {
+                let explicit_ws = self
+                    .app
+                    .find(tab)
+                    .and_then(|t| t.workspace.as_ref())
+                    .map(|p| p.to_string_lossy().into_owned());
                 tokio::spawn(async move {
                     let res = async {
                         let client = rpc_connect(&target, client).await?;
@@ -3033,7 +3194,7 @@ impl Driver {
                                 "session/show",
                                 SessionIdParams {
                                     session_id: session.clone(),
-                                    workspace: Some(cfg.workspace.to_string_lossy().into_owned()),
+                                    workspace: explicit_ws,
                                     config: cfg_path(&cfg),
                                     origin: None,
                                 },
@@ -3128,7 +3289,7 @@ impl Driver {
                         .app
                         .find(tab)
                         .is_some_and(|t| !t.state_loaded && t.history_window.is_none())
-                    && let Some((_, prev)) = self.tab_subs.remove(&tab)
+                    && let Some((_, _, prev)) = self.tab_subs.remove(&tab)
                 {
                     prev.abort();
                 }
@@ -3680,7 +3841,12 @@ impl Driver {
                     });
                 }
             }
-            Effect::Open(session) => self.open(session),
+            Effect::Open(None) => {
+                let ws = self.app.tab_workspace(tab);
+                let inherited = (ws != self.app.cfg.workspace.as_path()).then(|| ws.to_path_buf());
+                self.open_in(None, inherited);
+            }
+            Effect::Open(Some(session)) => self.open(Some(session)),
             Effect::Search(params) => {
                 tokio::spawn(async move {
                     let result = async {
@@ -3768,6 +3934,104 @@ impl Driver {
                     let _ = tx.send(Msg::HistoryWindowLoaded(tab, session, mode, result));
                 });
             }
+            Effect::SearchForum { query, offset } => {
+                tokio::spawn(async move {
+                    let result = async {
+                        let trimmed = query.trim();
+                        rpc_connect(&target, client)
+                            .await?
+                            .request(
+                                "forum/list",
+                                ForumListParams {
+                                    search: (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+                                    limit: Some(30),
+                                    offset: (offset > 0).then_some(offset),
+                                    ..Default::default()
+                                },
+                            )
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())
+                    }
+                    .await;
+                    let _ = tx.send(Msg::ForumSearchDone(tab, query, offset, result));
+                });
+            }
+            Effect::ReadForumPost { req_id, post_id } => {
+                tokio::spawn(async move {
+                    let result = async {
+                        rpc_connect(&target, client)
+                            .await?
+                            .request(
+                                "forum/get",
+                                ForumGetParams {
+                                    post_id,
+                                    origin: None,
+                                },
+                            )
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())
+                    }
+                    .await;
+                    let _ = tx.send(Msg::ForumPostDone(tab, req_id, result));
+                });
+            }
+            Effect::CreateWorkspace { path, git_init } => {
+                tokio::spawn(async move {
+                    let result = async {
+                        rpc_connect(&target, client)
+                            .await?
+                            .request(
+                                "workspace/create",
+                                WorkspaceCreateParams {
+                                    path,
+                                    git_init: Some(git_init),
+                                    trust: Some(true),
+                                    origin: None,
+                                },
+                            )
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())
+                    }
+                    .await;
+                    let _ = tx.send(Msg::WorkspaceCreated(tab, result));
+                });
+            }
+            Effect::FavoriteAnswer {
+                workspace,
+                session_id,
+                seq,
+                question,
+                answer,
+            } => {
+                let workspace = if workspace.is_empty() {
+                    cfg.workspace.to_string_lossy().into_owned()
+                } else {
+                    workspace
+                };
+                tokio::spawn(async move {
+                    let result = async {
+                        rpc_connect(&target, client)
+                            .await?
+                            .request(
+                                "forum/favorite",
+                                ForumFavoriteParams {
+                                    workspace,
+                                    session_id,
+                                    seq,
+                                    question,
+                                    answer,
+                                    title: None,
+                                    tags: None,
+                                    origin: None,
+                                },
+                            )
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())
+                    }
+                    .await;
+                    let _ = tx.send(Msg::FavoriteDone(tab, result));
+                });
+            }
             Effect::JumpHit { .. } => {}
             Effect::Peek(session) => {
                 tokio::spawn(async move {
@@ -3848,7 +4112,7 @@ impl Driver {
                 });
             }
             Effect::TerminalClose { terminal_id } => {
-                if let Some((_, handle)) = self.terminal_subs.remove(&tab) {
+                if let Some((_, _, handle)) = self.terminal_subs.remove(&tab) {
                     handle.abort();
                 }
                 tokio::spawn(async move {
@@ -3867,6 +4131,7 @@ impl Driver {
             }
             Effect::RefreshWorkspaceFiles => self.refresh_workspace_files(),
             Effect::Handoff { session, command } => {
+                let source_ws = self.app.tab_workspace(tab).to_path_buf();
                 let (default_model, default_effort) = self
                     .app
                     .find(tab)
@@ -3890,6 +4155,7 @@ impl Driver {
                                 &cfg,
                                 session,
                                 HandoffOpenRequest {
+                                    workspace: source_ws,
                                     through_seq,
                                     before,
                                     after,
@@ -4027,6 +4293,7 @@ impl Driver {
                 default_model,
                 default_effort,
             } => {
+                let source_ws = self.app.tab_workspace(tab).to_path_buf();
                 tokio::spawn(async move {
                     let result = open_handoff_session(
                         &target,
@@ -4034,6 +4301,7 @@ impl Driver {
                         &cfg,
                         Some(session),
                         HandoffOpenRequest {
+                            workspace: source_ws,
                             through_seq: None,
                             before: None,
                             after: None,
@@ -4212,12 +4480,22 @@ impl Driver {
         }
     }
 
-    /// Read the branch and the changed lines of the connected workspace in the background.
+    fn refresh_active_workspace(&self) {
+        self.refresh_branch();
+        self.refresh_skills();
+        self.refresh_workspace_files();
+    }
+
+    /// Read the branch and the changed lines of the active workspace in the background.
     fn refresh_branch(&self) {
+        self.refresh_branch_for(self.app.active_workspace().to_path_buf());
+    }
+
+    fn refresh_branch_for(&self, ws_path: PathBuf) {
         let Some(client) = self.client.clone() else {
             return;
         };
-        let workspace = self.app.cfg.workspace.to_string_lossy().into_owned();
+        let workspace = ws_path.to_string_lossy().into_owned();
         let tx = self.tx.clone();
         tokio::spawn(async move {
             if let Ok(value) = client
@@ -4233,7 +4511,7 @@ impl Driver {
                 )
                 .await
             {
-                let _ = tx.send(Msg::Branch(value));
+                let _ = tx.send(Msg::Branch(ws_path, value));
             }
         });
     }
@@ -4242,7 +4520,8 @@ impl Driver {
         let Some(client) = self.client.clone() else {
             return;
         };
-        let ws = self.app.cfg.workspace.to_string_lossy().into_owned();
+        let ws_path = self.app.active_workspace().to_path_buf();
+        let ws = ws_path.to_string_lossy().into_owned();
         let cfg_file = cfg_path(&self.app.cfg);
         let tx = self.tx.clone();
         tokio::spawn(async move {
@@ -4269,7 +4548,7 @@ impl Driver {
                     Some((name, desc))
                 })
                 .collect();
-            let _ = tx.send(Msg::SkillsLoaded(skills));
+            let _ = tx.send(Msg::SkillsLoaded(ws_path.clone(), skills));
             if let Ok(value) = client
                 .request::<_, Value>(
                     "mcp/list",
@@ -4283,6 +4562,7 @@ impl Driver {
                 && let Some(servers) = value["servers"].as_array()
             {
                 let _ = tx.send(Msg::McpCount(
+                    ws_path,
                     servers
                         .iter()
                         .filter(|s| s["enabled"].as_bool() == Some(true))
@@ -4297,7 +4577,8 @@ impl Driver {
         let Some(client) = self.client.clone() else {
             return;
         };
-        let ws = self.app.cfg.workspace.to_string_lossy().into_owned();
+        let ws_path = self.app.active_workspace().to_path_buf();
+        let ws = ws_path.to_string_lossy().into_owned();
         let tx = self.tx.clone();
         tokio::spawn(async move {
             let Ok(res) = client
@@ -4314,7 +4595,7 @@ impl Driver {
             else {
                 return;
             };
-            let _ = tx.send(Msg::WorkspaceFilesLoaded(res.entries));
+            let _ = tx.send(Msg::WorkspaceFilesLoaded(ws_path, res.entries));
         });
     }
 
@@ -4341,16 +4622,44 @@ impl Driver {
     /// Show a session in its tab, in a new one when it has none, or an empty
     /// new session.
     fn open(&mut self, session: Option<String>) {
+        self.open_in(session, None);
+    }
+
+    fn open_in(&mut self, session: Option<String>, workspace: Option<PathBuf>) {
         let Some(id) = session else {
-            self.app.new_tab(None);
+            let cross_ws = workspace
+                .as_deref()
+                .is_some_and(|ws| ws != self.app.cfg.workspace.as_path());
+            self.app.new_tab_in(None, workspace);
+            if cross_ws {
+                self.refresh_workspace_files();
+            }
             return;
         };
         if let Some(index) = self.app.tab_of(&id) {
             self.app.switch(index);
+            if let Some(ws) = workspace
+                && self.app.workspace.as_ref() != Some(&ws)
+            {
+                self.app.workspace = Some(ws);
+                let active_id = self.app.id;
+                if let Some(tab) = self.app.find(active_id) {
+                    tab.workspace_files = Default::default();
+                }
+                self.refresh_workspace_files();
+            }
             return;
         }
-        let effects = self.app.open_tab(id, (None, None), Vec::new());
+        let cross_ws = workspace
+            .as_deref()
+            .is_some_and(|ws| ws != self.app.cfg.workspace.as_path());
+        let effects = self
+            .app
+            .open_tab_in(id, (None, None), Vec::new(), workspace);
         self.effects(effects);
+        if cross_ws {
+            self.refresh_workspace_files();
+        }
     }
 
     /// The tabs of the last run in this workspace, then the session the
@@ -4696,8 +5005,10 @@ async fn rpc_connect(
         .map_err(|e| e.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn subscribe_session_task(
     tab: u64,
+    sub_id: u64,
     session: String,
     after: i64,
     snapshot_only: bool,
@@ -4713,7 +5024,7 @@ async fn subscribe_session_task(
                 error = %error,
                 "session subscription connect failed"
             );
-            let _ = tx.send(Msg::SubClosed(tab, session));
+            let _ = tx.send(Msg::SubClosed(tab, session, sub_id));
             return;
         }
     };
@@ -4730,7 +5041,7 @@ async fn subscribe_session_task(
                 error = %error,
                 "session subscribe failed"
             );
-            let _ = tx.send(Msg::SubClosed(tab, session));
+            let _ = tx.send(Msg::SubClosed(tab, session, sub_id));
             return;
         }
     };
@@ -4850,7 +5161,7 @@ async fn subscribe_session_task(
         }
     }
     tracing::debug!(session_id = %session, "session subscription closed");
-    let _ = tx.send(Msg::SubClosed(tab, session));
+    let _ = tx.send(Msg::SubClosed(tab, session, sub_id));
 }
 
 async fn fetch_blob(
@@ -5953,6 +6264,7 @@ fn write_handoff_output(raw_path: &str, prompt: &str) -> std::result::Result<Pat
 
 async fn subscribe_terminal_task(
     tab_id: u64,
+    sub_id: u64,
     terminal_id: String,
     target: RpcTarget,
     existing: Option<Arc<RpcClient>>,
@@ -5961,7 +6273,11 @@ async fn subscribe_terminal_task(
     let client = match rpc_connect(&target, existing).await {
         Ok(client) => client,
         Err(error) => {
-            let _ = tx.send(Msg::TerminalDisconnected { tab_id, error });
+            let _ = tx.send(Msg::TerminalDisconnected {
+                tab_id,
+                sub_id,
+                error,
+            });
             return;
         }
     };
@@ -5980,6 +6296,7 @@ async fn subscribe_terminal_task(
         Err(error) => {
             let _ = tx.send(Msg::TerminalDisconnected {
                 tab_id,
+                sub_id,
                 error: rpc_error(error).to_string(),
             });
             return;
@@ -6001,6 +6318,7 @@ async fn subscribe_terminal_task(
                 );
                 let _ = tx.send(Msg::TerminalDisconnected {
                     tab_id,
+                    sub_id,
                     error: format!("终端订阅中断: {error}"),
                 });
                 return;
@@ -6009,6 +6327,7 @@ async fn subscribe_terminal_task(
     }
     let _ = tx.send(Msg::TerminalDisconnected {
         tab_id,
+        sub_id,
         error: "终端订阅已断开".into(),
     });
 }
@@ -6264,6 +6583,7 @@ enum ResolvedTarget {
 }
 
 struct HandoffOpenRequest {
+    workspace: PathBuf,
     through_seq: Option<i64>,
     before: Option<i64>,
     after: Option<i64>,
@@ -6393,6 +6713,39 @@ async fn resolve_target_spec(
     (ResolvedTarget::Default, Some(raw))
 }
 
+async fn resolve_handoff_workspace(
+    client: &RpcClient,
+    session_id: &str,
+    tab_workspace: &Path,
+) -> String {
+    if let Ok(info) = client
+        .request::<_, Value>(
+            "session/worktree",
+            serde_json::json!({ "session_id": session_id }),
+        )
+        .await
+        && let Some(project) = info["project"].as_str().filter(|s| !s.is_empty())
+    {
+        return project.to_owned();
+    }
+    if let Ok(shown) = client
+        .request::<_, Value>(
+            "session/show",
+            SessionIdParams {
+                session_id: session_id.to_owned(),
+                workspace: Some(tab_workspace.to_string_lossy().into_owned()),
+                config: None,
+                origin: None,
+            },
+        )
+        .await
+        && let Some(ws) = shown["workspace"].as_str().filter(|s| !s.is_empty())
+    {
+        return ws.to_owned();
+    }
+    tab_workspace.to_string_lossy().into_owned()
+}
+
 async fn open_handoff_session(
     target: &RpcTarget,
     existing: Option<Arc<RpcClient>>,
@@ -6412,7 +6765,7 @@ async fn open_handoff_session(
     let session_id =
         session.ok_or_else(|| "当前还没有会话，请先发送一条消息后再执行该操作".to_owned())?;
     let client = rpc_connect(target, existing).await?;
-    let ws = cfg.workspace.to_string_lossy().into_owned();
+    let ws = resolve_handoff_workspace(&client, &session_id, &req.workspace).await;
     let cfg_file = cfg_path(cfg);
     let is_advisor = req.advisor_question.is_some();
 

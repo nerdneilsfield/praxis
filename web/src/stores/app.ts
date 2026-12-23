@@ -318,6 +318,13 @@ export interface SessionDraft {
   comments?: DraftComment[];
 }
 
+export interface SubmittedDraftSnapshot {
+  text?: string;
+  images?: Array<ImageInput & { previewUrl: string }>;
+  fileIds?: Set<string>;
+  commentIds?: Set<string>;
+}
+
 export interface TodoEntryState {
   id?: number | string;
   text: string;
@@ -328,6 +335,7 @@ export interface TodoEntryState {
 export interface LiveSessionState {
   sessionId: string;
   loaded: boolean;
+  loadError?: string | null;
   loadingMore: boolean;
   hasMore: boolean;
   events: SessionEvent[];
@@ -433,6 +441,7 @@ export function createEmptyLiveSession(sessionId: string): LiveSessionState {
   return {
     sessionId,
     loaded: false,
+    loadError: null,
     loadingMore: false,
     hasMore: false,
     events: [],
@@ -758,6 +767,77 @@ function truncateUtf8Bytes(input: string, maxBytes: number): string {
   return textDecoder.decode(bytes.subarray(0, cut));
 }
 
+export function computeCommittedBytesForTurn(
+  events: SessionEvent[],
+  turnId: string | null,
+): { textBytes: number; reasoningBytes: number } {
+  if (!turnId) return { textBytes: 0, reasoningBytes: 0 };
+  let text = "";
+  let reasoning = "";
+  for (const ev of events) {
+    if (ev.turn_id !== turnId || ev.kind !== "model_output") continue;
+    const payload = ev.payload;
+    const items = Array.isArray(payload)
+      ? payload
+      : payload &&
+          typeof payload === "object" &&
+          Array.isArray((payload as Record<string, unknown>).output)
+        ? ((payload as Record<string, unknown>).output as unknown[])
+        : null;
+    if (items) {
+      for (const item of items) {
+        if (!item || typeof item !== "object") continue;
+        const obj = item as Record<string, unknown>;
+        if (Array.isArray(obj.content)) {
+          for (const part of obj.content) {
+            if (part && typeof part === "object") {
+              const p = part as Record<string, unknown>;
+              if (p.type === "output_text" && typeof p.text === "string") {
+                text += p.text;
+              }
+            }
+          }
+        }
+        if (Array.isArray(obj.reasoning_content)) {
+          for (const part of obj.reasoning_content) {
+            if (typeof part === "string") {
+              reasoning += part;
+            }
+          }
+        } else if (typeof obj.reasoning_content === "string") {
+          reasoning += obj.reasoning_content;
+        } else if (obj.type !== "reasoning" && typeof obj.reasoning === "string") {
+          reasoning += obj.reasoning;
+        }
+        if (obj.type === "reasoning") {
+          if (typeof obj.text === "string") {
+            reasoning += obj.text;
+          }
+          if (Array.isArray(obj.summary)) {
+            for (const s of obj.summary) {
+              if (
+                s &&
+                typeof s === "object" &&
+                typeof (s as Record<string, unknown>).text === "string"
+              ) {
+                reasoning += String((s as Record<string, unknown>).text);
+              }
+            }
+          }
+        }
+      }
+    } else if (payload && typeof payload === "object") {
+      const obj = payload as Record<string, unknown>;
+      if (typeof obj.text === "string") text += obj.text;
+      if (typeof obj.reasoning === "string") reasoning += obj.reasoning;
+    }
+  }
+  return {
+    textBytes: utf8ByteLength(text),
+    reasoningBytes: utf8ByteLength(reasoning),
+  };
+}
+
 function parseTodoPayload(payload: Record<string, unknown>): TodoEntryState[] {
   const raw = payload.items;
   if (!Array.isArray(raw)) return [];
@@ -836,6 +916,7 @@ interface AppStore {
   soundEnabled: boolean;
   soundVolume: number;
   activeForumPostId: string | null;
+  pendingForumTarget: { postId: string; replyId?: string } | null;
   forumUnreadCount: number;
   appNotifications: AppNotificationItem[];
   connectionState: ConnectionState;
@@ -861,6 +942,7 @@ interface AppStore {
   detailConfig: TimelineDetailConfig;
 
   selectedWorkspace: string | null; // null means All workspaces
+  sessionWorkspaces: Record<string, string>;
   sidebarFilter: SidebarSessionFilter;
   openTabs: string[];
   activeSessionId: string | null;
@@ -876,6 +958,7 @@ interface AppStore {
 
   sessions: Record<string, LiveSessionState>;
   drafts: Record<string, SessionDraft>;
+  pendingImageAddsBySession: Record<string, number>;
   decisions: Record<string, PendingDecisionItem>;
   openFileTarget: OpenFileTarget | null;
   diffTurnTarget: DiffTurnTarget | null;
@@ -896,6 +979,8 @@ interface AppStore {
   setSoundEnabled: (enabled: boolean) => void;
   setSoundVolume: (volume: number) => void;
   setActiveForumPostId: (postId: string | null) => void;
+  openForumPost: (postId: string, replyId?: string) => void;
+  clearPendingForumTarget: () => void;
   setForumUnreadCount: (count: number) => void;
   pushAppNotification: (item: Omit<AppNotificationItem, "id" | "createdAt" | "read">) => void;
   markNotificationRead: (id: string) => void;
@@ -932,10 +1017,15 @@ interface AppStore {
   setDetailPreset: (preset: Exclude<DetailPresetId, "custom">) => void;
   patchDetailConfig: (patch: Partial<Omit<TimelineDetailConfig, "preset">>) => void;
   setSelectedWorkspace: (ws: string | null) => void;
+  setSessionWorkspace: (sessionId: string, workspace?: string | null) => void;
+  setSessionWorkspaces: (entries: Array<{ sessionId: string; workspace?: string | null }>) => void;
   setSidebarFilter: (filter: SidebarSessionFilter) => void;
 
-  selectSession: (sessionId: string) => void;
+  selectSession: (sessionId: string, opts?: { workspace?: string | null }) => void;
   closeTab: (sessionId: string) => void;
+  pruneDeletedSessions: (validSessionIds: Set<string>) => void;
+  removeSessionUiState: (sessionId: string, opts?: { purge?: boolean }) => void;
+  replaceSessionWorkspacePath: (oldWorkspace: string, newWorkspace: string) => void;
   openTerminalTab: (tab: StandaloneTerminalTab) => void;
   selectTerminalTab: (terminalId: string) => void;
   updateTerminalTabTitle: (terminalId: string, title: string) => void;
@@ -953,6 +1043,7 @@ interface AppStore {
 
   // Session state mutators
   ensureSession: (sessionId: string) => void;
+  setSessionLoadError: (sessionId: string, error: string | null) => void;
   prependHistoryPage: (sessionId: string, events: SessionEvent[], hasMore: boolean) => void;
   applyHistoryWindow: (
     sessionId: string,
@@ -971,6 +1062,8 @@ interface AppStore {
       model?: string | null;
       effort?: string | null;
       progress?: TurnProgress | null;
+      committed_text?: number | null;
+      committed_reasoning?: number | null;
     },
   ) => void;
   appendStreamDelta: (sessionId: string, textDelta: string, reasoningDelta: string) => void;
@@ -1004,7 +1097,10 @@ interface AppStore {
   removeDraftFile: (sessionId: string, id: string) => void;
   addDraftComment: (sessionId: string, comment: DraftComment) => void;
   removeDraftComment: (sessionId: string, id: string) => void;
+  consumeSubmittedDraft: (sessionId: string, snapshot: SubmittedDraftSnapshot) => void;
   clearDraft: (sessionId: string, opts?: { sentFileIds?: Set<string> }) => void;
+  beginPendingImageAdd: (sessionId: string) => void;
+  endPendingImageAdd: (sessionId: string) => void;
 
   pinApp: (app: Omit<PinnedApp, "id" | "createdAt">) => void;
   unpinApp: (id: string) => void;
@@ -1148,6 +1244,54 @@ export const useAppStore = create<AppStore>((set, get) => {
     return { closedTerminalIds };
   };
 
+  const buildCloseSessionTabPatch = (s: AppStore, sessionId: string): Partial<AppStore> => {
+    const openTabs = s.openTabs.filter((id) => id !== sessionId);
+    saveTabs(openTabs);
+    const removeSet = new Set([sessionTabKey(sessionId)]);
+    const tabMru = removeTabKeys(s.tabMru, removeSet, TAB_MRU_KEY, MAX_TAB_MRU);
+    const pinnedTabs = removeTabKeys(s.pinnedTabs, removeSet, PINNED_TABS_KEY);
+    let activeSessionId = s.activeSessionId;
+    let activeTerminalTabId = s.activeTerminalTabId;
+    if (activeSessionId === sessionId) {
+      const openSet = new Set(openTabs);
+      const nextMru = tabMru
+        .map(parseTabKey)
+        .find((p): p is { kind: "session"; id: string } => p?.kind === "session" && openSet.has(p.id));
+      activeSessionId = nextMru?.id ?? openTabs[openTabs.length - 1] ?? null;
+    }
+    if (
+      openTabs.length === 0 &&
+      activeSessionId === null &&
+      activeTerminalTabId === null &&
+      s.openTerminalTabs.length > 0
+    ) {
+      const openTermSet = new Set(s.openTerminalTabs.map((t) => t.id));
+      const nextTermMru = tabMru
+        .map(parseTabKey)
+        .find(
+          (p): p is { kind: "terminal"; id: string } =>
+            p?.kind === "terminal" && openTermSet.has(p.id),
+        );
+      activeTerminalTabId =
+        nextTermMru?.id ?? s.openTerminalTabs[s.openTerminalTabs.length - 1].id;
+    }
+    const drafts = cleanupSessionDraft(s.drafts, sessionId);
+    const pendingComposerAttaches = s.pendingComposerAttaches.filter(
+      (item) => item.sessionId !== sessionId,
+    );
+    return {
+      openTabs,
+      tabMru,
+      pinnedTabs,
+      activeSessionId,
+      activeTerminalTabId,
+      ...(drafts !== s.drafts ? { drafts } : {}),
+      ...(pendingComposerAttaches.length !== s.pendingComposerAttaches.length
+        ? { pendingComposerAttaches }
+        : {}),
+    };
+  };
+
   return {
   theme: PALETTE_MODE_MAP[loadInitialPalette()],
   palette: loadInitialPalette(),
@@ -1158,6 +1302,7 @@ export const useAppStore = create<AppStore>((set, get) => {
   soundEnabled: loadBoolPref("praxis-sound-enabled", true),
   soundVolume: loadNumberPref("praxis-sound-volume", 0.55, 0.05, 1.0),
   activeForumPostId: null,
+  pendingForumTarget: null,
   forumUnreadCount: 0,
   appNotifications: [],
   connectionState: "disconnected",
@@ -1193,6 +1338,7 @@ export const useAppStore = create<AppStore>((set, get) => {
   detailConfig: loadDetailConfig(),
 
   selectedWorkspace: null,
+  sessionWorkspaces: {},
   sidebarFilter: loadInitialSidebarFilter(),
   openTabs: initialOpenTabs,
   activeSessionId: initialOpenTabs[0] ?? null,
@@ -1208,6 +1354,7 @@ export const useAppStore = create<AppStore>((set, get) => {
 
   sessions: {},
   drafts: {},
+  pendingImageAddsBySession: {},
   decisions: {},
   openFileTarget: null,
   diffTurnTarget: null,
@@ -1309,6 +1456,14 @@ export const useAppStore = create<AppStore>((set, get) => {
     set({ soundVolume: clamped });
   },
   setActiveForumPostId: (activeForumPostId) => set({ activeForumPostId }),
+  openForumPost: (postId, replyId) =>
+    set({
+      pendingForumTarget: { postId, replyId },
+      activeForumPostId: postId,
+      viewMode: "forum",
+      activeTerminalTabId: null,
+    }),
+  clearPendingForumTarget: () => set({ pendingForumTarget: null }),
   setForumUnreadCount: (count) => set({ forumUnreadCount: Math.max(0, Math.floor(count)) }),
   pushAppNotification: (item) =>
     set((s) => {
@@ -1535,6 +1690,30 @@ export const useAppStore = create<AppStore>((set, get) => {
       return { detailConfig: merged };
     }),
   setSelectedWorkspace: (selectedWorkspace) => set({ selectedWorkspace }),
+  setSessionWorkspace: (sessionId, workspace) =>
+    set((s) => {
+      const ws = typeof workspace === "string" ? workspace.trim() : "";
+      if (!sessionId || !ws || s.sessionWorkspaces[sessionId] === ws) return s;
+      return {
+        sessionWorkspaces: {
+          ...s.sessionWorkspaces,
+          [sessionId]: ws,
+        },
+      };
+    }),
+  setSessionWorkspaces: (entries) =>
+    set((s) => {
+      let next: Record<string, string> | null = null;
+      for (const entry of entries) {
+        const ws = typeof entry.workspace === "string" ? entry.workspace.trim() : "";
+        if (!entry.sessionId || !ws) continue;
+        const cur = (next ?? s.sessionWorkspaces)[entry.sessionId];
+        if (cur === ws) continue;
+        if (!next) next = { ...s.sessionWorkspaces };
+        next[entry.sessionId] = ws;
+      }
+      return next ? { sessionWorkspaces: next } : s;
+    }),
   setSidebarFilter: (sidebarFilter) => {
     try {
       localStorage.setItem("praxis-sidebar-filter", sidebarFilter);
@@ -1544,7 +1723,7 @@ export const useAppStore = create<AppStore>((set, get) => {
     set({ sidebarFilter });
   },
 
-  selectSession: (sessionId) =>
+  selectSession: (sessionId, opts) =>
     set((s) => {
       const openTabs = s.openTabs.includes(sessionId) ? s.openTabs : [...s.openTabs, sessionId];
       saveTabs(openTabs);
@@ -1552,6 +1731,11 @@ export const useAppStore = create<AppStore>((set, get) => {
       const sessions = s.sessions[sessionId]
         ? s.sessions
         : { ...s.sessions, [sessionId]: createEmptyLiveSession(sessionId) };
+      const ws = typeof opts?.workspace === "string" ? opts.workspace.trim() : "";
+      const sessionWorkspaces =
+        ws && s.sessionWorkspaces[sessionId] !== ws
+          ? { ...s.sessionWorkspaces, [sessionId]: ws }
+          : s.sessionWorkspaces;
       return {
         openTabs,
         tabMru,
@@ -1559,55 +1743,167 @@ export const useAppStore = create<AppStore>((set, get) => {
         activeTerminalTabId: null,
         viewMode: "chat",
         sessions,
+        ...(sessionWorkspaces !== s.sessionWorkspaces ? { sessionWorkspaces } : {}),
       };
     }),
 
-  closeTab: (sessionId) =>
+  closeTab: (sessionId) => set((s) => buildCloseSessionTabPatch(s, sessionId)),
+
+  pruneDeletedSessions: (validSessionIds) =>
     set((s) => {
-      const openTabs = s.openTabs.filter((id) => id !== sessionId);
-      saveTabs(openTabs);
-      const removeSet = new Set([sessionTabKey(sessionId)]);
-      const tabMru = removeTabKeys(s.tabMru, removeSet, TAB_MRU_KEY, MAX_TAB_MRU);
-      const pinnedTabs = removeTabKeys(s.pinnedTabs, removeSet, PINNED_TABS_KEY);
-      let activeSessionId = s.activeSessionId;
-      let activeTerminalTabId = s.activeTerminalTabId;
-      if (activeSessionId === sessionId) {
-        const openSet = new Set(openTabs);
-        const nextMru = tabMru
-          .map(parseTabKey)
-          .find((p): p is { kind: "session"; id: string } => p?.kind === "session" && openSet.has(p.id));
-        activeSessionId = nextMru?.id ?? openTabs[openTabs.length - 1] ?? null;
+      const openTabs = s.openTabs.filter((id) => validSessionIds.has(id));
+      const openTabsChanged = openTabs.length !== s.openTabs.length;
+      if (openTabsChanged) {
+        saveTabs(openTabs);
       }
-      if (
-        openTabs.length === 0 &&
-        activeSessionId === null &&
-        activeTerminalTabId === null &&
-        s.openTerminalTabs.length > 0
-      ) {
-        const openTermSet = new Set(s.openTerminalTabs.map((t) => t.id));
-        const nextTermMru = tabMru
-          .map(parseTabKey)
-          .find(
-            (p): p is { kind: "terminal"; id: string } =>
-              p?.kind === "terminal" && openTermSet.has(p.id),
-          );
-        activeTerminalTabId =
-          nextTermMru?.id ?? s.openTerminalTabs[s.openTerminalTabs.length - 1].id;
+
+      const pinnedTabs = s.pinnedTabs.filter((k) => {
+        const parsed = parseTabKey(k);
+        return !parsed || parsed.kind !== "session" || validSessionIds.has(parsed.id);
+      });
+      const pinnedTabsChanged = pinnedTabs.length !== s.pinnedTabs.length;
+      if (pinnedTabsChanged) {
+        saveStringArrayPref(PINNED_TABS_KEY, pinnedTabs);
       }
-      const drafts = cleanupSessionDraft(s.drafts, sessionId);
-      const pendingComposerAttaches = s.pendingComposerAttaches.filter(
-        (item) => item.sessionId !== sessionId,
+
+      const tabMru = s.tabMru.filter((k) => {
+        const parsed = parseTabKey(k);
+        return !parsed || parsed.kind !== "session" || validSessionIds.has(parsed.id);
+      });
+      const tabMruChanged = tabMru.length !== s.tabMru.length;
+      if (tabMruChanged) {
+        saveStringArrayPref(TAB_MRU_KEY, tabMru, MAX_TAB_MRU);
+      }
+
+      const splitInvalid =
+        s.splitSecondary?.kind === "session" &&
+        (!s.splitSecondary.targetId || !validSessionIds.has(s.splitSecondary.targetId));
+
+      const activeInvalid =
+        s.activeSessionId !== null && !validSessionIds.has(s.activeSessionId);
+      const nextActiveSessionId = activeInvalid ? (openTabs[0] ?? null) : s.activeSessionId;
+
+      let nextSessions: Record<string, LiveSessionState> | null = null;
+      for (const sid of Object.keys(s.sessions)) {
+        if (!validSessionIds.has(sid)) {
+          if (!nextSessions) nextSessions = { ...s.sessions };
+          delete nextSessions[sid];
+        }
+      }
+
+      let nextWorkspaces: Record<string, string> | null = null;
+      for (const sid of Object.keys(s.sessionWorkspaces)) {
+        if (!validSessionIds.has(sid)) {
+          if (!nextWorkspaces) nextWorkspaces = { ...s.sessionWorkspaces };
+          delete nextWorkspaces[sid];
+        }
+      }
+
+      const nextAttaches = s.pendingComposerAttaches.filter(
+        (item) => !item.sessionId || validSessionIds.has(item.sessionId),
       );
+      const attachesChanged = nextAttaches.length !== s.pendingComposerAttaches.length;
+
+      const removedOpenSessionIds = openTabsChanged
+        ? s.openTabs.filter((id) => !validSessionIds.has(id))
+        : [];
+      const nextDrafts =
+        removedOpenSessionIds.length > 0
+          ? cleanupSessionDraft(s.drafts, removedOpenSessionIds)
+          : s.drafts;
+
+      if (
+        !openTabsChanged &&
+        !pinnedTabsChanged &&
+        !tabMruChanged &&
+        !splitInvalid &&
+        !activeInvalid &&
+        !nextSessions &&
+        !nextWorkspaces &&
+        !attachesChanged &&
+        nextDrafts === s.drafts
+      ) {
+        return s;
+      }
+
       return {
-        openTabs,
-        tabMru,
-        pinnedTabs,
-        activeSessionId,
-        activeTerminalTabId,
-        ...(drafts !== s.drafts ? { drafts } : {}),
-        ...(pendingComposerAttaches.length !== s.pendingComposerAttaches.length
-          ? { pendingComposerAttaches }
-          : {}),
+        ...(openTabsChanged ? { openTabs } : {}),
+        ...(pinnedTabsChanged ? { pinnedTabs } : {}),
+        ...(tabMruChanged ? { tabMru } : {}),
+        ...(splitInvalid ? { splitSecondary: null } : {}),
+        ...(activeInvalid ? { activeSessionId: nextActiveSessionId } : {}),
+        ...(nextSessions ? { sessions: nextSessions } : {}),
+        ...(nextWorkspaces ? { sessionWorkspaces: nextWorkspaces } : {}),
+        ...(attachesChanged ? { pendingComposerAttaches: nextAttaches } : {}),
+        ...(nextDrafts !== s.drafts ? { drafts: nextDrafts } : {}),
+      };
+    }),
+
+  removeSessionUiState: (sessionId, opts) =>
+    set((s) => {
+      const patch: Partial<AppStore> = buildCloseSessionTabPatch(s, sessionId);
+      if (s.splitSecondary?.kind === "session" && s.splitSecondary.targetId === sessionId) {
+        patch.splitSecondary = null;
+      }
+      if (opts?.purge === true) {
+        if (sessionId in s.sessions) {
+          const sessions = { ...s.sessions };
+          delete sessions[sessionId];
+          patch.sessions = sessions;
+        }
+        if (sessionId in s.sessionWorkspaces) {
+          const sessionWorkspaces = { ...s.sessionWorkspaces };
+          delete sessionWorkspaces[sessionId];
+          patch.sessionWorkspaces = sessionWorkspaces;
+        }
+        if (s.pinnedSessions.includes(sessionId)) {
+          const pinnedSessions = s.pinnedSessions.filter((id) => id !== sessionId);
+          try {
+            localStorage.setItem("praxis-pinned-sessions", JSON.stringify(pinnedSessions));
+          } catch {
+            // ignore
+          }
+          patch.pinnedSessions = pinnedSessions;
+        }
+        if (sessionId in s.sessionTags) {
+          const sessionTags = { ...s.sessionTags };
+          delete sessionTags[sessionId];
+          try {
+            localStorage.setItem("praxis-session-tags", JSON.stringify(sessionTags));
+          } catch {
+            // ignore
+          }
+          patch.sessionTags = sessionTags;
+        }
+        let nextDecisions: Record<string, PendingDecisionItem> | null = null;
+        for (const [did, item] of Object.entries(s.decisions)) {
+          if (item.session_id === sessionId) {
+            if (!nextDecisions) nextDecisions = { ...s.decisions };
+            delete nextDecisions[did];
+          }
+        }
+        if (nextDecisions) {
+          patch.decisions = nextDecisions;
+        }
+      }
+      return patch;
+    }),
+
+  replaceSessionWorkspacePath: (oldWorkspace, newWorkspace) =>
+    set((s) => {
+      if (!oldWorkspace || !newWorkspace || oldWorkspace === newWorkspace) return s;
+      let nextWorkspaces: Record<string, string> | null = null;
+      for (const [sid, ws] of Object.entries(s.sessionWorkspaces)) {
+        if (ws === oldWorkspace) {
+          if (!nextWorkspaces) nextWorkspaces = { ...s.sessionWorkspaces };
+          nextWorkspaces[sid] = newWorkspace;
+        }
+      }
+      const selectedChanged = s.selectedWorkspace === oldWorkspace;
+      if (!nextWorkspaces && !selectedChanged) return s;
+      return {
+        ...(nextWorkspaces ? { sessionWorkspaces: nextWorkspaces } : {}),
+        ...(selectedChanged ? { selectedWorkspace: newWorkspace } : {}),
       };
     }),
 
@@ -1809,6 +2105,23 @@ export const useAppStore = create<AppStore>((set, get) => {
         : { sessions: { ...s.sessions, [sessionId]: createEmptyLiveSession(sessionId) } },
     ),
 
+  setSessionLoadError: (sessionId, loadError) =>
+    set((s) => {
+      const cur = s.sessions[sessionId] ?? createEmptyLiveSession(sessionId);
+      return {
+        sessions: {
+          ...s.sessions,
+          [sessionId]: {
+            ...cur,
+            loaded: true,
+            loadingMore: false,
+            busy: false,
+            loadError,
+          },
+        },
+      };
+    }),
+
   prependHistoryPage: (sessionId, events, hasMore) =>
     set((s) => {
       const cur = s.sessions[sessionId] ?? createEmptyLiveSession(sessionId);
@@ -1820,6 +2133,7 @@ export const useAppStore = create<AppStore>((set, get) => {
           [sessionId]: {
             ...cur,
             loaded: true,
+            loadError: null,
             loadingMore: false,
             hasMore,
             events: merged,
@@ -1887,6 +2201,7 @@ export const useAppStore = create<AppStore>((set, get) => {
           [sessionId]: {
             ...cur,
             loaded: true,
+            loadError: null,
             loadingMore: false,
             hasMore,
             detachedWindow: false,
@@ -1958,8 +2273,21 @@ export const useAppStore = create<AppStore>((set, get) => {
         streamToolStarted = false;
       } else if (event.kind === "model_output") {
         // Advance cumulative committed byte offsets matching Daemon TurnStream semantics.
-        committedTextBytes = utf8ByteLength(turnText);
-        committedReasoningBytes = utf8ByteLength(turnReasoning);
+        const effectiveTurnId = event.turn_id || turnId;
+        const computed = computeCommittedBytesForTurn(
+          cur.detachedWindow ? [...events, event] : events,
+          effectiveTurnId,
+        );
+        committedTextBytes = Math.max(
+          committedTextBytes,
+          utf8ByteLength(turnText),
+          computed.textBytes,
+        );
+        committedReasoningBytes = Math.max(
+          committedReasoningBytes,
+          utf8ByteLength(turnReasoning),
+          computed.reasoningBytes,
+        );
         streamText = "";
         streamReasoning = "";
         streamToolStarted = false;
@@ -2043,6 +2371,7 @@ export const useAppStore = create<AppStore>((set, get) => {
           [sessionId]: {
             ...cur,
             loaded: true,
+            loadError: null,
             events,
             lastSeq: Math.max(cur.lastSeq, event.seq),
             busy,
@@ -2068,14 +2397,33 @@ export const useAppStore = create<AppStore>((set, get) => {
     set((s) => {
       const cur = s.sessions[sessionId] ?? createEmptyLiveSession(sessionId);
       const sameTurn = Boolean(st.busy && st.turn_id && st.turn_id === cur.turnId);
+      const computed = st.busy
+        ? computeCommittedBytesForTurn(cur.events, st.turn_id ?? null)
+        : { textBytes: 0, reasoningBytes: 0 };
+      const existingCommittedText = sameTurn ? cur.committedTextBytes : 0;
+      const existingCommittedReasoning = sameTurn ? cur.committedReasoningBytes : 0;
+      const serverCommittedText =
+        typeof st.committed_text === "number" && Number.isFinite(st.committed_text)
+          ? Math.max(0, st.committed_text)
+          : 0;
+      const serverCommittedReasoning =
+        typeof st.committed_reasoning === "number" && Number.isFinite(st.committed_reasoning)
+          ? Math.max(0, st.committed_reasoning)
+          : 0;
       const turnText = st.busy ? (st.progress?.text ?? cur.turnText) : "";
       const turnReasoning = st.busy ? (st.progress?.reasoning ?? cur.turnReasoning) : "";
-      // Preserve committed offset on reconnect within the same turn so prior model_output steps do not duplicate.
+      // Preserve committed offset on reconnect / session switch within the same turn so prior model_output steps do not duplicate.
       const committedTextBytes = st.busy
-        ? Math.min(sameTurn ? cur.committedTextBytes : 0, utf8ByteLength(turnText))
+        ? Math.min(
+            Math.max(existingCommittedText, computed.textBytes, serverCommittedText),
+            utf8ByteLength(turnText),
+          )
         : 0;
       const committedReasoningBytes = st.busy
-        ? Math.min(sameTurn ? cur.committedReasoningBytes : 0, utf8ByteLength(turnReasoning))
+        ? Math.min(
+            Math.max(existingCommittedReasoning, computed.reasoningBytes, serverCommittedReasoning),
+            utf8ByteLength(turnReasoning),
+          )
         : 0;
       return {
         sessions: {
@@ -2083,6 +2431,7 @@ export const useAppStore = create<AppStore>((set, get) => {
           [sessionId]: {
             ...cur,
             loaded: true,
+            loadError: null,
             busy: st.busy,
             turnId: st.turn_id ?? null,
             model: st.model ?? cur.model,
@@ -2438,6 +2787,57 @@ export const useAppStore = create<AppStore>((set, get) => {
         },
       };
     }),
+  consumeSubmittedDraft: (sessionId, snapshot) =>
+    set((s) => {
+      const prev = s.drafts[sessionId];
+      if (!prev) return s;
+
+      const nextText =
+        snapshot.text !== undefined && prev.text === snapshot.text ? "" : prev.text;
+
+      let nextImages = prev.images;
+      if (snapshot.images && snapshot.images.length > 0 && prev.images.length > 0) {
+        const remaining = [...prev.images];
+        for (const submittedImg of snapshot.images) {
+          let idx = remaining.findIndex((img) => img === submittedImg);
+          if (idx < 0) {
+            idx = remaining.findIndex(
+              (img) =>
+                img.previewUrl === submittedImg.previewUrl &&
+                img.data === submittedImg.data &&
+                img.mime === submittedImg.mime,
+            );
+          }
+          if (idx >= 0) {
+            const [removed] = remaining.splice(idx, 1);
+            URL.revokeObjectURL(removed.previewUrl);
+          }
+        }
+        nextImages = remaining;
+      }
+
+      const nextFiles =
+        snapshot.fileIds && snapshot.fileIds.size > 0
+          ? (prev.files ?? []).filter((f) => !snapshot.fileIds!.has(f.id))
+          : (prev.files ?? []);
+
+      const nextComments =
+        snapshot.commentIds && snapshot.commentIds.size > 0
+          ? (prev.comments ?? []).filter((c) => !snapshot.commentIds!.has(c.id))
+          : (prev.comments ?? []);
+
+      return {
+        drafts: {
+          ...s.drafts,
+          [sessionId]: {
+            text: nextText,
+            images: nextImages,
+            files: nextFiles,
+            comments: nextComments,
+          },
+        },
+      };
+    }),
   clearDraft: (sessionId, opts) => {
     const sentFileIds = opts?.sentFileIds;
     if (!sentFileIds) {
@@ -2459,6 +2859,29 @@ export const useAppStore = create<AppStore>((set, get) => {
       };
     });
   },
+  beginPendingImageAdd: (sessionId) =>
+    set((s) => ({
+      pendingImageAddsBySession: {
+        ...s.pendingImageAddsBySession,
+        [sessionId]: (s.pendingImageAddsBySession[sessionId] ?? 0) + 1,
+      },
+    })),
+  endPendingImageAdd: (sessionId) =>
+    set((s) => {
+      const cur = s.pendingImageAddsBySession[sessionId] ?? 0;
+      if (cur <= 1) {
+        if (!(sessionId in s.pendingImageAddsBySession)) return s;
+        const next = { ...s.pendingImageAddsBySession };
+        delete next[sessionId];
+        return { pendingImageAddsBySession: next };
+      }
+      return {
+        pendingImageAddsBySession: {
+          ...s.pendingImageAddsBySession,
+          [sessionId]: cur - 1,
+        },
+      };
+    }),
 
   pinApp: (app) =>
     set((s) => {

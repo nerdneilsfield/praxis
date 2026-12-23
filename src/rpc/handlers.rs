@@ -12,38 +12,38 @@ use super::{
         DaemonLogsParams, DaemonLogsResult, DaemonStopResult, DecisionAnswerParams,
         DecisionAnswerResult, DoctorRunParams, EmptyResult, ForumCreatePostParams,
         ForumCreatePostResult, ForumCreateReplyParams, ForumCreateReplyResult,
-        ForumDeletePostParams, ForumDeletePostResult, ForumGetParams, ForumGetResult,
-        ForumListParams, ForumListResult, ForumUpdatePostParams, ForumUpdatePostResult,
-        ForwardedPortInfo, GitAction, GitLogCommit, GitStatusEntry, GoalBlockInfo, GroupAddParams,
-        GroupCancelResult, GroupGetResult, GroupListParams, GroupListResult, GroupMembersResult,
-        GroupNameParams, GroupSendParams, GroupSendResult, GroupSent, HandoffFormat, HandoffResult,
-        InboxDismissParams, InboxDismissResult, InboxQueueParams, InboxQueueResult,
-        InboxRedirectParams, InboxRedirectResult, InboxSteerParams, InboxSteerResult, JobInfo,
-        JobsGetParams, JobsListParams, JobsListResult, JobsReadParams, JobsReadResult,
-        JobsStartParams, JobsStopParams, MAX_FILE_READ_CHUNK_BYTES, MAX_FILE_RPC_BYTES,
-        MemoryCreateParams, MemoryDeleteResult, MemoryDigestParams, MemoryDigestResult,
-        MemoryHitInfo, MemoryIdParams, MemoryInfo, MemoryListParams, MemoryListResult,
-        MemorySearchParams, MemorySearchResult, MemorySetSettingsParams, MemorySettingsInfo,
-        MemorySettingsParams, MemoryUpdateParams, ModelsListParams, NotifySendParams,
-        NotifySendResult, Origin, PortsForwardParams, PortsIdParams, PortsListParams,
-        PortsListResult, PortsTunnelCloseParams, PrCheckInfo, PrDetails, PrReviewComment,
-        RpcErrorCode, RpcErrorData, ScheduleAddParams, ScheduleInfo, ScheduleListParams,
-        ScheduleListResult, ScheduleRemoveParams, ScheduleRunsParams, ScheduleRunsResult,
-        SessionArchiveParams, SessionArchiveResult, SessionAskUserParams, SessionAskUserResult,
-        SessionBlobParams, SessionBlobResult, SessionBtwCancelParams, SessionBtwParams,
-        SessionBtwResult, SessionCreateParams, SessionCreateResult, SessionDiscardResult,
-        SessionEnqueueParams, SessionEvent, SessionExportParams, SessionExportResult,
-        SessionForkParams, SessionForkResult, SessionHandoffParams, SessionHandoffReadParams,
-        SessionHistoryAroundParams, SessionHistoryAroundResult, SessionHistoryPageParams,
-        SessionHistoryPageResult, SessionHistoryParams, SessionHistoryResult, SessionIdParams,
-        SessionImportParams, SessionImportPreviewParams, SessionImportPreviewResult,
-        SessionImportResult, SessionNameParams, SessionNameResult, SessionPeerControlParams,
-        SessionPeerStatusResult, SessionPeersResult, SessionPendingResult,
-        SessionQuestionReplyParams, SessionReplyResult, SessionResolveParams, SessionResolveResult,
-        SessionRevertResult, SessionRunState, SessionSummary, SessionUnwatchParams,
-        SessionUploadStatusParams, SessionUploadStatusResult, SessionUploadWriteParams,
-        SessionUploadWriteResult, SessionWatchInfo, SessionWatchParams, SessionWatchResult,
-        SessionWatchesParams, SessionWatchesResult, SessionWebSearchesParams,
+        ForumDeletePostParams, ForumDeletePostResult, ForumFavoriteParams, ForumFavoriteResult,
+        ForumGetParams, ForumGetResult, ForumListParams, ForumListResult, ForumUpdatePostParams,
+        ForumUpdatePostResult, ForwardedPortInfo, GitAction, GitLogCommit, GitStatusEntry,
+        GoalBlockInfo, GroupAddParams, GroupCancelResult, GroupGetResult, GroupListParams,
+        GroupListResult, GroupMembersResult, GroupNameParams, GroupSendParams, GroupSendResult,
+        GroupSent, HandoffFormat, HandoffResult, InboxDismissParams, InboxDismissResult,
+        InboxQueueParams, InboxQueueResult, InboxRedirectParams, InboxRedirectResult,
+        InboxSteerParams, InboxSteerResult, JobInfo, JobsGetParams, JobsListParams, JobsListResult,
+        JobsReadParams, JobsReadResult, JobsStartParams, JobsStopParams, MAX_FILE_READ_CHUNK_BYTES,
+        MAX_FILE_RPC_BYTES, MemoryCreateParams, MemoryDeleteResult, MemoryDigestParams,
+        MemoryDigestResult, MemoryHitInfo, MemoryIdParams, MemoryInfo, MemoryListParams,
+        MemoryListResult, MemorySearchParams, MemorySearchResult, MemorySetSettingsParams,
+        MemorySettingsInfo, MemorySettingsParams, MemoryUpdateParams, ModelsListParams,
+        NotifySendParams, NotifySendResult, Origin, PortsForwardParams, PortsIdParams,
+        PortsListParams, PortsListResult, PortsTunnelCloseParams, PrCheckInfo, PrDetails,
+        PrReviewComment, RpcErrorCode, RpcErrorData, ScheduleAddParams, ScheduleInfo,
+        ScheduleListParams, ScheduleListResult, ScheduleRemoveParams, ScheduleRunsParams,
+        ScheduleRunsResult, SessionArchiveParams, SessionArchiveResult, SessionAskUserParams,
+        SessionAskUserResult, SessionBlobParams, SessionBlobResult, SessionBtwCancelParams,
+        SessionBtwParams, SessionBtwResult, SessionCreateParams, SessionCreateResult,
+        SessionDiscardResult, SessionEnqueueParams, SessionEvent, SessionExportParams,
+        SessionExportResult, SessionForkParams, SessionForkResult, SessionHandoffParams,
+        SessionHandoffReadParams, SessionHistoryAroundParams, SessionHistoryAroundResult,
+        SessionHistoryPageParams, SessionHistoryPageResult, SessionHistoryParams,
+        SessionHistoryResult, SessionIdParams, SessionImportParams, SessionImportPreviewParams,
+        SessionImportPreviewResult, SessionImportResult, SessionNameParams, SessionNameResult,
+        SessionPeerControlParams, SessionPeerStatusResult, SessionPeersResult,
+        SessionPendingResult, SessionQuestionReplyParams, SessionReplyResult, SessionResolveParams,
+        SessionResolveResult, SessionRevertResult, SessionRunState, SessionSummary,
+        SessionUnwatchParams, SessionUploadStatusParams, SessionUploadStatusResult,
+        SessionUploadWriteParams, SessionUploadWriteResult, SessionWatchInfo, SessionWatchParams,
+        SessionWatchResult, SessionWatchesParams, SessionWatchesResult, SessionWebSearchesParams,
         SessionWebSearchesResult, SessionWorktreeRemoveParams, SessionsListParams,
         SessionsListResult, SkillsReadParams, SkillsReadResult, TerminalCloseParams,
         TerminalCreateParams, TerminalInfo, TerminalListParams, TerminalListResult,
@@ -52,13 +52,14 @@ use super::{
         UiPanelsParams, UiPanelsResult, WebCrawlParams, WebFetchParams, WebFetchResult,
         WebMapParams, WebScrapeParams, WebSearchParams, WebSearchRecord, WebSearchRpcResult,
         WorkspaceCompleteParams, WorkspaceCompleteResult, WorkspaceConfigParams,
-        WorkspaceDiffParams, WorkspaceDiffResult, WorkspaceFileReadChunkParams,
-        WorkspaceFileReadChunkResult, WorkspaceFileReadParams, WorkspaceFileReadResult,
-        WorkspaceFileWriteParams, WorkspaceFileWriteResult, WorkspaceGitActionParams,
-        WorkspaceGitActionResult, WorkspaceGitResult, WorkspaceGitStatusParams,
-        WorkspaceGitStatusResult, WorkspaceListParams, WorkspaceListResult, WorkspacePrActionKind,
-        WorkspacePrActionParams, WorkspacePrActionResult, WorkspacePrStatusParams,
-        WorkspacePrStatusResult, WorkspaceTrustParams, WorkspaceTrustResult,
+        WorkspaceCreateParams, WorkspaceCreateResult, WorkspaceDiffParams, WorkspaceDiffResult,
+        WorkspaceFileReadChunkParams, WorkspaceFileReadChunkResult, WorkspaceFileReadParams,
+        WorkspaceFileReadResult, WorkspaceFileWriteParams, WorkspaceFileWriteResult,
+        WorkspaceGitActionParams, WorkspaceGitActionResult, WorkspaceGitResult,
+        WorkspaceGitStatusParams, WorkspaceGitStatusResult, WorkspaceListParams,
+        WorkspaceListResult, WorkspacePrActionKind, WorkspacePrActionParams,
+        WorkspacePrActionResult, WorkspacePrStatusParams, WorkspacePrStatusResult,
+        WorkspaceTrustParams, WorkspaceTrustResult,
     },
 };
 use crate::{
@@ -773,13 +774,16 @@ pub(super) fn session_create(
     } else {
         None
     };
+    let is_acp = requested_backend == Some("acp") || requested_profile.is_some();
+    let requested_model = params.model.clone();
+    let requested_effort = params.effort.clone();
     let options = build_options(
         svc,
         params.origin.as_ref(),
         Some(ws.clone()),
         params.config.as_deref(),
-        params.model,
-        params.effort,
+        if is_acp { None } else { params.model },
+        if is_acp { None } else { params.effort },
         params.base_url,
     )?;
     let worktree_base = if create_worktree {
@@ -856,13 +860,22 @@ pub(super) fn session_create(
                     base,
                 )
             });
-            let (session, name, launch_ws, branch) =
-                daemon::create_acp_session_op(svc, &config, profile, wt_spec)
-                    .map_err(map_op_err)?;
+            let (session, name, launch_ws, branch) = daemon::create_acp_session_op(
+                svc,
+                &config,
+                profile,
+                requested_model.as_deref(),
+                requested_effort.as_deref(),
+                wt_spec,
+            )
+            .map_err(map_op_err)?;
+            let (acp_model, acp_effort) = daemon::acp_config_options(svc, session.id())
+                .map(|opts| daemon::acp_effective_fields(&opts))
+                .unwrap_or_default();
             Ok(SessionCreateResult {
                 session_id: session.id().to_owned(),
-                model: session.fixed().model.name.clone(),
-                effort: session.fixed().model.effort.clone(),
+                model: acp_model.or_else(|| session.fixed().model.name.clone()),
+                effort: acp_effort.or_else(|| session.fixed().model.effort.clone()),
                 name,
                 backend: Some("acp".to_owned()),
                 backend_profile: Some(profile.to_owned()),
@@ -1009,12 +1022,23 @@ pub(super) fn session_fork(
             .map_err(map_op_err)?;
             return Ok(result);
         }
+        let mut turn_options = options;
+        if !result.workspace.is_empty() {
+            let fork_ws = PathBuf::from(&result.workspace);
+            check_origin(
+                svc,
+                params.origin.as_ref(),
+                Permission::Message,
+                Some(&fork_ws),
+            )?;
+            turn_options.workspace = Some(fork_ws);
+        }
         daemon::start_turn_op(
             svc,
             crate::TurnOp::Message(prompt),
             Vec::new(),
             Some(session_id),
-            options,
+            turn_options,
             None,
             None,
             None,
@@ -1357,15 +1381,12 @@ pub(super) fn session_show(
                 .unwrap_or_default();
         kind.augment_config_options(&mut options, &perms);
         if !options.is_empty() {
-            let (model, effort, mode) = daemon::acp_effective_fields(&options);
+            let (model, effort) = daemon::acp_effective_fields(&options);
             if let Some(model) = model {
                 value["model"] = json!(model);
             }
             if let Some(effort) = effort {
                 value["effort"] = json!(effort);
-            }
-            if let Some(mode) = mode {
-                value["mode"] = json!(mode);
             }
             value["acp_config_options"] = json!(options);
         }
@@ -1891,7 +1912,7 @@ pub(super) fn workspace_list(
 ) -> std::result::Result<WorkspaceListResult, ErrorObjectOwned> {
     check_origin(svc, params.origin.as_ref(), Permission::Read, None)?;
     Ok(WorkspaceListResult {
-        workspaces: daemon::admitted(svc),
+        workspaces: daemon::workspaces(svc),
     })
 }
 
@@ -1938,6 +1959,106 @@ pub(super) fn workspace_trust(
     Ok(WorkspaceTrustResult {
         trust: status,
         root: trust.root.to_string_lossy().into_owned(),
+    })
+}
+
+pub(super) fn workspace_create(
+    svc: &Service,
+    params: WorkspaceCreateParams,
+) -> std::result::Result<WorkspaceCreateResult, ErrorObjectOwned> {
+    reject_remote(params.origin.as_ref(), "workspace/create")?;
+    let raw = params.path.trim();
+    if raw.is_empty() {
+        return Err(rpc_error(RpcErrorCode::Invalid, "path cannot be empty"));
+    }
+    let ws = expand_path(raw);
+    if !ws.is_absolute() {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            "workspace path must be absolute",
+        ));
+    }
+    let created = if ws.exists() {
+        if !ws.is_dir() {
+            return Err(rpc_error(
+                RpcErrorCode::Invalid,
+                format!("{} exists and is not a directory", ws.display()),
+            ));
+        }
+        false
+    } else {
+        std::fs::create_dir_all(&ws).map_err(|e| {
+            rpc_error(
+                RpcErrorCode::Failed,
+                format!("failed to create directory {}: {e}", ws.display()),
+            )
+        })?;
+        true
+    };
+    let canonical = ws
+        .canonicalize()
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+
+    let mut git_initialized = false;
+    if params.git_init.unwrap_or(false) {
+        let is_repo_root = run_git_readonly(&canonical, &["rev-parse", "--show-toplevel"])
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                let raw = String::from_utf8_lossy(&o.stdout)
+                    .trim_end_matches(['\r', '\n'])
+                    .to_owned();
+                if raw.is_empty() {
+                    None
+                } else {
+                    Path::new(&raw).canonicalize().ok()
+                }
+            })
+            .is_some_and(|toplevel| toplevel == canonical);
+        if !is_repo_root {
+            let out = run_git_cmd(&canonical, &["init"], GIT_LOCAL_TIMEOUT).map_err(|e| {
+                rpc_error(RpcErrorCode::Failed, format!("failed to run git init: {e}"))
+            })?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                return Err(rpc_error(
+                    RpcErrorCode::Failed,
+                    format!("git init failed: {}", stderr.trim()),
+                ));
+            }
+            git_initialized = true;
+        }
+    }
+
+    let mut trusted = false;
+    if params.trust.unwrap_or(true) {
+        let options = build_options(
+            svc,
+            params.origin.as_ref(),
+            Some(canonical.clone()),
+            None,
+            None,
+            None,
+            None,
+        )?;
+        let trust = ProjectTrust::from_options(&options)
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+        trust
+            .record(true)
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+        crate::daemon::refresh_sessions_for_project_root(svc, &trust.root);
+        if canonical != trust.root {
+            crate::daemon::record_custom_workspace(&svc.state, &canonical)
+                .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+        }
+        trusted = true;
+    }
+
+    Ok(WorkspaceCreateResult {
+        workspace: canonical.to_string_lossy().into_owned(),
+        created,
+        git_initialized,
+        trusted,
     })
 }
 
@@ -2301,6 +2422,25 @@ fn collect_git_status(ws: &Path) -> WorkspaceGitStatusResult {
         }
     }
 
+    let staged_outside_workspace = if prefix.is_empty() {
+        Vec::new()
+    } else if let Ok(out) = run_git_readonly(
+        ws,
+        &["diff", "--cached", "--no-relative", "--name-only", "-z"],
+    ) && out.status.success()
+    {
+        out.stdout
+            .split(|b| *b == 0)
+            .filter_map(|raw| {
+                let path = String::from_utf8_lossy(raw);
+                (!path.is_empty() && strip_repo_prefix(&path, &prefix).is_none())
+                    .then(|| path.into_owned())
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let branches = run_git_readonly(ws, &["branch", "--format=%(refname:short)"])
         .ok()
         .filter(|o| o.status.success())
@@ -2368,6 +2508,7 @@ fn collect_git_status(ws: &Path) -> WorkspaceGitStatusResult {
         head,
         subject,
         staged,
+        staged_outside_workspace,
         unstaged,
         untracked,
         branches,
@@ -2626,6 +2767,8 @@ fn execute_git_action(
                     owned_args.push("-m".into());
                     owned_args.push(msg.to_owned());
                 }
+                owned_args.push("--".into());
+                owned_args.push(".".into());
                 label = "git stash push".into();
             }
         }
@@ -3015,7 +3158,21 @@ pub(super) fn workspace_pr_action(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(validate_pr_branch)
-                .transpose()?;
+                .transpose()?
+                .filter(|b| {
+                    !(b.len() == 40
+                        && b.bytes().all(|c| c.is_ascii_hexdigit())
+                        && !run_git_readonly(
+                            &root,
+                            &[
+                                "show-ref",
+                                "--verify",
+                                "--quiet",
+                                &format!("refs/heads/{b}"),
+                            ],
+                        )
+                        .is_ok_and(|o| o.status.success()))
+                });
             let branch = run_git_readonly(&root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
                 .ok()
                 .filter(|o| o.status.success())
@@ -4882,6 +5039,7 @@ pub(super) fn agent_spawn(
         params.model,
         params.effort,
         params.profile.as_deref(),
+        params.mode.as_deref(),
         params.detach.unwrap_or(false),
         params.notify,
         params.worktree.unwrap_or(false),
@@ -7142,6 +7300,67 @@ pub(super) fn forum_delete(
     Ok(ForumDeletePostResult { deleted })
 }
 
+pub(super) fn forum_favorite(
+    svc: &Service,
+    mut params: ForumFavoriteParams,
+) -> std::result::Result<ForumFavoriteResult, ErrorObjectOwned> {
+    check_origin(svc, params.origin.as_ref(), Permission::Message, None)?;
+    let raw_ws = params.workspace.trim();
+    if raw_ws.is_empty() {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            "workspace cannot be empty",
+        ));
+    }
+    let expanded_ws = expand_path(raw_ws);
+    check_origin(
+        svc,
+        params.origin.as_ref(),
+        Permission::Message,
+        Some(&expanded_ws),
+    )?;
+    let mut resolved_ws = match expanded_ws.canonicalize() {
+        Ok(canon) => canon.to_string_lossy().into_owned(),
+        Err(e) if params.origin.is_some() => {
+            return Err(rpc_error(
+                RpcErrorCode::Invalid,
+                format!("workspace {raw_ws}: {e}"),
+            ));
+        }
+        Err(_) => expanded_ws.to_string_lossy().into_owned(),
+    };
+    if let Some(sid) = params
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if params.origin.is_some() {
+            let _ = authorize_session(svc, params.origin.as_ref(), Permission::Message, sid, None)?;
+        }
+        if let Some(project) = history::project(&svc.state, sid)
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
+            .filter(|p| !p.trim().is_empty())
+        {
+            let proj_path = Path::new(&project);
+            if params.origin.is_some() {
+                check_origin(
+                    svc,
+                    params.origin.as_ref(),
+                    Permission::Message,
+                    Some(proj_path),
+                )?;
+            }
+            resolved_ws = proj_path
+                .canonicalize()
+                .map(|c| c.to_string_lossy().into_owned())
+                .unwrap_or(project);
+        }
+    }
+    params.workspace = resolved_ws;
+    crate::forum::favorite_answer(&svc.state, &params).map_err(map_forum_err)
+}
+
 fn memory_context(
     svc: &Service,
     workspace: Option<&str>,
@@ -8299,5 +8518,97 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn workspace_create_persists_subdir_in_workspace_list_until_deleted() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let repo = root.path().join("repo");
+        let sub = repo.join("frontend");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let svc = crate::daemon::test_service(&state, None);
+        let create_params = || super::WorkspaceCreateParams {
+            path: sub.to_string_lossy().into_owned(),
+            git_init: Some(false),
+            trust: Some(true),
+            origin: None,
+        };
+        let created = super::workspace_create(&svc, create_params()).unwrap();
+        assert!(!created.git_initialized);
+        assert!(created.trusted);
+        // Repeating creation deduplicates in custom_workspaces.json and list.
+        super::workspace_create(&svc, create_params()).unwrap();
+
+        let repo_canon = repo.canonicalize().unwrap().to_string_lossy().into_owned();
+        let sub_canon = sub.canonicalize().unwrap().to_string_lossy().into_owned();
+        let list = super::workspace_list(&svc, Default::default())
+            .unwrap()
+            .workspaces;
+        assert!(list.contains(&repo_canon));
+        assert_eq!(list.iter().filter(|p| *p == &sub_canon).count(), 1);
+
+        std::fs::remove_dir_all(&sub).unwrap();
+        let after_delete = super::workspace_list(&svc, Default::default())
+            .unwrap()
+            .workspaces;
+        assert!(after_delete.contains(&repo_canon));
+        assert!(!after_delete.contains(&sub_canon));
+    }
+
+    #[test]
+    fn workspace_create_git_init_initializes_nested_repo_subdir() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let repo = root.path().join("repo");
+        let sub = repo.join("new-project");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let svc = crate::daemon::test_service(&state, None);
+        let res = super::workspace_create(
+            &svc,
+            super::WorkspaceCreateParams {
+                path: sub.to_string_lossy().into_owned(),
+                git_init: Some(true),
+                trust: Some(true),
+                origin: None,
+            },
+        )
+        .unwrap();
+        assert!(res.created);
+        assert!(res.git_initialized);
+        assert!(res.trusted);
+        assert!(sub.join(".git").exists());
+
+        // Calling again on the new repo root skips git init.
+        let second = super::workspace_create(
+            &svc,
+            super::WorkspaceCreateParams {
+                path: sub.to_string_lossy().into_owned(),
+                git_init: Some(true),
+                trust: Some(true),
+                origin: None,
+            },
+        )
+        .unwrap();
+        assert!(!second.created);
+        assert!(!second.git_initialized);
     }
 }

@@ -758,7 +758,10 @@ impl AcpAgentKind {
             else {
                 return Vec::new();
             };
-            if (low.ends_with("#plan") || low == "plan")
+            if (low.ends_with("#plan")
+                || low == "plan"
+                || low.ends_with("#agent")
+                || low == "agent")
                 && !allow_opt.current_value.eq_ignore_ascii_case("off")
                 && let Some(off) = allow_opt
                     .options
@@ -999,6 +1002,8 @@ impl AcpAgentKind {
                     Some("full-access")
                 } else if low.ends_with("#plan") || low == "plan" {
                     Some("read-only")
+                } else if low.ends_with("#agent") || low == "agent" {
+                    Some("default")
                 } else {
                     None
                 }
@@ -1042,6 +1047,16 @@ impl AcpAgentKind {
                 _ => None,
             },
         }
+    }
+
+    /// Whether `value` for `opt` maps back to `preset`, so reconnecting does not
+    /// overwrite a distinct native mode (e.g. AGY `auto` / `accept-edits`) with a
+    /// many-to-one reverse mapping.
+    pub fn option_matches_preset(self, opt: &AcpConfigOption, value: &str, preset: &str) -> bool {
+        !value.is_empty()
+            && (opt.options.is_empty() || opt.options.iter().any(|c| c.value == value))
+            && self.sync_praxis_preset_from_option(&opt.id, opt.category.as_deref(), value)
+                == Some(preset)
     }
 
     /// Whether an incoming `session/request_permission` from this agent should
@@ -1415,10 +1430,11 @@ pub fn extract_acp_subagent(
     }
 
     // 2. Antigravity (`agy`) subagent & swarm tools
-    let is_agy_subagent = matches!(
-        norm_tool,
-        "invoke_subagent" | "send_message" | "manage_subagents" | "define_subagent" | "swarm"
-    );
+    let is_agy_subagent = agent_kind == AcpAgentKind::Agy
+        && matches!(
+            norm_tool,
+            "invoke_subagent" | "send_message" | "manage_subagents" | "define_subagent" | "swarm"
+        );
     if is_agy_subagent {
         let action = match norm_tool {
             "invoke_subagent" => "spawn",
@@ -3909,5 +3925,182 @@ mod tests {
         assert_eq!(pi_sub.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(pi_sub.agents.len(), 1);
         assert_eq!(pi_sub.agents[0].id, "pi-sub-42");
+    }
+
+    #[test]
+    fn copilot_agent_mode_resets_allow_all_and_syncs_default_preset() {
+        let mk_opt =
+            |id: &str, category: Option<&str>, current: &str, values: &[&str]| AcpConfigOption {
+                id: id.into(),
+                name: id.into(),
+                description: None,
+                category: category.map(str::to_owned),
+                current_value: current.into(),
+                options: values
+                    .iter()
+                    .map(|v| AcpConfigChoice {
+                        value: (*v).into(),
+                        name: (*v).into(),
+                        description: None,
+                    })
+                    .collect(),
+            };
+        let copilot = AcpAgentKind::detect(Some("Copilot"), Some("copilot"));
+        let mode_opt = mk_opt(
+            "mode",
+            Some("mode"),
+            "https://agentclientprotocol.com/protocol/session-modes#agent",
+            &[
+                "https://agentclientprotocol.com/protocol/session-modes#agent",
+                "https://agentclientprotocol.com/protocol/session-modes#plan",
+                "https://agentclientprotocol.com/protocol/session-modes#autopilot",
+            ],
+        );
+
+        let opts_with_on = vec![
+            mode_opt.clone(),
+            mk_opt(
+                "allow_all",
+                Some("permissions"),
+                "on",
+                &["off", "auto", "on"],
+            ),
+        ];
+        assert_eq!(
+            copilot.companion_updates_on_option_change(
+                "mode",
+                Some("mode"),
+                "https://agentclientprotocol.com/protocol/session-modes#agent",
+                &opts_with_on,
+            ),
+            vec![("allow_all".into(), "off".into())]
+        );
+        assert_eq!(
+            copilot.companion_updates_on_option_change(
+                "mode",
+                Some("mode"),
+                "agent",
+                &opts_with_on
+            ),
+            vec![("allow_all".into(), "off".into())]
+        );
+
+        let opts_with_auto = vec![
+            mode_opt.clone(),
+            mk_opt(
+                "allow_all",
+                Some("permissions"),
+                "auto",
+                &["off", "auto", "on"],
+            ),
+        ];
+        assert_eq!(
+            copilot.companion_updates_on_option_change(
+                "mode",
+                Some("mode"),
+                "https://agentclientprotocol.com/protocol/session-modes#agent",
+                &opts_with_auto,
+            ),
+            vec![("allow_all".into(), "off".into())]
+        );
+
+        let opts_with_off = vec![
+            mode_opt,
+            mk_opt(
+                "allow_all",
+                Some("permissions"),
+                "off",
+                &["off", "auto", "on"],
+            ),
+        ];
+        assert!(
+            copilot
+                .companion_updates_on_option_change(
+                    "mode",
+                    Some("mode"),
+                    "https://agentclientprotocol.com/protocol/session-modes#agent",
+                    &opts_with_off,
+                )
+                .is_empty()
+        );
+
+        assert_eq!(
+            copilot.sync_praxis_preset_from_option(
+                "mode",
+                Some("mode"),
+                "https://agentclientprotocol.com/protocol/session-modes#agent",
+            ),
+            Some("default")
+        );
+        assert_eq!(
+            copilot.sync_praxis_preset_from_option("mode", Some("mode"), "agent"),
+            Some("default")
+        );
+        assert_eq!(
+            copilot.sync_praxis_preset_from_option(
+                "mode",
+                Some("mode"),
+                "https://agentclientprotocol.com/protocol/session-modes#autopilot",
+            ),
+            Some("full-access")
+        );
+        assert_eq!(
+            copilot.sync_praxis_preset_from_option(
+                "mode",
+                Some("mode"),
+                "https://agentclientprotocol.com/protocol/session-modes#plan",
+            ),
+            Some("read-only")
+        );
+        assert_eq!(
+            copilot.map_praxis_preset("default", &opts_with_off),
+            Some(("allow_all".into(), "off".into()))
+        );
+        assert_eq!(
+            copilot.sync_praxis_preset_from_option("allow_all", Some("permissions"), "off"),
+            Some("default")
+        );
+    }
+
+    #[test]
+    fn agy_subagent_extraction_requires_agy_agent_kind() {
+        let send_input = serde_json::json!({
+            "Recipient": "worker-1",
+            "Message": "report status"
+        });
+        let swarm_input = serde_json::json!({
+            "action": "status",
+            "Name": "worker-1"
+        });
+
+        for kind in [
+            AcpAgentKind::Codex,
+            AcpAgentKind::Claude,
+            AcpAgentKind::OpenCode,
+            AcpAgentKind::Generic,
+        ] {
+            assert!(
+                extract_acp_subagent(kind, "send_message", Some(&send_input), None, None).is_none()
+            );
+            assert!(
+                extract_acp_subagent(kind, "Run send_message", Some(&send_input), None, None)
+                    .is_none()
+            );
+            assert!(extract_acp_subagent(kind, "swarm", Some(&swarm_input), None, None).is_none());
+        }
+
+        let agy_send = extract_acp_subagent(
+            AcpAgentKind::Agy,
+            "send_message",
+            Some(&send_input),
+            None,
+            None,
+        )
+        .expect("agy send_message");
+        assert_eq!(agy_send.provider, "agy");
+        assert_eq!(agy_send.action, "send");
+        assert_eq!(agy_send.prompt.as_deref(), Some("report status"));
+        assert_eq!(agy_send.agents.len(), 1);
+        assert_eq!(agy_send.agents[0].id, "worker-1");
     }
 }

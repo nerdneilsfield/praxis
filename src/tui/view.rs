@@ -872,9 +872,10 @@ fn status_bar(app: &App, width: u16, sidebar: bool) -> Line<'static> {
         todo_strip(&app.todo, TODO_STRIP_INLINE)
     };
 
-    let directory = popup::workspace_label(&app.cfg.workspace.to_string_lossy());
+    let directory = popup::workspace_label(&app.active_workspace().to_string_lossy());
     let host = app.cfg.remote.clone();
-    let ws = match &app.branch {
+    let git = app.active_git();
+    let ws = match &git.branch {
         Some(branch) => format!("{directory} ⎇ {branch}"),
         None => directory,
     };
@@ -1991,6 +1992,7 @@ fn picker_hint(picker: &Picker) -> &'static str {
         PickerKind::Search(_) => {
             "Enter 跳转 · ^O 新标签 · ^P 预览 · Tab 范围 · S-Tab 类型 · ^S 排序 · ^R 重搜 · Esc 关闭"
         }
+        PickerKind::ForumSearch(_) => "↑↓ 选择 · Enter 查看全帖 · ^R 重搜 · Esc 关闭",
         _ => "↑↓ 选择 · PgUp/PgDn 翻页 · Enter 确认 · Esc 关闭",
     }
 }
@@ -2868,7 +2870,7 @@ fn sidebar_panel(app: &App, area: Rect, buffer: &mut Buffer) -> Vec<(Rect, Strin
         head.push(Span::styled(
             format!(
                 " · {}",
-                popup::workspace_label(&app.cfg.workspace.to_string_lossy())
+                popup::workspace_label(&app.active_workspace().to_string_lossy())
             ),
             theme::muted(),
         ));
@@ -3002,13 +3004,13 @@ fn sidebar_panel(app: &App, area: Rect, buffer: &mut Buffer) -> Vec<(Rect, Strin
 
     // Workspace & Changed Files
     let files = &app.changed_files;
-    let (added, removed) = app.changes.unwrap_or_default();
-    if app.branch.is_some() || app.git_commit.is_some() || added + removed > 0 || !files.is_empty()
-    {
+    let git = app.active_git();
+    let (added, removed) = git.changes.unwrap_or_default();
+    if git.branch.is_some() || git.commit.is_some() || added + removed > 0 || !files.is_empty() {
         lines.push(Line::raw(""));
         lines.push(Line::styled("工作区", theme::bold()));
-        let hash = app.git_commit.as_deref().unwrap_or_default();
-        let branch = app
+        let hash = git.commit.as_deref().unwrap_or_default();
+        let branch = git
             .branch
             .as_ref()
             .map(|b| format!("⎇ {b}"))
@@ -3024,7 +3026,7 @@ fn sidebar_panel(app: &App, area: Rect, buffer: &mut Buffer) -> Vec<(Rect, Strin
         }
         if wide
             && area.height >= 24
-            && let Some(subject) = &app.git_subject
+            && let Some(subject) = &git.subject
         {
             lines.push(cut(
                 Line::styled(visible(subject), theme::muted()),
@@ -3100,9 +3102,14 @@ fn sidebar_panel(app: &App, area: Rect, buffer: &mut Buffer) -> Vec<(Rect, Strin
 
     lines.push(Line::raw(""));
     lines.push(Line::styled("Resources", theme::bold()));
-    let resources = match app.mcp_count {
-        Some((enabled, total)) => format!("MCP {enabled}/{total} · Skills {}", app.skills.len()),
-        None => format!("Skills {}", app.skills.len()),
+    let resources = match app.active_mcp_count() {
+        Some((enabled, total)) => {
+            format!(
+                "MCP {enabled}/{total} · Skills {}",
+                app.active_skills().len()
+            )
+        }
+        None => format!("Skills {}", app.active_skills().len()),
     };
     lines.push(cut(Line::styled(resources, theme::muted()), area.width));
     // Child sessions share the board summary and are controlled from Ctrl+G.
@@ -3300,17 +3307,18 @@ pub(super) fn status_overview_lines(
         None => "本地".to_owned(),
     };
     lines.push(kv("连接", conn));
-    lines.push(kv("工作区", app.cfg.workspace.display().to_string()));
-    if app.branch.is_some() || app.changes.is_some() {
+    lines.push(kv("工作区", app.active_workspace().display().to_string()));
+    let git = app.active_git();
+    if git.branch.is_some() || git.changes.is_some() {
         let mut spans = vec![Span::styled(format!("  {:<12}", "Git"), theme::muted())];
-        if let Some(branch) = &app.branch {
+        if let Some(branch) = &git.branch {
             spans.push(Span::styled(
                 format!("⎇ {branch}"),
                 theme::fg(theme::palette().violet),
             ));
         }
-        if let Some((added, removed)) = app.changes {
-            if app.branch.is_some() {
+        if let Some((added, removed)) = git.changes {
+            if git.branch.is_some() {
                 spans.push(Span::styled(" · ", theme::muted()));
             }
             spans.push(Span::styled(
@@ -3324,8 +3332,8 @@ pub(super) fn status_overview_lines(
             ));
         }
         lines.push(Line::from(spans));
-        if let Some(hash) = &app.git_commit {
-            let subject = app.git_subject.as_deref().unwrap_or_default();
+        if let Some(hash) = &git.commit {
+            let subject = git.subject.as_deref().unwrap_or_default();
             lines.push(kv("HEAD", format!("{hash} {}", visible(subject))));
         }
     }

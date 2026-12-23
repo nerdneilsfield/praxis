@@ -21,6 +21,7 @@ use crate::{
     history::{BoardSession, Event},
     rpc::types::{
         GoalBlockInfo, SessionRunState, SessionSummary, TerminalInfo, TerminalOutputNotification,
+        WorkspaceGitResult,
     },
 };
 use base64::Engine as _;
@@ -41,6 +42,14 @@ use std::{
 pub enum PendingFileAction {
     Close(u64),
     Quit(u64),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspaceGit {
+    pub branch: Option<String>,
+    pub commit: Option<String>,
+    pub subject: Option<String>,
+    pub changes: Option<(u64, u64)>,
 }
 
 /// Active single-line prompt inside a file tab.
@@ -272,6 +281,14 @@ pub struct App {
     names: HashMap<String, String>,
     /// Discovered skills `(name, description)` for `$` completion.
     pub skills: Vec<(String, String)>,
+    /// Per-workspace git branch/diff summary cache.
+    git_by_workspace: HashMap<PathBuf, WorkspaceGit>,
+    /// Per-workspace discovered skills cache.
+    skills_by_workspace: HashMap<PathBuf, Vec<(String, String)>>,
+    /// Per-workspace enabled/total MCP server counts.
+    mcp_count_by_workspace: HashMap<PathBuf, (usize, usize)>,
+    /// Per-workspace relative file paths cache for `@` completion.
+    files_by_workspace: HashMap<PathBuf, super::state::SharedFiles>,
     /// Workspace relative file paths for `@` completion.
     workspace_files: super::state::SharedFiles,
     /// Known sessions `(id, label, workspace_label)` for `@session:` completion.
@@ -352,6 +369,10 @@ impl App {
             drag: None,
             names: HashMap::new(),
             skills: Vec::new(),
+            git_by_workspace: HashMap::new(),
+            skills_by_workspace: HashMap::new(),
+            mcp_count_by_workspace: HashMap::new(),
+            files_by_workspace: HashMap::new(),
             workspace_files: super::state::SharedFiles::default(),
             mention_sessions: Vec::new(),
             detail: Detail::default(),
@@ -466,17 +487,145 @@ impl App {
             .position(|tab| tab.session.as_deref() == Some(session))
     }
 
+    pub fn tab_workspace(&self, id: u64) -> &std::path::Path {
+        self.tabs
+            .iter()
+            .chain(self.peeks.iter())
+            .find(|tab| tab.id == id)
+            .and_then(|tab| tab.workspace.as_deref())
+            .unwrap_or(&self.cfg.workspace)
+    }
+
+    pub fn active_workspace(&self) -> &std::path::Path {
+        self.tabs[self.active]
+            .workspace
+            .as_deref()
+            .unwrap_or(&self.cfg.workspace)
+    }
+
+    fn inherited_workspace(&self) -> Option<PathBuf> {
+        let ws = self.active_workspace();
+        (ws != self.cfg.workspace.as_path()).then(|| ws.to_path_buf())
+    }
+
+    fn inherited_workspace_for(&self, id: u64) -> Option<PathBuf> {
+        let ws = self.tab_workspace(id);
+        (ws != self.cfg.workspace.as_path()).then(|| ws.to_path_buf())
+    }
+
+    #[cfg(test)]
     pub fn set_skills(&mut self, skills: Vec<(String, String)>) {
-        self.skills = skills.clone();
+        let workspace = self.cfg.workspace.clone();
+        self.set_skills_for(&workspace, skills);
+    }
+
+    pub fn set_skills_for(&mut self, workspace: &std::path::Path, skills: Vec<(String, String)>) {
+        self.skills_by_workspace
+            .insert(workspace.to_path_buf(), skills.clone());
+        if workspace == self.cfg.workspace {
+            self.skills = skills.clone();
+        }
+        let default_ws = &self.cfg.workspace;
         for tab in self.tabs.iter_mut().chain(self.peeks.iter_mut()) {
-            tab.skills = skills.clone();
+            let tab_ws = tab.workspace.as_deref().unwrap_or(default_ws.as_path());
+            if tab_ws == workspace {
+                tab.skills = skills.clone();
+            }
         }
     }
 
+    pub fn skills_for(&self, workspace: &std::path::Path) -> Vec<(String, String)> {
+        if let Some(skills) = self.skills_by_workspace.get(workspace) {
+            skills.clone()
+        } else if workspace == self.cfg.workspace.as_path() {
+            self.skills.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub fn active_skills(&self) -> &[(String, String)] {
+        let ws = self.active_workspace();
+        if let Some(skills) = self.skills_by_workspace.get(ws) {
+            skills
+        } else if ws == self.cfg.workspace.as_path() {
+            &self.skills
+        } else {
+            &[]
+        }
+    }
+
+    pub fn set_mcp_count_for(&mut self, workspace: &std::path::Path, enabled: usize, total: usize) {
+        self.mcp_count_by_workspace
+            .insert(workspace.to_path_buf(), (enabled, total));
+        if workspace == self.cfg.workspace {
+            self.mcp_count = Some((enabled, total));
+        }
+    }
+
+    pub fn active_mcp_count(&self) -> Option<(usize, usize)> {
+        let ws = self.active_workspace();
+        self.mcp_count_by_workspace.get(ws).copied().or_else(|| {
+            (ws == self.cfg.workspace.as_path())
+                .then_some(self.mcp_count)
+                .flatten()
+        })
+    }
+
+    pub fn set_workspace_git(&mut self, workspace: &std::path::Path, value: WorkspaceGitResult) {
+        let changes = (value.branch.is_some() || value.commit.is_some())
+            .then_some((value.added, value.removed));
+        let git = WorkspaceGit {
+            branch: value.branch,
+            commit: value.commit,
+            subject: value.subject,
+            changes,
+        };
+        self.git_by_workspace
+            .insert(workspace.to_path_buf(), git.clone());
+        if workspace == self.cfg.workspace {
+            self.changes = git.changes;
+            self.branch = git.branch;
+            self.git_commit = git.commit;
+            self.git_subject = git.subject;
+        }
+    }
+
+    pub fn active_git(&self) -> WorkspaceGit {
+        let ws = self.active_workspace();
+        if let Some(git) = self.git_by_workspace.get(ws) {
+            git.clone()
+        } else if ws == self.cfg.workspace.as_path() {
+            WorkspaceGit {
+                branch: self.branch.clone(),
+                commit: self.git_commit.clone(),
+                subject: self.git_subject.clone(),
+                changes: self.changes,
+            }
+        } else {
+            WorkspaceGit::default()
+        }
+    }
+
+    #[cfg(test)]
     pub fn set_workspace_files(&mut self, files: Vec<String>) {
+        let workspace = self.cfg.workspace.clone();
+        self.set_workspace_files_for(&workspace, files);
+    }
+
+    pub fn set_workspace_files_for(&mut self, workspace: &std::path::Path, files: Vec<String>) {
         let shared = super::state::SharedFiles::from(files);
-        self.workspace_files = shared.clone();
+        self.files_by_workspace
+            .insert(workspace.to_path_buf(), shared.clone());
+        if workspace == self.cfg.workspace {
+            self.workspace_files = shared.clone();
+        }
+        let default_ws = &self.cfg.workspace;
         for tab in self.tabs.iter_mut().chain(self.peeks.iter_mut()) {
+            let tab_ws = tab.workspace.as_deref().unwrap_or(default_ws.as_path());
+            if tab_ws != workspace {
+                continue;
+            }
             tab.workspace_files = shared.clone();
             if let Some(Popup::Picker(picker)) = tab.popups.last_mut()
                 && picker.kind == PickerKind::Files
@@ -560,20 +709,69 @@ impl App {
         tab
     }
 
+    fn apply_workspace_caches(&self, tab: &mut Tab, workspace: Option<&std::path::Path>) {
+        let Some(ws) = workspace.filter(|ws| *ws != self.cfg.workspace.as_path()) else {
+            return;
+        };
+        tab.workspace_files = self
+            .files_by_workspace
+            .get(ws)
+            .cloned()
+            .or_else(|| {
+                self.tabs
+                    .iter()
+                    .find(|t| t.workspace.as_deref() == Some(ws))
+                    .map(|t| t.workspace_files.clone())
+            })
+            .unwrap_or_default();
+        tab.skills = self
+            .skills_by_workspace
+            .get(ws)
+            .cloned()
+            .or_else(|| {
+                self.tabs
+                    .iter()
+                    .find(|t| t.workspace.as_deref() == Some(ws))
+                    .map(|t| t.skills.clone())
+            })
+            .unwrap_or_default();
+    }
+
     /// An empty tab, shown. The first message goes out when the daemon is there.
     pub fn new_tab(&mut self, initial: Option<String>) -> u64 {
-        let tab = self.make(None, Default::default(), initial);
+        self.new_tab_in(initial, None)
+    }
+
+    /// An empty tab in an explicit workspace, shown.
+    pub fn new_tab_in(&mut self, initial: Option<String>, workspace: Option<PathBuf>) -> u64 {
+        let mut tab = self.make(None, Default::default(), initial);
+        self.apply_workspace_caches(&mut tab, workspace.as_deref());
+        tab.workspace = workspace;
         self.add(tab)
     }
 
     /// A tab for a session, filled from its history, shown.
+    #[cfg(test)]
     pub fn open_tab(
         &mut self,
         session: String,
         selection: Selection,
         events: Vec<Event>,
     ) -> Effects {
+        self.open_tab_in(session, selection, events, None)
+    }
+
+    /// A tab for a session with an explicit workspace override, filled from its history, shown.
+    pub fn open_tab_in(
+        &mut self,
+        session: String,
+        selection: Selection,
+        events: Vec<Event>,
+        workspace: Option<PathBuf>,
+    ) -> Effects {
         let mut tab = self.make(Some(session), selection, None);
+        self.apply_workspace_caches(&mut tab, workspace.as_deref());
+        tab.workspace = workspace;
         let effects = tab.load(events);
         let id = self.add(tab);
         tag(id, effects)
@@ -586,11 +784,24 @@ impl App {
         name: Option<String>,
         profile: String,
     ) -> Effects {
+        self.open_acp_tab_in(session, name, profile, None)
+    }
+
+    /// Open a newly created ACP session with an explicit workspace override.
+    pub fn open_acp_tab_in(
+        &mut self,
+        session: String,
+        name: Option<String>,
+        profile: String,
+        workspace: Option<PathBuf>,
+    ) -> Effects {
         self.note_name(&session, name.clone());
         let mut tab = self.make(Some(session), (None, None), None);
         tab.name = name;
         tab.backend = Some("acp".to_owned());
         tab.backend_profile = Some(profile);
+        self.apply_workspace_caches(&mut tab, workspace.as_deref());
+        tab.workspace = workspace;
         let effects = tab.load(Vec::new());
         let id = self.add(tab);
         tag(id, effects)
@@ -659,6 +870,7 @@ impl App {
         self.close_board();
         self.peeks.clear();
         self.close_file_popups();
+        self.file_peek = None;
         let left_file = self.active_file.take().is_some();
         let left_terminal = self.active_terminal.take().is_some();
         if index < self.tabs.len() && (index != self.active || left_file || left_terminal) {
@@ -708,7 +920,7 @@ impl App {
         self.file_peek = None;
         let id = self.next_id;
         self.next_id += 1;
-        let ws = workspace.unwrap_or_else(|| self.cfg.workspace.clone());
+        let ws = workspace.unwrap_or_else(|| self.active_workspace().to_path_buf());
         let (rows, cols) = if self.layout.terminal_area.width >= MIN_TERMINAL_COLS
             && self.layout.terminal_area.height >= MIN_TERMINAL_ROWS
         {
@@ -755,6 +967,7 @@ impl App {
         self.close_board();
         self.peeks.clear();
         self.close_file_popups();
+        self.file_peek = None;
         let left_file = self.active_file.take().is_some();
         if self.active_terminal != Some(id) || left_file {
             self.active_terminal = Some(id);
@@ -1146,6 +1359,7 @@ impl App {
         self.leave();
         self.close_board();
         self.peeks.clear();
+        self.file_peek = None;
         let left_terminal = self.active_terminal.take().is_some();
         if self.active_file != Some(id) || left_terminal {
             self.close_file_popups();
@@ -1450,7 +1664,7 @@ impl App {
                         Some("文件有未保存修改，请先 Ctrl+S 保存后再生成跨 Agent 交接包".into());
                     return Vec::new();
                 }
-                let expected_ws = self.cfg.workspace.to_string_lossy().into_owned();
+                let expected_ws = self.active_workspace().to_string_lossy().into_owned();
                 let tab = &mut self.tabs[self.active];
                 let Some(session) = tab.session.clone() else {
                     self.hint = Some("当前标签还没有会话，请先发送一条消息后再生成交接".into());
@@ -1523,7 +1737,8 @@ impl App {
                 };
                 self.active_file = None;
                 self.active_terminal = None;
-                self.new_tab(None);
+                let ws = self.inherited_workspace();
+                self.new_tab_in(None, ws);
                 self.tabs[self.active].editor.set(&prompt);
                 self.hint = Some(if ref_only {
                     "已在新会话预填位置引用（未发送，请检查后 Enter 提交）".into()
@@ -1737,7 +1952,7 @@ impl App {
         mode_name: &str,
         line: Option<usize>,
     ) -> Effects {
-        let workspace = self.cfg.workspace.to_string_lossy().into_owned();
+        let workspace = self.active_workspace().to_string_lossy().into_owned();
         let norm = files::normalize_rel(raw_path, &workspace);
         if norm.is_empty() {
             self.hint = Some("文件路径不能为空".into());
@@ -1830,7 +2045,7 @@ impl App {
 
     fn open_file_mode(&mut self, raw: &str, peek: bool) -> Effects {
         let (primary, line, exact_literal) = files::split_path_line(raw);
-        let workspace = self.cfg.workspace.to_string_lossy().into_owned();
+        let workspace = self.active_workspace().to_string_lossy().into_owned();
         // Always probe the exact literal (e.g. `notes:2`) before interpreting `:2` as a line
         // number, unless the caller quoted the path or there is no `:line` suffix.
         let (chosen, initial_line, fallback, fallback_line) = if let Some(literal) = exact_literal {
@@ -2022,7 +2237,7 @@ impl App {
         }
         let id = self.next_id;
         self.next_id += 1;
-        let workspace = self.cfg.workspace.to_string_lossy().into_owned();
+        let workspace = self.active_workspace().to_string_lossy().into_owned();
         let origin_session = (!self.standalone).then(|| self.tabs[self.active].id);
         let doc = FileDoc::new_artifact(
             id,
@@ -2047,7 +2262,7 @@ impl App {
     fn open_sources_workbench(&mut self, focus_url: Option<&str>) {
         let origin_session = (!self.standalone).then(|| self.tabs[self.active].id);
         let content = self.tabs[self.active].web_search_sources_markdown(focus_url);
-        let workspace = self.cfg.workspace.to_string_lossy().into_owned();
+        let workspace = self.active_workspace().to_string_lossy().into_owned();
         if let Some(existing) = self
             .files
             .iter_mut()
@@ -2132,7 +2347,7 @@ impl App {
 
     /// Open the `/files` fuzzy picker using `workspace_files` and trigger a refresh.
     pub fn open_files_picker(&mut self) -> Effects {
-        let rows: Vec<PickerRow> = self
+        let rows: Vec<PickerRow> = self.tabs[self.active]
             .workspace_files
             .iter()
             .map(|path| PickerRow {
@@ -2506,6 +2721,7 @@ impl App {
 
     /// The shown tab goes away; its session carries on in the daemon.
     pub fn close(&mut self) -> Effects {
+        self.file_peek = None;
         if self.active_file.is_some() {
             return self.close_active_file();
         }
@@ -2513,6 +2729,7 @@ impl App {
             return self.close_terminal(tid);
         }
         self.restore_palette_draft();
+        self.tabs[self.active].cancel_queue_edit();
         let closed_id = self.tabs[self.active].id;
         let cancel_btw = self.tabs[self.active].btw.pending.is_some();
         self.leave();
@@ -2641,8 +2858,10 @@ impl App {
                             self.hint = Some("另存路径不能为空".into());
                             return Vec::new();
                         }
-                        let norm =
-                            files::normalize_rel(trimmed, &self.cfg.workspace.to_string_lossy());
+                        let norm = files::normalize_rel(
+                            trimmed,
+                            &self.active_workspace().to_string_lossy(),
+                        );
                         return self.save_file(doc_id, None, Some(norm));
                     }
                     FilePrompt::Search { doc_id, buf } => {
@@ -2698,8 +2917,10 @@ impl App {
                             self.hint = Some("导出路径不能为空".into());
                             return Vec::new();
                         }
-                        let norm =
-                            files::normalize_rel(trimmed, &self.cfg.workspace.to_string_lossy());
+                        let norm = files::normalize_rel(
+                            trimmed,
+                            &self.active_workspace().to_string_lossy(),
+                        );
                         if let Some(doc) = self.file(doc_id) {
                             match doc.export_table_subset(norm) {
                                 Ok(req) => {
@@ -3130,6 +3351,13 @@ impl App {
                     return self.leader_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
                 }
                 PaletteAction::Ctrl(ch) => {
+                    if matches!(ch, 't' | 'o')
+                        && (self.active_file.is_some() || self.active_terminal.is_some())
+                    {
+                        self.active_file = None;
+                        self.active_terminal = None;
+                        self.shown();
+                    }
                     return self.key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL));
                 }
                 _ => {}
@@ -3824,7 +4052,8 @@ impl App {
         let id = self.tabs[self.active].id;
         match key.code {
             KeyCode::Char('n') => {
-                self.new_tab(None);
+                let ws = self.inherited_workspace();
+                self.new_tab_in(None, ws);
             }
             KeyCode::Char('t') => return self.open_terminal(None),
             KeyCode::Char('k') => self.open_palette(),
@@ -3875,7 +4104,10 @@ impl App {
             }
             _ if self.active_file.is_some() || self.active_terminal.is_some() => {}
             KeyCode::Char('e') => {
-                return vec![(id, Effect::Edit(self.tabs[self.active].editor.expanded()))];
+                return vec![(
+                    id,
+                    Effect::Edit(self.tabs[self.active].editor.expanded_pastes()),
+                )];
             }
             KeyCode::Char('z') => self.tabs[self.active].editor.cycle_height(),
             KeyCode::Char('m') => {
@@ -4037,7 +4269,9 @@ impl App {
         }
         if local_y < usize::from(self.layout.body_buf.area.height) {
             let row = super::view::row_symbols(&self.layout.body_buf, local_y);
-            if let Some(hit) = files::path_at_column(&row, local_x, &self.workspace_files) {
+            if let Some(hit) =
+                files::path_at_column(&row, local_x, &self.tabs[self.active].workspace_files)
+            {
                 return self.open_file_peek(&hit);
             }
         }
@@ -4439,11 +4673,12 @@ impl App {
     }
 
     fn fill_search_project(&mut self) {
+        let project = self.active_workspace().to_string_lossy().into_owned();
         if let Some(Popup::Picker(picker)) = self.tabs[self.active].popups.last_mut()
             && let PickerKind::Search(search) = &mut picker.kind
             && search.current_project.is_none()
         {
-            search.current_project = Some(self.cfg.workspace.to_string_lossy().into_owned());
+            search.current_project = Some(project);
         }
     }
 
@@ -4494,7 +4729,8 @@ impl App {
         for effect in effects {
             match effect {
                 Effect::Open(None) => {
-                    self.new_tab(None);
+                    let ws = self.inherited_workspace_for(id);
+                    self.new_tab_in(None, ws);
                 }
                 Effect::Open(Some(session)) => match self.tab_of(&session) {
                     Some(index) => self.switch(index),
@@ -4553,6 +4789,27 @@ impl App {
                 Effect::NewTerminal => out.extend(self.open_terminal(None)),
                 Effect::Attention => {
                     self.jump_attention();
+                }
+                Effect::FavoriteAnswer {
+                    mut workspace,
+                    session_id,
+                    seq,
+                    question,
+                    answer,
+                } => {
+                    if workspace.is_empty() {
+                        workspace = self.active_workspace().to_string_lossy().into_owned();
+                    }
+                    out.push((
+                        id,
+                        Effect::FavoriteAnswer {
+                            workspace,
+                            session_id,
+                            seq,
+                            question,
+                            answer,
+                        },
+                    ));
                 }
                 effect => out.push((id, effect)),
             }
@@ -4687,7 +4944,7 @@ impl App {
             match key.code {
                 KeyCode::Esc => board.input = None,
                 KeyCode::Enter if key.modifiers.is_empty() => {
-                    let (session, tell, text) = (session.clone(), tell.clone(), editor.text());
+                    let (session, tell, text) = (session.clone(), tell.clone(), editor.expanded());
                     if text.trim().is_empty() {
                         return Vec::new();
                     }

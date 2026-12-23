@@ -34,6 +34,42 @@ function formatLocalSpec(date: Date): string {
   return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}:00`;
 }
 
+function formatLocalRfc3339(date: Date): string {
+  const offsetMin = -date.getTimezoneOffset();
+  const sign = offsetMin >= 0 ? "+" : "-";
+  const absMin = Math.abs(offsetMin);
+  const tzH = pad2(Math.floor(absMin / 60));
+  const tzM = pad2(absMin % 60);
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}T${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}${sign}${tzH}:${tzM}`;
+}
+
+function parseLocalDateTimeInput(value: string): Date | null {
+  const match =
+    /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?$/.exec(
+      value.trim(),
+    );
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = match[6] ? Number(match[6]) : 0;
+  const d = new Date(year, month - 1, day, hour, minute, second, 0);
+  if (
+    Number.isNaN(d.getTime()) ||
+    d.getFullYear() !== year ||
+    d.getMonth() !== month - 1 ||
+    d.getDate() !== day ||
+    d.getHours() !== hour ||
+    d.getMinutes() !== minute ||
+    d.getSeconds() !== second
+  ) {
+    return null;
+  }
+  return d;
+}
+
 function formatDatetimeLocalInput(date: Date): string {
   return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}T${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
 }
@@ -41,20 +77,13 @@ function formatDatetimeLocalInput(date: Date): string {
 function getTomorrowMorningSpec(): string {
   const d = new Date();
   d.setDate(d.getDate() + 1);
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} 09:00:00`;
+  d.setHours(9, 0, 0, 0);
+  return formatLocalRfc3339(d);
 }
 
 function datetimeLocalToSpec(value: string): string {
-  const trimmed = value.trim();
-  if (!trimmed) return "";
-  const normalized = trimmed.replace("T", " ");
-  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(normalized)) {
-    return `${normalized}:00`;
-  }
-  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(normalized)) {
-    return normalized;
-  }
-  return normalized;
+  const parsed = parseLocalDateTimeInput(value);
+  return parsed ? formatLocalRfc3339(parsed) : "";
 }
 
 const AT_PRESETS: Array<{ id: string; label: string; spec: () => string }> = [
@@ -193,8 +222,7 @@ export const ScheduleSendPopover: React.FC<ScheduleSendPopoverProps> = ({
         }
       }
       const spec = datetimeLocalToSpec(customDateTime);
-      const parsed = new Date(customDateTime);
-      if (!spec || Number.isNaN(parsed.getTime())) {
+      if (!spec) {
         setErrorMsg("请选择有效的本地触发时间");
         return null;
       }
@@ -471,8 +499,10 @@ export const ScheduleSendPopover: React.FC<ScheduleSendPopoverProps> = ({
               ? `预设: ${AT_PRESETS.find((p) => p.id === atPresetId)?.label ?? ""}`
               : mode === "at"
                 ? (() => {
-                    const d = new Date(customDateTime || Date.now());
-                    return !Number.isNaN(d.getTime()) ? formatLocalSpec(d).slice(0, 16) : "请选择有效时间";
+                    const d = customDateTime
+                      ? parseLocalDateTimeInput(customDateTime)
+                      : new Date();
+                    return d ? formatLocalSpec(d).slice(0, 16) : "请选择有效时间";
                   })()
                 : `${repeatKind} ${repeatSpec}`}
           </span>

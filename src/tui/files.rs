@@ -1569,21 +1569,39 @@ impl FileDoc {
             return;
         }
         let needle = self.search_query.to_lowercase();
+        if needle.is_empty() {
+            self.search_current = 0;
+            return;
+        }
         for (idx, line) in self.text.lines().enumerate() {
-            let lower = line.to_lowercase();
+            let mut lower = String::with_capacity(line.len());
+            let mut orig_ranges: Vec<(usize, usize)> = Vec::with_capacity(line.len());
+            for (orig_start, ch) in line.char_indices() {
+                let orig_end = orig_start + ch.len_utf8();
+                for lc in ch.to_lowercase() {
+                    let lc_start = lower.len();
+                    lower.push(lc);
+                    for _ in lc_start..lower.len() {
+                        orig_ranges.push((orig_start, orig_end));
+                    }
+                }
+            }
             let mut from = 0usize;
             while let Some(pos) = lower[from..].find(&needle) {
                 let start = from + pos;
                 let end = start + needle.len();
-                // Map only when byte offsets stay valid inside the original line.
-                if start <= line.len()
-                    && end <= line.len()
-                    && line.is_char_boundary(start)
-                    && line.is_char_boundary(end)
+                let orig_start = orig_ranges[start].0;
+                let orig_end = orig_ranges[end - 1].1;
+                if line.is_char_boundary(orig_start)
+                    && line.is_char_boundary(orig_end)
+                    && self
+                        .search_matches
+                        .last()
+                        .is_none_or(|&(l, _, prev_end)| l != idx + 1 || orig_start >= prev_end)
                 {
-                    self.search_matches.push((idx + 1, start, end));
+                    self.search_matches.push((idx + 1, orig_start, orig_end));
                 }
-                from = start + needle.len().max(1);
+                from = end;
             }
         }
         if self.search_current >= self.search_matches.len() {
@@ -3618,5 +3636,17 @@ mod tests {
         assert!(doc.edit_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL)));
         assert_eq!(doc.text, "abc");
         assert!(!doc.is_dirty());
+    }
+
+    #[test]
+    fn search_matches_map_variable_length_non_ascii_case_offsets() {
+        let mut doc = FileDoc::new(1, None, "/ws".into(), "note.txt".into(), None, None);
+        doc.apply_read("note.txt".into(), "rev1".into(), "İabc\nẞxyz\n".as_bytes());
+        assert_eq!(doc.run_search("ABC"), 1);
+        assert_eq!(doc.search_matches, vec![(1, 2, 5)]);
+        assert_eq!(doc.run_search("ß"), 1);
+        assert_eq!(doc.search_matches, vec![(2, 0, 3)]);
+        assert_eq!(doc.run_search("XYZ"), 1);
+        assert_eq!(doc.search_matches, vec![(2, 3, 6)]);
     }
 }

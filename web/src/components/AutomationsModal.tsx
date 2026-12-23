@@ -39,10 +39,47 @@ function pad2(n: number): string {
   return String(n).padStart(2, "0");
 }
 
+function formatLocalRfc3339(date: Date): string {
+  const offsetMin = -date.getTimezoneOffset();
+  const sign = offsetMin >= 0 ? "+" : "-";
+  const absMin = Math.abs(offsetMin);
+  const tzH = pad2(Math.floor(absMin / 60));
+  const tzM = pad2(absMin % 60);
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}T${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}${sign}${tzH}:${tzM}`;
+}
+
+function parseLocalDateTimeInput(value: string): Date | null {
+  const match =
+    /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?$/.exec(
+      value.trim(),
+    );
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = match[6] ? Number(match[6]) : 0;
+  const d = new Date(year, month - 1, day, hour, minute, second, 0);
+  if (
+    Number.isNaN(d.getTime()) ||
+    d.getFullYear() !== year ||
+    d.getMonth() !== month - 1 ||
+    d.getDate() !== day ||
+    d.getHours() !== hour ||
+    d.getMinutes() !== minute ||
+    d.getSeconds() !== second
+  ) {
+    return null;
+  }
+  return d;
+}
+
 function getTomorrowMorningSpec(): string {
   const d = new Date();
   d.setDate(d.getDate() + 1);
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} 09:00:00`;
+  d.setHours(9, 0, 0, 0);
+  return formatLocalRfc3339(d);
 }
 
 function formatCountdown(nextAtMs: number, nowMs: number): string {
@@ -81,7 +118,7 @@ function runStatusBadge(status: string): {
   fg: string;
 } {
   const low = status.toLowerCase();
-  if (low === "done" || low === "completed" || low === "ok") {
+  if (low === "done" || low === "completed" || low === "ok" || low === "finished") {
     return { label: status, bg: "var(--ok-soft)", fg: "var(--ok)" };
   }
   if (low === "running" || low === "active") {
@@ -140,6 +177,16 @@ export const AutomationsModal: React.FC<AutomationsModalProps> = ({
   const [creating, setCreating] = useState(false);
 
   const effectiveScope: ScopeFilter = scope === "current" && activeSessionId ? "current" : "all";
+  const prevActiveSessionIdRef = useRef(activeSessionId);
+
+  useEffect(() => {
+    if (prevActiveSessionIdRef.current !== activeSessionId) {
+      prevActiveSessionIdRef.current = activeSessionId;
+      if (effectiveScope === "current" && filterScheduleId) {
+        setFilterScheduleId(null);
+      }
+    }
+  }, [activeSessionId, effectiveScope, filterScheduleId]);
 
   const selectableSessions = useMemo(
     () => sessions.filter((s) => s.archived_at == null),
@@ -196,6 +243,23 @@ export const AutomationsModal: React.FC<AutomationsModalProps> = ({
       return curSelectable[0]?.session_id || curSessions[0]?.session_id || "";
     });
   }, [open]);
+
+  // Sync target session when sessions list resolves asynchronously.
+  useEffect(() => {
+    if (!open || selectableSessions.length === 0) return;
+    setTargetSessionId((cur) => {
+      if (cur && selectableSessions.some((s) => s.session_id === cur)) {
+        return cur;
+      }
+      if (
+        activeSessionId &&
+        selectableSessions.some((s) => s.session_id === activeSessionId)
+      ) {
+        return activeSessionId;
+      }
+      return selectableSessions[0].session_id;
+    });
+  }, [open, selectableSessions, activeSessionId]);
 
   // Escape to close modal.
   useEffect(() => {
@@ -300,12 +364,15 @@ export const AutomationsModal: React.FC<AutomationsModalProps> = ({
       pushToast("warn", "请选择目标会话");
       return;
     }
-    const spec = createSpec.trim();
+    const rawSpec = createSpec.trim();
     const prompt = createPrompt.trim();
-    if (!spec || !prompt) {
+    if (!rawSpec || !prompt) {
       pushToast("warn", "请填写触发规则与指令内容");
       return;
     }
+    const localAtDate =
+      createKind === "at" ? parseLocalDateTimeInput(rawSpec) : null;
+    const spec = localAtDate ? formatLocalRfc3339(localAtDate) : rawSpec;
     setCreating(true);
     try {
       const info = await rpc.call("schedule/add", {
@@ -382,7 +449,17 @@ export const AutomationsModal: React.FC<AutomationsModalProps> = ({
               <button
                 type="button"
                 disabled={!activeSessionId}
-                onClick={() => setScope("current")}
+                onClick={() => {
+                  setScope("current");
+                  if (filterScheduleId) {
+                    const matched = schedulesData?.schedules?.find(
+                      (s) => s.id === filterScheduleId,
+                    );
+                    if (!matched || matched.session_id !== activeSessionId) {
+                      setFilterScheduleId(null);
+                    }
+                  }
+                }}
                 className="rounded-md px-2 py-1 font-medium disabled:opacity-40"
                 style={{
                   background: effectiveScope === "current" ? "var(--accent-soft)" : "transparent",

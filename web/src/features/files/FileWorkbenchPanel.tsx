@@ -10,7 +10,7 @@ import { json as jsonLang } from "@codemirror/lang-json";
 import { markdown as mdLang } from "@codemirror/lang-markdown";
 import { css as cssLang } from "@codemirror/lang-css";
 import { html as htmlLang } from "@codemirror/lang-html";
-import { createTwoFilesPatch } from "diff";
+import { createTwoFilesPatch, diffArrays } from "diff";
 import {
   AlertTriangle,
   AtSign,
@@ -54,6 +54,34 @@ import { FileTree } from "./FileTree";
 import { praxisCodeMirrorTheme } from "./cmTheme";
 import { copyText } from "@/utils/clipboard";
 import { isExternalWorkspacePath, normalizeWorkspacePath } from "../../utils/workspacePath";
+import {
+  clearWorkspaceDirtyTab,
+  clearWorkspaceTabCache,
+  getWorkspaceDirtyTab,
+  hasAnyUnsavedFileEdits,
+  hasUnsavedFileEditsForWorkspace,
+  isTabDirty,
+  isTabReadOnly,
+  mountedPanelDirty,
+  nextFileEditVersion,
+  subscribeUnsavedFileEdits,
+  subscribeWorkspaceFileSync,
+  syncUnsavedFileEditsState,
+  unregisterWorkspacePanel,
+  upsertWorkspaceTabs,
+  workspaceTabCache,
+  type FileViewMode,
+  type LineEnding,
+  type MixedLineMeta,
+  type OpenFileTab,
+} from "./fileWorkbenchCache";
+
+export {
+  clearWorkspaceTabCache,
+  hasAnyUnsavedFileEdits,
+  hasUnsavedFileEditsForWorkspace,
+  subscribeUnsavedFileEdits,
+};
 
 const CsvTableWorkbench = lazy(() => import("./CsvTableWorkbench"));
 
@@ -211,9 +239,187 @@ function base64ToBytes(b64: string): Uint8Array | null {
   }
 }
 
+function normalizeLineEndings(text: string): {
+  text: string;
+  lineEnding: LineEnding;
+  mixedLineMeta?: MixedLineMeta;
+} {
+  let crlfCount = 0;
+  let lfCount = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) {
+      if (i > 0 && text.charCodeAt(i - 1) === 13) {
+        crlfCount++;
+      } else {
+        lfCount++;
+      }
+    }
+  }
+  if (crlfCount === 0) {
+    return { text, lineEnding: "\n" };
+  }
+  if (lfCount === 0) {
+    return { text: text.replace(/\r\n/g, "\n"), lineEnding: "\r\n" };
+  }
+
+  const originalLines: string[] = [];
+  const originalLineEndings: Array<"\n" | "\r\n" | ""> = [];
+  const parts: string[] = [];
+  let lineStart = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) {
+      const isCrlf = i > 0 && text.charCodeAt(i - 1) === 13;
+      const lineEnd = isCrlf ? i - 1 : i;
+      const lineContent = text.slice(lineStart, lineEnd);
+      originalLines.push(lineContent);
+      originalLineEndings.push(isCrlf ? "\r\n" : "\n");
+      parts.push(lineContent, "\n");
+      lineStart = i + 1;
+    }
+  }
+  const lastLine = text.slice(lineStart);
+  originalLines.push(lastLine);
+  originalLineEndings.push("");
+  parts.push(lastLine);
+
+  const defaultEnding: "\n" | "\r\n" = crlfCount > lfCount ? "\r\n" : "\n";
+  return {
+    text: parts.join(""),
+    lineEnding: "mixed",
+    mixedLineMeta: { originalLines, originalLineEndings, defaultEnding },
+  };
+}
+
+function matchMiddleLineIndices(
+  newMid: string[],
+  origMid: string[],
+): Array<[number, number]> {
+  if (newMid.length === 0 || origMid.length === 0) return [];
+  const changes = diffArrays(origMid, newMid);
+  const matches: Array<[number, number]> = [];
+  let origIdx = 0;
+  let newIdx = 0;
+  for (const part of changes) {
+    const count = part.count ?? part.value.length;
+    if (part.added) {
+      newIdx += count;
+    } else if (part.removed) {
+      origIdx += count;
+    } else {
+      for (let k = 0; k < count; k++) {
+        matches.push([newIdx + k, origIdx + k]);
+      }
+      newIdx += count;
+      origIdx += count;
+    }
+  }
+  return matches;
+}
+
+function restoreLineEndings(
+  text: string,
+  lineEnding: LineEnding,
+  mixedLineMeta?: MixedLineMeta,
+): string {
+  if (lineEnding === "\r\n") {
+    return text.replace(/\r\n/g, "\n").replace(/\n/g, "\r\n");
+  }
+  if (lineEnding !== "mixed" || !mixedLineMeta) {
+    return text;
+  }
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const { originalLines, originalLineEndings, defaultEnding } = mixedLineMeta;
+  const newLen = lines.length;
+  const origLen = originalLines?.length ?? 0;
+
+  if (!originalLines || origLen === 0) {
+    const parts: string[] = [];
+    for (let i = 0; i < newLen; i++) {
+      parts.push(lines[i]);
+      if (i < newLen - 1) {
+        const orig = i < originalLineEndings.length ? originalLineEndings[i] : "";
+        parts.push(orig || defaultEnding);
+      }
+    }
+    return parts.join("");
+  }
+
+  let prefix = 0;
+  while (prefix < newLen && prefix < origLen && lines[prefix] === originalLines[prefix]) {
+    prefix++;
+  }
+
+  let suffix = 0;
+  while (
+    prefix + suffix < newLen &&
+    prefix + suffix < origLen &&
+    lines[newLen - 1 - suffix] === originalLines[origLen - 1 - suffix]
+  ) {
+    suffix++;
+  }
+
+  const newMidLen = newLen - prefix - suffix;
+  const origMidLen = origLen - prefix - suffix;
+  const midEndings: Array<"\n" | "\r\n" | ""> = new Array(Math.max(0, newMidLen)).fill("");
+
+  if (newMidLen > 0 && origMidLen > 0) {
+    const newMid = lines.slice(prefix, prefix + newMidLen);
+    const origMid = originalLines.slice(prefix, prefix + origMidLen);
+    const anchors = matchMiddleLineIndices(newMid, origMid);
+    anchors.push([newMidLen, origMidLen]);
+    let prevNew = -1;
+    let prevOrig = -1;
+    for (const [anchorNew, anchorOrig] of anchors) {
+      const gapNew = anchorNew - prevNew - 1;
+      const gapOrig = anchorOrig - prevOrig - 1;
+      if (gapNew > 0 && gapNew === gapOrig) {
+        for (let k = 0; k < gapNew; k++) {
+          midEndings[prevNew + 1 + k] =
+            originalLineEndings[prefix + prevOrig + 1 + k] ?? "";
+        }
+      }
+      if (anchorNew < newMidLen && anchorOrig < origMidLen) {
+        midEndings[anchorNew] = originalLineEndings[prefix + anchorOrig] ?? "";
+      }
+      prevNew = anchorNew;
+      prevOrig = anchorOrig;
+    }
+  }
+
+  const parts: string[] = [];
+  for (let i = 0; i < newLen; i++) {
+    parts.push(lines[i]);
+    if (i < newLen - 1) {
+      let orig: "\n" | "\r\n" | "" = "";
+      if (i < prefix) {
+        orig = originalLineEndings[i] ?? "";
+      } else if (i >= newLen - suffix) {
+        const origIdx = origLen - (newLen - i);
+        orig = originalLineEndings[origIdx] ?? "";
+      } else {
+        orig = midEndings[i - prefix] ?? "";
+      }
+      parts.push(orig || defaultEnding);
+    }
+  }
+  return parts.join("");
+}
+
 type DecodedFileContent =
-  | { kind: "utf8"; text: string }
-  | { kind: "lossy"; text: string }
+  | {
+      kind: "utf8";
+      text: string;
+      lineEnding: LineEnding;
+      mixedLineMeta?: MixedLineMeta;
+      hasBom: boolean;
+    }
+  | {
+      kind: "lossy";
+      text: string;
+      lineEnding: LineEnding;
+      mixedLineMeta?: MixedLineMeta;
+      hasBom: boolean;
+    }
   | { kind: "binary" };
 
 function decodeFileBytes(bytes: Uint8Array, path: string): DecodedFileContent {
@@ -236,12 +442,18 @@ function decodeFileBytes(bytes: Uint8Array, path: string): DecodedFileContent {
     return { kind: "binary" };
   }
 
+  const hasBom =
+    bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
+  const payload = hasBom ? bytes.subarray(3) : bytes;
+
   try {
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    return { kind: "utf8", text };
+    const rawText = new TextDecoder("utf-8", { fatal: true }).decode(payload);
+    const { text, lineEnding, mixedLineMeta } = normalizeLineEndings(rawText);
+    return { kind: "utf8", text, lineEnding, mixedLineMeta, hasBom };
   } catch {
-    const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
-    return { kind: "lossy", text };
+    const rawText = new TextDecoder("utf-8", { fatal: false }).decode(payload);
+    const { text, lineEnding, mixedLineMeta } = normalizeLineEndings(rawText);
+    return { kind: "lossy", text, lineEnding, mixedLineMeta, hasBom };
   }
 }
 
@@ -358,8 +570,23 @@ async function fetchRawPreviewChunk(
   return { bytes: out, totalBytes, truncated };
 }
 
-function encodeUtf8Base64(text: string): string {
-  const bytes = new TextEncoder().encode(text);
+function encodeUtf8Base64(
+  text: string,
+  lineEnding: LineEnding = "\n",
+  hasBom = false,
+  mixedLineMeta?: MixedLineMeta,
+): string {
+  const bodyBytes = new TextEncoder().encode(
+    restoreLineEndings(text, lineEnding, mixedLineMeta),
+  );
+  let bytes = bodyBytes;
+  if (hasBom) {
+    bytes = new Uint8Array(3 + bodyBytes.length);
+    bytes[0] = 0xef;
+    bytes[1] = 0xbb;
+    bytes[2] = 0xbf;
+    bytes.set(bodyBytes, 3);
+  }
   let bin = "";
   const chunk = 0x8000;
   for (let i = 0; i < bytes.length; i += chunk) {
@@ -433,36 +660,11 @@ function isDirectMediaPath(path: string): boolean {
   return isRasterImagePath(path) || isPdfPath(path) || isAudioPath(path) || isVideoPath(path);
 }
 
-type FileViewMode = "preview" | "split" | "source" | "table" | "tree";
-
-interface OpenFileTab {
-  path: string;
-  revision: string | null;
-  mediaReloadNonce?: number;
-  savedContent: string;
-  content: string;
-  isBinary: boolean;
-  isLossyUtf8: boolean;
-  truncatedInfo: { previewBytes: number; totalBytes: number | null } | null;
-  mode: FileViewMode;
-  imgZoom: number;
-  logFilter: string;
-  logFollow: boolean;
-  conflictDiskContent: string | null;
-  conflictDiskRev: string | null;
-  externalChangedRev: string | null;
-  dismissedExternalRev: string | null;
-  autoRefreshedAt: number | null;
-  pendingLine: number | null;
-}
-
-function isTabReadOnly(tab: OpenFileTab): boolean {
-  return (
-    tab.isBinary ||
-    tab.isLossyUtf8 ||
-    Boolean(tab.truncatedInfo) ||
-    isExternalWorkspacePath(tab.path)
-  );
+function isEditableElement(el: Element | null): boolean {
+  if (!el) return false;
+  const tag = el.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  return el instanceof HTMLElement && el.isContentEditable;
 }
 
 function defaultModeForPath(path: string, requested?: "preview" | "source" | "table"): FileViewMode {
@@ -513,9 +715,6 @@ function resolveDesktopFilePath(workspace: string, filePath: string): string {
   const cleanWs = workspace.replace(/\/+$/, "");
   return cleanWs ? `${cleanWs}/${filePath}` : filePath;
 }
-
-// Preserve open file tabs & dirty buffers per workspace when toggling Drawer <-> Full-Screen Studio
-const workspaceTabCache = new Map<string, { tabs: OpenFileTab[]; activePath: string | null }>();
 
 const InlineImagePreview: React.FC<{
   src: string;
@@ -757,6 +956,10 @@ export const FileWorkbenchPanel: React.FC<{
     });
   };
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const instanceIdRef = useRef<symbol | null>(null);
+  if (!instanceIdRef.current) {
+    instanceIdRef.current = Symbol("FileWorkbenchPanel");
+  }
   const findInputRef = useRef<HTMLInputElement | null>(null);
   const handoffMenuRef = useRef<HTMLDivElement | null>(null);
   const tabsRef = useRef<OpenFileTab[]>(tabs);
@@ -809,18 +1012,13 @@ export const FileWorkbenchPanel: React.FC<{
     return () => clearTimeout(t);
   }, [confirmRefreshPath, activePath]);
 
-  // Sync open tabs to workspace cache so drawer <-> full-screen preserves all tabs and dirty edits
-  useEffect(() => {
-    if (workspace) {
-      workspaceTabCache.set(workspace, { tabs, activePath });
-    }
-  }, [workspace, tabs, activePath]);
-
   const cmRef = useRef<ReactCodeMirrorRef | null>(null);
   const activeTab = useMemo(
     () => tabs.find((t) => t.path === activePath) ?? null,
     [tabs, activePath],
   );
+  const activeTabRef = useRef<OpenFileTab | null>(activeTab);
+  activeTabRef.current = activeTab;
   const dirty = Boolean(activeTab && !isTabReadOnly(activeTab) && activeTab.content !== activeTab.savedContent);
   const hasAnyDirty = useMemo(
     () => tabs.some((t) => !isTabReadOnly(t) && t.content !== t.savedContent),
@@ -831,9 +1029,106 @@ export const FileWorkbenchPanel: React.FC<{
     [tabs],
   );
 
+  // Sync open tabs to workspace cache so drawer <-> full-screen preserves all tabs and dirty edits
+  useEffect(() => {
+    if (workspace && instanceIdRef.current) {
+      upsertWorkspaceTabs(workspace, instanceIdRef.current, tabs, activePath);
+    }
+    if (instanceIdRef.current) {
+      mountedPanelDirty.set(instanceIdRef.current, hasAnyDirty);
+    }
+    syncUnsavedFileEditsState();
+  }, [workspace, tabs, activePath, hasAnyDirty]);
+
+  useEffect(() => {
+    const id = instanceIdRef.current;
+    return () => {
+      if (workspace && id) {
+        unregisterWorkspacePanel(workspace, id);
+      }
+      if (id) {
+        mountedPanelDirty.delete(id);
+      }
+      syncUnsavedFileEditsState();
+    };
+  }, [workspace]);
+
+  // Receive live edits / saves / clears from sibling panels mounted for the same workspace
+  useEffect(() => {
+    if (!workspace) return;
+    return subscribeWorkspaceFileSync(workspace, (event) => {
+      if (event.sourcePanelId && event.sourcePanelId === instanceIdRef.current) return;
+      setTabs((prev) => {
+        const idx = prev.findIndex((t) => t.path === event.path);
+        if (idx === -1) return prev;
+        const local = prev[idx];
+        const localVersion = local.editVersion ?? 0;
+
+        if (event.tab === null) {
+          if (!isTabDirty(local) || localVersion > event.editVersion) return prev;
+          const next = [...prev];
+          next[idx] = {
+            ...local,
+            content: local.savedContent,
+            editVersion: Math.max(localVersion, event.editVersion),
+          };
+          return next;
+        }
+
+        const incoming = event.tab;
+        const incomingVersion = incoming.editVersion ?? 0;
+        if (incomingVersion < localVersion) return prev;
+        if (
+          incomingVersion === localVersion &&
+          local.content === incoming.content &&
+          local.savedContent === incoming.savedContent &&
+          local.revision === incoming.revision
+        ) {
+          return prev;
+        }
+        if (isTabDirty(local) && !isTabDirty(incoming) && localVersion > incomingVersion) {
+          return prev;
+        }
+
+        const next = [...prev];
+        next[idx] = {
+          ...local,
+          revision: incoming.revision,
+          savedContent: incoming.savedContent,
+          content: incoming.content,
+          lineEnding: incoming.lineEnding,
+          mixedLineMeta: incoming.mixedLineMeta,
+          hasBom: incoming.hasBom,
+          isBinary: incoming.isBinary,
+          isLossyUtf8: incoming.isLossyUtf8,
+          editVersion: incoming.editVersion,
+          conflictDiskContent: incoming.conflictDiskContent,
+          conflictDiskRev: incoming.conflictDiskRev,
+          externalChangedRev: incoming.externalChangedRev,
+          dismissedExternalRev: incoming.dismissedExternalRev,
+        };
+        return next;
+      });
+    });
+  }, [workspace]);
+
   const patchActiveTab = (patch: Partial<OpenFileTab>) => {
     if (!activePath) return;
     setTabs((prev) => prev.map((t) => (t.path === activePath ? { ...t, ...patch } : t)));
+  };
+
+  const updateActiveTabContent = (val: string) => {
+    if (!activePath) return;
+    setTabs((prev) =>
+      prev.map((t) => {
+        if (t.path !== activePath || isTabReadOnly(t) || t.content === val) return t;
+        return {
+          ...t,
+          content: val,
+          editVersion: nextFileEditVersion(),
+        };
+      }),
+    );
   };
 
   // Query full workspace file list (no 160-item flat truncation)
@@ -874,17 +1169,6 @@ export const FileWorkbenchPanel: React.FC<{
     return map;
   }, [gitStatus]);
 
-  // Warn before accidental reload/close when any tab has unsaved changes
-  useEffect(() => {
-    if (!hasAnyDirty) return;
-    const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      e.preventDefault();
-      e.returnValue = "";
-    };
-    window.addEventListener("beforeunload", onBeforeUnload);
-    return () => window.removeEventListener("beforeunload", onBeforeUnload);
-  }, [hasAnyDirty]);
-
   // Auto-clear subtle "synced from disk" badge after 4s
   useEffect(() => {
     if (!activeTab?.autoRefreshedAt) return;
@@ -906,12 +1190,53 @@ export const FileWorkbenchPanel: React.FC<{
     const reqPath = normalizeWorkspacePath(rawPath, workspace);
     if (!reqPath) return;
 
+    const currentTabBeforeLoad = tabsRef.current.find((t) => t.path === reqPath);
+    const sharedDirtyBeforeLoad = getWorkspaceDirtyTab(workspace, reqPath);
+    const wasDirtyBeforeLoad = Boolean(
+      (currentTabBeforeLoad && isTabDirty(currentTabBeforeLoad)) ||
+        (sharedDirtyBeforeLoad && isTabDirty(sharedDirtyBeforeLoad)),
+    );
+    const baseEditVersion = Math.max(
+      sharedDirtyBeforeLoad?.editVersion ?? 0,
+      currentTabBeforeLoad?.editVersion ?? 0,
+    );
+
+    const hasNewerDirtyForPath = (pathToCheck: string): boolean => {
+      const latestDirty = getWorkspaceDirtyTab(workspace, pathToCheck);
+      const latestLocal = tabsRef.current.find((t) => t.path === pathToCheck);
+      if (
+        latestDirty &&
+        isTabDirty(latestDirty) &&
+        (!wasDirtyBeforeLoad || (latestDirty.editVersion ?? 0) > baseEditVersion)
+      ) {
+        return true;
+      }
+      if (
+        latestLocal &&
+        isTabDirty(latestLocal) &&
+        (!wasDirtyBeforeLoad || (latestLocal.editVersion ?? 0) > baseEditVersion)
+      ) {
+        return true;
+      }
+      return false;
+    };
+
     const activateTab = (nextTab: OpenFileTab) => {
-      setTabs((prev) => {
-        const exists = prev.some((t) => t.path === nextTab.path);
-        return exists ? prev.map((t) => (t.path === nextTab.path ? nextTab : t)) : [...prev, nextTab];
+      const versionedTab: OpenFileTab = {
+        ...nextTab,
+        editVersion: nextTab.editVersion ?? nextFileEditVersion(),
+      };
+      clearWorkspaceDirtyTab(workspace, versionedTab.path, baseEditVersion, {
+        sourcePanelId: instanceIdRef.current ?? undefined,
+        skipSyncNotify: true,
       });
-      setActivePath(nextTab.path);
+      setTabs((prev) => {
+        const exists = prev.some((t) => t.path === versionedTab.path);
+        return exists
+          ? prev.map((t) => (t.path === versionedTab.path ? versionedTab : t))
+          : [...prev, versionedTab];
+      });
+      setActivePath(versionedTab.path);
       setShowBrowser(false);
       setMediaErrorKey(null);
       if (typeof window !== "undefined" && window.innerWidth < 768) {
@@ -927,6 +1252,8 @@ export const FileWorkbenchPanel: React.FC<{
         mediaReloadNonce: Date.now(),
         savedContent: "",
         content: "",
+        lineEnding: "\n",
+        hasBom: false,
         isBinary: true,
         isLossyUtf8: false,
         truncatedInfo: null,
@@ -949,36 +1276,40 @@ export const FileWorkbenchPanel: React.FC<{
       let relPath = reqPath;
       let revision: string | null = null;
       let text = "";
+      let lineEnding: LineEnding = "\n";
+      let mixedLineMeta: MixedLineMeta | undefined;
+      let hasBom = false;
       let isBinary = false;
       let isLossyUtf8 = false;
       let truncatedInfo: OpenFileTab["truncatedInfo"] = null;
+
+      const applyDecoded = (decoded: DecodedFileContent) => {
+        if (decoded.kind === "utf8") {
+          text = decoded.text;
+          lineEnding = decoded.lineEnding;
+          mixedLineMeta = decoded.mixedLineMeta;
+          hasBom = decoded.hasBom;
+        } else if (decoded.kind === "lossy") {
+          text = decoded.text;
+          lineEnding = decoded.lineEnding;
+          mixedLineMeta = decoded.mixedLineMeta;
+          hasBom = decoded.hasBom;
+          isLossyUtf8 = true;
+        } else {
+          isBinary = true;
+        }
+      };
 
       try {
         const res = await rpc.call("workspace/fileRead", { workspace, path: reqPath });
         relPath = res.path || reqPath;
         revision = res.revision;
-        const decoded = decodeBase64ForTab(res.bytes_base64 ?? "", relPath);
-        if (decoded.kind === "utf8") {
-          text = decoded.text;
-        } else if (decoded.kind === "lossy") {
-          text = decoded.text;
-          isLossyUtf8 = true;
-        } else {
-          isBinary = true;
-        }
+        applyDecoded(decodeBase64ForTab(res.bytes_base64 ?? "", relPath));
       } catch (err) {
         if (!isRpcSizeLimitError(err)) throw err;
         const chunk = await fetchRawPreviewChunk(workspace, reqPath, OVERSIZED_PREVIEW_BYTES);
         const previewBytes = chunk.truncated ? trimIncompleteTrailingUtf8(chunk.bytes) : chunk.bytes;
-        const decoded = decodeFileBytes(previewBytes, reqPath);
-        if (decoded.kind === "utf8") {
-          text = decoded.text;
-        } else if (decoded.kind === "lossy") {
-          text = decoded.text;
-          isLossyUtf8 = true;
-        } else {
-          isBinary = true;
-        }
+        applyDecoded(decodeFileBytes(previewBytes, reqPath));
         truncatedInfo = {
           previewBytes: previewBytes.length,
           totalBytes: chunk.totalBytes,
@@ -991,11 +1322,19 @@ export const FileWorkbenchPanel: React.FC<{
           ? "source"
           : defaultModeForPath(relPath, requestedMode);
 
+      if (hasNewerDirtyForPath(relPath) || (relPath !== reqPath && hasNewerDirtyForPath(reqPath))) {
+        pushToast("info", "文件在刷新期间已被修改，已保留最新未保存内容");
+        return;
+      }
+
       activateTab({
         path: relPath,
         revision,
         savedContent: text,
         content: text,
+        lineEnding,
+        mixedLineMeta,
+        hasBom,
         isBinary,
         isLossyUtf8,
         truncatedInfo,
@@ -1045,6 +1384,11 @@ export const FileWorkbenchPanel: React.FC<{
             const nextBinary = decoded.kind === "binary";
             const nextLossy = decoded.kind === "lossy";
             const nextText = decoded.kind === "binary" ? latestTab.content : decoded.text;
+            const nextLineEnding =
+              decoded.kind === "binary" ? latestTab.lineEnding : decoded.lineEnding;
+            const nextMixedLineMeta =
+              decoded.kind === "binary" ? latestTab.mixedLineMeta : decoded.mixedLineMeta;
+            const nextHasBom = decoded.kind === "binary" ? latestTab.hasBom : decoded.hasBom;
             setTabs((prev) =>
               prev.map((t) => {
                 if (t.path !== tab.path) return t;
@@ -1059,8 +1403,12 @@ export const FileWorkbenchPanel: React.FC<{
                   revision: res.revision,
                   savedContent: nextText,
                   content: nextText,
+                  lineEnding: nextLineEnding,
+                  mixedLineMeta: nextMixedLineMeta,
+                  hasBom: nextHasBom,
                   isBinary: nextBinary,
                   isLossyUtf8: nextLossy,
+                  editVersion: nextFileEditVersion(),
                   externalChangedRev: null,
                   autoRefreshedAt: Date.now(),
                 };
@@ -1127,7 +1475,7 @@ export const FileWorkbenchPanel: React.FC<{
     const relPath = normalizeWorkspacePath(rawPath, workspace);
     if (!relPath) return;
     const existing = tabsRef.current.find((t) => t.path === relPath);
-    if (existing && !isTabReadOnly(existing) && existing.content !== existing.savedContent) {
+    if (existing && isTabDirty(existing)) {
       setActivePath(relPath);
       setShowBrowser(false);
       if (typeof window !== "undefined" && window.innerWidth < 768) {
@@ -1148,6 +1496,27 @@ export const FileWorkbenchPanel: React.FC<{
       }
       return;
     }
+    const sharedDirty = getWorkspaceDirtyTab(workspace, relPath);
+    if (sharedDirty && isTabDirty(sharedDirty)) {
+      const nextTab: OpenFileTab =
+        requestedMode || line
+          ? {
+              ...sharedDirty,
+              mode: requestedMode ? defaultModeForPath(relPath, requestedMode) : sharedDirty.mode,
+              pendingLine: line ?? sharedDirty.pendingLine,
+            }
+          : sharedDirty;
+      setTabs((prev) => {
+        const exists = prev.some((t) => t.path === relPath);
+        return exists ? prev.map((t) => (t.path === relPath ? nextTab : t)) : [...prev, nextTab];
+      });
+      setActivePath(relPath);
+      setShowBrowser(false);
+      if (typeof window !== "undefined" && window.innerWidth < 768) {
+        setTreePinned(false);
+      }
+      return;
+    }
     void loadFile(relPath, requestedMode, line);
   };
 
@@ -1161,20 +1530,33 @@ export const FileWorkbenchPanel: React.FC<{
     }
   }, [openFileTarget?.nonce, workspace]);
 
+  const jumpToPendingLine = useCallback((view: EditorView) => {
+    const tab = activeTabRef.current;
+    if (!tab?.pendingLine) return;
+    if (tab.mode !== "source" && tab.mode !== "split") return;
+    const targetLine = Math.max(1, Math.min(tab.pendingLine, view.state.doc.lines));
+    const pos = view.state.doc.line(targetLine).from;
+    view.dispatch({
+      selection: { anchor: pos },
+      effects: EditorView.scrollIntoView(pos, { y: "center" }),
+    });
+    const targetPath = tab.path;
+    if (activeTabRef.current?.path === targetPath) {
+      activeTabRef.current = { ...activeTabRef.current, pendingLine: null };
+    }
+    setTabs((prev) =>
+      prev.map((t) => (t.path === targetPath ? { ...t, pendingLine: null } : t)),
+    );
+  }, []);
+
   // Honor pendingLine jump in CodeMirror once source editor mounts
   useEffect(() => {
     if (!activeTab?.pendingLine) return;
     if (activeTab.mode !== "source" && activeTab.mode !== "split") return;
     const view = cmRef.current?.view;
     if (!view) return;
-    const targetLine = Math.max(1, Math.min(activeTab.pendingLine, view.state.doc.lines));
-    const pos = view.state.doc.line(targetLine).from;
-    view.dispatch({
-      selection: { anchor: pos },
-      scrollIntoView: true,
-    });
-    patchActiveTab({ pendingLine: null });
-  }, [activeTab?.pendingLine, activeTab?.mode, activeTab?.path]);
+    jumpToPendingLine(view);
+  }, [activeTab?.pendingLine, activeTab?.mode, activeTab?.path, jumpToPendingLine]);
 
   // Log follow mode auto-refresh
   useEffect(() => {
@@ -1202,7 +1584,11 @@ export const FileWorkbenchPanel: React.FC<{
                     revision: res.revision,
                     content: decoded.text,
                     savedContent: decoded.text,
+                    lineEnding: decoded.lineEnding,
+                    mixedLineMeta: decoded.mixedLineMeta,
+                    hasBom: decoded.hasBom,
                     isLossyUtf8: decoded.kind === "lossy",
+                    editVersion: nextFileEditVersion(),
                   }
                 : t,
             ),
@@ -1222,11 +1608,30 @@ export const FileWorkbenchPanel: React.FC<{
         workspace,
         path: activeTab.path,
         expected_revision: expected,
-        bytes_base64: encodeUtf8Base64(activeTab.content),
+        bytes_base64: encodeUtf8Base64(
+          activeTab.content,
+          activeTab.lineEnding,
+          activeTab.hasBom,
+          activeTab.mixedLineMeta,
+        ),
+      });
+      const nextLineState =
+        activeTab.lineEnding === "mixed"
+          ? normalizeLineEndings(
+              restoreLineEndings(activeTab.content, activeTab.lineEnding, activeTab.mixedLineMeta),
+            )
+          : { lineEnding: activeTab.lineEnding, mixedLineMeta: undefined };
+      const savedVersion = activeTab.editVersion ?? 0;
+      clearWorkspaceDirtyTab(workspace, activeTab.path, savedVersion, {
+        sourcePanelId: instanceIdRef.current ?? undefined,
+        skipSyncNotify: true,
       });
       patchActiveTab({
         revision: res.revision,
         savedContent: activeTab.content,
+        lineEnding: nextLineState.lineEnding,
+        mixedLineMeta: nextLineState.mixedLineMeta,
+        editVersion: nextFileEditVersion(),
         conflictDiskContent: null,
         conflictDiskRev: null,
         externalChangedRev: null,
@@ -1275,16 +1680,36 @@ export const FileWorkbenchPanel: React.FC<{
         workspace,
         path: nextPath,
         expected_revision: null,
-        bytes_base64: encodeUtf8Base64(activeTab.content),
+        bytes_base64: encodeUtf8Base64(
+          activeTab.content,
+          activeTab.lineEnding,
+          activeTab.hasBom,
+          activeTab.mixedLineMeta,
+        ),
       });
       setSaveAsOpen(false);
       setSaveAsPath("");
       pushToast("ok", `已另存为 ${nextPath}`);
+      const nextLineState =
+        activeTab.lineEnding === "mixed"
+          ? normalizeLineEndings(
+              restoreLineEndings(activeTab.content, activeTab.lineEnding, activeTab.mixedLineMeta),
+            )
+          : { lineEnding: activeTab.lineEnding, mixedLineMeta: undefined };
+      const expectedSaveAsVersion =
+        activeTab.path === nextPath ? (activeTab.editVersion ?? 0) : undefined;
+      clearWorkspaceDirtyTab(workspace, nextPath, expectedSaveAsVersion, {
+        sourcePanelId: instanceIdRef.current ?? undefined,
+        skipSyncNotify: true,
+      });
       const newTab: OpenFileTab = {
         ...activeTab,
         path: nextPath,
         revision: res.revision,
         savedContent: activeTab.content,
+        lineEnding: nextLineState.lineEnding,
+        mixedLineMeta: nextLineState.mixedLineMeta,
+        editVersion: nextFileEditVersion(),
         isLossyUtf8: false,
         truncatedInfo: null,
         conflictDiskContent: null,
@@ -1304,6 +1729,12 @@ export const FileWorkbenchPanel: React.FC<{
   };
 
   const performCloseTab = (path: string) => {
+    const target = tabs.find((t) => t.path === path);
+    if (target && isTabDirty(target)) {
+      clearWorkspaceDirtyTab(workspace, path, target.editVersion ?? 0, {
+        sourcePanelId: instanceIdRef.current ?? undefined,
+      });
+    }
     const next = tabs.filter((t) => t.path !== path);
     setTabs(next);
     setConfirmClosePath((cur) => (cur === path ? null : cur));
@@ -1350,7 +1781,7 @@ export const FileWorkbenchPanel: React.FC<{
       }
       return line;
     });
-    patchActiveTab({ content: updated.join("\n") });
+    updateActiveTabContent(updated.join("\n"));
   };
 
   const runFileHandoff = async (
@@ -1404,9 +1835,11 @@ export const FileWorkbenchPanel: React.FC<{
     };
     try {
       const created = await rpc.call("session/create", { workspace });
-      selectSession(created.session_id);
+      const targetWs = created.workspace || workspace;
+      selectSession(created.session_id, { workspace: targetWs });
+      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
       await rpc.call("turn/start", {
-        workspace,
+        workspace: targetWs,
         session_id: created.session_id,
         turn: { message: promptMap[target] },
         client_msg_id: newClientMsgId(),
@@ -1548,9 +1981,15 @@ export const FileWorkbenchPanel: React.FC<{
       const st = shortcutStateRef.current;
 
       if (key === "s" && st.canSave) {
-        e.preventDefault();
-        if (st.dirty && !st.saving) {
-          void saveFileRef.current(false);
+        const activeEl = document.activeElement;
+        const insidePanel = Boolean(panelRef.current && activeEl && panelRef.current.contains(activeEl));
+        const singleUnfocusedSave =
+          mountedPanelDirty.size === 1 && !isEditableElement(activeEl);
+        if (insidePanel || singleUnfocusedSave) {
+          e.preventDefault();
+          if (st.dirty && !st.saving) {
+            void saveFileRef.current(false);
+          }
         }
         return;
       }
@@ -1600,6 +2039,7 @@ export const FileWorkbenchPanel: React.FC<{
           value={findQuery}
           onChange={(e) => setFindQuery(e.target.value)}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
             if (e.key === "Enter") {
               e.preventDefault();
               jumpToFindMatch(findIndex + (e.shiftKey ? -1 : 1));
@@ -1744,6 +2184,14 @@ export const FileWorkbenchPanel: React.FC<{
                 <button
                   type="button"
                   onClick={() => {
+                    if (!isTabDirty(t)) {
+                      const sharedDirty = getWorkspaceDirtyTab(workspace, t.path);
+                      if (sharedDirty && isTabDirty(sharedDirty)) {
+                        setTabs((prev) =>
+                          prev.map((tab) => (tab.path === t.path ? sharedDirty : tab)),
+                        );
+                      }
+                    }
                     setActivePath(t.path);
                     setShowBrowser(false);
                     if (typeof window !== "undefined" && window.innerWidth < 768) {
@@ -2325,6 +2773,7 @@ export const FileWorkbenchPanel: React.FC<{
                 value={saveAsPath}
                 onChange={(e) => setSaveAsPath(e.target.value)}
                 onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                   if (e.key === "Enter") void commitSaveAs();
                   if (e.key === "Escape") {
                     e.preventDefault();
@@ -2733,8 +3182,9 @@ export const FileWorkbenchPanel: React.FC<{
                     readOnly={isTabReadOnly(activeTab)}
                     theme={cmTheme}
                     extensions={cmExtensions}
+                    onCreateEditor={(view) => jumpToPendingLine(view)}
                     onChange={(val) => {
-                      if (!isTabReadOnly(activeTab)) patchActiveTab({ content: val });
+                      if (!isTabReadOnly(activeTab)) updateActiveTabContent(val);
                     }}
                     height="100%"
                     basicSetup={{
@@ -2771,7 +3221,7 @@ export const FileWorkbenchPanel: React.FC<{
                   isTsv={activeTab.path.toLowerCase().endsWith(".tsv")}
                   readOnly={isTabReadOnly(activeTab)}
                   onChangeContent={(val) => {
-                    if (!isTabReadOnly(activeTab)) patchActiveTab({ content: val });
+                    if (!isTabReadOnly(activeTab)) updateActiveTabContent(val);
                   }}
                 />
               </Suspense>
@@ -2819,8 +3269,9 @@ export const FileWorkbenchPanel: React.FC<{
                     readOnly={Boolean(filteredLogInfo) || isTabReadOnly(activeTab)}
                     theme={cmTheme}
                     extensions={cmExtensions}
+                    onCreateEditor={(view) => jumpToPendingLine(view)}
                     onChange={(val) => {
-                      if (!filteredLogInfo && !isTabReadOnly(activeTab)) patchActiveTab({ content: val });
+                      if (!filteredLogInfo && !isTabReadOnly(activeTab)) updateActiveTabContent(val);
                     }}
                     height="100%"
                     basicSetup={{

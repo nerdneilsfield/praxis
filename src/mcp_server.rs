@@ -17,9 +17,8 @@ use crate::{
             ForumCreateReplyResult, ForumGetParams, ForumGetResult, ForumListParams,
             ForumListResult, HandoffFormat, HandoffResult, SearchScope, SessionHandoffParams,
             SessionHistoryAroundParams, SessionHistoryAroundResult, SessionIdParams,
-            SessionPeerControlParams, SessionPeersResult, SessionResolveParams,
-            SessionResolveResult, SessionSearchParams, SessionSearchResult, SessionsListParams,
-            SessionsListResult, WorkspaceConfigParams,
+            SessionPeersResult, SessionResolveParams, SessionResolveResult, SessionSearchParams,
+            SessionSearchResult, SessionsListParams, SessionsListResult, WorkspaceConfigParams,
         },
     },
     todo::TodoInput,
@@ -824,13 +823,6 @@ When you need workflow details, call `praxis_skills_read` with \"praxis-acp\" \
             .map(|raw| Mode::parse(&raw).map_err(|e| e.to_string()))
             .transpose()?;
 
-        if profile.is_some() && mode.is_some() {
-            return Err(
-                "mode cannot be set at spawn time for external ACP profiles; use praxis_session_send or change mode after spawn"
-                    .to_owned(),
-            );
-        }
-
         let turn_id = self.resolve_active_turn_id().await;
         let spawned: AgentSpawnResult = self
             .rpc_request(
@@ -847,22 +839,10 @@ When you need workflow details, call `praxis_skills_read` with \"praxis-acp\" \
                     worktree,
                     group: None,
                     profile,
+                    mode: mode.map(|m| m.as_str().to_owned()),
                 },
             )
             .await?;
-
-        if let Some(mode) = mode {
-            let _: ControlApplyResult = self
-                .rpc_request(
-                    "session/peerControl",
-                    SessionPeerControlParams {
-                        session_id: self.session_id.clone(),
-                        target: spawned.session_id.clone(),
-                        control: ControlOp::SetMode(mode),
-                    },
-                )
-                .await?;
-        }
 
         pretty_json(&spawned)
     }
@@ -1789,7 +1769,7 @@ fn tool_definitions() -> Vec<Value> {
                     },
                     "model": {
                         "type": "string",
-                        "description": "Optional model override for a native child session."
+                        "description": "Optional model override for the child session."
                     },
                     "effort": {
                         "type": "string",
@@ -1802,7 +1782,7 @@ fn tool_definitions() -> Vec<Value> {
                     "mode": {
                         "type": "string",
                         "enum": ["build", "plan"],
-                        "description": "Optional initial operating mode (build or plan) for native child sessions."
+                        "description": "Optional initial operating mode (build or plan) for the child session."
                     }
                 },
                 "required": ["prompt"],
@@ -2649,7 +2629,7 @@ mod tests {
         assert_eq!(bad_args["id"], 11);
         assert_eq!(bad_args["error"]["code"], -32602);
 
-        let profile_with_mode = server
+        let invalid_mode = server
             .handle_message(json!({
                 "jsonrpc": "2.0",
                 "id": 12,
@@ -2659,19 +2639,19 @@ mod tests {
                     "arguments": {
                         "prompt": "do work",
                         "profile": "codex",
-                        "mode": "plan"
+                        "mode": "invalid"
                     }
                 }
             }))
             .await
-            .expect("profile+mode error");
-        assert_eq!(profile_with_mode["id"], 12);
-        assert_eq!(profile_with_mode["result"]["isError"], true);
+            .expect("invalid mode error");
+        assert_eq!(invalid_mode["id"], 12);
+        assert_eq!(invalid_mode["result"]["isError"], true);
         assert!(
-            profile_with_mode["result"]["content"][0]["text"]
+            invalid_mode["result"]["content"][0]["text"]
                 .as_str()
                 .unwrap()
-                .contains("external ACP profiles")
+                .contains("invalid mode")
         );
     }
 

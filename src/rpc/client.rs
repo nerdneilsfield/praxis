@@ -5,11 +5,11 @@ use super::{
     types::{
         ClientInfo, DaemonStatusResult, DaemonStopResult, EventsWatchParams, ForumCreatePostParams,
         ForumCreatePostResult, ForumCreateReplyParams, ForumCreateReplyResult,
-        ForumDeletePostParams, ForumDeletePostResult, ForumGetParams, ForumGetResult,
-        ForumListParams, ForumListResult, ForumUpdatePostParams, ForumUpdatePostResult,
-        InitializeParams, InitializeResult, SessionArchiveParams, SessionArchiveResult,
-        SessionNotification, SessionSubscribeParams, SessionsListParams, SessionsListResult,
-        WatchNotification,
+        ForumDeletePostParams, ForumDeletePostResult, ForumFavoriteParams, ForumFavoriteResult,
+        ForumGetParams, ForumGetResult, ForumListParams, ForumListResult, ForumUpdatePostParams,
+        ForumUpdatePostResult, InitializeParams, InitializeResult, SessionArchiveParams,
+        SessionArchiveResult, SessionNotification, SessionSubscribeParams, SessionsListParams,
+        SessionsListResult, WatchNotification, WorkspaceCreateParams, WorkspaceCreateResult,
     },
 };
 #[cfg(feature = "local")]
@@ -453,6 +453,24 @@ impl RpcClient {
             .await
     }
 
+    pub async fn forum_favorite(
+        &self,
+        params: ForumFavoriteParams,
+    ) -> std::result::Result<ForumFavoriteResult, RpcClientError> {
+        self.inner
+            .request("forum/favorite", NamedParams(params))
+            .await
+    }
+
+    pub async fn workspace_create(
+        &self,
+        params: WorkspaceCreateParams,
+    ) -> std::result::Result<WorkspaceCreateResult, RpcClientError> {
+        self.inner
+            .request("workspace/create", NamedParams(params))
+            .await
+    }
+
     pub async fn subscribe_session(
         &self,
         session_id: impl Into<String>,
@@ -556,7 +574,18 @@ impl RpcTarget {
                 tracing::debug!(host = %host, "connecting remote daemon over ssh");
                 let mut cmd = Command::new("ssh");
                 // `--` keeps a host that starts with `-` from being read as an option.
-                cmd.args(["-T", "--", host, REMOTE_PROXY_COMMAND]);
+                cmd.args([
+                    "-T",
+                    "-o",
+                    "ConnectTimeout=15",
+                    "-o",
+                    "ServerAliveInterval=15",
+                    "-o",
+                    "ServerAliveCountMax=3",
+                    "--",
+                    host,
+                    REMOTE_PROXY_COMMAND,
+                ]);
                 let client = RpcClient::connect_stdio_command(
                     &mut cmd,
                     client_name,

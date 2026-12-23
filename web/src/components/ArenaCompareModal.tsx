@@ -30,6 +30,7 @@ interface CatalogModel {
 interface ArenaSlotState {
   sessionId: string | null;
   turnId: string | null;
+  turnStarted: boolean;
   model: string;
   status: "idle" | "running" | "done" | "error" | "cancelled";
   committedText: string;
@@ -43,6 +44,7 @@ function createInitialSlot(model = ""): ArenaSlotState {
   return {
     sessionId: null,
     turnId: null,
+    turnStarted: false,
     model,
     status: "idle",
     committedText: "",
@@ -117,6 +119,7 @@ export const ArenaCompareModal: React.FC<ArenaCompareModalProps> = ({
 
   const subsRef = useRef<ActiveSubscription[]>([]);
   const runGenRef = useRef(0);
+  const adoptedSessionIdRef = useRef<string | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const slotsRef = useRef({ A: slotA, B: slotB });
   slotsRef.current = { A: slotA, B: slotB };
@@ -130,21 +133,26 @@ export const ArenaCompareModal: React.FC<ArenaCompareModalProps> = ({
     }
   }, []);
 
+  const cancelUnadoptedRunningSlots = useCallback(() => {
+    const cur = slotsRef.current;
+    const adoptedId = adoptedSessionIdRef.current;
+    for (const slot of [cur.A, cur.B]) {
+      if (slot.status === "running" && slot.sessionId && slot.sessionId !== adoptedId) {
+        void rpc
+          .call("turn/cancel", {
+            session_id: slot.sessionId,
+            ...(slot.turnId ? { turn_id: slot.turnId } : {}),
+          })
+          .catch(() => {});
+      }
+    }
+  }, []);
+
   useEffect(() => {
     if (!open) {
       cleanupSubs();
       setStarting(false);
-      const cur = slotsRef.current;
-      for (const slot of [cur.A, cur.B]) {
-        if (slot.status === "running" && slot.sessionId) {
-          void rpc
-            .call("turn/cancel", {
-              session_id: slot.sessionId,
-              ...(slot.turnId ? { turn_id: slot.turnId } : {}),
-            })
-            .catch(() => {});
-        }
-      }
+      cancelUnadoptedRunningSlots();
       setSlotA((prev) => (prev.status === "running" ? { ...prev, status: "cancelled" } : prev));
       setSlotB((prev) => (prev.status === "running" ? { ...prev, status: "cancelled" } : prev));
       return;
@@ -163,11 +171,14 @@ export const ArenaCompareModal: React.FC<ArenaCompareModalProps> = ({
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [open, onClose, cleanupSubs]);
+  }, [open, onClose, cleanupSubs, cancelUnadoptedRunningSlots]);
 
   useEffect(() => {
-    return () => cleanupSubs();
-  }, [cleanupSubs]);
+    return () => {
+      cleanupSubs();
+      cancelUnadoptedRunningSlots();
+    };
+  }, [cleanupSubs, cancelUnadoptedRunningSlots]);
 
   const { data: modelsData, isLoading: modelsLoading } = useQuery({
     queryKey: ["models", workspace],
@@ -220,6 +231,9 @@ export const ArenaCompareModal: React.FC<ArenaCompareModalProps> = ({
         });
         if (runGenRef.current !== gen) return;
         const sessionId = created.session_id;
+        useAppStore
+          .getState()
+          .setSessionWorkspace(sessionId, created.workspace || workspace);
         setSlot((prev) => ({
           ...prev,
           sessionId,
@@ -256,6 +270,7 @@ export const ArenaCompareModal: React.FC<ArenaCompareModalProps> = ({
                 const text = typeof p.text === "string" && p.text.trim() ? p.text : null;
                 setSlot((prev) => ({
                   ...prev,
+                  turnStarted: true,
                   status: "done",
                   finalText: text ?? prev.finalText,
                   durationMs: Date.now() - startedAt,
@@ -289,9 +304,12 @@ export const ArenaCompareModal: React.FC<ArenaCompareModalProps> = ({
 
         if (runGenRef.current !== gen) {
           void sub.unsubscribe().catch(() => {});
-          return;
+          if (adoptedSessionIdRef.current !== sessionId) {
+            return;
+          }
+        } else {
+          subsRef.current.push(sub);
         }
-        subsRef.current.push(sub);
 
         const started = await rpc.call("turn/start", {
           workspace,
@@ -301,17 +319,22 @@ export const ArenaCompareModal: React.FC<ArenaCompareModalProps> = ({
           client_msg_id: newClientMsgId(),
         });
         if (runGenRef.current !== gen) {
-          void rpc
-            .call("turn/cancel", {
-              session_id: started.session_id || sessionId,
-              turn_id: started.turn_id,
-            })
-            .catch(() => {});
+          const adoptedId = adoptedSessionIdRef.current;
+          const targetSessionId = started.session_id || sessionId;
+          if (adoptedId !== sessionId && adoptedId !== targetSessionId) {
+            void rpc
+              .call("turn/cancel", {
+                session_id: targetSessionId,
+                turn_id: started.turn_id,
+              })
+              .catch(() => {});
+          }
           return;
         }
         setSlot((prev) => ({
           ...prev,
           turnId: started.turn_id,
+          turnStarted: true,
         }));
       } catch (err) {
         if (runGenRef.current !== gen) return;
@@ -344,6 +367,7 @@ export const ArenaCompareModal: React.FC<ArenaCompareModalProps> = ({
       pushToast("warn", "请输入对比提示词");
       return;
     }
+    adoptedSessionIdRef.current = null;
     cleanupSubs();
     const gen = runGenRef.current;
     setStarting(true);
@@ -361,9 +385,11 @@ export const ArenaCompareModal: React.FC<ArenaCompareModalProps> = ({
   };
 
   const adoptBranch = (slot: ArenaSlotState) => {
-    if (!slot.sessionId) return;
+    if (!slot.sessionId || (slot.status === "running" && !slot.turnStarted)) return;
+    adoptedSessionIdRef.current = slot.sessionId;
     cleanupSubs();
-    selectSession(slot.sessionId);
+    const targetWs = useAppStore.getState().sessionWorkspaces[slot.sessionId] || workspace;
+    selectSession(slot.sessionId, { workspace: targetWs });
     setViewMode("chat");
     void queryClient.invalidateQueries({ queryKey: ["sessions"] });
     onClose();
@@ -560,15 +586,20 @@ export const ArenaCompareModal: React.FC<ArenaCompareModalProps> = ({
                   {slot.sessionId && (
                     <button
                       type="button"
+                      disabled={slot.status === "running" && !slot.turnStarted}
                       onClick={() => adoptBranch(slot)}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium hover:bg-[var(--bg-hover)]"
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-50"
                       style={{
                         borderColor: "var(--accent-border)",
                         background: "var(--accent-soft)",
                         color: "var(--accent)",
                       }}
                     >
-                      <span>采纳此分支继续</span>
+                      <span>
+                        {slot.status === "running" && !slot.turnStarted
+                          ? "启动中..."
+                          : "采纳此分支继续"}
+                      </span>
                       <ArrowRight size={11} />
                     </button>
                   )}

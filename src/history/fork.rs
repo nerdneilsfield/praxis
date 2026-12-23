@@ -11,12 +11,30 @@ impl History {
         requested: Option<crate::rpc::types::ForkBoundary>,
     ) -> Result<crate::rpc::types::SessionForkResult> {
         let tx = self.db.unchecked_transaction()?;
-        let result = self.fork_position(turn, requested)?;
+        let (source_workspace, source_project, worktree_branch): (
+            String,
+            Option<String>,
+            Option<String>,
+        ) = tx.query_row(
+            "SELECT workspace, project, worktree_branch FROM sessions WHERE id=?1",
+            [&self.session],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let project = source_project.unwrap_or_else(|| source_workspace.clone());
+        // Forked sessions do not inherit an isolated git worktree directory; fall back to the main project workspace.
+        let target_workspace = if worktree_branch.is_some() {
+            project.clone()
+        } else {
+            source_workspace
+        };
+        let mut result = self.fork_position(turn, requested)?;
+        result.workspace = target_workspace.clone();
+        result.project = project.clone();
         let session = &result.session_id;
         tx.execute(
             "INSERT INTO sessions(id,workspace,project,config,snapshot_id,parent_session) \
-             SELECT ?1,workspace,project,config,snapshot_id,NULL FROM sessions WHERE id=?2",
-            params![session, self.session],
+             SELECT ?1,?2,?3,config,snapshot_id,NULL FROM sessions WHERE id=?4",
+            params![session, target_workspace, project, self.session],
         )?;
         if let Some(parent) = parent {
             tx.execute(
@@ -101,6 +119,8 @@ impl History {
             boundary: None,
             through_seq: self.last_seq(),
             draft: None,
+            workspace: String::new(),
+            project: String::new(),
         };
         let Some(turn) = &result.turn_id else {
             return Ok(result);
@@ -222,5 +242,79 @@ fn historical_fork_scopes_tools_pins_and_compaction() -> Result<()> {
             .any(|e| e.kind == "context_compact")
     );
     assert_eq!(fs::read_to_string(file)?, "future");
+    Ok(())
+}
+
+#[test]
+fn fork_normal_session_inherits_workspace_and_project() -> Result<()> {
+    use super::SessionConfig;
+    let root = tempfile::tempdir()?;
+    let state = root.path().join("state");
+    let h = History::create(
+        root.path(),
+        &state,
+        &SessionConfig::default(),
+        &json!({}),
+        None,
+    )?;
+    let (src_workspace, src_project): (String, String) = h.db.query_row(
+        "SELECT workspace, project FROM sessions WHERE id=?1",
+        [&h.session],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+
+    let forked = h.fork_at(None, &[], None, None)?;
+    assert_eq!(forked.workspace, src_workspace);
+    assert_eq!(forked.project, src_project);
+
+    let (fork_workspace, fork_project, fork_branch): (String, String, Option<String>) =
+        h.db.query_row(
+            "SELECT workspace, project, worktree_branch FROM sessions WHERE id=?1",
+            [&forked.session_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+    assert_eq!(fork_workspace, src_workspace);
+    assert_eq!(fork_project, src_project);
+    assert_eq!(fork_branch, None);
+    Ok(())
+}
+
+#[test]
+fn fork_worktree_session_falls_back_to_project_workspace() -> Result<()> {
+    use super::SessionConfig;
+    use std::fs;
+    let root = tempfile::tempdir()?;
+    let state = root.path().join("state");
+    let worktree_dir = state.join("worktrees").join("wt-src");
+    fs::create_dir_all(&worktree_dir)?;
+
+    let mut h = History::create(
+        root.path(),
+        &state,
+        &SessionConfig::default(),
+        &json!({}),
+        None,
+    )?;
+    let project: String = h.db.query_row(
+        "SELECT project FROM sessions WHERE id=?1",
+        [&h.session],
+        |r| r.get(0),
+    )?;
+    h.set_worktree(&worktree_dir, "praxis/wt-src", "HEAD")?;
+    assert_ne!(h.workspace.to_string_lossy(), project);
+
+    let forked = h.fork_at(None, &[], None, None)?;
+    assert_eq!(forked.workspace, project);
+    assert_eq!(forked.project, project);
+
+    let (fork_workspace, fork_project, fork_branch): (String, String, Option<String>) =
+        h.db.query_row(
+            "SELECT workspace, project, worktree_branch FROM sessions WHERE id=?1",
+            [&forked.session_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+    assert_eq!(fork_workspace, project);
+    assert_eq!(fork_project, project);
+    assert_eq!(fork_branch, None);
     Ok(())
 }

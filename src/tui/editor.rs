@@ -66,6 +66,12 @@ impl EditorSnapshot {
         self.images = merged;
         self.cursor = (0, 0);
     }
+
+    /// The text to send from this snapshot: image markers renumbered and
+    /// paste placeholders expanded.
+    pub fn expanded(&self) -> String {
+        expand_text(&self.text, &self.pastes, &self.images)
+    }
 }
 
 pub struct Editor {
@@ -243,23 +249,16 @@ impl Editor {
         }
     }
 
+    /// Expand paste placeholders without renumbering `[image #N]` markers,
+    /// so external editing preserves indices into `self.images`.
+    pub fn expanded_pastes(&self) -> String {
+        expand_pastes(self.text(), &self.pastes)
+    }
+
     /// The text to send: the placeholders replaced by what was pasted, and
     /// the image markers numbered again from 1 as `attached` lists the images.
     pub fn expanded(&self) -> String {
-        let mut text = self.text();
-        let mut number = 0;
-        for index in 0..self.images.len() {
-            let marker = format!("[image #{}]", index + 1);
-            if text.contains(&marker) {
-                number += 1;
-                text = text.replace(&marker, &format!("[image #{number}]"));
-            }
-        }
-        for (index, paste) in self.pastes.iter().enumerate() {
-            let lines = paste.lines().count();
-            text = text.replace(&format!("[粘贴 #{} · {lines} 行]", index + 1), paste);
-        }
-        text
+        expand_text(&self.text(), &self.pastes, &self.images)
     }
 
     /// The text to send. It is kept for the Up key and the box is emptied.
@@ -591,6 +590,27 @@ impl Editor {
     fn padding(&self, height: u16) -> u16 {
         u16::from(!self.framed() && self.density == Density::Normal && height >= 3)
     }
+}
+
+fn expand_pastes(mut text: String, pastes: &[String]) -> String {
+    for (index, paste) in pastes.iter().enumerate() {
+        let lines = paste.lines().count();
+        text = text.replace(&format!("[粘贴 #{} · {lines} 行]", index + 1), paste);
+    }
+    text
+}
+
+fn expand_text(raw: &str, pastes: &[String], images: &[EditorImage]) -> String {
+    let mut text = raw.to_owned();
+    let mut number = 0;
+    for index in 0..images.len() {
+        let marker = format!("[image #{}]", index + 1);
+        if text.contains(&marker) {
+            number += 1;
+            text = text.replace(&marker, &format!("[image #{number}]"));
+        }
+    }
+    expand_pastes(text, pastes)
 }
 
 fn prepend_parts(

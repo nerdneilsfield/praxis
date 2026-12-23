@@ -125,8 +125,18 @@ export function applyPortProxyAuthHeaders(
   } catch {
     return null;
   }
+  const normalizedProtocol =
+    parsed.protocol === "ws:"
+      ? "http:"
+      : parsed.protocol === "wss:"
+        ? "https:"
+        : parsed.protocol;
+  if (normalizedProtocol !== "http:" && normalizedProtocol !== "https:") {
+    return null;
+  }
+  const requestOrigin = `${normalizedProtocol}//${parsed.host}`;
   if (
-    parsed.origin !== auth.origin ||
+    requestOrigin !== auth.origin ||
     !parsed.pathname.startsWith("/api/ports/")
   ) {
     return null;
@@ -443,7 +453,7 @@ export class EmbeddedBrowserController {
       const ses = wc.session;
       this.webRequestSession = ses;
       ses.webRequest.onBeforeSendHeaders(
-        { urls: ["http://*/*", "https://*/*"] },
+        { urls: ["http://*/*", "https://*/*", "ws://*/*", "wss://*/*"] },
         (details, callback) => {
           if (this.disposed || this.view !== view) {
             callback({});

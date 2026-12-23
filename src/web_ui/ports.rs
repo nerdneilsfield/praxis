@@ -661,12 +661,17 @@ fn build_http_response(
     let (tx, rx) = mpsc::channel::<std::io::Result<Bytes>>(16);
     tokio::spawn(async move {
         let mut reader = UpstreamStreamReader::new(upstream, remainder);
-        let res = if is_chunked {
-            stream_chunked_body(&mut reader, &tx).await
-        } else if let Some(len) = content_length {
-            stream_exact_body(&mut reader, len, &tx).await
-        } else {
-            stream_eof_body(&mut reader, &tx).await
+        let res = tokio::select! {
+            _ = tx.closed() => Ok(()),
+            res = async {
+                if is_chunked {
+                    stream_chunked_body(&mut reader, &tx).await
+                } else if let Some(len) = content_length {
+                    stream_exact_body(&mut reader, len, &tx).await
+                } else {
+                    stream_eof_body(&mut reader, &tx).await
+                }
+            } => res,
         };
         if let Err(err) = res {
             let _ = tx.send(Err(err)).await;

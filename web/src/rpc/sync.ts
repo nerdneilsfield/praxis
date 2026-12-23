@@ -171,6 +171,7 @@ export class SessionSyncManager {
     this.desiredSessionId = sessionId;
     const gen = ++this.attachGen;
     if (this.sessionSub && this.sessionSub.sessionId !== sessionId) {
+      this.flushDeltasNow();
       const old = this.sessionSub;
       this.sessionSub = null;
       await old.sub.unsubscribe();
@@ -253,6 +254,11 @@ export class SessionSyncManager {
   }
 
   private async resubscribeAll(): Promise<void> {
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    this.deltaQueue.clear();
     this.watchSub = null;
     this.sessionSub = null;
     const gen = ++this.attachGen;
@@ -296,15 +302,30 @@ export class SessionSyncManager {
     const cur = useAppStore.getState().sessions[sessionId];
 
     // First open: load recent page via historyPage so huge sessions never dump all events into memory.
+    let pageLastSeq = 0;
     if (!cur.loaded) {
       try {
         const page = await rpc.call("session/historyPage", {
           session_id: sessionId,
           limit: 120,
         });
-        useAppStore.getState().prependHistoryPage(sessionId, page.events, page.has_more);
+        if (page.events.length > 0) {
+          pageLastSeq = page.events[page.events.length - 1].seq;
+        }
+        if (!useAppStore.getState().sessions[sessionId]?.detachedWindow) {
+          useAppStore.getState().prependHistoryPage(sessionId, page.events, page.has_more);
+        }
       } catch (err) {
         console.warn("session/historyPage failed:", err);
+        const isUnknownSession =
+          (err instanceof RpcError && (err.code === -32004 || err.dataCode === "not_found")) ||
+          /unknown session|not found/i.test(err instanceof Error ? err.message : String(err));
+        if (isUnknownSession) {
+          const msg = err instanceof Error ? err.message : String(err);
+          useAppStore.getState().setSessionLoadError(sessionId, msg || "会话不存在或已删除");
+          void this.queryClient.invalidateQueries({ queryKey: ["sessions"] });
+          return;
+        }
       }
     }
 
@@ -313,7 +334,11 @@ export class SessionSyncManager {
     }
 
     const latest = useAppStore.getState().sessions[sessionId];
-    const afterSeq = latest?.lastSeq ?? 0;
+    const afterSeq = Math.max(latest?.lastSeq ?? 0, pageLastSeq);
+    const subscribeParams =
+      latest?.detachedWindow && pageLastSeq === 0
+        ? { session_id: sessionId, after: 0, snapshot_only: true }
+        : { session_id: sessionId, after: afterSeq };
 
     // Fetch pending inbox + ui panels in parallel with subscription.
     void rpc
@@ -333,7 +358,7 @@ export class SessionSyncManager {
     try {
       const sub = await rpc.subscribe(
         "session/subscribe",
-        { session_id: sessionId, after: afterSeq },
+        subscribeParams,
         (notif) => this.handleSessionNotification(sessionId, notif),
       );
       if (gen !== this.attachGen || this.desiredSessionId !== sessionId) {
@@ -365,6 +390,10 @@ export class SessionSyncManager {
     const store = useAppStore.getState();
     if (notif.cursor <= store.lastGlobalCursor) return;
     store.setLastGlobalCursor(notif.cursor);
+    const watchWs = typeof notif.workspace === "string" ? notif.workspace.trim() : "";
+    if (watchWs && store.sessionWorkspaces[notif.session_id] !== watchWs) {
+      store.setSessionWorkspace(notif.session_id, watchWs);
+    }
 
     const payload = (notif.payload ?? {}) as Record<string, unknown>;
     if (notif.kind === "decision_opened") {
@@ -421,6 +450,7 @@ export class SessionSyncManager {
       const id = String(payload.decision_id ?? "");
       if (id) store.removeDecision(id);
     } else if (notif.kind === "turn_finished") {
+      this.deltaQueue.delete(notif.session_id);
       if (this.watchCaughtUp) {
         this.clearBackgroundBusy(store, notif.session_id, notif.turn_id);
       }
@@ -456,6 +486,7 @@ export class SessionSyncManager {
         );
       }
     } else if (notif.kind === "turn_failed") {
+      this.deltaQueue.delete(notif.session_id);
       if (this.watchCaughtUp) {
         this.clearBackgroundBusy(store, notif.session_id, notif.turn_id);
       }
@@ -485,6 +516,7 @@ export class SessionSyncManager {
         );
       }
     } else if (notif.kind === "turn_cancelled") {
+      this.deltaQueue.delete(notif.session_id);
       if (this.watchCaughtUp) {
         this.clearBackgroundBusy(store, notif.session_id, notif.turn_id);
       }
@@ -614,6 +646,8 @@ export class SessionSyncManager {
         this.scheduleInvalidate([
           `session-show:${sessionId}`,
           "workspace-diff",
+          "workspace-diff-file",
+          "session-diff",
           "workspace-git-status",
           "workspace-git",
         ]);
@@ -647,6 +681,8 @@ export class SessionSyncManager {
         model: notif.model,
         effort: notif.effort,
         progress: notif.progress,
+        committed_text: notif.committed_text,
+        committed_reasoning: notif.committed_reasoning,
       });
       if (notif.caught_up) {
         const latest = useAppStore.getState().sessions[sessionId];
@@ -664,6 +700,7 @@ export class SessionSyncManager {
     sessionId: string,
     turnId?: string | null,
   ): void {
+    this.deltaQueue.delete(sessionId);
     const existing = store.sessions[sessionId];
     if (!existing?.busy) return;
     if (turnId && existing.turnId && existing.turnId !== turnId) return;

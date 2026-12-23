@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  AlertTriangle,
   Archive,
   ArchiveRestore,
   ArrowDownToLine,
@@ -106,6 +107,7 @@ export const DiffPanel: React.FC<{
   const [newBranchName, setNewBranchName] = useState("");
   const [confirmDiscardPath, setConfirmDiscardPath] = useState<string | null>(null);
   const [gitMoreOpen, setGitMoreOpen] = useState(false);
+  const [outsideStagedExpanded, setOutsideStagedExpanded] = useState(false);
 
   const liveEvents = useAppStore((s) => (sessionId ? s.sessions[sessionId]?.events : undefined));
 
@@ -139,6 +141,13 @@ export const DiffPanel: React.FC<{
     setSelectedPath(null);
     setUntrackedPreviewPath(null);
     setConfirmDiscardPath(null);
+    setCommitRev("");
+    setScope((prev) => (prev === "commit" ? "head" : prev));
+    setCommitMsg("");
+    setCommitAmend(false);
+    setCreatingBranch(false);
+    setNewBranchName("");
+    setOutsideStagedExpanded(false);
   }, [workspace]);
 
   const { data: fileDiffRes, refetch: refetchPatch } = useQuery({
@@ -213,6 +222,13 @@ export const DiffPanel: React.FC<{
       setFromTurn(availableTurns[availableTurns.length - 1].turn_id);
     }
   }, [mode, fromTurn, availableTurns]);
+
+  useEffect(() => {
+    setFromTurn("");
+    setToTurn("");
+    setSelectedTurnFile(null);
+    setManualTurnInput(false);
+  }, [sessionId]);
 
   useEffect(() => {
     if (!diffTurnTarget) return;
@@ -311,7 +327,41 @@ export const DiffPanel: React.FC<{
       pushToast("warn", "请输入提交信息 (Commit message)");
       return;
     }
-    const ok = await runGit(commitAmend ? "修正提交 Amend" : "提交 Commit", {
+    if (gitBusy) return;
+    const commitLabel = commitAmend ? "修正提交 Amend" : "提交 Commit";
+    setGitBusy(commitLabel);
+    let scopeVerified = false;
+    try {
+      const fresh = await rpc.call("workspace/gitStatus", { workspace });
+      const getStagedSignature = (statusObj: typeof gitStatus | undefined): string => {
+        if (!statusObj) return "";
+        const inside = (statusObj.staged ?? []).map((f) => `in:${f.path}`);
+        const outside = (
+          (
+            statusObj as typeof statusObj & {
+              staged_outside_workspace?: string[] | null;
+            }
+          ).staged_outside_workspace ?? []
+        ).map((p) => `out:${p}`);
+        return [...inside, ...outside].sort().join("\n");
+      };
+      if (getStagedSignature(gitStatus) !== getStagedSignature(fresh)) {
+        queryClient.setQueryData(["workspace-git-status", workspace], fresh);
+        void refetch();
+        if (activePath && !untrackedPreviewPath) void refetchPatch();
+        pushToast("warn", "暂存区文件范围已更新，请确认后再点击提交");
+        return;
+      }
+      scopeVerified = true;
+    } catch (err) {
+      pushToast("error", `核对暂存区状态失败: ${err instanceof Error ? err.message : String(err)}`);
+      return;
+    } finally {
+      if (!scopeVerified) {
+        setGitBusy(null);
+      }
+    }
+    const ok = await runGit(commitLabel, {
       action: "commit",
       message: msg,
       amend: commitAmend,
@@ -348,6 +398,13 @@ export const DiffPanel: React.FC<{
   };
 
   const staged = gitStatus?.staged ?? [];
+  const stagedOutsideWorkspace =
+    (
+      gitStatus as
+        | (typeof gitStatus & { staged_outside_workspace?: string[] | null })
+        | undefined
+    )?.staged_outside_workspace ?? [];
+  const totalStagedCount = staged.length + stagedOutsideWorkspace.length;
   const unstaged = gitStatus?.unstaged ?? [];
   const untracked = gitStatus?.untracked ?? [];
   const commits = gitStatus?.commits ?? [];
@@ -733,6 +790,59 @@ export const DiffPanel: React.FC<{
             {/* Commit composer */}
             {gitStatus?.is_repo && (
               <div className="space-y-1.5">
+                {stagedOutsideWorkspace.length > 0 && (
+                  <div
+                    className="space-y-1 rounded-md border p-2 text-[11px]"
+                    style={{
+                      borderColor: "var(--warn)",
+                      background: "var(--warn-soft)",
+                      color: "var(--text-primary)",
+                    }}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex min-w-0 items-start gap-1.5">
+                        <AlertTriangle
+                          size={13}
+                          className="mt-0.5 shrink-0"
+                          style={{ color: "var(--warn)" }}
+                        />
+                        <span className="font-medium">
+                          当前工作区外另有 {stagedOutsideWorkspace.length} 个已暂存文件将随本次 Commit 一并提交
+                        </span>
+                      </div>
+                      {stagedOutsideWorkspace.length > 3 && (
+                        <button
+                          type="button"
+                          onClick={() => setOutsideStagedExpanded((v) => !v)}
+                          className="shrink-0 text-[10px] hover:underline"
+                          style={{ color: "var(--accent)" }}
+                        >
+                          {outsideStagedExpanded
+                            ? "收起"
+                            : `展开全部 (${stagedOutsideWorkspace.length})`}
+                        </button>
+                      )}
+                    </div>
+                    <ul
+                      className="mono space-y-0.5 pl-5 text-[10px]"
+                      style={{ color: "var(--text-secondary)" }}
+                    >
+                      {(outsideStagedExpanded
+                        ? stagedOutsideWorkspace
+                        : stagedOutsideWorkspace.slice(0, 3)
+                      ).map((p) => (
+                        <li key={p} className="truncate" title={p}>
+                          {p}
+                        </li>
+                      ))}
+                      {!outsideStagedExpanded && stagedOutsideWorkspace.length > 3 && (
+                        <li style={{ color: "var(--text-muted)" }}>
+                          … 其余 {stagedOutsideWorkspace.length - 3} 个文件
+                        </li>
+                      )}
+                    </ul>
+                  </div>
+                )}
                 <textarea
                   rows={2}
                   value={commitMsg}
@@ -751,33 +861,54 @@ export const DiffPanel: React.FC<{
                   <button
                     type="button"
                     disabled={
-                      Boolean(gitBusy) || !commitMsg.trim() || (!commitAmend && staged.length === 0)
+                      Boolean(gitBusy) ||
+                      !commitMsg.trim() ||
+                      (!commitAmend && totalStagedCount === 0)
                     }
                     onClick={() => void handleCommit(false)}
                     className="inline-flex items-center gap-1 rounded px-2.5 py-1 font-medium disabled:opacity-40"
                     style={{ background: "var(--accent)", color: "var(--text-inverse)" }}
                     title={
-                      !commitAmend && staged.length === 0
+                      !commitAmend && totalStagedCount === 0
                         ? "请先暂存至少一个文件或勾选 Amend"
                         : commitAmend
                           ? "修正最近一次提交 (git commit --amend)"
-                          : "提交已暂存更改"
+                          : stagedOutsideWorkspace.length > 0
+                            ? `提交全部 ${totalStagedCount} 个已暂存文件（含工作区外 ${stagedOutsideWorkspace.length} 个）`
+                            : "提交已暂存更改"
                     }
                   >
                     <GitCommitHorizontal size={12} />
-                    <span>{commitAmend ? "Amend" : `Commit (${staged.length})`}</span>
+                    <span>{commitAmend ? "Amend" : `Commit (${totalStagedCount})`}</span>
                   </button>
                   <button
                     type="button"
                     disabled={
-                      Boolean(gitBusy) || !commitMsg.trim() || (!commitAmend && staged.length === 0)
+                      Boolean(gitBusy) ||
+                      !commitMsg.trim() ||
+                      (!commitAmend && totalStagedCount === 0)
                     }
                     onClick={() => void handleCommit(true)}
                     className="inline-flex items-center gap-1 rounded border px-2 py-1 hover:bg-[var(--bg-hover)] disabled:opacity-40"
                     style={{ borderColor: "var(--signal)", color: "var(--signal)" }}
+                    title={
+                      !commitAmend && totalStagedCount === 0
+                        ? "请先暂存至少一个文件或勾选 Amend"
+                        : commitAmend
+                          ? "修正最近一次提交并推送"
+                          : stagedOutsideWorkspace.length > 0
+                            ? `提交全部 ${totalStagedCount} 个已暂存文件（含工作区外 ${stagedOutsideWorkspace.length} 个）并推送`
+                            : "提交已暂存更改并推送"
+                    }
                   >
                     <ArrowUpFromLine size={11} />
-                    <span>Commit & Push</span>
+                    <span>
+                      {commitAmend
+                        ? "Amend & Push"
+                        : stagedOutsideWorkspace.length > 0
+                          ? `Commit (${totalStagedCount}) & Push`
+                          : "Commit & Push"}
+                    </span>
                   </button>
                   <label
                     className="inline-flex cursor-pointer select-none items-center gap-1 text-[11px]"

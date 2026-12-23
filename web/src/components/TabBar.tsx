@@ -6,6 +6,7 @@ import {
   Archive,
   Check,
   ChevronDown,
+  Copy,
   ExternalLink,
   Filter,
   FolderOpen,
@@ -20,6 +21,7 @@ import {
 } from "lucide-react";
 import { rpc } from "../rpc/client";
 import type { SessionSummary, TerminalInfo } from "../rpc/types.generated";
+import { copyText } from "../utils/clipboard";
 import {
   sessionTabKey,
   terminalTabKey,
@@ -143,6 +145,7 @@ export interface ComputeTabsInput {
   workspaceScopedTabs: boolean;
   selectedWorkspace: string | null;
   sessionsById: Map<string, SessionSummary>;
+  sessionWorkspaces?: Record<string, string>;
   liveMetaEncoded?: Record<string, string>;
   decisions?: Record<string, PendingDecisionItem>;
   terminalInfoById?: Map<string, TerminalInfo>;
@@ -160,11 +163,19 @@ export function computeVisibleTabs(input: ComputeTabsInput): {
     }
   }
 
+  const worktreeProjectByWorkspace = new Map<string, string>();
+  for (const s of input.sessionsById.values()) {
+    if (s.workspace && s.project && s.workspace !== s.project) {
+      worktreeProjectByWorkspace.set(s.workspace, s.project);
+    }
+  }
+
   const items: TabItem[] = [];
 
   for (const sid of input.openTabs) {
     const key = sessionTabKey(sid);
     const summary = input.sessionsById.get(sid);
+    const fallbackWorkspace = input.sessionWorkspaces?.[sid] || "";
     const live = parseLiveTabMeta(input.liveMetaEncoded?.[sid]);
     const busy = live.busy || summary?.state === "running";
     const waiting = Boolean(summary?.waiting) || decisionSessionIds.has(sid);
@@ -176,7 +187,7 @@ export function computeVisibleTabs(input: ComputeTabsInput): {
       pinned: pinnedSet.has(key),
       active: sid === input.activeSessionId && input.activeTerminalTabId === null,
       title: summary?.name || summary?.title || sid.slice(0, 8),
-      workspace: summary?.workspace || "",
+      workspace: summary?.workspace || fallbackWorkspace,
       project: summary?.project || "",
       summary,
       busy,
@@ -214,10 +225,14 @@ export function computeVisibleTabs(input: ComputeTabsInput): {
   const visible = items.filter((item) => {
     if (item.active) return true;
     if (item.kind === "session") {
-      if (!item.summary) return true;
-      return item.workspace === ws || item.project === ws;
+      if (!item.summary && !item.workspace) return true;
+      return (
+        item.workspace === ws ||
+        item.project === ws ||
+        worktreeProjectByWorkspace.get(item.workspace) === ws
+      );
     }
-    return item.workspace === ws;
+    return item.workspace === ws || worktreeProjectByWorkspace.get(item.workspace) === ws;
   });
 
   return { allSorted: items, visible };
@@ -261,6 +276,7 @@ export const TabBar: React.FC<TabBarProps> = ({
   const pinnedTabs = useAppStore((s) => s.pinnedTabs);
   const workspaceScopedTabs = useAppStore((s) => s.workspaceScopedTabs);
   const selectedWorkspace = useAppStore((s) => s.selectedWorkspace);
+  const sessionWorkspaces = useAppStore((s) => s.sessionWorkspaces);
   const activeSessionId = useAppStore((s) => s.activeSessionId);
   const activeTerminalTabId = useAppStore((s) => s.activeTerminalTabId);
   const viewMode = useAppStore((s) => s.viewMode);
@@ -341,6 +357,7 @@ export const TabBar: React.FC<TabBarProps> = ({
         workspaceScopedTabs,
         selectedWorkspace,
         sessionsById,
+        sessionWorkspaces,
         liveMetaEncoded,
         decisions,
         terminalInfoById,
@@ -354,6 +371,7 @@ export const TabBar: React.FC<TabBarProps> = ({
       workspaceScopedTabs,
       selectedWorkspace,
       sessionsById,
+      sessionWorkspaces,
       liveMetaEncoded,
       decisions,
       terminalInfoById,
@@ -451,6 +469,7 @@ export const TabBar: React.FC<TabBarProps> = ({
         await rpc.call("session/archive", { session_id: sessionId, archived: true });
         await queryClient.invalidateQueries({ queryKey: ["sessions"] });
         closeTab(sessionId);
+        useAppStore.getState().removeSessionUiState(sessionId, { purge: false });
         pushToast("ok", "已归档并关闭标签");
       } catch (err) {
         pushToast("error", `归档失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -509,7 +528,19 @@ export const TabBar: React.FC<TabBarProps> = ({
     closeTerminalsBatch(closedTerminalIds);
   }, [closeAllUnpinnedTabs, closeTerminalsBatch]);
 
-  // Outside click / Escape handlers for floating overlays
+  const copySessionField = useCallback(
+    async (text: string, label: string) => {
+      const ok = await copyText(text);
+      if (ok) {
+        pushToast("ok", `已复制${label}`);
+      } else {
+        pushToast("error", `复制${label}失败`);
+      }
+    },
+    [pushToast],
+  );
+
+  // Outside click / Escape / C-shortcut handlers for floating overlays
   useEffect(() => {
     if (!contextMenu && !managerOpen && !renameState) return;
     const onPointerDown = (e: PointerEvent) => {
@@ -537,6 +568,28 @@ export const TabBar: React.FC<TabBarProps> = ({
         setContextMenu(null);
         setRenameState(null);
         setManagerOpen(false);
+        return;
+      }
+      if (
+        contextMenu &&
+        contextMenu.tab.kind === "session" &&
+        !renameState &&
+        !managerOpen &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === "c"
+      ) {
+        const el = e.target as HTMLElement | null;
+        if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable)) {
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        const { title, id } = contextMenu.tab;
+        const text = title && title !== id ? `${title} (${id})` : id;
+        setContextMenu(null);
+        void copySessionField(text, "名称与 Session ID");
       }
     };
     document.addEventListener("pointerdown", onPointerDown);
@@ -545,7 +598,7 @@ export const TabBar: React.FC<TabBarProps> = ({
       document.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [contextMenu, managerOpen, renameState]);
+  }, [contextMenu, copySessionField, managerOpen, renameState]);
 
   // Close hover card if any modal/menu opens
   useEffect(() => {
@@ -706,7 +759,7 @@ export const TabBar: React.FC<TabBarProps> = ({
         : desktopActionsCount > 0
           ? 216
           : 188;
-    const baseHeight = contextMenu.tab.kind === "session" ? 236 : 164;
+    const baseHeight = contextMenu.tab.kind === "session" ? 336 : 164;
     const height = baseHeight + desktopActionsCount * 34;
     const left = Math.max(8, Math.min(contextMenu.x, window.innerWidth - width - 8));
     const top = Math.max(8, Math.min(contextMenu.y, window.innerHeight - height - 8));
@@ -1178,6 +1231,53 @@ export const TabBar: React.FC<TabBarProps> = ({
                 type="button"
                 role="menuitem"
                 onClick={() => {
+                  const { title, id } = contextMenu.tab;
+                  const text = title && title !== id ? `${title} (${id})` : id;
+                  setContextMenu(null);
+                  void copySessionField(text, "名称与 Session ID");
+                }}
+                className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+              >
+                <Copy size={12} style={{ color: "var(--accent)" }} />
+                <span className="flex-1">复制名称与 ID</span>
+                <kbd
+                  className="mono rounded border px-1 text-[10px]"
+                  style={{ borderColor: "var(--border-subtle)", color: "var(--text-muted)" }}
+                >
+                  C
+                </kbd>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const { title } = contextMenu.tab;
+                  setContextMenu(null);
+                  void copySessionField(title, "会话名称");
+                }}
+                className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+              >
+                <Copy size={12} style={{ color: "var(--text-secondary)" }} />
+                <span>复制名称</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const { id } = contextMenu.tab;
+                  setContextMenu(null);
+                  void copySessionField(id, "Session ID");
+                }}
+                className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)]"
+              >
+                <Copy size={12} style={{ color: "var(--text-secondary)" }} />
+                <span>复制 Session ID</span>
+              </button>
+              <div className="my-1 border-t" style={{ borderColor: "var(--border-subtle)" }} />
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
                   const target = contextMenu.tab;
                   setContextMenu(null);
                   setRenameState({
@@ -1358,6 +1458,11 @@ export const TabBar: React.FC<TabBarProps> = ({
               autoFocus
               value={renameState.value}
               onChange={(e) => setRenameState({ ...renameState, value: e.target.value })}
+              onKeyDown={(e) => {
+                if ((e.nativeEvent.isComposing || e.keyCode === 229) && e.key === "Enter") {
+                  e.preventDefault();
+                }
+              }}
               placeholder="输入新名称..."
               className="min-w-0 flex-1 rounded border px-2 py-1 text-xs outline-none focus:border-[var(--signal)]"
               style={{

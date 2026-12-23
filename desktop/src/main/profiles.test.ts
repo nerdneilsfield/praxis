@@ -36,6 +36,11 @@ import {
   detectEditors,
   findInPath,
 } from "./tools";
+import {
+  confirmUnsavedHibernate,
+  isIdleHibernationCandidate,
+  resolveNextBusyState,
+} from "./window";
 
 const tempDirs: string[] = [];
 
@@ -611,6 +616,48 @@ describe("browserView helpers", () => {
     ).toEqual({
       Cookie: "upstream=1; praxis_web_8443=abc",
     });
+
+    // Normalizes ws:/wss: to http:/https: when comparing against auth.origin.
+    expect(
+      applyPortProxyAuthHeaders(
+        "ws://127.0.0.1:39100/api/ports/3000/ws",
+        { Upgrade: "websocket" },
+        auth,
+      ),
+    ).toEqual({
+      Upgrade: "websocket",
+      Authorization: "Bearer secret-token",
+    });
+
+    expect(
+      applyPortProxyAuthHeaders(
+        "wss://praxis.example.com:443/api/ports/8080/ws",
+        {},
+        {
+          origin: "https://praxis.example.com",
+          cookie: "praxis_web_8443=abc",
+        },
+      ),
+    ).toEqual({
+      Cookie: "praxis_web_8443=abc",
+    });
+
+    // Rejects mismatched scheme or non-target origin for WebSockets.
+    expect(
+      applyPortProxyAuthHeaders(
+        "wss://127.0.0.1:39100/api/ports/3000/ws",
+        {},
+        auth,
+      ),
+    ).toBeNull();
+
+    expect(
+      applyPortProxyAuthHeaders(
+        "ws://evil.example.com/api/ports/3000/ws",
+        {},
+        auth,
+      ),
+    ).toBeNull();
   });
 });
 
@@ -884,12 +931,144 @@ console.log(JSON.stringify({ url: "http://127.0.0.1:39124", pair_code: "p2", por
     );
     expect(macMsg).toContain("本地网络");
 
-    const linuxMsg = formatGatewayExitMessage(
-      1,
-      null,
-      "ssh: connect to host 192.168.14.13 port 22: No route to host",
-      "linux",
+    expect(
+      formatGatewayExitMessage(
+        1,
+        null,
+        "ssh: connect to host 192.168.14.13 port 22: No route to host",
+        "linux",
+      ),
+    ).not.toContain("本地网络");
+  });
+});
+
+describe("idle & manual hibernation unsaved-edits guard", () => {
+  test("resolveNextBusyState tracks hasUnsavedEdits and detects state transitions", () => {
+    const initial = {
+      busyState: { busyCount: 0, decisionCount: 0, hasUnsavedEdits: false },
+      hasUnsavedEdits: false,
+    };
+
+    const dirty = resolveNextBusyState(initial, {
+      busyCount: 0,
+      decisionCount: 0,
+      hasUnsavedEdits: true,
+    });
+    expect(dirty.changed).toBe(true);
+    expect(dirty.hasUnsavedEdits).toBe(true);
+    expect(dirty.busyState.hasUnsavedEdits).toBe(true);
+
+    // Omitting hasUnsavedEdits preserves existing flag
+    const preserved = resolveNextBusyState(dirty, {
+      busyCount: 0,
+      decisionCount: 0,
+    });
+    expect(preserved.changed).toBe(false);
+    expect(preserved.hasUnsavedEdits).toBe(true);
+
+    const cleared = resolveNextBusyState(dirty, {
+      busyCount: 0,
+      decisionCount: 0,
+      hasUnsavedEdits: false,
+    });
+    expect(cleared.changed).toBe(true);
+    expect(cleared.hasUnsavedEdits).toBe(false);
+  });
+
+  test("isIdleHibernationCandidate skips windows with unsaved edits", () => {
+    const now = 1_000_000;
+    const thresholdMs = 60_000;
+    const baseEntry = {
+      window: { isDestroyed: () => false, isFocused: () => false },
+      previewWindows: [],
+      busyState: { busyCount: 0, decisionCount: 0 },
+      lastFocusedAt: now - 120_000,
+    };
+
+    expect(
+      isIdleHibernationCandidate(
+        { ...baseEntry, hasUnsavedEdits: true },
+        now,
+        thresholdMs,
+      ),
+    ).toBe(false);
+
+    expect(
+      isIdleHibernationCandidate(
+        { ...baseEntry, hasUnsavedEdits: false },
+        now,
+        thresholdMs,
+      ),
+    ).toBe(true);
+  });
+
+  test("confirmUnsavedHibernate prompts when dirty, focuses on cancel, and allows proceed", () => {
+    const dummyWin = {} as Electron.BrowserWindow;
+    let promptCalls = 0;
+    let focusedId: string | null = null;
+
+    const cleanRes = confirmUnsavedHibernate(
+      {
+        profile: { id: "p-clean", name: "Clean" },
+        window: dummyWin,
+        hasUnsavedEdits: false,
+      },
+      {
+        showMessageBoxSync: () => {
+          promptCalls += 1;
+          return 0;
+        },
+        focusWindow: (id) => {
+          focusedId = id;
+          return true;
+        },
+      },
     );
-    expect(linuxMsg).not.toContain("本地网络");
+    expect(cleanRes).toEqual({ ok: true });
+    expect(promptCalls).toBe(0);
+
+    const cancelRes = confirmUnsavedHibernate(
+      {
+        profile: { id: "p-dirty", name: "Dirty Host" },
+        window: dummyWin,
+        hasUnsavedEdits: true,
+      },
+      {
+        showMessageBoxSync: () => {
+          promptCalls += 1;
+          return 0;
+        },
+        focusWindow: (id) => {
+          focusedId = id;
+          return true;
+        },
+      },
+    );
+    expect(promptCalls).toBe(1);
+    expect(focusedId as string | null).toBe("p-dirty");
+    expect(cancelRes.ok).toBe(false);
+    expect(cancelRes.error).toContain("未保存");
+
+    focusedId = null;
+    const proceedRes = confirmUnsavedHibernate(
+      {
+        profile: { id: "p-dirty", name: "Dirty Host" },
+        window: dummyWin,
+        hasUnsavedEdits: true,
+      },
+      {
+        showMessageBoxSync: () => {
+          promptCalls += 1;
+          return 1;
+        },
+        focusWindow: (id) => {
+          focusedId = id;
+          return true;
+        },
+      },
+    );
+    expect(promptCalls).toBe(2);
+    expect(focusedId).toBeNull();
+    expect(proceedRes).toEqual({ ok: true });
   });
 });

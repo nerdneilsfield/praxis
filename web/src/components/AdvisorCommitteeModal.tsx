@@ -502,6 +502,7 @@ export const AdvisorCommitteeModal: React.FC<AdvisorCommitteeModalProps> = ({
                   },
             );
             const targetWs = created.workspace || workspace;
+            useAppStore.getState().setSessionWorkspace(created.session_id, targetWs);
             await rpc.call("turn/start", {
               workspace: targetWs,
               session_id: created.session_id,

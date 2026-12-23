@@ -1776,6 +1776,23 @@ pub(crate) fn clear_worktree(state: &Path, worktree: &str, workspace: &str) -> R
     Ok(())
 }
 
+/// Whether another session still points at `workspace`.
+pub(crate) fn workspace_has_other_session(
+    state: &Path,
+    workspace: &str,
+    session: &str,
+) -> Result<bool> {
+    if !state.join("history.db").exists() {
+        return Ok(false);
+    }
+    let db = connect(&state.canonicalize()?)?;
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE workspace=?1 AND id!=?2)",
+        params![workspace, session],
+        |row| row.get(0),
+    )?)
+}
+
 /// Whether some session already carries this name.
 pub fn name_taken(state: &Path, name: &str) -> Result<bool> {
     if !state.join("history.db").exists() {

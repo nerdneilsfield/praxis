@@ -232,13 +232,9 @@ pub async fn artifact_download_handler(
     let file_name = first
         .name
         .as_deref()
-        .unwrap_or(&first.id)
-        .replace(['"', '\\', '\r', '\n'], "_");
-    let disposition = if query.inline {
-        format!("inline; filename=\"{file_name}\"")
-    } else {
-        format!("attachment; filename=\"{file_name}\"")
-    };
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&first.id);
+    let disposition = content_disposition(file_name, query.inline);
 
     let upstream = Arc::clone(&state.upstream);
     let session_id = Some(first.session_id.clone());
@@ -564,7 +560,7 @@ async fn stream_remote_file_chunks(
         .header(header::CONTENT_LENGTH, first.size.to_string())
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
     if download {
-        let disposition = attachment_content_disposition(&first.path);
+        let disposition = content_disposition(&first.path, false);
         builder = builder
             .header(
                 header::CONTENT_DISPOSITION,
@@ -718,7 +714,7 @@ async fn serve_local_raw_file(
         .header(header::CONTENT_LENGTH, content_len.to_string())
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
     if query.download {
-        let disposition = attachment_content_disposition(&resolved.to_string_lossy());
+        let disposition = content_disposition(&resolved.to_string_lossy(), false);
         builder = builder
             .header(
                 header::CONTENT_DISPOSITION,
@@ -1020,7 +1016,7 @@ fn content_type_for_path(path: &str) -> String {
         .to_string()
 }
 
-fn attachment_content_disposition(path: &str) -> String {
+fn content_disposition(path: &str, inline: bool) -> String {
     let raw_name = path
         .rsplit(['/', '\\'])
         .next()
@@ -1051,7 +1047,8 @@ fn attachment_content_disposition(path: &str) -> String {
             let _ = write!(&mut pct_encoded, "%{b:02X}");
         }
     }
-    format!("attachment; filename=\"{ascii_safe}\"; filename*=UTF-8''{pct_encoded}")
+    let kind = if inline { "inline" } else { "attachment" };
+    format!("{kind}; filename=\"{ascii_safe}\"; filename*=UTF-8''{pct_encoded}")
 }
 
 fn csp_for_mime(mime: &str) -> &'static str {
@@ -1564,5 +1561,22 @@ mod tests {
             Query::<RawFileQuery>::try_from_uri(&uri("workspace=/ws&path=a.txt&download=maybe"))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn content_disposition_encodes_non_ascii_with_inline_and_attachment() {
+        let inline = content_disposition("目录/测试报告 (final).pdf", true);
+        assert_eq!(
+            inline,
+            "inline; filename=\"____ (final).pdf\"; filename*=UTF-8''%E6%B5%8B%E8%AF%95%E6%8A%A5%E5%91%8A%20%28final%29.pdf"
+        );
+        assert!(HeaderValue::from_str(&inline).is_ok());
+
+        let attachment = content_disposition("中文.txt", false);
+        assert_eq!(
+            attachment,
+            "attachment; filename=\"__.txt\"; filename*=UTF-8''%E4%B8%AD%E6%96%87.txt"
+        );
+        assert!(HeaderValue::from_str(&attachment).is_ok());
     }
 }

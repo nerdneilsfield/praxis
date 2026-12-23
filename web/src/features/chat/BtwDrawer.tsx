@@ -1,4 +1,5 @@
 import React, { useRef } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { GitFork, Loader2, RotateCcw, Send, Square, Trash2, X } from "lucide-react";
 import { rpc } from "../../rpc/client";
 import type { BtwState } from "../../stores/app";
@@ -13,6 +14,7 @@ export const BtwDrawer: React.FC<{
   onCancel: () => void;
   onClear: () => void;
 }> = ({ sessionId, workspace, btw, onAsk, onCancel, onClear }) => {
+  const queryClient = useQueryClient();
   const setBtwOpen = useAppStore((s) => s.setBtwOpen);
   const setBtwDraft = useAppStore((s) => s.setBtwDraft);
   const selectSession = useAppStore((s) => s.selectSession);
@@ -35,7 +37,10 @@ export const BtwDrawer: React.FC<{
         btw_turns: validTurns,
       });
       setBtwOpen(sessionId, false);
-      selectSession(forked.session_id);
+      selectSession(forked.session_id, {
+        workspace: forked.workspace || workspace,
+      });
+      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
       pushToast("ok", "已将旁路对话派生为新会话");
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : String(err));

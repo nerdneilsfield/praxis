@@ -117,6 +117,7 @@ pub enum Command {
     Jump(usize),
     Find(String),
     Search(crate::rpc::types::SearchScope, String),
+    SearchForum(String),
     /// `/queue` with no args opens the queue panel.
     QueueOpen,
     /// `/queue #<seq> <text>`: edit a pending item in-place.
@@ -218,6 +219,13 @@ pub enum Command {
     Trace,
     /// `/attention`: jump to the highest-priority background tab needing input.
     Attention,
+    /// `/workspace [--git] <path>`: create or add a workspace and open it in a new tab.
+    Workspace {
+        path: String,
+        git_init: bool,
+    },
+    /// `/star [seq]` (`/fav`): favorite an assistant answer to the workspace forum post.
+    Star(Option<i64>),
 }
 
 const HANDOFF_USAGE: &str = "用法: /handoff [--open [--target <目标>]] [--file <路径>]... [--output <路径>] [--through-seq <N>] [--before <N>] [--after <N>] [--format prompt|bundle] [说明] | /handoff show <ID> [--output <路径>]";
@@ -684,6 +692,31 @@ fn split_word(input: &str) -> Option<(String, &str)> {
     None
 }
 
+fn workspace_command(arg: &str) -> Result<Command> {
+    const USAGE: &str = "用法: /workspace [--git] <路径>";
+    let mut rest = arg.trim();
+    if rest.is_empty() {
+        return Err(USAGE.into());
+    }
+    let mut git_init = false;
+    let mut path: Option<String> = None;
+    while !rest.is_empty() {
+        let (tok, next) = split_word(rest).ok_or(USAGE)?;
+        rest = next.trim_start();
+        if tok == "--git" {
+            git_init = true;
+        } else if tok.starts_with('-') || path.is_some() || tok.is_empty() {
+            return Err(USAGE.into());
+        } else {
+            path = Some(tok);
+        }
+    }
+    let Some(path) = path else {
+        return Err(USAGE.into());
+    };
+    Ok(Command::Workspace { path, git_init })
+}
+
 fn permissions_command(arg: &str) -> Result<Command> {
     const USAGE: &str = "用法: /permissions [只读|默认|自动|完全访问 | read-only|default|auto|full-access] [--network|--no-network] [--gpu|--no-gpu] [--writable <path>]...";
     if arg.is_empty() {
@@ -736,7 +769,9 @@ pub fn parse(input: &str) -> Result<Command> {
         return Err("空消息".into());
     }
     let (name, arg) = match text.split_once(char::is_whitespace) {
-        Some((name, arg)) => (name, arg.trim()),
+        Some((name, arg)) if is_known_command(name) => (name, arg.trim()),
+        Some((name, arg)) => split_non_ascii_command(text)
+            .map_or((name, arg.trim()), |(cmd, rest)| (cmd, rest.trim())),
         None => split_non_ascii_command(text).unwrap_or((text, "")),
     };
     if !text.starts_with('/') && name != "!sh" && name != "!py" {
@@ -918,7 +953,15 @@ pub fn parse(input: &str) -> Result<Command> {
                     String::new(),
                 ));
             }
-            let usage = "用法: /search [--project <路径>] [--session <ID>] <关键词>";
+            if arg == "forum" {
+                return Ok(Command::SearchForum(String::new()));
+            }
+            if let Some(rest) = arg.strip_prefix("forum")
+                && rest.starts_with(char::is_whitespace)
+            {
+                return Ok(Command::SearchForum(rest.trim().to_owned()));
+            }
+            let usage = "用法: /search [--project <路径>] [--session <ID>] <关键词> | /search forum <关键词>";
             let mut scope = crate::rpc::types::SearchScope::default();
             let mut query = arg;
             while let Some((flag @ ("--project" | "--session"), rest)) =
@@ -1007,6 +1050,9 @@ pub fn parse(input: &str) -> Result<Command> {
         "/verify" => Ok(Command::Verify((!arg.is_empty()).then(|| arg.to_owned()))),
         "/trace" => bare(Command::Trace),
         "/attention" => bare(Command::Attention),
+        "/workspace" => workspace_command(arg),
+        "/star" | "/fav" if arg.is_empty() => Ok(Command::Star(None)),
+        "/star" | "/fav" => Ok(Command::Star(Some(seq("/star [seq]")?))),
         "!sh" | "!py" => Ok(Command::Turn(TurnOp::Execute {
             python: name == "!py",
             command: text_arg(&format!("{name} <program>"))?,
@@ -1044,6 +1090,8 @@ impl Command {
                 | Command::Verify(_)
                 | Command::Schedules
                 | Command::ScheduleAdd { .. }
+                | Command::Workspace { .. }
+                | Command::Star(_)
         )
     }
 
@@ -1295,8 +1343,8 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "/search",
-        "搜索可见项目 · [[--project 路径] [--session ID] <关键词>]",
-        "无参数打开交互搜索；也支持 kind:/since:/until:/sort:/session:/project:/group:/-排除/\"短语\"。Tab 切范围，Shift+Tab 切类型，Ctrl+S 切排序，Enter 跳转，Ctrl+P 预览。",
+        "搜索可见项目或论坛 · [forum <关键词> | [--project 路径] [--session ID] <关键词>]",
+        "无参数打开交互搜索；`/search forum [关键词]` 搜索论坛帖与收藏（Enter 查看全帖与回复）。\n也支持 kind:/since:/until:/sort:/session:/project:/group:/-排除/\"短语\"。\nTab 切范围，Shift+Tab 切类型，Ctrl+S 切排序，Enter 跳转，Ctrl+P 预览。",
     ),
     (
         "/jump",
@@ -1433,6 +1481,16 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "/attention",
         "跳转到最需要处理的后台标签页 · Ctrl+X ! / u",
         "跳转到优先级最高的后台标签页（优先等待决定的会话，其次未读失败/完成回合）；也可按 `Ctrl+X !` 或 `Ctrl+X u`。",
+    ),
+    (
+        "/workspace",
+        "新建或切换到工作区 · [--git] <路径>",
+        "新建、添加并信任工作区，随后在新标签页中打开。\n支持 `/workspace <路径>` 或 `/workspace --git <路径>`（自动执行 `git init`）。",
+    ),
+    (
+        "/star",
+        "收藏助手回答到工作区论坛帖 · [seq]",
+        "将当前对话最近一条（或指定 `seq` 的）助手回答收藏到当前工作区的论坛收藏帖（别名 `/fav`）。\n支持 `/star`、`/star 12` 或 `/star #12`。",
     ),
     (
         "/goal",
@@ -1690,7 +1748,19 @@ pub fn takes_argument(name: &str) -> bool {
             | "/preview"
             | "/edit"
             | "/advisor"
+            | "/source"
+            | "/workspace"
+            | "!sh"
+            | "!py"
     )
+}
+
+fn is_known_command(name: &str) -> bool {
+    COMMANDS.iter().any(|(cmd, ..)| *cmd == name)
+        || matches!(
+            name,
+            "/exit" | "/resume" | "/delete" | "/permission" | "/term" | "/fav"
+        )
 }
 
 /// Split a command name immediately followed by non-ASCII text (e.g. `/plan重构认证`).
@@ -1708,10 +1778,7 @@ fn split_non_ascii_command(text: &str) -> Option<(&'static str, &str)> {
 pub fn matches(input: &str) -> Vec<(&'static str, &'static str)> {
     // Let the parser handle exact aliases before fuzzy descriptions can steal Enter.
     if input.contains(char::is_whitespace)
-        || matches!(
-            input,
-            "/exit" | "/resume" | "/delete" | "/permission" | "/term"
-        )
+        || is_known_command(input) && !COMMANDS.iter().any(|(cmd, ..)| *cmd == input)
         || split_non_ascii_command(input).is_some()
     {
         return Vec::new();
@@ -1954,6 +2021,58 @@ mod tests {
         assert!(matches!(parse("/verify").unwrap(), Command::Verify(None)));
         assert!(matches!(parse("/trace").unwrap(), Command::Trace));
         assert!(matches!(parse("/attention").unwrap(), Command::Attention));
+        assert!(matches!(
+            parse("/plan重构 auth 模块").unwrap(),
+            Command::Plan(Some(ref task)) if task == "重构 auth 模块"
+        ));
+        assert!(matches!(
+            parse("/plan重构").unwrap(),
+            Command::Plan(Some(ref task)) if task == "重构"
+        ));
+        assert!(matches!(
+            parse("/workspace /tmp/new-ws").unwrap(),
+            Command::Workspace { ref path, git_init: false } if path == "/tmp/new-ws"
+        ));
+        assert!(matches!(
+            parse("/workspace --git /tmp/new-ws").unwrap(),
+            Command::Workspace { ref path, git_init: true } if path == "/tmp/new-ws"
+        ));
+        assert!(matches!(
+            parse("/workspace /tmp/new-ws --git").unwrap(),
+            Command::Workspace { ref path, git_init: true } if path == "/tmp/new-ws"
+        ));
+        assert!(matches!(
+            parse("/workspace \"/tmp/my ws\" --git").unwrap(),
+            Command::Workspace { ref path, git_init: true } if path == "/tmp/my ws"
+        ));
+        assert!(matches!(parse("/star").unwrap(), Command::Star(None)));
+        assert!(matches!(parse("/fav").unwrap(), Command::Star(None)));
+        assert!(matches!(
+            parse("/star 12").unwrap(),
+            Command::Star(Some(12))
+        ));
+        assert!(matches!(
+            parse("/fav #12").unwrap(),
+            Command::Star(Some(12))
+        ));
+        assert!(matches!(
+            parse("/search forum").unwrap(),
+            Command::SearchForum(ref q) if q.is_empty()
+        ));
+        assert!(matches!(
+            parse("/search forum 缓存设计").unwrap(),
+            Command::SearchForum(ref q) if q == "缓存设计"
+        ));
+        assert!(matches!(
+            parse("/search --project /tmp forum").unwrap(),
+            Command::Search(ref scope, ref q)
+                if scope.project.as_deref() == Some("/tmp") && q == "forum"
+        ));
+        assert!(takes_argument("/workspace"));
+        assert!(!takes_argument("/star"));
+        assert!(takes_argument("/source"));
+        assert!(takes_argument("!sh"));
+        assert!(takes_argument("!py"));
     }
 
     #[test]
@@ -2008,6 +2127,11 @@ mod tests {
             "/requeue x",
             "/dequeue x",
             "/drop x",
+            "/workspace",
+            "/workspace --git",
+            "/workspace --unknown /tmp/a",
+            "/star abc",
+            "/fav -1",
         ] {
             let error = parse(text).err().unwrap_or_else(|| panic!("{text}"));
             assert!(error.to_string().starts_with("用法: /"), "{text}: {error}");

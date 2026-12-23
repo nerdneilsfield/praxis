@@ -17,6 +17,7 @@ import {
 import { rpc } from "../../rpc/client";
 import type { PrCheckInfo, PrReviewComment } from "../../rpc/types.generated";
 import { useAppStore } from "../../stores/app";
+import { hasUnsavedFileEditsForWorkspace } from "../files/fileWorkbenchCache";
 
 export interface PrStatusCardProps {
   sessionId: string;
@@ -188,12 +189,17 @@ export const PrStatusCard: React.FC<PrStatusCardProps> = ({
     if (busyAction) return;
     setBusyAction("create");
     try {
+      const normalizedBaseBranch = baseBranch?.trim();
+      const safeBaseBranch =
+        normalizedBaseBranch && !/^[0-9a-f]{40}$/i.test(normalizedBaseBranch)
+          ? normalizedBaseBranch
+          : undefined;
       const res = await rpc.call("workspace/prAction", {
         workspace,
         session_id: sessionId,
         action: "create",
         draft: draftPr,
-        base: baseBranch || undefined,
+        base: safeBaseBranch,
       });
       if (!res.ok) {
         pushToast("error", res.message || "创建 PR 失败");
@@ -267,6 +273,16 @@ export const PrStatusCard: React.FC<PrStatusCardProps> = ({
 
   const handleMergePr = async () => {
     if (!pr || busyAction) return;
+    let removeWorktreeAfterMerge = isWorktree;
+    if (removeWorktreeAfterMerge && hasUnsavedFileEditsForWorkspace(workspace)) {
+      const keepWorktree = window.confirm(
+        "该 Worktree 目录下仍有未保存的文件编辑。点「确定」仅合并 PR 并保留 Worktree 目录，点「取消」返回先保存。",
+      );
+      if (!keepWorktree) {
+        return;
+      }
+      removeWorktreeAfterMerge = false;
+    }
     setBusyAction("merge");
     try {
       const res = await rpc.call("workspace/prAction", {
@@ -275,7 +291,7 @@ export const PrStatusCard: React.FC<PrStatusCardProps> = ({
         action: "merge",
         merge_method: "squash",
         delete_branch: true,
-        remove_worktree: isWorktree,
+        remove_worktree: removeWorktreeAfterMerge,
       });
       if (!res.ok) {
         pushToast("error", res.message || "合并 PR 失败");
@@ -285,7 +301,7 @@ export const PrStatusCard: React.FC<PrStatusCardProps> = ({
       pushToast(
         "ok",
         res.message ||
-          (isWorktree && res.worktree_removed
+          (removeWorktreeAfterMerge && res.worktree_removed
             ? `PR #${pr.number} 已合并并清理 Worktree`
             : `PR #${pr.number} 已合并`),
       );
@@ -297,7 +313,9 @@ export const PrStatusCard: React.FC<PrStatusCardProps> = ({
         queryClient.invalidateQueries({ queryKey: ["workspaces"] }),
         queryClient.invalidateQueries({ queryKey: ["workspace-git-status", workspace] }),
       ]);
-      onWorktreeRemoved?.();
+      if (res.worktree_removed) {
+        onWorktreeRemoved?.();
+      }
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : String(err));
     } finally {

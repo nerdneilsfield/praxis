@@ -5,7 +5,8 @@ use super::{
     theme,
 };
 use crate::rpc::types::{
-    SearchHit, SearchScope, SearchSort, SessionEvent, SessionSearchParams, SessionSearchResult,
+    ForumGetResult, ForumListResult, ForumPostSummary, SearchHit, SearchScope, SearchSort,
+    SessionEvent, SessionSearchParams, SessionSearchResult,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
@@ -78,6 +79,36 @@ impl KindFilter {
             Self::Report => Self::Error,
             Self::Error => Self::All,
         }
+    }
+}
+
+pub const FORUM_LOAD_MORE_ID: &str = "__forum_load_more__";
+
+static NEXT_FORUM_READ_REQ_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Clone)]
+pub struct ForumSearch {
+    pub query: String,
+    pub offset: usize,
+    pub total: usize,
+    pub posts: Vec<ForumPostSummary>,
+    pub loading_more: bool,
+    pub pending_req: Option<u64>,
+}
+
+impl PartialEq for ForumSearch {
+    fn eq(&self, other: &Self) -> bool {
+        self.query == other.query
+            && self.offset == other.offset
+            && self.total == other.total
+            && self.loading_more == other.loading_more
+            && self.pending_req == other.pending_req
+            && self.posts.len() == other.posts.len()
+            && self
+                .posts
+                .iter()
+                .zip(&other.posts)
+                .all(|(a, b)| a.id == b.id && a.updated_at == b.updated_at)
     }
 }
 
@@ -180,10 +211,89 @@ impl Search {
         Line::from(spans)
     }
 
-    /// Handle search-specific keys inside `PickerKind::Search`.
+    /// Handle search-specific keys inside `PickerKind::Search` or `PickerKind::ForumSearch`.
     /// Returns `Some(effects)` when consumed, or `None` to fall through to default picker keys.
     pub fn handle_key(picker: &mut Picker, key: KeyEvent) -> Option<(bool, Vec<Effect>)> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if matches!(picker.kind, PickerKind::ForumSearch(_)) {
+            let current_id = match key.code {
+                KeyCode::Enter => picker.current().map(|row| row.id.clone()),
+                _ => None,
+            };
+            let PickerKind::ForumSearch(state) = &mut picker.kind else {
+                return None;
+            };
+            return match key.code {
+                KeyCode::Char('r') if ctrl => {
+                    let typed = picker.filter.trim();
+                    if !typed.is_empty() {
+                        state.query = typed.to_owned();
+                        picker.filter.clear();
+                    }
+                    state.offset = 0;
+                    state.total = 0;
+                    state.posts.clear();
+                    state.loading_more = false;
+                    state.pending_req = None;
+                    let query = state.query.clone();
+                    picker.rows.clear();
+                    picker.selected = 0;
+                    picker.title = if query.is_empty() {
+                        "论坛搜索中…".to_owned()
+                    } else {
+                        format!("论坛搜索中 · {query}")
+                    };
+                    Some((false, vec![Effect::SearchForum { query, offset: 0 }]))
+                }
+                KeyCode::Enter => match current_id {
+                    Some(id) if id == FORUM_LOAD_MORE_ID => {
+                        if state.loading_more {
+                            return Some((false, Vec::new()));
+                        }
+                        state.loading_more = true;
+                        state.offset = state.posts.len();
+                        let query = state.query.clone();
+                        let offset = state.offset;
+                        picker.title = if query.trim().is_empty() {
+                            format!("论坛与收藏（加载更多 {}/{}）", offset, state.total)
+                        } else {
+                            format!(
+                                "论坛与收藏 · {}（加载更多 {}/{}）",
+                                query.trim(),
+                                offset,
+                                state.total
+                            )
+                        };
+                        Some((false, vec![Effect::SearchForum { query, offset }]))
+                    }
+                    Some(post_id) => {
+                        let req_id = NEXT_FORUM_READ_REQ_ID
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        state.pending_req = Some(req_id);
+                        Some((false, vec![Effect::ReadForumPost { req_id, post_id }]))
+                    }
+                    None => {
+                        let typed = picker.filter.trim();
+                        if typed.is_empty() {
+                            return Some((false, Vec::new()));
+                        }
+                        state.query = typed.to_owned();
+                        state.offset = 0;
+                        state.total = 0;
+                        state.posts.clear();
+                        state.loading_more = false;
+                        state.pending_req = None;
+                        picker.filter.clear();
+                        let query = state.query.clone();
+                        picker.rows.clear();
+                        picker.selected = 0;
+                        picker.title = format!("论坛搜索中 · {query}");
+                        Some((false, vec![Effect::SearchForum { query, offset: 0 }]))
+                    }
+                },
+                _ => None,
+            };
+        }
         if !matches!(picker.kind, PickerKind::Search(_)) {
             return None;
         }
@@ -447,6 +557,224 @@ impl Tab {
             hit.at, hit.session_id, hit.seq, hit.turn_id
         );
         let mut pager = Pager::new(&title, PagerSource::Message(text));
+        pager.scroll = 0;
+        self.popups.push(Popup::Pager(pager));
+    }
+
+    pub fn start_forum_search(&mut self, query: String) -> Vec<Effect> {
+        let q = query.trim().to_owned();
+        let title = if q.is_empty() {
+            "论坛与收藏搜索中…".to_owned()
+        } else {
+            format!("论坛搜索中 · {q}")
+        };
+        self.show_picker(
+            PickerKind::ForumSearch(Box::new(ForumSearch {
+                query: q.clone(),
+                offset: 0,
+                total: 0,
+                posts: Vec::new(),
+                loading_more: false,
+                pending_req: None,
+            })),
+            &title,
+            Vec::new(),
+            0,
+        );
+        vec![Effect::SearchForum {
+            query: q,
+            offset: 0,
+        }]
+    }
+
+    pub fn forum_search_page(
+        &mut self,
+        query: String,
+        offset: usize,
+        result: Result<ForumListResult, String>,
+    ) {
+        let Some(Popup::Picker(picker)) = self.popups.last_mut() else {
+            return;
+        };
+        let PickerKind::ForumSearch(state) = &mut picker.kind else {
+            return;
+        };
+        if state.query != query || state.offset != offset {
+            return;
+        }
+        state.loading_more = false;
+        let page = match result {
+            Ok(page) => page,
+            Err(error) => {
+                picker.title = format!("论坛搜索失败 · {error}");
+                return;
+            }
+        };
+        state.total = page.total;
+        if offset == 0 {
+            state.posts = page.posts;
+            picker.selected = 0;
+        } else {
+            for post in page.posts {
+                if !state.posts.iter().any(|existing| existing.id == post.id) {
+                    state.posts.push(post);
+                }
+            }
+        }
+        picker.rows.clear();
+        let q = query.trim();
+        let loaded = state.posts.len();
+        let total = state.total;
+        picker.title = if state.posts.is_empty() {
+            if q.is_empty() {
+                "论坛与收藏 · 暂无帖子".to_owned()
+            } else {
+                format!("论坛与收藏 · {q} · 没有匹配")
+            }
+        } else if q.is_empty() {
+            if loaded < total {
+                format!("论坛与收藏（已加载 {loaded}/{total} 条）")
+            } else {
+                format!("论坛与收藏（共 {total} 条）")
+            }
+        } else if loaded < total {
+            format!("论坛与收藏 · {q}（已加载 {loaded}/{total} 条）")
+        } else {
+            format!("论坛与收藏 · {q}（{loaded} 条）")
+        };
+
+        for post in &state.posts {
+            let is_fav = post.category == "favorites";
+            let badge = if is_fav {
+                "[收藏] ".to_owned()
+            } else if post.category.is_empty() {
+                "[论坛] ".to_owned()
+            } else {
+                format!("[{}] ", post.category)
+            };
+            let (snippet_raw, from_reply) = match post
+                .matched_reply_excerpt
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                Some(reply_excerpt) => (reply_excerpt, true),
+                None => (post.excerpt.as_str(), false),
+            };
+            let snippet = snippet_raw.replace(['\n', '\r'], " ");
+            let snippet_preview: String = snippet.chars().take(80).collect();
+            let mut spans = vec![
+                Span::styled(
+                    badge,
+                    if is_fav {
+                        theme::accent()
+                    } else {
+                        theme::muted()
+                    },
+                ),
+                Span::raw(post.title.clone()),
+                Span::styled(format!(" · {}回复", post.reply_count), theme::muted()),
+            ];
+            if !snippet_preview.is_empty() {
+                let sep = if from_reply { " — 回复: " } else { " — " };
+                spans.push(Span::styled(
+                    format!("{sep}{snippet_preview}"),
+                    theme::muted(),
+                ));
+            }
+            picker.rows.push(PickerRow {
+                id: post.id.clone(),
+                search: format!(
+                    "{} {} {} {} {} {}",
+                    if is_fav {
+                        "[收藏] favorites"
+                    } else {
+                        &post.category
+                    },
+                    post.title,
+                    post.tags.join(" "),
+                    post.author_name,
+                    post.workspace.as_deref().unwrap_or_default(),
+                    snippet
+                ),
+                line: Line::from(spans),
+                group: None,
+            });
+        }
+        if loaded < total {
+            let label = format!("加载更多 (已加载 {loaded} / 共 {total})");
+            picker.rows.push(PickerRow {
+                id: FORUM_LOAD_MORE_ID.to_owned(),
+                search: format!("加载更多 load more {label}"),
+                line: Line::from(vec![
+                    Span::styled("↻ ", theme::accent()),
+                    Span::styled(label, theme::accent()),
+                ]),
+                group: None,
+            });
+        }
+        picker.selected = picker.selected.min(picker.rows.len().saturating_sub(1));
+    }
+
+    pub fn show_forum_post(&mut self, req_id: u64, result: Result<ForumGetResult, String>) {
+        let Some(Popup::Picker(picker)) = self.popups.last_mut() else {
+            return;
+        };
+        let PickerKind::ForumSearch(state) = &mut picker.kind else {
+            return;
+        };
+        if state.pending_req != Some(req_id) {
+            return;
+        }
+        state.pending_req = None;
+        let res = match result {
+            Ok(res) => res,
+            Err(error) => {
+                picker.title = format!("读取帖子失败 · {error}");
+                self.hint = Some(error);
+                return;
+            }
+        };
+        let post = &res.post;
+        let badge = if post.category == "favorites" {
+            "[收藏]"
+        } else {
+            post.category.as_str()
+        };
+        let mut sections = Vec::new();
+        let mut meta = vec![
+            format!("分类: {badge}"),
+            format!("状态: {}", post.status),
+            format!("作者: {}", post.author_name),
+        ];
+        if let Some(ws) = post.workspace.as_deref().filter(|s| !s.is_empty()) {
+            meta.push(format!("工作区: {ws}"));
+        }
+        if !post.tags.is_empty() {
+            meta.push(format!("标签: {}", post.tags.join(", ")));
+        }
+        sections.push(format!("{}\n{}", post.title, meta.join(" · ")));
+        if !post.body.trim().is_empty() {
+            sections.push(post.body.trim().to_owned());
+        }
+        if res.replies.is_empty() {
+            sections.push("（暂无回复）".to_owned());
+        } else {
+            sections.push(format!("--- 回复（{}） ---", res.replies.len()));
+            for (idx, reply) in res.replies.iter().enumerate() {
+                sections.push(format!(
+                    "#{} {}:\n{}",
+                    idx + 1,
+                    reply.author_name,
+                    reply.body.trim()
+                ));
+            }
+        }
+        let title = if post.category == "favorites" {
+            format!("[收藏] {}", post.title)
+        } else {
+            post.title.clone()
+        };
+        let mut pager = Pager::new(&title, PagerSource::Message(sections.join("\n\n")));
         pager.scroll = 0;
         self.popups.push(Popup::Pager(pager));
     }

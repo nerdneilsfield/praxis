@@ -199,12 +199,16 @@ fn select_model_spec(
     fixed.model.context_window = spec.context_window;
     fixed.model.reserve_output_tokens = spec.reserve_output_tokens;
     fixed.model.pricing = spec.pricing;
+    drop_unsupported_persistent_effort(fixed);
+    Ok(format!("model {name}"))
+}
+
+fn drop_unsupported_persistent_effort(fixed: &mut SessionConfig) {
     if fixed.model.effort.as_deref() == Some("persistent")
         && fixed.model.api != crate::config::ModelApi::OpenaiCodexResponses
     {
         fixed.model.effort = None;
     }
-    Ok(format!("model {name}"))
 }
 
 /// Set the reasoning effort in a session config, the same way `/effort` does.
@@ -729,6 +733,10 @@ impl Session {
         self.pending_injects = injects;
     }
 
+    pub(crate) fn take_pending_injects(&mut self) -> Vec<InboxMessage> {
+        std::mem::take(&mut self.pending_injects)
+    }
+
     fn web_url(&self) -> Option<&str> {
         self.client_surface
             .as_ref()
@@ -904,6 +912,7 @@ impl Session {
                 // `default` drops the session override: the configured effort applies again.
                 let report = if level.trim().eq_ignore_ascii_case("default") {
                     self.fixed.model.effort = config.session().model.effort;
+                    drop_unsupported_persistent_effort(&mut self.fixed);
                     "effort default".to_owned()
                 } else {
                     select_effort_config(&mut self.fixed, &level)?
@@ -1171,28 +1180,37 @@ impl Session {
         self.history.event_in(turn, kind, payload)
     }
 
+    pub(crate) fn record_acp_model_output(
+        &mut self,
+        turn: &str,
+        text: &str,
+        reasoning: &str,
+    ) -> Result<()> {
+        if text.is_empty() && reasoning.is_empty() {
+            return Ok(());
+        }
+        let mut item = json!({
+            "type": "message",
+            "role": "assistant",
+            "content": if text.is_empty() {
+                json!([])
+            } else {
+                json!([{"type": "output_text", "text": text}])
+            },
+        });
+        if !reasoning.is_empty() {
+            item["reasoning_content"] = json!([reasoning]);
+        }
+        self.history.event_in(turn, "model_output", &json!([item]))
+    }
+
     pub(crate) fn finish_acp_turn(
         &mut self,
         turn: &str,
         text: &str,
         reasoning: &str,
     ) -> Result<()> {
-        if !text.is_empty() || !reasoning.is_empty() {
-            let mut item = json!({
-                "type": "message",
-                "role": "assistant",
-                "content": if text.is_empty() {
-                    json!([])
-                } else {
-                    json!([{"type": "output_text", "text": text}])
-                },
-            });
-            if !reasoning.is_empty() {
-                item["reasoning_content"] = json!([reasoning]);
-            }
-            self.history
-                .event_in(turn, "model_output", &json!([item]))?;
-        }
+        self.record_acp_model_output(turn, text, reasoning)?;
         let cancellation = self.cancellation.clone();
         cancellation.commit(|| {
             self.history
@@ -2064,7 +2082,16 @@ impl Session {
         reason: CompactReason,
     ) -> Result<Option<SummaryWithPinned>> {
         let started = Instant::now();
-        let (auto, settled) = in_turn.unwrap_or((false, history));
+        let (auto, settled) = match in_turn {
+            Some((auto, settled)) => (auto, settled),
+            None => {
+                let split = history
+                    .iter()
+                    .position(|item| item.turn == tail.turn)
+                    .unwrap_or(history.len());
+                (false, &history[..split])
+            }
+        };
         let mut payload = json!({
             "reason": reason.as_str(),
             "auto": auto,
@@ -3313,6 +3340,7 @@ impl Session {
                 }
                 self.cancellation.check()?;
                 if !reasons.is_empty() {
+                    continued_text.clear();
                     input.push(note_item(
                         reasons.join("\n"),
                         self.history.written_seq(),
@@ -3324,6 +3352,7 @@ impl Session {
             if let Some(inbox) = &mut self.inbox {
                 let steers = inbox.close_or_drain();
                 if !steers.is_empty() {
+                    continued_text.clear();
                     self.append_steers(input, steers)?;
                     continue;
                 }
@@ -4886,12 +4915,15 @@ impl Delegation {
 
 /// Open a child session of `parent` without starting its turn. The caller holds
 /// the new session's lock and starts the turn itself.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn open_spawned(
     config: &Config,
     parent: &str,
     name: Option<&str>,
     model: Option<String>,
     effort: Option<String>,
+    mode: Option<Mode>,
+    validate_model: bool,
     worktree: bool,
 ) -> Result<Session> {
     let workspace = history::workspace(&config.state_dir, parent)?
@@ -4954,11 +4986,22 @@ pub(crate) fn open_spawned(
         Hooks::from_config(config),
         0,
     )?;
-    if history::session_mode(&config.state_dir, parent)? == Mode::Plan {
-        session.history.set_mode("mode", Mode::Plan)?;
+    let initial_mode = match mode {
+        Some(mode) => Some(mode),
+        None if history::session_mode(&config.state_dir, parent)? == Mode::Plan => Some(Mode::Plan),
+        None => None,
+    };
+    if let Some(mode) = initial_mode
+        && let Err(error) = session.history.set_mode("mode", mode)
+    {
+        session.abandon(&parent_workspace, worktree);
+        return Err(error);
     }
-    if let Some(permissions) = history::session_permissions(&config.state_dir, parent)? {
-        session.history.set_permissions("sandbox", permissions)?;
+    if let Some(permissions) = history::session_permissions(&config.state_dir, parent)?
+        && let Err(error) = session.history.set_permissions("sandbox", permissions)
+    {
+        session.abandon(&parent_workspace, worktree);
+        return Err(error);
     }
     if let Some(name) = name
         && let Err(error) = session.set_name(name)
@@ -4966,27 +5009,29 @@ pub(crate) fn open_spawned(
         session.abandon(&parent_workspace, worktree);
         return Err(error);
     }
-    if let Some(model) = model {
-        let spec = match config.model_catalog().resolve(&model) {
-            Ok((_, spec)) => spec,
-            Err(error) => {
+    if validate_model {
+        if let Some(model) = model {
+            let spec = match config.model_catalog().resolve(&model) {
+                Ok((_, spec)) => spec,
+                Err(error) => {
+                    session.abandon(&parent_workspace, worktree);
+                    return Err(error);
+                }
+            };
+            if let Err(error) = session.select_model(model, spec) {
                 session.abandon(&parent_workspace, worktree);
                 return Err(error);
             }
-        };
-        if let Err(error) = session.select_model(model, spec) {
-            session.abandon(&parent_workspace, worktree);
-            return Err(error);
         }
-    }
-    if let Some(level) = effort {
-        let Some(effort) = reasoning_effort(&level) else {
-            session.abandon(&parent_workspace, worktree);
-            return Err("unknown reasoning effort".into());
-        };
-        if let Err(error) = session.select_effort(effort) {
-            session.abandon(&parent_workspace, worktree);
-            return Err(error);
+        if let Some(level) = effort {
+            let Some(effort) = reasoning_effort(&level) else {
+                session.abandon(&parent_workspace, worktree);
+                return Err("unknown reasoning effort".into());
+            };
+            if let Err(error) = session.select_effort(effort) {
+                session.abandon(&parent_workspace, worktree);
+                return Err(error);
+            }
         }
     }
     Ok(session)
@@ -6076,5 +6121,139 @@ mod tests {
         );
         assert_ne!(session.history.snapshot_id().unwrap(), before_snap);
         assert!(session.skills.read("auto-reloaded").is_ok());
+    }
+
+    #[test]
+    fn manual_compact_excludes_tail_from_summary_input() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = session(root.path());
+        let old_q = "old question ".repeat(40);
+        let old_a = "old answer ".repeat(40);
+        let mut m1 = script([vec![text(&old_a)]]);
+        session.turn(&mut m1, &old_q).unwrap();
+        let mut m2 = script([vec![text("tail marker answer")]]);
+        session.turn(&mut m2, "tail marker question").unwrap();
+
+        let mut compact_model = script([vec![text("brief summary")]]);
+        session.compact(&mut compact_model).unwrap();
+
+        assert_eq!(compact_model.requests.len(), 1);
+        let input_str = compact_model.requests[0]["input"].to_string();
+        assert!(input_str.contains("old question"), "{input_str}");
+        assert!(input_str.contains("old answer"), "{input_str}");
+        assert!(!input_str.contains("tail marker question"), "{input_str}");
+        assert!(!input_str.contains("tail marker answer"), "{input_str}");
+        let restored = serde_json::to_string(
+            &session
+                .restore()
+                .unwrap()
+                .iter()
+                .map(|i| &i.value)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert!(restored.contains("brief summary"), "{restored}");
+        assert!(restored.contains("tail marker question"), "{restored}");
+    }
+
+    #[test]
+    fn output_limit_clears_continued_text_on_turn_end_block_and_late_steer() {
+        struct ResponseScript {
+            replies: VecDeque<ProviderResponse>,
+        }
+        impl Provider for ResponseScript {
+            fn respond(&mut self, _request: Value) -> Result<ProviderResponse> {
+                self.replies
+                    .pop_front()
+                    .ok_or_else(|| "unexpected model request".into())
+            }
+        }
+
+        // Case 1: TurnEnd hook returns Verdict::Block after an output_limit continuation.
+        let root1 = tempfile::tempdir().unwrap();
+        let flag = root1.path().join("blocked_once");
+        let hook = format!(
+            "[[hooks]]\nevent = \"turn_end\"\ncommand = \"if [ ! -f '{}' ]; then touch '{}'; echo fix >&2; exit 2; fi\"\n",
+            flag.display(),
+            flag.display()
+        );
+        let mut s1 = hooked_session(root1.path(), &hook);
+        let mut m1 = ResponseScript {
+            replies: VecDeque::from([
+                ProviderResponse {
+                    output: vec![text("stale-part-1 ")],
+                    output_limit: true,
+                    ..Default::default()
+                },
+                ProviderResponse::from(vec![text("completed-before-block")]),
+                ProviderResponse::from(vec![text("after-block-reply")]),
+            ]),
+        };
+        assert_eq!(s1.turn(&mut m1, "go").unwrap(), "after-block-reply");
+
+        // Case 2: Late steer arrives via close_or_drain after an output_limit continuation.
+        let root2 = tempfile::tempdir().unwrap();
+        let mut s2 = session(root2.path());
+        s2.set_inbox(Some(Box::new(Steers {
+            after_calls: VecDeque::new(),
+            before_close: VecDeque::from([vec![steer(7, "follow up")]]),
+        })));
+        let mut m2 = ResponseScript {
+            replies: VecDeque::from([
+                ProviderResponse {
+                    output: vec![text("stale-part-1 ")],
+                    output_limit: true,
+                    ..Default::default()
+                },
+                ProviderResponse::from(vec![text("completed-before-steer")]),
+                ProviderResponse::from(vec![text("after-steer-reply")]),
+            ]),
+        };
+        assert_eq!(s2.turn(&mut m2, "go").unwrap(), "after-steer-reply");
+    }
+
+    #[test]
+    fn effort_default_drops_global_persistent_for_non_codex_model() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("work");
+        let state = root.path().join("state");
+        let cfg_path = root.path().join("config.toml");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(
+            &cfg_path,
+            "[model]\nname = \"openai-codex/gpt-6.2-sol\"\neffort = \"persistent\"\n",
+        )
+        .unwrap();
+        let config = Config::load(Options {
+            workspace: Some(workspace),
+            config: Some(cfg_path),
+            state_dir: Some(state),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut session = Session::create(&config).unwrap();
+        assert_eq!(session.fixed.model.effort.as_deref(), Some("persistent"));
+
+        // On Codex, `/effort default` restores global `"persistent"`.
+        session
+            .run_control(&config, ControlOp::SetEffort("high".into()))
+            .unwrap();
+        assert_eq!(session.fixed.model.effort.as_deref(), Some("high"));
+        session
+            .run_control(&config, ControlOp::SetEffort("default".into()))
+            .unwrap();
+        assert_eq!(session.fixed.model.effort.as_deref(), Some("persistent"));
+
+        // On non-Codex, `/effort default` clears global `"persistent"` to `None`.
+        session
+            .run_control(&config, ControlOp::SetModel("google/gemini-4-neon".into()))
+            .unwrap();
+        session
+            .run_control(&config, ControlOp::SetEffort("high".into()))
+            .unwrap();
+        session
+            .run_control(&config, ControlOp::SetEffort("default".into()))
+            .unwrap();
+        assert_eq!(session.fixed.model.effort, None);
     }
 }

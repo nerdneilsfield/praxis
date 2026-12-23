@@ -1,5 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { JAPANESE_PALETTES, useAppStore } from "./app";
+import {
+  computeCommittedBytesForTurn,
+  JAPANESE_PALETTES,
+  sessionTabKey,
+  terminalTabKey,
+  useAppStore,
+} from "./app";
+import { executeSlashOrBang } from "../features/chat/slashCommands";
 import { dateDayKey, formatDaySeparator, formatShortTime } from "../utils/time";
 import { splitMarkdownBlocks } from "../components/RichMarkdown";
 import { normalizeWorkspacePath, parseWorkspaceLinkTarget } from "../utils/workspacePath";
@@ -555,5 +562,495 @@ describe("app store session synchronization invariants", () => {
     ]);
     store.consumeComposerAttachesFor("tab-a");
     store.closeTab("tab-a");
+  });
+
+  test("selectSession atomically records sessionWorkspaces and setSessionWorkspace deduplicates updates", () => {
+    const store = useAppStore.getState();
+
+    // selectSession with workspace writes sessionWorkspaces atomically in the same update
+    store.selectSession("ws-s1", { workspace: "  /repo/worktree-1  " });
+    const afterSelect = useAppStore.getState();
+    expect(afterSelect.activeSessionId).toBe("ws-s1");
+    expect(afterSelect.sessionWorkspaces["ws-s1"]).toBe("/repo/worktree-1");
+
+    // Empty/whitespace workspace or identical value is a no-op (reference identity preserved)
+    const prevMap = useAppStore.getState().sessionWorkspaces;
+    store.setSessionWorkspace("ws-s1", "/repo/worktree-1");
+    expect(useAppStore.getState().sessionWorkspaces).toBe(prevMap);
+    store.setSessionWorkspace("ws-s1", "   ");
+    expect(useAppStore.getState().sessionWorkspaces).toBe(prevMap);
+    store.setSessionWorkspace("ws-s2", null);
+    expect(useAppStore.getState().sessionWorkspaces).toBe(prevMap);
+
+    // Updating to a new workspace creates a new map entry
+    store.setSessionWorkspace("ws-s2", "/repo/worktree-2");
+    const afterSecond = useAppStore.getState().sessionWorkspaces;
+    expect(afterSecond).not.toBe(prevMap);
+    expect(afterSecond["ws-s2"]).toBe("/repo/worktree-2");
+
+    // Batch setSessionWorkspaces skips unchanged entries and applies only deltas
+    store.setSessionWorkspaces([
+      { sessionId: "ws-s1", workspace: "/repo/worktree-1" },
+      { sessionId: "ws-s2", workspace: "/repo/worktree-2" },
+      { sessionId: "ws-s3", workspace: "" },
+    ]);
+    expect(useAppStore.getState().sessionWorkspaces).toBe(afterSecond);
+
+    store.setSessionWorkspaces([
+      { sessionId: "ws-s1", workspace: "/repo/worktree-1" },
+      { sessionId: "ws-s3", workspace: "/repo/worktree-3" },
+    ]);
+    expect(useAppStore.getState().sessionWorkspaces["ws-s3"]).toBe("/repo/worktree-3");
+    store.closeTab("ws-s1");
+  });
+
+  test("computeCommittedBytesForTurn prevents duplicate committed text after session switch or reload", () => {
+    const sid = "test-switch-no-dup";
+    const store = useAppStore.getState();
+    store.ensureSession(sid);
+
+    const events = [
+      {
+        seq: 1,
+        cursor: 1,
+        at: "2026-12-22T10:00:00Z",
+        turn_id: "t-old",
+        kind: "model_output",
+        payload: [{ type: "message", content: [{ type: "output_text", text: "ignored-old" }] }],
+      },
+      {
+        seq: 2,
+        cursor: 2,
+        at: "2026-12-22T10:01:00Z",
+        turn_id: "t-cur",
+        kind: "model_output",
+        payload: [
+          {
+            type: "message",
+            content: [{ type: "output_text", text: "你好，" }],
+            reasoning_content: ["先想"],
+          },
+          {
+            type: "function_call",
+            call_id: "c1",
+            name: "execute",
+            arguments: "{}",
+          },
+        ],
+      },
+      {
+        seq: 3,
+        cursor: 3,
+        at: "2026-12-22T10:01:05Z",
+        turn_id: "t-cur",
+        kind: "model_output",
+        payload: [
+          {
+            type: "message",
+            content: [{ type: "output_text", text: "step1-" }],
+            reasoning_content: ["再想"],
+          },
+        ],
+      },
+    ];
+
+    const computed = computeCommittedBytesForTurn(events, "t-cur");
+    expect(computed).toEqual({
+      textBytes: new TextEncoder().encode("你好，step1-").length,
+      reasoningBytes: new TextEncoder().encode("先想再想").length,
+    });
+    expect(computeCommittedBytesForTurn(events, null)).toEqual({
+      textBytes: 0,
+      reasoningBytes: 0,
+    });
+
+    // Simulate opening the running session from historyPage (turnId is initially null).
+    store.prependHistoryPage(sid, events, false);
+    expect(useAppStore.getState().sessions[sid].turnId).toBeNull();
+
+    store.applySessionState(sid, {
+      busy: true,
+      turn_id: "t-cur",
+      progress: {
+        turn_id: "t-cur",
+        started_at: 1,
+        phase: "generating",
+        calls: 1,
+        text: "你好，step1-继续输出",
+        reasoning: "先想再想下一步",
+      },
+    });
+
+    const live = useAppStore.getState().sessions[sid];
+    expect(live.committedTextBytes).toBe(computed.textBytes);
+    expect(live.committedReasoningBytes).toBe(computed.reasoningBytes);
+    expect(live.streamText).toBe("继续输出");
+    expect(live.streamReasoning).toBe("下一步");
+
+    // Non-streaming model_output event in applySessionEvent also computes committed floor.
+    const sid2 = "test-model-output-floor";
+    store.ensureSession(sid2);
+    store.applySessionEvent(sid2, {
+      seq: 1,
+      cursor: 1,
+      at: "2026-12-22T10:02:00Z",
+      turn_id: "t-nonstream",
+      kind: "model_output",
+      payload: [
+        {
+          type: "message",
+          content: [{ type: "output_text", text: "已提交" }],
+          reasoning_content: ["推理"],
+        },
+      ],
+    });
+    expect(useAppStore.getState().sessions[sid2].committedTextBytes).toBe(
+      new TextEncoder().encode("已提交").length,
+    );
+    expect(useAppStore.getState().sessions[sid2].committedReasoningBytes).toBe(
+      new TextEncoder().encode("推理").length,
+    );
+
+    store.removeSessionUiState(sid, { purge: true });
+    store.removeSessionUiState(sid2, { purge: true });
+  });
+
+  test("pruneDeletedSessions cleans tabs, MRU, splitSecondary, activeSessionId, sessions, workspaces and attaches", () => {
+    const store = useAppStore.getState();
+    store.selectSession("keep-1", { workspace: "/repo/a" });
+    store.selectSession("del-bg", { workspace: "/repo/a" });
+    store.selectSession("del-active", { workspace: "/repo/b" });
+
+    store.togglePinTab(sessionTabKey("keep-1"));
+    store.togglePinTab(sessionTabKey("del-bg"));
+    store.togglePinTab(terminalTabKey("term-keep"));
+    store.setSplitSecondary({ kind: "session", targetId: "del-bg", title: "Deleted" });
+    store.enqueueComposerAttach({ sessionId: "keep-1", text: "keep" });
+    store.enqueueComposerAttach({ sessionId: "del-bg", text: "drop" });
+    store.enqueueComposerAttach({ text: "global" });
+
+    store.pruneDeletedSessions(new Set(["keep-1"]));
+
+    const after = useAppStore.getState();
+    expect(after.openTabs).toContain("keep-1");
+    expect(after.openTabs).not.toContain("del-bg");
+    expect(after.openTabs).not.toContain("del-active");
+    expect(after.pinnedTabs).toContain(sessionTabKey("keep-1"));
+    expect(after.pinnedTabs).toContain(terminalTabKey("term-keep"));
+    expect(after.pinnedTabs).not.toContain(sessionTabKey("del-bg"));
+    expect(after.tabMru).not.toContain(sessionTabKey("del-bg"));
+    expect(after.tabMru).not.toContain(sessionTabKey("del-active"));
+    expect(after.splitSecondary).toBeNull();
+    expect(after.activeSessionId).toBe(after.openTabs[0] ?? null);
+    expect(after.sessions["del-bg"]).toBeUndefined();
+    expect(after.sessions["del-active"]).toBeUndefined();
+    expect(after.sessionWorkspaces["del-bg"]).toBeUndefined();
+    expect(after.sessionWorkspaces["del-active"]).toBeUndefined();
+    expect(after.sessionWorkspaces["keep-1"]).toBe("/repo/a");
+    expect(after.pendingComposerAttaches.map((x) => x.text)).toEqual(["keep", "global"]);
+
+    store.consumeComposerAttachesFor("keep-1");
+    store.removeSessionUiState("keep-1", { purge: true });
+    if (useAppStore.getState().pinnedTabs.includes(terminalTabKey("term-keep"))) {
+      store.togglePinTab(terminalTabKey("term-keep"));
+    }
+  });
+
+  test("removeSessionUiState closes tab/split and purges all state when opts.purge is true", () => {
+    const store = useAppStore.getState();
+    store.selectSession("rm-1", { workspace: "/repo/rm" });
+    store.selectSession("rm-keep", { workspace: "/repo/rm" });
+    store.togglePinnedSession("rm-1");
+    store.setSessionTagsFor("rm-1", ["bug", "urgent"]);
+    store.setSplitSecondary({ kind: "session", targetId: "rm-1" });
+    store.enqueueComposerAttach({ sessionId: "rm-1", text: "rm-attach" });
+    store.upsertDecision({
+      decision_id: "dec-rm-1",
+      session_id: "rm-1",
+      kind: "write",
+      summary: "rm",
+      seq: 1,
+      raw: {},
+    });
+    store.upsertDecision({
+      decision_id: "dec-keep",
+      session_id: "rm-keep",
+      kind: "write",
+      summary: "keep",
+      seq: 2,
+      raw: {},
+    });
+
+    // Without purge: closes tab & split, but preserves session/workspace/pinned/tags/decisions.
+    store.removeSessionUiState("rm-1");
+    let cur = useAppStore.getState();
+    expect(cur.openTabs).not.toContain("rm-1");
+    expect(cur.splitSecondary).toBeNull();
+    expect(cur.sessions["rm-1"]).toBeDefined();
+    expect(cur.sessionWorkspaces["rm-1"]).toBe("/repo/rm");
+    expect(cur.pinnedSessions).toContain("rm-1");
+    expect(cur.sessionTags["rm-1"]).toEqual(["bug", "urgent"]);
+    expect(cur.decisions["dec-rm-1"]).toBeDefined();
+
+    // With purge: wipes all session-specific UI state while leaving other sessions intact.
+    store.setSplitSecondary({ kind: "session", targetId: "rm-1" });
+    store.removeSessionUiState("rm-1", { purge: true });
+    cur = useAppStore.getState();
+    expect(cur.splitSecondary).toBeNull();
+    expect(cur.sessions["rm-1"]).toBeUndefined();
+    expect(cur.sessionWorkspaces["rm-1"]).toBeUndefined();
+    expect(cur.pinnedSessions).not.toContain("rm-1");
+    expect(cur.sessionTags["rm-1"]).toBeUndefined();
+    expect(cur.decisions["dec-rm-1"]).toBeUndefined();
+    expect(cur.decisions["dec-keep"]).toBeDefined();
+    expect(cur.pendingComposerAttaches.some((x) => x.sessionId === "rm-1")).toBe(false);
+
+    store.removeDecision("dec-keep");
+    store.removeSessionUiState("rm-keep", { purge: true });
+  });
+
+  test("replaceSessionWorkspacePath updates matching sessionWorkspaces and selectedWorkspace", () => {
+    const store = useAppStore.getState();
+    store.setSessionWorkspaces([
+      { sessionId: "ws-r1", workspace: "/repo/wt-old" },
+      { sessionId: "ws-r2", workspace: "/repo/wt-old" },
+      { sessionId: "ws-r3", workspace: "/repo/other" },
+    ]);
+    store.setSelectedWorkspace("/repo/wt-old");
+
+    store.replaceSessionWorkspacePath("/repo/wt-old", "/repo/wt-new");
+
+    const cur = useAppStore.getState();
+    expect(cur.sessionWorkspaces["ws-r1"]).toBe("/repo/wt-new");
+    expect(cur.sessionWorkspaces["ws-r2"]).toBe("/repo/wt-new");
+    expect(cur.sessionWorkspaces["ws-r3"]).toBe("/repo/other");
+    expect(cur.selectedWorkspace).toBe("/repo/wt-new");
+
+    // Replacing an unselected path leaves selectedWorkspace intact.
+    store.replaceSessionWorkspacePath("/repo/other", "/repo/other-2");
+    expect(useAppStore.getState().sessionWorkspaces["ws-r3"]).toBe("/repo/other-2");
+    expect(useAppStore.getState().selectedWorkspace).toBe("/repo/wt-new");
+
+    store.setSelectedWorkspace(null);
+    store.removeSessionUiState("ws-r1", { purge: true });
+    store.removeSessionUiState("ws-r2", { purge: true });
+    store.removeSessionUiState("ws-r3", { purge: true });
+  });
+
+  test("consumeSubmittedDraft clears only submitted snapshot items and preserves concurrent edits", () => {
+    const sid = "test-consume-draft";
+    const store = useAppStore.getState();
+    const img1 = { mime: "image/png", data: "aaa", name: "1.png", previewUrl: "blob:1" };
+    const img2 = { mime: "image/png", data: "bbb", name: "2.png", previewUrl: "blob:2" };
+    const img2Dup = { mime: "image/png", data: "bbb", name: "2.png", previewUrl: "blob:3" };
+
+    store.setDraftText(sid, "first message");
+    store.addDraftImage(sid, img1);
+    store.addDraftImage(sid, img2);
+    store.addDraftFile(sid, {
+      id: "f1",
+      name: "a.txt",
+      size: 10,
+      mime: "text/plain",
+      path: "/tmp/a.txt",
+    });
+    store.addDraftComment(sid, {
+      id: "c1",
+      quote: "q1",
+      comment: "fix1",
+      createdAt: 1,
+    });
+
+    const snapshot = {
+      text: "first message",
+      images: [img1, img2],
+      fileIds: new Set(["f1"]),
+      commentIds: new Set(["c1"]),
+    };
+
+    // Simulate user continuing to type and attach new items while previous send is in-flight.
+    store.setDraftText(sid, "second message while sending");
+    store.addDraftImage(sid, img2Dup);
+    store.addDraftFile(sid, {
+      id: "f2",
+      name: "b.txt",
+      size: 20,
+      mime: "text/plain",
+      path: "/tmp/b.txt",
+    });
+    store.addDraftComment(sid, {
+      id: "c2",
+      quote: "q2",
+      comment: "fix2",
+      createdAt: 2,
+    });
+
+    store.consumeSubmittedDraft(sid, snapshot);
+
+    const draftAfterConcurrentEdit = useAppStore.getState().drafts[sid];
+    expect(draftAfterConcurrentEdit.text).toBe("second message while sending");
+    expect(draftAfterConcurrentEdit.images).toHaveLength(1);
+    expect(draftAfterConcurrentEdit.images[0]).toBe(img2Dup);
+    expect(draftAfterConcurrentEdit.files?.map((f) => f.id)).toEqual(["f2"]);
+    expect(draftAfterConcurrentEdit.comments?.map((c) => c.id)).toEqual(["c2"]);
+
+    // When text was not changed during send, consumeSubmittedDraft clears text too.
+    store.consumeSubmittedDraft(sid, {
+      text: "second message while sending",
+      images: [img2Dup],
+      fileIds: new Set(["f2"]),
+      commentIds: new Set(["c2"]),
+    });
+    const draftAfterIdleSend = useAppStore.getState().drafts[sid];
+    expect(draftAfterIdleSend.text).toBe("");
+    expect(draftAfterIdleSend.images).toHaveLength(0);
+    expect(draftAfterIdleSend.files).toHaveLength(0);
+    expect(draftAfterIdleSend.comments).toHaveLength(0);
+  });
+
+  test("applySessionState honors server committed_text and committed_reasoning offsets after paginated reload", () => {
+    const sid = "test-server-committed-offsets";
+    const store = useAppStore.getState();
+    store.ensureSession(sid);
+
+    // Simulate reload after >120 events where earlier model_output events are outside the loaded page.
+    store.prependHistoryPage(
+      sid,
+      [
+        {
+          seq: 121,
+          cursor: 121,
+          at: "2026-12-23T01:00:00Z",
+          turn_id: "t-long",
+          kind: "execution_finished",
+          payload: { ok: true },
+        },
+      ],
+      true,
+    );
+
+    store.applySessionState(sid, {
+      busy: true,
+      turn_id: "t-long",
+      committed_text: 9,
+      committed_reasoning: 6,
+      progress: {
+        turn_id: "t-long",
+        started_at: 1,
+        phase: "generating",
+        calls: 45,
+        text: "前文已输出-流式新增",
+        reasoning: "思考一-思考二",
+      },
+    });
+
+    const cur = useAppStore.getState().sessions[sid];
+    expect(cur.committedTextBytes).toBe(9);
+    expect(cur.committedReasoningBytes).toBe(6);
+    // "前文已" is 9 UTF-8 bytes, "思考" is 6 UTF-8 bytes.
+    expect(cur.streamText).toBe("输出-流式新增");
+    expect(cur.streamReasoning).toBe("一-思考二");
+
+    store.removeSessionUiState(sid, { purge: true });
+  });
+
+  test("executeSlashOrBang treats absolute paths as normal messages and blocks /btw on ACP sessions", async () => {
+    let btwStarted = false;
+    const baseCtx = {
+      sessionId: "test-slash-sid",
+      workspace: "/repo",
+      busy: false,
+      turnId: null,
+      isAcp: true,
+      onStartBtw: () => {
+        btwStarted = true;
+      },
+      onRefreshSession: () => {},
+    };
+
+    const absPathHandled = await executeSlashOrBang(
+      "/Users/dengqi/Source/langs/rust/praxis/src/agent.rs 为什么报错",
+      baseCtx,
+    );
+    expect(absPathHandled).toBe(false);
+
+    const singlePathHandled = await executeSlashOrBang("/mnt/data/a.txt", baseCtx);
+    expect(singlePathHandled).toBe(false);
+
+    let keptDraft = false;
+    const unknownHandled = await executeSlashOrBang("/unknowncmd arg", {
+      ...baseCtx,
+      onKeepDraft: () => {
+        keptDraft = true;
+      },
+    });
+    expect(unknownHandled).toBe(true);
+    expect(keptDraft).toBe(true);
+
+    const acpBtwBare = await executeSlashOrBang("/btw", baseCtx);
+    expect(acpBtwBare).toBe(true);
+    expect(useAppStore.getState().sessions["test-slash-sid"]?.btw.open).not.toBe(true);
+
+    const acpBtwQuestion = await executeSlashOrBang("/btw explain this", baseCtx);
+    expect(acpBtwQuestion).toBe(true);
+    expect(btwStarted).toBe(false);
+    expect(
+      useAppStore
+        .getState()
+        .toasts.some((t) => t.text.includes("当前 ACP 代理会话暂不支持 /btw 旁路对话")),
+    ).toBe(true);
+  });
+
+  test("pendingImageAddsBySession isolates counts per sessionId and deletes keys on zero", () => {
+    const sidA = "test-img-pending-a";
+    const sidB = "test-img-pending-b";
+    const store = useAppStore.getState();
+
+    store.beginPendingImageAdd(sidA);
+    store.beginPendingImageAdd(sidA);
+    store.beginPendingImageAdd(sidB);
+
+    expect(useAppStore.getState().pendingImageAddsBySession[sidA]).toBe(2);
+    expect(useAppStore.getState().pendingImageAddsBySession[sidB]).toBe(1);
+
+    store.endPendingImageAdd(sidA);
+    expect(useAppStore.getState().pendingImageAddsBySession[sidA]).toBe(1);
+    expect(useAppStore.getState().pendingImageAddsBySession[sidB]).toBe(1);
+
+    store.endPendingImageAdd(sidA);
+    expect(useAppStore.getState().pendingImageAddsBySession[sidA]).toBeUndefined();
+    expect(sidA in useAppStore.getState().pendingImageAddsBySession).toBe(false);
+    expect(useAppStore.getState().pendingImageAddsBySession[sidB]).toBe(1);
+
+    store.endPendingImageAdd(sidB);
+    expect(sidB in useAppStore.getState().pendingImageAddsBySession).toBe(false);
+
+    // Extra decrement on missing key stays clean and does not create negative counts.
+    store.endPendingImageAdd(sidB);
+    expect(sidB in useAppStore.getState().pendingImageAddsBySession).toBe(false);
+  });
+
+  test("openForumPost sets pendingForumTarget and switches to forum view, clearPendingForumTarget resets it", () => {
+    const store = useAppStore.getState();
+    store.setViewMode("chat");
+    expect(useAppStore.getState().pendingForumTarget).toBeNull();
+
+    store.openForumPost("post-123", "reply-456");
+    expect(useAppStore.getState().viewMode).toBe("forum");
+    expect(useAppStore.getState().activeForumPostId).toBe("post-123");
+    expect(useAppStore.getState().pendingForumTarget).toEqual({
+      postId: "post-123",
+      replyId: "reply-456",
+    });
+
+    store.clearPendingForumTarget();
+    expect(useAppStore.getState().pendingForumTarget).toBeNull();
+
+    store.openForumPost("post-789");
+    expect(useAppStore.getState().pendingForumTarget).toEqual({
+      postId: "post-789",
+      replyId: undefined,
+    });
+    store.clearPendingForumTarget();
   });
 });

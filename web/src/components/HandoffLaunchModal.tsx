@@ -169,6 +169,7 @@ export const HandoffLaunchModal: React.FC<HandoffLaunchModalProps> = ({
       );
 
       const targetWorkspace = created.workspace || workspace;
+      useAppStore.getState().setSessionWorkspace(created.session_id, targetWorkspace);
       await rpc.call("turn/start", {
         workspace: targetWorkspace,
         session_id: created.session_id,

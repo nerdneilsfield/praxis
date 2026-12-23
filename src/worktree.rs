@@ -61,6 +61,12 @@ pub(crate) fn delete_branch(parent: &Path, branch: &str) -> Result<()> {
     Ok(())
 }
 
+/// Delete a branch only when git considers it fully merged. Call it after `remove`.
+pub(crate) fn delete_clean_branch(parent: &Path, branch: &str) -> Result<()> {
+    git(parent, &["branch", "-d", branch])?;
+    Ok(())
+}
+
 pub(crate) fn remove(parent: &Path, dest: &Path, force: bool) -> Result<()> {
     let path = dest.to_str().ok_or("non UTF-8 worktree path")?;
     if force {
@@ -85,6 +91,21 @@ pub(crate) fn commits_ahead(repo: &Path, branch: &str) -> Result<u64> {
 pub(crate) fn commits_since(dest: &Path, base: &str) -> Result<u64> {
     let spec = format!("{base}..HEAD");
     Ok(git(dest, &["rev-list", "--count", &spec])?.parse()?)
+}
+
+/// Commits on `dest`'s current `HEAD` that are not in `parent`'s `HEAD`
+/// (falling back to `base`, or counting `HEAD` if neither is available).
+pub(crate) fn head_commits_ahead(dest: &Path, parent: &Path, base: Option<&str>) -> Result<u64> {
+    let head = git(dest, &["rev-parse", "HEAD"])?;
+    if let Ok(parent_head) = git(parent, &["rev-parse", "HEAD"]) {
+        let spec = format!("{parent_head}..{head}");
+        return Ok(git(dest, &["rev-list", "--count", &spec])?.parse()?);
+    }
+    if let Some(base) = base {
+        let spec = format!("{base}..{head}");
+        return Ok(git(dest, &["rev-list", "--count", &spec])?.parse()?);
+    }
+    Ok(git(dest, &["rev-list", "--count", &head])?.parse()?)
 }
 
 /// A completed turn can leave a persistent job in this checkout.
@@ -112,8 +133,14 @@ pub(crate) fn details(state: &Path, id: &str) -> Result<serde_json::Value> {
     use crate::history;
     let record = history::worktree_record(state, id)?.ok_or("unknown session")?;
     let (_, base) = history::worktree_tip(state, id)?.ok_or("session has no worktree")?;
-    let parent = record.parent.ok_or("worktree session has no parent")?;
-    let parent_ws = history::workspace(state, &parent)?.ok_or("unknown parent")?;
+    let parent = record.parent;
+    let project = history::project(state, id)?;
+    let parent_ws = match parent.as_deref() {
+        Some(parent) => history::workspace(state, parent)?.ok_or("unknown parent")?,
+        None => project
+            .clone()
+            .ok_or("worktree session has no parent or project")?,
+    };
     let root = Path::new(&record.workspace);
     let parent_head = require_head(Path::new(&parent_ws))?;
     let head = require_head(root)?;
@@ -133,7 +160,7 @@ pub(crate) fn details(state: &Path, id: &str) -> Result<serde_json::Value> {
         ],
     )?;
     Ok(serde_json::json!({
-        "session_id":id,"parent":parent,"project":history::project(state,id)?,
+        "session_id":id,"parent":parent,"project":project,
         "workspace":record.workspace,"branch":branch,"head":head,"base":base,
         "unmerged":commits.lines().collect::<Vec<_>>(),"dirty":!status.is_empty(),
         "status":status,"changes":changes,"jobs":occupants(state,root)?
@@ -142,7 +169,7 @@ pub(crate) fn details(state: &Path, id: &str) -> Result<serde_json::Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{add, dirty};
+    use super::{add, commits_ahead, dirty, git_command, head_commits_ahead};
     use std::{
         fs,
         os::unix::fs::PermissionsExt,
@@ -207,5 +234,36 @@ mod tests {
         add(&repo, &dest, "praxis/wt").unwrap();
         assert!(!dirty(&dest).unwrap());
         assert!(!marker.exists(), "git ran the repository's program");
+    }
+
+    #[test]
+    fn head_commits_ahead_detects_detached_head_commits() {
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join("ran");
+        let repo = repository(root.path(), &format!("touch '{}'", marker.display()));
+        let dest = root.path().join("wt");
+        add(&repo, &dest, "praxis/wt").unwrap();
+        assert_eq!(head_commits_ahead(&dest, &repo, None).unwrap(), 0);
+
+        let git_dest = |args: &[&str]| {
+            assert!(git_command(&dest).args(args).status().unwrap().success());
+        };
+        git_dest(&["switch", "--detach", "-q"]);
+        fs::write(dest.join("note.txt"), "detached work\n").unwrap();
+        git_dest(&["add", "note.txt"]);
+        git_dest(&[
+            "-c",
+            "user.name=a",
+            "-c",
+            "user.email=a@b",
+            "commit",
+            "-q",
+            "-m",
+            "detached commit",
+        ]);
+
+        assert!(!dirty(&dest).unwrap());
+        assert_eq!(commits_ahead(&repo, "praxis/wt").unwrap(), 0);
+        assert!(head_commits_ahead(&dest, &repo, None).unwrap() > 0);
     }
 }

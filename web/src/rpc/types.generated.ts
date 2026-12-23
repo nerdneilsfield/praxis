@@ -306,6 +306,8 @@ export type SessionNotification =
       turn_id?: string | null;
       model?: string | null;
       effort?: string | null;
+      committed_text?: number | null;
+      committed_reasoning?: number | null;
     };
 /**
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -1204,6 +1206,8 @@ export interface SessionForkResult {
   through_seq: number;
   draft?: ForkDraft | null;
   session_id: string;
+  workspace?: string;
+  project?: string;
 }
 /**
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -1828,6 +1832,29 @@ export interface WorkspaceListResult {
   workspaces: string[];
 }
 /**
+ * Parameters for `workspace/create`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "WorkspaceCreateParams".
+ */
+export interface WorkspaceCreateParams {
+  path: string;
+  git_init?: boolean | null;
+  trust?: boolean | null;
+}
+/**
+ * Result for `workspace/create`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "WorkspaceCreateResult".
+ */
+export interface WorkspaceCreateResult {
+  workspace: string;
+  created: boolean;
+  git_initialized: boolean;
+  trusted: boolean;
+}
+/**
  * Parameters for `workspace/trust`.
  *
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -1928,6 +1955,7 @@ export interface WorkspaceGitStatusResult {
   head?: string | null;
   subject?: string | null;
   staged: GitStatusEntry[];
+  staged_outside_workspace?: string[];
   unstaged: GitStatusEntry[];
   untracked: string[];
   branches: string[];
@@ -3623,6 +3651,8 @@ export interface ForumPostSummary {
   reply_count: number;
   last_reply_at?: number | null;
   last_reply_by?: string | null;
+  matched_reply_id?: string | null;
+  matched_reply_excerpt?: string | null;
 }
 /**
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -3758,6 +3788,28 @@ export interface ForumDeletePostParams {
  */
 export interface ForumDeletePostResult {
   deleted: boolean;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "ForumFavoriteParams".
+ */
+export interface ForumFavoriteParams {
+  workspace: string;
+  session_id?: string | null;
+  seq?: number | null;
+  question?: string | null;
+  answer: string;
+  title?: string | null;
+  tags?: string[] | null;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "ForumFavoriteResult".
+ */
+export interface ForumFavoriteResult {
+  post_id: string;
+  reply_id: string;
+  created_post: boolean;
 }
 /**
  * Parameters for `ports/forward`.
@@ -4377,6 +4429,7 @@ export interface RpcMethodMap {
   "session/import": { params: SessionImportParams; result: SessionImportResult };
   "models/list": { params: ModelsListParams; result: unknown };
   "workspace/list": { params: WorkspaceListParams; result: WorkspaceListResult };
+  "workspace/create": { params: WorkspaceCreateParams; result: WorkspaceCreateResult };
   "workspace/trust": { params: WorkspaceTrustParams; result: WorkspaceTrustResult };
   "workspace/git": { params: WorkspaceDiffParams; result: WorkspaceGitResult };
   "workspace/diff": { params: WorkspaceDiffParams; result: WorkspaceDiffResult };
@@ -4457,6 +4510,7 @@ export interface RpcMethodMap {
   "forum/reply": { params: ForumCreateReplyParams; result: ForumCreateReplyResult };
   "forum/update": { params: ForumUpdatePostParams; result: ForumUpdatePostResult };
   "forum/delete": { params: ForumDeletePostParams; result: ForumDeletePostResult };
+  "forum/favorite": { params: ForumFavoriteParams; result: ForumFavoriteResult };
   "ports/forward": { params: PortsForwardParams; result: ForwardedPortInfo };
   "ports/list": { params: PortsListParams; result: PortsListResult };
   "ports/get": { params: PortsIdParams; result: ForwardedPortInfo };

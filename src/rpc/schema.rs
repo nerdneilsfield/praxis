@@ -369,6 +369,14 @@ pub fn document() -> Value {
     add("workspace/trust", p, r);
 
     let p = generator
+        .subschema_for::<types::WorkspaceCreateParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::WorkspaceCreateResult>()
+        .to_value();
+    add("workspace/create", p, r);
+
+    let p = generator
         .subschema_for::<types::WorkspaceDiffParams>()
         .to_value();
     let r = generator
@@ -933,6 +941,14 @@ pub fn document() -> Value {
         .subschema_for::<types::ForumDeletePostResult>()
         .to_value();
     add("forum/delete", p, r);
+
+    let p = generator
+        .subschema_for::<types::ForumFavoriteParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::ForumFavoriteResult>()
+        .to_value();
+    add("forum/favorite", p, r);
 
     let p = generator
         .subschema_for::<types::PortsForwardParams>()

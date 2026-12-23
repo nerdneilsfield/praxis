@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -24,6 +24,7 @@ const SessionPreviewPane: React.FC<{
   const pushToast = useAppStore((s) => s.pushToast);
   const [quickText, setQuickText] = useState("");
   const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
 
   const { data: page } = useQuery({
     queryKey: ["board-preview", session.session_id, session.last_seq],
@@ -35,8 +36,11 @@ const SessionPreviewPane: React.FC<{
   });
 
   const sendQuick = async (mode: "queue" | "steer") => {
-    const text = quickText.trim();
+    if (sendingRef.current) return;
+    const submittedRaw = quickText;
+    const text = submittedRaw.trim();
     if (!text) return;
+    sendingRef.current = true;
     setSending(true);
     try {
       if (mode === "steer" && session.state !== "idle") {
@@ -61,12 +65,13 @@ const SessionPreviewPane: React.FC<{
           client_msg_id: newClientMsgId(),
         });
       }
-      setQuickText("");
+      setQuickText((cur) => (cur === submittedRaw ? "" : cur));
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
       pushToast("ok", "已投递指令");
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : String(err));
     } finally {
+      sendingRef.current = false;
       setSending(false);
     }
   };
@@ -164,6 +169,7 @@ const SessionPreviewPane: React.FC<{
           value={quickText}
           onChange={(e) => setQuickText(e.target.value)}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
             if (e.key === "Enter") void sendQuick("queue");
           }}
           placeholder="快速发送 / 排队..."
@@ -470,7 +476,8 @@ export const BoardView: React.FC = () => {
                           setEditingTagsId(null);
                         }}
                         onKeyDown={(e) => {
-                          if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                          if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+                          if (e.key === "Enter") {
                             setSessionTagsFor(s.session_id, editingTagsText.split(","));
                             setEditingTagsId(null);
                           } else if (e.key === "Escape") {

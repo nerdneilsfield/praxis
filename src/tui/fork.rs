@@ -6,7 +6,15 @@ impl Tab {
         let Some(session) = self.session.clone() else {
             return vec![];
         };
-        let cells = &self.cells[..id.parse::<usize>().unwrap()];
+        let Some(cells) = id
+            .parse::<usize>()
+            .ok()
+            .map(|n| n.min(self.cells.len()))
+            .and_then(|idx| self.cells.get(..idx))
+        else {
+            self.hint = Some("没有可定位的原问题".into());
+            return vec![];
+        };
         let mut questions = cells.iter().rev().filter_map(|cell| match cell {
             Cell::User {
                 seq: Some(seq),

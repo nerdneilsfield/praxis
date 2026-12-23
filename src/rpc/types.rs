@@ -497,6 +497,10 @@ pub enum SessionNotification {
         turn_id: Option<String>,
         model: Option<String>,
         effort: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        committed_text: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        committed_reasoning: Option<usize>,
     },
 }
 
@@ -980,6 +984,10 @@ pub struct SessionForkResult {
     pub through_seq: i64,
     pub draft: Option<ForkDraft>,
     pub session_id: String,
+    #[serde(default)]
+    pub workspace: String,
+    #[serde(default)]
+    pub project: String,
 }
 
 /// Result for `session/reply`.
@@ -1254,6 +1262,27 @@ pub struct WorkspaceTrustResult {
     pub root: String,
 }
 
+/// Parameters for `workspace/create`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceCreateParams {
+    pub path: String,
+    #[serde(default)]
+    pub git_init: Option<bool>,
+    #[serde(default)]
+    pub trust: Option<bool>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+/// Result for `workspace/create`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct WorkspaceCreateResult {
+    pub workspace: String,
+    pub created: bool,
+    pub git_initialized: bool,
+    pub trusted: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct TurnRange {
     pub from_turn: String,
@@ -1327,6 +1356,8 @@ pub struct WorkspaceGitStatusResult {
     pub head: Option<String>,
     pub subject: Option<String>,
     pub staged: Vec<GitStatusEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub staged_outside_workspace: Vec<String>,
     pub unstaged: Vec<GitStatusEntry>,
     pub untracked: Vec<String>,
     pub branches: Vec<String>,
@@ -1883,7 +1914,7 @@ pub struct SessionUnwatchParams {
 pub struct EmptyResult {}
 
 /// Parameters for `agent/spawn`.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AgentSpawnParams {
     pub session_id: String,
@@ -1909,6 +1940,9 @@ pub struct AgentSpawnParams {
     /// Optional named ACP agent profile from user configuration (`[agents.profiles.<name>]`).
     #[serde(default)]
     pub profile: Option<String>,
+    /// Optional initial operating mode (`"build"` or `"plan"`).
+    #[serde(default)]
+    pub mode: Option<String>,
 }
 
 /// Parameters for `group/list`.
@@ -3160,6 +3194,10 @@ pub struct ForumPostSummary {
     pub last_reply_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_reply_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_reply_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_reply_excerpt: Option<String>,
 }
 
 /// Full forum post returned by `forum/get`, `forum/post`, and `forum/update`.
@@ -3321,6 +3359,31 @@ pub struct ForumDeletePostParams {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ForumDeletePostResult {
     pub deleted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ForumFavoriteParams {
+    pub workspace: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub seq: Option<i64>,
+    #[serde(default)]
+    pub question: Option<String>,
+    pub answer: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ForumFavoriteResult {
+    pub post_id: String,
+    pub reply_id: String,
+    pub created_post: bool,
 }
 
 /// Metadata for a daemon-forwarded local loopback port.

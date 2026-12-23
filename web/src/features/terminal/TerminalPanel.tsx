@@ -482,11 +482,9 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
         const list = res.terminals ?? [];
         setTerminals(list);
         setActiveTerminalId((cur) => {
-          const curItem = cur ? list.find((t) => t.terminal_id === cur) : undefined;
-          if (curItem && curItem.alive) return cur;
+          if (cur && list.some((t) => t.terminal_id === cur)) return cur;
           const alive = list.find((t) => t.alive);
-          if (alive) return alive.terminal_id;
-          return curItem ? curItem.terminal_id : (list[0]?.terminal_id ?? null);
+          return alive?.terminal_id ?? list[0]?.terminal_id ?? null;
         });
         const spawnKey = `${workspace}::${sessionId ?? ""}`;
         if (

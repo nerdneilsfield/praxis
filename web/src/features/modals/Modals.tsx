@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Command as Cmdk } from "cmdk";
 import {
@@ -37,6 +37,7 @@ import {
   Settings,
   Share2,
   Sparkles,
+  Star,
   Terminal as TerminalIcon,
   Trash2,
   Users,
@@ -46,6 +47,7 @@ import {
 } from "lucide-react";
 import { rpc } from "../../rpc/client";
 import type {
+  ForumPostSummary,
   QuotaSnapshot,
   QuotaWindow,
   SearchHit,
@@ -289,6 +291,9 @@ export const Modals: React.FC<{
   const workspaceScopedTabs = useAppStore((s) => s.workspaceScopedTabs);
   const selectedWorkspace = useAppStore((s) => s.selectedWorkspace);
   const defaultWorkspace = useAppStore((s) => s.defaultWorkspace);
+  const activeSessionWorkspaceFromStore = useAppStore((s) =>
+    s.activeSessionId ? s.sessionWorkspaces[s.activeSessionId] : undefined,
+  );
   const allowDaemonStop = useAppStore((s) => s.allowDaemonStop);
   const selectSession = useAppStore((s) => s.selectSession);
   const selectTerminalTab = useAppStore((s) => s.selectTerminalTab);
@@ -300,17 +305,22 @@ export const Modals: React.FC<{
   const chatWide = useAppStore((s) => s.chatWide);
   const toggleChatWide = useAppStore((s) => s.toggleChatWide);
   const openRightTab = useAppStore((s) => s.openRightTab);
+  const openForumPost = useAppStore((s) => s.openForumPost);
   const setDraftText = useAppStore((s) => s.setDraftText);
   const pushToast = useAppStore((s) => s.pushToast);
 
   // Search modal state
   const [searchQuery, setSearchQuery] = useState("");
-  const [searchScope, setSearchScope] = useState<"all" | "project" | "session">("all");
+  const [submittedSearchQuery, setSubmittedSearchQuery] = useState("");
+  const [searchScope, setSearchScope] = useState<"all" | "project" | "session" | "forum">("all");
   const [searchSort, setSearchSort] = useState<SearchSort>("relevance");
   const [searchKinds, setSearchKinds] = useState<string[]>([]);
   const [searchHits, setSearchHits] = useState<SearchHit[]>([]);
+  const [forumHits, setForumHits] = useState<ForumPostSummary[]>([]);
+  const [forumTotal, setForumTotal] = useState(0);
   const [searchNextBefore, setSearchNextBefore] = useState<number | null>(null);
   const [searching, setSearching] = useState(false);
+  const searchReqIdRef = useRef(0);
 
   // Outline filter
   const [outlineFilter, setOutlineFilter] = useState("");
@@ -327,14 +337,32 @@ export const Modals: React.FC<{
   const [acpWorkspace, setAcpWorkspace] = useState("");
   const [useWorktree, setUseWorktree] = useState(false);
   const [worktreeBranch, setWorktreeBranch] = useState("");
-
-  const effectiveWorkspace = selectedWorkspace ?? defaultWorkspace ?? undefined;
+  const [creatingAcpProfile, setCreatingAcpProfile] = useState<string | null>(null);
 
   const { data: sessionsData } = useQuery({
     queryKey: ["sessions"],
     queryFn: () => rpc.call("sessions/list", { all: true }),
-    enabled: activeModal === "palette" || activeModal === "new-acp",
+    enabled:
+      activeModal === "palette" ||
+      activeModal === "new-acp" ||
+      activeModal === "outline",
   });
+
+  const cachedSessionsWithArchived = queryClient.getQueryData<SessionsListResult>([
+    "sessions",
+    "with-archived",
+  ]);
+  const activeSessionSummary = useMemo(() => {
+    if (!activeSessionId) return undefined;
+    return (
+      sessionsData?.sessions?.find((s) => s.session_id === activeSessionId) ??
+      cachedSessionsWithArchived?.sessions?.find((s) => s.session_id === activeSessionId)
+    );
+  }, [activeSessionId, sessionsData, cachedSessionsWithArchived]);
+  const activeSessionWorkspace =
+    activeSessionSummary?.workspace || activeSessionWorkspaceFromStore || null;
+  const effectiveWorkspace =
+    activeSessionWorkspace || selectedWorkspace || defaultWorkspace || undefined;
 
   const { data: profilesData } = useQuery({
     queryKey: ["profiles"],
@@ -416,8 +444,13 @@ export const Modals: React.FC<{
   const { data: activeSessionShow } = useQuery({
     queryKey: ["session-show", activeSessionId],
     queryFn: () => rpc.call("session/show", { session_id: activeSessionId! }),
-    enabled: activeModal === "status" && statusTab === "auth" && Boolean(activeSessionId),
+    enabled:
+      Boolean(activeSessionId) &&
+      ((activeModal === "status" && statusTab === "auth") || activeModal === "outline"),
   });
+  const isActiveAcp =
+    activeSessionSummary?.backend === "acp" ||
+    (activeSessionShow as Record<string, unknown> | undefined)?.backend === "acp";
 
   const { data: logsData, refetch: refetchLogs, isFetching: logsFetching } = useQuery({
     queryKey: ["daemon-logs", logLevel, logGrep, logExclude, logStderr, logLines],
@@ -459,15 +492,20 @@ export const Modals: React.FC<{
 
   const activeSessionProject = useMemo(() => {
     if (!activeSessionId) return null;
-    const found = sessionsData?.sessions?.find((s) => s.session_id === activeSessionId);
-    return found?.project || found?.workspace || null;
-  }, [activeSessionId, sessionsData]);
+    return (
+      activeSessionSummary?.project ||
+      activeSessionSummary?.workspace ||
+      activeSessionWorkspaceFromStore ||
+      null
+    );
+  }, [activeSessionId, activeSessionSummary, activeSessionWorkspaceFromStore]);
 
   useEffect(() => {
     if (activeModal !== "new-acp") {
       setAcpWorkspace("");
       setUseWorktree(false);
       setWorktreeBranch("");
+      setCreatingAcpProfile(null);
       return;
     }
     const initial =
@@ -489,6 +527,8 @@ export const Modals: React.FC<{
 
   if (!activeModal) return null;
   const close = () => {
+    searchReqIdRef.current += 1;
+    setSearching(false);
     setConfirmStopDaemon(false);
     setActiveModal(null);
   };
@@ -632,7 +672,7 @@ export const Modals: React.FC<{
                         key={key}
                         value={`mru tab session ${s?.name ?? ""} ${s?.title ?? ""} ${ws} ${parsed.id}`}
                         onSelect={() => {
-                          selectSession(parsed.id);
+                          selectSession(parsed.id, { workspace: s?.workspace });
                           close();
                         }}
                       >
@@ -785,7 +825,7 @@ export const Modals: React.FC<{
                       key={s.session_id}
                       value={`session ${s.name ?? ""} ${s.title} ${s.session_id} ${s.workspace}`}
                       onSelect={() => {
-                        selectSession(s.session_id);
+                        selectSession(s.session_id, { workspace: s.workspace });
                         close();
                       }}
                     >
@@ -1145,38 +1185,112 @@ export const Modals: React.FC<{
   }
 
   // ============================================================================
-  // 2. Full FTS5 History Search Modal (Scope, Sort, Match Highlight, Pagination)
+  // 2. Full FTS5 History & Forum Search Modal (Scope, Sort, Match Highlight, Pagination)
   // ============================================================================
   if (activeModal === "search") {
-    const runSearch = async (append = false) => {
-      if (!searchQuery.trim()) return;
+    const shortWorkspaceName = (ws: string) => {
+      const parts = ws.replace(/\/+$/, "").split("/");
+      return parts[parts.length - 1] || ws;
+    };
+
+    const runSearch = async (
+      append = false,
+      overrideScope?: "all" | "project" | "session" | "forum",
+    ) => {
+      const q = append ? submittedSearchQuery.trim() : searchQuery.trim();
+      if (!q) return;
+      const scopeMode = overrideScope ?? searchScope;
+      const reqId = ++searchReqIdRef.current;
+
       setSearching(true);
       try {
+        if (scopeMode === "forum") {
+          const offset = append ? forumHits.length : 0;
+          const forumRes = await rpc.call("forum/list", {
+            search: q,
+            status: "all",
+            offset,
+            limit: 40,
+          });
+          if (reqId !== searchReqIdRef.current) return;
+          if (!append) setSubmittedSearchQuery(q);
+          setForumTotal(forumRes.total);
+          setForumHits((prev) => {
+            if (!append) return forumRes.posts;
+            const seen = new Set(prev.map((p) => p.id));
+            const merged = [...prev];
+            for (const post of forumRes.posts) {
+              if (!seen.has(post.id)) {
+                seen.add(post.id);
+                merged.push(post);
+              }
+            }
+            return merged;
+          });
+          setSearchHits([]);
+          setSearchNextBefore(null);
+          return;
+        }
+
         const scope =
-          searchScope === "session" && activeSessionId
+          scopeMode === "session" && activeSessionId
             ? { session_id: activeSessionId }
-            : searchScope === "project" && effectiveWorkspace
+            : scopeMode === "project" && effectiveWorkspace
               ? { project: effectiveWorkspace }
               : undefined;
-        const res = await rpc.call("session/search", {
-          query: searchQuery.trim(),
+
+        const sessionPromise = rpc.call("session/search", {
+          query: q,
           scope,
           sort: searchSort,
           kinds: searchKinds.length > 0 ? searchKinds : undefined,
           before: append ? (searchNextBefore ?? undefined) : undefined,
           limit: 30,
         });
-        setSearchHits((prev) => (append ? [...prev, ...res.items] : res.items));
-        setSearchNextBefore(res.next_before ?? null);
+
+        if (!append && (scopeMode === "all" || scopeMode === "project")) {
+          const forumPromise = rpc.call("forum/list", {
+            search: q,
+            workspace:
+              scopeMode === "project"
+                ? (activeSessionProject || effectiveWorkspace)
+                : undefined,
+            status: "all",
+            limit: 10,
+          });
+          const [res, forumRes] = await Promise.all([sessionPromise, forumPromise]);
+          if (reqId !== searchReqIdRef.current) return;
+          setSubmittedSearchQuery(q);
+          setSearchHits(res.items);
+          setSearchNextBefore(res.next_before ?? null);
+          setForumHits(forumRes.posts);
+          setForumTotal(forumRes.total);
+        } else {
+          const res = await sessionPromise;
+          if (reqId !== searchReqIdRef.current) return;
+          if (!append) setSubmittedSearchQuery(q);
+          setSearchHits((prev) => (append ? [...prev, ...res.items] : res.items));
+          setSearchNextBefore(res.next_before ?? null);
+          if (!append) {
+            setForumHits([]);
+            setForumTotal(0);
+          }
+        }
       } catch (err) {
+        if (reqId !== searchReqIdRef.current) return;
         pushToast("error", err instanceof Error ? err.message : String(err));
       } finally {
-        setSearching(false);
+        if (reqId === searchReqIdRef.current) {
+          setSearching(false);
+        }
       }
     };
 
+    const visibleForumHits = searchScope === "session" ? [] : forumHits;
+    const visibleSessionHits = searchScope === "forum" ? [] : searchHits;
+
     return (
-      <ModalShell title="全局历史搜索 (FTS5)" onClose={close} wide>
+      <ModalShell title="全局历史与论坛搜索" onClose={close} wide>
         <div className="space-y-2 border-b p-3" style={{ borderColor: "var(--border-subtle)" }}>
           <div className="flex gap-2">
             <div className="relative flex-1">
@@ -1195,7 +1309,7 @@ export const Modals: React.FC<{
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.nativeEvent.isComposing) void runSearch(false);
                 }}
-                placeholder='支持中文分词、短语 "exact"、排除词 -noise...'
+                placeholder='支持中文分词、短语 "exact"、排除词 -noise，或直接搜论坛与收藏...'
                 className="w-full rounded-md border py-1.5 pl-8 pr-3 text-sm"
                 style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
               />
@@ -1219,14 +1333,20 @@ export const Modals: React.FC<{
                   ["all", "全部会话"],
                   ["project", "当前项目"],
                   ["session", "当前会话"],
+                  ["forum", "论坛 / 收藏"],
                 ] as const
               ).map(([id, label]) => (
                 <button
                   key={id}
                   type="button"
                   onClick={() => {
+                    searchReqIdRef.current += 1;
+                    setSearching(false);
                     setSearchScope(id);
                     setSearchNextBefore(null);
+                    if (searchQuery.trim()) {
+                      void runSearch(false, id);
+                    }
                   }}
                   className="rounded border px-2 py-0.5 text-[11px]"
                   style={{
@@ -1238,103 +1358,258 @@ export const Modals: React.FC<{
                   {label}
                 </button>
               ))}
-              <span className="mx-1" style={{ color: "var(--border-strong)" }}>
-                |
-              </span>
-              {["question", "answer", "report", "error"].map((k) => {
-                const active = searchKinds.includes(k);
-                return (
-                  <button
-                    key={k}
-                    type="button"
-                    onClick={() => {
-                      setSearchKinds((prev) =>
-                        active ? prev.filter((x) => x !== k) : [...prev, k],
-                      );
-                      setSearchNextBefore(null);
-                    }}
-                    className="rounded border px-2 py-0.5 text-[11px]"
-                    style={{
-                      borderColor: active ? "var(--accent)" : "var(--border-subtle)",
-                      background: active ? "var(--accent-soft)" : "transparent",
-                      color: active ? "var(--accent)" : "var(--text-secondary)",
-                    }}
-                  >
-                    {k}
-                  </button>
-                );
-              })}
+              {searchScope !== "forum" && (
+                <>
+                  <span className="mx-1" style={{ color: "var(--border-strong)" }}>
+                    |
+                  </span>
+                  {["question", "answer", "report", "error"].map((k) => {
+                    const active = searchKinds.includes(k);
+                    return (
+                      <button
+                        key={k}
+                        type="button"
+                        onClick={() => {
+                          setSearchKinds((prev) =>
+                            active ? prev.filter((x) => x !== k) : [...prev, k],
+                          );
+                          setSearchNextBefore(null);
+                        }}
+                        className="rounded border px-2 py-0.5 text-[11px]"
+                        style={{
+                          borderColor: active ? "var(--accent)" : "var(--border-subtle)",
+                          background: active ? "var(--accent-soft)" : "transparent",
+                          color: active ? "var(--accent)" : "var(--text-secondary)",
+                        }}
+                      >
+                        {k}
+                      </button>
+                    );
+                  })}
+                </>
+              )}
             </div>
 
-            <div className="flex items-center gap-1 text-[11px]">
-              <span style={{ color: "var(--text-muted)" }}>排序:</span>
-              {(
-                [
-                  ["relevance", "相关性"],
-                  ["recent", "最新"],
-                ] as const
-              ).map(([id, label]) => (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => {
-                    setSearchSort(id);
-                    setSearchNextBefore(null);
-                  }}
-                  className="rounded px-2 py-0.5"
-                  style={{
-                    background: searchSort === id ? "var(--bg-active)" : "transparent",
-                    color: searchSort === id ? "var(--text-primary)" : "var(--text-secondary)",
-                  }}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
+            {searchScope !== "forum" && (
+              <div className="flex items-center gap-1 text-[11px]">
+                <span style={{ color: "var(--text-muted)" }}>排序:</span>
+                {(
+                  [
+                    ["relevance", "相关性"],
+                    ["recent", "最新"],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => {
+                      setSearchSort(id);
+                      setSearchNextBefore(null);
+                    }}
+                    className="rounded px-2 py-0.5"
+                    style={{
+                      background: searchSort === id ? "var(--bg-active)" : "transparent",
+                      color: searchSort === id ? "var(--text-primary)" : "var(--text-secondary)",
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         </div>
 
         <div className="divide-y p-2 text-xs" style={{ borderColor: "var(--border-subtle)" }}>
-          {searchHits.length === 0 ? (
+          {visibleForumHits.length === 0 && visibleSessionHits.length === 0 ? (
             <div className="p-6 text-center" style={{ color: "var(--text-muted)" }}>
-              输入关键词后按 Enter 搜索历史事件，命中词将高亮显示，点击即可按窗口定位。
+              输入关键词后按 Enter 搜索历史事件、论坛帖子与收藏回答，点击即可定位。
             </div>
           ) : (
             <>
-              {searchHits.map((hit) => (
-                <button
-                  key={`${hit.session_id}-${hit.seq}-${hit.cursor}`}
-                  type="button"
-                  onClick={() => {
-                    close();
-                    onJumpToSeq(hit.session_id, hit.seq);
-                  }}
-                  className="block w-full rounded p-2.5 text-left hover:bg-[var(--bg-hover)]"
-                >
-                  <div className="mb-1 flex items-center justify-between gap-2 text-[11px]">
-                    <span className="min-w-0 flex-1 truncate font-semibold" style={{ color: "var(--accent)" }}>
-                      {hit.name || hit.session_id.slice(0, 8)} · {hit.kind}
-                    </span>
-                    <span className="mono tabular shrink-0 text-[10px] sm:text-[11px]" style={{ color: "var(--text-muted)" }}>
-                      #{hit.seq} · {hit.at.slice(0, 19).replace("T", " ")}
-                    </span>
-                  </div>
-                  <div className="line-clamp-3 whitespace-pre-wrap break-words leading-relaxed" style={{ color: "var(--text-primary)" }}>
-                    {renderHighlightedSnippet(hit.snippet, hit.match_ranges)}
-                  </div>
-                </button>
-              ))}
-              {searchNextBefore !== null && (
-                <div className="p-2 text-center">
-                  <button
-                    type="button"
-                    disabled={searching}
-                    onClick={() => void runSearch(true)}
-                    className="rounded border px-3 py-1 text-xs hover:bg-[var(--bg-hover)]"
-                    style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
+              {visibleForumHits.length > 0 && (
+                <div className="space-y-1 pb-2">
+                  <div
+                    className="flex items-center justify-between px-2 py-1 text-[11px] font-semibold"
+                    style={{ color: "var(--text-muted)" }}
                   >
-                    {searching ? "加载中..." : "加载更多结果"}
-                  </button>
+                    <span>
+                      论坛与收藏命中 (
+                      {forumTotal > visibleForumHits.length
+                        ? `${visibleForumHits.length} / ${forumTotal}`
+                        : visibleForumHits.length}
+                      )
+                    </span>
+                  </div>
+                  {visibleForumHits.map((post) => {
+                    const isFavorite = post.category === "favorites";
+                    const snippet = post.matched_reply_excerpt || post.excerpt;
+                    const tags = post.tags ?? [];
+                    return (
+                      <button
+                        key={`forum-${post.id}`}
+                        type="button"
+                        onClick={() => {
+                          close();
+                          openForumPost(post.id, post.matched_reply_id ?? undefined);
+                        }}
+                        className="block w-full rounded p-2.5 text-left hover:bg-[var(--bg-hover)]"
+                      >
+                        <div className="mb-1 flex flex-wrap items-center gap-1.5 text-[11px]">
+                          {isFavorite ? (
+                            <span
+                              className="inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.2 text-[10px] font-medium"
+                              style={{
+                                background: "var(--signal-soft)",
+                                color: "var(--signal)",
+                              }}
+                            >
+                              <Star size={9} fill="currentColor" />
+                              <span>收藏</span>
+                            </span>
+                          ) : (
+                            <span
+                              className="inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.2 text-[10px] font-medium"
+                              style={{
+                                background: "var(--accent-soft)",
+                                color: "var(--accent)",
+                              }}
+                            >
+                              <MessageSquareText size={9} />
+                              <span>论坛</span>
+                            </span>
+                          )}
+                          <span
+                            className="min-w-0 flex-1 truncate font-semibold"
+                            style={{ color: "var(--text-primary)" }}
+                          >
+                            {post.title}
+                          </span>
+                          {post.workspace && (
+                            <span
+                              className="mono shrink-0 rounded px-1.5 py-0.2 text-[10px]"
+                              style={{
+                                background: "var(--bg-elevated)",
+                                color: "var(--text-muted)",
+                              }}
+                              title={post.workspace}
+                            >
+                              {shortWorkspaceName(post.workspace)}
+                            </span>
+                          )}
+                        </div>
+                        {tags.length > 0 && (
+                          <div className="mb-1 flex flex-wrap gap-1">
+                            {tags.slice(0, 4).map((t) => (
+                              <span
+                                key={t}
+                                className="rounded px-1.5 py-0.2 text-[10px]"
+                                style={{
+                                  background: "var(--bg-elevated)",
+                                  color: "var(--text-muted)",
+                                }}
+                              >
+                                #{t}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                        {snippet && (
+                          <div
+                            className="line-clamp-2 whitespace-pre-wrap break-words leading-relaxed"
+                            style={{ color: "var(--text-secondary)" }}
+                          >
+                            {post.matched_reply_excerpt && (
+                              <span
+                                className="mr-1.5 inline-block rounded px-1 py-0.2 text-[10px] font-medium"
+                                style={{
+                                  background: "var(--accent-soft)",
+                                  color: "var(--accent)",
+                                }}
+                              >
+                                命中回复
+                              </span>
+                            )}
+                            {snippet}
+                          </div>
+                        )}
+                      </button>
+                    );
+                  })}
+                  {searchScope === "forum" &&
+                    forumTotal > visibleForumHits.length &&
+                    submittedSearchQuery.length > 0 &&
+                    searchQuery.trim() === submittedSearchQuery && (
+                    <div className="p-2 text-center">
+                      <button
+                        type="button"
+                        disabled={searching}
+                        onClick={() => void runSearch(true)}
+                        className="rounded border px-3 py-1 text-xs hover:bg-[var(--bg-hover)]"
+                        style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
+                      >
+                        {searching ? "加载中..." : "加载更多论坛结果"}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {visibleSessionHits.length > 0 && (
+                <div className={visibleForumHits.length > 0 ? "pt-2" : ""}>
+                  {visibleForumHits.length > 0 && (
+                    <div
+                      className="px-2 py-1 text-[11px] font-semibold"
+                      style={{ color: "var(--text-muted)" }}
+                    >
+                      会话历史命中 ({visibleSessionHits.length})
+                    </div>
+                  )}
+                  {visibleSessionHits.map((hit) => (
+                    <button
+                      key={`${hit.session_id}-${hit.seq}-${hit.cursor}`}
+                      type="button"
+                      onClick={() => {
+                        close();
+                        onJumpToSeq(hit.session_id, hit.seq);
+                      }}
+                      className="block w-full rounded p-2.5 text-left hover:bg-[var(--bg-hover)]"
+                    >
+                      <div className="mb-1 flex items-center justify-between gap-2 text-[11px]">
+                        <span
+                          className="min-w-0 flex-1 truncate font-semibold"
+                          style={{ color: "var(--accent)" }}
+                        >
+                          {hit.name || hit.session_id.slice(0, 8)} · {hit.kind}
+                        </span>
+                        <span
+                          className="mono tabular shrink-0 text-[10px] sm:text-[11px]"
+                          style={{ color: "var(--text-muted)" }}
+                        >
+                          #{hit.seq} · {hit.at.slice(0, 19).replace("T", " ")}
+                        </span>
+                      </div>
+                      <div
+                        className="line-clamp-3 whitespace-pre-wrap break-words leading-relaxed"
+                        style={{ color: "var(--text-primary)" }}
+                      >
+                        {renderHighlightedSnippet(hit.snippet, hit.match_ranges)}
+                      </div>
+                    </button>
+                  ))}
+                  {searchNextBefore !== null && (
+                    <div className="p-2 text-center">
+                      <button
+                        type="button"
+                        disabled={searching}
+                        onClick={() => void runSearch(true)}
+                        className="rounded border px-3 py-1 text-xs hover:bg-[var(--bg-hover)]"
+                        style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
+                      >
+                        {searching ? "加载中..." : "加载更多结果"}
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </>
@@ -1355,10 +1630,12 @@ export const Modals: React.FC<{
       return parts[parts.length - 1] || path;
     };
     const createAcp = async (profileName: string) => {
+      if (creatingAcpProfile !== null) return;
       if (!targetWs) {
         pushToast("warn", "没有可用工作区");
         return;
       }
+      setCreatingAcpProfile(profileName);
       try {
         const branch = useWorktree && worktreeBranch.trim() ? worktreeBranch.trim() : undefined;
         const res = await rpc.call("session/create", {
@@ -1368,7 +1645,9 @@ export const Modals: React.FC<{
           worktree: useWorktree || undefined,
           branch,
         });
-        selectSession(res.session_id);
+        selectSession(res.session_id, {
+          workspace: res.workspace || targetWs,
+        });
         void queryClient.invalidateQueries({ queryKey: ["sessions"] });
         if (useWorktree) {
           void queryClient.invalidateQueries({ queryKey: ["workspaces"] });
@@ -1382,6 +1661,8 @@ export const Modals: React.FC<{
         );
       } catch (err) {
         pushToast("error", err instanceof Error ? err.message : String(err));
+      } finally {
+        setCreatingAcpProfile(null);
       }
     };
 
@@ -1448,28 +1729,37 @@ export const Modals: React.FC<{
               <code className="mono">[agents.profiles.&lt;name&gt;]</code>。
             </div>
           ) : (
-            profiles.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => void createAcp(p.id)}
-                className="flex w-full items-center justify-between gap-2 rounded-md border p-3 text-left hover:bg-[var(--bg-hover)]"
-                style={{ borderColor: "var(--border-default)" }}
-              >
-                <div className="flex min-w-0 flex-1 items-center gap-2">
-                  <Bot size={16} className="shrink-0" style={{ color: "var(--accent)" }} />
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate font-semibold">{p.name || p.id}</div>
-                    <div className="mono truncate text-[11px]" style={{ color: "var(--text-muted)" }}>
-                      {p.id} · {p.command}
+            profiles.map((p) => {
+              const isBusy = creatingAcpProfile !== null;
+              const isCreatingThis = creatingAcpProfile === p.id;
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => void createAcp(p.id)}
+                  className="flex w-full items-center justify-between gap-2 rounded-md border p-3 text-left hover:bg-[var(--bg-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+                  style={{ borderColor: "var(--border-default)" }}
+                >
+                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                    <Bot size={16} className="shrink-0" style={{ color: "var(--accent)" }} />
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate font-semibold">{p.name || p.id}</div>
+                      <div className="mono truncate text-[11px]" style={{ color: "var(--text-muted)" }}>
+                        {p.id} · {p.command}
+                      </div>
                     </div>
                   </div>
-                </div>
-                <span className="shrink-0 rounded px-2 py-0.5 text-[11px]" style={{ background: "var(--accent-soft)", color: "var(--accent)" }}>
-                  启动
-                </span>
-              </button>
-            ))
+                  <span
+                    className="inline-flex shrink-0 items-center gap-1 rounded px-2 py-0.5 text-[11px]"
+                    style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                  >
+                    {isCreatingThis && <Loader2 size={11} className="animate-spin" />}
+                    <span>{isCreatingThis ? "创建中..." : "启动"}</span>
+                  </span>
+                </button>
+              );
+            })
           )}
         </div>
       </ModalShell>
@@ -1491,13 +1781,23 @@ export const Modals: React.FC<{
     }
 
     const forkAtTurn = async (turnId: string, boundary: "before" | "after", rewind = false) => {
+      if (isActiveAcp) {
+        pushToast("warn", "ACP 会话暂不支持分叉");
+        return;
+      }
+      const sourceWorkspace =
+        activeSessionWorkspace || selectedWorkspace || defaultWorkspace || undefined;
       try {
         const res = await rpc.call("session/fork", {
           session_id: activeSessionId,
+          workspace: sourceWorkspace,
           turn_id: turnId,
           boundary,
         });
-        selectSession(res.session_id);
+        selectSession(res.session_id, {
+          workspace: res.workspace || sourceWorkspace,
+        });
+        void queryClient.invalidateQueries({ queryKey: ["sessions"] });
         if (rewind) {
           const backendDraft = res.draft?.content;
           if (backendDraft) {
@@ -1525,7 +1825,7 @@ export const Modals: React.FC<{
 
     return (
       <ModalShell title="会话回复大纲与回溯 (/outline · /rewind)" onClose={close} wide>
-        <div className="border-b p-2.5" style={{ borderColor: "var(--border-subtle)" }}>
+        <div className="space-y-2 border-b p-2.5" style={{ borderColor: "var(--border-subtle)" }}>
           <input
             autoFocus
             value={outlineFilter}
@@ -1534,6 +1834,18 @@ export const Modals: React.FC<{
             className="w-full rounded-md border px-2.5 py-1.5 text-xs"
             style={{ background: "var(--bg-input)", borderColor: "var(--border-default)" }}
           />
+          {isActiveAcp && (
+            <div
+              className="rounded-md border px-2.5 py-1.5 text-[11px]"
+              style={{
+                borderColor: "var(--warn)",
+                background: "var(--warn-soft)",
+                color: "var(--warn)",
+              }}
+            >
+              ACP 会话暂不支持分叉与回溯，仅可查看与跳转大纲。
+            </div>
+          )}
         </div>
         <div className="divide-y p-2 text-xs" style={{ borderColor: "var(--border-subtle)" }}>
           {filteredOutline.length === 0 ? (
@@ -1562,28 +1874,30 @@ export const Modals: React.FC<{
                     </div>
                     <div className="line-clamp-2 whitespace-pre-wrap">{text || "(空回复)"}</div>
                   </button>
-                  <div className="flex shrink-0 items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => void forkAtTurn(ev.turn_id, "before", true)}
-                      className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-elevated)]"
-                      style={{ borderColor: "var(--border-default)", color: "var(--signal)" }}
-                      title="回溯到该回合前并还原原提问"
-                    >
-                      <RotateCcw size={11} />
-                      回溯
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void forkAtTurn(ev.turn_id, "after", false)}
-                      className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-elevated)]"
-                      style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
-                      title="在此回复之后分叉新会话"
-                    >
-                      <GitFork size={11} />
-                      分叉
-                    </button>
-                  </div>
+                  {!isActiveAcp && (
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => void forkAtTurn(ev.turn_id, "before", true)}
+                        className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-elevated)]"
+                        style={{ borderColor: "var(--border-default)", color: "var(--signal)" }}
+                        title="回溯到该回合前并还原原提问"
+                      >
+                        <RotateCcw size={11} />
+                        回溯
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void forkAtTurn(ev.turn_id, "after", false)}
+                        className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] hover:bg-[var(--bg-elevated)]"
+                        style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
+                        title="在此回复之后分叉新会话"
+                      >
+                        <GitFork size={11} />
+                        分叉
+                      </button>
+                    </div>
+                  )}
                 </div>
               );
             })

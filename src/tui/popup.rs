@@ -765,6 +765,7 @@ impl Ask {
 pub enum PickerKind {
     Palette,
     Search(Box<super::search::Search>),
+    ForumSearch(Box<super::search::ForumSearch>),
     Outline,
     Rewind,
     Fork(String, crate::rpc::types::ForkBoundary),

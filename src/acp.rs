@@ -629,6 +629,105 @@ async fn prompt_turn(
     follow_turn(state, cx, &id, &client, &mut sub, &started.turn_id, size).await
 }
 
+enum TurnStep {
+    Continue,
+    Stop(StopReason),
+    DecisionOpened(Value),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_turn_notification(
+    state: &State,
+    cx: &ConnectionTo<Client>,
+    id: &SessionId,
+    client: &Arc<RpcClient>,
+    turn_id: &str,
+    size: u64,
+    titles: &mut HashMap<String, String>,
+    notif: SessionNotification,
+) -> AcpResult<TurnStep> {
+    match notif {
+        SessionNotification::Delta {
+            turn_id: Some(t),
+            delta,
+        } if t == turn_id => {
+            notify(
+                cx,
+                id,
+                SessionUpdate::AgentMessageChunk(ContentChunk::new(delta.into())),
+            )?;
+        }
+        SessionNotification::Delta {
+            turn_id: None,
+            delta,
+        } => {
+            notify(
+                cx,
+                id,
+                SessionUpdate::AgentMessageChunk(ContentChunk::new(delta.into())),
+            )?;
+        }
+        SessionNotification::ReasoningDelta { turn_id: t, delta }
+            if t.as_deref().is_none_or(|t| t == turn_id) =>
+        {
+            notify(
+                cx,
+                id,
+                SessionUpdate::AgentThoughtChunk(ContentChunk::new(delta.into())),
+            )?;
+        }
+        SessionNotification::Event {
+            turn_id: ev_turn,
+            kind,
+            payload,
+            ..
+        } if ev_turn == turn_id => {
+            if kind == "decision_opened" {
+                return Ok(TurnStep::DecisionOpened(payload));
+            }
+            let reason = payload["reason"].as_str().unwrap_or("turn failed");
+            match kind.as_str() {
+                "turn_finished" => return Ok(TurnStep::Stop(StopReason::EndTurn)),
+                "turn_cancelled" => return Ok(TurnStep::Stop(StopReason::Cancelled)),
+                "turn_failed" if reason == "output_limit" => {
+                    return Ok(TurnStep::Stop(StopReason::MaxTokens));
+                }
+                "turn_failed" => return Err(internal(reason)),
+                // A plan approved by the user switches the session to build; permission edits
+                // update the permissions picker.
+                "mode_changed" | "sandbox_changed" => {
+                    let workspace = live(state, id)?.workspace.clone();
+                    let options = config_options(state, client, &id.0, &workspace).await?;
+                    notify(
+                        cx,
+                        id,
+                        SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(options)),
+                    )?;
+                }
+                // The input of the last turn call is what the context holds now.
+                "model_usage" => {
+                    if payload["purpose"].as_str().is_none_or(|p| p == "turn")
+                        && let Some(used) = payload["input_tokens"].as_u64()
+                    {
+                        notify(
+                            cx,
+                            id,
+                            SessionUpdate::UsageUpdate(UsageUpdate::new(used, size)),
+                        )?;
+                    }
+                }
+                _ => {
+                    for update in updates(&kind, &payload, titles, false) {
+                        notify(cx, id, update)?;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(TurnStep::Continue)
+}
+
 /// Forward one turn's notifications until its terminal event arrives.
 async fn follow_turn(
     state: &State,
@@ -646,114 +745,139 @@ async fn follow_turn(
             tracing::warn!(session_id = %id.0, turn_id = %turn_id, error = %err, "ACP daemon subscription protocol error");
             internal(err)
         })?;
-        match notif {
-            SessionNotification::Delta {
-                turn_id: Some(t),
-                delta,
-            } if t == turn_id => {
-                notify(
-                    cx,
-                    id,
-                    SessionUpdate::AgentMessageChunk(ContentChunk::new(delta.into())),
-                )?;
-            }
-            SessionNotification::Delta {
-                turn_id: None,
-                delta,
-            } => {
-                notify(
-                    cx,
-                    id,
-                    SessionUpdate::AgentMessageChunk(ContentChunk::new(delta.into())),
-                )?;
-            }
-            SessionNotification::ReasoningDelta { turn_id: t, delta }
-                if t.as_deref().is_none_or(|t| t == turn_id) =>
-            {
-                notify(
-                    cx,
-                    id,
-                    SessionUpdate::AgentThoughtChunk(ContentChunk::new(delta.into())),
-                )?;
-            }
-            SessionNotification::Event {
-                turn_id: ev_turn,
-                kind,
-                payload,
-                ..
-            } if ev_turn == turn_id => {
-                if kind == "decision_opened" {
-                    confirms += 1;
-                    // ACP has no form for structured questions: they are declined.
-                    let decision = if payload["kind"] == "question" {
-                        Ok(false)
-                    } else {
-                        confirm(cx, id, confirms, &payload).await
-                    };
-                    let accepted = decision.as_ref().copied().unwrap_or(false);
-                    let answer = client
-                        .request::<_, DecisionAnswerResult>(
-                            "decision/answer",
-                            DecisionAnswerParams {
-                                session_id: (*id.0).to_owned(),
-                                decision_id: payload["decision_id"]
-                                    .as_str()
-                                    .unwrap_or_default()
-                                    .to_owned(),
-                                accepted,
-                                answers: None,
-                                origin: None,
-                            },
-                        )
-                        .await;
-                    decision?;
-                    match answer {
-                        Ok(_) => {}
-                        Err(RpcClientError::Call(obj))
-                            if obj
-                                .data()
-                                .is_some_and(|d| d.get().contains("already_resolved")) => {}
-                        Err(err) => return Err(internal(rpc_error(err))),
-                    }
-                    continue;
-                }
-                let reason = payload["reason"].as_str().unwrap_or("turn failed");
-                match kind.as_str() {
-                    "turn_finished" => return Ok(StopReason::EndTurn),
-                    "turn_cancelled" => return Ok(StopReason::Cancelled),
-                    "turn_failed" if reason == "output_limit" => return Ok(StopReason::MaxTokens),
-                    "turn_failed" => return Err(internal(reason)),
-                    // A plan approved by the user switches the session to build; permission edits
-                    // update the permissions picker.
-                    "mode_changed" | "sandbox_changed" => {
-                        let workspace = live(state, id)?.workspace.clone();
-                        let options = config_options(state, client, &id.0, &workspace).await?;
-                        notify(
+        match handle_turn_notification(state, cx, id, client, turn_id, size, &mut titles, notif)
+            .await?
+        {
+            TurnStep::Continue => {}
+            TurnStep::Stop(reason) => return Ok(reason),
+            TurnStep::DecisionOpened(payload) => {
+                confirms += 1;
+                let decision_id = payload["decision_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let confirm_call_id = format!("confirm-{confirms}");
+                let call_sent = AtomicBool::new(false);
+                let close_confirm = |status: ToolCallStatus| {
+                    if call_sent.load(Ordering::Relaxed) {
+                        let _ = notify(
                             cx,
                             id,
-                            SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(options)),
-                        )?;
+                            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                                confirm_call_id.clone(),
+                                ToolCallUpdateFields::new().status(status),
+                            )),
+                        );
                     }
-                    // The input of the last turn call is what the context holds now.
-                    "model_usage" => {
-                        if payload["purpose"].as_str().is_none_or(|p| p == "turn")
-                            && let Some(used) = payload["input_tokens"].as_u64()
-                        {
-                            notify(
-                                cx,
-                                id,
-                                SessionUpdate::UsageUpdate(UsageUpdate::new(used, size)),
-                            )?;
+                };
+                // ACP has no form for structured questions: they are declined.
+                let decision = if payload["kind"] == "question" {
+                    Some(Ok(false))
+                } else {
+                    let mut confirm_fut =
+                        std::pin::pin!(confirm(cx, id, confirms, &payload, &call_sent));
+                    loop {
+                        tokio::select! {
+                            res = &mut confirm_fut => break Some(res),
+                            item = sub.next() => {
+                                let Some(item) = item else {
+                                    close_confirm(ToolCallStatus::Failed);
+                                    tracing::warn!(
+                                        session_id = %id.0,
+                                        turn_id = %turn_id,
+                                        "daemon subscription stream dropped before ACP turn ended"
+                                    );
+                                    return Err(internal(
+                                        "the daemon closed the connection before the turn ended",
+                                    ));
+                                };
+                                let notif = match item {
+                                    Ok(notif) => notif,
+                                    Err(err) => {
+                                        close_confirm(ToolCallStatus::Failed);
+                                        tracing::warn!(
+                                            session_id = %id.0,
+                                            turn_id = %turn_id,
+                                            error = %err,
+                                            "ACP daemon subscription protocol error"
+                                        );
+                                        return Err(internal(err));
+                                    }
+                                };
+                                if let SessionNotification::Event {
+                                    turn_id: ref ev_turn,
+                                    ref kind,
+                                    payload: ref ev_payload,
+                                    ..
+                                } = notif
+                                    && ev_turn == turn_id
+                                    && kind == "decision_resolved"
+                                    && !decision_id.is_empty()
+                                    && ev_payload["decision_id"].as_str()
+                                        == Some(decision_id.as_str())
+                                {
+                                    let status = if ev_payload["accepted"].as_bool().unwrap_or(false)
+                                    {
+                                        ToolCallStatus::Completed
+                                    } else {
+                                        ToolCallStatus::Failed
+                                    };
+                                    close_confirm(status);
+                                    break None;
+                                }
+                                match handle_turn_notification(
+                                    state,
+                                    cx,
+                                    id,
+                                    client,
+                                    turn_id,
+                                    size,
+                                    &mut titles,
+                                    notif,
+                                )
+                                .await
+                                {
+                                    Ok(TurnStep::Continue) => {}
+                                    Ok(TurnStep::Stop(reason)) => {
+                                        close_confirm(ToolCallStatus::Failed);
+                                        return Ok(reason);
+                                    }
+                                    Ok(TurnStep::DecisionOpened(_)) => {}
+                                    Err(err) => {
+                                        close_confirm(ToolCallStatus::Failed);
+                                        return Err(err);
+                                    }
+                                }
+                            }
                         }
                     }
-                    _ => {
-                        for update in updates(&kind, &payload, &mut titles, false) {
-                            notify(cx, id, update)?;
-                        }
-                    }
+                };
+                let Some(decision) = decision else {
+                    continue;
+                };
+                let accepted = decision.as_ref().copied().unwrap_or(false);
+                let answer = client
+                    .request::<_, DecisionAnswerResult>(
+                        "decision/answer",
+                        DecisionAnswerParams {
+                            session_id: (*id.0).to_owned(),
+                            decision_id,
+                            accepted,
+                            answers: None,
+                            origin: None,
+                        },
+                    )
+                    .await;
+                decision?;
+                match answer {
+                    Ok(_) => {}
+                    Err(RpcClientError::Call(obj))
+                        if obj
+                            .data()
+                            .is_some_and(|d| d.get().contains("already_resolved")) => {}
+                    Err(err) => return Err(internal(rpc_error(err))),
                 }
             }
-            _ => {}
         }
     }
     tracing::warn!(
@@ -773,6 +897,7 @@ async fn confirm(
     id: &SessionId,
     number: usize,
     payload: &Value,
+    call_sent: &AtomicBool,
 ) -> AcpResult<bool> {
     let call_id = format!("confirm-{number}");
     let path = payload["paths"][0].as_str().unwrap_or_default();
@@ -800,6 +925,7 @@ async fn confirm(
                 .content(vec![ToolCallContent::from(diff)]),
         ),
     )?;
+    call_sent.store(true, Ordering::Relaxed);
     let request = RequestPermissionRequest::new(
         id.clone(),
         ToolCallUpdate::new(call_id.clone(), ToolCallUpdateFields::new()),

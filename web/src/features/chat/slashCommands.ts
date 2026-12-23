@@ -1,5 +1,5 @@
 import { rpc, newClientMsgId } from "../../rpc/client";
-import type { ControlOp } from "../../rpc/types.generated";
+import type { ControlOp, ImageInput } from "../../rpc/types.generated";
 import { JAPANESE_PALETTES, useAppStore, type JapanesePaletteId } from "../../stores/app";
 import { copyText } from "@/utils/clipboard";
 import { parseWorkspaceLinkTarget } from "../../utils/workspacePath";
@@ -127,7 +127,11 @@ export interface SlashExecContext {
   workspace: string;
   busy: boolean;
   turnId: string | null;
+  isAcp?: boolean;
   currentMode?: string;
+  images?: ImageInput[];
+  onConsumeImages?: () => void;
+  onKeepDraft?: () => void;
   onStartBtw: (question: string) => void;
   onRefreshSession: () => void | Promise<unknown>;
   onJumpToSeq?: (sessionId: string, seq: number) => void;
@@ -222,7 +226,10 @@ export async function executeSlashOrBang(
   if (!trimmed.startsWith("/")) return false;
 
   const match = trimmed.match(/^(\S+)(?:\s+([\s\S]*))?$/);
-  const cmd = (match ? match[1] : trimmed).toLowerCase();
+  const firstToken = match ? match[1] : trimmed;
+  // Absolute paths (e.g. `/Users/foo/bar.rs`, `/mnt/data/a.txt`) are normal messages, not slash commands.
+  if (firstToken.slice(1).includes("/")) return false;
+  const cmd = firstToken.toLowerCase();
   const arg = (match?.[2] ?? "").trim();
 
   const applyControl = async (control: ControlOp) => {
@@ -235,6 +242,15 @@ export async function executeSlashOrBang(
     ctx.onRefreshSession();
   };
 
+  const isAcpSession = async (): Promise<boolean> => {
+    if (ctx.isAcp !== undefined) return ctx.isAcp;
+    if (!ctx.sessionId) return false;
+    const show = await rpc
+      .call("session/show", { session_id: ctx.sessionId })
+      .catch(() => null);
+    return (show as { backend?: string } | null)?.backend === "acp";
+  };
+
   switch (cmd) {
     case "/new": {
       const ws = arg || ctx.workspace || store.selectedWorkspace || store.defaultWorkspace;
@@ -243,7 +259,9 @@ export async function executeSlashOrBang(
         return true;
       }
       const created = await rpc.call("session/create", { workspace: ws });
-      store.selectSession(created.session_id);
+      store.selectSession(created.session_id, {
+        workspace: created.workspace || ws,
+      });
       ctx.onRefreshSession();
       store.pushToast("ok", "已创建新会话");
       return true;
@@ -584,7 +602,10 @@ export async function executeSlashOrBang(
         backend: "acp",
         profile: arg,
       });
-      store.selectSession(created.session_id);
+      store.selectSession(created.session_id, {
+        workspace: created.workspace || ws,
+      });
+      ctx.onRefreshSession();
       store.pushToast("ok", `已启动 ACP 会话 [${arg}]`);
       return true;
     }
@@ -603,7 +624,9 @@ export async function executeSlashOrBang(
       await applyControl({ set_effort: arg });
       return true;
     case "/plan": {
-      const next = ctx.currentMode === "plan" ? "build" : "plan";
+      const normalizedMode = (ctx.currentMode ?? "").toLowerCase();
+      const next =
+        normalizedMode === "plan" || normalizedMode === "read-only" ? "build" : "plan";
       await applyControl({ set_mode: next });
       return true;
     }
@@ -736,28 +759,34 @@ export async function executeSlashOrBang(
       await applyControl({ reload: {} });
       return true;
     case "/steer": {
-      if (!arg) return true;
+      const hasImages = Boolean(ctx.images && ctx.images.length > 0);
+      if (!arg && !hasImages) return true;
       const m = /^#(\d+)(?:\s+([\s\S]+))?$/.exec(arg);
       await rpc.call("inbox/steer", {
         session_id: ctx.sessionId,
         replaces: m ? Number(m[1]) : undefined,
         text: m ? (m[2]?.trim() || "") : arg,
         turn_id: ctx.turnId,
+        images: hasImages ? ctx.images : undefined,
         client_msg_id: newClientMsgId(),
       });
+      if (hasImages) ctx.onConsumeImages?.();
       store.pushToast("ok", "已提交补充指令 (steer)");
       return true;
     }
     case "/redirect": {
-      if (!arg) return true;
+      const hasImages = Boolean(ctx.images && ctx.images.length > 0);
+      if (!arg && !hasImages) return true;
       const m = /^#(\d+)(?:\s+([\s\S]+))?$/.exec(arg);
       await rpc.call("inbox/redirect", {
         session_id: ctx.sessionId,
         replaces: m ? Number(m[1]) : undefined,
         text: m ? (m[2]?.trim() || "") : arg,
         turn_id: ctx.turnId,
+        images: hasImages ? ctx.images : undefined,
         client_msg_id: newClientMsgId(),
       });
+      if (hasImages) ctx.onConsumeImages?.();
       store.pushToast("ok", "已提交改向指令 (redirect)");
       return true;
     }
@@ -767,6 +796,10 @@ export async function executeSlashOrBang(
       store.pushToast("info", "已请求取消当前回合");
       return true;
     case "/btw": {
+      if (await isAcpSession()) {
+        store.pushToast("warn", "当前 ACP 代理会话暂不支持 /btw 旁路对话");
+        return true;
+      }
       if (arg === "clear" || arg === "new") {
         store.clearBtw(ctx.sessionId);
         store.setBtwOpen(ctx.sessionId, true);
@@ -781,7 +814,10 @@ export async function executeSlashOrBang(
           workspace: ctx.workspace,
           prompt: summary || undefined,
         });
-        store.selectSession(forked.session_id);
+        store.selectSession(forked.session_id, {
+          workspace: forked.workspace || ctx.workspace,
+        });
+        ctx.onRefreshSession();
         store.pushToast("ok", "已将旁路讨论分叉为独立会话");
         return true;
       }
@@ -790,12 +826,19 @@ export async function executeSlashOrBang(
       return true;
     }
     case "/fork": {
+      if (await isAcpSession()) {
+        store.pushToast("warn", "ACP 会话暂不支持分叉");
+        return true;
+      }
       const forked = await rpc.call("session/fork", {
         session_id: ctx.sessionId,
         workspace: ctx.workspace,
         prompt: arg || undefined,
       });
-      store.selectSession(forked.session_id);
+      store.selectSession(forked.session_id, {
+        workspace: forked.workspace || ctx.workspace,
+      });
+      ctx.onRefreshSession();
       store.pushToast("ok", "已派生新会话");
       return true;
     }
@@ -832,6 +875,7 @@ export async function executeSlashOrBang(
       return true;
     default:
       store.pushToast("warn", `未知命令 ${cmd}，输入 /help 查看可用命令`);
+      ctx.onKeepDraft?.();
       return true;
   }
 }

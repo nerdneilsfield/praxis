@@ -62,6 +62,7 @@ export interface DesktopBusySessionSummary {
 export interface DesktopBusyState {
   busyCount: number;
   decisionCount: number;
+  hasUnsavedEdits?: boolean;
   activeSessions?: DesktopBusySessionSummary[];
 }
 

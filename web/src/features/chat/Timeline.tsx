@@ -1,4 +1,5 @@
 import React, { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useShallow } from "zustand/react/shallow";
 import {
@@ -27,11 +28,12 @@ import {
   Share2,
   ShieldCheck,
   Sparkles,
+  Star,
   Terminal,
 } from "lucide-react";
 import { rpc, newClientMsgId } from "../../rpc/client";
 import { blobImageUrl, rawWorkspaceFileUrl } from "../../rpc/auth";
-import type { SessionEvent, UiPanelInfo } from "../../rpc/types.generated";
+import type { SessionEvent, SessionsListResult, UiPanelInfo } from "../../rpc/types.generated";
 import {
   useAppStore,
   type TimelineDetailConfig,
@@ -699,15 +701,20 @@ function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailConfig): 
       }
       case "hook_output":
       case "session_notice": {
-        if (!cfg.showNotices) break;
+        const level =
+          ev.kind === "session_notice"
+            ? String((ev.payload as Record<string, unknown>)?.level ?? "").toLowerCase()
+            : "";
+        const isError = ev.kind === "session_notice" && level === "error";
+        if (!cfg.showNotices && !isError) break;
         const text = String(p.text ?? p.message ?? p.output ?? "");
         if (text) {
           raw.push({
             kind: "notice",
             seq: ev.seq,
             at: ev.at,
-            tone: "info",
-            label: ev.kind === "hook_output" ? "Hook 输出" : "通知",
+            tone: isError ? "error" : level === "warn" || level === "warning" ? "warn" : "info",
+            label: ev.kind === "hook_output" ? "Hook 输出" : isError ? "错误通知" : "通知",
             text,
           });
         }
@@ -759,6 +766,7 @@ function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailConfig): 
       continue;
     }
     if (sub.agents.length === 0) continue;
+    const inheritSharedFields = sub.agents.length === 1;
     let inheritedPrompt = sub.prompt;
     let inheritedModel = sub.model;
     let inheritedEffort = sub.reasoning_effort;
@@ -767,14 +775,16 @@ function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailConfig): 
       if (spawnIdx === undefined) continue;
       const spawnItem = raw[spawnIdx];
       if (!spawnItem || spawnItem.kind !== "exec" || !spawnItem.subagent) continue;
-      if (!inheritedPrompt && spawnItem.subagent.prompt) {
-        inheritedPrompt = spawnItem.subagent.prompt;
-      }
-      if (!inheritedModel && spawnItem.subagent.model) {
-        inheritedModel = spawnItem.subagent.model;
-      }
-      if (!inheritedEffort && spawnItem.subagent.reasoning_effort) {
-        inheritedEffort = spawnItem.subagent.reasoning_effort;
+      if (inheritSharedFields) {
+        if (!inheritedPrompt && spawnItem.subagent.prompt) {
+          inheritedPrompt = spawnItem.subagent.prompt;
+        }
+        if (!inheritedModel && spawnItem.subagent.model) {
+          inheritedModel = spawnItem.subagent.model;
+        }
+        if (!inheritedEffort && spawnItem.subagent.reasoning_effort) {
+          inheritedEffort = spawnItem.subagent.reasoning_effort;
+        }
       }
       if (child.status || child.message) {
         const updatedAgents = spawnItem.subagent.agents.map((a) =>
@@ -911,7 +921,14 @@ const SubagentCard: React.FC<{
   const promptPreview = subagent.prompt
     ? subagent.prompt.split("\n")[0]?.trim().slice(0, 120)
     : "";
-  const firstReply = subagent.agents.find((a) => a.message)?.message;
+  const replies = subagent.agents.filter((a) => a.message);
+  const firstReply = subagent.agents.length <= 1 ? replies[0]?.message : undefined;
+  const copyReplyText =
+    subagent.agents.length <= 1
+      ? firstReply
+      : replies.length > 0
+        ? replies.map((a) => `[${a.id.slice(0, 10)}]\n${a.message}`).join("\n\n")
+        : undefined;
   const dur =
     item.durationMs !== undefined
       ? item.durationMs >= 1000
@@ -972,7 +989,15 @@ const SubagentCard: React.FC<{
               → {firstReply.split("\n")[0]?.slice(0, 80)}
             </span>
           )}
-          {!showDetails && !firstReply && promptPreview && (
+          {!showDetails && !firstReply && replies.length > 0 && (
+            <span
+              className="mono truncate text-[11px]"
+              style={{ color: "var(--ok)" }}
+            >
+              → 已返回 {replies.length} 项结果
+            </span>
+          )}
+          {!showDetails && !firstReply && replies.length === 0 && promptPreview && (
             <span
               className="truncate text-[11px]"
               style={{ color: "var(--text-muted)" }}
@@ -990,10 +1015,10 @@ const SubagentCard: React.FC<{
             {item.at ? `${dur ? " · " : ""}${formatShortTime(item.at)}` : ""}
           </span>
         </button>
-        {(subagent.prompt || firstReply || item.output) && (
+        {(subagent.prompt || copyReplyText || item.output) && (
           <div className="flex shrink-0 items-center opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
             <CopyBtn
-              text={firstReply ?? item.output ?? subagent.prompt ?? ""}
+              text={copyReplyText ?? item.output ?? subagent.prompt ?? ""}
               title="复制子代理内容"
             />
           </div>
@@ -1066,18 +1091,28 @@ const SubagentCard: React.FC<{
                 {subagent.agents
                   .filter((a) => a.message)
                   .map((a) => (
-                    <pre
-                      key={a.id}
-                      className="mono m-0 max-h-60 overflow-auto whitespace-pre-wrap break-words text-xs"
-                      style={{
-                        color:
-                          a.status?.toLowerCase() === "failed"
-                            ? "var(--danger)"
-                            : "var(--text-primary)",
-                      }}
-                    >
-                      {a.message}
-                    </pre>
+                    <div key={a.id}>
+                      {subagent.agents.length > 1 && (
+                        <div
+                          className="mono mb-0.5 text-[10px]"
+                          style={{ color: "var(--text-muted)" }}
+                        >
+                          {a.id.slice(0, 10)}
+                          {a.status ? ` · ${a.status}` : ""}
+                        </div>
+                      )}
+                      <pre
+                        className="mono m-0 max-h-60 overflow-auto whitespace-pre-wrap break-words text-xs"
+                        style={{
+                          color:
+                            a.status?.toLowerCase() === "failed"
+                              ? "var(--danger)"
+                              : "var(--text-primary)",
+                        }}
+                      >
+                        {a.message}
+                      </pre>
+                    </div>
                   ))}
               </div>
             </div>
@@ -1111,6 +1146,8 @@ const ExecCard: React.FC<{
 }> = React.memo(({ item, sessionId, expandByDefault, expandedOverride, onToggle }) => {
   const [fullOutput, setFullOutput] = useState<string | null>(null);
   const [loadingOutput, setLoadingOutput] = useState(false);
+  const [outputNextOffset, setOutputNextOffset] = useState<number>(0);
+  const [hasMoreOutput, setHasMoreOutput] = useState<boolean>(false);
 
   const defaultExpanded = expandByDefault || !item.ok;
   const showDetails = expandedOverride ?? defaultExpanded;
@@ -1122,17 +1159,27 @@ const ExecCard: React.FC<{
         : `${item.durationMs}ms`
       : "";
 
-  const loadArchivedOutput = async () => {
+  const loadArchivedOutput = async (offset = 0, append = false) => {
     setLoadingOutput(true);
     try {
       const page = await rpc.call("session/callOutput", {
         session_id: sessionId,
         seq: item.seq,
+        offset,
         limit: 200,
       });
-      setFullOutput(page.lines.join("\n") + (page.eof ? "" : "\n...（已截断，可继续分页）"));
+      const chunk = page.lines.join("\n");
+      setFullOutput((prev) => {
+        if (!append || prev === null) return chunk;
+        if (!chunk) return prev;
+        return prev ? `${prev}\n${chunk}` : chunk;
+      });
+      setOutputNextOffset(page.nextOffset);
+      setHasMoreOutput(!page.eof);
     } catch (err) {
-      setFullOutput(`加载完整输出失败: ${err instanceof Error ? err.message : String(err)}`);
+      const errText = `加载完整输出失败: ${err instanceof Error ? err.message : String(err)}`;
+      setFullOutput((prev) => (append && prev ? `${prev}\n${errText}` : errText));
+      setHasMoreOutput(false);
     } finally {
       setLoadingOutput(false);
     }
@@ -1211,15 +1258,25 @@ const ExecCard: React.FC<{
               </pre>
             </div>
           )}
-          {(item.truncated || (item.outputId && !item.output && !item.error)) && !fullOutput && (
+          {((fullOutput === null && (item.truncated || (item.outputId && !item.output && !item.error))) ||
+            hasMoreOutput) && (
             <button
               type="button"
               disabled={loadingOutput}
-              onClick={() => void loadArchivedOutput()}
+              onClick={() =>
+                void loadArchivedOutput(
+                  fullOutput === null ? 0 : outputNextOffset,
+                  fullOutput !== null,
+                )
+              }
               className="rounded border px-2 py-0.5 text-xs hover:bg-[var(--bg-hover)]"
               style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}
             >
-              {loadingOutput ? "读取中..." : "加载完整输出 (session/callOutput)"}
+              {loadingOutput
+                ? "读取中..."
+                : fullOutput === null
+                  ? "加载完整输出 (session/callOutput)"
+                  : "继续加载更多输出"}
             </button>
           )}
         </div>
@@ -1423,6 +1480,7 @@ interface TimelineRowProps {
   item: TimelineItem;
   sessionId: string;
   workspace: string;
+  isAcp?: boolean;
   detailConfig: TimelineDetailConfig;
   expandedCalls: Record<string, boolean>;
   expandedGroups: Record<number, boolean>;
@@ -1442,7 +1500,11 @@ interface TimelineRowProps {
   onFoldSeq: (seq: number) => void;
   onAskBtwAbout: (snippet: string) => void;
   onVerifyMessage: (text: string) => void;
+  onFavoriteMessage: (seq: number, answer: string) => void;
+  onOpenFavoritePost: (postId: string, replyId: string) => void;
   onRevertTurn: () => void;
+  favoritedTarget?: { postId: string; replyId: string };
+  favoriteBusy?: boolean;
   execCount?: number;
   showCheckpoint?: boolean;
   canRevert?: boolean;
@@ -1453,6 +1515,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
     item,
     sessionId,
     workspace,
+    isAcp = false,
     detailConfig,
     expandedCalls,
     expandedGroups,
@@ -1472,7 +1535,11 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
     onFoldSeq,
     onAskBtwAbout,
     onVerifyMessage,
+    onFavoriteMessage,
+    onOpenFavoritePost,
     onRevertTurn,
+    favoritedTarget,
+    favoriteBusy = false,
     execCount = 0,
     showCheckpoint = false,
     canRevert = false,
@@ -1550,7 +1617,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
                 >
                   <FoldVertical size={12} />
                 </button>
-                {item.turnId && (
+                {!isAcp && item.turnId && (
                   <button
                     type="button"
                     onClick={() => onForkAt(item.turnId, "before")}
@@ -1711,7 +1778,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
                     <span>推送</span>
                   </button>
                 )}
-                {item.turnId && (
+                {!isAcp && item.turnId && (
                   <button
                     type="button"
                     onClick={() => onForkAt(item.turnId, "after")}
@@ -1721,6 +1788,23 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
                   >
                     <GitFork size={12} />
                     <span>分叉</span>
+                  </button>
+                )}
+                {item.text && !favoritedTarget && (
+                  <button
+                    type="button"
+                    disabled={favoriteBusy}
+                    onClick={() => onFavoriteMessage(item.seq, item.text)}
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                    style={{ color: "var(--text-muted)" }}
+                    title="收藏此回答到工作区论坛帖"
+                  >
+                    {favoriteBusy ? (
+                      <Loader2 size={12} className="animate-spin" />
+                    ) : (
+                      <Star size={12} />
+                    )}
+                    <span>收藏</span>
                   </button>
                 )}
                 {item.text && (
@@ -1735,6 +1819,20 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
                   </button>
                 )}
               </div>
+              {favoritedTarget && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOpenFavoritePost(favoritedTarget.postId, favoritedTarget.replyId)
+                  }
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium hover:bg-[var(--bg-hover)]"
+                  style={{ color: "var(--signal)" }}
+                  title="已收藏到工作区论坛帖，点击查看"
+                >
+                  <Star size={12} fill="currentColor" />
+                  <span>已收藏</span>
+                </button>
+              )}
               <span className="mono tabular ml-1 text-[11px]" style={{ color: "var(--text-muted)" }}>
                 #{item.seq}
               </span>
@@ -1805,7 +1903,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
                   <span>回退到此</span>
                 </button>
               )}
-              {item.turnId && (
+              {!isAcp && item.turnId && (
                 <button
                   type="button"
                   onClick={() => onForkAt(item.turnId, "after")}
@@ -2250,6 +2348,33 @@ export interface TimelineProps {
   onRevert?: () => void;
 }
 
+const sharedFavoritingKeys = new Set<string>();
+const sharedFavoritedByKey = new Map<string, { postId: string; replyId: string }>();
+const favoriteStateListeners = new Set<() => void>();
+
+function notifyFavoriteStateListeners() {
+  for (const listener of favoriteStateListeners) {
+    try {
+      listener();
+    } catch {
+      // Ignore subscriber errors
+    }
+  }
+}
+
+export function clearFavoritedByPostId(postId: string): void {
+  let changed = false;
+  for (const [key, entry] of sharedFavoritedByKey.entries()) {
+    if (entry.postId === postId) {
+      sharedFavoritedByKey.delete(key);
+      changed = true;
+    }
+  }
+  if (changed) {
+    notifyFavoriteStateListeners();
+  }
+}
+
 export const Timeline: React.FC<TimelineProps> = ({
   sessionId,
   workspace,
@@ -2262,6 +2387,7 @@ export const Timeline: React.FC<TimelineProps> = ({
 }) => {
   const {
     loaded,
+    loadError,
     hasMore,
     loadingMore,
     events,
@@ -2275,6 +2401,7 @@ export const Timeline: React.FC<TimelineProps> = ({
       const cur = s.sessions[sessionId];
       return {
         loaded: cur?.loaded ?? false,
+        loadError: cur?.loadError ?? null,
         hasMore: cur?.hasMore ?? false,
         loadingMore: cur?.loadingMore ?? false,
         events: cur?.events ?? EMPTY_EVENTS,
@@ -2287,6 +2414,7 @@ export const Timeline: React.FC<TimelineProps> = ({
     }),
   );
 
+  const queryClient = useQueryClient();
   const detailConfig = useAppStore((s) => s.detailConfig);
   const density = useAppStore((s) => s.density);
   const chatWide = useAppStore((s) => s.chatWide);
@@ -2302,6 +2430,7 @@ export const Timeline: React.FC<TimelineProps> = ({
   const addDraftComment = useAppStore((s) => s.addDraftComment);
   const setBtwOpen = useAppStore((s) => s.setBtwOpen);
   const setBtwDraft = useAppStore((s) => s.setBtwDraft);
+  const openForumPost = useAppStore((s) => s.openForumPost);
   const pushToast = useAppStore((s) => s.pushToast);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -2325,11 +2454,46 @@ export const Timeline: React.FC<TimelineProps> = ({
   const lastSearchJumpKeyRef = useRef("");
   const [tocHighlightSeq, setTocHighlightSeq] = useState<number | null>(null);
   const tocHighlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [favoritedByKey, setFavoritedByKey] = useState<
+    Record<string, { postId: string; replyId: string }>
+  >(() => Object.fromEntries(sharedFavoritedByKey.entries()));
+  const [favoritingKeys, setFavoritingKeys] = useState<Set<string>>(
+    () => new Set(sharedFavoritingKeys),
+  );
+
+  useEffect(() => {
+    const syncFavorites = () => {
+      setFavoritedByKey(Object.fromEntries(sharedFavoritedByKey.entries()));
+      setFavoritingKeys(new Set(sharedFavoritingKeys));
+    };
+    favoriteStateListeners.add(syncFavorites);
+    syncFavorites();
+    return () => {
+      favoriteStateListeners.delete(syncFavorites);
+    };
+  }, []);
 
   const items = useMemo(
     () => buildTimelineItems(events, detailConfig),
     [events, detailConfig],
   );
+
+  const prevUserQuestionBySeq = useMemo(() => {
+    const map = new Map<number, string>();
+    let lastUserText: string | null = null;
+    for (const it of items) {
+      if (it.kind === "user") {
+        const { body } = parseUserAttachments(it.text);
+        const clean = (body || it.text).trim();
+        if (clean) lastUserText = clean;
+      } else if (it.kind === "assistant" && lastUserText) {
+        map.set(it.seq, lastUserText);
+      }
+    }
+    return map;
+  }, [items]);
+  const prevUserQuestionRef = useRef(prevUserQuestionBySeq);
+  prevUserQuestionRef.current = prevUserQuestionBySeq;
 
   const turnExecCounts = useMemo(() => {
     const seenByTurn = new Map<string, Set<string>>();
@@ -2660,17 +2824,18 @@ export const Timeline: React.FC<TimelineProps> = ({
     const el = scrollRef.current;
     if (!el) return;
     const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const atBottom = distFromBottom < 48;
     const scrolledUp = el.scrollTop < lastScrollTopRef.current - 2;
     lastScrollTopRef.current = el.scrollTop;
     prevScrollHeightRef.current = el.scrollHeight;
 
-    if (atBottom) {
+    if (scrolledUp) {
+      unpinBottom();
+    } else if (!userInteractingRef.current && distFromBottom < 16) {
       pinnedToBottomRef.current = true;
       if (unreadNewWhileScrolled > 0) {
         clearUnreadNew(sessionId);
       }
-    } else if (userInteractingRef.current || scrolledUp) {
+    } else if (userInteractingRef.current && distFromBottom >= 16) {
       unpinBottom();
     }
     updateShowNavTools();
@@ -2774,7 +2939,10 @@ export const Timeline: React.FC<TimelineProps> = ({
           turn_id: turnId,
           boundary,
         });
-        selectSession(res.session_id);
+        selectSession(res.session_id, {
+          workspace: res.workspace || workspace,
+        });
+        void queryClient.invalidateQueries({ queryKey: ["sessions"] });
         if (boundary === "before" && res.draft?.content) {
           setDraftText(res.session_id, res.draft.content);
         }
@@ -2788,7 +2956,7 @@ export const Timeline: React.FC<TimelineProps> = ({
         pushToast("error", err instanceof Error ? err.message : String(err));
       }
     },
-    [sessionId, workspace, selectSession, setDraftText, pushToast],
+    [sessionId, workspace, selectSession, setDraftText, pushToast, queryClient],
   );
 
   const handleReuseUserText = useCallback(
@@ -2866,6 +3034,63 @@ export const Timeline: React.FC<TimelineProps> = ({
       }
     },
     [isAcp, onStartBtw, pushToast],
+  );
+
+  const handleFavoriteMessage = useCallback(
+    async (seq: number, answer: string) => {
+      const key = `${sessionId}:${seq}`;
+      if (sharedFavoritingKeys.has(key)) return;
+      const cachedWithArchived = queryClient.getQueryData<SessionsListResult>([
+        "sessions",
+        "with-archived",
+      ]);
+      const cachedBasic = queryClient.getQueryData<SessionsListResult>(["sessions"]);
+      const summary =
+        cachedWithArchived?.sessions?.find((s) => s.session_id === sessionId) ??
+        cachedBasic?.sessions?.find((s) => s.session_id === sessionId);
+      const st = useAppStore.getState();
+      const targetWorkspace =
+        summary?.project ||
+        summary?.workspace ||
+        st.sessionWorkspaces[sessionId] ||
+        workspace ||
+        st.selectedWorkspace ||
+        st.defaultWorkspace ||
+        "";
+      if (!targetWorkspace) {
+        pushToast("warn", "无法确定所属工作区，暂不能收藏");
+        return;
+      }
+      const question = prevUserQuestionRef.current.get(seq) ?? undefined;
+      sharedFavoritingKeys.add(key);
+      notifyFavoriteStateListeners();
+      try {
+        const res = await rpc.call("forum/favorite", {
+          workspace: targetWorkspace,
+          session_id: sessionId,
+          seq,
+          question,
+          answer,
+        });
+        sharedFavoritedByKey.set(key, { postId: res.post_id, replyId: res.reply_id });
+        notifyFavoriteStateListeners();
+        await queryClient.invalidateQueries({ queryKey: ["forum"] });
+        pushToast("ok", "已收藏到工作区论坛帖");
+      } catch (err) {
+        pushToast("error", err instanceof Error ? err.message : String(err));
+      } finally {
+        sharedFavoritingKeys.delete(key);
+        notifyFavoriteStateListeners();
+      }
+    },
+    [sessionId, workspace, queryClient, pushToast],
+  );
+
+  const handleOpenFavoritePost = useCallback(
+    (postId: string, replyId: string) => {
+      openForumPost(postId, replyId);
+    },
+    [openForumPost],
   );
 
   const handleRevertTurn = useCallback(() => {
@@ -3004,6 +3229,32 @@ export const Timeline: React.FC<TimelineProps> = ({
                 />
               ))}
             </div>
+          ) : loadError ? (
+            <div
+              className="my-6 flex flex-col gap-3 rounded-xl border p-4 text-xs sm:flex-row sm:items-center sm:justify-between"
+              style={{
+                borderColor: "var(--danger)",
+                background: "var(--danger-soft)",
+                color: "var(--danger)",
+              }}
+            >
+              <div className="flex items-center gap-2">
+                <AlertTriangle size={15} className="shrink-0" />
+                <span>会话加载失败：{loadError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => useAppStore.getState().removeSessionUiState(sessionId, { purge: true })}
+                className="self-start rounded-md border px-2.5 py-1 text-xs font-medium hover:bg-[var(--bg-hover)] sm:self-auto"
+                style={{
+                  borderColor: "var(--danger)",
+                  background: "var(--bg-surface)",
+                  color: "var(--danger)",
+                }}
+              >
+                关闭会话标签
+              </button>
+            </div>
           ) : items.length === 0 && !busy ? (
             <div className="praxis-studio-canvas my-2 rounded-xl border p-4 sm:my-8 sm:rounded-2xl sm:p-10" style={{ borderColor: "var(--border-subtle)" }}>
               <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between sm:gap-6">
@@ -3138,6 +3389,7 @@ export const Timeline: React.FC<TimelineProps> = ({
                       item={item}
                       sessionId={sessionId}
                       workspace={workspace}
+                      isAcp={isAcp}
                       detailConfig={detailConfig}
                       expandedCalls={expandedCalls}
                       expandedGroups={expandedGroups}
@@ -3157,7 +3409,18 @@ export const Timeline: React.FC<TimelineProps> = ({
                       onFoldSeq={handleFoldSeq}
                       onAskBtwAbout={handleAskBtwAbout}
                       onVerifyMessage={handleVerifyMessage}
+                      onFavoriteMessage={handleFavoriteMessage}
+                      onOpenFavoritePost={handleOpenFavoritePost}
                       onRevertTurn={handleRevertTurn}
+                      favoritedTarget={
+                        item.kind === "assistant"
+                          ? favoritedByKey[`${sessionId}:${item.seq}`]
+                          : undefined
+                      }
+                      favoriteBusy={
+                        item.kind === "assistant" &&
+                        favoritingKeys.has(`${sessionId}:${item.seq}`)
+                      }
                       execCount={execCount}
                       showCheckpoint={showCheckpoint}
                       canRevert={canRevert}

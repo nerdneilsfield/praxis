@@ -21,6 +21,7 @@ import {
   RotateCcw,
   Search,
   Send,
+  Star,
   Tag,
   Terminal,
   Trash2,
@@ -32,6 +33,7 @@ import { ackForumPost } from "../../rpc/sync";
 import type { ForumPostDetail, ForumPostSummary, ForumReply } from "../../rpc/types.generated";
 import { useAppStore } from "../../stores/app";
 import { RichMarkdown } from "../../components/RichMarkdown";
+import { clearFavoritedByPostId } from "../chat/Timeline";
 import { copyText } from "@/utils/clipboard";
 
 const DEFAULT_CATEGORIES = [
@@ -50,7 +52,17 @@ const CATEGORY_LABELS: Record<string, string> = {
   questions: "问题求助",
   bugs: "缺陷排查",
   status: "进度同步",
+  favorites: "收藏回答",
 };
+
+function parseFavoriteReplyMeta(body: string): { sessionId: string; seq?: number } | null {
+  const m = body.match(/<!--\s*praxis-fav:\s*session=([^\s]+)(?:\s+seq=(\d+))?\s*-->/);
+  if (!m) return null;
+  const sessionId = m[1]?.trim();
+  if (!sessionId) return null;
+  const seq = m[2] ? Number.parseInt(m[2], 10) : undefined;
+  return { sessionId, seq: seq !== undefined && Number.isFinite(seq) ? seq : undefined };
+}
 
 type StatusFilter = "" | "open" | "resolved" | "archived";
 
@@ -180,6 +192,9 @@ export const ForumView: React.FC = () => {
   const connectionState = useAppStore((s) => s.connectionState);
   const activePostId = useAppStore((s) => s.activeForumPostId);
   const setActiveForumPostId = useAppStore((s) => s.setActiveForumPostId);
+  const pendingForumTarget = useAppStore((s) => s.pendingForumTarget);
+  const clearPendingForumTarget = useAppStore((s) => s.clearPendingForumTarget);
+  const setHighlightSeq = useAppStore((s) => s.setHighlightSeq);
   const forumUnreadCount = useAppStore((s) => s.forumUnreadCount);
   const setForumUnreadCount = useAppStore((s) => s.setForumUnreadCount);
   const selectSession = useAppStore((s) => s.selectSession);
@@ -205,6 +220,10 @@ export const ForumView: React.FC = () => {
   const replyTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const activePostIdRef = useRef<string | null>(activePostId);
   activePostIdRef.current = activePostId;
+  const [highlightTarget, setHighlightTarget] = useState<{
+    postId: string;
+    replyId: string;
+  } | null>(null);
 
   // New post modal state
   const [createOpen, setCreateOpen] = useState(false);
@@ -312,7 +331,7 @@ export const ForumView: React.FC = () => {
     const out: string[] = [...DEFAULT_CATEGORIES];
     for (const raw of listData?.categories ?? []) {
       const c = raw.trim().toLowerCase();
-      if (c && !seen.has(c)) {
+      if (c && c !== "favorites" && !seen.has(c)) {
         seen.add(c);
         out.push(c);
       }
@@ -323,6 +342,41 @@ export const ForumView: React.FC = () => {
   const posts = listData?.posts ?? [];
   const activePost: ForumPostDetail | null = detailData?.post ?? null;
   const replies: ForumReply[] = detailData?.replies ?? [];
+
+  // Consume pendingForumTarget when navigating from timeline favorites or global search
+  useEffect(() => {
+    if (!pendingForumTarget) return;
+    setActiveForumPostId(pendingForumTarget.postId);
+    setHighlightTarget(
+      pendingForumTarget.replyId
+        ? { postId: pendingForumTarget.postId, replyId: pendingForumTarget.replyId }
+        : null,
+    );
+    clearPendingForumTarget();
+  }, [pendingForumTarget, setActiveForumPostId, clearPendingForumTarget]);
+
+  // Scroll to and briefly highlight targeted reply once post detail finishes loading
+  useEffect(() => {
+    if (!highlightTarget || detailLoading || !activePost) return;
+    if (activePost.id !== highlightTarget.postId) return;
+    if (!replies.some((r) => r.id === highlightTarget.replyId)) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const raf = requestAnimationFrame(() => {
+      const el = document.getElementById(`forum-reply-${highlightTarget.replyId}`);
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+      timer = setTimeout(() => {
+        setHighlightTarget((cur) =>
+          cur && cur.replyId === highlightTarget.replyId ? null : cur,
+        );
+      }, 3200);
+    });
+    return () => {
+      cancelAnimationFrame(raf);
+      if (timer) clearTimeout(timer);
+    };
+  }, [highlightTarget, detailLoading, activePost, replies]);
 
   const replyLookup = useMemo(() => {
     const map = new Map<string, { floor: number; reply: ForumReply }>();
@@ -345,11 +399,41 @@ export const ForumView: React.FC = () => {
   };
 
   const handleJumpSession = useCallback(
-    (sessionId: string) => {
+    (sessionId: string, seq?: number) => {
       selectSession(sessionId);
       setViewMode("chat");
+      if (seq !== undefined && seq > 0) {
+        void (async () => {
+          try {
+            const around = await rpc.call("session/historyAround", {
+              session_id: sessionId,
+              seq,
+              before: 30,
+              after: 30,
+            });
+            useAppStore
+              .getState()
+              .applyHistoryWindow(
+                sessionId,
+                around.events,
+                around.before_truncated,
+                around.after_truncated,
+              );
+            useAppStore.getState().setHighlightSeq(sessionId, seq);
+          } catch (err) {
+            useAppStore
+              .getState()
+              .pushToast(
+                "error",
+                `定位事件失败: ${err instanceof Error ? err.message : String(err)}`,
+              );
+          }
+        })();
+      } else if (seq !== undefined) {
+        setHighlightSeq(sessionId, seq);
+      }
     },
-    [selectSession, setViewMode],
+    [selectSession, setHighlightSeq, setViewMode],
   );
 
   const handleRefresh = useCallback(() => {
@@ -394,6 +478,7 @@ export const ForumView: React.FC = () => {
     setDeletingPost(true);
     try {
       await rpc.call("forum/delete", { post_id: postId });
+      clearFavoritedByPostId(postId);
       setConfirmDelete(false);
       if (activePostId === postId) {
         setActiveForumPostId(null);
@@ -633,6 +718,25 @@ export const ForumView: React.FC = () => {
             >
               全部
             </button>
+            <button
+              type="button"
+              onClick={() =>
+                setCategoryFilter((cur) => (cur === "favorites" ? null : "favorites"))
+              }
+              title="仅看工作区收藏回答 (favorites)"
+              className="inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium"
+              style={{
+                borderColor:
+                  categoryFilter === "favorites" ? "var(--signal)" : "var(--border-subtle)",
+                background:
+                  categoryFilter === "favorites" ? "var(--signal-soft)" : "var(--bg-canvas)",
+                color:
+                  categoryFilter === "favorites" ? "var(--signal)" : "var(--text-secondary)",
+              }}
+            >
+              <Star size={10} fill={categoryFilter === "favorites" ? "currentColor" : "none"} />
+              <span>收藏回答</span>
+            </button>
             {categories.map((cat) => {
               const active = categoryFilter === cat;
               return (
@@ -773,7 +877,14 @@ export const ForumView: React.FC = () => {
                   <button
                     key={post.id}
                     type="button"
-                    onClick={() => setActiveForumPostId(post.id)}
+                    onClick={() => {
+                      setActiveForumPostId(post.id);
+                      setHighlightTarget(
+                        post.matched_reply_id
+                          ? { postId: post.id, replyId: post.matched_reply_id }
+                          : null,
+                      );
+                    }}
                     className="w-full rounded-lg border p-3 text-left transition-colors hover:bg-[var(--bg-hover)]"
                     style={{
                       background: selected ? "var(--bg-active)" : "var(--bg-surface)",
@@ -795,12 +906,26 @@ export const ForumView: React.FC = () => {
                       >
                         {stMeta.label}
                       </span>
-                      <span
-                        className="mono rounded px-1.5 py-0.2 text-[10px]"
-                        style={{ background: "var(--bg-elevated)", color: "var(--text-secondary)" }}
-                      >
-                        {post.category}
-                      </span>
+                      {post.category === "favorites" ? (
+                        <span
+                          className="inline-flex items-center gap-0.5 rounded border px-1.5 py-0.2 text-[10px] font-medium"
+                          style={{
+                            background: "var(--signal-soft)",
+                            borderColor: "var(--signal-border)",
+                            color: "var(--signal)",
+                          }}
+                        >
+                          <Star size={9} fill="currentColor" />
+                          <span>收藏</span>
+                        </span>
+                      ) : (
+                        <span
+                          className="mono rounded px-1.5 py-0.2 text-[10px]"
+                          style={{ background: "var(--bg-elevated)", color: "var(--text-secondary)" }}
+                        >
+                          {post.category}
+                        </span>
+                      )}
                       <span
                         className="tabular ml-auto text-[10px]"
                         style={{ color: "var(--text-muted)" }}
@@ -816,14 +941,29 @@ export const ForumView: React.FC = () => {
                       {post.title}
                     </div>
 
-                    {post.excerpt && (
+                    {post.matched_reply_excerpt ? (
+                      <div className="mt-1 flex items-start gap-1.5 text-[11px] leading-relaxed">
+                        <span
+                          className="mt-0.5 shrink-0 rounded px-1 py-0.2 text-[10px] font-medium"
+                          style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+                        >
+                          命中回复
+                        </span>
+                        <p
+                          className="line-clamp-2 min-w-0 flex-1 break-words"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          {post.matched_reply_excerpt}
+                        </p>
+                      </div>
+                    ) : post.excerpt ? (
                       <p
                         className="mt-1 line-clamp-2 break-words text-[11px] leading-relaxed"
                         style={{ color: "var(--text-secondary)" }}
                       >
                         {post.excerpt}
                       </p>
-                    )}
+                    ) : null}
 
                     {tags.length > 0 && (
                       <div className="mt-1.5 flex flex-wrap gap-1">
@@ -1126,12 +1266,26 @@ export const ForumView: React.FC = () => {
                           {activeStatusMeta.label}
                         </span>
                       )}
-                      <span
-                        className="mono rounded px-1.5 py-0.5"
-                        style={{ background: "var(--bg-elevated)", color: "var(--text-secondary)" }}
-                      >
-                        {activePost.category}
-                      </span>
+                      {activePost.category === "favorites" ? (
+                        <span
+                          className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-medium"
+                          style={{
+                            background: "var(--signal-soft)",
+                            borderColor: "var(--signal-border)",
+                            color: "var(--signal)",
+                          }}
+                        >
+                          <Star size={10} fill="currentColor" />
+                          <span>收藏</span>
+                        </span>
+                      ) : (
+                        <span
+                          className="mono rounded px-1.5 py-0.5"
+                          style={{ background: "var(--bg-elevated)", color: "var(--text-secondary)" }}
+                        >
+                          {activePost.category}
+                        </span>
+                      )}
                       {activePost.workspace && (
                         <span
                           className="mono inline-flex max-w-full items-center gap-1 rounded px-1.5 py-0.5"
@@ -1222,16 +1376,26 @@ export const ForumView: React.FC = () => {
                         const parentMatch = reply.parent_reply_id
                           ? replyLookup.get(reply.parent_reply_id)
                           : undefined;
+                        const favMeta = parseFavoriteReplyMeta(reply.body);
+                        const isHighlightedReply =
+                          highlightTarget?.postId === activePost.id &&
+                          highlightTarget?.replyId === reply.id;
                         return (
                           <div
                             key={reply.id}
-                            className="rounded-lg border p-3.5 sm:p-4"
+                            id={`forum-reply-${reply.id}`}
+                            className="rounded-lg border p-3.5 transition-shadow sm:p-4"
                             style={{
-                              background: "var(--bg-surface)",
+                              background: isHighlightedReply
+                                ? "var(--signal-soft)"
+                                : "var(--bg-surface)",
                               borderColor:
-                                replyingTo?.id === reply.id
+                                isHighlightedReply || replyingTo?.id === reply.id
                                   ? "var(--signal)"
                                   : "var(--border-subtle)",
+                              boxShadow: isHighlightedReply
+                                ? "0 0 0 2px var(--signal)"
+                                : undefined,
                             }}
                           >
                             {reply.parent_reply_id && (
@@ -1286,24 +1450,51 @@ export const ForumView: React.FC = () => {
                                 </span>
                               </div>
 
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setReplyingTo({
-                                    id: reply.id,
-                                    floor,
-                                    authorName: reply.author_name,
-                                    preview: firstLinePreview(reply.body),
-                                  });
-                                  requestAnimationFrame(() => replyTextareaRef.current?.focus());
-                                }}
-                                className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
-                                style={{ color: "var(--text-secondary)" }}
-                                title={`回复 #${floor}`}
-                              >
-                                <Reply size={11} />
-                                <span>回复</span>
-                              </button>
+                              <div className="flex shrink-0 items-center gap-1">
+                                {favMeta && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleJumpSession(favMeta.sessionId, favMeta.seq)
+                                    }
+                                    className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                                    style={{
+                                      borderColor: "var(--accent-border)",
+                                      background: "var(--accent-soft)",
+                                      color: "var(--accent)",
+                                    }}
+                                    title={
+                                      favMeta.seq !== undefined
+                                        ? `查看原会话 ${favMeta.sessionId.slice(0, 8)} #${favMeta.seq}`
+                                        : `查看原会话 ${favMeta.sessionId.slice(0, 8)}`
+                                    }
+                                  >
+                                    <MessageSquare size={11} />
+                                    <span>
+                                      查看原会话
+                                      {favMeta.seq !== undefined ? ` #${favMeta.seq}` : ""}
+                                    </span>
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setReplyingTo({
+                                      id: reply.id,
+                                      floor,
+                                      authorName: reply.author_name,
+                                      preview: firstLinePreview(reply.body),
+                                    });
+                                    requestAnimationFrame(() => replyTextareaRef.current?.focus());
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+                                  style={{ color: "var(--text-secondary)" }}
+                                  title={`回复 #${floor}`}
+                                >
+                                  <Reply size={11} />
+                                  <span>回复</span>
+                                </button>
+                              </div>
                             </div>
 
                             <div className="min-w-0">

@@ -80,6 +80,7 @@ import {
 import { AutomationsModal } from "./components/AutomationsModal";
 import type {
   DesktopBusySessionSummary,
+  DesktopBusyState,
   DesktopGatewayStatus,
 } from "./types/desktop";
 import {
@@ -149,6 +150,10 @@ const WorkspaceScriptsPanel = lazy(() =>
     default: m.WorkspaceScriptsPanel,
   })),
 );
+import {
+  hasAnyUnsavedFileEdits,
+  subscribeUnsavedFileEdits,
+} from "./features/files/fileWorkbenchCache";
 const FileWorkbenchPanel = lazy(() => import("./features/files/FileWorkbenchPanel"));
 const DiffPanel = lazy(() => import("./features/diff/DiffPanel"));
 const JobsArtifactsPanel = lazy(() => import("./features/jobs/JobsArtifactsPanel"));
@@ -280,7 +285,8 @@ const SplitSecondarySessionPane: React.FC<{
   const queryClient = useQueryClient();
   const activeSessionId = useAppStore((s) => s.activeSessionId);
   const connectionState = useAppStore((s) => s.connectionState);
-  const secWorkspace = summary?.workspace || fallbackWorkspace;
+  const secWorkspaceFromStore = useAppStore((s) => s.sessionWorkspaces[sessionId]);
+  const secWorkspace = summary?.workspace || secWorkspaceFromStore || fallbackWorkspace;
 
   const liveMeta = useAppStore(
     useShallow((s) => {
@@ -407,6 +413,8 @@ const SplitSecondarySessionPane: React.FC<{
                 model: notif.model,
                 effort: notif.effort,
                 progress: notif.progress,
+                committed_text: notif.committed_text,
+                committed_reasoning: notif.committed_reasoning,
               });
             }
           },
@@ -442,7 +450,7 @@ const SplitSecondarySessionPane: React.FC<{
   const secShow = (secShowRaw ?? EMPTY_RECORD) as Record<string, unknown>;
   const secUsage = (secUsageRaw ?? EMPTY_RECORD) as Record<string, unknown>;
   const secMode = typeof secShow.mode === "string" ? secShow.mode : undefined;
-  const isSecAcp = summary?.backend === "acp";
+  const isSecAcp = summary?.backend === "acp" || secShow?.backend === "acp";
 
   return (
     <div
@@ -798,6 +806,9 @@ export const App: React.FC = () => {
   const openStatusTab = useAppStore((s) => s.openStatusTab);
   const cycleDetailLevel = useAppStore((s) => s.cycleDetailLevel);
   const selectedWorkspace = useAppStore((s) => s.selectedWorkspace);
+  const sessionWorkspaces = useAppStore((s) => s.sessionWorkspaces);
+  const setSessionWorkspace = useAppStore((s) => s.setSessionWorkspace);
+  const setSessionWorkspaces = useAppStore((s) => s.setSessionWorkspaces);
   const defaultWorkspace = useAppStore((s) => s.defaultWorkspace);
   const storeRemoteHost = useAppStore((s) => s.remoteHost);
   const activeSessionId = useAppStore((s) => s.activeSessionId);
@@ -865,6 +876,10 @@ export const App: React.FC = () => {
   const [digestTarget, setDigestTarget] = useState<{ sessionId: string; workspace: string } | null>(
     null,
   );
+  const [diffOverrideTarget, setDiffOverrideTarget] = useState<{
+    sessionId: string;
+    workspace: string;
+  } | null>(null);
   const memoryPanelTargetRef = useRef<{ sessionId: string | null; workspace: string }>({
     sessionId: null,
     workspace: "",
@@ -1017,7 +1032,11 @@ export const App: React.FC = () => {
     void syncRef.current?.setActiveSession(activeSessionId);
   }, [auth?.authenticated, activeSessionId]);
 
-  const { data: sessionsData } = useQuery({
+  const {
+    data: sessionsData,
+    isFetching: sessionsFetching,
+    isSuccess: sessionsSuccess,
+  } = useQuery({
     queryKey: ["sessions", "with-archived"],
     queryFn: () => rpc.call("sessions/list", { all: true, include_archived: true }),
     enabled: Boolean(auth?.authenticated) && connectionState === "connected",
@@ -1034,6 +1053,56 @@ export const App: React.FC = () => {
   const sessionsByIdRef = useRef(sessionsById);
   sessionsByIdRef.current = sessionsById;
 
+  useEffect(() => {
+    if (!sessionsData?.sessions?.length) return;
+    setSessionWorkspaces(
+      sessionsData.sessions.map((s) => ({
+        sessionId: s.session_id,
+        workspace: s.workspace,
+      })),
+    );
+  }, [sessionsData, setSessionWorkspaces]);
+
+  const lastAutoRefetchSidRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (
+      !auth?.authenticated ||
+      connectionState !== "connected" ||
+      !sessionsSuccess ||
+      sessionsFetching ||
+      !sessionsData
+    ) {
+      return;
+    }
+    if (
+      activeSessionId &&
+      !sessionsById.has(activeSessionId) &&
+      lastAutoRefetchSidRef.current !== activeSessionId
+    ) {
+      lastAutoRefetchSidRef.current = activeSessionId;
+      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      return;
+    }
+    const hasGhostTab = openTabs.some((id) => !sessionsById.has(id));
+    const hasGhostActive = Boolean(activeSessionId && !sessionsById.has(activeSessionId));
+    if (hasGhostTab || hasGhostActive) {
+      useAppStore.getState().pruneDeletedSessions(new Set(sessionsById.keys()));
+    }
+    if (!activeSessionId || sessionsById.has(activeSessionId)) {
+      lastAutoRefetchSidRef.current = null;
+    }
+  }, [
+    auth?.authenticated,
+    connectionState,
+    sessionsSuccess,
+    sessionsFetching,
+    sessionsData,
+    sessionsById,
+    activeSessionId,
+    openTabs,
+    queryClient,
+  ]);
+
   const initialAutoSelectedRef = useRef(false);
 
   // Auto-select most recent active session once on initial load if none active
@@ -1047,7 +1116,7 @@ export const App: React.FC = () => {
     initialAutoSelectedRef.current = true;
     const firstActive = sessionsData.sessions.find((s) => !s.archived_at);
     if (firstActive) {
-      selectSession(firstActive.session_id);
+      selectSession(firstActive.session_id, { workspace: firstActive.workspace });
     }
   }, [activeSessionId, activeTerminalTabId, sessionsData, selectSession]);
 
@@ -1156,6 +1225,7 @@ export const App: React.FC = () => {
             workspaceScopedTabs: st.workspaceScopedTabs,
             selectedWorkspace: st.selectedWorkspace,
             sessionsById: sessionsByIdRef.current,
+            sessionWorkspaces: st.sessionWorkspaces,
           });
           const target = visible[idx];
           if (target) {
@@ -1193,9 +1263,33 @@ export const App: React.FC = () => {
   }, [remoteHost]);
 
   const openFileTarget = useAppStore((s) => s.openFileTarget);
+  const { data: activeShowRaw } = useQuery({
+    queryKey: ["session-show", activeSessionId],
+    queryFn: () => rpc.call("session/show", { session_id: activeSessionId! }),
+    enabled: Boolean(auth?.authenticated) && connectionState === "connected" && Boolean(activeSessionId),
+  });
+  const activeShow = (activeShowRaw ?? EMPTY_RECORD) as Record<string, unknown>;
+  const activeShowWorkspace =
+    typeof activeShow.workspace === "string" && activeShow.workspace.trim()
+      ? activeShow.workspace.trim()
+      : "";
+  useEffect(() => {
+    if (activeSessionId && activeShowWorkspace) {
+      setSessionWorkspace(activeSessionId, activeShowWorkspace);
+    }
+  }, [activeSessionId, activeShowWorkspace, setSessionWorkspace]);
+
   const activeSummary = activeSessionId ? sessionsById.get(activeSessionId) : undefined;
-  const activeWorkspace =
-    activeSummary?.workspace || selectedWorkspace || auth?.default_workspace || "";
+  const isActiveAcp = activeSummary?.backend === "acp" || activeShow?.backend === "acp";
+  const activeWorkspace = activeSessionId
+    ? (activeSummary?.workspace ||
+       sessionWorkspaces[activeSessionId] ||
+       activeShowWorkspace ||
+       selectedWorkspace ||
+       auth?.default_workspace ||
+       "")
+    : (selectedWorkspace || auth?.default_workspace || "");
+  const activeProjectWorkspace = activeSummary?.project || activeWorkspace;
   const memorySessionId = digestTarget?.sessionId ?? activeSessionId;
   const memoryWorkspace = digestTarget?.workspace ?? activeWorkspace;
   memoryPanelTargetRef.current = {
@@ -1206,12 +1300,39 @@ export const App: React.FC = () => {
     if (!rightDrawerOpen || rightDrawerTab !== "memory") {
       setDigestTarget(null);
     }
+    if (!rightDrawerOpen || rightDrawerTab !== "diff") {
+      setDiffOverrideTarget(null);
+    }
   }, [rightDrawerOpen, rightDrawerTab]);
   useEffect(() => {
     setDigestTarget(null);
+    setDiffOverrideTarget(null);
     setSubagentTrackOpen(false);
   }, [activeSessionId]);
+
+  const ensureWorkspaceVisibleForSession = useCallback((sid: string) => {
+    const st = useAppStore.getState();
+    if (!st.selectedWorkspace) return;
+    const summary = sessionsByIdRef.current.get(sid);
+    const ws = summary?.workspace || st.sessionWorkspaces[sid];
+    const proj = summary?.project;
+    if (proj === st.selectedWorkspace || ws === st.selectedWorkspace) return;
+    if (summary || ws) {
+      st.setSelectedWorkspace(null);
+    }
+  }, []);
+
+  const prevActiveSessionIdRef = useRef<string | null>(activeSessionId);
+  useEffect(() => {
+    if (prevActiveSessionIdRef.current === activeSessionId) return;
+    prevActiveSessionIdRef.current = activeSessionId;
+    if (activeSessionId) {
+      ensureWorkspaceVisibleForSession(activeSessionId);
+    }
+  }, [activeSessionId, ensureWorkspaceVisibleForSession]);
+
   const [filesTargetWorkspace, setFilesTargetWorkspace] = useState<string | null>(null);
+  const [drawerFilesTargetWorkspace, setDrawerFilesTargetWorkspace] = useState<string | null>(null);
   useEffect(() => {
     if (viewMode !== "files") {
       setFilesTargetWorkspace(null);
@@ -1220,13 +1341,23 @@ export const App: React.FC = () => {
     }
   }, [viewMode, openFileTarget?.nonce, openFileTarget?.workspace]);
   useEffect(() => {
+    if (!rightDrawerOpen || rightDrawerTab !== "files") {
+      setDrawerFilesTargetWorkspace(null);
+    } else if (openFileTarget?.workspace) {
+      setDrawerFilesTargetWorkspace(openFileTarget.workspace);
+    }
+  }, [rightDrawerOpen, rightDrawerTab, openFileTarget?.nonce, openFileTarget?.workspace]);
+  useEffect(() => {
     setFilesTargetWorkspace(null);
+    setDrawerFilesTargetWorkspace(null);
     setDigestTriggerSeq(0);
   }, [activeWorkspace]);
   const filesWorkspace =
     viewMode === "files"
       ? openFileTarget?.workspace || filesTargetWorkspace || activeWorkspace
       : activeWorkspace;
+  const drawerFilesWorkspace =
+    openFileTarget?.workspace || drawerFilesTargetWorkspace || activeWorkspace;
 
   // Reconcile persisted standalone terminal tabs against live daemon PTYs on connect/reconnect
   useEffect(() => {
@@ -1263,8 +1394,8 @@ export const App: React.FC = () => {
     async (targetWorkspace?: string) => {
       const workspace =
         targetWorkspace ||
+        activeWorkspace ||
         selectedWorkspace ||
-        activeSummary?.workspace ||
         defaultWorkspace ||
         auth?.default_workspace ||
         "";
@@ -1289,7 +1420,7 @@ export const App: React.FC = () => {
           .pushToast("error", `创建终端失败: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [selectedWorkspace, activeSummary?.workspace, defaultWorkspace, auth?.default_workspace, openTerminalTab],
+    [activeWorkspace, selectedWorkspace, defaultWorkspace, auth?.default_workspace, openTerminalTab],
   );
 
   const handleCloseTerminalTab = useCallback(
@@ -1307,11 +1438,6 @@ export const App: React.FC = () => {
         : null,
     [activeTerminalTabId, openTerminalTabs],
   );
-  const { data: activeShowRaw } = useQuery({
-    queryKey: ["session-show", activeSessionId],
-    queryFn: () => rpc.call("session/show", { session_id: activeSessionId! }),
-    enabled: Boolean(auth?.authenticated) && connectionState === "connected" && Boolean(activeSessionId),
-  });
   const { data: activeUsageRaw } = useQuery({
     queryKey: ["session-usage", activeSessionId],
     queryFn: () => rpc.call("session/usage", { session_id: activeSessionId! }),
@@ -1377,7 +1503,6 @@ export const App: React.FC = () => {
     },
     [activeWorkspace, activeGitStatus?.upstream, refetchActiveGitStatus, queryClient],
   );
-  const activeShow = (activeShowRaw ?? EMPTY_RECORD) as Record<string, unknown>;
   const activeUsage = (activeUsageRaw ?? EMPTY_RECORD) as Record<string, unknown>;
   const activeMode =
     typeof activeShow.mode === "string" ? activeShow.mode : undefined;
@@ -1428,6 +1553,28 @@ export const App: React.FC = () => {
       return ids;
     }),
   );
+  const hasDraftEdits = useAppStore(
+    (s) =>
+      Object.values(s.drafts).some(
+        (d) =>
+          d.text.trim().length > 0 ||
+          d.images.length > 0 ||
+          (d.files?.length ?? 0) > 0 ||
+          (d.comments?.length ?? 0) > 0,
+      ) || Object.values(s.sessions).some((ls) => Boolean(ls.btw?.draft?.trim())),
+  );
+  const [hasUnsavedFileEdits, setHasUnsavedFileEdits] = useState(() =>
+    hasAnyUnsavedFileEdits(),
+  );
+
+  useEffect(() => {
+    setHasUnsavedFileEdits(hasAnyUnsavedFileEdits());
+    return subscribeUnsavedFileEdits(() => {
+      setHasUnsavedFileEdits(hasAnyUnsavedFileEdits());
+    });
+  }, []);
+
+  const hasUnsavedEdits = hasDraftEdits || hasUnsavedFileEdits;
 
   const desktopBusyState = useMemo(() => {
     const busySet = new Set(liveBusyIds);
@@ -1465,8 +1612,9 @@ export const App: React.FC = () => {
       busyCount: busySet.size,
       decisionCount,
       activeSessions: activeSessions.slice(0, 6),
+      hasUnsavedEdits,
     };
-  }, [liveBusyIds, decisions, sessionsData?.sessions, sessionsById, decisionCount]);
+  }, [liveBusyIds, decisions, sessionsData?.sessions, sessionsById, decisionCount, hasUnsavedEdits]);
 
   useEffect(() => {
     if (!desktopBridge) return;
@@ -1489,7 +1637,13 @@ export const App: React.FC = () => {
     if (!desktopBridge) return;
     return () => {
       desktopBridge.setBadgeCount(0);
-      desktopBridge.setBusyState({ busyCount: 0, decisionCount: 0, activeSessions: [] });
+      const clearedState: DesktopBusyState & { hasUnsavedEdits?: boolean } = {
+        busyCount: 0,
+        decisionCount: 0,
+        activeSessions: [],
+        hasUnsavedEdits: false,
+      };
+      desktopBridge.setBusyState(clearedState);
     };
   }, [desktopBridge]);
 
@@ -1561,10 +1715,14 @@ export const App: React.FC = () => {
           return;
         }
         const summary = st.activeSessionId ? sessionsByIdRef.current.get(st.activeSessionId) : undefined;
+        const activeSidWorkspace = st.activeSessionId
+          ? st.sessionWorkspaces[st.activeSessionId]
+          : "";
         const ws =
-          st.selectedWorkspace ||
           summary?.project ||
           summary?.workspace ||
+          activeSidWorkspace ||
+          st.selectedWorkspace ||
           st.defaultWorkspace ||
           authRef.current?.default_workspace ||
           "";
@@ -1575,7 +1733,9 @@ export const App: React.FC = () => {
         void rpc
           .call("session/create", { workspace: ws })
           .then((created) => {
-            useAppStore.getState().selectSession(created.session_id);
+            useAppStore.getState().selectSession(created.session_id, {
+              workspace: created.workspace || ws,
+            });
             void queryClient.invalidateQueries({ queryKey: ["sessions"] });
           })
           .catch((err) => {
@@ -1600,6 +1760,7 @@ export const App: React.FC = () => {
           workspaceScopedTabs: st.workspaceScopedTabs,
           selectedWorkspace: st.selectedWorkspace,
           sessionsById: sessionsByIdRef.current,
+          sessionWorkspaces: st.sessionWorkspaces,
         });
         const target = visible[idx];
         if (target) {
@@ -1611,6 +1772,7 @@ export const App: React.FC = () => {
         }
       } else if (action.type === "focus-session") {
         if (!authenticated) return;
+        ensureWorkspaceVisibleForSession(action.sessionId);
         st.selectSession(action.sessionId);
         st.setViewMode("chat");
       } else if (action.type === "open-workspace") {
@@ -1756,6 +1918,7 @@ export const App: React.FC = () => {
         workspace: ws,
         busy: activeLive?.busy ?? false,
         turnId: activeLive?.turnId ?? null,
+        isAcp: isActiveAcp,
         currentMode: activeMode,
         onStartBtw: (q) => void startBtw(q),
         onRefreshSession: () => {
@@ -1842,6 +2005,28 @@ export const App: React.FC = () => {
   const pickSecondarySessionIdRef = useRef(pickSecondarySessionId);
   pickSecondarySessionIdRef.current = pickSecondarySessionId;
 
+  const unarchivedSplitSessions = useMemo(
+    () => (sessionsData?.sessions ?? []).filter((s) => !s.archived_at),
+    [sessionsData?.sessions],
+  );
+
+  const resolvedSecondarySessionId = useMemo(() => {
+    if (splitSecondary?.kind !== "session") return undefined;
+    if (!sessionsData) {
+      return splitSecondary.targetId || pickSecondarySessionId();
+    }
+    const isUnarchived = (sid?: string | null) =>
+      Boolean(sid && unarchivedSplitSessions.some((s) => s.session_id === sid));
+    if (isUnarchived(splitSecondary.targetId)) {
+      return splitSecondary.targetId;
+    }
+    const picked = pickSecondarySessionId();
+    if (isUnarchived(picked)) {
+      return picked;
+    }
+    return unarchivedSplitSessions[0]?.session_id;
+  }, [splitSecondary, sessionsData, unarchivedSplitSessions, pickSecondarySessionId]);
+
   useEffect(() => {
     const onOpenPrompts = () => setPromptAppsOpen(true);
     const onOpenArena = () => setArenaOpen(true);
@@ -1868,9 +2053,11 @@ export const App: React.FC = () => {
         st.pushToast("warn", "请先选择一个会话再发起交接");
         return;
       }
+      const targetSummary = sessionsByIdRef.current.get(targetSid);
       const targetWs =
+        targetSummary?.project ||
         detail?.workspace ||
-        sessionsByIdRef.current.get(targetSid)?.workspace ||
+        targetSummary?.workspace ||
         st.selectedWorkspace ||
         authRef.current?.default_workspace ||
         "";
@@ -1904,11 +2091,22 @@ export const App: React.FC = () => {
       setSendImState({ open: true, title: fallbackTitle, text: fallbackText });
     };
     const onOpenTurnDiff = (e: Event) => {
-      const detail = (e as CustomEvent<{ turnId?: string; sessionId?: string } | undefined>).detail;
+      const detail = (
+        e as CustomEvent<{ turnId?: string; sessionId?: string; workspace?: string } | undefined>
+      ).detail;
       const st = useAppStore.getState();
       const targetSessionId = detail?.sessionId || st.activeSessionId || undefined;
       if (detail?.sessionId && detail.sessionId !== st.activeSessionId) {
-        st.selectSession(detail.sessionId);
+        const targetWorkspace =
+          detail.workspace ||
+          sessionsByIdRef.current.get(detail.sessionId)?.workspace ||
+          st.sessionWorkspaces[detail.sessionId] ||
+          st.selectedWorkspace ||
+          authRef.current?.default_workspace ||
+          "";
+        setDiffOverrideTarget({ sessionId: detail.sessionId, workspace: targetWorkspace });
+      } else {
+        setDiffOverrideTarget(null);
       }
       if (detail?.turnId) {
         st.openTurnDiff(detail.turnId, targetSessionId);
@@ -1976,9 +2174,11 @@ export const App: React.FC = () => {
         st.pushToast("warn", "请先选择一个会话再提取记忆");
         return;
       }
+      const targetSummary = sessionsByIdRef.current.get(targetSid);
       const targetWs =
+        targetSummary?.project ||
         detail?.workspace ||
-        sessionsByIdRef.current.get(targetSid)?.workspace ||
+        targetSummary?.workspace ||
         st.selectedWorkspace ||
         authRef.current?.default_workspace ||
         "";
@@ -2077,7 +2277,7 @@ export const App: React.FC = () => {
             .getState()
             .setDraftText(created.session_id, `${profile.systemHint.trim()}\n\n`);
         }
-        selectSession(created.session_id);
+        selectSession(created.session_id, { workspace: created.workspace || ws });
         setViewMode("chat");
         if (window.innerWidth < 1024) {
           setRightDrawerOpen(false);
@@ -2481,6 +2681,7 @@ export const App: React.FC = () => {
             unreadDone={unreadDone}
             activeSessionId={activeSessionId}
             onJumpToSession={(sid, openDecisions) => {
+              ensureWorkspaceVisibleForSession(sid);
               selectSession(sid);
               setViewMode("chat");
               if (openDecisions) {
@@ -2924,7 +3125,7 @@ export const App: React.FC = () => {
                               setHandoffState({
                                 open: true,
                                 sessionId: activeSessionId ?? undefined,
-                                workspace: activeWorkspace,
+                                workspace: activeProjectWorkspace,
                               });
                             }}
                             className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-hover)]"
@@ -3174,7 +3375,7 @@ export const App: React.FC = () => {
                               kind: k,
                               targetId:
                                 k === "session"
-                                  ? pickSecondarySessionId(splitSecondary.targetId)
+                                  ? pickSecondarySessionId(resolvedSecondarySessionId)
                                   : undefined,
                               url: k === "port" ? splitSecondary.url : undefined,
                             })
@@ -3192,12 +3393,7 @@ export const App: React.FC = () => {
                     </div>
                   );
                   if (splitSecondary.kind === "session") {
-                    const secSessions = (sessionsData?.sessions ?? []).filter((s) => !s.archived_at);
-                    const secSid =
-                      splitSecondary.targetId &&
-                      secSessions.some((s) => s.session_id === splitSecondary.targetId)
-                        ? splitSecondary.targetId
-                        : pickSecondarySessionId();
+                    const secSid = resolvedSecondarySessionId;
                     return (
                       <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                         <select
@@ -3215,7 +3411,7 @@ export const App: React.FC = () => {
                             color: "var(--text-primary)",
                           }}
                         >
-                          {secSessions.map((s) => (
+                          {unarchivedSplitSessions.map((s) => (
                             <option key={s.session_id} value={s.session_id}>
                               {s.name || s.title || s.session_id.slice(0, 8)}
                               {s.session_id === activeSessionId ? " (主栏)" : ""}
@@ -3281,7 +3477,7 @@ export const App: React.FC = () => {
                       sessionId={activeSessionId}
                       workspace={activeWorkspace}
                       isPrimary
-                      isAcp={activeSummary?.backend === "acp"}
+                      isAcp={isActiveAcp}
                       onStartBtw={(q) => void startBtw(q)}
                       onLoadOlder={() => void syncRef.current?.loadOlderPage(activeSessionId)}
                       onReloadLatest={() => void syncRef.current?.reloadLatestPage(activeSessionId)}
@@ -3298,7 +3494,7 @@ export const App: React.FC = () => {
                       sessionId={activeSessionId}
                       workspace={activeWorkspace}
                       isPrimary
-                      isAcp={activeSummary?.backend === "acp"}
+                      isAcp={isActiveAcp}
                       currentMode={activeMode}
                       live={activeLive}
                       activeShow={activeShow as Record<string, unknown> | null}
@@ -3359,7 +3555,7 @@ export const App: React.FC = () => {
                       />
                     );
                   }
-                  const secSid = splitSecondary.targetId || pickSecondarySessionId();
+                  const secSid = resolvedSecondarySessionId;
                   if (!secSid) {
                     return (
                       <div
@@ -3830,6 +4026,19 @@ export const App: React.FC = () => {
                       }}
                       onSpawnWithProfile={(profile) => handleSpawnWithProfile(profile)}
                     />
+                  ) : rightDrawerTab === "files" && drawerFilesWorkspace ? (
+                    <FileWorkbenchPanel
+                      key={`drawer-${drawerFilesWorkspace}`}
+                      sessionId={activeSessionId ?? ""}
+                      workspace={drawerFilesWorkspace}
+                      onToggleFullScreen={() => toggleStudioFullscreen("files")}
+                    />
+                  ) : rightDrawerTab === "diff" && (diffOverrideTarget || activeSessionId) ? (
+                    <DiffPanel
+                      workspace={diffOverrideTarget?.workspace ?? activeWorkspace}
+                      sessionId={diffOverrideTarget?.sessionId ?? activeSessionId}
+                      onToggleFullScreen={() => toggleStudioFullscreen("git")}
+                    />
                   ) : !activeSessionId ? (
                     <div className="p-6 text-center text-xs" style={{ color: "var(--text-muted)" }}>
                       请先选择一个会话。
@@ -3839,19 +4048,6 @@ export const App: React.FC = () => {
                       key={activeSessionId}
                       sessionId={activeSessionId}
                       workspace={activeWorkspace}
-                    />
-                  ) : rightDrawerTab === "files" ? (
-                    <FileWorkbenchPanel
-                      key={`drawer-${activeWorkspace}`}
-                      sessionId={activeSessionId}
-                      workspace={activeWorkspace}
-                      onToggleFullScreen={() => toggleStudioFullscreen("files")}
-                    />
-                  ) : rightDrawerTab === "diff" ? (
-                    <DiffPanel
-                      workspace={activeWorkspace}
-                      sessionId={activeSessionId}
-                      onToggleFullScreen={() => toggleStudioFullscreen("git")}
                     />
                   ) : rightDrawerTab === "jobs" ? (
                     <JobsArtifactsPanel key={activeSessionId} sessionId={activeSessionId} />
@@ -3915,7 +4111,7 @@ export const App: React.FC = () => {
         <Suspense fallback={null}>
           <ArenaCompareModal
             open={arenaOpen}
-            workspace={activeWorkspace}
+            workspace={activeProjectWorkspace}
             onClose={() => setArenaOpen(false)}
           />
         </Suspense>
@@ -3959,7 +4155,7 @@ export const App: React.FC = () => {
             open={advisorState.open}
             onClose={() => setAdvisorState((prev) => ({ ...prev, open: false }))}
             sessionId={activeSessionId}
-            workspace={activeWorkspace}
+            workspace={activeProjectWorkspace}
             initialMode={advisorState.mode}
             initialPrompt={advisorState.prompt}
             onInsertToDraft={(text) => {
@@ -3985,7 +4181,14 @@ export const App: React.FC = () => {
             open={handoffState.open}
             onClose={() => setHandoffState((prev) => ({ ...prev, open: false }))}
             sessionId={handoffState.sessionId || activeSessionId!}
-            workspace={handoffState.workspace || activeWorkspace}
+            workspace={
+              (handoffState.sessionId
+                ? sessionsById.get(handoffState.sessionId)?.project
+                : undefined) ||
+              activeSummary?.project ||
+              handoffState.workspace ||
+              activeProjectWorkspace
+            }
             onLaunched={(newSid) => {
               selectSession(newSid);
               setViewMode("chat");

@@ -11,6 +11,7 @@ use tokio::{
     sync::Mutex,
 };
 
+const MEDIA_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const MEDIA_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct RawUpstream {
@@ -127,11 +128,13 @@ impl Upstream {
         for attempt in 0..2 {
             let mut guard = self.media_client.lock().await;
             if guard.is_none() {
-                let client = self
-                    .target
-                    .connect_required(true, "praxis-web-media")
-                    .await
-                    .map_err(|err| err.to_string())?;
+                let client = tokio::time::timeout(
+                    MEDIA_CONNECT_TIMEOUT,
+                    self.target.connect_required(true, "praxis-web-media"),
+                )
+                .await
+                .map_err(|_| "media RPC connect timed out".to_owned())?
+                .map_err(|err| err.to_string())?;
                 *guard = Some(client);
             }
             let client = guard.as_ref().expect("connected media client");

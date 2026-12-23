@@ -449,6 +449,29 @@ pub enum Effect {
     },
     /// `/attention`: jump to the highest-priority background tab needing input.
     Attention,
+    /// `/workspace [--git] <path>`: create or add a workspace and switch to a new tab.
+    CreateWorkspace {
+        path: String,
+        git_init: bool,
+    },
+    /// `/star [seq]` (`/fav`): favorite an assistant answer to the workspace forum post.
+    FavoriteAnswer {
+        workspace: String,
+        session_id: Option<String>,
+        seq: Option<i64>,
+        question: Option<String>,
+        answer: String,
+    },
+    /// `/search forum <query>`: search forum posts and favorites via `forum/list`.
+    SearchForum {
+        query: String,
+        offset: usize,
+    },
+    /// Open a forum post with replies in a pager via `forum/get`.
+    ReadForumPost {
+        req_id: u64,
+        post_id: String,
+    },
     Quit,
 }
 
@@ -595,6 +618,8 @@ pub struct Tab {
     pub generation: u64,
     pub unseen: Option<Unseen>,
     pub session: Option<String>,
+    /// Session workspace when it differs from the TUI launch workspace.
+    pub workspace: Option<PathBuf>,
     pub model: Option<String>,
     pub effort: Option<String>,
     /// The stored context window, once a turn ended; else the configured one.
@@ -672,6 +697,7 @@ pub struct Tab {
     /// to the user until the whole history is read.
     replay: bool,
     pub ended_turns: HashSet<String>,
+    pub accepted_turn: Option<String>,
     pub busy: bool,
     pub submitting: bool,
     pub turn_id: Option<String>,
@@ -760,6 +786,7 @@ impl Tab {
             generation: 0,
             unseen: None,
             session,
+            workspace: None,
             model,
             effort,
             context_window: None,
@@ -808,6 +835,7 @@ impl Tab {
             permissions_default: Permissions::default(),
             replay: false,
             ended_turns: HashSet::new(),
+            accepted_turn: None,
             busy: false,
             submitting: false,
             turn_id: None,
@@ -950,6 +978,7 @@ impl Tab {
         self.jobs.clear();
         self.inbox.clear();
         self.ended_turns.clear();
+        self.accepted_turn = None;
         self.plain_turns.clear();
         self.clock.clear();
         self.blocked = None;
@@ -1519,8 +1548,95 @@ impl Tab {
             None
         } else {
             parts.reverse();
-            Some(parts.join("\n"))
+            Some(parts.concat())
         }
+    }
+
+    fn assistant_block_at(&self, idx: usize) -> Option<(Option<i64>, Option<String>, String)> {
+        if !matches!(self.cells.get(idx), Some(Cell::Assistant { .. })) {
+            return None;
+        }
+        let mut start = idx;
+        while start > 0 {
+            if matches!(self.cells[start], Cell::Assistant { head: true, .. }) {
+                break;
+            }
+            if matches!(self.cells[start - 1], Cell::Assistant { .. }) {
+                start -= 1;
+            } else {
+                break;
+            }
+        }
+        let mut end = idx + 1;
+        while end < self.cells.len() {
+            if matches!(self.cells[end], Cell::Assistant { head: false, .. }) {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        let mut parts = Vec::new();
+        let mut seq = None;
+        for i in start..end {
+            if let Cell::Assistant { text, .. } = &self.cells[i]
+                && !text.trim().is_empty()
+            {
+                parts.push(text.as_str());
+            }
+            if let Some(s) = self.cell_seqs.get(i).copied().flatten() {
+                seq = Some(s);
+            }
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        let question = self.cells[..start].iter().rev().find_map(|cell| {
+            if let Cell::User { text, .. } = cell
+                && !text.trim().is_empty()
+            {
+                Some(text.clone())
+            } else {
+                None
+            }
+        });
+        Some((seq, question, parts.concat()))
+    }
+
+    fn star_target(
+        &self,
+        target_seq: Option<i64>,
+    ) -> Result<(Option<i64>, Option<String>, String), String> {
+        if let Some(target) = target_seq {
+            if let Some(idx) = self
+                .cell_seqs
+                .iter()
+                .position(|s| *s == Some(target))
+                .filter(|&i| matches!(self.cells.get(i), Some(Cell::Assistant { .. })))
+                && let Some(found) = self.assistant_block_at(idx)
+            {
+                return Ok(found);
+            }
+            if let Some(user_idx) = (0..self.cells.len()).find(|&i| {
+                matches!(self.cells.get(i), Some(Cell::User { seq: s, .. })
+                    if *s == Some(target) || self.cell_seqs.get(i).copied().flatten() == Some(target))
+            }) {
+                let end = ((user_idx + 1)..self.cells.len())
+                    .find(|&i| matches!(self.cells.get(i), Some(Cell::User { .. })))
+                    .unwrap_or(self.cells.len());
+                for i in ((user_idx + 1)..end).rev() {
+                    if let Some((seq, question, answer)) = self.assistant_block_at(i) {
+                        return Ok((seq.or(Some(target)), question, answer));
+                    }
+                }
+            }
+            return Err(format!("未找到 seq {target} 对应的助手回答"));
+        }
+        for i in (0..self.cells.len()).rev() {
+            if let Some(found) = self.assistant_block_at(i) {
+                return Ok(found);
+            }
+        }
+        Err("当前没有可收藏的助手回答".into())
     }
 
     fn format_trace(&self) -> String {
@@ -1631,6 +1747,13 @@ impl Tab {
 
     /// Apply one event of the shown session. Returns whether it was new.
     pub fn apply(&mut self, event: Event) -> bool {
+        if matches!(
+            event.kind.as_str(),
+            "turn_started" | "turn_finished" | "turn_failed" | "turn_cancelled"
+        ) && self.accepted_turn.as_deref() == Some(event.turn.as_str())
+        {
+            self.accepted_turn = None;
+        }
         if !self.replay
             && let Some(win) = self.history_window
             && win.after_truncated
@@ -2808,6 +2931,7 @@ impl Tab {
         self.running = None;
         self.busy = false;
         self.submitting = false;
+        self.accepted_turn = None;
         self.turn_id = None;
         self.turn_started = None;
         self.woke = None;
@@ -2883,6 +3007,9 @@ impl Tab {
                     && self.turn_id.as_deref().is_none_or(|cur| cur == turn_id)
                 {
                     // The session was idle: the daemon started the turn at once.
+                    if self.turn_id.is_none() {
+                        self.accepted_turn = Some(turn_id.to_owned());
+                    }
                     self.begin(Some(turn_id.to_owned()));
                     if let Some(session) = self.session.clone() {
                         return vec![Effect::Attach {
@@ -3654,7 +3781,7 @@ impl Tab {
         true
     }
 
-    fn cancel_queue_edit(&mut self) -> bool {
+    pub(super) fn cancel_queue_edit(&mut self) -> bool {
         let Some(edit) = self.queue_edit.take() else {
             return false;
         };
@@ -4438,7 +4565,8 @@ impl Tab {
             | PickerKind::Remote
             | PickerKind::Schedules
             | PickerKind::ScheduleSend
-            | PickerKind::Search(_) => Vec::new(),
+            | PickerKind::Search(_)
+            | PickerKind::ForumSearch(_) => Vec::new(),
             PickerKind::Models => vec![Effect::Control {
                 op: ControlOp::SetModel(id),
                 session: self.session.clone(),
@@ -4900,8 +5028,8 @@ impl Tab {
                 self.btw
                     .draft
                     .take()
-                    .filter(|s| !s.text.trim().is_empty())
-                    .map(|s| s.text)
+                    .map(|s| s.expanded())
+                    .filter(|text| !text.trim().is_empty())
             }
         } else {
             if let Some(Popup::Btw(view)) = self.popups.last_mut() {
@@ -5466,6 +5594,7 @@ impl Tab {
                 )
             }
             Command::Search(scope, query) => self.start_search(scope, query),
+            Command::SearchForum(query) => self.start_forum_search(query),
             Command::Rewind => {
                 self.show_picker(
                     PickerKind::Rewind,
@@ -5578,7 +5707,7 @@ impl Tab {
                 session: self.session.clone(),
             }],
             Command::Plan(Some(prompt)) => {
-                if self.busy {
+                if self.busy || self.queue_paused {
                     let mut effects = Vec::new();
                     if self.mode != Mode::Plan {
                         effects.push(Effect::Control {
@@ -5589,6 +5718,9 @@ impl Tab {
                     effects.extend(self.queue(prompt, None, self.editor.attached())?);
                     effects
                 } else {
+                    if self.model.is_none() {
+                        return self.need_login();
+                    }
                     let images = self.editor.attached();
                     let ensure_mode = (self.mode != Mode::Plan).then_some(Mode::Plan);
                     self.start_with_mode(TurnOp::Message(prompt), images, ensure_mode)
@@ -5803,6 +5935,26 @@ impl Tab {
                 Vec::new()
             }
             Command::Attention => vec![Effect::Attention],
+            Command::Workspace { path, git_init } => {
+                self.hint = Some(format!("正在准备工作区 {path}…"));
+                vec![Effect::CreateWorkspace { path, git_init }]
+            }
+            Command::Star(target_seq) => {
+                let (seq, question, answer) = self.star_target(target_seq)?;
+                let workspace = self
+                    .workspace
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.hint = Some("正在收藏回答…".into());
+                vec![Effect::FavoriteAnswer {
+                    workspace,
+                    session_id: self.session.clone(),
+                    seq,
+                    question,
+                    answer,
+                }]
+            }
             Command::Revert => {
                 let session = self.session.clone().ok_or("没有活动会话")?;
                 self.plain_result = true;

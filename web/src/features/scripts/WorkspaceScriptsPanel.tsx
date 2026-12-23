@@ -106,6 +106,13 @@ function encodeUtf8Base64(text: string): string {
   return btoa(bin);
 }
 
+function quoteShellArg(arg: string): string {
+  if (/^[a-zA-Z0-9_./:@%+=,-]+$/.test(arg)) {
+    return arg;
+  }
+  return `'${arg.replace(/'/g, "'\\''")}'`;
+}
+
 function parseMakefileTargets(raw: string): WorkspaceScriptItem[] {
   const out: WorkspaceScriptItem[] = [];
   const seen = new Set<string>();
@@ -332,7 +339,7 @@ export const WorkspaceScriptsPanel: React.FC<WorkspaceScriptsPanelProps> = ({
               next.push({
                 id: `pkg:${name}`,
                 name,
-                command: `${runner} ${name}`,
+                command: `${runner} ${quoteShellArg(name)}`,
                 source: "package.json",
                 description: rawCmd,
               });
@@ -573,7 +580,9 @@ export const WorkspaceScriptsPanel: React.FC<WorkspaceScriptsPanelProps> = ({
               effort: profile.effort,
             },
       );
-      selectSession(created.session_id);
+      selectSession(created.session_id, {
+        workspace: created.workspace || workspace,
+      });
       void queryClient.invalidateQueries({ queryKey: ["sessions"] });
       pushToast("ok", `已按角色「${profile.name}」创建新会话`);
     } catch (err) {

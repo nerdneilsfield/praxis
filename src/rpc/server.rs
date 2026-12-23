@@ -223,6 +223,7 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
     register_blocking_default(&mut module, "models/list", handlers::models_list);
     register_blocking_default(&mut module, "workspace/list", handlers::workspace_list);
     register_blocking(&mut module, "workspace/trust", handlers::workspace_trust);
+    register_blocking(&mut module, "workspace/create", handlers::workspace_create);
     register_blocking(&mut module, "workspace/git", handlers::workspace_git);
     register_blocking(
         &mut module,
@@ -392,6 +393,7 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
     register_blocking(&mut module, "forum/reply", handlers::forum_reply);
     register_blocking(&mut module, "forum/update", handlers::forum_update);
     register_blocking(&mut module, "forum/delete", handlers::forum_delete);
+    register_blocking(&mut module, "forum/favorite", handlers::forum_favorite);
     register_blocking(&mut module, "ports/forward", handlers::ports_forward);
     register_blocking_default(&mut module, "ports/list", handlers::ports_list);
     register_blocking(&mut module, "ports/get", handlers::ports_get);
@@ -1658,6 +1660,8 @@ type SubscribeSetup = (
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<usize>,
+    Option<usize>,
 );
 
 async fn accept_session_subscription(
@@ -1670,7 +1674,18 @@ async fn accept_session_subscription(
     >,
     conn: Option<Arc<ConnectionState>>,
 ) {
-    let (subscription, mut rx, events, progress, busy, turn_id, model, effort) = match setup {
+    let (
+        subscription,
+        mut rx,
+        events,
+        progress,
+        busy,
+        turn_id,
+        model,
+        effort,
+        committed_text,
+        committed_reasoning,
+    ) = match setup {
         Ok(Ok(data)) => data,
         Ok(Err(err)) => {
             log_rpc_error(method, origin_kind, &err);
@@ -1709,6 +1724,8 @@ async fn accept_session_subscription(
             turn_id,
             model,
             effort,
+            committed_text,
+            committed_reasoning,
         },
     )
     .await
@@ -1882,7 +1899,7 @@ fn prepare_subscribe(
     };
     let tail_after = events.last().map_or(after, |event| event.seq);
     let (tx, rx) = mpsc::channel::<daemon::Frame>(daemon::SUBSCRIBER_CHANNEL_CAP);
-    let (subscription, tail, busy, turn_id, progress) = {
+    let (subscription, tail, busy, turn_id, progress, committed_text, committed_reasoning) = {
         let _event_guard = slot.event_lock.lock().unwrap();
         let mut guard = slot.entry.lock().unwrap();
         let tail = if snapshot_only {
@@ -1895,9 +1912,18 @@ fn prepare_subscribe(
         let turn_id = guard.active.as_ref().map(|t| t.id.clone());
         // Both live deltas and committed events acquire entry before sending.
         // Register while the snapshot is still protected by the same lock.
-        let progress = guard.progress().map(Box::new);
+        let (progress, committed_text, committed_reasoning) = guard.snapshot();
+        let progress = progress.map(Box::new);
         let subscription = daemon::Subscription::push(&slot.entry, &mut guard, session_id, tx);
-        (subscription, tail, busy, turn_id, progress)
+        (
+            subscription,
+            tail,
+            busy,
+            turn_id,
+            progress,
+            committed_text,
+            committed_reasoning,
+        )
     };
     events.extend(tail);
 
@@ -1910,6 +1936,8 @@ fn prepare_subscribe(
         turn_id,
         config.model.name,
         config.model.effort,
+        committed_text,
+        committed_reasoning,
     ))
 }
 
