@@ -140,7 +140,11 @@ insta = "1"
 name = "session_resume"
 harness = false
 
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.release]
 lto = "thin"
-codegen-units = 1
+# Match the parallel code generation used for published binaries.
+codegen-units = 16
 strip = "symbols"

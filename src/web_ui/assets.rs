@@ -202,6 +202,10 @@ fn compress_gzip(data: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn cached_gzip(path: &str, data: &[u8]) -> Option<Vec<u8>> {
+    // A running debug gateway reads a new index after each Vite build.
+    if cfg!(debug_assertions) && !path.starts_with("assets/") {
+        return compress_gzip(data);
+    }
     if let Some(cached) = GZIP_CACHE.lock().unwrap().get(path).cloned() {
         return Some(cached);
     }

@@ -7,6 +7,10 @@ on:
       - "**"
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -14,8 +18,38 @@ env:
   # No debug info in test builds: faster linking and a smaller cache.
   CARGO_PROFILE_DEV_DEBUG: "0"
 
+  # CI checks optimized packaging. Tagged releases retain thin LTO.
+  CARGO_PROFILE_RELEASE_LTO: "off"
+
 jobs:
-  ubuntu:
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/cache@v5
+        with:
+          path: ~/.bun/install/cache
+          key: bun-web-${{ runner.os }}-${{ hashFiles('web/bun.lock') }}
+          restore-keys: |
+            bun-web-${{ runner.os }}-
+      - name: Build Web UI
+        run: bun install --frozen-lockfile && bun run build
+      - name: Web UI tests
+        run: bun test
+      - uses: actions/upload-artifact@v7
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -27,32 +61,38 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
-      - uses: oven-sh/setup-bun@v2
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Python SDK tests
+        run: python3 -m unittest discover -s tests/python
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
 
+  ubuntu:
+    needs: web
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - uses: oven-sh/setup-bun@v2
       - name: Install Linux dependencies
         run: sudo apt-get update && sudo apt-get install -y git pkg-config ripgrep sqlite3
 
-      - name: Build Web UI
-        working-directory: web
-        run: bun install --frozen-lockfile && bun run build
-
-      - name: Web UI tests
-        working-directory: web
-        run: bun test
-
-      - name: Python SDK tests
-        run: python3 -m unittest discover -s tests/python
-
-      - name: Format
-        run: cargo fmt --all -- --check
+      - uses: actions/download-artifact@v8
+        with:
+          name: web-dist
+          path: web/dist
 
       - name: Test
         run: cargo test --locked
 
-      - name: Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
-
   release-build:
+    needs: web
     strategy:
       matrix:
         variant: [full, remote]
@@ -66,11 +106,10 @@ jobs:
         with:
           key: ${{ matrix.variant }}
           save-if: ${{ github.ref == 'refs/heads/master' }}
-      - uses: oven-sh/setup-bun@v2
-
-      - name: Build Web UI
-        working-directory: web
-        run: bun install --frozen-lockfile && bun run build
+      - uses: actions/download-artifact@v8
+        with:
+          name: web-dist
+          path: web/dist
 
       - name: Build and package
         run: |
@@ -84,11 +123,13 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
+          compression-level: 0
           name: praxis-release-${{ matrix.variant }}
           path: praxis-*.tar.gz
           if-no-files-found: error
 
   remote-windows:
+    needs: web
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -100,12 +141,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
-      - uses: oven-sh/setup-bun@v2
-
-      - name: Build Web UI
-        shell: bash
-        working-directory: web
-        run: bun install --frozen-lockfile && bun run build
+      - uses: actions/download-artifact@v8
+        with:
+          name: web-dist
+          path: web/dist
 
       - name: Clippy thin remote client
         run: cargo clippy --locked --no-default-features --features web -- -D warnings

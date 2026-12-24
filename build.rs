@@ -5,8 +5,13 @@ fn main() {
     println!("cargo:rerun-if-changed=migrations");
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=Cargo.lock");
-    let _ = fs::create_dir_all("web/dist");
-    println!("cargo:rerun-if-changed=web/dist");
+    if std::env::var_os("CARGO_FEATURE_WEB").is_some() {
+        fs::create_dir_all("web/dist").expect("create web/dist for rust-embed");
+        // rust-embed reads from disk with debug assertions enabled.
+        if std::env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_none() {
+            println!("cargo:rerun-if-changed=web/dist");
+        }
+    }
     watch_git_path("HEAD");
     if let Some(branch_ref) = git(&["symbolic-ref", "-q", "HEAD"]) {
         watch_git_path(&branch_ref);

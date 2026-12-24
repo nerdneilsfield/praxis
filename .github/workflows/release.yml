@@ -10,6 +10,11 @@ on:
       - "v*"
   workflow_dispatch:
 
+# Superseded cache warmups can stop. Never cancel an in-flight publication.
+concurrency:
+  group: release-${{ github.ref_type == 'tag' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
 permissions:
   contents: read
 
@@ -75,7 +80,6 @@ jobs:
               ~/.bun/install/cache
     runs-on: ${{ matrix.os }}
     env:
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@v7
@@ -136,6 +140,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: github.ref_type == 'tag'
         with:
+          compression-level: 0
           name: praxis-${{ matrix.target }}
           path: praxis-*${{ env.VERSION }}-*.tar.gz
           if-no-files-found: error
@@ -163,6 +168,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: github.ref_type == 'tag' && matrix.desktop_target != ''
         with:
+          compression-level: 0
           name: praxis-desktop-${{ matrix.desktop_target }}
           path: |
             desktop/release/*.dmg
@@ -174,8 +180,6 @@ jobs:
     if: github.ref_type == 'tag' || github.ref == 'refs/heads/master'
     needs: web-dist
     runs-on: windows-latest
-    env:
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -212,6 +216,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: github.ref_type == 'tag'
         with:
+          compression-level: 0
           name: praxis-remote-x86_64-pc-windows-msvc
           path: praxis-remote-${{ env.VERSION }}-windows-x86_64.zip
           if-no-files-found: error
@@ -243,6 +248,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: github.ref_type == 'tag'
         with:
+          compression-level: 0
           name: praxis-desktop-win32-x64
           path: desktop/release/*.exe
           if-no-files-found: error
