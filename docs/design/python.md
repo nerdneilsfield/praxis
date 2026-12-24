@@ -54,6 +54,8 @@ async def delegate(prompt: str, *, model: str | None = None, effort: str | None 
 async def wait(agents: list[Agent], *, any: bool = False, timeout: float | None = None) -> list[Agent]
 async def agents() -> list[Agent]
 async def sessions() -> list[Session]
+async def workspaces() -> list[str]  # 仅 Daemon 中的 Bot
+async def create_chat(workspace: str) -> Session  # 同上
 async def watches() -> list[dict[str, Any]]
 def session(ref: str) -> Session
 async def group(name: str) -> Group
@@ -74,6 +76,11 @@ async def name(text: str) -> str
 async def reload() -> str
 
 class Session:
+    workspace: str | None
+    project: str | None
+    state: str | None
+    is_bot: bool
+    archived: bool
     id: str
     name: str | None
     inbox: _Inbox  # list() / edit(seq, text) / move(seq, before=None) / remove(seq)
@@ -320,6 +327,27 @@ sleep(seconds: float) -> {"elapsed": float, "woken": bool}
 `praxis.name(text)` 调用与 `session/name` 相同的 `history::rename_session` 将当前会话重命名（空名或重名返回 `invalid`），返回名字。`praxis.reload()` 走与 `/reload` 相同路径，重新读取配置、项目信任、入口指令与记忆快照、技能，写入新的 `context` 快照并更新会话保存的 sandbox；当前回合不会加载新的项目 `mcp.json` 与钩子，它们在下一个回合开始时按项目配置重新加载；同一执行里后续 `skills.*` 已看到新目录，下一次模型请求与下一次执行使用新快照和新 sandbox（解释器随之重建）。两个接口在直接运行与 Daemon 下都可用。
 
 `fork`、`auto.start`、`refine`、`distill` 与 `revert` 需要 Daemon；在 `exec --foreground` 下调用返回 `denied`，消息说明需要 Daemon。
+
+## Bot 跨项目派活
+
+在 Bot 的 Python 解释器中，先查询目录，核对工作区和目标 ID。`sessions()` 返回查询时的状态，包含已归档会话。需要最新状态时调用 `await peer.status()`。
+
+```python
+chats = [s for s in await praxis.sessions() if not s.is_bot and not s.archived]
+for s in chats:
+    print(s.id, s.name, s.project, s.workspace, s.state)
+```
+
+将下例中的占位符换成上一步选定的 ID。`notify=True` 请求完成通知，`send_message` 返回投递结果。
+
+```python
+peer = praxis.session("<session_id>")
+print(await peer.recap())
+receipt = await peer.send_message("运行现有测试，回报失败用例和日志位置。", how="queue", notify=True)
+print(receipt)
+```
+
+若目标项目没有合适的 Chat，先运行 `print(await praxis.workspaces())`。将列表中选定的完整路径传给 `peer = await praxis.create_chat(workspace)`，再用同一个发送接口派活。只有 Daemon 托管的 Bot 能调用这两个方法。普通 Chat 调用或传入未登记路径会收到 `denied`。
 
 ## 钩子
 

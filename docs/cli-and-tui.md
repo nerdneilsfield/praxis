@@ -20,6 +20,10 @@
 - 远端模式下，`daemon` 仅允许 `status` 与 `stop`；`auth login`、`auth use`、`auth logout` 与 `exec --foreground` 不可在远端模式下执行。
 - 单独发行的瘦客户端 `praxis-remote`（支持 Windows、macOS 与 Linux，关闭 `local` feature、启用 `web` feature 构建）包含 TUI（含 `--list-sessions`、`--list-workspaces`）、嵌入式 `web` 工作台、`acp`、`exec`、`sessions`、`daemon status|stop` 与 `search`、`history`、`handoff`、`agent`、`artifacts`、`skill`、`open`、`logs` 等远端可用的 CLI 命令，不包含本机 Daemon 与执行核心，必须传入 `--remote <HOST>` 或设置 `PRAXIS_REMOTE`。
 
+## Bots
+
+从任意目录运行 `praxis bots`，输入 `n` 创建 Bot，输入编号继续对话，或输入 `q` 退出。创建时输入单行名称，长期职责可写多行，在单独一行输入 `.` 结束。已有 TUI 中用 `/bots` 切换到 Bot 的主会话。详见 [Bots 使用指南](bots.md)。
+
 ## 命令行选项
 
 全局选项适用于根命令及所有子命令；会话启动选项适用于根命令 `praxis`、`praxis chat`、`praxis grill` 与 `praxis exec`：

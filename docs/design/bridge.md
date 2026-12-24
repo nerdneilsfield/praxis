@@ -53,6 +53,12 @@ allow = ["read", "message", "decide"]
 
 下列操作对远程 `origin` 一律拒绝返回 `denied`：`daemon/stop`、`daemon/logs`、`workspace/trust`（带 `set` 变更信任状态时）、`workspace/fileWrite`、`workspace/gitAction`、`session/markRead`、`session/askUser`、`schedule/runs`、`session/export`、`session/importPreview`、`session/import`、`jobs/start`、`terminal/*`（`create`、`list`、`write`、`resize`、`close`、`subscribe`），以及 `workspace/complete` 中传入绝对路径。`schedule/{add,list,remove}`、`jobs/{list,get,read,stop}`、`artifacts/{list,get,read}`、`session/webSearches` 与 `ui/panels` 同时拒绝远程 `origin` 传入 `caller`。`daemon/status` 带 `origin` 时返回的会话、计数与用量只覆盖该来源已放行的项目。所有携带 `origin` 的写操作均会在产生的历史事件（`turn_started`、收件箱事件（含 `group/send` 投递）、`user_message`、`decision_resolved`）中持久化 `origin` 字段，确保在任意终端回看都能追溯某句输入或某次审批究竟来自何处。
 
+## 从渠道选择 Bot
+
+`praxis-feishu` 和 `praxis-telegram` 通过带 `origin` 的 `sessions/list` 读取可见会话。`/bots` 选取 `bot_instructions` 非空值的行（包括空字符串），`/sessions` 只列普通 Chat。`/bots archived` 同时列出归档条目。选择后沿用该 Bot 的会话 ID 和工作目录，普通消息走现有的 `turn/start` 或 `inbox/queue`。
+
+主机用户先[单独信任 Bot 目录](../bots.md)。`workspace/list` 会隐藏这些目录，避免自动绑定或新建项目 Chat 时误选。选择 Bot 后，先用 `/workspace` 回到项目再执行 `/new`。`bot/create` 与 `bot/update` 均不接受 `origin`，Bridge 不代用户创建 Bot 或配置长期职责。
+
 ## Daemon 侧支撑能力
 
 Daemon 为跨终端及远程 bridge 提供四项基础设施，TUI 与其他长连接客户端同样使用它们。

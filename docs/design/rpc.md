@@ -28,7 +28,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 
 ## 方法
 
-当前 `src/rpc/server.rs` 注册 122 个方法和 9 个订阅（`src/rpc/schema.rs` 导出其中 112 个方法的 Schema 及全部 9 个订阅）。方法名按领域分组，参数与结果沿用 [Daemon](daemon.md)、[Bridge](bridge.md)、[Agents](agents.md) 和 [Orchestration](orchestration.md) 中的命名。
+方法和订阅在 `src/rpc/server.rs` 注册。运行 `praxis daemon schema` 查看当前构建导出的接口。方法名按领域分组，参数与结果沿用 [Daemon](daemon.md)、[Bridge](bridge.md)、[Agents](agents.md) 和 [Orchestration](orchestration.md) 中的命名。
 
 对话、工作区、配置、事件查询与会话管理方法接受可选的 `origin` 并按 [Bridge 信任模型](bridge.md#信任模型) 校验（`check_origin` / `authorize_session`）：
 
@@ -59,6 +59,8 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `session/cancelDelivery` | `session_id`、`target`、`seq` | `AgentSendResult`，仅原发送方（`from == session_id`）可撤回；`deny_unknown_fields`，无 `origin` |
 | `control/apply` | `session_id`、`control`（`ControlOp`，含模型/强度、目标、自主模式、上下文控制、`reload`、`set_todo`、`set_mode`、`set_acp_config`）、`workspace?`、`base_url?`、`config?`、`origin?` | `{report}`，需 `control` |
 | `decision/answer` | `session_id`、`decision_id`、`accepted`、`answers?`（每题 `{choices: [string], text?: string, values?: object}`）、`origin?` | `{resolved}`，需 `decide`。先检查 `is_pending`，非待决直接返回 `already_resolved`；对 `accepted=true` 且含 `type:"form"` 的提问在消费待决项前预校验 `answers`（长度、必填、`text`/`number`/`select` 类型与合法选项），不合法返回 `invalid` 且保持待决状态 |
+| `bot/create` | `name`、`instructions?` | 返回 `SessionCreateResult`，含 `session_id` 和 Daemon 分配的 `workspace`。名称须唯一、非空且为单行。省略职责时默认为空字符串。此方法不接受 `origin` |
+| `bot/update` | `session_id`、`name`、`instructions` | 返回 `{}`。同时替换名称与职责。目标不存在或为普通 Chat 时返回 `not_found`。此方法不接受 `origin` |
 | `session/create` | `workspace`、`model?`、`effort?`、`base_url?`、`config?`、`backend?`、`profile?`、`worktree?`、`branch?`、`origin?` | `{session_id, model, effort, name, backend?, backend_profile?, workspace?, branch?}`，原生会话需 `message`，请求 `backend="acp"` 或 `profile` 需 `control`。`name` 是创建时分配的绰号，没有则为 null |
 | `session/revert` | `session_id`、`workspace?`、`config?`、`origin?` | 写入 `decision_opened` 后挂起等待回答或超时，完成后返回 `{text}`，需 `control` |
 | `session/fork` | `session_id`、`turn_id?`、`boundary?`（`before` \| `after`）、`prompt?`、`name?`、`by_model?`、`btw_turns?`（`[{question, answer}]`）、`workspace?`、`config?`、`origin?` | `{turn_id, boundary, through_seq, draft, session_id}`，需 `message`（传 `turn_id` 时还需 `read`）。`boundary` 须配 `turn_id`、`turn_id` 与 `btw_turns` 互斥、`boundary="before"` 与 `prompt` 互斥；`draft`（`{content, images}`）仅在 `boundary="before"` 时返回 |
@@ -68,7 +70,7 @@ Daemon 通过 `jsonrpsee` 的 `RpcModule` 注册方法与订阅，在 Tokio 上�
 | `session/arm_auto` | `session_id`、`workspace?`、`config?`、`origin?` | `{}`。启用自动回合截止时间（处理器未校验 `origin`） |
 | `session/btw` | `session_id`、`question`、`history?`（`[{question, answer}]`）、`request_id?`、`workspace?`、`config?`、`origin?` | `{text}`。一次性旁路多轮对话：只读打开会话不占写锁，不写入历史，只写一条 `purpose` 为 `btw` 的 `model_usage`；按 `(session_id, request_id)` 隔离取消（同键重发会取消旧请求）；需要 `read` 与 `message` 权限 |
 | `session/btwCancel` | `session_id`、`request_id?`、`workspace?`、`config?`、`origin?` | `{}`，按 `(session_id, request_id)`（省略 `request_id` 时取消该会话全部）取消进行中的 `session/btw` 或 `session/btwSubscribe`，需 `read` 与 `message` |
-| `sessions/list` | `workspace?`、`all?`、`include_archived?`、`config?`、`origin?` | `{sessions: [...]}`，含 `own_cost_usd`、`first_unread_seq`、`unread_count`、`session_id`、`workspace`、`project`、`last_seq`、`state`、`turn_id`、`pending`、`parent`、`name`、`group`、`title`、`failed`、`children`、`waiting`、`depth`、`unattended`、`limited`、`blocked?: {reason, category?}`、`backend?`、`backend_profile?`、`archived_at?`。`include_archived` 默认为 `false`（隐藏已归档会话）；`all` 不为真且无 `origin` 时 `workspace` 必填；传入的 `workspace` 先解析成 `project` 再过滤，远程无 `workspace` 时按已放行项目过滤，且远程请求的 `first_unread_seq` 固定为 `null`、`unread_count` 固定为 `0` |
+| `sessions/list` | `workspace?`、`all?`、`include_archived?`、`config?`、`origin?` | `{sessions: [...]}`，含 `own_cost_usd`、`first_unread_seq`、`unread_count`、`session_id`、`workspace`、`project`、`last_seq`、`state`、`turn_id`、`pending`、`parent`、`name`、`group`、`title`、`failed`、`children`、`waiting`、`depth`、`unattended`、`limited`、`blocked?: {reason, category?}`、`backend?`、`backend_profile?`、`archived_at?`、`bot_instructions?`。后者存在且非 `null` 时属于 Bot，空字符串也算。`include_archived` 默认为 `false`（隐藏已归档会话）；`all` 不为真且无 `origin` 时 `workspace` 必填；传入的 `workspace` 先解析成 `project` 再过滤，远程无 `workspace` 时按已放行项目过滤，且远程请求的 `first_unread_seq` 固定为 `null`、`unread_count` 固定为 `0` |
 | `session/markRead` | `session_id`、`through_seq`、`origin?` | `{first_unread_seq, unread_count}`；`reject_remote`。单调推进 `sessions.read_through`（钳制在 `MAX(seq)` 内），统计未读非压缩终态回合 |
 | `session/show`、`session/usage`、`session/context`、`session/reply`、`session/pending` | `session_id`、`workspace?`、`config?`、`origin?` | 需 `read`；`session/show` 带 `origin` 时按是否具备 `control` 区分视图，并含 `context_window`；`session/pending` 返回 `{session_id, paused, pending}`，待交付项含 `order_seq`、`sender_managed`、`from?` 及可选 `images` 引用 |
 | `session/diff` | `session_id`、`from_turn`、`to_turn?`、`path?`、`workspace?`、`config?`、`origin?` | 回合区间 diff 对象，需 `read` |
