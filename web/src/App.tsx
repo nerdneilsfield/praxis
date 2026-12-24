@@ -1557,14 +1557,12 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (!desktopBridge) return;
-    desktopBridge.setBadgeCount(desktopBusyState.decisionCount);
     desktopBridge.setBusyState(desktopBusyState);
   }, [desktopBridge, desktopBusyState]);
 
   useEffect(() => {
     if (!desktopBridge) return;
     return () => {
-      desktopBridge.setBadgeCount(0);
       const clearedState: DesktopBusyState & { hasUnsavedEdits?: boolean } = {
         busyCount: 0,
         decisionCount: 0,
