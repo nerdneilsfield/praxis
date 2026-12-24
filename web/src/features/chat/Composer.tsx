@@ -31,7 +31,7 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { rpc, newClientMsgId } from "../../rpc/client";
+import { rpc, newClientMsgId, RpcError } from "../../rpc/client";
 import {
   abortUploadController,
   clearUploadController,
@@ -42,7 +42,7 @@ import {
   registerUploadController,
   uploadSessionFileResumable,
 } from "../../rpc/auth";
-import type { InboxEntry } from "../../rpc/types.generated";
+import type { InboxEntry, RpcMethodMap } from "../../rpc/types.generated";
 import type { DraftFile, LiveSessionState, SessionDraft } from "../../stores/app";
 import { useAppStore, useSuspendNativeBrowser } from "../../stores/app";
 import { formatDraftComments, type DraftComment } from "../../components/SelectionCommentBar";
@@ -65,6 +65,39 @@ interface CatalogModel {
   provider?: string;
   context_window?: number;
   usable?: boolean;
+}
+
+type SendMode = "auto" | "queue" | "steer" | "redirect";
+
+export function resolveSendMode(mode: SendMode, live: { busy: boolean; paused: boolean }) {
+  if (mode !== "auto") return mode;
+  return live.busy || live.paused ? "queue" : "start";
+}
+
+type ComposerMethod = "turn/start" | "inbox/queue" | "inbox/steer" | "inbox/redirect";
+
+// Keep uncertain sends across reconnects and Composer remounts.
+const pendingSends = new Map<string, { payload: string; id: string }>();
+
+export async function sendComposerMessage<M extends ComposerMethod>(
+  method: M,
+  params: RpcMethodMap[M]["params"] & { session_id: string },
+) {
+  const key = JSON.stringify([params.session_id, method, "replaces" in params && params.replaces]);
+  const payload = JSON.stringify(params);
+  const previous = pendingSends.get(key);
+  const send = previous?.payload === payload ? previous : { payload, id: newClientMsgId() };
+  pendingSends.set(key, send);
+  try {
+    await rpc.call(method, { ...params, client_msg_id: send.id });
+  } catch (err) {
+    // A retry can reach the daemon while the first request is still running.
+    if (err instanceof RpcError && err.dataCode !== "busy" && pendingSends.get(key) === send) {
+      pendingSends.delete(key);
+    }
+    throw err;
+  }
+  if (pendingSends.get(key) === send) pendingSends.delete(key);
 }
 
 const EMPTY_FILES: DraftFile[] = [];
@@ -1053,7 +1086,7 @@ export const Composer: React.FC<ComposerProps> = ({
     }
   };
 
-  const sendAction = async (mode: "auto" | "queue" | "steer" | "redirect") => {
+  const sendAction = async (mode: SendMode) => {
     if (useAppStore.getState().submittingSessions.has(sessionId)) return;
 
     // Editing an existing queued item in place (isolated from draft text/files/images/comments)
@@ -1062,12 +1095,12 @@ export const Composer: React.FC<ComposerProps> = ({
       if (!editedText) return;
       setComposerSubmitting(sessionId, true);
       try {
-        await rpc.call("inbox/queue", {
+        await sendComposerMessage("inbox/queue", {
           session_id: sessionId,
           workspace,
           text: editedText,
           replaces: editingQueueSeq,
-          client_msg_id: newClientMsgId(),
+          preserve_paused: true,
         });
         setEditingQueueSeq(null);
         setEditingQueueText("");
@@ -1175,40 +1208,17 @@ export const Composer: React.FC<ComposerProps> = ({
         }
       }
 
-      const effectiveMode = mode === "auto" ? (live.busy ? "queue" : "start") : mode;
-      const client_msg_id = newClientMsgId();
-
+      const effectiveMode = resolveSendMode(mode, live);
+      const common = { session_id: sessionId, images: images.length > 0 ? images : undefined };
       if (effectiveMode === "start") {
-        await rpc.call("turn/start", {
-          workspace,
-          session_id: sessionId,
-          turn: { message: text },
-          images: images.length > 0 ? images : undefined,
-          client_msg_id,
-        });
+        await sendComposerMessage("turn/start", { ...common, workspace, turn: { message: text } });
       } else if (effectiveMode === "queue") {
-        await rpc.call("inbox/queue", {
-          session_id: sessionId,
-          workspace,
-          text,
-          images: images.length > 0 ? images : undefined,
-          client_msg_id,
-        });
-      } else if (effectiveMode === "steer") {
-        await rpc.call("inbox/steer", {
-          session_id: sessionId,
+        await sendComposerMessage("inbox/queue", { ...common, workspace, text });
+      } else {
+        await sendComposerMessage(effectiveMode === "steer" ? "inbox/steer" : "inbox/redirect", {
+          ...common,
           text,
           turn_id: live.turnId,
-          images: images.length > 0 ? images : undefined,
-          client_msg_id,
-        });
-      } else if (effectiveMode === "redirect") {
-        await rpc.call("inbox/redirect", {
-          session_id: sessionId,
-          text,
-          turn_id: live.turnId,
-          images: images.length > 0 ? images : undefined,
-          client_msg_id,
         });
       }
       if (rawText) pushComposerHistory(rawText);
@@ -1490,12 +1500,11 @@ export const Composer: React.FC<ComposerProps> = ({
 
   const promoteQueueItem = async (item: InboxEntry, mode: "steer" | "redirect") => {
     try {
-      await rpc.call(mode === "steer" ? "inbox/steer" : "inbox/redirect", {
+      await sendComposerMessage(mode === "steer" ? "inbox/steer" : "inbox/redirect", {
         session_id: sessionId,
         text: item.text,
         turn_id: live.turnId,
         replaces: item.seq,
-        client_msg_id: newClientMsgId(),
       });
       const res = await rpc.call("session/pending", { session_id: sessionId });
       setPendingQueue(sessionId, res.pending, res.paused);

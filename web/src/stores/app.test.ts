@@ -19,6 +19,8 @@ describe("app store session synchronization invariants", () => {
     store.ensureSession(sid);
     store.appendStreamDelta(sid, "你好世界abc", "思考一二");
 
+    store.markToolCallStarted(sid);
+
     // "你好" = 6 UTF-8 bytes; requesting 7 bytes must safely round down to 6 ("你好").
     store.applySessionEvent(sid, {
       seq: 1,
@@ -30,6 +32,7 @@ describe("app store session synchronization invariants", () => {
     });
 
     const cur = useAppStore.getState().sessions[sid];
+    expect(cur.streamToolStarted).toBe(false);
     expect(cur.streamText).toBe("你好");
     expect(cur.streamReasoning).toBe("思");
   });

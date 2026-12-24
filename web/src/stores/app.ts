@@ -2289,6 +2289,7 @@ export const useAppStore = create<AppStore>((set, get) => {
         streamToolStarted = false;
       } else if (event.kind === "model_retry") {
         if (payload.rollback === true) {
+          streamToolStarted = false;
           const tb = typeof payload.text_bytes === "number" ? payload.text_bytes : 0;
           const rb = typeof payload.reasoning_bytes === "number" ? payload.reasoning_bytes : 0;
           turnText = truncateUtf8Bytes(turnText, tb);
