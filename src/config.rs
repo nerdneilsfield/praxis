@@ -666,7 +666,7 @@ fn detect_installed_acp_profiles() -> Vec<DetectedAcpProfile> {
             id: "opencode",
             name: "OpenCode",
             bin: "opencode",
-            extras: &[".opencode/bin/opencode"],
+            extras: &[".opencode/bin/opencode", ".local/bin/opencode"],
             args: &["acp"],
             env: &[],
             inject_mcp: None,
@@ -777,7 +777,7 @@ fn detect_installed_acp_profiles() -> Vec<DetectedAcpProfile> {
             id: "minimax-code",
             name: "MiniMax Code",
             bin: "mcode",
-            extras: &[],
+            extras: &[".minimax-code/bin/mcode"],
             args: &["acp"],
             env: &[],
             inject_mcp: None,
@@ -881,6 +881,33 @@ fn detect_installed_acp_profiles() -> Vec<DetectedAcpProfile> {
             env: &[],
             inject_mcp: None,
         },
+        DirectCandidate {
+            id: "mistral-vibe",
+            name: "Mistral Vibe",
+            bin: "vibe-acp",
+            extras: &[],
+            args: &[],
+            env: &[],
+            inject_mcp: None,
+        },
+        DirectCandidate {
+            id: "dsh",
+            name: "DeepSeek Harness",
+            bin: "dsh",
+            extras: &[],
+            args: &["--profile", "acp"],
+            env: &[],
+            inject_mcp: None,
+        },
+        DirectCandidate {
+            id: "glm-acp-agent",
+            name: "GLM Agent",
+            bin: "glm-acp-agent",
+            extras: &[],
+            args: &[],
+            env: &[],
+            inject_mcp: None,
+        },
     ];
     for c in direct {
         if let Some(path) = find_executable(c.bin, c.extras) {
@@ -914,7 +941,17 @@ fn detect_installed_acp_profiles() -> Vec<DetectedAcpProfile> {
         });
     }
     let npx = find_in_path("npx");
-    if let (Some(codex_path), Some(npx_path)) = (find_executable("codex", &[]), npx.as_ref()) {
+    if let Some(adapter) = find_executable("codex-acp", &[".local/bin/codex-acp"]) {
+        found.push(DetectedAcpProfile {
+            id: "codex",
+            name: "Codex",
+            command: adapter.display().to_string(),
+            args: vec![],
+            env: vec![],
+            inject_mcp: None,
+        });
+    } else if let (Some(codex_path), Some(npx_path)) = (find_executable("codex", &[]), npx.as_ref())
+    {
         found.push(DetectedAcpProfile {
             id: "codex",
             name: "Codex",
@@ -924,7 +961,16 @@ fn detect_installed_acp_profiles() -> Vec<DetectedAcpProfile> {
             inject_mcp: None,
         });
     }
-    if let (Some(_claude_path), Some(npx_path)) = (
+    if let Some(adapter) = find_executable("claude-agent-acp", &[".local/bin/claude-agent-acp"]) {
+        found.push(DetectedAcpProfile {
+            id: "claude",
+            name: "Claude Code",
+            command: adapter.display().to_string(),
+            args: vec![],
+            env: vec![],
+            inject_mcp: None,
+        });
+    } else if let (Some(claude_path), Some(npx_path)) = (
         find_executable("claude", &[".local/bin/claude"]),
         npx.as_ref(),
     ) {
@@ -933,11 +979,11 @@ fn detect_installed_acp_profiles() -> Vec<DetectedAcpProfile> {
             name: "Claude Code",
             command: npx_path.display().to_string(),
             args: vec!["-y", "@agentclientprotocol/claude-agent-acp"],
-            env: Vec::new(),
+            env: vec![("CLAUDE_CODE_EXECUTABLE", claude_path.display().to_string())],
             inject_mcp: None,
         });
     }
-    if let Some(pi_acp) = find_executable("pi-acp", &[]) {
+    if let Some(pi_acp) = find_executable("pi-acp", &[".local/bin/pi-acp"]) {
         found.push(DetectedAcpProfile {
             id: "pi",
             name: "Pi",
@@ -946,7 +992,10 @@ fn detect_installed_acp_profiles() -> Vec<DetectedAcpProfile> {
             env: Vec::new(),
             inject_mcp: None,
         });
-    } else if let (Some(_pi), Some(npx_path)) = (find_executable("pi", &[]), npx.as_ref()) {
+    } else if let (Some(_pi), Some(npx_path)) = (
+        find_executable("pi", &[".local/bin/pi", ".pi/agent/bin/pi"]),
+        npx.as_ref(),
+    ) {
         found.push(DetectedAcpProfile {
             id: "pi",
             name: "Pi",
@@ -954,6 +1003,30 @@ fn detect_installed_acp_profiles() -> Vec<DetectedAcpProfile> {
             args: vec!["-y", "pi-acp"],
             env: Vec::new(),
             inject_mcp: None,
+        });
+    }
+    let zcode = find_executable("zcode-acp", &[".local/bin/zcode-acp"])
+        .map(|path| (path, vec![]))
+        .or_else(|| {
+            let engine = env::var_os("ZCODE_CJS")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    PathBuf::from("/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs")
+                });
+            if !engine.is_file() {
+                return None;
+            }
+            find_executable("uvx", &[".local/bin/uvx"])
+                .map(|path| (path, vec!["--from", "zcode-acp==0.9.1", "zcode-acp"]))
+        });
+    if let Some((path, args)) = zcode {
+        found.push(DetectedAcpProfile {
+            id: "zcode",
+            name: "ZCode",
+            command: path.display().to_string(),
+            args,
+            env: vec![("ZCODE_ACP_TRACE", "0".into())],
+            inject_mcp: Some(false),
         });
     }
     found
@@ -999,6 +1072,14 @@ fn append_missing_acp_profiles(
     }
     let user_table: toml::Table = toml::from_str(existing)
         .map_err(|error| format!("existing config is not valid TOML: {error}"))?;
+    if user_table
+        .get("agents")
+        .and_then(|a| a.get("discover_acp"))
+        .and_then(toml::Value::as_bool)
+        == Some(false)
+    {
+        return Ok((existing.to_owned(), Vec::new()));
+    }
     let existing_profiles = user_table
         .get("agents")
         .and_then(|v| v.as_table())
@@ -1845,6 +1926,19 @@ pub struct AcpProfileConfig {
     pub inject_mcp: Option<bool>,
 }
 
+#[cfg(feature = "local")]
+impl From<DetectedAcpProfile> for AcpProfileConfig {
+    fn from(p: DetectedAcpProfile) -> Self {
+        Self {
+            name: Some(p.name.into()),
+            command: p.command,
+            args: p.args.into_iter().map(String::from).collect(),
+            env: p.env.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+            inject_mcp: p.inject_mcp,
+        }
+    }
+}
+
 /// How many child agents may run at once, set by the user.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
@@ -1857,6 +1951,8 @@ pub struct Agents {
     /// Turns other sessions may start here since the user's last message.
     #[serde(default = "default_max_unattended_wakes")]
     pub max_unattended_wakes: u32,
+    /// Include installed ACP agents alongside explicitly configured profiles.
+    pub discover_acp: bool,
     /// Named external ACP agent profiles configured by the user.
     #[serde(default)]
     pub profiles: BTreeMap<String, AcpProfileConfig>,
@@ -1880,6 +1976,7 @@ impl Default for Agents {
             max_running: default_max_running(),
             max_wake_depth: default_max_wake_depth(),
             max_unattended_wakes: default_max_unattended_wakes(),
+            discover_acp: true,
             profiles: BTreeMap::new(),
         }
     }
@@ -1923,9 +2020,35 @@ impl Agents {
         Ok(global.agents)
     }
 
-    pub fn acp_profile_infos(&self) -> Vec<crate::rpc::types::AgentProfileInfo> {
+    #[cfg(feature = "local")]
+    fn add_detected_profiles(&mut self, detected: Vec<DetectedAcpProfile>) {
+        for p in detected {
+            self.profiles
+                .entry(p.id.to_owned())
+                .or_insert_with(|| p.into());
+        }
+    }
+
+    #[cfg(feature = "local")]
+    pub(crate) fn acp_profile(&self, id: &str) -> Option<AcpProfileConfig> {
+        self.profiles.get(id).cloned().or_else(|| {
+            if !self.discover_acp {
+                return None;
+            }
+            detect_installed_acp_profiles()
+                .into_iter()
+                .find(|p| p.id == id)
+                .map(Into::into)
+        })
+    }
+
+    #[cfg(feature = "local")]
+    pub fn acp_profile_infos(mut self) -> Vec<crate::rpc::types::AgentProfileInfo> {
+        if self.discover_acp {
+            self.add_detected_profiles(detect_installed_acp_profiles());
+        }
         self.profiles
-            .iter()
+            .into_iter()
             .map(|(id, cfg)| crate::rpc::types::AgentProfileInfo {
                 id: id.clone(),
                 name: Some(
@@ -1936,7 +2059,7 @@ impl Agents {
                         .map(str::to_owned)
                         .unwrap_or_else(|| id.clone()),
                 ),
-                command: cfg.command.clone(),
+                command: cfg.command,
             })
             .collect()
     }
@@ -1948,8 +2071,7 @@ impl Agents {
         workspace: PathBuf,
     ) -> Result<crate::acp_client::AcpLaunchSpec> {
         let cfg = self
-            .profiles
-            .get(profile)
+            .acp_profile(profile)
             .ok_or_else(|| format!("unknown ACP agent profile: {profile}"))?;
         let command = expand_config_value(&cfg.command)?;
         let mut env = BTreeMap::new();
@@ -1959,7 +2081,7 @@ impl Agents {
         let spec = crate::acp_client::AcpLaunchSpec {
             profile: profile.to_owned(),
             command,
-            args: cfg.args.clone(),
+            args: cfg.args,
             env,
             workspace,
             mcp_servers: Vec::new(),
@@ -6015,6 +6137,9 @@ args = ["acp", "--print-logs"]
         assert!(merged.contains("name = \"My Custom OpenCode\""));
         assert!(merged.contains("command = \"/custom/opencode\""));
         let parsed: Global = toml::from_str(&merged).unwrap();
+        let mut runtime = toml::from_str::<Global>(base).unwrap().agents;
+        runtime.add_detected_profiles(detected.clone());
+        assert_eq!(runtime.profiles, parsed.agents.profiles);
         assert_eq!(
             parsed.agents.profiles["opencode"].command,
             "/custom/opencode"
@@ -6032,6 +6157,11 @@ args = ["acp", "--print-logs"]
             Some(false)
         );
 
+        let disabled = "[agents]\ndiscover_acp = false\n";
+        assert_eq!(
+            append_missing_acp_profiles(disabled, &detected).unwrap(),
+            (disabled.to_owned(), vec![])
+        );
         let (second, added2) = append_missing_acp_profiles(&merged, &detected).unwrap();
         assert!(added2.is_empty());
         assert_eq!(second, merged);

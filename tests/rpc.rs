@@ -9924,6 +9924,9 @@ async fn rpc_acp_root_session_lifecycle_permissions_control_cancel_and_reconnect
         &cfg_path,
         format!(
             r#"
+[agents]
+discover_acp = false
+
 [agents.profiles.echo]
 name = "Echo ACP"
 command = "python3"

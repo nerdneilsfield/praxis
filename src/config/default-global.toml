@@ -59,6 +59,8 @@ rotation = "daily"
 max_files = 7
 
 [agents]
+# 列出和启动 ACP Agent 时探测本机命令，手动配置的同名 profile 优先。
+discover_acp = true
 max_running = 12
 max_wake_depth = 6
 max_unattended_wakes = 50
@@ -204,6 +206,13 @@ max_unattended_wakes = 50
 # name = "Amp"
 # command = "amp"
 # args = ["acp"]
+#
+# [agents.profiles.zcode]
+# name = "ZCode"
+# command = "uvx"  # 已安装 zcode-acp 时可直接用它并移除 args
+# args = ["--from", "zcode-acp==0.9.1", "zcode-acp"]
+# env = { ZCODE_ACP_TRACE = "0" }
+# inject_mcp = false
 #
 # [agents.profiles.pi]
 # name = "Pi"

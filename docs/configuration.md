@@ -4,7 +4,7 @@
 
 全局配置默认为 `$HOME/.config/praxis/config.toml`。当通过 `--config` 或 `PRAXIS_CONFIG` 指定其他路径时，同目录下的 `models.json`、`mcp.json`、`auth.json`、`active-accounts.json`、`AGENTS.md`、`memories/MEMORY.md` 与 `skills/` 同步切换到该目录；`$HOME/.agents/AGENTS.md` 始终作为更宽泛的全局指令单独加载，不受 `--config` 或 `PRAXIS_CONFIG` 影响。项目受信任时，工作区根目录的 `AGENTS.md` 之后还会加载同目录的 `AGENTS.local.md`。远端同步的模型目录缓存 `catalog.cache` 与模型元数据缓存 `model-metadata.json` 保存在状态目录（默认 `$HOME/.local/state/praxis`）。
 
-本机第一次启动（TUI、`exec`、`chat`、`models` 以及其他会加载配置的命令）时，如果全局目录里还没有 `config.toml`、`AGENTS.md` 和 `skills/`，Praxis 会创建它们。`--remote` 不在本机创建，由远端 daemon 自己处理。`praxis init` 在当前项目根（Git worktree 归主检出）创建 `.praxis/project.toml` 和 `AGENTS.md`；`praxis init --global` 创建上述全局文件，并逐个打印路径。已有文件默认不会被覆盖，目录已经存在也不算错误。传入 `--update`（`praxis init --global --update` 或 `praxis init --update`）时，会将新版默认配置中缺失的节、键以及本机新探测到的外部 ACP Agent profile 无损合并进现有配置文件，同时保留已有注释和用户修改。首次生成或 `--update` 全局 `config.toml` 时，会自动探测本机已安装的 `opencode`、`kimi`、`command-code`、`agy`、`copilot`、`gemini`、`goose`、`qwen`、`factory-droid`（默认附带 `inject_mcp = false`）、`cursor`、`traecli`、`kilo`、`minimax-code`、`auggie`、`cline`、`kiro`、`qoder`、`junie`、`codebuddy-code`、`devin`、`grok`、`hermes`、`vtcode`、`stakpak`、`amp`、`codex`、`claude` 与 `pi`（需在 `PATH` 或常用本地目录存在对应命令，其中部分通过 `npx` 启动）并写入对应的 `[agents.profiles.<name>]`。
+本机第一次启动（TUI、`exec`、`chat`、`models` 以及其他会加载配置的命令）时，如果全局目录里还没有 `config.toml`、`AGENTS.md` 和 `skills/`，Praxis 会创建它们。`--remote` 不在本机创建，由远端 daemon 自己处理。`praxis init` 在当前项目根（Git worktree 归主检出）创建 `.praxis/project.toml` 和 `AGENTS.md`；`praxis init --global` 创建上述全局文件，并逐个打印路径。已有文件默认不会被覆盖，目录已经存在也不算错误。传入 `--update`（`praxis init --global --update` 或 `praxis init --update`）时，会将新版默认配置中缺失的节、键以及本机新探测到的外部 ACP Agent profile 无损合并进现有配置文件，同时保留已有注释和用户修改。首次生成或 `--update` 全局 `config.toml` 时，会自动探测本机已安装的 `opencode`、`kimi`、`command-code`、`agy`、`copilot`、`gemini`、`goose`、`qwen`、`factory-droid`（默认附带 `inject_mcp = false`）、`cursor`、`traecli`、`kilo`、`minimax-code`、`auggie`、`cline`、`kiro`、`qoder`、`junie`、`codebuddy-code`、`devin`、`grok`、`hermes`、`vtcode`、`stakpak`、`amp`、`codex`、`claude`、`pi`、`zcode`、`dsh`、`glm-acp-agent` 与 `mistral-vibe`（需在 `PATH` 或常用本地目录存在对应命令，其中部分通过 `npx` 启动）并写入对应的 `[agents.profiles.<name>]`。
 
 配置值按以下优先级由高到低生效：
 
@@ -199,7 +199,8 @@ Web 网关（`praxis web`）额外读取以下环境变量（命令行同名参�
 | `[agents].max_running` | `12` | 全局同时运行中的子会话数量上限 |
 | `[agents].max_wake_depth` | `6` | 由用户回合触发的跨会话连锁唤醒深度上限 |
 | `[agents].max_unattended_wakes` | `50` | 自上次用户消息后，允许由其他会话自动唤醒开启回合的最大次数 |
-| `[agents.profiles.<name>]` | 空 | 命名外部 ACP Agent 配置（`name`、`command`、`args`、`env`、`inject_mcp`），仅从全局配置读取；模型与客户端只能按 profile 名引用，不能传任意命令或密钥。`inject_mcp` 默认 `true`，自动向外部 ACP Agent 注入 Praxis stdio MCP（`praxis mcp serve`），设为 `false` 可禁用 |
+| `[agents].discover_acp` | `true` | 列出和启动 ACP Agent 时探测 daemon 所在机器的可执行文件。设为 `false` 时只使用显式配置，`init --global --update` 也会跳过探测结果 |
+| `[agents.profiles.<name>]` | 空 | 命名外部 ACP Agent 配置（`name`、`command`、`args`、`env`、`inject_mcp`），同名配置优先于自动探测结果。模型与客户端只能按 profile 名引用，不能传任意命令或密钥。`inject_mcp` 默认 `true`，自动向外部 ACP Agent 注入 Praxis stdio MCP（`praxis mcp serve`），设为 `false` 可禁用 |
 | `[decisions.write].timeout` | 未设置 | 写入审批等待人工应答的超时时长（`humantime` 格式，如 `"20m"`、`"90s"`） |
 | `[decisions.write].on_timeout` | `"deny"` | 写入超时后的自动结论，取 `"accept"` 或 `"deny"` |
 | `[decisions.undo].timeout` | 未设置 | 撤销确认等待应答的超时时长 |
@@ -292,6 +293,21 @@ allow = ["read", "message", "decide"]
 event = "turn_end"
 command = "if ! git diff --quiet --check; then echo 'whitespace errors: run cargo fmt' >&2; exit 2; fi"
 ```
+
+### 外部 ACP Agent
+
+用 `praxis agent list` 查看 daemon 发现的工具，使用 `praxis agent create pi` 或 TUI 的 `/agent pi` 新建会话。Web 的 ACP 选择器读取同一份列表。运行时探测只检查可执行文件，不会改写配置或安装软件。首次启动需要 `npx` 或 `uvx` 的适配器时可能下载依赖。
+
+| Profile | 自动选择的启动方式 |
+| --- | --- |
+| `opencode` | `opencode acp` |
+| `minimax-code` | `mcode acp`，也检查 `~/.minimax-code/bin/mcode` |
+| `pi` | 优先 `pi-acp`，检测到 Pi 后也可用 `npx -y pi-acp` |
+| `claude` | 优先 `claude-agent-acp`，检测到 Claude Code 后也可用 `npx -y @agentclientprotocol/claude-agent-acp` |
+| `zcode` | 优先 `zcode-acp`，检测到 macOS 的 ZCode.app 引擎或 `ZCODE_CJS` 指向的文件后也可用 `uvx --from zcode-acp==0.9.1 zcode-acp`。需要在 ZCode 内配置可用模型。默认关闭协议 trace 和 Praxis MCP 注入 |
+| `dsh` | `dsh --profile acp` |
+| `mistral-vibe` | `vibe-acp` |
+| `glm-acp-agent` | `glm-acp-agent` |
 
 ## 多模型目录 `models.json`
 

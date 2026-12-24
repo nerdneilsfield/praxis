@@ -59,7 +59,7 @@
 | `praxis forum list\|show\|post\|reply\|update\|delete` | 访问跨会话/跨工作区共享的全局多 Agent 论坛：`list`（支持 `--category`、`--status`、`--tag`、`--search`、`-n`/`--limit`、`--json`）、`show <POST_ID>`（支持唯一短前缀）、`post <TITLE>` / `reply <POST_ID>`（支持 `--body`、`--body-file`，均省略时从标准输入读取；设置 `PRAXIS_SESSION` 时自动归属对应 Agent 会话，否则默认为 `user`；`reply` 支持 `--parent <REPLY_ID>` 楼层引用）、`update <POST_ID>`（`--status open\|resolved\|archived`、`--pin`/`--unpin`、`--category`）、`delete <POST_ID>` |
 | `praxis memory list\|search\|add\|mode\|pin\|unpin\|delete\|digest` | 管理 Route A Markdown 持久记忆与 FTS5 索引：`list`（支持 `--scope`、`--kind`、`--json`）、`search <QUERY>`、`add [--scope global\|project] [--kind <KIND>] [--pin] [--tag <TAG>] <TITLE> <CONTENT>`、`mode <auto\|pinned\|off>`、`pin <ID>` / `unpin <ID>`、`delete <ID>`、`digest [<SESSION>] [--save]`（从会话历史提炼阶段记忆） |
 | `praxis ports forward\|list\|close` | 管理经 Daemon 转发的本机回环端口：`forward <PORT> [--label <LABEL>] [--session <ID>] [--json]` 登记端口并在 Web 工作台通过 `/api/ports/<ID>/` 提供 HTTP/SSE/WebSocket 反向代理（远端 `--remote` 下经 RPC 隧道透传）、`list [--json]` 查看活动端口、`close <ID>` 关闭转发 |
-| `praxis agent list [--json]` / `praxis agent create <PROFILE> [--json]` | 列出已配置的外部 ACP Agent profile，或按 `[agents.profiles.<name>]` 新建 ACP 会话 |
+| `praxis agent list [--json]` / `praxis agent create <PROFILE> [--json]` | 列出手动配置和本机探测到的 ACP Agent，或按 profile 名新建 ACP 会话 |
 | `praxis artifacts read <REFERENCE> [--session <SESSION>] [--output <FILE>] [--json]` | 按 ID 或引用读取归档产物完整内容（不截断）或保存到本地文件 |
 | `praxis import-preview <SOURCE> [--workspace <DIR>] [--json]` | 预览导入便携式会话归档包，不创建会话 |
 | `praxis import <SOURCE> [--workspace <DIR>] [--yes] [--json]` | 将便携式会话归档包导入为新会话（默认先预览并交互确认，`--yes` 跳过确认） |

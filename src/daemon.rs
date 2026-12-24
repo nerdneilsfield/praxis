@@ -6184,7 +6184,7 @@ pub(crate) fn agent_spawn_op(
     }
     let group_name = spawn_group_name(svc, caller, group)?;
     if let Some(profile) = profile
-        && !config.agents.profiles.contains_key(profile)
+        && config.agents.acp_profile(profile).is_none()
     {
         return Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Invalid,
