@@ -563,6 +563,21 @@ enum RequestError {
     Timeout(Timeout),
 }
 
+async fn request_stage<T>(
+    future: impl Future<Output = T>,
+    cancellation: &Cancellation,
+    deadline: Option<Instant>,
+    server_timeout: bool,
+) -> std::result::Result<T, RequestError> {
+    tokio::select! {
+        result = future => Ok(result),
+        () = cancellation.cancelled() => Err(RequestError::Cancelled { notified: false }),
+        () = wait_until(deadline) => Err(RequestError::Timeout(Timeout {
+            execute: !server_timeout,
+        })),
+    }
+}
+
 async fn request(
     client: &Peer<RoleClient>,
     request: ClientRequest,
@@ -571,26 +586,15 @@ async fn request(
     server_timeout: bool,
     notify_cancel: bool,
 ) -> std::result::Result<ServerResult, RequestError> {
-    let mut handle = client
-        .send_cancellable_request(request, PeerRequestOptions::no_options())
-        .await
+    let send = client.send_cancellable_request(request, PeerRequestOptions::no_options());
+    let mut handle = request_stage(send, cancellation, deadline, server_timeout)
+        .await?
         .map_err(RequestError::Service)?;
-    let received = {
-        let response = &mut handle.rx;
-        tokio::select! {
-            result = response => {
-                result.map_err(|_| RequestError::Service(ServiceError::TransportClosed))
-            }
-            () = cancellation.cancelled() => {
-                Err(RequestError::Cancelled { notified: false })
-            }
-            () = wait_until(deadline) => {
-                Err(RequestError::Timeout(Timeout {
-                    execute: !server_timeout,
-                }))
-            }
-        }
-    };
+    let received = request_stage(&mut handle.rx, cancellation, deadline, server_timeout)
+        .await
+        .and_then(|result| {
+            result.map_err(|_| RequestError::Service(ServiceError::TransportClosed))
+        });
     match received {
         Ok(result) => result.map_err(RequestError::Service),
         Err(RequestError::Cancelled { .. }) => {
@@ -644,4 +648,37 @@ fn request_deadline(
         (_, Some(server_deadline)) => (Some(server_deadline), true),
         (deadline, None) => (deadline, false),
     })
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn blocked_request_stage_observes_cancel_and_deadline() {
+    let cancellation = Cancellation::new();
+    let blocked = request_stage(
+        tokio::time::sleep(Duration::from_secs(2)),
+        &cancellation,
+        None,
+        false,
+    );
+    let cancel = async {
+        tokio::task::yield_now().await;
+        cancellation.cancel();
+    };
+    let (result, ()) = tokio::join!(blocked, cancel);
+    assert!(matches!(
+        result,
+        Err(RequestError::Cancelled { notified: false })
+    ));
+
+    let result = request_stage(
+        tokio::time::sleep(Duration::from_secs(2)),
+        &Cancellation::new(),
+        Some(Instant::now()),
+        true,
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(RequestError::Timeout(Timeout { execute: false }))
+    ));
 }
