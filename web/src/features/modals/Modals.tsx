@@ -1193,6 +1193,18 @@ export const Modals: React.FC<{
       return parts[parts.length - 1] || ws;
     };
 
+    const resetSearchResults = () => {
+      searchReqIdRef.current += 1;
+      setSearching(false);
+      setSubmittedSearchQuery("");
+      setSearchHits([]);
+      setForumHits([]);
+      setForumTotal(0);
+      setSearchNextBefore(null);
+    };
+    const unavailable = (scope: typeof searchScope) =>
+      (scope === "session" && !activeSessionId) || (scope === "project" && !effectiveWorkspace);
+
     const runSearch = async (
       append = false,
       overrideScope?: "all" | "project" | "session" | "forum",
@@ -1200,6 +1212,7 @@ export const Modals: React.FC<{
       const q = append ? submittedSearchQuery.trim() : searchQuery.trim();
       if (!q) return;
       const scopeMode = overrideScope ?? searchScope;
+      if (unavailable(scopeMode)) return;
       const reqId = ++searchReqIdRef.current;
 
       setSearching(true);
@@ -1339,16 +1352,15 @@ export const Modals: React.FC<{
                 <button
                   key={id}
                   type="button"
+                  disabled={unavailable(id)}
                   onClick={() => {
-                    searchReqIdRef.current += 1;
-                    setSearching(false);
+                    resetSearchResults();
                     setSearchScope(id);
-                    setSearchNextBefore(null);
                     if (searchQuery.trim()) {
                       void runSearch(false, id);
                     }
                   }}
-                  className="rounded border px-2 py-0.5 text-[11px]"
+                  className="rounded border px-2 py-0.5 text-[11px] disabled:opacity-50"
                   style={{
                     borderColor: searchScope === id ? "var(--signal)" : "var(--border-subtle)",
                     background: searchScope === id ? "var(--signal-soft)" : "transparent",
@@ -1373,7 +1385,7 @@ export const Modals: React.FC<{
                           setSearchKinds((prev) =>
                             active ? prev.filter((x) => x !== k) : [...prev, k],
                           );
-                          setSearchNextBefore(null);
+                          resetSearchResults();
                         }}
                         className="rounded border px-2 py-0.5 text-[11px]"
                         style={{
@@ -1403,8 +1415,9 @@ export const Modals: React.FC<{
                     key={id}
                     type="button"
                     onClick={() => {
+                      if (id === searchSort) return;
                       setSearchSort(id);
-                      setSearchNextBefore(null);
+                      resetSearchResults();
                     }}
                     className="rounded px-2 py-0.5"
                     style={{
@@ -1597,7 +1610,7 @@ export const Modals: React.FC<{
                       </div>
                     </button>
                   ))}
-                  {searchNextBefore !== null && (
+                  {searchNextBefore !== null && searchQuery.trim() === submittedSearchQuery && (
                     <div className="p-2 text-center">
                       <button
                         type="button"

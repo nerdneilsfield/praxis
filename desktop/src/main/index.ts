@@ -63,8 +63,8 @@ if (!gotLock) {
     }
   });
 
-  app.on("second-instance", (_event, commandLine) => {
-    const { deepLinks, workspaceDir } = extractLaunchTargets(commandLine);
+  app.on("second-instance", (_event, commandLine, workingDirectory) => {
+    const { deepLinks, workspaceDir } = extractLaunchTargets(commandLine, workingDirectory);
     const winMgr = windowManager;
     if (!winMgr || !app.isReady()) {
       pendingDeepLinks.push(...deepLinks);

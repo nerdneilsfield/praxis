@@ -669,7 +669,7 @@ function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailConfig): 
         if (existingIdx >= 0) {
           const prev = raw[existingIdx];
           if (prev.kind === "ui_panel" && rev >= prev.panel.revision) {
-            raw[existingIdx] = { kind: "ui_panel", seq: ev.seq, at: ev.at, panel };
+            raw[existingIdx] = { ...prev, seq: ev.seq, panel };
           }
         } else {
           raw.push({ kind: "ui_panel", seq: ev.seq, at: ev.at, panel });

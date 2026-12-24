@@ -48,13 +48,13 @@ import type {
   InboxEntry,
   Mode,
   SessionEvent,
-  SessionNotification,
   SessionSummary,
 } from "./rpc/types.generated";
 import { rpc, newClientMsgId, type ActiveSubscription } from "./rpc/client";
 import { SessionSyncManager } from "./rpc/sync";
 import {
   createEmptyLiveSession,
+  selectVisibleChatId,
   useAppStore,
   type BtwState,
   type LiveSessionState,
@@ -319,122 +319,15 @@ const SplitSecondarySessionPane: React.FC<{
     [sessionId, liveMeta],
   );
 
-  // Sync secondary session history & live notifications when it differs from activeSessionId
+  // Share the primary pane's history, subscription and per-frame delta batching.
+  // Only the app-level manager starts a global watch and forum polling.
+  const needsSubscription = connectionState === "connected" && sessionId !== activeSessionId;
   useEffect(() => {
-    if (!sessionId || connectionState !== "connected" || sessionId === activeSessionId) {
-      return;
-    }
-    let cancelled = false;
-    let sub: ActiveSubscription | null = null;
-    const st = useAppStore.getState();
-    st.ensureSession(sessionId);
-
-    const boot = async () => {
-      const cur = useAppStore.getState().sessions[sessionId];
-      if (!cur?.loaded) {
-        try {
-          const page = await rpc.call("session/historyPage", {
-            session_id: sessionId,
-            limit: 120,
-          });
-          if (cancelled) return;
-          useAppStore.getState().prependHistoryPage(sessionId, page.events, page.has_more);
-        } catch {
-          // ignore
-        }
-      }
-      if (cancelled) return;
-      const latest = useAppStore.getState().sessions[sessionId];
-      const afterSeq = latest?.lastSeq ?? 0;
-      void rpc
-        .call("session/pending", { session_id: sessionId })
-        .then((res) => {
-          if (!cancelled) {
-            useAppStore.getState().setPendingQueue(sessionId, res.pending, res.paused);
-          }
-        })
-        .catch(() => {});
-
-      try {
-        const s = await rpc.subscribe(
-          "session/subscribe",
-          { session_id: sessionId, after: afterSeq },
-          (notif: SessionNotification) => {
-            if (cancelled) return;
-            const store = useAppStore.getState();
-            if (notif.type === "event") {
-              store.applySessionEvent(sessionId, {
-                seq: notif.seq,
-                cursor: notif.cursor,
-                at: notif.at ?? "",
-                turn_id: notif.turn_id,
-                kind: notif.kind,
-                payload: notif.payload,
-              });
-              if (
-                notif.kind === "inbox_queued" ||
-                notif.kind === "inbox_steered" ||
-                notif.kind === "inbox_redirected" ||
-                notif.kind === "inbox_dismissed" ||
-                notif.kind === "inbox_order" ||
-                notif.kind === "inbox_pause" ||
-                notif.kind === "user_message"
-              ) {
-                void rpc
-                  .call("session/pending", { session_id: sessionId })
-                  .then((res) => {
-                    if (!cancelled) {
-                      useAppStore.getState().setPendingQueue(sessionId, res.pending, res.paused);
-                    }
-                  })
-                  .catch(() => {});
-              }
-              if (
-                notif.kind === "turn_finished" ||
-                notif.kind === "turn_failed" ||
-                notif.kind === "turn_cancelled" ||
-                notif.kind === "mode_changed" ||
-                notif.kind === "acp_config_updated" ||
-                notif.kind === "sandbox_changed"
-              ) {
-                void queryClient.invalidateQueries({ queryKey: ["session-show", sessionId] });
-                void queryClient.invalidateQueries({ queryKey: ["session-usage", sessionId] });
-              }
-            } else if (notif.type === "delta") {
-              store.appendStreamDelta(sessionId, notif.delta, "");
-            } else if (notif.type === "reasoning_delta") {
-              store.appendStreamDelta(sessionId, "", notif.delta);
-            } else if (notif.type === "tool_call_started") {
-              store.markToolCallStarted(sessionId);
-            } else if (notif.type === "state") {
-              store.applySessionState(sessionId, {
-                busy: notif.busy,
-                turn_id: notif.turn_id,
-                model: notif.model,
-                effort: notif.effort,
-                progress: notif.progress,
-                committed_text: notif.committed_text,
-                committed_reasoning: notif.committed_reasoning,
-              });
-            }
-          },
-        );
-        if (cancelled) {
-          await s.unsubscribe().catch(() => {});
-          return;
-        }
-        sub = s;
-      } catch {
-        // ignore subscription failures
-      }
-    };
-
-    void boot();
-    return () => {
-      cancelled = true;
-      if (sub) void sub.unsubscribe().catch(() => {});
-    };
-  }, [sessionId, activeSessionId, connectionState, queryClient]);
+    if (!sessionId || !needsSubscription) return;
+    const sync = new SessionSyncManager(queryClient);
+    void sync.setActiveSession(sessionId);
+    return () => sync.stop();
+  }, [sessionId, needsSubscription, queryClient]);
 
   const { data: secShowRaw } = useQuery({
     queryKey: ["session-show", sessionId],
@@ -459,7 +352,7 @@ const SplitSecondarySessionPane: React.FC<{
       className="flex min-h-0 flex-1 flex-col overflow-hidden"
     >
       <Timeline
-        key={`split-${sessionId}`}
+        key={`split-timeline-${sessionId}`}
         sessionId={sessionId}
         workspace={secWorkspace}
         isPrimary={false}
@@ -478,6 +371,7 @@ const SplitSecondarySessionPane: React.FC<{
         onClear={() => onCancelBtw(sessionId, true)}
       />
       <Composer
+        key={`split-composer-${sessionId}`}
         sessionId={sessionId}
         workspace={secWorkspace}
         isPrimary={false}
@@ -791,6 +685,7 @@ export const App: React.FC = () => {
   const rightDrawerTab = useAppStore((s) => s.rightDrawerTab);
   const setRightDrawerTab = useAppStore((s) => s.setRightDrawerTab);
   const openRightTab = useAppStore((s) => s.openRightTab);
+  const terminalSelection = useRef(new Map<string, string>());
   const terminalDockOpen = useAppStore((s) => s.terminalDockOpen);
   const terminalDockHeight = useAppStore((s) => s.terminalDockHeight);
   const toggleTerminalDock = useAppStore((s) => s.toggleTerminalDock);
@@ -2428,10 +2323,19 @@ export const App: React.FC = () => {
     [queryClient],
   );
 
+  const visibleChatId = useAppStore(selectVisibleChatId);
+  useEffect(() => {
+    if (!visibleChatId || connectionState !== "connected") return;
+    const markRead = () => syncRef.current?.markVisibleRead(visibleChatId);
+    markRead();
+    document.addEventListener("visibilitychange", markRead);
+    return () => document.removeEventListener("visibilitychange", markRead);
+  }, [visibleChatId, connectionState]);
+
   const unreadDone = useMemo(() => {
     const set = new Set<string>();
     for (const s of sessionsData?.sessions ?? []) {
-      if (s.unread_count > 0 && s.session_id !== activeSessionId) {
+      if (s.unread_count > 0 && s.session_id !== visibleChatId) {
         set.add(s.session_id);
       }
     }
@@ -2441,7 +2345,7 @@ export const App: React.FC = () => {
       }
     }
     return set;
-  }, [sessionsData?.sessions, activeSessionId, appNotifications]);
+  }, [sessionsData?.sessions, visibleChatId, appNotifications]);
 
   const isChatStageActive =
     !activeTerminalTab && viewMode === "chat" && Boolean(activeSessionId && activeLive);
@@ -2938,6 +2842,8 @@ export const App: React.FC = () => {
           ) : viewMode === "terminal" ? (
             <Suspense fallback={<PanelFallback />}>
               <TerminalPanel
+                key={`fullscreen-terminal-${activeWorkspace}`}
+                selectionRef={terminalSelection}
                 workspace={activeWorkspace}
                 sessionId={activeSessionId}
                 fullScreen
@@ -3501,7 +3407,7 @@ export const App: React.FC = () => {
                       }}
                     />
                     <Timeline
-                      key={activeSessionId}
+                      key={`timeline-${activeSessionId}`}
                       sessionId={activeSessionId}
                       workspace={activeWorkspace}
                       isPrimary
@@ -3511,7 +3417,7 @@ export const App: React.FC = () => {
                       onReloadLatest={() => void syncRef.current?.reloadLatestPage(activeSessionId)}
                     />
                     <BtwDrawer
-                      key={activeSessionId}
+                      key={`btw-${activeSessionId}`}
                       sessionId={activeSessionId}
                       workspace={activeWorkspace}
                       btw={activeLive.btw}
@@ -3520,6 +3426,7 @@ export const App: React.FC = () => {
                       onClear={() => void cancelBtwFor(activeSessionId, true)}
                     />
                     <Composer
+                      key={`composer-${activeSessionId}`}
                       sessionId={activeSessionId}
                       workspace={activeWorkspace}
                       isPrimary
@@ -3550,6 +3457,7 @@ export const App: React.FC = () => {
                     return (
                       <Suspense fallback={<PanelFallback />}>
                         <TerminalPanel
+                          key={`split-terminal-${activeWorkspace}`}
                           workspace={activeWorkspace}
                           sessionId={activeSessionId}
                           autoSpawnIfEmpty
@@ -3625,6 +3533,8 @@ export const App: React.FC = () => {
                   >
                     <Suspense fallback={<PanelFallback />}>
                       <TerminalPanel
+                        key={`dock-terminal-${activeWorkspace}`}
+                        selectionRef={terminalSelection}
                         workspace={activeWorkspace}
                         sessionId={activeSessionId}
                         autoSpawnIfEmpty
@@ -3839,6 +3749,8 @@ export const App: React.FC = () => {
                   >
                     <Suspense fallback={<PanelFallback />}>
                       <TerminalPanel
+                        key={`dock-terminal-${activeWorkspace}`}
+                        selectionRef={terminalSelection}
                         workspace={activeWorkspace}
                         sessionId={activeSessionId}
                         autoSpawnIfEmpty

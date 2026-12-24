@@ -6,7 +6,8 @@ import type {
   SessionsListResult,
   WatchNotification,
 } from "./types.generated";
-import { useAppStore } from "../stores/app";
+import { toast } from "sonner";
+import { selectVisibleChatId, useAppStore } from "../stores/app";
 import { installAudioUnlock, playSound } from "../utils/sound";
 
 function showBrowserNotification(
@@ -135,15 +136,18 @@ export class SessionSyncManager {
     activeSyncManager = this;
     installAudioUnlock();
     this.unsubConnected = rpc.onConnected(() => {
-      void this.resubscribeAll();
+      this.resubscribeAll();
     });
     if (rpc.getState() === "connected") {
-      void this.resubscribeAll();
+      this.resubscribeAll();
     }
     this.startForumPolling();
   }
 
   stop(): void {
+    this.flushDeltasNow();
+    this.attachGen++;
+    this.desiredSessionId = null;
     if (activeSyncManager === this) {
       activeSyncManager = null;
     }
@@ -168,17 +172,17 @@ export class SessionSyncManager {
   }
 
   async setActiveSession(sessionId: string | null): Promise<void> {
+    if (this.sessionSub?.sessionId === sessionId) return;
     this.desiredSessionId = sessionId;
     const gen = ++this.attachGen;
-    if (this.sessionSub && this.sessionSub.sessionId !== sessionId) {
+    if (this.sessionSub) {
       this.flushDeltasNow();
       const old = this.sessionSub;
       this.sessionSub = null;
-      await old.sub.unsubscribe();
+      void old.sub.unsubscribe();
     }
     if (!sessionId) return;
     if (rpc.getState() !== "connected") return;
-    if (gen !== this.attachGen) return;
     await this.attachSession(sessionId, gen);
   }
 
@@ -253,7 +257,7 @@ export class SessionSyncManager {
     }
   }
 
-  private async resubscribeAll(): Promise<void> {
+  private resubscribeAll(): void {
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
@@ -262,10 +266,8 @@ export class SessionSyncManager {
     this.watchSub = null;
     this.sessionSub = null;
     const gen = ++this.attachGen;
-    await this.startWatch();
-    if (this.desiredSessionId && gen === this.attachGen) {
-      await this.attachSession(this.desiredSessionId, gen);
-    }
+    void this.startWatch();
+    if (this.desiredSessionId) void this.attachSession(this.desiredSessionId, gen);
     const invalidateKeys = ["sessions", "workspaces", "profiles"];
     if (this.desiredSessionId) {
       invalidateKeys.push(
@@ -291,7 +293,14 @@ export class SessionSyncManager {
         (notif) => this.handleWatchNotification(notif),
       );
     } catch (err) {
-      console.warn("events/watch failed:", err);
+      if (activeSyncManager !== this || rpc.getState() !== "connected") return;
+      toast.error(`全局事件订阅失败: ${err instanceof Error ? err.message : String(err)}`, {
+        action: { label: "重试", onClick: () => {
+          if (activeSyncManager === this && !this.watchSub && rpc.getState() === "connected") {
+            void this.startWatch();
+          }
+        } },
+      });
     }
   }
 
@@ -309,6 +318,7 @@ export class SessionSyncManager {
           session_id: sessionId,
           limit: 120,
         });
+        if (gen !== this.attachGen) return;
         if (page.events.length > 0) {
           pageLastSeq = page.events[page.events.length - 1].seq;
         }
@@ -316,6 +326,7 @@ export class SessionSyncManager {
           useAppStore.getState().prependHistoryPage(sessionId, page.events, page.has_more);
         }
       } catch (err) {
+        if (gen !== this.attachGen) return;
         console.warn("session/historyPage failed:", err);
         const isUnknownSession =
           (err instanceof RpcError && (err.code === -32004 || err.dataCode === "not_found")) ||
@@ -344,6 +355,7 @@ export class SessionSyncManager {
     void rpc
       .call("session/pending", { session_id: sessionId })
       .then((res) => {
+        if (gen !== this.attachGen) return;
         useAppStore.getState().setPendingQueue(sessionId, res.pending, res.paused);
       })
       .catch(() => {});
@@ -351,6 +363,7 @@ export class SessionSyncManager {
     void rpc
       .call("ui/panels", { session_id: sessionId })
       .then((res) => {
+        if (gen !== this.attachGen) return;
         useAppStore.getState().setPanels(sessionId, res.panels);
       })
       .catch(() => {});
@@ -359,22 +372,23 @@ export class SessionSyncManager {
       const sub = await rpc.subscribe(
         "session/subscribe",
         subscribeParams,
-        (notif) => this.handleSessionNotification(sessionId, notif),
+        (notif) => {
+          if (gen === this.attachGen) this.handleSessionNotification(sessionId, notif);
+        },
       );
       if (gen !== this.attachGen || this.desiredSessionId !== sessionId) {
         await sub.unsubscribe();
         return;
       }
-      if (this.sessionSub) {
-        const prev = this.sessionSub;
-        this.sessionSub = null;
-        await prev.sub.unsubscribe();
-      }
       this.sessionSub = { sessionId, sub };
     } catch (err) {
-      useAppStore
-        .getState()
-        .pushToast("error", `订阅会话失败: ${err instanceof Error ? err.message : String(err)}`);
+      if (gen !== this.attachGen) return;
+      if (rpc.getState() !== "connected") return;
+      toast.error(`订阅会话失败: ${err instanceof Error ? err.message : String(err)}`, {
+        action: { label: "重试", onClick: () => {
+          if (gen === this.attachGen) void this.setActiveSession(sessionId);
+        } },
+      });
     }
   }
 
@@ -463,7 +477,7 @@ export class SessionSyncManager {
         const excerpt = rawText.length > 100 ? `${rawText.slice(0, 100)}…` : rawText;
         const body = excerpt || "已完成当前回合";
         const isBackgroundOrOther =
-          document.visibilityState !== "visible" || notif.session_id !== store.activeSessionId;
+          document.visibilityState !== "visible" || notif.session_id !== selectVisibleChatId(store);
         if (isBackgroundOrOther) {
           store.pushAppNotification({
             kind: "done",
@@ -562,14 +576,6 @@ export class SessionSyncManager {
     // Invalidate relevant TanStack Query caches with coalescing.
     this.scheduleInvalidate(["sessions"]);
     if (notif.session_id === store.activeSessionId) {
-      if (notif.kind.startsWith("inbox_")) {
-        void rpc
-          .call("session/pending", { session_id: notif.session_id })
-          .then((res) =>
-            useAppStore.getState().setPendingQueue(notif.session_id, res.pending, res.paused),
-          )
-          .catch(() => {});
-      }
       if (
         notif.kind === "turn_finished" ||
         notif.kind === "turn_failed" ||
@@ -630,12 +636,19 @@ export class SessionSyncManager {
         ev.kind === "inbox_pause" ||
         ev.kind === "user_message"
       ) {
+        const gen = this.attachGen;
         void rpc
           .call("session/pending", { session_id: sessionId })
-          .then((res) => useAppStore.getState().setPendingQueue(sessionId, res.pending, res.paused))
+          .then((res) => {
+            if (gen === this.attachGen) useAppStore.getState().setPendingQueue(sessionId, res.pending, res.paused);
+          })
           .catch(() => {});
       }
-      if (ev.kind === "acp_config_updated") {
+      if (
+        ev.kind === "acp_config_updated" || ev.kind === "mode_changed" ||
+        ev.kind === "sandbox_changed" || ev.kind === "turn_finished" ||
+        ev.kind === "turn_failed" || ev.kind === "turn_cancelled"
+      ) {
         this.scheduleInvalidate([
           "sessions",
           `session-show:${sessionId}`,
@@ -658,14 +671,7 @@ export class SessionSyncManager {
       if (ev.kind === "web_search_result" || ev.kind === "web_search_failed") {
         this.scheduleInvalidate([`web-searches:${sessionId}`]);
       }
-      if (ev.kind === "turn_finished") {
-        // Mark read when viewing the active session.
-        if (store.activeSessionId === sessionId && document.visibilityState === "visible") {
-          void rpc
-            .call("session/markRead", { session_id: sessionId, through_seq: ev.seq })
-            .catch(() => {});
-        }
-      }
+      if (ev.kind === "turn_finished") this.markVisibleRead(sessionId);
     } else if (notif.type === "delta") {
       this.enqueueDelta(sessionId, notif.delta, "");
     } else if (notif.type === "reasoning_delta") {
@@ -684,15 +690,17 @@ export class SessionSyncManager {
         committed_text: notif.committed_text,
         committed_reasoning: notif.committed_reasoning,
       });
-      if (notif.caught_up) {
-        const latest = useAppStore.getState().sessions[sessionId];
-        if (latest && latest.lastSeq > 0 && store.activeSessionId === sessionId) {
-          void rpc
-            .call("session/markRead", { session_id: sessionId, through_seq: latest.lastSeq })
-            .catch(() => {});
-        }
-      }
+      if (notif.caught_up) this.markVisibleRead(sessionId);
     }
+  }
+
+  markVisibleRead(sessionId: string): void {
+    const store = useAppStore.getState();
+    const session = store.sessions[sessionId];
+    if (selectVisibleChatId(store) !== sessionId || document.visibilityState !== "visible" ||
+        !session?.lastSeq || session.detachedWindow) return;
+    void rpc.call("session/markRead", { session_id: sessionId, through_seq: session.lastSeq })
+      .catch(() => {});
   }
 
   private clearBackgroundBusy(

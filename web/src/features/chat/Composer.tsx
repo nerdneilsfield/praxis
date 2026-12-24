@@ -191,8 +191,8 @@ export const Composer: React.FC<ComposerProps> = ({
   const extraMenuRef = useRef<HTMLDivElement | null>(null);
   const dragDepthRef = useRef(0);
   const [lightboxImage, setLightboxImage] = useState<{ url: string; name?: string } | null>(null);
-  const [submitting, setSubmitting] = useState(false);
-  const submittingRef = useRef(false);
+  const submitting = useAppStore((s) => s.submittingSessions.has(sessionId));
+  const setComposerSubmitting = useAppStore((s) => s.setComposerSubmitting);
   const [slashIndex, setSlashIndex] = useState(0);
   const [slashNavigated, setSlashNavigated] = useState(false);
   const [slashDismissed, setSlashDismissed] = useState(false);
@@ -219,6 +219,7 @@ export const Composer: React.FC<ComposerProps> = ({
     [isEditingQueue, sessionId, setDraftText],
   );
   const startEditQueueItem = useCallback((item: InboxEntry) => {
+    if (useAppStore.getState().submittingSessions.has(sessionId)) return;
     setEditingQueueSeq(item.seq);
     setEditingQueueText(item.text);
     setHistoryIdx(null);
@@ -226,7 +227,7 @@ export const Composer: React.FC<ComposerProps> = ({
     requestAnimationFrame(() => {
       textareaRef.current?.focus();
     });
-  }, []);
+  }, [sessionId]);
   const cancelEditQueueItem = useCallback(() => {
     setEditingQueueSeq(null);
     setEditingQueueText("");
@@ -345,33 +346,12 @@ export const Composer: React.FC<ComposerProps> = ({
     return list.slice(0, 80);
   }, [modelsData, modelSearch, currentModel]);
 
-  // Reset per-session transient composer state when switching sessions.
+  // The parent keys each composer by session. Stop pending clipboard and
+  // auto-send callbacks when this instance is no longer on screen.
   useEffect(() => {
-    setEditingQueueSeq(null);
-    setEditingQueueText("");
-    setAtFiles([]);
-    setAtIndex(0);
-    setSkillIndex(0);
-    setSkillDismissed(false);
-    setSlashIndex(0);
-    setSlashNavigated(false);
-    setSlashDismissed(false);
-    setHistoryIdx(null);
-    setDragSeq(null);
-    setDropTarget(null);
-    setIsDraggingFiles(false);
-    dragDepthRef.current = 0;
-    setModelMenuOpen(false);
-    setModelSearch("");
-    setEffortMenuOpen(false);
-    setModeMenuOpen(false);
-    setOpenExtraOptId(null);
-    setExpandedEditorOpen(false);
-    setSchedulePopoverOpen(false);
-    clearLongPressTimer();
-    longPressTriggeredRef.current = false;
-    pointerDownPosRef.current = null;
-  }, [sessionId, clearLongPressTimer]);
+    sessionIdRef.current = sessionId;
+    return () => { sessionIdRef.current = ""; };
+  }, [sessionId]);
 
   // Focus fullscreen editor textarea when opened and close on Escape.
   useEffect(() => {
@@ -758,6 +738,10 @@ export const Composer: React.FC<ComposerProps> = ({
 
   const handleDroppedFiles = async (fileList: FileList | File[]) => {
     if (fileList.length === 0) return;
+    if (editingQueueSeqRef.current !== null) {
+      pushToast("info", "编辑队列消息期间暂不支持拖入图片/文件");
+      return;
+    }
     const desktopBridge = typeof window !== "undefined" ? window.praxisDesktop : undefined;
     const nativePaths: string[] = [];
     const uploadFiles: File[] = [];
@@ -1064,14 +1048,13 @@ export const Composer: React.FC<ComposerProps> = ({
   };
 
   const sendAction = async (mode: "auto" | "queue" | "steer" | "redirect") => {
-    if (submittingRef.current) return;
+    if (useAppStore.getState().submittingSessions.has(sessionId)) return;
 
     // Editing an existing queued item in place (isolated from draft text/files/images/comments)
     if (editingQueueSeq !== null) {
       const editedText = editingQueueText.trim();
       if (!editedText) return;
-      submittingRef.current = true;
-      setSubmitting(true);
+      setComposerSubmitting(sessionId, true);
       try {
         await rpc.call("inbox/queue", {
           session_id: sessionId,
@@ -1089,8 +1072,7 @@ export const Composer: React.FC<ComposerProps> = ({
       } catch (err) {
         pushToast("error", err instanceof Error ? err.message : String(err));
       } finally {
-        submittingRef.current = false;
-        setSubmitting(false);
+        setComposerSubmitting(sessionId, false);
       }
       return;
     }
@@ -1145,8 +1127,7 @@ export const Composer: React.FC<ComposerProps> = ({
       }
     };
 
-    submittingRef.current = true;
-    setSubmitting(true);
+    setComposerSubmitting(sessionId, true);
     try {
       // Slash commands or !sh / !py
       if (
@@ -1233,8 +1214,7 @@ export const Composer: React.FC<ComposerProps> = ({
     } catch (err) {
       pushToast("error", err instanceof Error ? err.message : String(err));
     } finally {
-      submittingRef.current = false;
-      setSubmitting(false);
+      setComposerSubmitting(sessionId, false);
     }
   };
 
@@ -2175,6 +2155,7 @@ export const Composer: React.FC<ComposerProps> = ({
               rows={1}
               enterKeyHint={isCoarse ? "enter" : "send"}
               value={activeInputText}
+              readOnly={isEditingQueue && submitting}
               onChange={(e) => {
                 setActiveInputText(e.target.value);
                 setHistoryIdx(null);
@@ -3245,6 +3226,7 @@ export const Composer: React.FC<ComposerProps> = ({
               <textarea
                 ref={expandedTextareaRef}
                 value={activeInputText}
+                readOnly={isEditingQueue && submitting}
                 onChange={(e) => {
                   setActiveInputText(e.target.value);
                   setHistoryIdx(null);

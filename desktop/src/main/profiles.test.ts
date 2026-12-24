@@ -814,6 +814,14 @@ describe("deeplink", () => {
     expect(parseDeepLink("praxis://unknown/abc")).toBeNull();
   });
 
+  test("launch directories resolve from the invoking instance and retain packaged dot", () => {
+    const cwd = makeTempDir();
+    fs.mkdirSync(path.join(cwd, "src"));
+    expect(extractLaunchTargets(["praxis", "."], cwd, false).workspaceDir).toBe(cwd);
+    expect(extractLaunchTargets(["praxis", "src"], cwd, false).workspaceDir).toBe(path.join(cwd, "src"));
+    expect(extractLaunchTargets(["electron", ".", "src"], cwd, true).workspaceDir).toBe(path.join(cwd, "src"));
+  });
+
   test("extractLaunchTargets separates deep links and directory arguments", () => {
     const wsDir = makeTempDir();
     const res = extractLaunchTargets([

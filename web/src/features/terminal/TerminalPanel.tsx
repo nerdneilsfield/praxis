@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Terminal as XTerm, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
@@ -83,6 +84,8 @@ const terminalRpc = rpc as unknown as TerminalRpcClient;
 
 const utf8Encoder = new TextEncoder();
 const MAX_CHUNK = 32 * 1024;
+// A paste must finish in order even when its xterm view is remounted.
+const pendingWrites = new Map<string, Promise<void>>();
 
 function base64ToBytes(b64: string): Uint8Array {
   const bin = atob(b64);
@@ -335,6 +338,7 @@ export interface TerminalPanelProps {
   workspace: string;
   sessionId?: string | null;
   standaloneTerminalId?: string | null;
+  selectionRef?: React.RefObject<Map<string, string>>;
   fullScreen?: boolean;
   visible?: boolean;
   autoSpawnIfEmpty?: boolean;
@@ -348,6 +352,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
   workspace,
   sessionId,
   standaloneTerminalId = null,
+  selectionRef,
   fullScreen = false,
   visible = true,
   autoSpawnIfEmpty = false,
@@ -356,6 +361,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
   onStandaloneClosed,
   onStandaloneReplaced,
 }) => {
+  const queryClient = useQueryClient();
   const palette = useAppStore((s) => s.palette);
   const theme = useAppStore((s) => s.theme);
   const fontScale = useAppStore((s) => s.fontScale);
@@ -380,7 +386,6 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<XTerm | null>(null);
   const fitAddonRef = useRef<FitAddon | null>(null);
-  const writeQueueRef = useRef<Promise<void>>(Promise.resolve());
   const autoSpawnedKeyRef = useRef<string | null>(null);
   const lastCmdByTerminalRef = useRef<Record<string, TerminalLastCommand>>({});
   const replayingRef = useRef(false);
@@ -415,8 +420,14 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
   );
   const terminalMounted = Boolean(effectiveTerminalId && activeTerminal);
 
+  useEffect(() => {
+    if (selectionRef && activeTerminalId) selectionRef.current.set(workspace, activeTerminalId);
+  }, [activeTerminalId, selectionRef, workspace]);
+
+  // A standalone PTY does not change when the background chat changes.
+  const spawnSessionId = isStandalone ? undefined : sessionId;
   const createTerminal = useCallback(async () => {
-    if (!workspace && !sessionId) {
+    if (!workspace && !spawnSessionId) {
       pushToast("warn", "没有可用工作区，无法创建终端");
       return;
     }
@@ -428,7 +439,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
       const rows = dims && dims.rows >= 6 ? dims.rows : 28;
       const info = await terminalRpc.call("terminal/create", {
         workspace: workspace || undefined,
-        session_id: sessionId || undefined,
+        session_id: spawnSessionId || undefined,
         cols,
         rows,
       });
@@ -444,7 +455,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     } finally {
       setSpawning(false);
     }
-  }, [workspace, sessionId, pushToast]);
+  }, [workspace, spawnSessionId, pushToast]);
 
   const refreshTerminals = useCallback(
     async (allowAutoSpawn = false) => {
@@ -459,7 +470,12 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
         setLoading(true);
         setError(null);
         try {
-          const res = await terminalRpc.call("terminal/list", {});
+          const res = await queryClient.fetchQuery({
+            queryKey: ["terminal-list", "standalone"],
+            queryFn: () => terminalRpc.call("terminal/list", {}),
+            staleTime: 0,
+            retry: false,
+          });
           const found = (res.terminals ?? []).find((t) => t.terminal_id === standaloneTerminalId);
           setTerminals(found ? [found] : []);
           if (!found) {
@@ -489,12 +505,14 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
         const res = await terminalRpc.call("terminal/list", { workspace });
         const list = res.terminals ?? [];
         setTerminals(list);
+        const saved = selectionRef?.current.get(workspace);
         setActiveTerminalId((cur) => {
-          if (cur && list.some((t) => t.terminal_id === cur)) return cur;
+          const preferred = cur ?? saved;
+          if (preferred && list.some((t) => t.terminal_id === preferred)) return preferred;
           const alive = list.find((t) => t.alive);
           return alive?.terminal_id ?? list[0]?.terminal_id ?? null;
         });
-        const spawnKey = `${workspace}::${sessionId ?? ""}`;
+        const spawnKey = `${workspace}::${spawnSessionId ?? ""}`;
         if (
           allowAutoSpawn &&
           autoSpawnIfEmpty &&
@@ -511,7 +529,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
         setLoading(false);
       }
     },
-    [standaloneTerminalId, connectionState, workspace, sessionId, autoSpawnIfEmpty, createTerminal],
+    [standaloneTerminalId, connectionState, workspace, spawnSessionId, autoSpawnIfEmpty, createTerminal, selectionRef, queryClient],
   );
 
   const restartStandaloneTerminal = useCallback(async () => {
@@ -662,7 +680,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     // Initial fit on next animation frame so container layout is settled
     const rafId = requestAnimationFrame(() => {
       fitAndScheduleResize(true);
-      if (!disposed) term.focus();
+      if (!disposed && visibleRef.current) term.focus();
     });
 
     const resizeObserver = new ResizeObserver(() => {
@@ -739,12 +757,10 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
       return false;
     });
 
-    writeQueueRef.current = Promise.resolve();
     let lastWriteErrMsg: string | null = null;
     let lastWriteErrAt = 0;
 
     const reportWriteError = (err: unknown) => {
-      if (disposed) return;
       const msg = err instanceof Error ? err.message : String(err);
       const now = Date.now();
       if (msg === lastWriteErrMsg && now - lastWriteErrAt < 3000) return;
@@ -761,9 +777,9 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
       for (let offset = 0; offset < bytes.length; offset += MAX_CHUNK) {
         chunks.push(bytes.subarray(offset, offset + MAX_CHUNK));
       }
-      writeQueueRef.current = writeQueueRef.current.then(async () => {
+      const previous = pendingWrites.get(effectiveTerminalId) ?? Promise.resolve();
+      const write = previous.then(async () => {
         for (const chunk of chunks) {
-          if (disposed) return;
           try {
             await terminalRpc.call("terminal/write", {
               terminal_id: effectiveTerminalId,
@@ -774,6 +790,10 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
             return;
           }
         }
+      });
+      pendingWrites.set(effectiveTerminalId, write);
+      void write.finally(() => {
+        if (pendingWrites.get(effectiveTerminalId) === write) pendingWrites.delete(effectiveTerminalId);
       });
     };
     writeToPtyRef.current = enqueueWrite;
@@ -827,7 +847,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     let cancelled = false;
     let activeSub: ActiveSubscription | null = null;
 
-    if (term.cols > 0 && term.rows > 0) {
+    if (visibleRef.current && term.cols > 0 && term.rows > 0) {
       void terminalRpc
         .call("terminal/resize", {
           terminal_id: effectiveTerminalId,

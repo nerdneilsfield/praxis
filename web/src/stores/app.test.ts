@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   computeCommittedBytesForTurn,
   JAPANESE_PALETTES,
+  resolveInitialActiveTabs,
   sessionTabKey,
   terminalTabKey,
   useAppStore,
@@ -1052,5 +1053,114 @@ describe("app store session synchronization invariants", () => {
       replyId: undefined,
     });
     store.clearPendingForumTarget();
+  });
+
+  test("resolveInitialActiveTabs restores most recently active session or terminal tab from tabMru", () => {
+    const terms = [{ id: "term-1", title: "zsh", workspace: "/repo/a" }];
+
+    // Restores most recently active session instead of always picking openTabs[0]
+    expect(
+      resolveInitialActiveTabs(["s1", "s2", "s3"], terms, [
+        sessionTabKey("s3"),
+        sessionTabKey("s1"),
+      ]),
+    ).toEqual({ activeSessionId: "s3", activeTerminalTabId: null });
+
+    // Restores active terminal tab while keeping fallback session from MRU
+    expect(
+      resolveInitialActiveTabs(["s1", "s2"], terms, [
+        terminalTabKey("term-1"),
+        sessionTabKey("s2"),
+        sessionTabKey("s1"),
+      ]),
+    ).toEqual({ activeSessionId: "s2", activeTerminalTabId: "term-1" });
+
+    // Skips stale MRU keys and falls back to the latest open tab
+    expect(
+      resolveInitialActiveTabs(["s1", "s2"], [], [sessionTabKey("deleted")]),
+    ).toEqual({ activeSessionId: "s2", activeTerminalTabId: null });
+  });
+
+  test("pruneTerminalTabs keeps active chat tab and falls back via MRU when active terminal dies", () => {
+    const store = useAppStore.getState();
+    store.openTerminalTab({ id: "prune-dead", title: "zsh", workspace: "/repo/a" });
+    store.openTerminalTab({ id: "prune-live", title: "zsh", workspace: "/repo/a" });
+    store.selectSession("prune-chat", { workspace: "/repo/a" });
+
+    // Pruning a dead background terminal while viewing a chat tab must not hijack focus to a live terminal.
+    store.pruneTerminalTabs(new Set(["prune-live"]));
+    expect(useAppStore.getState().activeSessionId).toBe("prune-chat");
+    expect(useAppStore.getState().activeTerminalTabId).toBeNull();
+
+    // Switching to a terminal tab and pruning it must fall back to the previous MRU chat tab.
+    store.selectTerminalTab("prune-live");
+    expect(useAppStore.getState().activeTerminalTabId).toBe("prune-live");
+    store.pruneTerminalTabs(new Set());
+    expect(useAppStore.getState().activeTerminalTabId).toBeNull();
+    expect(useAppStore.getState().activeSessionId).toBe("prune-chat");
+
+    store.removeSessionUiState("prune-chat", { purge: true });
+  });
+
+  for (const action of ["close", "delete", "prune"] as const) {
+    test(`${action} active chat restores the previous terminal and preserves the background chat`, () => {
+      const store = useAppStore.getState();
+      store.selectSession("older");
+      store.openTerminalTab({ id: "shell", title: "zsh", workspace: "/repo" });
+      store.selectSession("latest");
+      if (action === "close") store.closeTab("latest");
+      if (action === "delete") store.removeSessionUiState("latest", { purge: true });
+      if (action === "prune") store.pruneDeletedSessions(new Set(["older"]));
+      expect(useAppStore.getState().activeTerminalTabId).toBe("shell");
+      expect(useAppStore.getState().activeSessionId).toBe("older");
+      store.closeTab("older");
+      expect(useAppStore.getState().activeTerminalTabId).toBe("shell");
+      expect(useAppStore.getState().activeSessionId).toBeNull();
+      store.closeTerminalTab("shell");
+    });
+  }
+
+  test("closing tabs to the right persists the newly focused pivot ahead of pinned tabs", () => {
+    const store = useAppStore.getState();
+    const pivot = sessionTabKey("pivot");
+    const pinned = terminalTabKey("pinned");
+    store.selectSession("pivot");
+    store.openTerminalTab({ id: "pinned", title: "sh", workspace: "/repo" });
+    store.togglePinTab(pinned);
+    store.selectSession("right");
+    store.closeTabsToRight([pinned, pivot, sessionTabKey("right")], pivot);
+    expect(useAppStore.getState().tabMru[0]).toBe(pivot);
+    store.closeTerminalTab("pinned");
+    store.closeTab("pivot");
+  });
+
+  test("returning to chat from a terminal restores the chat in MRU", () => {
+    const store = useAppStore.getState();
+    store.selectSession("return-chat");
+    store.openTerminalTab({ id: "return-term", title: "sh", workspace: "/repo" });
+    store.setViewMode("chat");
+    expect(useAppStore.getState().tabMru[0]).toBe(sessionTabKey("return-chat"));
+    store.closeTerminalTab("return-term");
+    store.closeTab("return-chat");
+  });
+
+  test("closeTerminalTab returns to the previous MRU chat or terminal tab", () => {
+    const store = useAppStore.getState();
+    store.openTerminalTab({ id: "close-term-1", title: "zsh", workspace: "/repo/a" });
+    store.selectSession("close-chat-1", { workspace: "/repo/a" });
+    store.openTerminalTab({ id: "close-term-2", title: "zsh", workspace: "/repo/a" });
+
+    // Closing close-term-2 should return to close-chat-1 (top MRU), not blindly jump to close-term-1.
+    store.closeTerminalTab("close-term-2");
+    expect(useAppStore.getState().activeTerminalTabId).toBeNull();
+    expect(useAppStore.getState().activeSessionId).toBe("close-chat-1");
+
+    // Switching back to close-term-1 and closing it also returns to close-chat-1.
+    store.selectTerminalTab("close-term-1");
+    store.closeTerminalTab("close-term-1");
+    expect(useAppStore.getState().activeTerminalTabId).toBeNull();
+    expect(useAppStore.getState().activeSessionId).toBe("close-chat-1");
+
+    store.removeSessionUiState("close-chat-1", { purge: true });
   });
 });

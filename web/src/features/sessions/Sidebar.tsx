@@ -28,6 +28,7 @@ import {
 import { rpc } from "../../rpc/client";
 import type { SessionSummary } from "../../rpc/types.generated";
 import {
+  selectVisibleChatId,
   useAppStore,
   useSuspendNativeBrowser,
   type SidebarSessionFilter,
@@ -92,6 +93,7 @@ function parseLiveMeta(encoded: string | undefined): {
 
 export const Sidebar: React.FC = () => {
   const queryClient = useQueryClient();
+  const visibleChatId = useAppStore(selectVisibleChatId);
   const activeSessionId = useAppStore((s) => s.activeSessionId);
   const activeSessionWorkspace = useAppStore((s) =>
     s.activeSessionId ? s.sessionWorkspaces[s.activeSessionId] : undefined,
@@ -874,7 +876,7 @@ export const Sidebar: React.FC = () => {
       (k) => k.waiting || (waitingBySession.get(k.session_id) ?? 0) > 0,
     );
     const expanded = Boolean(expandedParents[s.session_id]) || hasWaitingDescendant;
-    const isActive = s.session_id === activeSessionId;
+    const isActive = s.session_id === visibleChatId;
     const isPinned = pinnedSet.has(s.session_id);
     const isArchived = Boolean(s.archived_at);
     const isAcp = s.backend === "acp";

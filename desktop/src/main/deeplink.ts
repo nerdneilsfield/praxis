@@ -117,7 +117,8 @@ function defaultExistsDir(candidate: string): boolean {
 
 export function extractLaunchTargets(
   argv: readonly string[],
-  existsDir: (p: string) => boolean = defaultExistsDir,
+  cwd = process.cwd(),
+  defaultApp = Boolean(process.defaultApp),
 ): { deepLinks: ParsedDeepLink[]; workspaceDir?: string } {
   const deepLinks: ParsedDeepLink[] = [];
   let workspaceDir: string | undefined;
@@ -147,12 +148,13 @@ export function extractLaunchTargets(
     }
 
     // Skip Electron dev script entrypoint (e.g. `electron .` or `electron dist/main/index.js`).
-    if (i === 1 && (trimmed === "." || trimmed === "./" || SCRIPT_EXT_RE.test(trimmed))) {
+    if (defaultApp && i === 1 && (trimmed === "." || trimmed === "./" || SCRIPT_EXT_RE.test(trimmed))) {
       continue;
     }
 
-    if (!workspaceDir && !CONTROL_CHAR_RE.test(trimmed) && existsDir(trimmed)) {
-      workspaceDir = path.resolve(trimmed);
+    if (!workspaceDir && !CONTROL_CHAR_RE.test(trimmed)) {
+      const candidate = path.resolve(cwd, trimmed);
+      if (defaultExistsDir(candidate)) workspaceDir = candidate;
     }
   }
 

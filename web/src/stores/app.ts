@@ -689,14 +689,50 @@ function replaceTabKey(list: string[], oldKey: TabKey, newKey: TabKey, storageKe
   return next;
 }
 
-function loadInitialTabMru(openTabs: string[], openTerminalTabs: StandaloneTerminalTab[]): string[] {
-  const saved = loadSavedTabKeys(TAB_MRU_KEY, MAX_TAB_MRU);
-  if (saved.length > 0) return saved;
-  const seeded = [
-    ...openTabs.map(sessionTabKey),
-    ...openTerminalTabs.map((t) => terminalTabKey(t.id)),
-  ].slice(0, MAX_TAB_MRU);
-  return seeded;
+export function selectVisibleChatId(s: AppStore): string | null {
+  return s.viewMode === "chat" && !s.activeTerminalTabId ? s.activeSessionId : null;
+}
+
+export function resolveInitialActiveTabs(
+  openTabs: string[],
+  openTerminalTabs: StandaloneTerminalTab[],
+  tabMru: string[],
+): { activeSessionId: string | null; activeTerminalTabId: string | null } {
+  const openSessionSet = new Set(openTabs);
+  const openTerminalSet = new Set(openTerminalTabs.map((t) => t.id));
+  const parsedMru = tabMru.map(parseTabKey);
+
+  const mruSession = parsedMru.find(
+    (p): p is { kind: "session"; id: string } =>
+      p?.kind === "session" && openSessionSet.has(p.id),
+  );
+  const fallbackSessionId =
+    mruSession?.id ?? openTabs[openTabs.length - 1] ?? null;
+
+  const topMru = parsedMru.find(
+    (p) =>
+      (p?.kind === "session" && openSessionSet.has(p.id)) ||
+      (p?.kind === "terminal" && openTerminalSet.has(p.id)),
+  );
+  if (topMru?.kind === "terminal") {
+    return {
+      activeSessionId: fallbackSessionId,
+      activeTerminalTabId: topMru.id,
+    };
+  }
+  if (topMru?.kind === "session") {
+    return {
+      activeSessionId: topMru.id,
+      activeTerminalTabId: null,
+    };
+  }
+  return {
+    activeSessionId: fallbackSessionId,
+    activeTerminalTabId:
+      fallbackSessionId === null && openTerminalTabs.length > 0
+        ? openTerminalTabs[openTerminalTabs.length - 1].id
+        : null,
+  };
 }
 
 function saveTabs(tabs: string[]): void {
@@ -958,6 +994,8 @@ interface AppStore {
 
   sessions: Record<string, LiveSessionState>;
   drafts: Record<string, SessionDraft>;
+  submittingSessions: Set<string>;
+  setComposerSubmitting: (sessionId: string, submitting: boolean) => void;
   pendingImageAddsBySession: Record<string, number>;
   decisions: Record<string, PendingDecisionItem>;
   openFileTarget: OpenFileTarget | null;
@@ -1135,6 +1173,38 @@ const MAX_PENDING_COMPOSER_ATTACHES = 10;
 export const useAppStore = create<AppStore>((set, get) => {
   const initialOpenTabs = loadSavedTabs();
   const initialOpenTerminalTabs = loadSavedTerminalTabs();
+  const initialTabMru = loadSavedTabKeys(TAB_MRU_KEY, MAX_TAB_MRU);
+  const initialActive = resolveInitialActiveTabs(
+    initialOpenTabs,
+    initialOpenTerminalTabs,
+    initialTabMru,
+  );
+
+  function focusAfterRemoval(
+    s: AppStore,
+    openTabs: string[],
+    openTerminalTabs: StandaloneTerminalTab[],
+    tabMru: string[],
+    keepKey?: TabKey,
+  ) {
+    const lostSession = s.activeSessionId !== null && !openTabs.includes(s.activeSessionId);
+    const lostTerminal = s.activeTerminalTabId !== null &&
+      !openTerminalTabs.some((t) => t.id === s.activeTerminalTabId);
+    if (!lostSession && !lostTerminal) return { tabMru };
+
+    // A session can be the background context for a terminal or another view.
+    if (!lostTerminal && (s.activeTerminalTabId !== null || s.viewMode !== "chat")) {
+      return { tabMru, activeSessionId: resolveInitialActiveTabs(openTabs, openTerminalTabs, tabMru).activeSessionId };
+    }
+    const next = resolveInitialActiveTabs(openTabs, openTerminalTabs, keepKey ? [keepKey, ...tabMru] : tabMru);
+    const key = next.activeTerminalTabId
+      ? terminalTabKey(next.activeTerminalTabId)
+      : next.activeSessionId ? sessionTabKey(next.activeSessionId) : null;
+    return {
+      ...next,
+      tabMru: key && tabMru[0] !== key ? moveTabMruFront(tabMru, key) : tabMru,
+    };
+  }
 
   const closeTabsMatching = (
     shouldClose: (key: TabKey, s: AppStore) => boolean,
@@ -1173,53 +1243,6 @@ export const useAppStore = create<AppStore>((set, get) => {
     saveTerminalTabs(openTerminalTabs);
     const tabMru = removeTabKeys(s.tabMru, closedKeys, TAB_MRU_KEY, MAX_TAB_MRU);
 
-    const openSessionSet = new Set(openTabs);
-    const openTermSet = new Set(openTerminalTabs.map((t) => t.id));
-    let activeSessionId = s.activeSessionId;
-    let activeTerminalTabId = s.activeTerminalTabId;
-
-    const activeTerminalClosed =
-      activeTerminalTabId !== null && !openTermSet.has(activeTerminalTabId);
-    const activeSessionClosed =
-      activeSessionId !== null && !openSessionSet.has(activeSessionId);
-
-    if (activeTerminalClosed) {
-      activeTerminalTabId = null;
-    }
-    if (activeSessionClosed) {
-      const nextSessionFromMru = tabMru
-        .map(parseTabKey)
-        .find((p): p is { kind: "session"; id: string } => p?.kind === "session" && openSessionSet.has(p.id));
-      activeSessionId = nextSessionFromMru?.id ?? openTabs[openTabs.length - 1] ?? null;
-    }
-
-    // If the currently visible tab was closed, focus the requested pivot/keep tab or top MRU open tab.
-    if (activeTerminalClosed || (s.activeTerminalTabId === null && activeSessionClosed)) {
-      const parsedFallback = fallbackKeepKey ? parseTabKey(fallbackKeepKey) : null;
-      if (parsedFallback?.kind === "terminal" && openTermSet.has(parsedFallback.id)) {
-        activeTerminalTabId = parsedFallback.id;
-      } else if (parsedFallback?.kind === "session" && openSessionSet.has(parsedFallback.id)) {
-        activeSessionId = parsedFallback.id;
-        activeTerminalTabId = null;
-      } else {
-        const topMru = tabMru
-          .map(parseTabKey)
-          .find(
-            (p) =>
-              (p?.kind === "session" && openSessionSet.has(p.id)) ||
-              (p?.kind === "terminal" && openTermSet.has(p.id)),
-          );
-        if (topMru?.kind === "terminal") {
-          activeTerminalTabId = topMru.id;
-        } else if (topMru?.kind === "session") {
-          activeSessionId = topMru.id;
-          activeTerminalTabId = null;
-        } else if (openTerminalTabs.length > 0 && !activeSessionId) {
-          activeTerminalTabId = openTerminalTabs[openTerminalTabs.length - 1].id;
-        }
-      }
-    }
-
     const drafts = cleanupSessionDraft(s.drafts, closedSessionIds);
     const closedSessionSet = new Set(closedSessionIds);
     const pendingComposerAttaches =
@@ -1232,9 +1255,7 @@ export const useAppStore = create<AppStore>((set, get) => {
     set({
       openTabs,
       openTerminalTabs,
-      tabMru,
-      activeSessionId,
-      activeTerminalTabId,
+      ...focusAfterRemoval(s, openTabs, openTerminalTabs, tabMru, fallbackKeepKey),
       ...(drafts !== s.drafts ? { drafts } : {}),
       ...(pendingComposerAttaches.length !== s.pendingComposerAttaches.length
         ? { pendingComposerAttaches }
@@ -1250,41 +1271,14 @@ export const useAppStore = create<AppStore>((set, get) => {
     const removeSet = new Set([sessionTabKey(sessionId)]);
     const tabMru = removeTabKeys(s.tabMru, removeSet, TAB_MRU_KEY, MAX_TAB_MRU);
     const pinnedTabs = removeTabKeys(s.pinnedTabs, removeSet, PINNED_TABS_KEY);
-    let activeSessionId = s.activeSessionId;
-    let activeTerminalTabId = s.activeTerminalTabId;
-    if (activeSessionId === sessionId) {
-      const openSet = new Set(openTabs);
-      const nextMru = tabMru
-        .map(parseTabKey)
-        .find((p): p is { kind: "session"; id: string } => p?.kind === "session" && openSet.has(p.id));
-      activeSessionId = nextMru?.id ?? openTabs[openTabs.length - 1] ?? null;
-    }
-    if (
-      openTabs.length === 0 &&
-      activeSessionId === null &&
-      activeTerminalTabId === null &&
-      s.openTerminalTabs.length > 0
-    ) {
-      const openTermSet = new Set(s.openTerminalTabs.map((t) => t.id));
-      const nextTermMru = tabMru
-        .map(parseTabKey)
-        .find(
-          (p): p is { kind: "terminal"; id: string } =>
-            p?.kind === "terminal" && openTermSet.has(p.id),
-        );
-      activeTerminalTabId =
-        nextTermMru?.id ?? s.openTerminalTabs[s.openTerminalTabs.length - 1].id;
-    }
     const drafts = cleanupSessionDraft(s.drafts, sessionId);
     const pendingComposerAttaches = s.pendingComposerAttaches.filter(
       (item) => item.sessionId !== sessionId,
     );
     return {
       openTabs,
-      tabMru,
       pinnedTabs,
-      activeSessionId,
-      activeTerminalTabId,
+      ...focusAfterRemoval(s, openTabs, s.openTerminalTabs, tabMru),
       ...(drafts !== s.drafts ? { drafts } : {}),
       ...(pendingComposerAttaches.length !== s.pendingComposerAttaches.length
         ? { pendingComposerAttaches }
@@ -1341,12 +1335,12 @@ export const useAppStore = create<AppStore>((set, get) => {
   sessionWorkspaces: {},
   sidebarFilter: loadInitialSidebarFilter(),
   openTabs: initialOpenTabs,
-  activeSessionId: initialOpenTabs[0] ?? null,
+  activeSessionId: initialActive.activeSessionId,
   openTerminalTabs: initialOpenTerminalTabs,
-  activeTerminalTabId: null,
+  activeTerminalTabId: initialActive.activeTerminalTabId,
   pinnedTabs: loadSavedTabKeys(PINNED_TABS_KEY),
   workspaceScopedTabs: loadBoolPref(WORKSPACE_SCOPED_TABS_KEY, false),
-  tabMru: loadInitialTabMru(initialOpenTabs, initialOpenTerminalTabs),
+  tabMru: initialTabMru,
   lastGlobalCursor: 0,
   pinnedSessions: loadStringArray("praxis-pinned-sessions"),
   sessionTags: loadSessionTags(),
@@ -1354,6 +1348,14 @@ export const useAppStore = create<AppStore>((set, get) => {
 
   sessions: {},
   drafts: {},
+  submittingSessions: new Set(),
+  setComposerSubmitting: (sessionId, submitting) =>
+    set((s) => {
+      const submittingSessions = new Set(s.submittingSessions);
+      if (submitting) submittingSessions.add(sessionId);
+      else submittingSessions.delete(sessionId);
+      return { submittingSessions };
+    }),
   pendingImageAddsBySession: {},
   decisions: {},
   openFileTarget: null,
@@ -1620,12 +1622,16 @@ export const useAppStore = create<AppStore>((set, get) => {
     }
     set({ stageNavExpanded });
   },
-  setViewMode: (viewMode) => set({ viewMode, activeTerminalTabId: null }),
-  toggleStudioFullscreen: (target) =>
+  setViewMode: (viewMode) =>
     set((s) => ({
-      viewMode: s.viewMode === target ? "chat" : target,
+      viewMode,
       activeTerminalTabId: null,
+      ...(viewMode === "chat" && s.activeSessionId && s.tabMru[0] !== sessionTabKey(s.activeSessionId)
+        ? { tabMru: moveTabMruFront(s.tabMru, sessionTabKey(s.activeSessionId)) }
+        : {}),
     })),
+  toggleStudioFullscreen: (target) =>
+    get().setViewMode(get().viewMode === target ? "chat" : target),
   setActiveModal: (activeModal) =>
     set((s) => ({
       activeModal,
@@ -1781,7 +1787,6 @@ export const useAppStore = create<AppStore>((set, get) => {
 
       const activeInvalid =
         s.activeSessionId !== null && !validSessionIds.has(s.activeSessionId);
-      const nextActiveSessionId = activeInvalid ? (openTabs[0] ?? null) : s.activeSessionId;
 
       let nextSessions: Record<string, LiveSessionState> | null = null;
       for (const sid of Object.keys(s.sessions)) {
@@ -1829,9 +1834,8 @@ export const useAppStore = create<AppStore>((set, get) => {
       return {
         ...(openTabsChanged ? { openTabs } : {}),
         ...(pinnedTabsChanged ? { pinnedTabs } : {}),
-        ...(tabMruChanged ? { tabMru } : {}),
+        ...focusAfterRemoval(s, openTabs, s.openTerminalTabs, tabMru),
         ...(splitInvalid ? { splitSecondary: null } : {}),
-        ...(activeInvalid ? { activeSessionId: nextActiveSessionId } : {}),
         ...(nextSessions ? { sessions: nextSessions } : {}),
         ...(nextWorkspaces ? { sessionWorkspaces: nextWorkspaces } : {}),
         ...(attachesChanged ? { pendingComposerAttaches: nextAttaches } : {}),
@@ -1951,11 +1955,11 @@ export const useAppStore = create<AppStore>((set, get) => {
       const removeSet = new Set([terminalTabKey(terminalId)]);
       const tabMru = removeTabKeys(s.tabMru, removeSet, TAB_MRU_KEY, MAX_TAB_MRU);
       const pinnedTabs = removeTabKeys(s.pinnedTabs, removeSet, PINNED_TABS_KEY);
-      let activeTerminalTabId = s.activeTerminalTabId;
-      if (activeTerminalTabId === terminalId) {
-        activeTerminalTabId = openTerminalTabs[openTerminalTabs.length - 1]?.id ?? null;
-      }
-      return { openTerminalTabs, tabMru, pinnedTabs, activeTerminalTabId };
+      return {
+        openTerminalTabs,
+        pinnedTabs,
+        ...focusAfterRemoval(s, s.openTabs, openTerminalTabs, tabMru),
+      };
     }),
 
   replaceTerminalTab: (oldId, nextTab) => {
@@ -1994,16 +1998,10 @@ export const useAppStore = create<AppStore>((set, get) => {
       saveTerminalTabs(openTerminalTabs);
       const tabMru = removeTabKeys(s.tabMru, removedKeys, TAB_MRU_KEY, MAX_TAB_MRU);
       const pinnedTabs = removeTabKeys(s.pinnedTabs, removedKeys, PINNED_TABS_KEY);
-      const activeStillAlive =
-        s.activeTerminalTabId !== null &&
-        openTerminalTabs.some((t) => t.id === s.activeTerminalTabId);
       return {
         openTerminalTabs,
-        tabMru,
         pinnedTabs,
-        activeTerminalTabId: activeStillAlive
-          ? s.activeTerminalTabId
-          : (openTerminalTabs[openTerminalTabs.length - 1]?.id ?? null),
+        ...focusAfterRemoval(s, s.openTabs, openTerminalTabs, tabMru),
       };
     }),
 
