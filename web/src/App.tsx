@@ -61,7 +61,6 @@ import {
   type RightDrawerTab,
   type SplitSecondaryState,
 } from "./stores/app";
-import { AttentionPopover } from "./components/AttentionPopover";
 import { LoginView } from "./components/LoginView";
 import {
   DesktopStageNav,
@@ -2601,7 +2600,7 @@ export const App: React.FC = () => {
             <span className="hidden sm:inline">K</span>
           </button>
 
-          <AttentionPopover
+          <NotificationCenter
             sessions={sessionsData?.sessions ?? []}
             openTabs={openTabs}
             decisions={decisions}
@@ -2616,8 +2615,6 @@ export const App: React.FC = () => {
               }
             }}
           />
-
-          <NotificationCenter />
 
           <HeaderOverflowMenu
             connectionState={connectionState}

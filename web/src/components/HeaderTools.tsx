@@ -18,7 +18,6 @@ import {
   MessageSquare,
   MessageSquareText,
   Moon,
-  MoreHorizontal,
   Settings,
   Sparkles,
   Sun,
@@ -578,18 +577,11 @@ export const HeaderOverflowMenu: React.FC<HeaderOverflowMenuProps> = ({
           borderColor: open ? "var(--signal)" : "var(--border-subtle)",
           color: "var(--text-secondary)",
         }}
-        title={`工具、显示与设置（${connText}）`}
+        title="工具、显示与设置"
         aria-label="工具与设置"
         aria-expanded={open}
       >
-        <MoreHorizontal size={15} />
-        <span
-          className="pointer-events-none absolute bottom-1 right-1 h-1.5 w-1.5 rounded-full"
-          style={{
-            background: connColor,
-            boxShadow: "0 0 0 1.5px var(--bg-surface)",
-          }}
-        />
+        <Settings size={15} />
       </button>
 
       {open &&

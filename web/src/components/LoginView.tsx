@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
-import { KeyRound, Loader2, Terminal } from "lucide-react";
+import { KeyRound, Loader2 } from "lucide-react";
+import { HankoMark } from "./HankoMark";
 import { loginWithToken, pairWithCode } from "../rpc/auth";
 
 function formatAuthError(err: unknown, mode: "pair" | "token"): string {
@@ -101,16 +102,7 @@ export const LoginView: React.FC<{
         }}
       >
         <div className="mb-5 flex items-center gap-2.5">
-          <div
-            className="flex h-9 w-9 items-center justify-center rounded-md border"
-            style={{
-              background: "var(--bg-elevated)",
-              borderColor: "var(--border-default)",
-              color: "var(--accent)",
-            }}
-          >
-            <Terminal size={18} />
-          </div>
+          <HankoMark size={36} />
           <div>
             <h1 className="m-0 text-base font-semibold">Praxis Web</h1>
             <div className="text-xs" style={{ color: "var(--text-secondary)" }}>
