@@ -590,6 +590,9 @@ pub struct Session {
     sandbox_noted: i64,
     /// The seq of the newest compaction request of the model already acted on.
     compact_noted: i64,
+    // Consumed by the first turn only, never inherited by queued work.
+    pub(crate) reuse_compact: crate::ops::ReuseCompact,
+    pub(crate) compact_instructions: Option<String>,
     /// Watermark up to which execution/process records are known closed.
     checked_seq: i64,
     /// Cached snapshot and its derived `instructions` / `tools` keyed by `snapshot_id`.
@@ -774,6 +777,8 @@ impl Session {
             mode_noted,
             sandbox_noted,
             compact_noted: 0,
+            reuse_compact: Default::default(),
+            compact_instructions: None,
             checked_seq: 0,
             snapshot_cache: Mutex::new(None),
             stored_config_cache: None,
@@ -2139,6 +2144,7 @@ impl Session {
 
     pub fn compact(&mut self, model: &mut impl Provider) -> Result<ContextStats> {
         self.prepare_turn();
+        let instructions = self.compact_instructions.take();
         let history = self.restore()?;
         let mut units = checkpoint::turn_units(&history);
         let Some(tail) = units.pop().filter(|_| !units.is_empty()) else {
@@ -2150,7 +2156,7 @@ impl Session {
             &history,
             &units,
             &tail,
-            None,
+            instructions.as_deref(),
             None,
             CompactReason::Manual,
         )?;
@@ -2918,7 +2924,11 @@ impl Session {
             .then(|| Delegation::new(self))
             .transpose()?;
         // Automatic compaction stops for the turn once it no longer helps.
-        let mut auto_compact = self.fixed.context.auto_compact > 0.0;
+        let policy = std::mem::take(&mut self.reuse_compact);
+        let mut auto_compact =
+            policy != crate::ops::ReuseCompact::Never && self.fixed.context.auto_compact > 0.0;
+        let mut requested = (policy == crate::ops::ReuseCompact::Always)
+            .then(|| self.compact_instructions.take().unwrap_or_default());
         let mut overflow_stage: u8 = 0;
         let mut empty_replies: u8 = 0;
         let mut continuation_calls = HashMap::new();
@@ -2932,7 +2942,7 @@ impl Session {
             let cached = self.cached_snapshot()?;
             let instructions = &cached.instructions;
             let tools = &cached.tools;
-            let request = self.compact_request()?;
+            let request = requested.take().or(self.compact_request()?);
             let threshold = context_budget::auto_compact_threshold(
                 self.fixed.model.context_window,
                 self.fixed.context.auto_compact,

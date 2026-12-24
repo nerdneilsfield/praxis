@@ -881,6 +881,7 @@ impl Kernels {
                     let cancellation = cancel.clone();
                     match req {
                         Request::AgentSpawn { .. }
+                        | Request::AgentReuse { .. }
                         | Request::AgentList
                         | Request::AgentStatus { .. }
                         | Request::AgentWait { .. }
@@ -1845,6 +1846,7 @@ impl Kernels {
                                         )?)?
                                     }
                                     Request::AgentSpawn { .. }
+                                    | Request::AgentReuse { .. }
                                     | Request::AgentList
                                     | Request::AgentStatus { .. }
                                     | Request::AgentWait { .. }
@@ -3583,6 +3585,35 @@ fn serve_agent(
                     stream,
                     Err(host::failure("denied", "nested delegation is not allowed")),
                 );
+            }
+        }
+        Request::AgentReuse {
+            target,
+            prompt,
+            compact,
+            instructions,
+            notify,
+        } => {
+            if !hosted {
+                host::respond(
+                    stream,
+                    Err(host::failure("invalid", "agent.reuse requires a daemon")),
+                );
+            } else {
+                let result = daemon_call::<_, AgentSpawnResult>(
+                    &history.state,
+                    "agent/reuse",
+                    crate::rpc::types::AgentReuseParams {
+                        session_id: history.session.clone(),
+                        target,
+                        prompt,
+                        compact,
+                        instructions,
+                        notify,
+                    },
+                )
+                .map(|res| json!(res));
+                host::respond(stream, result);
             }
         }
         Request::AgentList => {

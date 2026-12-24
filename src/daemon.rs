@@ -3744,7 +3744,12 @@ impl OpError {
             || message.contains("no assistant reply")
         {
             RpcErrorCode::NotFound
-        } else if message.starts_with("max_running ") {
+        } else if message.starts_with("max_running ")
+            || matches!(
+                message.as_str(),
+                "max_wake_depth reached" | "max_unattended_wakes reached"
+            )
+        {
             RpcErrorCode::Limit
         } else if message.contains("in progress") || message.contains("active work:") {
             RpcErrorCode::Busy
@@ -6892,16 +6897,19 @@ pub(crate) fn agent_list_op(
     let rows = history::children_of(&svc.state, caller).map_err(OpError::classify)?;
     let mut agents = Vec::new();
     for (id, name) in rows {
-        agents.push(
-            history::describe_agent(
-                &svc.state,
-                &id,
-                name.as_deref(),
-                child_running(svc, &id),
-                None,
-            )
-            .map_err(OpError::classify)?,
-        );
+        let mut row = history::describe_agent(
+            &svc.state,
+            &id,
+            name.as_deref(),
+            child_running(svc, &id),
+            None,
+        )
+        .map_err(OpError::classify)?;
+        let hints = history::agent_snapshot(&svc.state, &id).map_err(OpError::classify)?;
+        row.as_object_mut()
+            .unwrap()
+            .extend(hints.as_object().unwrap().clone());
+        agents.push(row);
     }
     Ok(agents)
 }
@@ -6924,6 +6932,54 @@ pub(crate) fn agent_status_op(
         None,
     )
     .map_err(OpError::classify)
+}
+
+pub(crate) fn agent_reuse_op(
+    svc: &Service,
+    params: crate::rpc::types::AgentReuseParams,
+) -> std::result::Result<String, OpError> {
+    use crate::{ops::ReuseCompact, rpc::types::RpcErrorCode};
+    let caller = &params.session_id;
+    let id = history::resolve_session(&svc.state, &params.target).map_err(OpError::classify)?;
+    require_child_op(svc, caller, &id)?;
+    if params.prompt.as_ref().is_some_and(|p| p.trim().is_empty()) {
+        return Err(OpError::new(
+            RpcErrorCode::Invalid,
+            "reuse prompt cannot be empty",
+        ));
+    }
+    if params.compact != ReuseCompact::Always
+        && (params.prompt.is_none() || params.instructions.is_some())
+    {
+        return Err(OpError::new(
+            RpcErrorCode::Invalid,
+            "compaction instructions or compact-only requests require always",
+        ));
+    }
+    if params.compact == ReuseCompact::Always && is_acp_session(&svc.state, &id) {
+        return Err(OpError::new(
+            RpcErrorCode::Invalid,
+            "ACP sessions do not support native compaction",
+        ));
+    }
+    wait_for_turn_cleanup(svc, &id);
+    let turn = sender_turn(svc, caller);
+    let send = AgentSend {
+        text: params.prompt.as_deref().unwrap_or_default(),
+        how: "queue",
+        from: caller,
+        from_name: session_name(svc, caller),
+        sender_depth: sender_depth(svc, caller),
+        sender_turn: &turn,
+        callback: false,
+        retain_when_idle: false,
+        notify: params.notify,
+        question_id: None,
+        origin: None,
+        claim_due_schedule: None,
+    };
+    post_queue_inner(svc, &id, &send, Some(&params)).map_err(OpError::classify)?;
+    Ok(id)
 }
 
 pub(crate) fn agent_send_op(
@@ -7415,6 +7471,15 @@ fn noop_posted() -> Posted {
 }
 
 fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
+    post_queue_inner(svc, id, send, None)
+}
+
+fn post_queue_inner(
+    svc: &Service,
+    id: &str,
+    send: &AgentSend<'_>,
+    reuse: Option<&crate::rpc::types::AgentReuseParams>,
+) -> Result<Posted> {
     let depth = message_depth(send);
     let auto = send.from == "auto";
     let is_quota_park = send
@@ -7432,6 +7497,20 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
     let mut guard = slot.entry.lock().unwrap();
     if guard.undoing {
         return Err(format!("session {id} has an undo in progress").into());
+    }
+    if reuse.is_some() {
+        if guard.working || guard.user_paused || guard.queue_paused || !guard.queue.is_empty() {
+            return Err(format!("session {id} has work in progress or is paused").into());
+        }
+        if history::is_archived(&svc.state, id)? {
+            return Err("archived session cannot be reused".into());
+        }
+        if history::worktree_removed(&svc.state, id)? {
+            return Err(format!("session {id} worktree was removed").into());
+        }
+        if depth_blocked(svc, send) {
+            return Err("max_wake_depth reached".into());
+        }
     }
     if auto && history::auto_state_at(&svc.state, id)?.is_none() {
         return Ok(noop_posted());
@@ -7473,33 +7552,53 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
         None
     };
     if unattended.is_some_and(|count| count >= agents.max_unattended_wakes) {
+        if reuse.is_some() {
+            return Err("max_unattended_wakes reached".into());
+        }
         let posted = retain_send(svc, &slot, &mut guard, send, depth)?;
         if posted.seq > 0 {
             publish_unattended_limit(svc, &slot, &mut guard)?;
         }
         return Ok(posted);
     }
-    let next_id = session.next_turn()?;
-    let Some(event) = claim_or_append_send(
-        svc,
-        &slot,
-        &mut guard,
-        send,
-        "inbox_queued",
-        send_payload(send, depth, None),
-    )?
-    else {
-        return Ok(noop_posted());
+    if let Some(params) = reuse {
+        if params.prompt.is_some() {
+            session.reuse_compact = params.compact;
+        }
+        session.compact_instructions = params.instructions.clone();
+    }
+    let compact_only = reuse.is_some_and(|p| p.prompt.is_none());
+    let (op, turn, source_seq, injected) = if compact_only {
+        let turn = Turn::new(format!("compact-{:x}", rand::random::<u64>()), false, depth);
+        (TurnOp::Compact {}, turn, None, Vec::new())
+    } else {
+        let next_id = session.next_turn()?;
+        let Some(event) = claim_or_append_send(
+            svc,
+            &slot,
+            &mut guard,
+            send,
+            "inbox_queued",
+            send_payload(send, depth, None),
+        )?
+        else {
+            return Ok(noop_posted());
+        };
+        guard.delivering.insert(event.seq);
+        let turn = Turn::new(next_id, !is_acp_session(&svc.state, id), depth);
+        publish_question_asked(svc, &slot, &mut guard, send, &turn.id);
+        arm_notify(svc, id, send, event.seq, Some(&turn.id));
+        (
+            TurnOp::Message(send.text.to_owned()),
+            turn,
+            Some(event.seq),
+            guard.take_injected(),
+        )
     };
     if let Some(count) = unattended {
         history::set_unattended(&svc.state, &slot.id, count + 1)?;
     }
-    guard.delivering.insert(event.seq);
-    let injected = guard.take_injected();
-    let turn = Turn::new(next_id, !is_acp_session(&svc.state, id), depth);
     let turn_id = turn.id.clone();
-    publish_question_asked(svc, &slot, &mut guard, send, &turn_id);
-    arm_notify(svc, id, send, event.seq, Some(&turn_id));
     guard.active = Some(Arc::clone(&turn));
     guard.working = true;
     session.set_event_lock(Arc::clone(&slot.event_lock));
@@ -7509,9 +7608,9 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
     drop(lifecycle);
     svc.notify_turn_change();
     let work = Work {
-        op: TurnOp::Message(send.text.to_owned()),
+        op,
         images: Vec::new(),
-        source_seq: Some(event.seq),
+        source_seq,
         origin: send.origin.cloned(),
         from: Some(send.from.to_owned()),
         from_name: send.from_name.clone(),
@@ -7523,14 +7622,14 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
         tracing::info!(
             session_id = %id,
             turn_id = %turn_id,
-            delivery_seq = event.seq,
+            delivery_seq = source_seq.unwrap_or_default(),
             "quota_park wake started turn"
         );
     }
     let svc = svc.clone();
     thread::spawn(move || drive(session, config, slot, work, svc));
     Ok(Posted {
-        seq: event.seq,
+        seq: source_seq.unwrap_or_default(),
         duplicate: false,
         retained: false,
         turn_id: Some(turn_id),

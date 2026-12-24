@@ -1112,10 +1112,13 @@ fn idle_child_releases_interpreters_and_resumes_with_history() -> Result<()> {
     let _exec = exec(&layout, &gateway.base_url(), false, "check cleanup")?;
     gateway.request(Duration::from_secs(10))?;
     gateway.respond(python(
-        "child = await praxis.spawn('record pids')\nprint(await child.wait())",
+        "child = await praxis.spawn('record pids', name='pid-worker')\nprint(await child.wait())",
     ))?;
     let child = gateway.request(Duration::from_secs(10))?;
     assert_eq!(user_text(&child), "record pids");
+    let (id, _, owner) = children(&layout.state)?.remove(0);
+    let followup = json!({"session_id": owner, "target": id, "prompt":"must not queue"});
+    assert!(rpc_failure(&layout.state, "agent/reuse", followup.clone())?.contains("busy"));
     gateway.respond(function_call("echo $$ > shell.pid"))?;
     gateway.request(Duration::from_secs(10))?;
     gateway.respond(python(
@@ -1143,6 +1146,7 @@ fn idle_child_releases_interpreters_and_resumes_with_history() -> Result<()> {
         r#"previous_id = child.id
 child, = await praxis.agents()
 assert child.id == previous_id and (await child.status()).status == 'idle'
+assert child.snapshot["last_task"] == "record pids" and child.snapshot["context_window"] > 0
 assert not (await child.inbox.list())['paused']
 delivery = await child.send_message('verify the recorded processes')
 assert (await delivery.wait()).state == 'delivered'
@@ -1154,6 +1158,44 @@ print('FOLLOWUP', await child.wait())"#,
     gateway.respond(final_answer("verified"))?;
     let parent = gateway.request(Duration::from_secs(10))?;
     assert!(tool_blob(&parent).contains("FOLLOWUP verified"));
+    gateway.respond(python(
+        "print('COMPACT', await child.compact('retain process records'))",
+    ))?;
+    let summary = gateway.request(Duration::from_secs(10))?;
+    assert!(
+        summary.to_string().contains("retain process records"),
+        "{}",
+        tool_blob(&summary)
+    );
+    gateway.respond(final_answer("PID history"))?;
+    let parent = gateway.request(Duration::from_secs(10))?;
+    assert!(
+        tool_blob(&parent).contains("COMPACT"),
+        "{}",
+        tool_blob(&parent)
+    );
+    gateway.respond(python("child = await praxis.reuse('pid-worker', 'new task', compact='always', instructions='retain verification')\nassert child.id == previous_id\nprint('RESULT', await child.wait())"))?;
+    let summary = gateway.request(Duration::from_secs(10))?;
+    assert!(
+        summary.to_string().contains("retain verification"),
+        "{}",
+        tool_blob(&summary)
+    );
+    gateway.respond(final_answer("PID-VERIFIED"))?;
+    let resumed = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(&resumed, "new task"), "{}", tool_blob(&resumed));
+    assert!(resumed.to_string().contains("PID-VERIFIED"));
+    gateway.respond(final_answer("completed"))?;
+    let parent = gateway.request(Duration::from_secs(10))?;
+    assert!(tool_blob(&parent).contains("RESULT completed"));
+    gateway.respond(python("child = await praxis.reuse(child, 'verify again', compact='never')\nprint(await child.wait())"))?;
+    let resumed = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(&resumed, "verify again") && has_user(&resumed, "new task"));
+    gateway.respond(final_answer("checked again"))?;
+    let parent = gateway.request(Duration::from_secs(10))?;
+    assert!(tool_blob(&parent).contains("checked again"));
+    rpc_request(&layout.state, "inbox/pause", json!({"session_id": id}))?;
+    assert!(rpc_failure(&layout.state, "agent/reuse", followup)?.contains("paused"));
     gateway.respond(final_answer("ok"))?;
     Ok(())
 }

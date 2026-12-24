@@ -265,6 +265,11 @@ export type WorkspaceGitActionParams1 =
  */
 export type WorkspacePrActionKind = "create" | "failed_logs" | "merge";
 /**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "ReuseCompact".
+ */
+export type ReuseCompact = "auto" | "always" | "never";
+/**
  * How a scheduled prompt repeats.
  *
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -2758,6 +2763,20 @@ export interface AgentStatusResult {
   agent: unknown;
 }
 /**
+ * Start an idle child by reference. Omitting the prompt requests compaction only.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "AgentReuseParams".
+ */
+export interface AgentReuseParams {
+  session_id: string;
+  target: string;
+  prompt?: string | null;
+  compact?: "auto" | "always" | "never";
+  instructions?: string | null;
+  notify?: boolean | null;
+}
+/**
  * Parameters for `agent/send` and `session/send`.
  *
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -4654,6 +4673,7 @@ export interface RpcMethodMap {
   "session/worktreeRemove": { params: SessionWorktreeRemoveParams; result: EmptyResult };
   "agent/list": { params: AgentCallerParams; result: AgentListResult };
   "agent/status": { params: AgentTargetParams; result: AgentStatusResult };
+  "agent/reuse": { params: AgentReuseParams; result: AgentSpawnResult };
   "agent/send": { params: AgentSendParams; result: AgentSendResult };
   "agent/cancel": { params: AgentCancelParams; result: EmptyResult };
   "session/peers": { params: AgentCallerParams; result: SessionPeersResult };

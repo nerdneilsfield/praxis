@@ -3650,6 +3650,35 @@ pub(crate) fn turn_watch(state: &Path, session: &str) -> Result<TurnWatch> {
     }
 }
 
+pub(crate) fn is_archived(state: &Path, id: &str) -> Result<bool> {
+    let db = open_state(state)?;
+    Ok(db.query_row(
+        "SELECT archived_at IS NOT NULL FROM sessions WHERE id=?1",
+        [id],
+        |row| row.get(0),
+    )?)
+}
+
+/// Read persisted hints for the picker without restoring every child's prompt.
+pub(crate) fn agent_snapshot(state: &Path, id: &str) -> Result<Value> {
+    let db = connect(&state.canonicalize()?)?;
+    Ok(db.query_row(
+        "SELECT json_extract(config,'$.model.key'),json_extract(config,'$.model.context_window'),
+                (SELECT at FROM events WHERE session_id=?1 ORDER BY seq DESC LIMIT 1),
+                (SELECT substr(json_extract(payload,'$.content'),1,240) FROM events
+                 WHERE session_id=?1 AND kind='user_message' ORDER BY seq DESC LIMIT 1),
+                (SELECT CASE kind WHEN 'context_compact' THEN json_extract(payload,'$.estimated_after')
+                                  WHEN 'model_usage' THEN json_extract(payload,'$.input_tokens') END
+                 FROM events WHERE session_id=?1 AND kind IN ('model_usage','context_compact','context_fold')
+                 ORDER BY seq DESC LIMIT 1),workspace,archived_at IS NOT NULL
+         FROM sessions WHERE id=?1", [id], |row| Ok(json!({
+            "model": row.get::<_,Option<String>>(0)?, "context_window": row.get::<_,Option<i64>>(1)?,
+            "last_active": row.get::<_,Option<String>>(2)?, "last_task": row.get::<_,Option<String>>(3)?,
+            "context_tokens": row.get::<_,Option<i64>>(4)?, "workspace": row.get::<_,String>(5)?,
+            "archived": row.get::<_,bool>(6)?,
+        })))?)
+}
+
 /// One finished child, as `agent.wait` returns it.
 pub(crate) fn end_row(id: &str, event: &Event) -> Value {
     let (status, text, reason) =

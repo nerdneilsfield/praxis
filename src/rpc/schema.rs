@@ -613,6 +613,14 @@ pub fn document() -> Value {
     add("agent/status", p, r);
 
     let p = generator
+        .subschema_for::<types::AgentReuseParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::AgentSpawnResult>()
+        .to_value();
+    add("agent/reuse", p, r);
+
+    let p = generator
         .subschema_for::<types::AgentSendParams>()
         .to_value();
     let r = generator

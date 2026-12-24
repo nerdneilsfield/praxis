@@ -221,6 +221,7 @@ pub(crate) fn capabilities(
             "help(praxis.schedule.add)",
             daemon.or(control)
         ),
+        entry("agent.reuse", "help(praxis.reuse)", daemon),
         entry("models", "await praxis.models()", None),
         entry("history.search", "await praxis.history.search(query)", None),
         entry(
@@ -417,6 +418,15 @@ pub(crate) enum Request {
         /// Join this group. Omitted copies the caller's group, if it has one.
         #[serde(default)]
         group: Option<String>,
+    },
+    #[serde(rename = "agent.reuse")]
+    AgentReuse {
+        target: String,
+        prompt: Option<String>,
+        #[serde(default)]
+        compact: crate::ops::ReuseCompact,
+        instructions: Option<String>,
+        notify: Option<bool>,
     },
     #[serde(rename = "agent.list")]
     AgentList,

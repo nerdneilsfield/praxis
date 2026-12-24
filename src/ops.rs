@@ -5,6 +5,25 @@ use crate::{
     todo::TodoInput,
 };
 
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ReuseCompact {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
 /// An operation that opens a turn. The writer gives it a turn id.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]

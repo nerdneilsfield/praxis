@@ -5,7 +5,7 @@
 宿主，在另一端收发。不要在导入时缓存这两个变量。句柄只保存 id，可以留给后面的代码块；
 调用本身必须发生在同一次执行里。
 
-子智能体通过 agent.spawn、agent.wait 和 agent.list 调用宿主。delegate 在库内是
+子智能体通过 agent.spawn、agent.reuse、agent.wait 和 agent.list 调用宿主。delegate 在库内是
 spawn 后立即 wait。Session 上的 status、send、cancel、events、watch、unwatch、
 control 和 ask 走 session.*。praxis.reply 回答一个问题。Agent 是 Session 的子类，
 只多一个 wait。
@@ -1410,11 +1410,19 @@ class Session:
         )
 
 class Agent(Session):
-    """一个子会话。比 Session 多一个 wait。"""
+    """子会话。snapshot 是 agents() 列出时的状态，status() 查询实时状态。"""
 
     def __init__(self, id, name=None, *, wire_id=None, _self=False):
         super().__init__(id, name=name, wire_id=wire_id, _self=_self)
         self.data = None
+
+    snapshot: dict | None = None
+
+    async def compact(self, instructions=None):
+        """直接压缩空闲子会话并等待报告，不派发新任务。保留最近一轮。"""
+        await _call("agent.reuse", target=self.id, compact="always", instructions=instructions)
+        self.data = None
+        return await self.wait()
 
     async def wait(self, *, timeout=None):
         """等待本次回合结束并返回答复文本（同时将可选结构化字段更新到 self.data）。失败或取消时抛出对应异常。"""
@@ -1688,6 +1696,22 @@ async def spawn(
         group=group or None,
     )
     return Agent(started["session_id"], name=name)
+
+
+async def reuse(target, prompt, *, compact="auto", instructions=None, notify="auto"):
+    """按名称、ID 或 Agent 续派自己的空闲子会话，返回 Agent。不会新建会话。
+
+    auto 沿用上下文阈值，always 在首个任务请求前压缩历史，可附加 instructions，
+    never 在本轮关闭阈值压缩，仍允许显式压缩和超限恢复。忙碌或暂停时拒绝。
+    """
+    if compact not in ("auto", "always", "never"):
+        raise ValueError("compact must be 'auto', 'always' or 'never'")
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("reuse requires a non-empty prompt")
+    ref = target.id if isinstance(target, Agent) else target
+    result = await _call("agent.reuse", target=ref, prompt=prompt, compact=compact,
+                         instructions=instructions, notify=_notify(notify))
+    return Agent(result["session_id"], name=target.name if isinstance(target, Agent) else None)
 
 
 async def wait(agents, *, any=False, timeout=None):
@@ -2271,7 +2295,12 @@ async def sleep(seconds):
 async def agents():
     """当前会话派生的子智能体。"""
     rows = await _call("agent.list")
-    return [Agent(row["session_id"], name=row.get("name")) for row in rows]
+    agents = []
+    for row in rows:
+        child = Agent(row["session_id"], name=row.get("name"))
+        child.snapshot = row
+        agents.append(child)
+    return agents
 
 
 async def sessions():

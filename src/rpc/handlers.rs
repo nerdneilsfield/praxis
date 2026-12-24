@@ -5406,6 +5406,14 @@ fn to_send_result(
     Ok(result)
 }
 
+pub(super) fn agent_reuse(
+    svc: &Service,
+    params: super::types::AgentReuseParams,
+) -> std::result::Result<AgentSpawnResult, ErrorObjectOwned> {
+    let session_id = daemon::agent_reuse_op(svc, params).map_err(map_op_err)?;
+    Ok(AgentSpawnResult { session_id })
+}
+
 pub(super) fn agent_send(
     svc: &Service,
     params: AgentSendParams,

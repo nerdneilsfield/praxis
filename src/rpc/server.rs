@@ -311,6 +311,7 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
     );
     register_blocking(&mut module, "agent/list", handlers::agent_list);
     register_blocking(&mut module, "agent/status", handlers::agent_status);
+    register_blocking(&mut module, "agent/reuse", handlers::agent_reuse);
     register_blocking(&mut module, "agent/send", handlers::agent_send);
     register_blocking(&mut module, "agent/cancel", handlers::agent_cancel);
     register_blocking(&mut module, "session/peers", handlers::session_peers);

@@ -2096,6 +2096,19 @@ pub struct SessionWorktreeRemoveParams {
     pub origin: Option<Origin>,
 }
 
+/// Start an idle child by reference. Omitting the prompt requests compaction only.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentReuseParams {
+    pub session_id: String,
+    pub target: String,
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub compact: crate::ops::ReuseCompact,
+    pub instructions: Option<String>,
+    pub notify: Option<bool>,
+}
+
 /// Result for `agent/spawn`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct AgentSpawnResult {

@@ -12,18 +12,30 @@ All calls are async Python (`praxis` module). A child is a full session with its
 When working through the daemon, look for a child that already knows the code, experiment or failure. Keep its handle or recover it by ID from `await praxis.agents()` after a reset. Save model fork handles separately, since the list only includes spawned children. Check the workspace, worktree and requested model still fit. Use a fresh child for unrelated work, an independent review, or parallel tasks that need isolation.
 
 ```python
-# Follow up with a known child after its previous task finished.
-children = await praxis.agents()
-child = next(a for a in children if a.id == child_id)
-if (await child.status()).status == "idle" and not (await child.inbox.list())["paused"]:
-    delivery = await child.send_message("Now fix the race you found and rerun its test.")
-    if (await delivery.wait()).state == "delivered":
-        print(await child.wait())
+for child in await praxis.agents():
+    print(child.id, child.name, child.snapshot)
+
+child = await praxis.reuse("daemon-review", "Fix the race you found and rerun its test.")
+print(await child.wait())
 ```
 
-Send the new objective, changed constraints and acceptance checks. Recheck files that may have changed. History survives idle, but shell variables, Python objects and working directories reset. Respect paused queues and user stops. For a busy child, queue a follow-up only when it should run after current work. Delivery confirms receipt. If multiple turns are possible, match the result with `await child.report(turn_id=delivery.turn_id)` after completion.
+The snapshot includes status, workspace, model, a short last task excerpt, last activity and context hints. Token counts reflect the latest recorded input or compaction estimate and can be missing. Pass the child handle, ID or name. The daemon checks ownership and rejects busy, paused or archived sessions without queuing a message. Respect user stops. Use `send_message` for intentional queueing and `report(turn_id=delivery.turn_id)` to distinguish multiple turns.
 
-Keep useful context intact by default. For a small follow-up, send it directly without compacting. Automatic compaction, when enabled, folds older outputs first. For a noisy history, ask the child to run `await praxis.context.compact("Keep the new task, constraints, tested revisions, failures and next checks")` before proceeding. This takes effect before its next model request. Calling it in the parent compacts the parent. A stable prefix may help provider caching, but cache hits are not guaranteed.
+Send the new objective, changed constraints and acceptance checks. Recheck changed files. History survives idle, but shell variables, Python objects and working directories reset. A stable prefix may help provider caching. Cache hits are not guaranteed.
+
+Default `compact="auto"` follows the session threshold. `compact="never"` disables threshold compaction for this turn only. Explicit requests and context overflow recovery still apply. For noisy native sessions choose one of these operations:
+
+```python
+# Compact an idle child now and wait for its report. The latest turn stays intact.
+print(await child.compact("Keep verified fixes and pending tests."))
+
+# Or compact and continue in one turn, with no intervening dispatch.
+child = await praxis.reuse(child, "Check the timeout path.", compact="always",
+                           instructions="Keep the race analysis and failed experiments.")
+print(await child.wait())
+```
+
+`praxis.context.compact()` targets the calling session. External ACP agents manage their own context and cannot be forcibly compacted here.
 
 ## Start a new child
 
