@@ -1041,9 +1041,35 @@ pub(crate) async fn wait_until_stopped_async(state: &Path) -> Result<()> {
     Ok(())
 }
 
+// Each concurrent turn holds interpreter pipes, client sockets and database handles.
+// A launchd soft limit of 256 can be exhausted well before the agent limit.
+fn raise_descriptor_limit() -> std::io::Result<()> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both calls receive a valid stack-owned rlimit, and the hard limit is unchanged.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let target = limit.rlim_max.min(4096);
+        if limit.rlim_cur < target {
+            limit.rlim_cur = target;
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Listen on the socket of this state directory until the process ends.
 pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
+    if let Err(error) = raise_descriptor_limit() {
+        tracing::warn!(%error, "could not raise daemon file descriptor limit");
+    }
     fs::create_dir_all(state)?;
     let state = state.canonicalize()?;
     tracing::info!(
