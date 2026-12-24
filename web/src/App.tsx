@@ -88,7 +88,7 @@ import { SplitSessionPicker } from "./components/SplitSessionPicker";
 import { TabBar, computeVisibleTabs } from "./components/TabBar";
 import { Sidebar } from "./features/sessions/Sidebar";
 import { ExportChatButton, Timeline } from "./features/chat/Timeline";
-import { Composer } from "./features/chat/Composer";
+import { Composer, sessionModelSettings } from "./features/chat/Composer";
 import { BtwDrawer } from "./features/chat/BtwDrawer";
 import { executeSlashOrBang } from "./features/chat/slashCommands";
 import type { SavedAgentProfile } from "./features/scripts/WorkspaceScriptsPanel";
@@ -1442,10 +1442,7 @@ export const App: React.FC = () => {
   const activeUsage = (activeUsageRaw ?? EMPTY_RECORD) as Record<string, unknown>;
   const activeMode =
     typeof activeShow.mode === "string" ? activeShow.mode : undefined;
-  const activeModel =
-    liveMeta.model || (typeof activeShow.model === "string" ? activeShow.model : "");
-  const activeEffort =
-    liveMeta.effort || (typeof activeShow.effort === "string" ? activeShow.effort : "");
+  const { model: activeModel, effort: activeEffort } = sessionModelSettings(activeShow, liveMeta);
   const activePermPreset = derivePermissionsPreset(activeShow.permissions);
   const usageCtx =
     activeUsage.context && typeof activeUsage.context === "object"

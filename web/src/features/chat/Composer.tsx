@@ -74,6 +74,18 @@ export function resolveSendMode(mode: SendMode, live: { busy: boolean; paused: b
   return live.busy || live.paused ? "queue" : "start";
 }
 
+// The subscription captures these settings on attach. session/show refreshes after controls.
+export function sessionModelSettings(
+  show: Record<string, unknown> | null | undefined,
+  live: Pick<LiveSessionState, "model" | "effort">,
+) {
+  const source = show?.model === undefined ? live : show;
+  return {
+    model: typeof source.model === "string" ? source.model : "",
+    effort: typeof source.effort === "string" ? source.effort : "",
+  };
+}
+
 type ComposerMethod = "turn/start" | "inbox/queue" | "inbox/steer" | "inbox/redirect";
 
 // Keep uncertain sends across reconnects and Composer remounts.
@@ -325,14 +337,9 @@ export const Composer: React.FC<ComposerProps> = ({
   );
   const acpModelOpt = acpConfig?.modelOpt ?? null;
   const acpEffortOpt = acpConfig?.effortOpt ?? null;
-  const shownModel = typeof activeShow?.model === "string" ? activeShow.model : "";
-  const shownEffort = typeof activeShow?.effort === "string" ? activeShow.effort : "";
-  const currentModel = isAcp
-    ? acpModelOpt?.current_value || shownModel || live.model || ""
-    : live.model || shownModel;
-  const currentEffort = isAcp
-    ? acpEffortOpt?.current_value || shownEffort || live.effort || ""
-    : live.effort || shownEffort;
+  const settings = sessionModelSettings(activeShow, live);
+  const currentModel = acpModelOpt?.current_value || settings.model;
+  const currentEffort = acpEffortOpt?.current_value || settings.effort;
   const acpModeOpt = acpConfig?.modeOpt ?? null;
   const acpExtraOpts = acpConfig?.extraOpts ?? [];
 
