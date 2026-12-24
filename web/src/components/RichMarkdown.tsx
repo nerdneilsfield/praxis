@@ -97,7 +97,57 @@ function praxisUrlTransform(url: string): string {
   return defaultUrlTransform(url);
 }
 
-const REMARK_PLUGINS = [remarkGfm, remarkMath, remarkFileLinks];
+const REMARK_PLUGINS = [remarkGfm, remarkFileLinks];
+const MATH_PLUGINS = [remarkGfm, remarkMath, remarkFileLinks];
+
+// Match code and escapes first so their contents never become math delimiters.
+const CHAT_MATH = new RegExp([
+  /^(?: {4}|\t)[^\n]*/,
+  /^(?<quote>(?: {0,3}>[ \t]?)*?) {0,3}(?<fence>~{3,}|`{3,})(?<info>[^\n]*)\n[\s\S]*?(?:^\k<quote> {0,3}\k<fence>[~`]*[ \t\r]*$|(?![\s\S]))/,
+  /(?<ticks>`+)(?!`)[\s\S]*?(?<!`)\k<ticks>(?!`)/,
+  /\\[\\$`]/,
+  /(?<![./\\~])\\\((?<inline>.+?)\\\)(?![\\/])/,
+  /(?<![./\\~])\\\[(?<display>[\s\S]+?)\\\](?![\\/])/,
+  /^ {0,3}\$\$(?<block>(?:(?!\$\$)[\s\S])+?)\$\$[ \t\r]*$/,
+  /(?<dollar>\${1,2})(?![$\s])(?:\\.|[^$\\\n])+(?<!\s)\k<dollar>(?![$\d])/,
+  /(?<literal>\$)/,
+].map(pattern => pattern.source).join("|"), "gm");
+
+function* chatMathMatches(text: string, includeLiteral = false) {
+  if (!/\$|\\[([]|(?:~{3,}|`{3,})[ \t]*(?:math|katex)\b/i.test(text)) return;
+  for (const match of text.matchAll(CHAT_MATH)) {
+    const { inline, display, block, dollar, info } = match.groups!;
+    if ((includeLiteral && match.groups!.literal) || inline || display || block || dollar || /^(math|katex)(?:\s|$)/i.test(info?.trim() ?? "")) {
+      yield match;
+    }
+  }
+}
+
+export function hasChatMath(text: string): boolean {
+  return !chatMathMatches(text).next().done;
+}
+
+export function normalizeChatMath(text: string): string {
+  let result = "";
+  let end = 0;
+  for (const match of chatMathMatches(text, true)) {
+    const { inline, display, block, info } = match.groups!;
+    const raw = match[0];
+    result += text.slice(end, match.index);
+    if (match.groups!.literal) result += "\\$";
+    else if (inline) result += "$" + inline + "$";
+    else if (display || block) {
+      const endIndex = match.index! + raw.length;
+      if (display && match.index && text[match.index - 1] !== "\n") result += "\n";
+      result += "$$\n" + (display ?? block).trim() + "\n$$";
+      if (display && endIndex < text.length && text[endIndex] !== "\n") result += "\n";
+    } else if (info) result += raw.replace(/^(.*?)(math|katex)(?=\s|$)/i, "$1math");
+    else result += raw;
+    end = match.index! + raw.length;
+  }
+  return result + text.slice(end);
+}
+
 const EMPTY_REHYPE_PLUGINS: Array<any> = [];
 
 let katexLoadPromise: Promise<void> | null = null;
@@ -184,20 +234,19 @@ export function splitMarkdownBlocks(src: string): string[] {
   const blocks: string[] = [];
   let current: string[] = [];
   let inFence = false;
-  let fenceChar = "";
+  let fence = "";
   let inMath = false;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const fenceMatch = /^\s*(`{3,}|~{3,})/.exec(line);
+    const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
     if (fenceMatch) {
-      const ch = fenceMatch[1][0];
       if (!inFence) {
         inFence = true;
-        fenceChar = ch;
-      } else if (ch === fenceChar) {
+        fence = fenceMatch[1];
+      } else if (fenceMatch[1].startsWith(fence) && !fenceMatch[2].trim()) {
         inFence = false;
-        fenceChar = "";
+        fence = "";
       }
       current.push(line);
       continue;
@@ -894,7 +943,7 @@ const SingleMarkdownBlock: React.FC<{
 }> = React.memo(({ content, workspace, baseDir, streaming, katexReady, onOpenWorkspaceLink, onToggleCheckbox }) => {
   let checkboxCounter = 0;
   const rehypePlugins =
-    !streaming && katexReady && content.includes("$") && katexRehypePlugins
+    katexReady && katexRehypePlugins
       ? katexRehypePlugins
       : EMPTY_REHYPE_PLUGINS;
 
@@ -919,7 +968,7 @@ const SingleMarkdownBlock: React.FC<{
 
   return (
     <ReactMarkdown
-      remarkPlugins={REMARK_PLUGINS}
+      remarkPlugins={katexReady ? MATH_PLUGINS : REMARK_PLUGINS}
       rehypePlugins={rehypePlugins}
       urlTransform={praxisUrlTransform}
       components={{
@@ -1060,7 +1109,8 @@ SingleMarkdownBlock.displayName = "SingleMarkdownBlock";
 
 export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
   ({ content, workspace, filePath, streaming, onOpenWorkspaceLink, onToggleCheckbox }) => {
-    const needsKatex = content.includes("$");
+    const needsKatex = useMemo(() => hasChatMath(content), [content]);
+    const markdown = useMemo(() => needsKatex ? normalizeChatMath(content) : content, [content, needsKatex]);
     const [katexReady, setKatexReady] = useState(() => katexRehypePlugins !== null);
 
     useEffect(() => {
@@ -1088,8 +1138,8 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
 
     // When streaming long text (without interactive checkbox indexing), split into memoized blocks.
     const blocks = useMemo(
-      () => (streaming && !onToggleCheckbox ? splitMarkdownBlocks(content) : null),
-      [content, streaming, onToggleCheckbox],
+      () => (streaming && !onToggleCheckbox ? splitMarkdownBlocks(markdown) : null),
+      [markdown, streaming, onToggleCheckbox],
     );
 
     if (blocks && blocks.length > 1) {
@@ -1102,7 +1152,7 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
               workspace={workspace}
               baseDir={baseDir}
               streaming={idx === blocks.length - 1}
-              katexReady={katexReady && block.includes("$")}
+              katexReady={katexReady && hasChatMath(block)}
               onOpenWorkspaceLink={onOpenWorkspaceLink}
             />
           ))}
@@ -1113,11 +1163,11 @@ export const RichMarkdown: React.FC<RichMarkdownProps> = React.memo(
     return (
       <div className="praxis-prose">
         <SingleMarkdownBlock
-          content={content}
+          content={markdown}
           workspace={workspace}
           baseDir={baseDir}
           streaming={streaming}
-          katexReady={katexReady}
+          katexReady={katexReady && needsKatex}
           onOpenWorkspaceLink={onOpenWorkspaceLink}
           onToggleCheckbox={onToggleCheckbox}
         />

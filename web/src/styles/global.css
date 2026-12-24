@@ -415,6 +415,14 @@ button {
   padding-top: var(--density-pad-y);
   padding-bottom: var(--density-pad-y);
 }
+.praxis-answer-header {
+  container-type: inline-size;
+}
+@container (max-width: 440px) {
+  .praxis-answer-actions button > span {
+    display: none;
+  }
+}
 .praxis-timeline-exec {
   margin-top: calc(var(--density-gap) * 0.35);
   margin-bottom: calc(var(--density-gap) * 0.35);

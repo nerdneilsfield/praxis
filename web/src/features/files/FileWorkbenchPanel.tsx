@@ -1,3 +1,4 @@
+import { base64ToBytes as decodeBase64 } from "../../utils/base64";
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import CodeMirror, { type ReactCodeMirrorRef } from "@uiw/react-codemirror";
@@ -253,10 +254,7 @@ function pathExtension(path: string): string {
 
 function base64ToBytes(b64: string): Uint8Array | null {
   try {
-    const bin = atob(b64);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    return bytes;
+    return decodeBase64(b64);
   } catch {
     return null;
   }

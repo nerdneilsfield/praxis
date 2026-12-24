@@ -94,7 +94,7 @@ import { SplitPaneWorkspace } from "./components/SplitPaneWorkspace";
 import { SubagentTrack, SubagentTrackPill } from "./components/SubagentTrack";
 import { TabBar, computeVisibleTabs } from "./components/TabBar";
 import { Sidebar } from "./features/sessions/Sidebar";
-import { Timeline } from "./features/chat/Timeline";
+import { ExportChatButton, Timeline } from "./features/chat/Timeline";
 import { Composer } from "./features/chat/Composer";
 import { BtwDrawer } from "./features/chat/BtwDrawer";
 import { executeSlashOrBang } from "./features/chat/slashCommands";
@@ -3245,6 +3245,7 @@ export const App: React.FC = () => {
                       <Search size={12} />
                       <span className="hidden sm:inline">搜本会话</span>
                     </button>
+                    {activeSessionId && <ExportChatButton key={`export-${activeSessionId}`} sessionId={activeSessionId} />}
                     <button
                       type="button"
                       onClick={() => setViewMode("files")}

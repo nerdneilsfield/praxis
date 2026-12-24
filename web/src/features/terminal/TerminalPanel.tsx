@@ -1,3 +1,4 @@
+import { base64ToBytes } from "../../utils/base64";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Terminal as XTerm, type ITheme } from "@xterm/xterm";
@@ -86,15 +87,6 @@ const utf8Encoder = new TextEncoder();
 const MAX_CHUNK = 32 * 1024;
 // A paste must finish in order even when its xterm view is remounted.
 const pendingWrites = new Map<string, Promise<void>>();
-
-function base64ToBytes(b64: string): Uint8Array {
-  const bin = atob(b64);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i += 1) {
-    bytes[i] = bin.charCodeAt(i);
-  }
-  return bytes;
-}
 
 function bytesToBase64(bytes: Uint8Array): string {
   let bin = "";

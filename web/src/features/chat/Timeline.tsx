@@ -38,7 +38,8 @@ import {
   useAppStore,
   type TimelineDetailConfig,
 } from "../../stores/app";
-import { RichMarkdown } from "../../components/RichMarkdown";
+import { downloadChat, extractAssistantFromModelOutput, parseUserAttachments, readChatMessages, type ChatMessage } from "./chatMarkdown";
+import { RichMarkdown, hasChatMath } from "../../components/RichMarkdown";
 import { DiffViewer } from "../../components/DiffViewer";
 import { HankoMark } from "../../components/HankoMark";
 import { ZoomLightbox } from "../../components/ZoomLightbox";
@@ -291,67 +292,6 @@ function getItemSearchText(item: TimelineItem): string {
   }
 }
 
-function extractAssistantFromModelOutput(payload: unknown): {
-  text: string;
-  reasoning: string;
-} {
-  const textParts: string[] = [];
-  const reasoningParts: string[] = [];
-  const items = Array.isArray(payload)
-    ? payload
-    : payload &&
-        typeof payload === "object" &&
-        Array.isArray((payload as Record<string, unknown>).output)
-      ? ((payload as Record<string, unknown>).output as unknown[])
-      : null;
-
-  if (items) {
-    for (const item of items) {
-      if (!item || typeof item !== "object") continue;
-      const obj = item as Record<string, unknown>;
-      if (Array.isArray(obj.reasoning_content)) {
-        for (const rc of obj.reasoning_content) {
-          if (typeof rc === "string" && rc) reasoningParts.push(rc);
-        }
-      } else if (typeof obj.reasoning_content === "string" && obj.reasoning_content) {
-        reasoningParts.push(obj.reasoning_content);
-      }
-
-      if (obj.type === "message" && Array.isArray(obj.content)) {
-        for (const part of obj.content) {
-          if (part && typeof part === "object") {
-            const p = part as Record<string, unknown>;
-            if (typeof p.text === "string" && p.text) textParts.push(p.text);
-          }
-        }
-      } else if (obj.type === "reasoning") {
-        if (typeof obj.text === "string" && obj.text) reasoningParts.push(obj.text);
-        if (Array.isArray(obj.summary)) {
-          for (const s of obj.summary) {
-            if (
-              s &&
-              typeof s === "object" &&
-              typeof (s as Record<string, unknown>).text === "string"
-            ) {
-              reasoningParts.push(String((s as Record<string, unknown>).text));
-            }
-          }
-        }
-      }
-    }
-  } else if (
-    payload &&
-    typeof payload === "object" &&
-    typeof (payload as Record<string, unknown>).text === "string"
-  ) {
-    textParts.push(String((payload as Record<string, unknown>).text));
-  }
-  return {
-    text: textParts.join("\n").trim(),
-    reasoning: reasoningParts.join("\n").trim(),
-  };
-}
-
 function parseExecutionOutput(raw: unknown): {
   display?: string;
   outputId?: string | null;
@@ -392,6 +332,7 @@ function parseExecutionOutput(raw: unknown): {
 
 function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailConfig): TimelineItem[] {
   const raw: TimelineItem[] = [];
+  let lastAssistant: { turnId: string; text: string } | undefined;
   const startedMap = new Map<string, number>();
 
   interface PendingTurnChanges {
@@ -463,6 +404,7 @@ function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailConfig): 
 
     switch (ev.kind) {
       case "user_message": {
+        lastAssistant = undefined;
         const text = String(p.content ?? p.text ?? "");
         const imgs = Array.isArray(p.images)
           ? (p.images as Array<Record<string, unknown>>)
@@ -488,7 +430,9 @@ function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailConfig): 
         break;
       }
       case "model_output": {
-        const { text, reasoning } = extractAssistantFromModelOutput(ev.payload);
+        const { text: body, reasoning } = extractAssistantFromModelOutput(ev.payload);
+        const text = body.trim() ? body : "";
+        if (text) lastAssistant = { turnId: ev.turn_id, text };
         if (text || (reasoning && cfg.showThinking)) {
           raw.push({
             kind: "assistant",
@@ -502,9 +446,8 @@ function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailConfig): 
         break;
       }
       case "turn_finished": {
-        const text = typeof p.text === "string" ? p.text.trim() : "";
-        const prev = raw[raw.length - 1];
-        if (text && !(prev && prev.kind === "assistant" && prev.text === text)) {
+        const text = typeof p.text === "string" ? p.text : "";
+        if (text.trim() && !(lastAssistant?.turnId === ev.turn_id && lastAssistant.text.trim() === text.trim())) {
           raw.push({ kind: "assistant", seq: ev.seq, turnId: ev.turn_id, text, at: ev.at });
         }
         flushPendingChanges();
@@ -1438,45 +1381,41 @@ const TurnFilesSummaryCard: React.FC<{
 );
 TurnFilesSummaryCard.displayName = "TurnFilesSummaryCard";
 
-interface ParsedUserAttachment {
-  name: string;
-  size: string;
-  path: string;
-}
-
-function parseUserAttachments(text: string): {
-  body: string;
-  attachments: ParsedUserAttachment[];
-} {
-  const trimmed = text.replace(/\s+$/, "");
-  const marker = "[已上传附件]\n";
-  let startIdx = -1;
-  if (trimmed.startsWith(marker)) {
-    startIdx = 0;
-  } else {
-    const nlIdx = trimmed.lastIndexOf(`\n${marker}`);
-    if (nlIdx >= 0) {
-      startIdx = nlIdx + 1;
+export function ExportChatButton({ sessionId }: { sessionId: string }) {
+  const [saving, setSaving] = useState(false);
+  const title = "导出整个会话为 Markdown";
+  async function save() {
+    setSaving(true);
+    const { pushToast } = useAppStore.getState();
+    try {
+      const messages = await readChatMessages(async (after, limit) =>
+        (await rpc.call("session/history", { session_id: sessionId, after, limit })).events,
+      );
+      if (!messages.length) {
+        pushToast("warn", "暂无可导出的对话正文");
+        return;
+      }
+      downloadChat(sessionId, messages);
+    } catch (error) {
+      pushToast("error", error instanceof Error ? error.message : String(error));
+    } finally {
+      setSaving(false);
     }
   }
-  if (startIdx < 0) return { body: text, attachments: [] };
-
-  const tail = trimmed.slice(startIdx + marker.length);
-  const lines = tail.split("\n").filter((l) => l.length > 0);
-  if (lines.length === 0) return { body: text, attachments: [] };
-
-  const attachments: ParsedUserAttachment[] = [];
-  for (const line of lines) {
-    const m = /^- (.+) \(([^()]+)\): (.+)$/.exec(line);
-    if (!m) return { body: text, attachments: [] };
-    attachments.push({ name: m[1], size: m[2], path: m[3] });
-  }
-
-  const body = trimmed.slice(0, startIdx).replace(/\n+$/, "");
-  return { body, attachments };
+  return (
+    <button type="button" title={title} aria-label={title} disabled={saving} onClick={save}
+      className="inline-flex h-6 items-center justify-center gap-1 rounded-md px-1.5 text-[11px] hover:bg-[var(--bg-hover)]"
+      style={{ color: "var(--text-secondary)" }}>
+      {saving ? <Loader2 size={13} className="animate-spin" /> : <Download size={13} />}
+      <span className="hidden lg:inline">{saving ? "导出中…" : "导出 MD"}</span>
+    </button>
+  );
 }
 
 interface TimelineRowProps {
+  exportSelected: boolean;
+  exportSelecting: boolean;
+  onSelectExport: (message: ChatMessage) => void;
   item: TimelineItem;
   sessionId: string;
   workspace: string;
@@ -1535,6 +1474,9 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
     onFoldSeq,
     onAskBtwAbout,
     onVerifyMessage,
+    exportSelected,
+    exportSelecting,
+    onSelectExport,
     onFavoriteMessage,
     onOpenFavoritePost,
     onRevertTurn,
@@ -1562,6 +1504,18 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
       );
     }
 
+    const exportActions = item.kind === "user" || (item.kind === "assistant" && item.text) ? (
+      <div className={`flex items-center gap-1 ${exportSelecting ? "" : "opacity-0 group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100"}`}>
+        <button type="button" title="导出此消息为 Markdown" aria-label="导出此消息为 Markdown"
+          className="rounded p-1 hover:bg-[var(--bg-hover)]" onClick={() => downloadChat(sessionId, [item], true)}>
+          <Download size={13} />
+        </button>
+        <input type="checkbox" title="多选导出 Markdown" aria-label="多选导出 Markdown"
+          checked={exportSelected} onChange={() => onSelectExport(item)}
+          className="mr-1 cursor-pointer accent-[var(--accent)]" />
+      </div>
+    ) : null;
+
     if (item.kind === "user") {
       const shortTime = formatShortTime(item.at);
       const fullTime = formatFullDateTime(item.at);
@@ -1588,6 +1542,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
               )}
             </div>
             <div className="flex shrink-0 items-center gap-0.5">
+              {exportActions}
               <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
                 <CopyBtn text={item.text} title="复制提问" />
                 <button
@@ -1638,9 +1593,11 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
             const { body, attachments } = parseUserAttachments(item.text);
             return (
               <>
-                {body && (
+                {body && (hasChatMath(body) ? (
+                  <RichMarkdown content={body} workspace={workspace} onOpenWorkspaceLink={onOpenFile} />
+                ) : (
                   <div className="praxis-chat-text whitespace-pre-wrap break-words">{body}</div>
-                )}
+                ))}
                 {attachments.length > 0 && (
                   <div className={`${body ? "mt-2 " : ""}flex flex-wrap gap-1.5`}>
                     {attachments.map((att, idx) => (
@@ -1729,7 +1686,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
           style={{ ...ringStyle, borderColor: "var(--assistant-bar)" }}
           className="praxis-timeline-card group border-l-2 py-1 pl-3.5"
         >
-          <div className="mb-1 flex items-center justify-between gap-2 text-xs">
+          <div className="praxis-answer-header mb-1 flex items-center justify-between gap-2 text-xs">
             <div className="flex min-w-0 flex-1 items-center gap-2">
               <span className="truncate font-semibold" style={{ color: "var(--assistant-bar)" }}>
                 Praxis
@@ -1745,7 +1702,8 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
                 </time>
               )}
             </div>
-            <div className="flex shrink-0 items-center gap-0.5">
+            <div className="praxis-answer-actions flex shrink-0 items-center gap-0.5">
+              {exportActions}
               <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
                 {item.text && <CopyBtn text={item.text} title="复制 Markdown 回复" label="复制" />}
                 {item.text && (
@@ -2538,6 +2496,15 @@ export const Timeline: React.FC<TimelineProps> = ({
     () => buildTimelineItems(events, detailConfig),
     [events, detailConfig],
   );
+
+  const [exportSelection, setExportSelection] = useState(() => new Map<number, ChatMessage>());
+  const selectExport = useCallback((message: ChatMessage) => {
+    setExportSelection(prev => {
+      const next = new Map(prev);
+      if (!next.delete(message.seq)) next.set(message.seq, message);
+      return next;
+    });
+  }, []);
 
   const prevUserQuestionBySeq = useMemo(() => {
     const map = new Map<number, string>();
@@ -3424,6 +3391,20 @@ export const Timeline: React.FC<TimelineProps> = ({
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
+      {exportSelection.size > 0 && (
+        <div className="flex shrink-0 items-center justify-center gap-3 border-b py-1.5 text-xs"
+          style={{ borderColor: "var(--border-subtle)", background: "var(--bg-surface)" }}>
+          <button type="button" className="inline-flex items-center gap-1 font-medium text-[var(--accent)]"
+            onClick={() => {
+              downloadChat(sessionId, [...exportSelection.values()].sort((a, b) => a.seq - b.seq));
+              setExportSelection(new Map());
+            }}>
+            <Download size={13} />导出选中消息（{exportSelection.size}）
+          </button>
+          <ExportChatButton sessionId={sessionId} />
+          <button type="button" onClick={() => setExportSelection(new Map())}>取消多选</button>
+        </div>
+      )}
       <TimelineSearchBar
         open={searchOpen}
         focusTrigger={searchFocusTrigger}
@@ -3719,6 +3700,9 @@ export const Timeline: React.FC<TimelineProps> = ({
                       onFoldSeq={handleFoldSeq}
                       onAskBtwAbout={handleAskBtwAbout}
                       onVerifyMessage={handleVerifyMessage}
+                      exportSelected={"seq" in item && exportSelection.has(item.seq)}
+                      exportSelecting={exportSelection.size > 0}
+                      onSelectExport={selectExport}
                       onFavoriteMessage={handleFavoriteMessage}
                       onOpenFavoritePost={handleOpenFavoritePost}
                       onRevertTurn={handleRevertTurn}
