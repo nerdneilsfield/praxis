@@ -7,6 +7,26 @@ description: Read before starting child agents or forks, running work in paralle
 
 All calls are async Python (`praxis` module). A child is a full session with its own history, interpreters and undo snapshot; it shares the workspace unless you ask for a worktree.
 
+## Reuse a child for related work
+
+When working through the daemon, look for a child that already knows the code, experiment or failure. Keep its handle or recover it by ID from `await praxis.agents()` after a reset. Save model fork handles separately, since the list only includes spawned children. Check the workspace, worktree and requested model still fit. Use a fresh child for unrelated work, an independent review, or parallel tasks that need isolation.
+
+```python
+# Follow up with a known child after its previous task finished.
+children = await praxis.agents()
+child = next(a for a in children if a.id == child_id)
+if (await child.status()).status == "idle" and not (await child.inbox.list())["paused"]:
+    delivery = await child.send_message("Now fix the race you found and rerun its test.")
+    if (await delivery.wait()).state == "delivered":
+        print(await child.wait())
+```
+
+Send the new objective, changed constraints and acceptance checks. Recheck files that may have changed. History survives idle, but shell variables, Python objects and working directories reset. Respect paused queues and user stops. For a busy child, queue a follow-up only when it should run after current work. Delivery confirms receipt. If multiple turns are possible, match the result with `await child.report(turn_id=delivery.turn_id)` after completion.
+
+Keep useful context intact by default. For a small follow-up, send it directly without compacting. Automatic compaction, when enabled, folds older outputs first. For a noisy history, ask the child to run `await praxis.context.compact("Keep the new task, constraints, tested revisions, failures and next checks")` before proceeding. This takes effect before its next model request. Calling it in the parent compacts the parent. A stable prefix may help provider caching, but cache hits are not guaranteed.
+
+## Start a new child
+
 ```python
 agent = await praxis.spawn("inspect the tests", name="tests", model=None, effort=None,
                            profile=None, detach=False, notify="auto", worktree=False, group=None)

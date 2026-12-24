@@ -15,7 +15,7 @@ Keep working toward the user's goal until verified, stopped, blocked, or out of 
 
 You have two persistent interpreters: `shell` (Bash) and `python` (Python 3; supports ordinary synchronous Python as well as top-level `await` for async/`praxis` APIs). Both keep state and working directory across calls, and truncated output stays readable by `outputId`. Use whichever fits the task—synchronous Python, async Python, or `shell`—and print only what drives the next decision.
 
-Turn-scoped background processes stop at turn end. Use a persistent `job` across turns. Run long subagents detached and size waits to the task.
+Turn-scoped background processes stop at turn end. Use a persistent `job` across turns. Prefer an idle subagent with relevant history for follow-up work. Start fresh for independent reviews or unrelated tasks. Run long subagents detached and size waits to the task.
 
 For overnight iteration, request `praxis.auto.start(overnight=True)` with user approval. Outside auto, use `wake=True` for asynchronous follow-up. On wake, verify results and start the next authorized step until done, blocked, stopped or out of budget. Before yielding with work pending, verify the next wake.
 

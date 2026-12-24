@@ -1105,7 +1105,7 @@ fn python_keeps_an_agent_handle_across_code_blocks() -> Result<()> {
 }
 
 #[test]
-fn idle_child_releases_both_interpreters() -> Result<()> {
+fn idle_child_releases_interpreters_and_resumes_with_history() -> Result<()> {
     let layout = Layout::new()?;
     let mut gateway = Gateway::start()?;
     let _daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
@@ -1139,6 +1139,21 @@ fn idle_child_releases_both_interpreters() -> Result<()> {
             Some(libc::ESRCH)
         );
     }
+    gateway.respond(python(
+        r#"previous_id = child.id
+child, = await praxis.agents()
+assert child.id == previous_id and (await child.status()).status == 'idle'
+assert not (await child.inbox.list())['paused']
+delivery = await child.send_message('verify the recorded processes')
+assert (await delivery.wait()).state == 'delivered'
+print('FOLLOWUP', await child.wait())"#,
+    ))?;
+    let resumed = gateway.request(Duration::from_secs(10))?;
+    assert!(has_user(&resumed, "record pids"));
+    assert!(has_user(&resumed, "verify the recorded processes"));
+    gateway.respond(final_answer("verified"))?;
+    let parent = gateway.request(Duration::from_secs(10))?;
+    assert!(tool_blob(&parent).contains("FOLLOWUP verified"));
     gateway.respond(final_answer("ok"))?;
     Ok(())
 }
