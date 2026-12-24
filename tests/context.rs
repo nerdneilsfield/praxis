@@ -485,7 +485,7 @@ fn pinned_user_message_survives_compaction_once_until_unpinned() -> Result<()> {
             reply("r5"),
             reply("r6"),
         ]),
-        compactions: VecDeque::from([reply("SUMMARY of the early turns")]),
+        compactions: VecDeque::from([reply("SUMMARY of the early turns"), reply("SECOND SUMMARY")]),
         requests: vec![],
     };
     let mut session = Session::create(&config)?;
@@ -518,16 +518,30 @@ fn pinned_user_message_survives_compaction_once_until_unpinned() -> Result<()> {
 
     // Once a summary covers it, the original text and its seq stay beside the summary.
     session.compact(&mut model)?;
-    session.turn(&mut model, "fifth")?;
+    session.turn(&mut model, &long("fifth"))?;
     let request = model.requests.last().unwrap();
     assert!(request.to_string().contains("SUMMARY of the early turns"));
     assert_eq!(count(request), 1);
     assert!(request.to_string().contains(&format!("seq {rule}")));
 
+    model.replies.push_back(reply("r7"));
+    session.turn(&mut model, "sixth")?;
+    session.compact(&mut model)?;
+    let id = session.id().to_owned();
+    drop(session);
+    let mut session = Session::resume(&config, &id)?;
+    let restored = session.context_stats()?;
+    assert!(restored.compacted_through_seq.is_some());
+    model.replies.push_back(reply("r8"));
+    session.turn(&mut model, "after restart")?;
+    let request = model.requests.last().unwrap();
+    assert!(request.to_string().contains("SECOND SUMMARY"));
+    assert_eq!(count(request), 1);
+
     // Unpinning changes only later views.
     let report = session.pin(rule, false)?;
     assert!(!report.contains("pinned seq"), "{report}");
-    session.turn(&mut model, "sixth")?;
+    session.turn(&mut model, "after unpin")?;
     assert_eq!(count(model.requests.last().unwrap()), 0);
 
     // Pin events belong to no turn, so turn numbering does not skip.
@@ -536,7 +550,7 @@ fn pinned_user_message_survives_compaction_once_until_unpinned() -> Result<()> {
     let turns = statement
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    assert_eq!(turns, ["t1", "t2", "t3", "t4", "t5", "t6"]);
+    assert_eq!(turns, ["t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8"]);
     let pins: i64 = db.query_row(
         "SELECT COUNT(*) FROM events WHERE turn_id='context-pin' AND kind IN ('message_pinned','message_unpinned')",
         [],
