@@ -281,8 +281,17 @@ export class EmbeddedBrowserController {
     this.applyBounds(bounds);
   }
 
-  hide(): void {
+  private hiddenForTray = false;
+
+  restoreFromTray(): void {
+    if (!this.hiddenForTray || this.disposed) return;
+    this.hiddenForTray = false;
+    if (!this.attached && this.lastBounds) this.open(this.getState().url, this.lastBounds);
+  }
+
+  hide(restoreOnShow = false): void {
     if (this.disposed) return;
+    this.hiddenForTray = restoreOnShow && this.attached;
     if (this.view && this.attached && !this.hostWindow.isDestroyed()) {
       try {
         this.hostWindow.contentView.removeChildView(this.view);

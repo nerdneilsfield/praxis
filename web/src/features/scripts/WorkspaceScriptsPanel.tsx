@@ -126,7 +126,7 @@ function parseMakefileTargets(raw: string): WorkspaceScriptItem[] {
     out.push({
       id: `make:${target}`,
       name: target,
-      command: `make ${target}`,
+      command: `make -- ${target}`,
       source: "Makefile",
     });
   }

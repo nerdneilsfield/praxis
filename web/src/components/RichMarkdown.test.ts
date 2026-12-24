@@ -49,3 +49,11 @@ test("currency remains literal next to a formula without changing code", () => {
   expect(html).toContain("<code>$20</code>");
   expect(html.match(/class="katex"/g)).toHaveLength(1);
 });
+
+test("list fences preserve shell variables next to math", () => {
+  const source = "- ~~~sh\n  echo $HOME\n  ~~~\n\n$x$";
+  expect(normalizeChatMath(source)).toBe(source);
+  const unclosed = "- ~~~sh\n  echo $HOME\n$x$";
+  expect(hasChatMath(unclosed)).toBe(true);
+  expect(normalizeChatMath(unclosed)).toBe(unclosed);
+});

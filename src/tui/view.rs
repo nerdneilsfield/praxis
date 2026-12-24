@@ -2228,6 +2228,7 @@ fn draw_diagram(
     pager.left = pager
         .left
         .min((widest.min(u16::MAX as usize) as u16).saturating_sub(body.width));
+    pager.page = usize::from(body.height).max(1);
     pager.max = lines.len().saturating_sub(usize::from(body.height));
     pager.scroll = pager.scroll.min(pager.max);
     for (line, row) in lines.iter().skip(pager.scroll).zip(body.rows()) {
@@ -4460,6 +4461,7 @@ fn draw_pager_parts(
         pager.scroll = scroll;
     }
     let top = pager.scroll.min(max);
+    pager.page = usize::from(body.height).max(1);
     pager.max = max;
     pager.scroll = if top == max { usize::MAX } else { top };
     draw_line_parts(parts, top, body, Some(pager.left), buffer);

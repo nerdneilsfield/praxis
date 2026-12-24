@@ -1164,3 +1164,31 @@ describe("app store session synchronization invariants", () => {
     store.removeSessionUiState("close-chat-1", { purge: true });
   });
 });
+
+test("MRU switching skips hidden sessions and keeps visible terminal tabs", () => {
+  const original = useAppStore.getState();
+  try {
+    const a = sessionTabKey("a");
+    const b = sessionTabKey("b");
+    const t = terminalTabKey("t");
+    useAppStore.setState({
+      openTabs: ["a", "b"],
+      activeSessionId: "a",
+      activeTerminalTabId: null,
+      openTerminalTabs: [{ id: "t", workspace: "/a", title: "shell" }],
+      selectedWorkspace: "/a",
+      workspaceScopedTabs: true,
+      sessionWorkspaces: { a: "/a", b: "/b" },
+      tabMru: [a, b, t],
+    });
+    original.switchMruTab([a]);
+    expect(useAppStore.getState().activeSessionId).toBe("a");
+    original.switchMruTab([a, t]);
+    expect(useAppStore.getState().activeTerminalTabId).toBe("t");
+    original.switchMruTab([a, t]);
+    expect(useAppStore.getState().activeSessionId).toBe("a");
+    expect(useAppStore.getState().selectedWorkspace).toBe("/a");
+  } finally {
+    useAppStore.setState(original, true);
+  }
+});

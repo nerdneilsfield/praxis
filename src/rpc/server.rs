@@ -1374,9 +1374,11 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
                                     lagged,
                                     "terminal subscriber lagged; replaying scrollback snapshot"
                                 );
-                                if let Some((snap, alive, exit_code)) =
-                                    svc.pty.snapshot_state(&terminal_id)
+                                if let Ok((snap, alive, exit_code, next_rx)) =
+                                    svc.pty.subscribe(&terminal_id)
                                 {
+                                    // The snapshot already includes the old receiver's queued output.
+                                    rx = next_rx;
                                     let notif = TerminalOutputNotification {
                                         terminal_id: terminal_id.clone(),
                                         data_base64: base64::engine::general_purpose::STANDARD

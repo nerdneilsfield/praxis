@@ -891,6 +891,7 @@ pub struct Pager {
     /// while the end is shown.
     pub scroll: usize,
     pub left: u16,
+    pub page: usize,
     /// The last first row there was when it was drawn.
     pub max: usize,
     pub(super) transcript_cache: super::view::TranscriptCache,
@@ -1559,6 +1560,7 @@ impl Pager {
             source,
             scroll: usize::MAX,
             left: 0,
+            page: 1,
             max: usize::MAX,
             transcript_cache: Default::default(),
         }

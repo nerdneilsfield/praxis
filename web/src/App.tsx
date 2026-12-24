@@ -978,6 +978,18 @@ export const App: React.FC = () => {
 
   const sessionsByIdRef = useRef(sessionsById);
   sessionsByIdRef.current = sessionsById;
+  const visibleTabs = useCallback((st: ReturnType<typeof useAppStore.getState>) =>
+    computeVisibleTabs({
+      openTabs: st.openTabs,
+      openTerminalTabs: st.openTerminalTabs,
+      pinnedTabs: st.pinnedTabs,
+      activeSessionId: st.activeSessionId,
+      activeTerminalTabId: st.activeTerminalTabId,
+      workspaceScopedTabs: st.workspaceScopedTabs,
+      selectedWorkspace: st.selectedWorkspace,
+      sessionsById: sessionsByIdRef.current,
+      sessionWorkspaces: st.sessionWorkspaces,
+    }).visible, []);
 
   useEffect(() => {
     if (!sessionsData?.sessions?.length) return;
@@ -1126,7 +1138,8 @@ export const App: React.FC = () => {
       ) {
         if (!isEditableTarget(document.activeElement as HTMLElement | null)) {
           e.preventDefault();
-          useAppStore.getState().switchMruTab(1);
+          const st = useAppStore.getState();
+          st.switchMruTab(visibleTabs(st).map(tab => tab.key));
         }
       } else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && /^Digit[1-6]$/.test(e.code)) {
         if (!isEditableTarget(document.activeElement as HTMLElement | null)) {
@@ -1142,18 +1155,7 @@ export const App: React.FC = () => {
           const digit = /^[7-9]$/.test(e.key) ? e.key : e.code.slice("Digit".length);
           const idx = Number(digit) - 1;
           const st = useAppStore.getState();
-          const { visible } = computeVisibleTabs({
-            openTabs: st.openTabs,
-            openTerminalTabs: st.openTerminalTabs,
-            pinnedTabs: st.pinnedTabs,
-            activeSessionId: st.activeSessionId,
-            activeTerminalTabId: st.activeTerminalTabId,
-            workspaceScopedTabs: st.workspaceScopedTabs,
-            selectedWorkspace: st.selectedWorkspace,
-            sessionsById: sessionsByIdRef.current,
-            sessionWorkspaces: st.sessionWorkspaces,
-          });
-          const target = visible[idx];
+          const target = visibleTabs(st)[idx];
           if (target) {
             e.preventDefault();
             if (target.kind === "session") {
@@ -1677,18 +1679,7 @@ export const App: React.FC = () => {
         if (action.index < 1) return;
         const idx = action.index - 1;
         if (idx < 0) return;
-        const { visible } = computeVisibleTabs({
-          openTabs: st.openTabs,
-          openTerminalTabs: st.openTerminalTabs,
-          pinnedTabs: st.pinnedTabs,
-          activeSessionId: st.activeSessionId,
-          activeTerminalTabId: st.activeTerminalTabId,
-          workspaceScopedTabs: st.workspaceScopedTabs,
-          selectedWorkspace: st.selectedWorkspace,
-          sessionsById: sessionsByIdRef.current,
-          sessionWorkspaces: st.sessionWorkspaces,
-        });
-        const target = visible[idx];
+        const target = visibleTabs(st)[idx];
         if (target) {
           if (target.kind === "session") {
             st.selectSession(target.id);

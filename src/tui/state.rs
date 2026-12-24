@@ -4220,7 +4220,7 @@ impl Tab {
                     self.hint = Some("已复制到剪贴板".into());
                     return vec![Effect::Copy(copy)];
                 }
-                if pager.key(key, 20) {
+                if pager.key(key, pager.page) {
                     self.popups.pop();
                 }
                 Vec::new()

@@ -1077,7 +1077,7 @@ interface AppStore {
   closeTabsToRight: (orderedKeys: TabKey[], pivotKey: TabKey) => { closedTerminalIds: string[] };
   closeIdleSessionTabs: (busyOrWaitingIds: Set<string>, keepActive?: boolean) => void;
   closeAllUnpinnedTabs: () => { closedTerminalIds: string[] };
-  switchMruTab: (step?: number) => void;
+  switchMruTab: (visibleKeys: TabKey[]) => void;
   setLastGlobalCursor: (cursor: number) => void;
 
   // Session state mutators
@@ -2054,14 +2054,10 @@ export const useAppStore = create<AppStore>((set, get) => {
     return closeTabsMatching((key) => !pinnedSet.has(key));
   },
 
-  switchMruTab: (step = 1) => {
+  switchMruTab: (visibleKeys) => {
     const s = get();
-    const allOpenKeys = [
-      ...s.openTabs.map(sessionTabKey),
-      ...s.openTerminalTabs.map((t) => terminalTabKey(t.id)),
-    ];
-    if (allOpenKeys.length <= 1) return;
-    const openSet = new Set<string>(allOpenKeys);
+    if (visibleKeys.length <= 1) return;
+    const openSet = new Set<string>(visibleKeys);
     const ordered: TabKey[] = [];
     const seen = new Set<string>();
     for (const key of s.tabMru) {
@@ -2070,7 +2066,7 @@ export const useAppStore = create<AppStore>((set, get) => {
         ordered.push(key);
       }
     }
-    for (const key of allOpenKeys) {
+    for (const key of visibleKeys) {
       if (!seen.has(key)) {
         seen.add(key);
         ordered.push(key);
@@ -2083,8 +2079,7 @@ export const useAppStore = create<AppStore>((set, get) => {
         ? sessionTabKey(s.activeSessionId)
         : null;
     const curIdx = activeKey ? ordered.indexOf(activeKey) : -1;
-    const targetIdx =
-      curIdx >= 0 ? (((curIdx + step) % ordered.length) + ordered.length) % ordered.length : 0;
+    const targetIdx = (curIdx + 1) % ordered.length;
     const parsed = parseTabKey(ordered[targetIdx]);
     if (!parsed) return;
     if (parsed.kind === "session") {

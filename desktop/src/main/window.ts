@@ -712,6 +712,7 @@ export class DesktopWindowManager {
       entry.window.restore();
     }
     entry.window.show();
+    entry.browser?.restoreFromTray();
     entry.window.focus();
     entry.lastFocusedAt = Date.now();
     return true;
@@ -1112,7 +1113,7 @@ export class DesktopWindowManager {
         this.profileWindows.size === 1
       ) {
         event.preventDefault();
-        entry.browser?.hide();
+        entry.browser?.hide(true);
         win.hide();
       }
     });

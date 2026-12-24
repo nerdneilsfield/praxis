@@ -103,6 +103,8 @@ const MATH_PLUGINS = [remarkGfm, remarkMath, remarkFileLinks];
 // Match code and escapes first so their contents never become math delimiters.
 const CHAT_MATH = new RegExp([
   /^(?: {4}|\t)[^\n]*/,
+  // A list's code block also ends when the next paragraph leaves the list.
+  /^ {0,3}(?:[-+*]|\d+[.)])[ \t]+(?<listFence>~{3,}|`{3,})(?<listInfo>[^\n]*)\n[\s\S]*?(?:^[ \t]+\k<listFence>[~`]*[ \t\r]*$|(?=^\S)|(?![\s\S]))/,
   /^(?<quote>(?: {0,3}>[ \t]?)*?) {0,3}(?<fence>~{3,}|`{3,})(?<info>[^\n]*)\n[\s\S]*?(?:^\k<quote> {0,3}\k<fence>[~`]*[ \t\r]*$|(?![\s\S]))/,
   /(?<ticks>`+)(?!`)[\s\S]*?(?<!`)\k<ticks>(?!`)/,
   /\\[\\$`]/,
@@ -116,8 +118,8 @@ const CHAT_MATH = new RegExp([
 function* chatMathMatches(text: string, includeLiteral = false) {
   if (!/\$|\\[([]|(?:~{3,}|`{3,})[ \t]*(?:math|katex)\b/i.test(text)) return;
   for (const match of text.matchAll(CHAT_MATH)) {
-    const { inline, display, block, dollar, info } = match.groups!;
-    if ((includeLiteral && match.groups!.literal) || inline || display || block || dollar || /^(math|katex)(?:\s|$)/i.test(info?.trim() ?? "")) {
+    const { inline, display, block, dollar, info, listInfo } = match.groups!;
+    if ((includeLiteral && match.groups!.literal) || inline || display || block || dollar || /^(math|katex)(?:\s|$)/i.test((info ?? listInfo)?.trim() ?? "")) {
       yield match;
     }
   }
@@ -141,7 +143,7 @@ export function normalizeChatMath(text: string): string {
       if (display && match.index && text[match.index - 1] !== "\n") result += "\n";
       result += "$$\n" + (display ?? block).trim() + "\n$$";
       if (display && endIndex < text.length && text[endIndex] !== "\n") result += "\n";
-    } else if (info) result += raw.replace(/^(.*?)(math|katex)(?=\s|$)/i, "$1math");
+    } else if (info || match.groups!.listInfo) result += raw.replace(/^(.*?)(math|katex)(?=\s|$)/i, "$1math");
     else result += raw;
     end = match.index! + raw.length;
   }
