@@ -77,7 +77,7 @@ pub(super) enum DiagramOutput {
 }
 
 pub(super) fn source_hash12(source: &str) -> String {
-    let digest = format!("{:x}", Sha256::digest(source.as_bytes()));
+    let digest = crate::sha256_hex(source.as_bytes());
     digest[..12].to_owned()
 }
 
@@ -89,7 +89,7 @@ pub(super) fn render_key(kind: &str, source: &str, dark: bool) -> String {
     hasher.update(mode.as_bytes());
     hasher.update(b"\0");
     hasher.update(source.as_bytes());
-    format!("{:x}", hasher.finalize())
+    crate::hex_encode(&hasher.finalize())
 }
 
 fn chart_has_bar_in_xychart(source: &str) -> bool {

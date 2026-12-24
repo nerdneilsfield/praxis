@@ -144,6 +144,20 @@ pub use undo::Approver as UndoApprover;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex_encode(&Sha256::digest(bytes))
+}
+
 /// The message of `/grill <topic>` and `praxis grill <topic>`: the model
 /// researches first, then asks with `praxis.ask_user` until nothing is open.
 pub fn grill_prompt(topic: &str) -> String {

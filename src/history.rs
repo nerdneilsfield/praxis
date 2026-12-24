@@ -568,11 +568,10 @@ pub(crate) fn new_id() -> String {
 
 /// Wait only for another window binding the same external conversation.
 pub(crate) fn external_resume_lock(state: &Path, source: &str, id: &str) -> Result<SessionLock> {
-    use sha2::{Digest, Sha256};
     let dir = state.join("locks");
     fs::create_dir_all(&dir)?;
-    let key = Sha256::digest(id.as_bytes());
-    let file = File::create(dir.join(format!("resume-{source}-{key:x}.lock")))?;
+    let key = crate::sha256_hex(id.as_bytes());
+    let file = File::create(dir.join(format!("resume-{source}-{key}.lock")))?;
     file.lock()?;
     Ok(SessionLock(file))
 }
@@ -5555,9 +5554,8 @@ impl History {
         mime: &str,
         bytes: &[u8],
     ) -> Result<ArtifactRow> {
-        use sha2::{Digest, Sha256};
         use std::io::Write;
-        let sha256 = format!("{:x}", Sha256::digest(bytes));
+        let sha256 = crate::sha256_hex(bytes);
         let created_at = crate::schedule::now_millis();
         let turn_id = self.turn_id().to_owned();
         let (id, _path, ()) = self.archive(extension, |mut file| {

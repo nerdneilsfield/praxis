@@ -851,7 +851,6 @@ impl FileDoc {
     }
 
     fn load_image_bytes(&mut self, bytes: &[u8]) {
-        use sha2::{Digest, Sha256};
         self.baseline_bytes = bytes.to_vec();
         self.text.clear();
         self.sync_dirty();
@@ -864,7 +863,7 @@ impl FileDoc {
             .unwrap_or_else(|_| "IMAGE".into());
         match image::load_from_memory(bytes) {
             Ok(img) => {
-                let sha = format!("{:x}", Sha256::digest(bytes));
+                let sha = crate::sha256_hex(bytes);
                 let w = img.width();
                 let h = img.height();
                 let img_ref = ImageRef {

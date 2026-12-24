@@ -93,7 +93,7 @@ pub(super) fn render_key(source: &str, dark: bool, fg: (u8, u8, u8), dpi: u32) -
     hasher.update(dpi.to_le_bytes());
     hasher.update(b"\0");
     hasher.update(source.as_bytes());
-    format!("{:x}", hasher.finalize())
+    crate::hex_encode(&hasher.finalize())
 }
 
 pub(super) fn toolchain_available() -> bool {

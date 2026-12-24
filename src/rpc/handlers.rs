@@ -3909,7 +3909,6 @@ pub(super) fn workspace_file_read(
     params: WorkspaceFileReadParams,
 ) -> std::result::Result<WorkspaceFileReadResult, ErrorObjectOwned> {
     use base64::Engine as _;
-    use sha2::{Digest, Sha256};
     use std::io::Read as _;
 
     let (resolved, canon_rel, pre_meta) = resolve_and_stat_workspace_file(
@@ -3967,7 +3966,7 @@ pub(super) fn workspace_file_read(
             format!("file {canon_rel} exceeds RPC limit ({MAX_FILE_RPC_BYTES} bytes)"),
         ));
     }
-    let revision = format!("{:x}", Sha256::digest(&bytes));
+    let revision = crate::sha256_hex(&bytes);
     if meta.len() == bytes.len() as u64
         && let Some(entry) = FileHashEntry::from_meta(&meta, revision.clone())
         && entry.matches(&pre_meta)
@@ -4206,7 +4205,6 @@ pub(super) fn workspace_file_write(
     params: WorkspaceFileWriteParams,
 ) -> std::result::Result<WorkspaceFileWriteResult, ErrorObjectOwned> {
     use base64::Engine as _;
-    use sha2::{Digest, Sha256};
     use std::io::{Read as _, Write as _};
 
     // Bridge/remote origins stay read-only in v1.
@@ -4321,7 +4319,7 @@ pub(super) fn workspace_file_write(
                 format!("file {canon_rel} exceeds RPC limit ({MAX_FILE_RPC_BYTES} bytes)"),
             ));
         }
-        let current_rev = format!("{:x}", Sha256::digest(&current));
+        let current_rev = crate::sha256_hex(&current);
         if current_rev != expected {
             return Err(rpc_error(
                 RpcErrorCode::Conflict,
@@ -4388,7 +4386,7 @@ pub(super) fn workspace_file_write(
     }
     Ok(WorkspaceFileWriteResult {
         path: canon_rel,
-        revision: format!("{:x}", Sha256::digest(&bytes)),
+        revision: crate::sha256_hex(&bytes),
     })
 }
 

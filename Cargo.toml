@@ -51,8 +51,8 @@ indexmap = { version = "2.15.0", features = ["serde"], optional = true }
 rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"], optional = true }
 toml = "1.2"
 serde = { version = "1.0.230", features = ["derive"] }
-sha2 = "0.10.9"
-libc = { version = "0.2.191", optional = true }
+sha2 = "0.11.3"
+libc = { version = "0.2.192", optional = true }
 similar = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "sync", "net", "io-util", "io-std", "fs", "process", "signal"] }
 jsonrpsee = { version = "0.26", features = ["async-client", "jsonrpsee-types"] }
@@ -71,7 +71,7 @@ resvg = { version = "0.51", default-features = false, features = ["text", "syste
 tui-chart = "0.7"
 terminal-colorsaurus = "1.0.3"
 futures-util = "0.3.34"
-rmcp = { version = "3.14.0", default-features = false, optional = true, features = [
+rmcp = { version = "3.17.0", default-features = false, optional = true, features = [
     "base64",
     "client",
     "macros",
@@ -88,7 +88,7 @@ backon = { version = "1.7", default-features = false, features = ["std"], option
 httpdate = { version = "1", optional = true }
 url = "2.5.9"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form"], optional = true }
-htmd = { version = "0.7", optional = true }
+htmd = { version = "0.8", optional = true }
 encoding_rs = { version = "0.8", optional = true }
 jsonwebtoken = { version = "12.0.0", default-features = false, optional = true }
 tempfile = "3"
@@ -97,15 +97,15 @@ rpassword = { version = "7", optional = true }
 rand = { version = "0.10", optional = true }
 webbrowser = { version = "1.2.8", default-features = false, optional = true }
 clap = { version = "4.6", features = ["derive"] }
-agent-client-protocol = { version = "5.9.0", features = ["stdio"] }
+agent-client-protocol = { version = "5.10.0", features = ["stdio"] }
 humantime = "2.4"
-uuid = { version = "1.29.3", features = ["v4"], optional = true }
+uuid = { version = "1.30.0", features = ["v4"], optional = true }
 croner = "5"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-rustix = { version = "1.1.6", features = ["net"], optional = true }
+rustix = { version = "1.1.7", features = ["net"], optional = true }
 base64 = "0.23"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
-fast_image_resize = { version = "5", features = ["image"] }
+fast_image_resize = { version = "6", features = ["image"] }
 arboard = { version = "3.7", features = ["wayland-data-control"] }
 ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
 vt100 = "0.18"
@@ -113,24 +113,24 @@ sysinfo = { version = "0.40", default-features = false, features = ["system"], o
 unicodeit = "0.2.2"
 comfy-table = { version = "8.0.1", default-features = false }
 csv = "1"
-mimalloc = "0.1"
+mimalloc = "3"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws", "json", "query"], optional = true }
 flate2 = { version = "1", optional = true }
 rust-embed = { version = "8", optional = true }
 mime_guess = { version = "2", default-features = false, optional = true }
-qrcode = { version = "0.14", default-features = false, optional = true }
+qrcode = { version = "0.15", default-features = false, optional = true }
 portable-pty = { version = "0.9", optional = true }
 
 [target.'cfg(unix)'.dependencies]
-signal-hook = "0.3"
+signal-hook = "0.4"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = { version = "0.4.8", optional = true }
 seccompiler = { version = "0.5.0", optional = true }
 
 [dev-dependencies]
-agent-client-protocol = { version = "5.9.0", features = ["process"] }
-tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake"] }
+agent-client-protocol = { version = "5.10.0", features = ["process"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 httpmock = { version = "0.9", default-features = false }
 portable-pty = "0.9"

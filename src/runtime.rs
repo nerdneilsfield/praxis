@@ -360,10 +360,8 @@ for line in control:
 "#;
 
 fn install_praxis(history: &History) -> Result<std::path::PathBuf> {
-    use sha2::{Digest, Sha256};
     const SOURCE: &str = include_str!("python/praxis/__init__.py");
-    static HASH: LazyLock<String> =
-        LazyLock::new(|| format!("{:x}", Sha256::digest(SOURCE.as_bytes())));
+    static HASH: LazyLock<String> = LazyLock::new(|| crate::sha256_hex(SOURCE.as_bytes()));
     let dir = history.state.join(HASH.as_str());
     let file = dir.join("praxis").join("__init__.py");
     if !file.is_file() {

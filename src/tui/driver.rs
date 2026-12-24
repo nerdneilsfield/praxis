@@ -77,7 +77,6 @@ use crossterm::{
 use futures_util::StreamExt;
 use ratatui::{backend::CrosstermBackend, layout::Size};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     io::{self, BufWriter, Stdout, Write},
@@ -2856,7 +2855,7 @@ impl Driver {
                             .map_err(|e| format!("invalid image base64: {e}"))?;
                         let img = image::load_from_memory(&bytes)
                             .map_err(|e| format!("unsupported image: {e}"))?;
-                        let sha256 = format!("{:x}", Sha256::digest(&bytes));
+                        let sha256 = crate::sha256_hex(&bytes);
                         let img_ref = crate::images::ImageRef {
                             sha256,
                             mime: "image/png".into(),
@@ -6441,7 +6440,7 @@ fn tabs_path(cfg: &WorkerConfig) -> Option<PathBuf> {
         Some(host) => format!("remote@{host}\0{}", root.to_string_lossy()),
         None => root.to_string_lossy().into_owned(),
     };
-    let hash = format!("{:x}", Sha256::digest(key.as_bytes()));
+    let hash = crate::sha256_hex(key.as_bytes());
     Some(dir.join(format!("{}.json", &hash[..16])))
 }
 

@@ -1274,14 +1274,13 @@ impl Diagram {
     }
 
     pub fn save(&self, dir: &std::path::Path) -> crate::Result<String> {
-        use sha2::{Digest, Sha256};
         use std::io::Write;
         let ext = if self.kind == "mermaid" {
             "mmd"
         } else {
             "json"
         };
-        let hash = format!("{:x}", Sha256::digest(self.source.as_bytes()));
+        let hash = crate::sha256_hex(self.source.as_bytes());
         let path = dir.join(format!("praxis-{}.{ext}", &hash[..12]));
         std::fs::File::create_new(&path)?.write_all(self.source.as_bytes())?;
         Ok(format!("已保存 {}", path.display()))

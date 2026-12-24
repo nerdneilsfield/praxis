@@ -7,7 +7,6 @@ use fast_image_resize::{FilterType as FirFilterType, ResizeAlg, ResizeOptions, R
 use image::{DynamicImage, ImageFormat, ImageReader};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{fs, io::Cursor, path::Path};
 
 /// The long edge an image is shrunk to before it is sent.
@@ -206,7 +205,7 @@ pub fn store(state: &Path, input: &ImageInput) -> Result<ImageRef> {
         .with_guessed_format()?
         .into_dimensions()?;
     let image = ImageRef {
-        sha256: format!("{:x}", Sha256::digest(&bytes)),
+        sha256: crate::sha256_hex(&bytes),
         mime: mime.to_owned(),
         width,
         height,
