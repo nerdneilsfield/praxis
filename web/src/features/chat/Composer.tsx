@@ -18,6 +18,7 @@ import {
   MessageSquarePlus,
   Minimize2,
   Paperclip,
+  Plus,
   Pause,
   Pencil,
   Play,
@@ -194,6 +195,8 @@ export const Composer: React.FC<ComposerProps> = ({
   const submitting = useAppStore((s) => s.submittingSessions.has(sessionId));
   const setComposerSubmitting = useAppStore((s) => s.setComposerSubmitting);
   const [slashIndex, setSlashIndex] = useState(0);
+  const [phoneOptions, setPhoneOptions] = useState(false);
+  useEffect(() => setPhoneOptions(false), [sessionId]);
   const [slashNavigated, setSlashNavigated] = useState(false);
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [atFiles, setAtFiles] = useState<string[]>([]);
@@ -431,7 +434,7 @@ export const Composer: React.FC<ComposerProps> = ({
     if (!el) return;
     el.style.height = "auto";
     el.style.height = `${Math.min(220, Math.max(40, el.scrollHeight))}px`;
-  }, [activeInputText]);
+  }, [activeInputText, phoneOptions, live.busy]);
 
   // Slash command completion
   const slashInfo = useMemo(() => {
@@ -1769,7 +1772,7 @@ export const Composer: React.FC<ComposerProps> = ({
 
   return (
     <div
-      className="px-2.5 pb-2 pt-1 sm:px-6 sm:pb-3 sm:pt-1.5"
+      className="phone-composer px-2.5 pb-2 pt-1 sm:px-6 sm:pb-3 sm:pt-1.5"
       style={{
         background: "var(--bg-canvas)",
       }}
@@ -2152,7 +2155,16 @@ export const Composer: React.FC<ComposerProps> = ({
           {!isEditingQueue && renderAttachmentsRow("dock")}
           {!isEditingQueue && renderCommentChips("dock")}
 
-          <div className="flex items-start gap-1">
+          <div className="phone-input flex items-start gap-1">
+            <button
+              type="button"
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-[var(--bg-hover)] sm:hidden"
+              aria-label="附件、模型与发送选项"
+              aria-expanded={phoneOptions}
+              onClick={() => setPhoneOptions(!phoneOptions)}
+            >
+              <Plus size={18} className={phoneOptions ? "rotate-45" : ""} />
+            </button>
             <textarea
               ref={textareaRef}
               rows={1}
@@ -2173,10 +2185,10 @@ export const Composer: React.FC<ComposerProps> = ({
               placeholder={
                 live.busy
                   ? isCoarse
-                    ? "运行中 — 输入排队、引导或改道..."
+                    ? "运行中，输入消息…"
                     : "回合运行中 — Enter 排队，或点击下方「引导」「改道」「旁白」· Esc 取消..."
                   : isCoarse
-                    ? "输入消息、/命令、@文件、$技能..."
+                    ? "输入消息…"
                     : "输入消息、/命令、@文件、$技能，或 !sh / !py 直接执行..."
               }
               className="praxis-composer-input min-w-0 flex-1 resize-none bg-transparent px-1.5 py-0.5 text-[var(--prose-size)] leading-relaxed focus:outline-none sm:py-1"
@@ -2200,6 +2212,7 @@ export const Composer: React.FC<ComposerProps> = ({
           </div>
 
           <div
+            data-phone-folded={!phoneOptions || undefined}
             className={
               live.busy
                 ? "mt-1 flex flex-col gap-1.5 border-t pt-1.5 sm:mt-1.5 sm:flex-row sm:items-center sm:justify-between sm:gap-2"
@@ -2984,6 +2997,8 @@ export const Composer: React.FC<ComposerProps> = ({
                 <>
                   <button
                     type="button"
+                    data-phone-action="stop"
+                    aria-label="取消当前回合"
                     onClick={() => void cancelTurn()}
                     className="inline-flex h-8 shrink-0 items-center gap-1 rounded-md border px-2 text-xs font-medium hover:bg-[var(--danger-soft)] sm:h-7 sm:px-2.5"
                     style={{
@@ -3049,6 +3064,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 </>
               )}
               <button
+                data-phone-action="send"
                 ref={sendBtnRef}
                 type="button"
                 disabled={submitting || (!isEditingQueue && hasPendingAttachments)}

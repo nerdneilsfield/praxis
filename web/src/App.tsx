@@ -2349,6 +2349,9 @@ export const App: React.FC = () => {
     return set;
   }, [sessionsData?.sessions, visibleChatId, appNotifications]);
 
+  const [phoneTools, setPhoneTools] = useState(false);
+  useEffect(() => setPhoneTools(false), [activeSessionId, viewMode]);
+
   const isChatStageActive =
     !activeTerminalTab && viewMode === "chat" && Boolean(activeSessionId && activeLive);
 
@@ -2508,6 +2511,7 @@ export const App: React.FC = () => {
 
   return (
     <div
+      data-phone-chat={(isChatStageActive && !phoneTools) || undefined}
       className={`flex h-full min-h-0 w-full flex-col overflow-hidden ${
         desktopBridge?.titleBarOverlay ? "border" : ""
       }`}
@@ -2541,12 +2545,28 @@ export const App: React.FC = () => {
             <PanelLeft size={15} />
           </button>
 
-          <TabBar
-            sessionsById={sessionsById}
-            decisions={decisions}
-            onCreateTerminal={() => void createStandaloneTerminal()}
-            onCloseTerminalTab={handleCloseTerminalTab}
-          />
+          {isChatStageActive && (
+            <button
+              type="button"
+              className={`flex h-9 min-w-0 items-center justify-center gap-1 text-sm font-medium sm:hidden ${phoneTools ? "w-8 shrink-0" : "flex-1"}`}
+              aria-label="会话与工作区工具"
+              aria-expanded={phoneTools}
+              onClick={() => setPhoneTools(!phoneTools)}
+            >
+              {!phoneTools && (
+                <span className="truncate">{activeSummary?.name || activeSummary?.title || "对话"}</span>
+              )}
+              <ChevronDown size={16} className={phoneTools ? "rotate-180" : ""} />
+            </button>
+          )}
+          <div className="phone-tabs contents">
+            <TabBar
+              sessionsById={sessionsById}
+              decisions={decisions}
+              onCreateTerminal={() => void createStandaloneTerminal()}
+              onCloseTerminalTab={handleCloseTerminalTab}
+            />
+          </div>
         </div>
 
         {/* Right toolbar controls (compact stage switcher + high-frequency actions + overflow menu) */}
@@ -2578,25 +2598,27 @@ export const App: React.FC = () => {
             onSelectView={setViewMode}
           />
 
-          <HeaderToolsMenu
-            pinnedAppsCount={pinnedApps.length}
-            onOpenPrompts={() => setPromptAppsOpen(true)}
-            onOpenArena={() => setArenaOpen(true)}
-            onOpenPinnedApps={() => setPinnedAppsOpen(true)}
-            onOpenAutomations={() => setAutomationsOpen(true)}
-          />
+          <div className="phone-extra contents">
+            <HeaderToolsMenu
+              pinnedAppsCount={pinnedApps.length}
+              onOpenPrompts={() => setPromptAppsOpen(true)}
+              onOpenArena={() => setArenaOpen(true)}
+              onOpenPinnedApps={() => setPinnedAppsOpen(true)}
+              onOpenAutomations={() => setAutomationsOpen(true)}
+            />
 
-          <button
-            type="button"
-            onClick={() => setActiveModal("palette")}
-            className="inline-flex h-7 w-7 items-center justify-center gap-1 rounded border hover:bg-[var(--bg-hover)] sm:h-6 sm:w-auto sm:px-1.5"
-            style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
-            title="命令面板 (Cmd+K)"
-            aria-label="命令面板"
-          >
-            <Command size={12} />
-            <span className="hidden sm:inline">K</span>
-          </button>
+            <button
+              type="button"
+              onClick={() => setActiveModal("palette")}
+              className="inline-flex h-7 w-7 items-center justify-center gap-1 rounded border hover:bg-[var(--bg-hover)] sm:h-6 sm:w-auto sm:px-1.5"
+              style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
+              title="命令面板 (Cmd+K)"
+              aria-label="命令面板"
+            >
+              <Command size={12} />
+              <span className="hidden sm:inline">K</span>
+            </button>
+          </div>
 
           <NotificationCenter
             sessions={sessionsData?.sessions ?? []}
@@ -2651,7 +2673,7 @@ export const App: React.FC = () => {
       {/* Mobile & Tablet Workspace Stage Switcher (< 1024px) */}
       <nav
         aria-label="移动端视图切换"
-        className="glass-surface flex shrink-0 items-center border-b px-2 py-1 text-xs lg:hidden"
+        className="phone-stage glass-surface flex shrink-0 items-center border-b px-2 py-1 text-xs lg:hidden"
         style={{ borderColor: "var(--border-subtle)" }}
       >
         <div
@@ -2857,7 +2879,7 @@ export const App: React.FC = () => {
           ) : activeSessionId && activeLive ? (
             <>
               {/* Floating Session Identity Strip + Compact Git Pill & Orchestration Popover */}
-              <div className="relative z-10 shrink-0">
+              <div className="phone-session-strip relative z-10 shrink-0">
                 <div
                   className="flex items-center justify-between gap-2 px-2.5 py-1 text-xs"
                   style={{ background: "var(--bg-canvas)" }}
@@ -3535,7 +3557,7 @@ export const App: React.FC = () => {
               )}
               {/* Compact bottom status bar (remains visible when both panels are collapsed) */}
               <footer
-                className="flex min-h-7 shrink-0 items-center justify-between gap-3 border-t px-3 py-1 pb-[max(0.25rem,env(safe-area-inset-bottom))] text-[11px] sm:py-0 sm:pb-[env(safe-area-inset-bottom)]"
+                className="phone-status flex min-h-7 shrink-0 items-center justify-between gap-3 border-t px-3 py-1 pb-[max(0.25rem,env(safe-area-inset-bottom))] text-[11px] sm:py-0 sm:pb-[env(safe-area-inset-bottom)]"
                 style={{
                   background: "var(--bg-surface)",
                   borderColor: "var(--border-subtle)",
