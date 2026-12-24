@@ -35,7 +35,16 @@ export default defineConfig({
     outDir: "dist",
     emptyOutDir: true,
     sourcemap: false,
-    // Let Rollup split React.lazy panels & dynamic import("mermaid") automatically
-    // without manualChunks cycles across React 19 CJS/ESM interop boundaries.
+    // Keep frequently reused libraries cacheable across application-only updates.
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            { name: "vendor-react", test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/ },
+            { name: "vendor-markdown", test: /node_modules[\\/](react-markdown|remark-gfm|remark-math)[\\/]/ },
+          ],
+        },
+      },
+    },
   },
 });

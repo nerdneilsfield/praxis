@@ -13,7 +13,7 @@ import {
 } from "./PinnedAppsModal";
 import { ZoomLightbox } from "./ZoomLightbox";
 import { copyText } from "@/utils/clipboard";
-import { hljs } from "@/utils/hljs";
+import { useHighlighter } from "@/utils/useHighlighter";
 import { isExternalWorkspacePath, normalizeWorkspacePath, parseWorkspaceLinkTarget } from "../utils/workspacePath";
 
 const BARE_FILE_URL_RE = /(?:(?:file:\/\/(?:localhost)?)\/|(?<![^\s（(【：])(?:~|\.\.)?\/)[^\s<>[\]"`'，。、；：！？（）【】《》]+/gi;
@@ -538,8 +538,10 @@ const CodeBlock: React.FC<{ language?: string; code: string; streaming?: boolean
       return () => window.removeEventListener("keydown", onKeyDown, true);
     }, [fullscreen]);
 
+    const canHighlight = !streaming && !!language && code.length <= 24_000;
+    const hljs = useHighlighter(canHighlight);
     const highlighted = useMemo(() => {
-      if (streaming || !language || code.length > 24_000) return null;
+      if (!canHighlight || !hljs) return null;
       const lang = language.toLowerCase();
       if (!hljs.getLanguage(lang)) return null;
       const cacheKey = `${lang}\0${code}`;
@@ -552,7 +554,7 @@ const CodeBlock: React.FC<{ language?: string; code: string; streaming?: boolean
       } catch {
         return null;
       }
-    }, [code, language, streaming]);
+    }, [code, language, canHighlight, hljs]);
 
     const copy = async () => {
       if (await copyText(code)) {

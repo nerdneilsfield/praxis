@@ -70,13 +70,6 @@ import {
   usePopoverAnchor,
 } from "./components/HeaderTools";
 import { NotificationCenter } from "./components/NotificationCenter";
-import {
-  DesktopDiagnosticsModal,
-  DesktopGatewayBanner,
-  DesktopHostCapsule,
-  DesktopSettingsModal,
-} from "./components/DesktopOverlays";
-import { AutomationsModal } from "./components/AutomationsModal";
 import type {
   DesktopBusySessionSummary,
   DesktopBusyState,
@@ -101,6 +94,21 @@ import { executeSlashOrBang } from "./features/chat/slashCommands";
 import type { SavedAgentProfile } from "./features/scripts/WorkspaceScriptsPanel";
 
 // Lazy-load heavy secondary drawers, panels, modals & views for fast initial boot
+const DesktopDiagnosticsModal = lazy(() =>
+  import("./components/DesktopOverlays").then((m) => ({ default: m.DesktopDiagnosticsModal })),
+);
+const DesktopGatewayBanner = lazy(() =>
+  import("./components/DesktopOverlays").then((m) => ({ default: m.DesktopGatewayBanner })),
+);
+const DesktopHostCapsule = lazy(() =>
+  import("./components/DesktopOverlays").then((m) => ({ default: m.DesktopHostCapsule })),
+);
+const DesktopSettingsModal = lazy(() =>
+  import("./components/DesktopOverlays").then((m) => ({ default: m.DesktopSettingsModal })),
+);
+const AutomationsModal = lazy(() =>
+  import("./components/AutomationsModal").then((m) => ({ default: m.AutomationsModal })),
+);
 const DecisionPanel = lazy(() =>
   import("./features/decisions/DecisionPanel").then((m) => ({ default: m.DecisionPanel })),
 );
@@ -2408,13 +2416,15 @@ export const App: React.FC = () => {
           </div>
         )}
         {desktopBridge && gatewayStatus && (
-          <DesktopGatewayBanner
-            status={gatewayStatus}
-            restarting={restartingGateway}
-            onViewLogs={() => setDiagnosticsOpen(true)}
-            onRestart={() => void handleRestartGateway()}
-            onOpenHub={() => void desktopBridge.openHub()}
-          />
+          <Suspense fallback={null}>
+            <DesktopGatewayBanner
+              status={gatewayStatus}
+              restarting={restartingGateway}
+              onViewLogs={() => setDiagnosticsOpen(true)}
+              onRestart={() => void handleRestartGateway()}
+              onOpenHub={() => void desktopBridge.openHub()}
+            />
+          </Suspense>
         )}
         <div className="min-h-0 flex-1">
           <LoginView
@@ -2424,11 +2434,13 @@ export const App: React.FC = () => {
           />
         </div>
         {desktopBridge && (
-          <DesktopDiagnosticsModal
-            open={diagnosticsOpen}
-            desktopBridge={desktopBridge}
-            onClose={() => setDiagnosticsOpen(false)}
-          />
+          <Suspense fallback={null}>
+            <DesktopDiagnosticsModal
+              open={diagnosticsOpen}
+              desktopBridge={desktopBridge}
+              onClose={() => setDiagnosticsOpen(false)}
+            />
+          </Suspense>
         )}
       </div>
     );
@@ -2661,13 +2673,15 @@ export const App: React.FC = () => {
       </header>
 
       {desktopBridge && gatewayStatus && (
-        <DesktopGatewayBanner
-          status={gatewayStatus}
-          restarting={restartingGateway}
-          onViewLogs={() => setDiagnosticsOpen(true)}
-          onRestart={() => void handleRestartGateway()}
-          onOpenHub={() => void desktopBridge.openHub()}
-        />
+        <Suspense fallback={null}>
+          <DesktopGatewayBanner
+            status={gatewayStatus}
+            restarting={restartingGateway}
+            onViewLogs={() => setDiagnosticsOpen(true)}
+            onRestart={() => void handleRestartGateway()}
+            onOpenHub={() => void desktopBridge.openHub()}
+          />
+        </Suspense>
       )}
 
       {/* Mobile & Tablet Workspace Stage Switcher (< 1024px) */}
@@ -3566,11 +3580,13 @@ export const App: React.FC = () => {
               >
                 <div className="flex min-w-0 items-center gap-2.5 overflow-hidden">
                   {desktopBridge && (
-                    <DesktopHostCapsule
-                      desktopBridge={desktopBridge}
-                      onOpenDiagnostics={() => setDiagnosticsOpen(true)}
-                      onOpenSettings={() => setDesktopSettingsOpen(true)}
-                    />
+                    <Suspense fallback={null}>
+                      <DesktopHostCapsule
+                        desktopBridge={desktopBridge}
+                        onOpenDiagnostics={() => setDiagnosticsOpen(true)}
+                        onOpenSettings={() => setDesktopSettingsOpen(true)}
+                      />
+                    </Suspense>
                   )}
                   {remoteHost && (
                     <span
@@ -4077,20 +4093,22 @@ export const App: React.FC = () => {
       )}
 
       {automationsOpen && (
-        <AutomationsModal
-          open={automationsOpen}
-          onClose={() => setAutomationsOpen(false)}
-          activeSessionId={activeSessionId}
-          sessions={sessionsData?.sessions ?? []}
-          onJumpToSession={(sid) => {
-            selectSession(sid);
-            setViewMode("chat");
-          }}
-        />
+        <Suspense fallback={null}>
+          <AutomationsModal
+            open={automationsOpen}
+            onClose={() => setAutomationsOpen(false)}
+            activeSessionId={activeSessionId}
+            sessions={sessionsData?.sessions ?? []}
+            onJumpToSession={(sid) => {
+              selectSession(sid);
+              setViewMode("chat");
+            }}
+          />
+        </Suspense>
       )}
 
       {desktopBridge && (
-        <>
+        <Suspense fallback={null}>
           <DesktopDiagnosticsModal
             open={diagnosticsOpen}
             desktopBridge={desktopBridge}
@@ -4101,7 +4119,7 @@ export const App: React.FC = () => {
             desktopBridge={desktopBridge}
             onClose={() => setDesktopSettingsOpen(false)}
           />
-        </>
+        </Suspense>
       )}
 
       {(advisorState.open || advisorMounted) && (

@@ -3,7 +3,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { Check, Columns2, Copy, Rows3, WrapText } from "lucide-react";
 import { useAppStore } from "../stores/app";
 import { copyText } from "@/utils/clipboard";
-import { hljs } from "@/utils/hljs";
+import { useHighlighter } from "@/utils/useHighlighter";
 
 const EXT_TO_LANG: Record<string, string> = {
   ts: "typescript",
@@ -68,8 +68,10 @@ function detectLanguageFromPath(path?: string | null): string | null {
 const LINE_HLJS_CACHE = new Map<string, string>();
 const LINE_HLJS_CACHE_MAX = 4000;
 
-function highlightCodeLine(text: string, lang: string | null): string | null {
-  if (!lang || !text || text.length > 600 || !hljs.getLanguage(lang)) return null;
+type Highlighter = ReturnType<typeof useHighlighter>;
+
+function highlightCodeLine(hljs: Highlighter, text: string, lang: string | null): string | null {
+  if (!lang || !text || text.length > 600 || !hljs?.getLanguage(lang)) return null;
   const key = `${lang}\0${text}`;
   const cached = LINE_HLJS_CACHE.get(key);
   if (cached !== undefined) return cached;
@@ -192,11 +194,12 @@ function toSplitRows(rows: ParsedDiffRow[]): SplitDiffRow[] {
 }
 
 const HighlightedLine: React.FC<{
+  hljs: Highlighter;
   text: string;
   lang: string | null;
   className?: string;
-}> = ({ text, lang, className }) => {
-  const html = highlightCodeLine(text, lang);
+}> = ({ hljs, text, lang, className }) => {
+  const html = highlightCodeLine(hljs, text, lang);
   if (html !== null) {
     return (
       <span
@@ -222,6 +225,7 @@ export const DiffViewer: React.FC<{
   );
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
+  const hljs = useHighlighter(true);
   const initialLang = useMemo(() => detectLanguageFromPath(title), [title]);
   const unifiedRows = useMemo(() => parseUnifiedDiff(diff, initialLang), [diff, initialLang]);
   const splitRows = useMemo(
@@ -393,7 +397,7 @@ export const DiffViewer: React.FC<{
                   </span>
                   <span className="w-4 shrink-0 select-none text-center opacity-75">{sign}</span>
                   {isCode ? (
-                    <HighlightedLine text={r.text} lang={r.lang} className="min-w-0 flex-1 pr-3" />
+                    <HighlightedLine hljs={hljs} text={r.text} lang={r.lang} className="min-w-0 flex-1 pr-3" />
                   ) : (
                     <span className="min-w-0 flex-1 pr-3">{r.text || " "}</span>
                   )}
@@ -454,7 +458,7 @@ export const DiffViewer: React.FC<{
                   <span className="tabular w-9 shrink-0 select-none pr-1.5 text-right opacity-55">
                     {left.line ?? ""}
                   </span>
-                  <HighlightedLine text={left.text} lang={left.lang} className="min-w-0 flex-1 pr-2" />
+                  <HighlightedLine hljs={hljs} text={left.text} lang={left.lang} className="min-w-0 flex-1 pr-2" />
                 </div>
                 <div
                   className="flex min-w-0"
@@ -466,7 +470,7 @@ export const DiffViewer: React.FC<{
                   <span className="tabular w-9 shrink-0 select-none pr-1.5 text-right opacity-55">
                     {right.line ?? ""}
                   </span>
-                  <HighlightedLine text={right.text} lang={right.lang} className="min-w-0 flex-1 pr-2" />
+                  <HighlightedLine hljs={hljs} text={right.text} lang={right.lang} className="min-w-0 flex-1 pr-2" />
                 </div>
               </div>
             );
