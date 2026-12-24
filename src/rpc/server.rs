@@ -1908,11 +1908,13 @@ fn prepare_subscribe(
             history::read(&svc.state, session_id, tail_after)
                 .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
         };
-        let busy = guard.working || guard.undoing;
-        let turn_id = guard.active.as_ref().map(|t| t.id.clone());
         // Both live deltas and committed events acquire entry before sending.
         // Register while the snapshot is still protected by the same lock.
         let (progress, committed_text, committed_reasoning) = guard.snapshot();
+        // A completed turn can still be releasing its writer after the replay.
+        let busy =
+            guard.undoing || (guard.working && (guard.active.is_none() || progress.is_some()));
+        let turn_id = progress.as_ref().map(|p| p.turn_id.clone());
         let progress = progress.map(Box::new);
         let subscription = daemon::Subscription::push(&slot.entry, &mut guard, session_id, tx);
         (

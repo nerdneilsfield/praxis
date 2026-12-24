@@ -401,6 +401,28 @@ pub(crate) struct SessionSlot {
     parent: Option<String>,
     /// Always acquired before `entry` when persisting an event and broadcasting it.
     pub(crate) event_lock: Arc<Mutex<()>>,
+    turn_released: Arc<Condvar>,
+}
+
+// Subscribers can start the next turn as soon as the terminal event arrives.
+// Wait only for that writer's cleanup, without holding the daemon lifecycle lock.
+fn wait_for_turn_cleanup(svc: &Service, id: &str) {
+    let Some(slot) = svc.registry.lock().unwrap().get(id).cloned() else {
+        return;
+    };
+    let guard = slot.entry.lock().unwrap();
+    let Some(turn) = guard.active.clone() else {
+        return;
+    };
+    if turn.stream.lock().unwrap().view.phase == "finished" {
+        drop(
+            slot.turn_released
+                .wait_while(guard, |entry| {
+                    entry.active.as_ref().is_some_and(|t| Arc::ptr_eq(t, &turn))
+                })
+                .unwrap(),
+        );
+    }
 }
 
 /// A child turn this daemon started, and the parent turn that owns it.
@@ -3674,6 +3696,9 @@ pub(crate) fn start_turn_op(
             "this turn needs a session",
         ));
     }
+    if let Some(id) = id {
+        wait_for_turn_cleanup(svc, id);
+    }
     let lifecycle = svc.lifecycle.lock().unwrap();
     if svc.stopping.load(Ordering::Relaxed) {
         return Err(OpError::new(
@@ -3794,6 +3819,7 @@ pub(crate) fn run_control_op(
     };
     let config = Config::load_for(options, Some(wanted)).map_err(OpError::classify)?;
     let session_slot = slot(&svc.registry, &svc.state, id).map_err(OpError::classify)?;
+    wait_for_turn_cleanup(svc, id);
     let lifecycle = svc.lifecycle.lock().unwrap();
     if svc.stopping.load(Ordering::Relaxed) {
         return Err(OpError::new(
@@ -5298,6 +5324,7 @@ pub(crate) fn acquire_undo(
     id: &str,
 ) -> std::result::Result<(SessionSlot, UndoFlag), OpError> {
     let session_slot = slot(&svc.registry, &svc.state, id).map_err(OpError::classify)?;
+    wait_for_turn_cleanup(svc, id);
     let lifecycle = svc.lifecycle.lock().unwrap();
     if svc.stopping.load(Ordering::Relaxed) {
         return Err(OpError::new(
@@ -10067,6 +10094,7 @@ impl Drop for DriveGuard {
             guard.decision_summary = None;
             send_idle(&mut guard);
         }
+        self.slot.turn_released.notify_all();
         self.turn_notify.send_modify(|v| *v = v.wrapping_add(1));
     }
 }
@@ -10259,6 +10287,7 @@ fn drive(
         flush_pending_acp_controls(&svc, &slot, session.as_mut().unwrap(), &config);
         flush_pending_session_reload(&svc, &slot, session.as_mut().unwrap(), &mut config);
         let (next, auto_prompt) = close(&svc, &slot, &turn, outcome, quota_park, &mut session);
+        slot.turn_released.notify_all();
         if let Some((kind, body)) = watch {
             fire_watches(&svc, &slot.id, kind, &body);
             let report = turn.stream.lock().unwrap().report.take();
