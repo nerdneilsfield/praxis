@@ -250,12 +250,49 @@ enum CodexRecord {
     Completed,
 }
 
-fn codex_messages(reader: impl BufRead, fallback: i64) -> Result<Vec<ExternalMessage>> {
+fn codex_ignored_line(line: &str) -> bool {
+    let Some(fields) = line.strip_prefix('{') else {
+        return false;
+    };
+    let fields = if let Some(timestamp) = fields.strip_prefix(r#""timestamp":""#) {
+        let Some((_, fields)) = timestamp.split_once('"') else {
+            return false;
+        };
+        let Some(fields) = fields.strip_prefix(',') else {
+            return false;
+        };
+        fields
+    } else {
+        fields
+    };
+
+    // Match the compact rollout envelope, never the text inside a payload.
+    if let Some(payload) = fields.strip_prefix(r#""type":"response_item","payload":{"type":""#) {
+        return payload.split_once('"').is_some_and(|(kind, rest)| {
+            matches!(
+                kind,
+                "function_call_output" | "custom_tool_call_output" | "reasoning"
+            ) && rest.starts_with([',', '}'])
+        });
+    }
+    fields.starts_with(r#""type":"compacted","payload":"#)
+        || fields.starts_with(r#""type":"token_usage_record","payload":"#)
+}
+
+fn codex_messages(mut reader: impl BufRead, fallback: i64) -> Result<Vec<ExternalMessage>> {
     let mut turns: Vec<Vec<ExternalMessage>> = Vec::new();
     let mut turn = Vec::new();
     let mut completed = HashSet::new();
-    for line in reader.lines() {
-        let Ok(record) = serde_json::from_str::<Value>(&line?) else {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
+        if codex_ignored_line(&line) {
+            continue;
+        }
+        let Ok(record) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
         let payload = &record["payload"];
@@ -543,6 +580,27 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn codex_skips_only_known_compact_rollout_prefixes() {
+        for line in [
+            r#"{"timestamp":"2026-12-24T10:00:00Z","type":"response_item","payload":{"type":"function_call_output","output":"result"}}"#,
+            r#"{"type":"response_item","payload":{"type":"custom_tool_call_output","output":"result"}}"#,
+            r#"{"type":"response_item","payload":{"type":"reasoning"}}"#,
+            r#"{"type":"compacted","payload":{}}"#,
+            r#"{"type":"token_usage_record","payload":{}}"#,
+        ] {
+            assert!(codex_ignored_line(line), "{line}");
+        }
+        for line in [
+            r#"{"type": "response_item","payload":{"type":"function_call_output"}}"#,
+            r#"{"payload":{"type":"function_call_output"},"type":"response_item"}"#,
+            r#"{"type":"response_item","payload":{"output":"result","type":"function_call_output"}}"#,
+            r#"{"type":"response_item","payload":{"type":"unknown"}}"#,
+        ] {
+            assert!(!codex_ignored_line(line), "{line}");
+        }
+    }
+
+    #[test]
     fn codex_prefers_visible_events_and_keeps_repeated_messages_across_turns() {
         let mut records = Vec::new();
         for _ in 0..2 {
@@ -585,20 +643,29 @@ mod tests {
     fn codex_legacy_response_and_rollback() {
         let input = br#"
 {"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<subagent_notification>hidden"},{"type":"input_text","text":"hello"}]}}
+{"type":"response_item","payload":{"type":"function_call_output","output":"hidden"}}
 {"type":"event_msg","payload":{"type":"agent_message","message":"reply"}}
 {"type":"event_msg","payload":{"type":"task_complete"}}
 {"type":"event_msg","payload":{"type":"task_started"}}
 {"type":"event_msg","payload":{"type":"user_message","message":"discarded"}}
 {"type":"event_msg","payload":{"type":"task_complete"}}
+{"type":"compacted","payload":{}}
 {"type":"event_msg","payload":{"type":"thread_rolled_back","num_turns":1}}
-{"type":"response_item","timestamp":"2026-12-24T10:00:00Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"new reply"}]}}
+{"timestamp":"2026-12-24T10:00:00Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"new reply mentions \"type\":\"function_call_output\""}]}}
 "#;
         let messages = codex_messages(&input[..], 0).unwrap();
         let visible: Vec<_> = messages
             .iter()
             .map(|message| message.text.as_str())
             .collect();
-        assert_eq!(visible, ["hello", "reply", "new reply"]);
+        assert_eq!(
+            visible,
+            [
+                "hello",
+                "reply",
+                r#"new reply mentions "type":"function_call_output""#
+            ]
+        );
         assert_eq!(messages[2].at, "2026-12-24T10:00:00+00:00");
     }
 

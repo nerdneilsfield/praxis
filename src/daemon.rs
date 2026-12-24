@@ -1780,6 +1780,9 @@ pub(crate) fn import_external(
         return Err("没有可导入的对话文本".into());
     }
     let id = history::new_id();
+    let _binding = resume
+        .then(|| history::external_resume_lock(&svc.state, &source.source, &source.id))
+        .transpose()?;
     let handle = if resume {
         let existing = history::connect(&svc.state)?
             .query_row(

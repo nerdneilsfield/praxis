@@ -565,6 +565,17 @@ pub(crate) fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
+/// Wait only for another window binding the same external conversation.
+pub(crate) fn external_resume_lock(state: &Path, source: &str, id: &str) -> Result<SessionLock> {
+    use sha2::{Digest, Sha256};
+    let dir = state.join("locks");
+    fs::create_dir_all(&dir)?;
+    let key = Sha256::digest(id.as_bytes());
+    let file = File::create(dir.join(format!("resume-{source}-{key:x}.lock")))?;
+    file.lock()?;
+    Ok(SessionLock(file))
+}
+
 /// One writer per session: the lock file stays open for the lifetime of the
 /// handle, so a second process fails instead of interleaving events.
 fn try_lock(state: &Path, session: &str) -> Result<Option<SessionLock>> {

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
-import { rpc } from "../../rpc/client";
+import { rpc, RpcError } from "../../rpc/client";
 import type { ExternalSession } from "../../rpc/types.generated";
 import { useAppStore } from "../../stores/app";
 
@@ -11,33 +11,44 @@ export default function ExternalSessions() {
   const [source, setSource] = useState("codex");
   const [query, setQuery] = useState("");
   const [children, setChildren] = useState(false);
-  const [selected, setSelected] = useState<ExternalSession>();
+  const [selectedId, setSelectedId] = useState<string>();
+  const client = useQueryClient();
   const list = useQuery({
     queryKey: ["external", source],
     queryFn: () => rpc.call("external/list", { source }),
     retry: false,
   });
+  const listError = list.error instanceof RpcError && list.error.code === -32601
+    ? "当前主机的 Praxis daemon 不支持外部会话。请升级并重启该主机上的 daemon。"
+    : list.error?.message;
+  const selected = list.data?.sessions.find(s => s.id === selectedId && s.available);
+  function refresh() {
+    void list.refetch();
+    if (selectedId) {
+      void client.resetQueries({ queryKey: ["external-read", source, selectedId] });
+    }
+  }
   const term = query.trim().toLowerCase();
   const rows = list.data?.sessions.filter(s => (children || !s.child) &&
     (!term || [s.title, s.workspace, s.id].some(v => v.toLowerCase().includes(term))));
   return <div className="flex h-[70dvh] flex-col gap-3 p-3 text-xs">
     <div className="flex flex-wrap items-center gap-2">
       <select className={field} aria-label="会话来源" value={source}
-        onChange={e => { setSource(e.target.value); setSelected(undefined); }}>
+        onChange={e => { setSource(e.target.value); setSelectedId(undefined); }}>
         <option value="codex">Codex</option><option value="agy">AGY</option>
       </select>
       <input className={field + " flex-1"} placeholder="搜索标题、工作区或 ID" value={query} onChange={e => setQuery(e.target.value)} />
       <label className="flex items-center gap-1"><input type="checkbox" checked={children} onChange={e => setChildren(e.target.checked)} />含子代理</label>
-      <button className={button} onClick={() => void list.refetch()}>刷新</button>
+      <button className={button} onClick={refresh} title="刷新列表并回到最新一页">刷新</button>
     </div>
     <div className="grid min-h-0 flex-1 grid-rows-[30%_1fr] gap-3 sm:grid-cols-[32%_1fr] sm:grid-rows-1">
       <div className="overflow-y-auto">
-        {list.isPending ? "读取中…" : list.error?.message || (!rows?.length && "没有匹配的会话")}
+        {list.isPending ? "读取中…" : listError || (!rows?.length && "没有匹配的会话")}
         {rows?.map(s => <button key={s.id} disabled={!s.available}
           className="block w-full rounded-md p-2 text-left hover:bg-[var(--bg-hover)] disabled:opacity-50"
           style={{ background: selected?.id === s.id ? "var(--accent-soft)" : undefined }}
           title={s.title + "\n" + s.workspace + "\n" + s.id}
-          onClick={() => setSelected(s)}>
+          onClick={() => setSelectedId(s.id)}>
           <div className="line-clamp-2 font-medium">{s.title}</div>
           <div className="my-1 truncate opacity-70" dir="rtl">{s.workspace}</div>
           <span className="opacity-70">{new Date(s.updated_at * 1000).toLocaleString()}{s.child && " · 子代理"}{!s.available && " · 缺少记录"}</span>
