@@ -2335,6 +2335,8 @@ const HTTP2_MARKERS: &[&str] = &[
 
 const TRANSIENT_TRANSPORT_MARKERS: &[&str] = &[
     "connection reset",
+    "connection lost mid-reply",
+    "connection went silent (no pong",
     "connection closed",
     "connection aborted",
     "broken pipe",
@@ -2852,31 +2854,15 @@ mod tests {
     }
 
     fn body_for_request(api: ModelApi, effort: Option<&str>) -> Value {
-        use std::io::{BufRead, BufReader, Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/v1", listener.local_addr().unwrap());
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut length = 0;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
-                    length = n.trim().parse().unwrap();
-                }
-            }
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).unwrap();
-            stream
-                .write_all(
-                    b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .unwrap();
-            serde_json::from_slice::<Value>(&body).unwrap()
+        let server = httpmock::MockServer::start();
+        let url = server.url("/v1");
+        let (tx, rx) = std::sync::mpsc::channel();
+        server.mock(|when, then| {
+            when.method("POST");
+            then.respond_with(move |req| {
+                tx.send(req.body_vec()).unwrap();
+                httpmock::HttpMockResponse::builder().status(400).build()
+            });
         });
         let mut chat = Chat::new(
             RuntimeModel {
@@ -2902,8 +2888,11 @@ mod tests {
             }],
             "tools": [],
         });
-        assert!(chat.respond(request).is_err());
-        server.join().unwrap()
+        let err = chat.respond(request).unwrap_err();
+        let body = rx
+            .try_recv()
+            .unwrap_or_else(|_| panic!("no model request received: {err}"));
+        serde_json::from_slice(&body).unwrap()
     }
 
     #[test]
@@ -2967,6 +2956,59 @@ mod tests {
         codex_headers(&mut headers, "acct-test".into());
         assert_eq!(headers["chatgpt-account-id"], "acct-test");
         assert_eq!(headers["originator"], "praxis");
+    }
+
+    #[test]
+    fn codex_websocket_disconnect_retries_the_failed_stream() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let server = httpmock::MockServer::start();
+        let attempts = AtomicUsize::new(0);
+        let endpoint = server.mock(|when, then| {
+            when.method("POST");
+            then.respond_with(move |_| {
+                let response = if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                    json!({"type":"response.failed","response":{"id":"r1","status":"failed","model":"m","error":{
+                        "message":"ChatGPT: connection lost mid-reply (codex websocket: codex websocket: the connection went silent (no pong in 20s))"
+                    }}})
+                } else {
+                    json!({"type":"response.completed","response":{"id":"r2","status":"completed","model":"m",
+                        "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],
+                        "usage":{"input_tokens":1,"output_tokens":1}}})
+                };
+                httpmock::HttpMockResponse::builder().status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(format!("event: {}\r\ndata: {response}\r\n\r\n", response["type"].as_str().unwrap()))
+                    .build()
+            });
+        });
+        let mut chat = Chat::new(
+            RuntimeModel {
+                key: "websocket-retry-test".into(),
+                id: "m".into(),
+                api: ModelApi::OpenaiResponses,
+                base_url: Some(server.url("/v1")),
+                api_key: Some("test".into()),
+                max_tokens: 1024,
+                headers: BTreeMap::new(),
+                auth: None,
+                pricing: None,
+            },
+            None,
+        )
+        .unwrap();
+        chat.set_retry_sink(Box::new(|_, payload| {
+            assert!(
+                payload["error"].as_str().unwrap().contains("no pong"),
+                "{payload}"
+            );
+            Ok(())
+        }));
+        chat.respond(
+            json!({"instructions":"brief","input":[{"role":"user","content":"hi"}],"tools":[]}),
+        )
+        .unwrap();
+        endpoint.assert_calls(2);
     }
 
     #[test]
@@ -3173,20 +3215,11 @@ mod tests {
 
     #[test]
     fn waited_cooled_candidate_does_not_park_on_subsequent_401() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/v1", listener.local_addr().unwrap());
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 4096];
-            let _ = stream.read(&mut buf);
-            stream
-                .write_all(
-                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .unwrap();
+        let server = httpmock::MockServer::start();
+        let url = server.url("/v1");
+        let unauthorized = server.mock(|when, then| {
+            when.method("POST");
+            then.status(401);
         });
         let mut chat = Chat::new(
             RuntimeModel {
@@ -3213,7 +3246,7 @@ mod tests {
             }))
             .unwrap_err();
         cooldown::clear(&cd_key);
-        server.join().unwrap();
+        unauthorized.assert();
         assert!(err.downcast_ref::<QuotaParked>().is_none(), "{err}");
     }
 

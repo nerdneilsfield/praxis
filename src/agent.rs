@@ -5508,10 +5508,13 @@ mod tests {
         let watcher = std::thread::spawn({
             let started = started.clone();
             move || {
-                while !started.exists() {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !started.exists() && std::time::Instant::now() < deadline {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
+                let observed = started.exists();
                 cancellation.cancel();
+                observed
             }
         });
         let mut model = script([vec![
@@ -5519,7 +5522,10 @@ mod tests {
             call("c2", "touch second"),
         ]]);
         let error = session.turn(&mut model, "go").unwrap_err().to_string();
-        watcher.join().unwrap();
+        assert!(
+            watcher.join().unwrap(),
+            "first call never created started: {error}"
+        );
         assert!(error.contains("cancelled"), "{error}");
         assert!(!workspace.join("second").exists());
 
