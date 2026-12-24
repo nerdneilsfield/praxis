@@ -1462,11 +1462,23 @@ async fn exchange(
         let maybe_usage = raw.contains("usage");
         let maybe_hosted =
             scan_hosted && (raw.contains("web_search_call") || raw.contains("url_citation"));
-        if !maybe_usage && !maybe_hosted {
+        let maybe_message = raw.contains("output_item.") || raw.contains("response.completed");
+        if !maybe_usage && !maybe_hosted && !maybe_message {
             return;
         }
         if let Some(frame) = frame.json() {
             let mut state = frames.lock().unwrap();
+            // genai merges assistant text and discards the Responses message phase.
+            if maybe_message {
+                let last = frame
+                    .pointer("/response/output")
+                    .and_then(Value::as_array)
+                    .and_then(|items| items.iter().rev().find(|i| i["type"] == "message"))
+                    .or_else(|| frame.get("item").filter(|i| i["type"] == "message"));
+                if let Some(item) = last {
+                    state.commentary = item["phase"] == "commentary";
+                }
+            }
             if maybe_usage {
                 state.reported.scan(&frame);
             }
@@ -1582,11 +1594,20 @@ async fn exchange(
                 first_token_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
             }
             ChatStreamEvent::End(end) => {
-                let (reported, hosted) = {
+                let (reported, hosted, commentary) = {
                     let mut state = frame_state.lock().unwrap();
-                    (state.reported, std::mem::take(&mut state.hosted))
+                    (
+                        state.reported,
+                        std::mem::take(&mut state.hosted),
+                        state.commentary,
+                    )
                 };
                 let mut res = output(end, first_token_ms, reported)?;
+                if commentary
+                    && let Some(message) = res.output.iter_mut().find(|i| i["type"] == "message")
+                {
+                    message["phase"] = "commentary".into();
+                }
                 if scan_hosted {
                     let (searches, citations) = hosted.finish(hosted_tool);
                     res.web_searches = searches;
@@ -1916,6 +1937,7 @@ fn reasoning_effort(effort: &str) -> Result<ReasoningEffort> {
 
 #[derive(Default)]
 struct FrameState {
+    commentary: bool,
     reported: ReportedCache,
     hosted: HostedSearchState,
 }
@@ -2973,12 +2995,15 @@ mod tests {
                     }}})
                 } else {
                     json!({"type":"response.completed","response":{"id":"r2","status":"completed","model":"m",
-                        "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],
+                        "output":[{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"ok"}]}],
                         "usage":{"input_tokens":1,"output_tokens":1}}})
                 };
+                let delta = if response["type"] == "response.completed" {
+                    "event: response.output_text.delta\r\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"ok\"}\r\n\r\n"
+                } else { "" };
                 httpmock::HttpMockResponse::builder().status(200)
                     .header("content-type", "text/event-stream")
-                    .body(format!("event: {}\r\ndata: {response}\r\n\r\n", response["type"].as_str().unwrap()))
+                    .body(format!("{delta}event: {}\r\ndata: {response}\r\n\r\n", response["type"].as_str().unwrap()))
                     .build()
             });
         });
@@ -3004,10 +3029,12 @@ mod tests {
             );
             Ok(())
         }));
-        chat.respond(
-            json!({"instructions":"brief","input":[{"role":"user","content":"hi"}],"tools":[]}),
-        )
-        .unwrap();
+        let reply = chat
+            .respond(
+                json!({"instructions":"brief","input":[{"role":"user","content":"hi"}],"tools":[]}),
+            )
+            .unwrap();
+        assert_eq!(reply.output[0]["phase"], "commentary");
         endpoint.assert_calls(2);
     }
 

@@ -876,6 +876,9 @@ enum SessionOp {
     Auto {
         /// Pass `off` to stop autonomous mode
         mode: Option<String>,
+        /// Continue across completed batches (default 8h, 160 turns)
+        #[arg(long, conflicts_with = "off")]
+        overnight: bool,
         /// Maximum autonomous turns (default 20)
         #[arg(long, conflicts_with = "off")]
         turns: Option<u32>,
@@ -5043,7 +5046,7 @@ fn session_command(
                     out("no pending messages")?;
                 } else {
                     for entry in res.pending {
-                        match entry.target_turn {
+                        match entry.target_turn.filter(|turn| turn != "inbox") {
                             Some(turn) => out(format!(
                                 "seq {} · {} ({turn}) · {}",
                                 entry.seq, entry.kind, entry.text
@@ -5138,7 +5141,7 @@ fn session_command(
                 }
             }
             Auto {
-                mode,
+                overnight, mode,
                 turns,
                 time,
                 cost,
@@ -5146,13 +5149,13 @@ fn session_command(
             } => {
                 let stopping = off || mode.as_deref() == Some("off");
                 if stopping {
-                    if turns.is_some()
+                    if overnight || turns.is_some()
                         || time.is_some()
                         || cost.is_some()
                         || (off && mode.is_some())
                     {
                         usage_error(
-                            "usage: praxis session <ID> auto [--turns N] [--time DURATION] [--cost USD] | off",
+                            "usage: praxis session <ID> auto [--overnight] [--turns N] [--time DURATION] [--cost USD] | off",
                         );
                     }
                     apply_control(ControlOp::StopAuto {}).await?;
@@ -5169,7 +5172,7 @@ fn session_command(
                         time_ms,
                         cost_usd,
                         goal: None,
-                        unlimited: false,
+                        unlimited: false, overnight,
                     })
                     .await?;
                 }

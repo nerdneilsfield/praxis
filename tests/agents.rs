@@ -54,6 +54,8 @@ fn command(home: &Path) -> Command {
         .env("PRAXIS_API_KEY", "agents-test-key")
         .env("AGENTS_PRIVATE_B", "secret-b")
         .env_remove("AGENTS_MISSING_CRED")
+        .env_remove("PRAXIS_HOST")
+        .env_remove("PRAXIS_CALL_TOKEN")
         .env_remove("PRAXIS_CONFIG")
         .env_remove("PRAXIS_MODEL")
         .env_remove("PRAXIS_BASE_URL")

@@ -52,6 +52,7 @@ interface ShowPermissions {
 
 interface ShowAutoState {
   budget?: {
+    overnight?: boolean;
     turns?: number | null;
     time_ms?: number | null;
     cost_usd?: number | null;
@@ -1021,7 +1022,7 @@ export const OverviewPanel: React.FC<{
             {autoActive ? <Square size={10} /> : <Play size={10} />}
             <span>
               {autoActive
-                ? `停止自主 (${autoObj.turns_used ?? 0}/${autoObj.budget?.turns ?? "∞"})`
+                ? `停止${autoObj.budget?.overnight ? "夜间迭代" : "自主"} (${autoObj.turns_used ?? 0}/${autoObj.budget?.turns ?? "∞"})`
                 : "开启自主"}
             </span>
           </button>
@@ -1032,6 +1033,9 @@ export const OverviewPanel: React.FC<{
             style={{ background: "var(--bg-surface)", color: "var(--text-secondary)" }}
           >
             <span>
+              {autoObj.budget?.overnight && autoObj.started_at && autoObj.budget.time_ms && (
+                <>截止 {new Date(autoObj.started_at + autoObj.budget.time_ms).toLocaleString()} · </>
+              )}
               轮次: {autoObj.turns_used ?? 0}/{autoObj.budget?.turns ?? "∞"}
             </span>
             <span>

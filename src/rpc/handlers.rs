@@ -1048,15 +1048,6 @@ pub(super) fn session_fork(
         Some(name) => Some(name),
         None => None,
     };
-    if let Some(name) = &name
-        && history::name_taken(&svc.state, name)
-            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
-    {
-        return Err(rpc_error(
-            RpcErrorCode::Invalid,
-            format!("name {name} is already in use"),
-        ));
-    }
     let prompt = match params.prompt {
         Some(prompt) if prompt.trim().is_empty() => {
             return Err(rpc_error(
@@ -1090,13 +1081,10 @@ pub(super) fn session_fork(
             &params.btw_turns,
             params.turn_id,
             params.boundary,
+            name.as_deref(),
         )
-        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+        .map_err(|e| map_op_err(OpError::classify(e)))?;
     let session_id = &result.session_id;
-    if let Some(name) = name {
-        history::rename_session(&svc.state, session_id, &name)
-            .map_err(|e| map_op_err(OpError::classify(e)))?;
-    }
     if let Some(prompt) = prompt {
         if params.by_model {
             daemon::session_send_op(

@@ -80,6 +80,8 @@ pub enum ControlOp {
         goal: Option<String>,
         #[serde(default)]
         unlimited: bool,
+        #[serde(default)]
+        overnight: bool,
     },
     StopAuto {},
     Fold {

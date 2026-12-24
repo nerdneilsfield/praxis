@@ -1077,14 +1077,6 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
             session_id = %job.session_id,
             "job interrupted after daemon restart"
         );
-        let _ = history::publish(
-            &state,
-            &job.session_id,
-            &job.turn_id,
-            "job_exited",
-            &job_exit_payload(&job),
-            |_| {},
-        );
     }
     history::release_unanswered(&state)?;
     history::recover_completion_reminders(&state)?;
@@ -1156,6 +1148,12 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
         .enable_all()
         .build()?;
     let rpc_ctx = crate::rpc::server::RpcContext::new(svc.clone());
+    // Resume before bridges, scheduler and RPC can submit competing turns.
+    for id in history::restartable_auto_sessions(&svc.state)? {
+        if let Err(error) = resume_auto_after_restart(&svc, &id) {
+            tracing::warn!(session_id = %id, %error, "failed to resume auto");
+        }
+    }
     let bridges = supervise(
         &svc.settings.bridge,
         &svc.state,
@@ -4062,6 +4060,7 @@ pub(crate) fn run_control_op(
                 cost_usd,
                 goal,
                 unlimited,
+                overnight,
             } => start_auto_while_working(
                 svc,
                 &session_slot,
@@ -4070,6 +4069,7 @@ pub(crate) fn run_control_op(
                 cost_usd,
                 goal,
                 unlimited,
+                overnight,
             )
             .map_err(OpError::classify),
             ControlOp::StopAuto {} => {
@@ -4078,6 +4078,10 @@ pub(crate) fn run_control_op(
             _ => unreachable!(),
         };
     }
+    let reset_auto = matches!(
+        &op,
+        ControlOp::StopAuto {} | ControlOp::ClearGoal {} | ControlOp::StartAuto { .. }
+    );
     let flag = UndoFlag {
         entry: Arc::clone(&session_slot.entry),
         turn_notify: svc.turn_notify.clone(),
@@ -4107,6 +4111,11 @@ pub(crate) fn run_control_op(
             session.run_control(&config, op).map_err(OpError::classify)
         }
     })();
+    if reset_auto && result.is_ok() {
+        let _events = session_slot.event_lock.lock().unwrap();
+        let mut guard = session_slot.entry.lock().unwrap();
+        discard_auto_queue(svc, &session_slot, &mut guard).map_err(OpError::classify)?;
+    }
     drop(flag);
     flush_pending_idle_reload(svc, &session_slot);
     let report = result?;
@@ -4192,6 +4201,48 @@ fn pin_while_working(
     Session::read_only(config, &slot.id)?.context_report()
 }
 
+fn auto_budget_stop(auto: &history::AutoState) -> Option<String> {
+    if let Some(max) = auto.budget.turns
+        && auto.turns_used >= max
+    {
+        return Some(format!(
+            "budget exhausted: turns {}/{}",
+            auto.turns_used, max
+        ));
+    }
+    if auto
+        .budget
+        .time_ms
+        .is_some_and(|ms| crate::schedule::now_millis() - auto.started_at >= ms as i64)
+    {
+        return Some("budget exhausted: time limit reached".into());
+    }
+    if let Some(limit) = auto.budget.cost_usd
+        && auto.spent_usd >= limit
+    {
+        return Some(format!(
+            "budget exhausted: cost ${:.4} >= ${limit:.4}",
+            auto.spent_usd
+        ));
+    }
+    None
+}
+
+fn resume_auto_after_restart(svc: &Service, session: &str) -> Result<()> {
+    let slot = slot(&svc.registry, &svc.state, session)?;
+    {
+        let entry = slot.entry.lock().unwrap();
+        if entry.working || entry.undoing || entry.queue_paused || !entry.queue.is_empty() {
+            return Ok(());
+        }
+    }
+    if history::held(&svc.state, session)? || history::goal_blocked(&svc.state, session)?.is_some()
+    {
+        return Ok(());
+    }
+    start_auto_on_idle(svc, session)
+}
+
 fn start_auto_on_idle(svc: &Service, session: &str) -> Result<()> {
     let Some(auto) = history::auto_state_at(&svc.state, session)? else {
         return Ok(());
@@ -4199,10 +4250,20 @@ fn start_auto_on_idle(svc: &Service, session: &str) -> Result<()> {
     let Some(goal) = history::goal_state_at(&svc.state, session)? else {
         return Ok(());
     };
+    if let Some(reason) = auto_budget_stop(&auto) {
+        publish_on(
+            svc,
+            session,
+            "auto",
+            "auto_stopped",
+            &json!({"reason": reason}),
+        );
+        return Ok(());
+    }
     if goal.done {
         return Ok(());
     }
-    let until_todos = auto_until_todos(svc, session, &goal);
+    let until_todos = !auto.budget.overnight && auto_until_todos(svc, session, &goal);
     if until_todos && todos_all_done(svc, session) {
         tracing::info!(
             session_id = %session,
@@ -4246,6 +4307,10 @@ fn auto_continuation_prompt(
             "\n时间预算截止于 {at}，还剩 {}。",
             humantime::format_duration(left)
         ));
+    }
+    if auto.budget.overnight {
+        prompt.push_str("\n夜间持续迭代。每批 Todo 完成或汇报进度后，核验结果并直接推进下一项授权工作。先查看已有作业，避免重复启动。等待实验时用 await job.wait()，无需另设巡检或完成唤醒。记录每轮实测、失败和未完成项，截止前预留时间汇总。仅在总目标经验证完成时调用 praxis.goal.done；所有可行路径均受阻时调用 praxis.goal.block。遵守用户最新指令、授权和预算。");
+        return prompt;
     }
     if until_todos {
         prompt.push_str("\n目标没有检查命令：Todo 全部标为 done 后自主模式结束。");
@@ -4371,6 +4436,7 @@ fn queue_user_todo(
     Ok(report)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_auto_while_working(
     svc: &Service,
     slot: &SessionSlot,
@@ -4379,15 +4445,26 @@ fn start_auto_while_working(
     cost_usd: Option<f64>,
     goal_text: Option<String>,
     unlimited: bool,
+    overnight: bool,
 ) -> Result<String> {
     let _events = slot.event_lock.lock().unwrap();
     let mut guard = slot.entry.lock().unwrap();
-    let mut goal = history::goal_state_at(&svc.state, &slot.id)?;
-    if let Some(text) = goal_text
-        .map(|t| t.trim().to_owned())
-        .filter(|t| !t.is_empty())
-        && goal.as_ref().is_none_or(|g| g.done || g.text != text)
-    {
+    let (goal, changed) =
+        crate::agent::auto_goal(history::goal_state_at(&svc.state, &slot.id)?, goal_text);
+    let auto = history::auto_state_at(&svc.state, &slot.id)?;
+    let fixed = history::stored_config(&svc.state, &slot.id)?;
+    let (payload, report, started_at, time_ms) = crate::agent::prepare_start_auto(
+        goal.clone(),
+        auto,
+        &fixed,
+        turns,
+        time_ms,
+        cost_usd,
+        unlimited,
+        overnight,
+    )?;
+    if changed {
+        let text = goal.unwrap().text;
         let _ = history::delete_quota_park_schedules(&svc.state, &slot.id);
         let goal_event = history::publish(
             &svc.state,
@@ -4400,12 +4477,7 @@ fn start_auto_while_working(
             },
         )?;
         send_event(&mut guard, &goal_event);
-        goal = history::goal_state_at(&svc.state, &slot.id)?;
     }
-    let auto = history::auto_state_at(&svc.state, &slot.id)?;
-    let fixed = history::stored_config(&svc.state, &slot.id)?;
-    let (payload, report, started_at, time_ms) =
-        crate::agent::prepare_start_auto(goal, auto, &fixed, turns, time_ms, cost_usd, unlimited)?;
     let event = history::publish(
         &svc.state,
         &slot.id,
@@ -4451,6 +4523,18 @@ pub(crate) fn arm_auto_deadline(svc: &Service, id: &str) -> Result<()> {
     Ok(())
 }
 
+fn discard_auto_queue(svc: &Service, slot: &SessionSlot, guard: &mut Entry) -> Result<()> {
+    while let Some(seq) = guard
+        .queue
+        .iter()
+        .find(|m| m.from.as_deref() == Some("auto"))
+        .map(|m| m.seq)
+    {
+        abandon(svc, slot, guard, seq, None, None)?;
+    }
+    Ok(())
+}
+
 fn stop_auto_while_working(svc: &Service, slot: &SessionSlot) -> Result<String> {
     let _events = slot.event_lock.lock().unwrap();
     let mut guard = slot.entry.lock().unwrap();
@@ -4474,6 +4558,7 @@ fn stop_auto_while_working(svc: &Service, slot: &SessionSlot) -> Result<String> 
         },
     )?;
     send_event(&mut guard, &event);
+    discard_auto_queue(svc, slot, &mut guard)?;
     Ok("auto stopped".into())
 }
 
@@ -5269,7 +5354,7 @@ pub(crate) fn redirect_op(
         .map_err(OpError::classify)?;
         // Pause existing queued items and undelivered steers: they remain
         // persisted in SQLite as undelivered and will not auto-run.
-        clear_queue_questions(svc, &session_slot, &mut guard, "session was redirected");
+        pause_queue(svc, &session_slot, &mut guard, "session was redirected");
         clear_steers(svc, &session_slot, &mut guard);
         active.accepting_steer.store(false, Ordering::Release);
         guard.user_paused = false;
@@ -7315,10 +7400,10 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
     let agents = svc.agents();
     let slot = slot(&svc.registry, &svc.state, id)?;
     let child = slot.parent.is_some() || history::model_forks(&svc.state)?.iter().any(|f| f == id);
+    let lifecycle = svc.lifecycle.lock().unwrap();
     let full = !auto
         && child
         && running_children(svc, &slot.project).map_err(|e| e.message)? >= agents.max_running;
-    let lifecycle = svc.lifecycle.lock().unwrap();
     if svc.stopping.load(Ordering::Relaxed) {
         return Err("daemon is stopping".into());
     }
@@ -7326,6 +7411,9 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
     let mut guard = slot.entry.lock().unwrap();
     if guard.undoing {
         return Err(format!("session {id} has an undo in progress").into());
+    }
+    if auto && history::auto_state_at(&svc.state, id)?.is_none() {
+        return Ok(noop_posted());
     }
     if is_quota_park && guard.working {
         tracing::debug!(
@@ -7676,7 +7764,7 @@ fn post_redirect(
                 poke: None,
             });
         }
-        clear_queue_questions(svc, &slot, &mut guard, "session was redirected");
+        pause_queue(svc, &slot, &mut guard, "session was redirected");
         clear_steers(svc, &slot, &mut guard);
         active.accepting_steer.store(false, Ordering::Release);
         if let Some(overridden) = guard.set_redirect(message) {
@@ -7876,7 +7964,7 @@ fn flush_held(svc: &Service, slot: &SessionSlot, guard: &mut Entry) -> Option<Ca
             let _ = abandon(svc, slot, guard, message.seq, None, Some(current.seq));
             return None;
         }
-        clear_queue_questions(svc, slot, guard, "session was redirected");
+        pause_queue(svc, slot, guard, "session was redirected");
         clear_steers(svc, slot, guard);
         let cancel = guard.active.as_ref().map(|active| {
             active.accepting_steer.store(false, Ordering::Release);
@@ -7976,20 +8064,6 @@ const JOB_DEFAULT_READ_BYTES: usize = 8192;
 const JOB_MAX_READ_BYTES: usize = 64 * 1024;
 const JOB_WATCH_POLL: Duration = Duration::from_millis(100);
 
-fn job_exit_payload(row: &history::JobRow) -> Value {
-    json!({
-        "id": row.id,
-        "name": row.name,
-        "state": row.state,
-        "exitCode": row.exit_code,
-        "reason": row.reason,
-        "stoppedBy": row.stopped_by,
-        "wake": row.wake,
-        "wakeStatus": row.wake_status,
-        "ended_at": row.ended_at,
-    })
-}
-
 fn job_wake_text(state: &Path, fresh: &history::JobRow, event_cursor: Option<i64>) -> String {
     let label = match fresh.name.as_deref() {
         Some(name) if !name.is_empty() => format!("{name} ({})", fresh.id),
@@ -8012,7 +8086,7 @@ fn job_wake_text(state: &Path, fresh: &history::JobRow, event_cursor: Option<i64
         .map(|r| format!("，原因：{r}"))
         .unwrap_or_default();
     let summary = format!(
-        "持久作业 {label} 已结束：{outcome}，耗时 {duration}{reason}。日志引用：{}，可用 praxis.jobs.get(\"{}\").read() 查看。",
+        "持久作业 {label} 已结束：{outcome}，耗时 {duration}{reason}。日志引用：{}，可用 await (await praxis.jobs.get(\"{}\")).read() 查看。若用户要求持续迭代，请核验结果，在授权和预算内继续下一步，并确认后续唤醒安排。",
         fresh.output_id, fresh.id
     );
     let cursor = event_cursor.or_else(|| {
@@ -8130,7 +8204,7 @@ fn emit_job_exited(svc: &Service, row: &history::JobRow) {
         &row.session_id,
         &row.turn_id,
         "job_exited",
-        &job_exit_payload(row),
+        &history::job_exit_payload(row),
     );
 }
 
@@ -8340,27 +8414,28 @@ pub(crate) fn job_start_op(
         started_at: None,
         ended_at: None,
     };
-    history::insert_job(&svc.state, &row).map_err(OpError::classify)?;
-
-    // Re-check daemon stopping and active turn right before spawning so a
-    // cancelled/ended turn or concurrent shutdown cannot leak an orphan job.
-    {
+    let cancellation = {
         let _lifecycle = svc.lifecycle.lock().unwrap();
         if svc.stopping.load(Ordering::Acquire) {
-            let ended_at = crate::schedule::now_millis();
-            let _ = history::fail_job_start(&svc.state, &id, "daemon is stopping", ended_at);
             return Err(OpError::new(RpcErrorCode::Failed, "daemon is stopping"));
         }
         let guard = slot.entry.lock().unwrap();
-        if !guard.active.as_ref().is_some_and(|turn| turn.id == turn_id) {
-            let reason = format!("turn {turn_id} is not active on session {session_id}");
-            let ended_at = crate::schedule::now_millis();
-            let _ = history::fail_job_start(&svc.state, &id, &reason, ended_at);
-            return Err(OpError::new(RpcErrorCode::Invalid, reason));
-        }
-    }
+        let Some(turn) = guard.active.as_ref().filter(|turn| turn.id == turn_id) else {
+            return Err(OpError::new(
+                RpcErrorCode::Invalid,
+                format!("turn {turn_id} is not active on session {session_id}"),
+            ));
+        };
+        turn.cancellation.clone()
+    };
 
-    let spawn_result = (|| -> Result<(Child, crate::cancel::ProcessGroup)> {
+    // Stop must not settle a visible starting row before its child is registered.
+    let mut jobs = svc.jobs.lock().unwrap();
+    if svc.stopping.load(Ordering::Acquire) {
+        return Err(OpError::new(RpcErrorCode::Failed, "daemon is stopping"));
+    }
+    history::insert_job(&svc.state, &row).map_err(OpError::classify)?;
+    let spawn_result = (|| -> Result<Child> {
         let mut cmd = crate::sandbox::command(
             &stored.sandbox,
             &workspace,
@@ -8375,77 +8450,74 @@ pub(crate) fn job_start_op(
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr));
-        let mut child = crate::runtime::spawn_daemon_child(cmd)?;
-        let cancel = Cancellation::new();
-        let group = match crate::cancel::ProcessGroup::new(&cancel, child.id() as i32) {
-            Ok(group) => group,
-            Err(err) => {
-                crate::cancel::kill_group(child.id() as i32);
-                let _ = child.wait();
-                return Err(err);
-            }
-        };
-        Ok((child, group))
+        cancellation.while_running(|| Ok(crate::runtime::spawn_daemon_child(cmd)?))
     })();
 
-    let (child, group) = match spawn_result {
-        Ok(pair) => pair,
+    let mut failed = |reason: String| {
+        let ended_at = crate::schedule::now_millis();
+        let _ = history::fail_job_start(&svc.state, &id, &reason, ended_at);
+        row.state = "failed".into();
+        row.reason = Some(reason);
+        row.ended_at = Some(ended_at);
+    };
+    let mut child = match spawn_result {
+        Ok(child) => child,
         Err(err) => {
-            let reason = err.to_string();
-            let ended_at = crate::schedule::now_millis();
-            let _ = history::fail_job_start(&svc.state, &id, &reason, ended_at);
-            row.state = "failed".into();
-            row.reason = Some(reason);
-            row.ended_at = Some(ended_at);
-            row.wake_status = "none".into();
+            failed(err.to_string());
+            drop(jobs);
             emit_job_exited(svc, &row);
             return Err(OpError::new(
                 RpcErrorCode::Failed,
-                format!(
-                    "failed to start job: {}",
-                    row.reason.as_deref().unwrap_or("")
-                ),
+                format!("failed to start job: {err}"),
             ));
         }
     };
-
     let pid = child.id();
-    let started_at = crate::schedule::now_millis();
-    history::mark_job_running(&svc.state, &id, pid, started_at).map_err(OpError::classify)?;
-    row.state = "running".into();
-    row.pid = Some(pid);
-    row.started_at = Some(started_at);
-
-    let rejected = {
-        let mut jobs = svc.jobs.lock().unwrap();
-        if svc.stopping.load(Ordering::Acquire) {
-            Some((child, group))
-        } else {
-            jobs.tasks.insert(
-                id.clone(),
-                RunningJob {
-                    child: Some(child),
-                    group: Some(group),
-                    session_id: session_id.to_owned(),
-                    output_id: output_id.clone(),
-                    log_path,
-                },
-            );
-            None
+    let group = match crate::cancel::ProcessGroup::new(&Cancellation::new(), pid as i32) {
+        Ok(group) => group,
+        Err(err) => {
+            failed(err.to_string());
+            drop(jobs);
+            crate::cancel::kill_group(pid as i32);
+            let _ = child.wait();
+            emit_job_exited(svc, &row);
+            return Err(OpError::classify(err));
         }
     };
-    if let Some((child, group)) = rejected {
+    let started_at = crate::schedule::now_millis();
+    if let Err(err) = history::mark_job_running(&svc.state, &id, pid, started_at) {
+        failed(err.to_string());
+        drop(jobs);
         let _ = group.stop(child);
-        let ended_at = crate::schedule::now_millis();
+        emit_job_exited(svc, &row);
+        return Err(OpError::classify(err));
+    }
+    if svc.stopping.load(Ordering::Acquire) {
         let _ = history::settle_job_stopped(
             &svc.state,
             &id,
             "daemon",
             Some("daemon shutdown"),
-            ended_at,
+            crate::schedule::now_millis(),
         );
+        drop(jobs);
+        let _ = group.stop(child);
         return Err(OpError::new(RpcErrorCode::Failed, "daemon is stopping"));
     }
+    row.state = "running".into();
+    row.pid = Some(pid);
+    row.started_at = Some(started_at);
+    jobs.tasks.insert(
+        id.clone(),
+        RunningJob {
+            child: Some(child),
+            group: Some(group),
+            session_id: session_id.to_owned(),
+            output_id: output_id.clone(),
+            log_path,
+        },
+    );
+    drop(jobs);
     publish_on(
         svc,
         session_id,
@@ -8620,15 +8692,10 @@ pub(crate) fn job_stop_op(
     };
     let (task, settled) = {
         let mut jobs = svc.jobs.lock().unwrap();
-        let task = jobs.tasks.remove(id);
-        let settled = if task.is_some() {
-            let ended_at = crate::schedule::now_millis();
-            history::settle_job_stopped(&svc.state, id, stopped_by, None, ended_at)
-                .map_err(OpError::classify)?
-        } else {
-            None
-        };
-        (task, settled)
+        let ended_at = crate::schedule::now_millis();
+        let settled = history::settle_job_stopped(&svc.state, id, stopped_by, None, ended_at)
+            .map_err(OpError::classify)?;
+        (jobs.tasks.remove(id), settled)
     };
     if let Some(mut task) = task {
         if let (Some(child), Some(group)) = (task.child.take(), task.group.take()) {
@@ -8644,13 +8711,6 @@ pub(crate) fn job_stop_op(
         }
     }
     if let Some(row) = settled {
-        emit_job_exited(svc, &row);
-        return Ok(row);
-    }
-    let ended_at = crate::schedule::now_millis();
-    if let Some(row) = history::settle_job_stopped(&svc.state, id, stopped_by, None, ended_at)
-        .map_err(OpError::classify)?
-    {
         emit_job_exited(svc, &row);
         return Ok(row);
     }
@@ -8971,9 +9031,13 @@ fn start_scheduler(svc: Service) -> thread::JoinHandle<()> {
                             schedule_id = %job.id,
                             session_id = %job.session_id,
                             workspace = %ws,
-                            "schedule skipped; session workspace does not exist"
+                            "schedule skipped; session workspace unavailable"
                         );
-                        let _ = history::delete_due_schedule(&svc.state, &job.id, job.next_at);
+                        if job.kind == crate::schedule::ScheduleKind::At {
+                            let _ = history::delete_due_schedule(&svc.state, &job.id, job.next_at);
+                        } else {
+                            had_unclassified_error = true;
+                        }
                         continue;
                     }
                     Ok(None) => {
@@ -9425,6 +9489,15 @@ fn publish_on(svc: &Service, session: &str, turn: &str, kind: &str, payload: &Va
     let _events = slot.event_lock.lock().unwrap();
     let mut guard = slot.entry.lock().unwrap();
     publish_on_locked(svc, &slot, &mut guard, turn, kind, payload);
+}
+
+fn pause_queue(svc: &Service, slot: &SessionSlot, guard: &mut Entry, reason: &str) {
+    for dropped in &guard.queue {
+        if let Err(error) = history::mark_retained(&svc.state, &slot.id, dropped.seq) {
+            tracing::warn!(session_id = %slot.id, seq = dropped.seq, %error, "failed to retain dropped queue item");
+        }
+    }
+    clear_queue_questions(svc, slot, guard, reason);
 }
 
 fn clear_queue_questions(svc: &Service, slot: &SessionSlot, guard: &mut Entry, reason: &str) {
@@ -10759,7 +10832,7 @@ fn close(
     // moved other sessions' messages to retained.
     clear_steers(svc, slot, &mut guard);
     if guard.user_paused {
-        clear_queue_questions(svc, slot, &mut guard, "session was paused");
+        pause_queue(svc, slot, &mut guard, "session was paused");
         guard.held.clear();
         guard.ops.clear();
     }
@@ -10826,17 +10899,8 @@ fn close(
     const MAX_CONSECUTIVE_PARKS: u32 = 8;
     let parks_used = history::consecutive_quota_parks(&svc.state, &slot.id).unwrap_or(0);
     let auto = history::auto_state_at(&svc.state, &slot.id).ok().flatten();
-    let auto_budget_exhausted = auto.as_ref().is_some_and(|auto| {
-        auto.budget.turns.is_some_and(|max| auto.turns_used >= max)
-            || auto
-                .budget
-                .time_ms
-                .is_some_and(|ms| crate::schedule::now_millis() - auto.started_at >= ms as i64)
-            || auto
-                .budget
-                .cost_usd
-                .is_some_and(|limit| auto.spent_usd >= limit)
-    });
+    let budget_stop = auto.as_ref().and_then(auto_budget_stop);
+    let auto_budget_exhausted = budget_stop.is_some();
     let will_park = quota_park.is_some()
         && !svc.stopping.load(Ordering::Acquire)
         && parks_used < MAX_CONSECUTIVE_PARKS
@@ -10862,32 +10926,15 @@ fn close(
             Some(format!("blocked: {reason}"))
         } else {
             let goal = history::goal_state_at(&svc.state, &slot.id).ok().flatten();
-            let until_todos = goal
-                .as_ref()
-                .is_some_and(|goal| auto_until_todos(svc, &slot.id, goal));
+            let until_todos = goal.as_ref().is_some_and(|goal| {
+                !auto.budget.overnight && auto_until_todos(svc, &slot.id, goal)
+            });
             if goal.as_ref().is_none_or(|g| g.done) {
                 Some("goal completed".to_owned())
             } else if until_todos && todos_all_done(svc, &slot.id) {
                 Some("all todos done".to_owned())
-            } else if auto.budget.turns.is_some_and(|max| auto.turns_used >= max) {
-                Some(format!(
-                    "budget exhausted: turns {}/{}",
-                    auto.turns_used,
-                    auto.budget.turns.unwrap_or_default()
-                ))
-            } else if auto
-                .budget
-                .time_ms
-                .is_some_and(|ms| crate::schedule::now_millis() - auto.started_at >= ms as i64)
-            {
-                Some("budget exhausted: time limit reached".to_owned())
-            } else if let Some(limit) = auto.budget.cost_usd
-                && auto.spent_usd >= limit
-            {
-                Some(format!(
-                    "budget exhausted: cost ${:.4} >= ${limit:.4}",
-                    auto.spent_usd
-                ))
+            } else if budget_stop.is_some() {
+                budget_stop
             } else {
                 if next_message.is_none() && !guard.user_paused {
                     let next_turn = auto.turns_used + 1;
@@ -12524,6 +12571,30 @@ mod tests {
         assert_eq!(redirect.from.as_deref(), Some("parent"));
         assert_eq!(redirect.depth, 1);
         assert_eq!(redirect.how, "redirect");
+        drop(guard);
+        let svc = super::test_service(&state, None);
+        super::pause_queue(
+            &svc,
+            &loaded,
+            &mut loaded.entry.lock().unwrap(),
+            "session was redirected",
+        );
+        registry.lock().unwrap().clear();
+        assert!(
+            slot(&registry, &state, &id)
+                .unwrap()
+                .entry
+                .lock()
+                .unwrap()
+                .queue
+                .is_empty()
+        );
+        assert!(
+            crate::history::pending_inbox(&state, &id)
+                .unwrap()
+                .iter()
+                .any(|m| m.seq == q2.seq)
+        );
     }
 
     #[test]
@@ -12630,6 +12701,18 @@ mod tests {
         assert!(normal.seq > 0);
         assert_eq!(s.entry.lock().unwrap().queue.len(), 1);
 
+        fs::rename(&ws, root.path().join("offline")).unwrap();
+        let deferred = crate::history::insert_schedule(
+            &state,
+            &id,
+            "ping",
+            crate::schedule::ScheduleKind::Every,
+            "60s",
+            1,
+            None,
+            1,
+        )
+        .unwrap();
         let recurring = crate::history::insert_schedule(
             &state,
             "missing-session",
@@ -12660,11 +12743,12 @@ mod tests {
             cvar.notify_all();
         }
         handle.join().unwrap();
+        let remaining = crate::history::due_schedules(&state, 10).unwrap();
+        assert!(remaining.iter().all(|j| j.id != recurring.id));
         assert!(
-            crate::history::due_schedules(&state, 10)
-                .unwrap()
+            remaining
                 .iter()
-                .all(|j| j.id != recurring.id)
+                .any(|j| j.id == deferred.id && j.next_at == 1)
         );
     }
 

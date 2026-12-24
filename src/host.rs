@@ -667,6 +667,8 @@ pub(crate) enum Request {
     #[serde(rename = "auto.start")]
     AutoStart {
         #[serde(default)]
+        overnight: bool,
+        #[serde(default)]
         goal: Option<String>,
         #[serde(default)]
         check: Option<String>,

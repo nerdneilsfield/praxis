@@ -896,7 +896,7 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
                 forked = await praxis.fork("go", name="worker")
                 await praxis.fork()
                 await praxis.mode.set("plan")
-                await praxis.auto.start("ship", turns=3, time=2, cost=1.5)
+                await praxis.auto.start("ship", turns=3, time=2, cost=1.5, overnight=True)
                 await praxis.auto.stop()
                 await praxis.refine()
                 await praxis.refine(True)
@@ -939,6 +939,7 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
             host.requests[5][1],
             {
                 "op": "auto.start",
+                "overnight": True,
                 "goal": "ship",
                 "turns": 3,
                 "time": "2s",

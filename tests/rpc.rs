@@ -3717,6 +3717,7 @@ async fn auto_time_budget_does_not_cancel_a_turn_after_stop_or_restart() -> Resu
         cost_usd: None,
         goal: None,
         unlimited: false,
+        overnight: false,
     })
     .await?;
     let _ = gateway.next_request().await?;
@@ -3729,6 +3730,7 @@ async fn auto_time_budget_does_not_cancel_a_turn_after_stop_or_restart() -> Resu
         cost_usd: None,
         goal: None,
         unlimited: false,
+        overnight: false,
     })
     .await?;
     tokio::time::sleep(Duration::from_millis(450)).await;
@@ -3744,6 +3746,7 @@ async fn auto_time_budget_does_not_cancel_a_turn_after_stop_or_restart() -> Resu
         cost_usd: None,
         goal: None,
         unlimited: false,
+        overnight: false,
     })
     .await?;
     let _ = gateway.next_request().await?;
@@ -3818,6 +3821,7 @@ async fn auto_turns_do_not_consume_unattended_wakes() -> Result<()> {
                     cost_usd: None,
                     goal: None,
                     unlimited: false,
+                    overnight: false,
                 },
                 workspace: Some(workspace.display().to_string()),
                 base_url: None,
@@ -3913,6 +3917,37 @@ async fn auto_mode_starts_a_turn_immediately_when_enabled_on_an_idle_session() -
             },
         )
         .await?;
+    let id = json!({"session_id":session_id});
+    let _: SessionPendingResult = client.request("inbox/pause", id.clone()).await?;
+    let control = |control| praxis::rpc::types::ControlApplyParams {
+        session_id: session_id.clone(),
+        control,
+        workspace: Some(workspace.display().to_string()),
+        base_url: None,
+        config: Some(config_path.display().to_string()),
+        origin: None,
+    };
+    let _: Value = client
+        .request(
+            "control/apply",
+            control(praxis::ControlOp::StartAuto {
+                turns: None,
+                time_ms: None,
+                cost_usd: None,
+                goal: None,
+                unlimited: false,
+                overnight: true,
+            }),
+        )
+        .await?;
+    let queued: SessionPendingResult = client.request("session/pending", id.clone()).await?;
+    assert_eq!(queued.pending.len(), 1);
+    let _: Value = client
+        .request("control/apply", control(praxis::ControlOp::StopAuto {}))
+        .await?;
+    let stopped: SessionPendingResult = client.request("session/pending", id.clone()).await?;
+    assert!(stopped.pending.is_empty());
+    let _: SessionPendingResult = client.request("inbox/resume", id).await?;
     let mut sub = client.subscribe_session(&session_id, 0).await?;
     let _: Value = client
         .request(
@@ -3925,6 +3960,7 @@ async fn auto_mode_starts_a_turn_immediately_when_enabled_on_an_idle_session() -
                     cost_usd: None,
                     goal: None,
                     unlimited: false,
+                    overnight: false,
                 },
                 workspace: Some(workspace.display().to_string()),
                 base_url: None,
@@ -3943,7 +3979,7 @@ async fn auto_mode_starts_a_turn_immediately_when_enabled_on_an_idle_session() -
     let stopped = loop {
         match tokio::time::timeout(Duration::from_secs(5), sub.next()).await? {
             Some(Ok(SessionNotification::Event { kind, payload, .. }))
-                if kind == "auto_stopped" =>
+                if kind == "auto_stopped" && payload["reason"] != "stopped by user" =>
             {
                 break payload["reason"].as_str().unwrap_or_default().to_owned();
             }
@@ -3952,6 +3988,65 @@ async fn auto_mode_starts_a_turn_immediately_when_enabled_on_an_idle_session() -
         }
     };
     assert!(stopped.contains("turns 1/1"), "{stopped}");
+
+    // Crash after the first request. Recovery must spend the remaining turn without user input.
+    let pid = client.daemon_status().await?.pid as i32;
+    let _: Value = client
+        .request(
+            "control/apply",
+            control(praxis::ControlOp::StartAuto {
+                turns: Some(2),
+                time_ms: None,
+                cost_usd: None,
+                goal: None,
+                unlimited: false,
+                overnight: true,
+            }),
+        )
+        .await?;
+    assert!(
+        gateway.next_request().await?["input"]
+            .to_string()
+            .contains("自主第 1/2 轮")
+    );
+    drop(sub);
+    drop(client);
+    assert!(pid > 1);
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    gateway.respond(final_answer("lost reply"))?;
+    let sock = daemon::socket_path(&state);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while std::os::unix::net::UnixStream::connect(&sock).is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    let _restarted = spawn_daemon(&state, &config_path)?;
+    let resumed = gateway.next_request().await?;
+    let input = resumed["input"].to_string();
+    assert!(
+        input.contains("自主第 2/2 轮") && input.contains("夜间持续迭代"),
+        "{input}"
+    );
+    let client =
+        RpcClient::connect_unix(&sock, "auto-restart", "0.1.0", Some(build_id().to_owned()))
+            .await?;
+    let mut sub = client.subscribe_session(&session_id, 0).await?;
+    gateway.respond(final_answer("resumed"))?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(event)) = sub.next().await {
+            if let SessionNotification::Event { kind, payload, .. } = event
+                && kind == "auto_stopped"
+                && payload["reason"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("turns 2/2"))
+            {
+                return;
+            }
+        }
+        panic!("missing stop after recovery");
+    })
+    .await?;
     Ok(())
 }
 
@@ -4123,6 +4218,7 @@ async fn auto_mode_refuses_sandbox_off_stops_on_budget_and_goal_done_and_skips_f
                     cost_usd: None,
                     goal: None,
                     unlimited: false,
+                    overnight: false,
                 },
                 workspace: Some(workspace.display().to_string()),
                 base_url: None,
@@ -4227,6 +4323,7 @@ async fn auto_mode_refuses_sandbox_off_stops_on_budget_and_goal_done_and_skips_f
                     cost_usd: None,
                     goal: None,
                     unlimited: false,
+                    overnight: false,
                 },
                 workspace: Some(workspace.display().to_string()),
                 base_url: None,
@@ -4288,6 +4385,7 @@ async fn auto_mode_refuses_sandbox_off_stops_on_budget_and_goal_done_and_skips_f
             cost_usd: None,
             goal: None,
             unlimited: false,
+            overnight: false,
         },
     ] {
         let _: Value = client
@@ -4330,6 +4428,59 @@ async fn auto_mode_refuses_sandbox_off_stops_on_budget_and_goal_done_and_skips_f
         }
     };
     assert_eq!(todo_stop, "all todos done");
+
+    // The same completed batch must neither prevent overnight startup nor end it after a report.
+    let _: Value = client
+        .request(
+            "control/apply",
+            praxis::rpc::types::ControlApplyParams {
+                session_id: s3.clone(),
+                control: praxis::ControlOp::StartAuto {
+                    turns: Some(2),
+                    time_ms: None,
+                    cost_usd: None,
+                    goal: None,
+                    unlimited: false,
+                    overnight: true,
+                },
+                workspace: Some(workspace.display().to_string()),
+                base_url: None,
+                config: Some(config_path.display().to_string()),
+                origin: None,
+            },
+        )
+        .await?;
+    for turn in 1..=2 {
+        let req = tokio::time::timeout(Duration::from_secs(5), gateway.next_request()).await??;
+        let prompt = req["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .filter_map(|item| item["content"].as_str())
+            .find(|text| text.contains("自主第"))
+            .unwrap();
+        assert!(
+            prompt.contains("夜间持续迭代")
+                && prompt.contains("todo goal")
+                && prompt.contains(&format!("自主第 {turn}/2 轮")),
+            "{prompt}"
+        );
+        gateway.respond(final_answer("batch finished"))?;
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(event)) = sub3.next().await {
+            let SessionNotification::Event { kind, payload, .. } = event else {
+                continue;
+            };
+            if kind == "auto_stopped" {
+                assert!(payload["reason"].as_str().unwrap().contains("turns 2/2"));
+                return;
+            }
+        }
+        panic!("missing overnight budget stop");
+    })
+    .await?;
     Ok(())
 }
 
@@ -4909,9 +5060,7 @@ async fn jobs_wake_once_on_immediate_exit_and_when_busy() -> Result<()> {
         !wake_text.contains("secret-full-log-line"),
         "wake must not inject full log: {wake_text}"
     );
-    gateway.respond(final_answer("handled a"))?;
     let wake_turn_a = wait_turn_started(&mut sub).await?;
-    wait_turn_finished(&mut sub, &wake_turn_a).await?;
 
     let info_a: JobInfo = client
         .request(
@@ -4928,25 +5077,7 @@ async fn jobs_wake_once_on_immediate_exit_and_when_busy() -> Result<()> {
     assert_eq!(info_a.wake_status, "delivered");
     assert!(info_a.wake_seq.is_some());
 
-    // Case B: job exits while turn 2 is busy -> queued until turn 2 ends, consumed once.
-    let turn2: TurnStartResult = client
-        .request(
-            "turn/start",
-            TurnStartParams {
-                workspace: workspace.display().to_string(),
-                turn: TurnOp::Message("stay busy".into()),
-                session_id: Some(session.clone()),
-                model: Some("rpc-test".into()),
-                effort: None,
-                base_url: Some(gateway.base_url()),
-                config: Some(config_path.display().to_string()),
-                client_msg_id: None,
-                origin: None,
-                images: Vec::new(),
-            },
-        )
-        .await?;
-    gateway.next_request().await?;
+    // The wake itself starts the next batch, without another user message.
     gateway.respond(call(
         "quick2",
         "j = await praxis.jobs.start('printf \"busy-done\\n\"', name='quick-b', wake=True)\nprint(j.id)\n"
@@ -4955,7 +5086,7 @@ async fn jobs_wake_once_on_immediate_exit_and_when_busy() -> Result<()> {
     let req = gateway.next_request().await?;
     let out_json: Value = serde_json::from_str(&call_output(&req)?)?;
     let job_b = out_json["output"].as_str().unwrap().trim().to_owned();
-    // Wait until job_b finishes naturally while turn2 is still holding the gateway request.
+    // Wait until job_b finishes naturally while wake A is still holding the gateway request.
     let mut settled_b = false;
     for _ in 0..40 {
         let info_b: JobInfo = client
@@ -4976,11 +5107,11 @@ async fn jobs_wake_once_on_immediate_exit_and_when_busy() -> Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(settled_b, "job_b did not finish while turn2 was busy");
+    assert!(settled_b, "job_b did not finish while wake A was busy");
 
-    // Finish turn 2; queued wake must now start turn 3 once.
-    gateway.respond(final_answer("turn 2 done"))?;
-    wait_turn_finished(&mut sub, &turn2.turn_id).await?;
+    // Finish wake A; queued wake must now start turn 3 once.
+    gateway.respond(final_answer("wake A done"))?;
+    wait_turn_finished(&mut sub, &wake_turn_a).await?;
     let wake_req_b = gateway.next_request().await?;
     assert!(
         wake_req_b.to_string().contains(&job_b),
@@ -5006,7 +5137,7 @@ async fn jobs_wake_once_on_immediate_exit_and_when_busy() -> Result<()> {
         .iter()
         .filter(|e| e.kind == "turn_started")
         .count();
-    assert_eq!(starts, 4, "expected turn1 + wake_a + turn2 + wake_b");
+    assert_eq!(starts, 3, "expected turn1 + wake_a + wake_b");
     Ok(())
 }
 
@@ -5122,6 +5253,10 @@ async fn jobs_restart_marks_running_interrupted_and_delivers_pending_wake() -> R
         )
         .await?;
     assert_eq!(recovered.state, "interrupted");
+    let exits: i64 = rusqlite::Connection::open(state.join("history.db"))?.query_row(
+        "SELECT count(*) FROM events WHERE session_id=?1 AND kind='job_exited' AND payload->>'id'=?2 AND payload->>'state'='interrupted'",
+        rusqlite::params![session, running_id], |row| row.get(0))?;
+    assert_eq!(exits, 1);
     assert_eq!(recovered.reason.as_deref(), Some("进程状态未知"));
     assert_eq!(recovered.exit_code, None);
     assert!(!recovered.running);

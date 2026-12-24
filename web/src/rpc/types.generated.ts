@@ -94,6 +94,7 @@ export type ControlOp =
         cost_usd?: number | null;
         goal?: string | null;
         unlimited?: boolean;
+        overnight?: boolean;
       };
     }
   | {

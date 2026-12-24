@@ -26,7 +26,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -90,7 +90,9 @@ fn prepare_runtime(
 fn final_text(items: &[Value]) -> String {
     items
         .iter()
-        .filter(|i| i["type"] == "message" && i["role"] == "assistant")
+        .filter(|i| {
+            i["type"] == "message" && i["role"] == "assistant" && i["phase"] != "commentary"
+        })
         .filter_map(|i| i["content"].as_array())
         .flatten()
         .filter(|c| c["type"] == "output_text")
@@ -281,6 +283,28 @@ pub(crate) fn load_reload_config(history: &History, stored: &SessionConfig) -> R
     )
 }
 
+/// Resolve a proposed goal without changing the session until the budget is valid.
+pub(crate) fn auto_goal(
+    current: Option<crate::history::GoalState>,
+    text: Option<String>,
+) -> (Option<crate::history::GoalState>, bool) {
+    if let Some(text) = text.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && current.as_ref().is_none_or(|g| g.done || g.text != text)
+    {
+        return (
+            Some(crate::history::GoalState {
+                seq: 0,
+                text: text.to_owned(),
+                check: None,
+                done: false,
+                summary: None,
+            }),
+            true,
+        );
+    }
+    (current, false)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_start_auto(
     goal: Option<crate::history::GoalState>,
@@ -290,6 +314,7 @@ pub(crate) fn prepare_start_auto(
     time_ms: Option<u64>,
     cost_usd: Option<f64>,
     unlimited: bool,
+    overnight: bool,
 ) -> Result<(Value, String, i64, Option<u64>)> {
     let goal = goal.ok_or("auto mode requires an active goal")?;
     if goal.done {
@@ -300,6 +325,10 @@ pub(crate) fn prepare_start_auto(
         && (!limit.is_finite() || limit < 0.0)
     {
         return Err("auto cost budget must be non-negative".into());
+    }
+    let overnight = overnight || auto.as_ref().is_some_and(|a| a.budget.overnight);
+    if overnight && (unlimited || time_ms == Some(0)) {
+        return Err("overnight requires a finite time budget".into());
     }
     let (turns, time_ms, cost_usd, started_at, base_turns, base_spent) = match auto {
         Some(existing) => {
@@ -346,6 +375,7 @@ pub(crate) fn prepare_start_auto(
                 match turns {
                     Some(0) => None,
                     Some(n) => Some(n),
+                    None if overnight => Some(160),
                     None => Some(DEFAULT_AUTO_TURNS),
                 }
             };
@@ -355,6 +385,7 @@ pub(crate) fn prepare_start_auto(
                 match time_ms {
                     Some(0) => None,
                     Some(ms) => Some(ms),
+                    None if overnight => None,
                     None => Some(DEFAULT_AUTO_TIME_MS),
                 }
             };
@@ -369,9 +400,11 @@ pub(crate) fn prepare_start_auto(
             )
         }
     };
+    let time_ms = time_ms.or_else(|| overnight.then_some(8 * DEFAULT_AUTO_TIME_MS));
     let budget = crate::history::AutoBudget {
-        turns,
+        overnight,
         time_ms,
+        turns,
         cost_usd,
     };
     let mut payload = json!({
@@ -395,7 +428,9 @@ pub(crate) fn prepare_start_auto(
     if let Some(cost) = cost_usd {
         report.push_str(&format!(" · ${cost:.2}"));
     }
-    if check.is_none() {
+    if overnight {
+        report.push_str(" · 夜间持续迭代");
+    } else if check.is_none() {
         report.push_str(" · until all todos are done");
     }
     Ok((payload, report, started_at, time_ms))
@@ -584,6 +619,27 @@ enum PlannedCall {
         error: String,
         serializable: bool,
     },
+}
+
+fn deduplicate_calls(output: Vec<Value>, seen: &mut HashMap<String, Value>) -> Result<Vec<Value>> {
+    let mut items: Vec<Value> = Vec::with_capacity(output.len());
+    for item in output {
+        if item["type"] == "function_call"
+            && let Some(id) = item["call_id"].as_str().filter(|id| !id.is_empty())
+        {
+            if let Some(first) = seen.get(id) {
+                if first.get("name") != item.get("name")
+                    || first.get("arguments") != item.get("arguments")
+                {
+                    return Err(format!("conflicting function calls for call_id `{id}`").into());
+                }
+                continue;
+            }
+            seen.insert(id.to_owned(), item.clone());
+        }
+        items.push(item);
+    }
+    Ok(items)
 }
 
 fn call_serializable(item: &Value) -> bool {
@@ -942,7 +998,8 @@ impl Session {
                 cost_usd,
                 goal,
                 unlimited,
-            } => self.start_auto(turns, time_ms, cost_usd, goal, unlimited),
+                overnight,
+            } => self.start_auto(turns, time_ms, cost_usd, goal, unlimited, overnight),
             ControlOp::StopAuto {} => self.stop_auto(),
             ControlOp::Fold { through } => self.fold(through),
             ControlOp::Unfold {} => self.fold(Some(0)),
@@ -1042,27 +1099,22 @@ impl Session {
         cost_usd: Option<f64>,
         goal_text: Option<String>,
         unlimited: bool,
+        overnight: bool,
     ) -> Result<String> {
-        let mut goal = self.history.goal_state()?;
-        if let Some(text) = goal_text
-            .map(|t| t.trim().to_owned())
-            .filter(|t| !t.is_empty())
-            && goal.as_ref().is_none_or(|g| g.done || g.text != text)
-        {
-            let _ = crate::history::delete_quota_park_schedules(&self.history.state, self.id());
-            self.history
-                .event_in("goal", "goal_set", &json!({"text": text}))?;
-            goal = self.history.goal_state()?;
-        }
+        let (goal, changed) = auto_goal(self.history.goal_state()?, goal_text);
         let (payload, report, _, _) = prepare_start_auto(
-            goal,
+            goal.clone(),
             self.history.auto_state()?,
             &self.fixed,
             turns,
             time_ms,
             cost_usd,
             unlimited,
+            overnight,
         )?;
+        if changed {
+            self.set_goal(goal.unwrap().text, None)?;
+        }
         self.history.event_in("auto", "auto_started", &payload)?;
         Ok(report)
     }
@@ -1531,8 +1583,10 @@ impl Session {
         btw_turns: &[crate::rpc::types::BtwTurn],
         turn: Option<String>,
         boundary: Option<crate::rpc::types::ForkBoundary>,
+        name: Option<&str>,
     ) -> Result<crate::rpc::types::SessionForkResult> {
-        self.history.fork_at(parent, btw_turns, turn, boundary)
+        self.history
+            .fork_at(parent, btw_turns, turn, boundary, name)
     }
 
     pub fn fork_with_btw(
@@ -2306,7 +2360,7 @@ impl Session {
             let item = recent_instruction(seq, text);
             let cost = context_budget::item_tokens(&item);
             if cost > remaining {
-                break;
+                continue;
             }
             remaining -= cost;
             compacted.estimated_after += cost;
@@ -2867,6 +2921,7 @@ impl Session {
         let mut auto_compact = self.fixed.context.auto_compact > 0.0;
         let mut overflow_stage: u8 = 0;
         let mut empty_replies: u8 = 0;
+        let mut continuation_calls = HashMap::new();
         let mut continued_text = String::new();
         loop {
             self.cancellation.check()?;
@@ -3172,8 +3227,12 @@ impl Session {
                 self.measured = None;
             }
             self.cancellation.check()?;
-            let items = response.output;
+            let items = deduplicate_calls(response.output, &mut continuation_calls)?;
             let output_limit = response.output_limit;
+            // A truncated response can replay calls already paired with results in input.
+            if !output_limit {
+                continuation_calls.clear();
+            }
             let mut planned = Vec::new();
             for call in items.iter().filter(|i| i["type"] == "function_call") {
                 let call_id = call["call_id"].as_str().unwrap_or_default().to_owned();
@@ -3238,11 +3297,21 @@ impl Session {
                     }),
             );
             let mut deferred_notes = Vec::new();
+            let mut deferred_steers = Vec::new();
+            let mut mode_notes = Vec::new();
             let had_calls = !planned.is_empty();
             for call in &mut planned {
                 self.cancellation.check()?;
                 match call {
                     PlannedCall::Execute { call_id, program } => {
+                        if let Some(inbox) = &mut self.inbox {
+                            let (modes, others): (Vec<_>, Vec<_>) =
+                                inbox.drain_steers().into_iter().partition(|message| {
+                                    message.mode.is_some() || message.sandbox.is_some()
+                                });
+                            deferred_steers.extend(others);
+                            self.append_steers(&mut mode_notes, modes)?;
+                        }
                         program.context_status = self.context_status_json(last_estimate)?;
                         let event = json!({"call_id": call_id});
                         let output = self.run_program(
@@ -3332,8 +3401,9 @@ impl Session {
                 }
                 self.cancellation.check()?;
                 if let Some(inbox) = &mut self.inbox {
-                    let steers = inbox.drain_steers();
-                    self.append_steers(input, steers)?;
+                    input.extend(mode_notes);
+                    deferred_steers.extend(inbox.drain_steers());
+                    self.append_steers(input, deferred_steers)?;
                 }
                 if output_limit {
                     input.push(note_item(
@@ -3376,7 +3446,11 @@ impl Session {
                     self.append_steers(input, steers)?;
                 }
                 input.push(note_item(
-                    "Your previous response contained neither text nor tool calls. Respond with text or call a tool.",
+                    if items.iter().any(|i| i["phase"] == "commentary") {
+                        "Continue the requested work after your progress update. Use tools as needed or give the final answer when done."
+                    } else {
+                        "Your previous response contained neither text nor tool calls. Respond with text or call a tool."
+                    },
                     self.history.written_seq(),
                     self.history.turn_id(),
                 ));
@@ -5175,6 +5249,7 @@ mod tests {
     #[test]
     fn auto_budget_supports_unlimited_and_inplace_updates() {
         let goal = crate::history::GoalState {
+            seq: 0,
             text: "ship it".into(),
             check: Some("cargo test".into()),
             done: false,
@@ -5182,9 +5257,45 @@ mod tests {
         };
         let fixed = SessionConfig::default();
 
+        let (night, _, _, time) = prepare_start_auto(
+            Some(goal.clone()),
+            None,
+            &fixed,
+            None,
+            None,
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(night["budget"]["turns"], 160);
+        assert_eq!(time, Some(28_800_000));
+        assert!(
+            prepare_start_auto(
+                Some(goal.clone()),
+                None,
+                &fixed,
+                None,
+                Some(0),
+                None,
+                false,
+                true
+            )
+            .is_err()
+        );
+
         // Fresh unlimited auto clears turns and time defaults.
-        let (payload, report, _, _) =
-            prepare_start_auto(Some(goal.clone()), None, &fixed, None, None, None, true).unwrap();
+        let (payload, report, _, _) = prepare_start_auto(
+            Some(goal.clone()),
+            None,
+            &fixed,
+            None,
+            None,
+            None,
+            true,
+            false,
+        )
+        .unwrap();
         assert_eq!(report, "auto 0/∞");
         assert!(payload["budget"]["turns"].is_null(), "{payload}");
         assert!(payload["budget"]["time_ms"].is_null(), "{payload}");
@@ -5192,6 +5303,7 @@ mod tests {
         // Live in-place budget update preserves started_at, turns_used, and spent_usd.
         let existing = crate::history::AutoState {
             budget: crate::history::AutoBudget {
+                overnight: false,
                 turns: Some(20),
                 time_ms: Some(3_600_000),
                 cost_usd: Some(5.0),
@@ -5207,6 +5319,7 @@ mod tests {
             Some(50),
             None,
             None,
+            false,
             false,
         )
         .unwrap();
@@ -5352,6 +5465,40 @@ mod tests {
             mode: None,
             sandbox: None,
         }
+    }
+
+    #[test]
+    fn plan_switch_between_calls_blocks_writes_and_keeps_outputs_paired() {
+        // The sandbox permits writes under TMPDIR even in Plan mode.
+        let root =
+            tempfile::tempdir_in(std::env::current_exe().unwrap().parent().unwrap()).unwrap();
+        let mut session = session(root.path());
+        let mut plan = steer(0, "");
+        plan.mode = Some(Mode::Plan);
+        session.set_inbox(Some(Box::new(Steers {
+            after_calls: VecDeque::from([vec![], vec![plan, steer(7, "continue")]]),
+            before_close: VecDeque::new(),
+        })));
+        let mut model = script([
+            vec![call("c1", "touch first"), call("c2", "touch second")],
+            vec![text("done")],
+        ]);
+        session.turn(&mut model, "go").unwrap();
+        assert!(root.path().join("work/first").exists());
+        assert!(!root.path().join("work/second").exists());
+        assert_eq!(
+            shape(&model.requests[1]),
+            [
+                "user go",
+                "call c1",
+                "call c2",
+                "output c1",
+                "output c2",
+                "user The session switched to plan mode.",
+                "user continue",
+                &format!("user {}", crate::mode::PLAN_RULES)
+            ]
+        );
     }
 
     #[test]
@@ -5624,6 +5771,40 @@ mod tests {
     }
 
     #[test]
+    fn repeated_calls_are_paired_once_per_id() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = session(root.path());
+        let first = call("c1", "echo ok");
+        let mut model = script([
+            vec![first.clone(), call("c2", "echo ok"), first.clone(), first],
+            vec![text("done")],
+        ]);
+        assert_eq!(session.turn(&mut model, "go").unwrap(), "done");
+        assert_eq!(
+            shape(&model.requests[1]),
+            ["user go", "call c1", "call c2", "output c1", "output c2"]
+        );
+    }
+
+    #[test]
+    fn conflicting_call_id_prevents_the_entire_batch_from_running() {
+        let first = call("c1", "touch started");
+        let mut renamed = first.clone();
+        renamed["name"] = json!("python");
+        for conflict in [renamed, call("c1", "echo other")] {
+            let root = tempfile::tempdir().unwrap();
+            let mut session = session(root.path());
+            let mut model = script([vec![first.clone(), conflict]]);
+            let error = session.turn(&mut model, "go").unwrap_err().to_string();
+            assert!(
+                error.contains("conflicting function calls for call_id `c1`"),
+                "{error}"
+            );
+            assert!(!root.path().join("work/started").exists());
+        }
+    }
+
+    #[test]
     fn missing_call_id_is_fed_back_without_failing_turn() {
         let root = tempfile::tempdir().unwrap();
         let mut session = session(root.path());
@@ -5855,6 +6036,17 @@ mod tests {
     }
 
     #[test]
+    fn progress_alone_keeps_a_normal_turn_running() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = session(root.path());
+        let mut progress = text("checking");
+        progress["phase"] = "commentary".into();
+        let mut model = script([vec![progress], vec![text("done")]]);
+        assert_eq!(session.turn(&mut model, "check").unwrap(), "done");
+        assert_eq!(session.last_reply().unwrap(), "done");
+    }
+
+    #[test]
     fn output_limit_continuation_keeps_earlier_text() {
         struct Responses(VecDeque<ProviderResponse>);
         impl Provider for Responses {
@@ -5876,6 +6068,16 @@ mod tests {
         let mut model = Responses(VecDeque::from([limited("part 1 "), done("part 2")]));
         assert_eq!(session.turn(&mut model, "go").unwrap(), "part 1 part 2");
         assert_eq!(session.last_reply().unwrap(), "part 1 part 2");
+
+        let append = call("append", "echo x >> marker");
+        let mut first: ProviderResponse = vec![append.clone()].into();
+        first.output_limit = true;
+        let mut replay = Responses(VecDeque::from([first, vec![append, text("done")].into()]));
+        assert_eq!(session.turn(&mut replay, "append once").unwrap(), "done");
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("work/marker")).unwrap(),
+            "x\n"
+        );
 
         let unknown_call =
             json!({"type": "function_call", "name": "unknown", "call_id": "c1", "arguments": "{}"});

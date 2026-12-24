@@ -330,6 +330,7 @@ pub(crate) fn revert_fork(
         &[],
         Some(turn.to_owned()),
         Some(crate::rpc::types::ForkBoundary::Before),
+        None,
         Some(&|| restore(history, &changes)),
     )
 }
@@ -1443,7 +1444,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&path)?, "third");
         assert!(super::redo(&fork, None).is_err());
         fs::write(&path, "first")?;
-        let copy = fork.fork_at(None, &[], Some("t1".into()), None)?;
+        let copy = fork.fork_at(None, &[], Some("t1".into()), None, None)?;
         let copy = super::History::open(&ws, &state, &copy.session_id, true)?;
         let empty = super::revert_fork(&copy, "t1", &mut Consent(true))?;
         let mut empty = super::History::open(&ws, &state, &empty.session_id, true)?;

@@ -52,6 +52,8 @@ impl Drop for TempDir {
 fn command(home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_praxis"));
     cmd.env("HOME", home)
+        .env_remove("PRAXIS_HOST")
+        .env_remove("PRAXIS_CALL_TOKEN")
         .env("PRAXIS_API_KEY", "reconnect-test-key")
         .env_remove("PRAXIS_CONFIG")
         .env_remove("PRAXIS_MODEL")

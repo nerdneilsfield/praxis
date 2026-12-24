@@ -84,7 +84,7 @@ impl Registry {
         };
         let turn_id = history.turn_id().to_owned();
         let started_at = crate::schedule::now_millis();
-        let (output_id, log, (child, group)) = history.archive("log", |stdout| {
+        let spawn = |stdout: File| {
             let stderr = stdout.try_clone()?;
             let mut command = crate::sandbox::command(
                 sandbox,
@@ -112,7 +112,11 @@ impl Registry {
                 }
             };
             Ok((child, group))
-        })?;
+        };
+        let (output_id, log, (child, group)) =
+            history.archive_with_cleanup("log", spawn, |(child, group)| {
+                let _ = group.stop(child);
+            })?;
         if let Err(error) = self.inner.emitter.emit(
             &turn_id,
             "process_started",
@@ -170,11 +174,15 @@ impl Registry {
             let size = file.metadata()?.len();
             file.seek(SeekFrom::Start(offset))?;
             let mut bytes = Vec::new();
-            (&mut file).take(limit as u64).read_to_end(&mut bytes)?;
+            let available = size.saturating_sub(offset);
+            file.take(available.min(limit.max(4) as u64))
+                .read_to_end(&mut bytes)?;
+            let finished = task.exit_code.is_some() && bytes.len() as u64 == available;
+            let bytes = output_chunk(&bytes, limit, finished);
             let next_offset = offset + bytes.len() as u64;
             let exit_code = task.exit_code;
             let result = json!({
-                "text": String::from_utf8_lossy(&bytes),
+                "text": String::from_utf8_lossy(bytes),
                 "nextOffset": next_offset,
                 "eof": next_offset >= size,
                 "exitCode": exit_code,
@@ -386,4 +394,45 @@ fn task_id(args: &[Value]) -> Result<&str> {
         return call_error("process task id must be a non-empty string");
     };
     Ok(id)
+}
+
+fn output_chunk(bytes: &[u8], limit: usize, finished: bool) -> &[u8] {
+    let end = limit.min(bytes.len());
+    if finished && end == bytes.len() {
+        return bytes;
+    }
+    // Inspect only the last possible code point, even after invalid bytes.
+    let start = bytes[..end].iter().rposition(|b| b & 0xc0 != 0x80);
+    if let Some(start) = start
+        && let Err(error) = std::str::from_utf8(&bytes[start..end])
+        && error.error_len().is_none()
+    {
+        if start > 0 {
+            return &bytes[..start];
+        }
+        // A small limit must still allow one complete character.
+        let width = bytes[0].leading_ones() as usize;
+        if bytes.len() >= width {
+            return bytes
+                .get(..width)
+                .filter(|b| std::str::from_utf8(b).is_ok())
+                .unwrap_or(&bytes[..1]);
+        }
+        return if finished { bytes } else { &[] };
+    }
+    &bytes[..end]
+}
+
+#[test]
+fn output_chunks_preserve_utf8_and_advance_by_consumed_bytes() {
+    let bytes = "中文".as_bytes();
+    let first = output_chunk(&bytes[..4], 2, false);
+    assert_eq!(first, "中".as_bytes());
+    assert_eq!(
+        output_chunk(&bytes[first.len()..], 2, true),
+        "文".as_bytes()
+    );
+    assert_eq!(output_chunk(bytes, 5, false), first);
+    assert!(output_chunk(&bytes[..2], 2, false).is_empty());
+    assert_eq!(output_chunk(&bytes[..2], 2, true), &bytes[..2]);
 }

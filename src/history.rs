@@ -32,6 +32,8 @@ pub(crate) const UNKNOWN: &str =
 /// The latest goal state of a session, rebuilt from its events.
 #[derive(Clone, Debug, serde::Serialize)]
 pub(crate) struct GoalState {
+    #[serde(skip)]
+    pub seq: i64,
     pub text: String,
     pub check: Option<String>,
     pub done: bool,
@@ -41,6 +43,8 @@ pub(crate) struct GoalState {
 /// Budget limits for autonomous mode.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct AutoBudget {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overnight: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turns: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -897,6 +901,14 @@ fn append_db(
     payload: &Value,
 ) -> Result<Event> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if kind == "goal_done"
+        && let Some(expected) = payload["goal_seq"].as_i64()
+    {
+        let current: Option<i64> = tx.query_row("SELECT MAX(seq) FROM events WHERE session_id=?1 AND kind IN ('goal_set','goal_cleared','goal_done')", [session], |row| row.get(0))?;
+        if current != Some(expected) {
+            return Err("goal changed while checking completion".into());
+        }
+    }
     let event = insert_event_db(&tx, session, turn, kind, payload)?;
     tx.commit()?;
     Ok(event)
@@ -915,10 +927,13 @@ pub(crate) fn replace_inbox(
     payload: &Value,
     mut notify: impl FnMut(&Event),
 ) -> Result<(Event, Event)> {
-    let _ = source_seq;
     let _order = (watched("inbox_dismissed") || watched(kind)).then(|| ORDER.lock().unwrap());
     let mut db = connect(&state.canonicalize()?)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // Queue edits keep completion subscriptions. Move them before dismissal deletes the old ones.
+    if kind == "inbox_queued" && payload.get("order_seq").is_some() {
+        tx.execute("UPDATE notifies SET source_seq=(SELECT MAX(seq)+2 FROM events WHERE session_id=?1) WHERE target=?1 AND source_seq=?2", params![session, source_seq])?;
+    }
     let dismissed = insert_event_db(&tx, session, "inbox", "inbox_dismissed", dismiss_payload)?;
     let inserted = insert_event_db(&tx, session, turn, kind, payload)?;
     tx.commit()?;
@@ -3385,6 +3400,7 @@ pub(crate) fn read_goal_state(db: &Connection, session: &str) -> Result<Option<G
         match event.kind.as_str() {
             "goal_set" => {
                 state = Some(GoalState {
+                    seq: event.seq,
                     text: event.payload["text"]
                         .as_str()
                         .unwrap_or_default()
@@ -3503,6 +3519,27 @@ fn read_todo_items(db: &Connection, session: &str) -> Result<Vec<TodoItem>> {
 pub(crate) fn todo_items_at(state: &Path, session: &str) -> Result<Vec<TodoItem>> {
     let db = connect(&state.canonicalize()?)?;
     read_todo_items(&db, session)
+}
+
+pub(crate) fn restartable_auto_sessions(state: &Path) -> Result<Vec<String>> {
+    if !state.join("history.db").exists() {
+        return Ok(Vec::new());
+    }
+    let db = connect(&state.canonicalize()?)?;
+    let mut stmt = db.prepare(
+        "SELECT s.id FROM sessions s WHERE s.archived_at IS NULL
+         AND (SELECT kind FROM events WHERE session_id=s.id
+              AND kind IN ('auto_started','auto_stopped') ORDER BY seq DESC LIMIT 1)='auto_started'
+         AND NOT EXISTS (SELECT 1 FROM schedules WHERE session_id=s.id AND created_by=?1)",
+    )?;
+    let mut ids = Vec::new();
+    for id in stmt.query_map([QUOTA_PARK_CREATOR], |row| row.get::<_, String>(0))? {
+        let id = id?;
+        if pending_inbox_count_on(&db, &id)? == 0 {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
 }
 
 pub(crate) fn read_auto_state(db: &Connection, session: &str) -> Result<Option<AutoState>> {
@@ -4107,7 +4144,9 @@ impl History {
         parent: Option<&str>,
         btw_turns: &[crate::rpc::types::BtwTurn],
     ) -> Result<String> {
-        Ok(self.fork_at(parent, btw_turns, None, None)?.session_id)
+        Ok(self
+            .fork_at(parent, btw_turns, None, None, None)?
+            .session_id)
     }
 
     /// Hand every event of this session to `sink` as it is written.
@@ -5163,15 +5202,30 @@ pub(crate) fn list_jobs(
     Ok(rows)
 }
 
+pub(crate) fn job_exit_payload(row: &JobRow) -> Value {
+    json!({
+        "id": row.id,
+        "name": row.name,
+        "state": row.state,
+        "exitCode": row.exit_code,
+        "reason": row.reason,
+        "stoppedBy": row.stopped_by,
+        "wake": row.wake,
+        "wakeStatus": row.wake_status,
+        "ended_at": row.ended_at,
+    })
+}
+
 pub(crate) fn recover_jobs(state: &Path) -> Result<Vec<JobRow>> {
     if !state.join("history.db").exists() {
         return Ok(Vec::new());
     }
     let mut db = connect(&state.canonicalize()?)?;
-    let mut stmt = db.prepare(&format!(
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut stmt = tx.prepare(&format!(
         "SELECT {JOB_COLUMNS} FROM jobs WHERE state IN ('starting', 'running')"
     ))?;
-    let rows = stmt
+    let mut rows = stmt
         .query_map([], job_from_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
@@ -5179,23 +5233,26 @@ pub(crate) fn recover_jobs(state: &Path) -> Result<Vec<JobRow>> {
         return Ok(Vec::new());
     }
     let ended_at = crate::schedule::now_millis();
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    for row in &rows {
+    for row in &mut rows {
         tx.execute(
             "UPDATE jobs SET state='interrupted', reason='进程状态未知', ended_at=?2
              WHERE id=?1 AND state IN ('starting', 'running')",
             params![row.id, ended_at],
         )?;
-    }
-    tx.commit()?;
-    let mut recovered = Vec::with_capacity(rows.len());
-    for mut row in rows {
+
         row.state = "interrupted".into();
         row.reason = Some("进程状态未知".into());
         row.ended_at = Some(ended_at);
-        recovered.push(row);
+        insert_event_db(
+            &tx,
+            &row.session_id,
+            &row.turn_id,
+            "job_exited",
+            &job_exit_payload(row),
+        )?;
     }
-    Ok(recovered)
+    tx.commit()?;
+    Ok(rows)
 }
 
 pub(crate) fn pending_job_wakes(state: &Path) -> Result<Vec<JobRow>> {
@@ -5534,6 +5591,15 @@ impl History {
         extension: &str,
         write: impl FnOnce(File) -> Result<T>,
     ) -> Result<(String, PathBuf, T)> {
+        self.archive_with_cleanup(extension, write, |_| {})
+    }
+
+    pub(crate) fn archive_with_cleanup<T>(
+        &self,
+        extension: &str,
+        write: impl FnOnce(File) -> Result<T>,
+        cleanup: impl FnOnce(T),
+    ) -> Result<(String, PathBuf, T)> {
         self.cancellation.check()?;
         let id = new_id();
         let relative = format!("artifacts/{id}.{extension}");
@@ -5541,9 +5607,15 @@ impl History {
         fs::create_dir_all(self.state.join("artifacts"))?;
         let file = File::create(&path)?;
         let value = write(file)?;
-        let size = fs::metadata(&path)?.len();
-        self.cancellation
-            .while_running(|| self.register(&id, &relative, size))?;
+        let register = || {
+            let size = fs::metadata(&path)?.len();
+            self.cancellation
+                .while_running(|| self.register(&id, &relative, size))
+        };
+        if let Err(error) = register() {
+            cleanup(value);
+            return Err(error);
+        }
         Ok((id, path, value))
     }
 
@@ -6046,6 +6118,22 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_archive_cleans_up_the_written_value() {
+        let fx = fixture();
+        let mut cleaned = None;
+        let result = fx.history.archive_with_cleanup(
+            "log",
+            |_| {
+                fx.history.cancellation().cancel();
+                Ok(42)
+            },
+            |value| cleaned = Some(value),
+        );
+        assert!(result.is_err());
+        assert_eq!(cleaned, Some(42));
+    }
+
+    #[test]
     fn board_cost_excludes_unpriced_totals() {
         let fx = fixture();
         let id = &fx.history.session;
@@ -6449,6 +6537,27 @@ mod tests {
     }
 
     #[test]
+    fn auto_restart_requires_active_auto_and_empty_inbox() {
+        let mut fx = fixture();
+        let h = &mut fx.history;
+        let candidates = || restartable_auto_sessions(&fx.state).unwrap();
+        h.event_in("goal", "goal_set", &json!({"text": "work"}))
+            .unwrap();
+        assert!(candidates().is_empty());
+        h.event_in("auto", "auto_started", &json!({"budget": {}}))
+            .unwrap();
+        h.event_in("auto", "auto_stopped", &json!({})).unwrap();
+        assert!(candidates().is_empty());
+        h.event_in("auto", "auto_started", &json!({"budget": {}}))
+            .unwrap();
+        h.event_in("t1", "turn_started", &json!({})).unwrap();
+        assert_eq!(candidates(), vec![h.session.clone()]);
+        h.event_in("inbox", "inbox_queued", &json!({"paused": true}))
+            .unwrap();
+        assert!(candidates().is_empty());
+    }
+
+    #[test]
     fn recover_closes_unpaired_decisions_and_turns() {
         let mut fx = fixture();
         let id = fx.history.session.clone();
@@ -6523,6 +6632,45 @@ mod tests {
         assert_eq!(messages[0].how, "inject");
         assert!(messages[0].text.contains("verified"));
         assert!(take_notifies(&fx.state, id, "t1", true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn old_goal_cannot_finish_replacement() {
+        let mut fx = fixture();
+        fx.history.event("goal_set", &json!({"text":"A"})).unwrap();
+        let seq = fx.history.goal_state().unwrap().unwrap().seq;
+        fx.history.event("goal_set", &json!({"text":"B"})).unwrap();
+        assert!(
+            fx.history
+                .event("goal_done", &json!({"goal_seq":seq}))
+                .is_err()
+        );
+        assert!(!fx.history.goal_state().unwrap().unwrap().done);
+    }
+    #[test]
+    fn edited_queue_preserves_completion() {
+        let mut fx = fixture();
+        let id = fx.history.session.clone();
+        fx.history
+            .event("inbox_queued", &json!({"text":"old"}))
+            .unwrap();
+        let source = fx.history.seq;
+        insert_notify(false, &fx.state, "parent", 2, &id, Some(source), None).unwrap();
+        let (_, edited) = replace_inbox(
+            &fx.state,
+            &id,
+            source,
+            &json!({"source_seq":source}),
+            "inbox",
+            "inbox_queued",
+            &json!({"text":"new","order_seq":source}),
+            |_| {},
+        )
+        .unwrap();
+        bind_notify(&fx.state, &id, edited.seq, "t2").unwrap();
+        let notifications = take_notifies(&fx.state, &id, "t2", true).unwrap();
+        assert_eq!(notifications.len(), 1);
+        assert_eq!(notifications[0].holder, "parent");
     }
 
     #[test]

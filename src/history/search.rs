@@ -705,7 +705,7 @@ mod tests {
         h.event_in("t1", "user_message", &json!({"content": "fork_needle"}))?;
         h.event_in("t1", "turn_finished", &json!({"text": "done"}))?;
 
-        let forked = h.fork_at(None, &[], Some("t1".into()), None)?;
+        let forked = h.fork_at(None, &[], Some("t1".into()), None, None)?;
         let found = run_search(
             &state,
             SessionSearchParams {

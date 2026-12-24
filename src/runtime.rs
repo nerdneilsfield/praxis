@@ -990,6 +990,7 @@ impl Kernels {
                             host::respond(stream, set_plan_mode(history, &mode));
                         }
                         Request::AutoStart {
+                            overnight,
                             goal,
                             check,
                             turns,
@@ -1002,8 +1003,9 @@ impl Kernels {
                                     || cancellation.is_cancelled()
                                     || peer.as_ref().is_some_and(peer_closed)
                             };
-                            let result =
-                                start_auto(history, goal, check, turns, time, cost, confirm, &gone);
+                            let result = start_auto(
+                                history, goal, check, turns, time, cost, overnight, confirm, &gone,
+                            );
                             host::respond(stream, result);
                         }
                         Request::AutoStop => {
@@ -1517,7 +1519,7 @@ impl Kernels {
                                             None => {
                                                 history.event(
                                                     "goal_done",
-                                                    &json!({"summary": summary}),
+                                                    &json!({"summary": summary,"goal_seq":goal.seq}),
                                                 )?;
                                                 json!({"done": true})
                                             }
@@ -1531,7 +1533,7 @@ impl Kernels {
                                                 if check.exit_code == 0 {
                                                     history.event(
                                                         "goal_done",
-                                                        &json!({"summary": summary}),
+                                                        &json!({"summary": summary,"goal_seq":goal.seq}),
                                                     )?;
                                                     json!({"done": true})
                                                 } else {
@@ -3354,6 +3356,7 @@ fn start_auto(
     turns: Option<u32>,
     time: Option<String>,
     cost: Option<f64>,
+    overnight: bool,
     confirm: Option<&Confirm>,
     gone: &dyn Fn() -> bool,
 ) -> Result<Value> {
@@ -3376,6 +3379,7 @@ fn start_auto(
         let check = explicit_check.or_else(|| current_goal.as_ref().and_then(|g| g.check.clone()));
         persist_goal = Some((text.clone(), check.clone()));
         history::GoalState {
+            seq: 0,
             text,
             check,
             done: false,
@@ -3401,6 +3405,7 @@ fn start_auto(
         time_ms,
         cost,
         false,
+        overnight,
     )
     .map_err(|error| host::failure("invalid", error.to_string()))?;
     let summary = format!("auto: {}", goal.text);
@@ -3421,7 +3426,9 @@ fn start_auto(
         }
         history.event("goal_set", &payload)?;
     }
-    payload["started_at"] = json!(crate::schedule::now_millis());
+    if history.auto_state()?.is_none() {
+        payload["started_at"] = json!(crate::schedule::now_millis());
+    }
     history.event_in("auto", "auto_started", &payload)?;
     daemon_call::<_, EmptyResult>(
         &history.state,

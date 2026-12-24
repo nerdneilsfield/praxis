@@ -9,8 +9,9 @@ impl History {
         btw_turns: &[crate::rpc::types::BtwTurn],
         turn: Option<String>,
         requested: Option<crate::rpc::types::ForkBoundary>,
+        name: Option<&str>,
     ) -> Result<crate::rpc::types::SessionForkResult> {
-        self.fork_with_files(parent, btw_turns, turn, requested, None)
+        self.fork_with_files(parent, btw_turns, turn, requested, name, None)
     }
 
     pub(crate) fn fork_with_files(
@@ -19,6 +20,7 @@ impl History {
         btw_turns: &[crate::rpc::types::BtwTurn],
         turn: Option<String>,
         requested: Option<ForkBoundary>,
+        name: Option<&str>,
         restore: Option<&dyn Fn() -> Result<()>>,
     ) -> Result<SessionForkResult> {
         let tx = self.db.unchecked_transaction()?;
@@ -42,11 +44,17 @@ impl History {
         result.workspace = target_workspace.clone();
         result.project = project.clone();
         let session = &result.session_id;
-        tx.execute(
-            "INSERT INTO sessions(id,workspace,project,config,snapshot_id,parent_session) \
-             SELECT ?1,?2,?3,config,snapshot_id,NULL FROM sessions WHERE id=?4",
-            params![session, target_workspace, project, self.session],
+        let inserted = tx.execute(
+            "INSERT INTO sessions(id,workspace,project,config,snapshot_id,parent_session,name) \
+             SELECT ?1,?2,?3,config,snapshot_id,NULL,?5 FROM sessions WHERE id=?4 \
+             ON CONFLICT(name) WHERE name IS NOT NULL DO NOTHING",
+            params![session, target_workspace, project, self.session, name],
         )?;
+        if let Some(name) = name
+            && inserted == 0
+        {
+            return Err(format!("name {name} is already in use").into());
+        }
         if let Some(parent) = parent {
             tx.execute(
                 "INSERT INTO session_forks(child,parent) VALUES (?1,?2)",
@@ -194,6 +202,25 @@ impl History {
 }
 
 #[test]
+fn duplicate_fork_name_leaves_no_anonymous_session() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let h = History::create(
+        root.path(),
+        &root.path().join("state"),
+        &super::SessionConfig::default(),
+        &json!({}),
+        None,
+    )?;
+    let fork = || h.fork_at(None, &[], None, None, Some("branch"));
+    fork()?;
+    assert!(fork().is_err());
+    let count: i64 =
+        h.db.query_row("SELECT count(*) FROM sessions", [], |r| r.get(0))?;
+    assert_eq!(count, 2);
+    Ok(())
+}
+
+#[test]
 fn historical_fork_scopes_tools_pins_and_compaction() -> Result<()> {
     use super::{SessionConfig, call_artifact, read};
     use std::fs;
@@ -234,14 +261,14 @@ fn historical_fork_scopes_tools_pins_and_compaction() -> Result<()> {
     fs::write(&file, "future")?;
     h.event_in("live", "turn_started", &json!({}))?;
     h.event_in("live", "execution_started", &json!({}))?;
-    let live = h.fork_at(None, &[], Some("live".into()), None)?;
+    let live = h.fork_at(None, &[], Some("live".into()), None, None)?;
     assert_eq!(live.boundary, Some(ForkBoundary::Before));
     assert!(
         read(&state, &live.session_id, 0)?
             .iter()
             .all(|e| e.turn != "live")
     );
-    let branch = h.fork_at(None, &[], Some("two".into()), None)?;
+    let branch = h.fork_at(None, &[], Some("two".into()), None, None)?;
     let events = read(&state, &branch.session_id, 0)?;
     assert!(
         events
@@ -268,7 +295,13 @@ fn historical_fork_scopes_tools_pins_and_compaction() -> Result<()> {
             assert_eq!(copy.sha256, row.sha256);
         }
     }
-    let rewind = h.fork_at(None, &[], Some("two".into()), Some(ForkBoundary::Before))?;
+    let rewind = h.fork_at(
+        None,
+        &[],
+        Some("two".into()),
+        Some(ForkBoundary::Before),
+        None,
+    )?;
     assert_eq!(rewind.draft.unwrap().content, "two");
     assert!(
         read(&state, &rewind.session_id, 0)?
@@ -302,7 +335,7 @@ fn fork_normal_session_inherits_workspace_and_project() -> Result<()> {
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
 
-    let forked = h.fork_at(None, &[], None, None)?;
+    let forked = h.fork_at(None, &[], None, None, None)?;
     assert_eq!(forked.workspace, src_workspace);
     assert_eq!(forked.project, src_project);
 
@@ -342,7 +375,7 @@ fn fork_worktree_session_falls_back_to_project_workspace() -> Result<()> {
     h.set_worktree(&worktree_dir, "praxis/wt-src", "HEAD")?;
     assert_ne!(h.workspace.to_string_lossy(), project);
 
-    let forked = h.fork_at(None, &[], None, None)?;
+    let forked = h.fork_at(None, &[], None, None, None)?;
     assert_eq!(forked.workspace, project);
     assert_eq!(forked.project, project);
 

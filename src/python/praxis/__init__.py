@@ -1589,14 +1589,16 @@ class auto:
     """当前会话的自主模式。需要 Daemon。"""
 
     @staticmethod
-    async def start(goal=None, *, check=None, turns=None, time=None, cost=None):
+    async def start(goal=None, *, check=None, turns=None, time=None, cost=None, overnight=False):
         """请求用户批准后开启自主模式，返回报告文本。
 
+        overnight=True 时默认持续迭代至多 8 小时、160 轮，单批 Todo 完成后继续。
         goal 省略时使用当前目标；check 可选，交给用户审批；time 可为
         humantime 字符串或秒数。用户拒绝、超时或回合取消时抛出 Declined。
         """
         return await _call(
             "auto.start",
+            overnight=overnight,
             goal=goal,
             check=check,
             turns=turns,

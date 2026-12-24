@@ -578,7 +578,7 @@ const GOAL_USAGE: &str = "用法: /goal [--check <COMMAND>] [<text>|clear]";
 const AUTO_USAGE: &str =
     "用法: /auto [unlimited] [turns=20|0] [time=1h|0] [cost=<美元>] [<目标>] | off";
 
-fn auto_command(arg: &str) -> Result<Command> {
+fn auto_command(arg: &str, overnight: bool) -> Result<Command> {
     if arg == "off" {
         return Ok(Command::Control(ControlOp::StopAuto {}));
     }
@@ -654,6 +654,7 @@ fn auto_command(arg: &str) -> Result<Command> {
         cost_usd,
         goal,
         unlimited,
+        overnight,
     }))
 }
 
@@ -975,7 +976,8 @@ pub fn parse(input: &str) -> Result<Command> {
         "/context" if arg == "history" => Ok(Command::Query(Query::Compactions)),
         "/context" => bare(Command::Query(Query::Context)),
         "/goal" => goal_command(arg),
-        "/auto" => auto_command(arg),
+        "/auto" => auto_command(arg, false),
+        "/overnight" => auto_command(arg, true),
         "/config" => bare(Command::Query(Query::Config)),
         "/trust" if arg.is_empty() => Ok(Command::Trust(None)),
         "/trust" if arg == "on" => Ok(Command::Trust(Some(true))),
@@ -1579,6 +1581,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "`/goal` 查看目标，`/goal <text>` 设置，`/goal clear` 清除。\n`/goal --check \"<COMMAND>\" <text>` 同时设置检查命令，供 /auto 判定目标是否完成。",
     ),
     (
+        "/overnight",
+        "夜间持续迭代 · [time=8h] [turns=160] [cost=<美元>] [目标] | off",
+        "`/overnight time=8h 优化并验证性能` 按总目标持续推进，单批 Todo 完成后继续。`/overnight off` 停止续跑。",
+    ),
+    (
         "/auto",
         "开启或关闭自主模式，无检查命令时 Todo 全部完成即停 · [turns=20] [time=1h] [cost=<美元>] | off",
         "`/auto [turns=20] [time=1h] [cost=<美元>]` 开启，`/auto off` 关闭。\n要求已有未完成目标；有检查命令时按命令判定完成，没有时 Todo 全部完成即结束，仍受轮数、时间与费用预算限制。",
@@ -1991,6 +1998,10 @@ mod tests {
         );
         assert!(parse("/goal --check").is_err());
         assert!(parse("/goal --check \"cargo test\"").is_err());
+        assert!(
+            matches!(parse("/overnight time=6h 优化性能").unwrap(), Command::Control(ControlOp::StartAuto { overnight: true, time_ms: Some(21_600_000), goal: Some(g), .. }) if g == "优化性能")
+        );
+        assert_eq!(kind("/overnight off"), "stop-auto");
         assert_eq!(kind("/auto"), "start-auto");
         assert_eq!(kind("/auto off"), "stop-auto");
         assert!(matches!(
@@ -2000,7 +2011,7 @@ mod tests {
                 time_ms: Some(1_800_000),
                 cost_usd: Some(c),
                 goal: None,
-                unlimited: false,
+                unlimited: false, overnight: false,
             }) if (c - 1.5).abs() < 1e-9
         ));
         assert!(matches!(
@@ -2010,7 +2021,7 @@ mod tests {
                 time_ms: None,
                 cost_usd: None,
                 goal: Some(g),
-                unlimited: true,
+                unlimited: true, overnight: false,
             }) if g == "完成整个项目重构"
         ));
         assert!(matches!(
@@ -2020,7 +2031,7 @@ mod tests {
                 time_ms: None,
                 cost_usd: None,
                 goal: Some(g),
-                unlimited: false,
+                unlimited: false, overnight: false,
             }) if g == "完成整个项目重构"
         ));
         assert!(parse("/auto").unwrap().runs_during_turn());

@@ -60,6 +60,12 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
     group: "session",
   },
   {
+    name: "/overnight",
+    usage: "/overnight [time=8h] [turns=160] [cost=美元] [目标] | off",
+    desc: "夜间持续迭代，完成一批 Todo 后继续推进总目标",
+    group: "session",
+  },
+  {
     name: "/auto",
     usage: "/auto [turns=20] [time=10m] [cost=2] [unlimited] [off]",
     desc: "开启或关闭自主运行模式",
@@ -675,6 +681,36 @@ export async function executeSlashOrBang(
         ? (arg.slice(0, checkMatch.index) + arg.slice(checkMatch.index + checkMatch[0].length)).trim()
         : arg;
       await applyControl({ set_goal: { text: goalText || arg, check } });
+      return true;
+    }
+    case "/overnight": {
+      if (arg === "off") {
+        await applyControl({ stop_auto: {} });
+        return true;
+      }
+      const budget: { turns?: number; time_ms?: number; cost_usd?: number } = {};
+      let goal = arg;
+      while (goal) {
+        const [token] = goal.split(/\s+/, 1);
+        const option = /^(turns|time|cost)=(.*)$/.exec(token);
+        if (!option) break;
+        const [, key, raw] = option;
+        const value = key === "time" ? parseDurationMs(raw) : Number(raw);
+        if (value == null || !Number.isFinite(value) || value <= 0 ||
+            (key !== "cost" && !Number.isSafeInteger(value))) {
+          ctx.onKeepDraft?.();
+          store.pushToast("warn", `无效的夜间预算 ${token}，示例 time=8h turns=160 cost=5`);
+          return true;
+        }
+        budget[key === "time" ? "time_ms" : key === "cost" ? "cost_usd" : "turns"] = value;
+        goal = goal.slice(token.length).trimStart();
+      }
+      if (/^(off|unlimited)(\s|$)/.test(goal)) {
+        ctx.onKeepDraft?.();
+        store.pushToast("warn", "夜间模式需要有限时长，停止请使用 /overnight off");
+        return true;
+      }
+      await applyControl({ start_auto: { overnight: true, ...budget, goal: goal || null } });
       return true;
     }
     case "/auto": {
