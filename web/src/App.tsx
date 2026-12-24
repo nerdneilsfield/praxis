@@ -2363,6 +2363,25 @@ export const App: React.FC = () => {
   const isChatStageActive =
     !activeTerminalTab && viewMode === "chat" && Boolean(activeSessionId && activeLive);
 
+  useLayoutEffect(() => {
+    const viewport = window.visualViewport;
+    if (!isChatStageActive || !viewport) return;
+    const root = document.documentElement;
+    // Mobile browser bars and keyboards can resize the visible area before 100dvh updates.
+    const syncHeight = () => {
+      if (viewport.scale !== 1) return;
+      root.style.setProperty("--chat-visible-height", `${viewport.height + viewport.offsetTop}px`);
+    };
+    syncHeight();
+    viewport.addEventListener("resize", syncHeight);
+    viewport.addEventListener("scroll", syncHeight);
+    return () => {
+      viewport.removeEventListener("resize", syncHeight);
+      viewport.removeEventListener("scroll", syncHeight);
+      root.style.removeProperty("--chat-visible-height");
+    };
+  }, [isChatStageActive]);
+
   useEffect(() => {
     if (!isChatStageActive) {
       chatDragDepthRef.current = 0;

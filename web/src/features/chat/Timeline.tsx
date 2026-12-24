@@ -1197,14 +1197,14 @@ const ExecCard: React.FC<{
           }}
         >
           {item.command && (
-            <pre className="mono m-0 max-h-60 overflow-auto whitespace-pre-wrap break-all text-xs">
+            <pre className="mono m-0 max-h-[12dvh] sm:max-h-60 overflow-auto whitespace-pre-wrap break-all text-xs">
               {item.command}
             </pre>
           )}
           {(fullOutput ?? item.output ?? item.error) && (
             <div className="border-t pt-2" style={{ borderColor: "var(--border-subtle)" }}>
               <pre
-                className="mono m-0 max-h-80 overflow-auto whitespace-pre-wrap break-all text-xs"
+                className="mono m-0 max-h-[20dvh] sm:max-h-80 overflow-auto whitespace-pre-wrap break-all text-xs"
                 style={{ color: item.ok ? "var(--text-secondary)" : "var(--danger)" }}
               >
                 {fullOutput ?? item.output ?? item.error}

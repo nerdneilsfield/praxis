@@ -470,12 +470,14 @@ button {
 @media (width < 40rem) {
   :root:not([data-font-scale]), [data-font-scale="md"] {
     --ui-root-size: 15px;
-    --prose-size: 14px;
-  }
-  [data-font-scale="sm"] {
     --prose-size: 13px;
   }
-  .praxis-chat-text, .praxis-prose { line-height: 1.55; }
+  [data-font-scale="sm"] {
+    --prose-size: 12px;
+  }
+  .praxis-chat-text, .praxis-prose { line-height: 1.5; }
+  .praxis-prose :is(ul, ol) { margin-block: 0.35em; padding-left: 1.2em; }
+  .praxis-prose li { margin-block: 0.12em; }
   .praxis-timeline-scroll { padding-inline: 7px; }
   .praxis-timeline-card { padding-inline: 9px; }
   .praxis-prose code:not(pre code) { padding: 0.05em 0.22em; }
@@ -483,12 +485,14 @@ button {
     display: none;
   }
   [data-phone-chat] .phone-extra { display: none; }
+  #root { max-height: var(--chat-visible-height, none); }
   .phone-composer {
     padding: 2px 6px max(5px, env(safe-area-inset-bottom));
   }
   .praxis-composer-dock { padding: 4px; }
   .phone-input { align-items: center; }
   .phone-input textarea { padding-block: 7px; max-height: 30dvh; }
+  .phone-input textarea::placeholder { font-size: 13px; }
   .praxis-composer-dock:has([data-phone-folded]) {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
