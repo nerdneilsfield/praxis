@@ -220,6 +220,9 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
         handlers::session_import_preview,
     );
     register_blocking(&mut module, "session/import", handlers::session_import);
+    register_blocking(&mut module, "external/import", handlers::external_import);
+    register_blocking(&mut module, "external/read", handlers::external_read);
+    register_blocking(&mut module, "external/list", handlers::external_list);
     register_blocking_default(&mut module, "models/list", handlers::models_list);
     register_blocking_default(&mut module, "workspace/list", handlers::workspace_list);
     register_blocking(&mut module, "workspace/trust", handlers::workspace_trust);

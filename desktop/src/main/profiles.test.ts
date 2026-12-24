@@ -10,6 +10,7 @@ import {
 } from "./browserView";
 import { extractLaunchTargets, parseDeepLink } from "./deeplink";
 import {
+  browserGatewayUrl,
   buildGatewayEnv,
   formatGatewayExitMessage,
   ManagedGateway,
@@ -1079,4 +1080,30 @@ describe("idle & manual hibernation unsaved-edits guard", () => {
     expect(focusedId).toBeNull();
     expect(proceedRes).toEqual({ ok: true });
   });
+});
+
+test("managed browser links pair on the matching gateway without exposing the bearer", async () => {
+  let calls = 0;
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch(req) {
+      calls++;
+      if (new URL(req.url).pathname !== "/api/auth/pair-code" || req.method !== "POST" ||
+          req.headers.get("authorization") !== "Bearer test-secret") return new Response(null, { status: 401 });
+      return Response.json({ code: "short-lived" });
+    },
+  });
+  try {
+    const origin = server.url.origin;
+    const target = origin + "/?session=123#message";
+    const paired = new URL(await browserGatewayUrl(origin, target, "test-secret"));
+    expect(paired.searchParams.get("pair")).toBe("short-lived");
+    expect(paired.searchParams.get("desktop_target")).toBe(target);
+    expect(paired.href).not.toContain("test-secret");
+    const external = "https://example.com/";
+    expect(await browserGatewayUrl(origin, external, "test-secret")).toBe(external);
+    expect(calls).toBe(1);
+  } finally {
+    server.stop(true);
+  }
 });

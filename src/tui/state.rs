@@ -7,8 +7,8 @@ mod fork;
 use super::{
     cell::{self, Cell, Detail, Exec, Running},
     commands::{
-        self, BtwCommand, Command, DropTarget, HandoffCommand, InboxTarget, MemoryCommand,
-        PaletteAction, PortsCommand, Query,
+        self, BtwCommand, Command, DropTarget, ExternalCommand, HandoffCommand, InboxTarget,
+        MemoryCommand, PaletteAction, PortsCommand, Query,
     },
     editor::{Editor, EditorImage, EditorSnapshot},
     markdown,
@@ -24,7 +24,10 @@ use crate::{
     history::Event,
     images::ImageRef,
     mode::Mode,
-    rpc::types::{BtwTurn, ImageInput, QuestionAnswer},
+    rpc::types::{
+        BtwTurn, ExternalImportParams, ExternalListParams, ExternalReadParams, ImageInput,
+        QuestionAnswer,
+    },
     schedule::ScheduleKind,
     todo::{TodoInput, TodoItem},
 };
@@ -454,6 +457,9 @@ pub enum Effect {
         path: String,
         git_init: bool,
     },
+    ListExternal(ExternalListParams),
+    ReadExternal(ExternalReadParams, Option<Arc<()>>),
+    ImportExternal(ExternalImportParams),
     /// `/star [seq]` (`/fav`): favorite an assistant answer to the workspace forum post.
     FavoriteAnswer {
         workspace: String,
@@ -4181,6 +4187,26 @@ impl Tab {
                 self.answered(answered)
             }
             Popup::Pager(pager) => {
+                if key.code == KeyCode::Char('p')
+                    && key.modifiers.is_empty()
+                    && let PagerSource::External(page) = &mut pager.source
+                    && page.before > 0
+                    && page.pending.is_none()
+                {
+                    let request = Arc::new(());
+                    page.pending = Some(request.clone());
+                    page.error = None;
+                    return vec![Effect::ReadExternal(
+                        ExternalReadParams {
+                            source: page.source.clone(),
+                            id: page.id.clone(),
+                            before: Some(page.before),
+                            limit: None,
+                            origin: None,
+                        },
+                        Some(request),
+                    )];
+                }
                 if let PagerSource::Diff(browser) = &mut pager.source
                     && !matches!(key.code, KeyCode::Esc | KeyCode::Char('q'))
                 {
@@ -5939,6 +5965,35 @@ impl Tab {
                 self.hint = Some(format!("正在准备工作区 {path}…"));
                 vec![Effect::CreateWorkspace { path, git_init }]
             }
+            Command::External(command) => vec![match command {
+                ExternalCommand::List { source } => Effect::ListExternal(ExternalListParams {
+                    source,
+                    origin: None,
+                }),
+                ExternalCommand::Open { source, id } => Effect::ReadExternal(
+                    ExternalReadParams {
+                        source,
+                        id,
+                        before: None,
+                        limit: None,
+                        origin: None,
+                    },
+                    None,
+                ),
+                ExternalCommand::Import {
+                    source,
+                    id,
+                    workspace,
+                    resume,
+                } => Effect::ImportExternal(ExternalImportParams {
+                    config: None,
+                    source,
+                    id,
+                    workspace,
+                    resume,
+                    origin: None,
+                }),
+            }],
             Command::Star(target_seq) => {
                 let (seq, question, answer) = self.star_target(target_seq)?;
                 let workspace = self

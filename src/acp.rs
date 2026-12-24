@@ -11,8 +11,8 @@ use crate::{
         types::{
             ControlApplyParams, ControlApplyResult, DecisionAnswerParams, DecisionAnswerResult,
             ImageInput, ModelsListParams, SessionCreateParams, SessionCreateResult,
-            SessionDiscardResult, SessionIdParams, SessionNotification, TurnCancelParams,
-            TurnCancelResult, TurnStartParams, TurnStartResult,
+            SessionDiscardResult, SessionIdParams, SessionNotification, SessionsListParams,
+            TurnCancelParams, TurnCancelResult, TurnStartParams, TurnStartResult,
         },
     },
 };
@@ -23,12 +23,13 @@ use agent_client_protocol::{
         schema::{
             AgentCapabilities, CancelNotification, CloseSessionRequest, CloseSessionResponse,
             ConfigOptionUpdate, ContentBlock, ContentChunk, EmbeddedResourceResource,
-            Implementation, InitializeRequest, InitializeResponse, LoadSessionRequest,
-            LoadSessionResponse, NewSessionRequest, NewSessionResponse, PermissionOption,
-            PermissionOptionKind, PromptCapabilities, PromptRequest, PromptResponse,
-            RequestPermissionOutcome, RequestPermissionRequest, SessionCapabilities,
-            SessionCloseCapabilities, SessionConfigOption, SessionConfigOptionCategory,
-            SessionConfigOptionValue, SessionConfigSelectOption, SessionId,
+            Implementation, InitializeRequest, InitializeResponse, ListSessionsRequest,
+            ListSessionsResponse, LoadSessionRequest, LoadSessionResponse, NewSessionRequest,
+            NewSessionResponse, PermissionOption, PermissionOptionKind, PromptCapabilities,
+            PromptRequest, PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
+            SessionCapabilities, SessionCloseCapabilities, SessionConfigOption,
+            SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigSelectOption,
+            SessionId, SessionInfo, SessionListCapabilities,
             SessionNotification as AcpSessionNotification, SessionUpdate,
             SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason, ToolCall,
             ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
@@ -106,6 +107,7 @@ pub fn run(target: RpcTarget, opts: Options) -> Result<()> {
         warned: AtomicBool::new(false),
         sessions: Mutex::default(),
     });
+    let list = Arc::clone(&state);
     let (new, load, prompt, cancel, set, close) = (
         Arc::clone(&state),
         Arc::clone(&state),
@@ -133,6 +135,7 @@ pub fn run(target: RpcTarget, opts: Options) -> Result<()> {
                                     .load_session(true)
                                     .session_capabilities(
                                         SessionCapabilities::new()
+                                            .list(SessionListCapabilities::new())
                                             .close(SessionCloseCapabilities::new()),
                                     )
                                     .prompt_capabilities(
@@ -157,6 +160,18 @@ pub fn run(target: RpcTarget, opts: Options) -> Result<()> {
                             tracing::warn!(error = %err, "ACP new_session failed");
                         }
                         let _ = responder.respond_with_result(res);
+                    });
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |request: ListSessionsRequest,
+                            responder: Responder<ListSessionsResponse>,
+                            _cx| {
+                    let state = Arc::clone(&list);
+                    tokio::spawn(async move {
+                        let _ = responder.respond_with_result(list_sessions(&state, request).await);
                     });
                     Ok(())
                 },
@@ -464,6 +479,43 @@ async fn set_config_option(
     Ok(SetSessionConfigOptionResponse::new(options))
 }
 
+async fn list_sessions(
+    state: &State,
+    request: ListSessionsRequest,
+) -> AcpResult<ListSessionsResponse> {
+    let client = rpc(state).await?;
+    let cwd = request.cwd.map(|p| {
+        if state.target.is_remote() {
+            p
+        } else {
+            p.canonicalize().unwrap_or(p)
+        }
+    });
+    let result = client
+        .sessions_list(SessionsListParams {
+            all: Some(cwd.is_none()),
+            workspace: cwd.as_ref().map(|p| p.display().to_string()),
+            config: state.opts.config.as_ref().map(|p| p.display().to_string()),
+            origin: None,
+            include_archived: Some(false),
+        })
+        .await
+        .map_err(|e| internal(rpc_error(e)))?;
+    let sessions = result
+        .sessions
+        .into_iter()
+        // sessions/list groups worktrees by project, but ACP load requires the exact cwd.
+        .filter(|row| {
+            row.parent.is_none() && cwd.as_ref().is_none_or(|p| p == Path::new(&row.workspace))
+        })
+        .map(|row| {
+            SessionInfo::new(SessionId::new(row.session_id), row.workspace)
+                .title(row.name.unwrap_or(row.title))
+        })
+        .collect();
+    Ok(ListSessionsResponse::new(sessions))
+}
+
 /// Replay the committed history as updates. A turn that is still running is
 /// not followed: the replay ends where the daemon says it has caught up.
 async fn load_session(
@@ -531,6 +583,9 @@ async fn load_session(
     }
     if !caught_up {
         tracing::warn!(session_id = %id.0, "ACP load_session subscription stream ended before caught_up");
+        return Err(internal(
+            "ACP load_session subscription stream ended before caught_up",
+        ));
     }
     let options = config_options(state, &client, &id.0, &live.workspace).await?;
     tracing::info!(session_id = %id.0, workspace = %live.workspace, "ACP session loaded");
@@ -770,9 +825,9 @@ async fn follow_turn(
                         );
                     }
                 };
-                // ACP has no form for structured questions: they are declined.
-                let decision = if payload["kind"] == "question" {
-                    Some(Ok(false))
+                // Ordinary forms have no ACP equivalent. Preserve native permission choosers.
+                let decision = if payload["kind"] == "question" && acp_choices(&payload).is_none() {
+                    Some(Ok((false, None)))
                 } else {
                     let mut confirm_fut =
                         std::pin::pin!(confirm(cx, id, confirms, &payload, &call_sent));
@@ -855,7 +910,7 @@ async fn follow_turn(
                 let Some(decision) = decision else {
                     continue;
                 };
-                let accepted = decision.as_ref().copied().unwrap_or(false);
+                let (accepted, answers) = decision.as_ref().cloned().unwrap_or_default();
                 let answer = client
                     .request::<_, DecisionAnswerResult>(
                         "decision/answer",
@@ -863,7 +918,7 @@ async fn follow_turn(
                             session_id: (*id.0).to_owned(),
                             decision_id,
                             accepted,
-                            answers: None,
+                            answers,
                             origin: None,
                         },
                     )
@@ -890,6 +945,12 @@ async fn follow_turn(
     ))
 }
 
+fn acp_choices(payload: &Value) -> Option<&Vec<Value>> {
+    payload["questions"][0]["options"]
+        .as_array()
+        .filter(|opts| !opts.is_empty() && opts.iter().all(|opt| opt["acp_id"].is_string()))
+}
+
 /// Ask the editor whether the file may be written. A failed request counts as
 /// a refusal, as a lost terminal does for the TUI.
 async fn confirm(
@@ -898,12 +959,13 @@ async fn confirm(
     number: usize,
     payload: &Value,
     call_sent: &AtomicBool,
-) -> AcpResult<bool> {
+) -> AcpResult<(bool, Option<Vec<crate::rpc::types::QuestionAnswer>>)> {
     let call_id = format!("confirm-{number}");
     let path = payload["paths"][0].as_str().unwrap_or_default();
     let diff = payload["diff"].as_str().unwrap_or_default();
     let summary = payload["summary"].as_str().unwrap_or_default();
     let (title, kind) = match payload["kind"].as_str() {
+        Some("question" | "acp_permission") => (summary.to_owned(), ToolKind::Other),
         Some("escalate") => (
             format!("Run outside the sandbox: {summary}"),
             ToolKind::Execute,
@@ -926,18 +988,53 @@ async fn confirm(
         ),
     )?;
     call_sent.store(true, Ordering::Relaxed);
-    let request = RequestPermissionRequest::new(
-        id.clone(),
-        ToolCallUpdate::new(call_id.clone(), ToolCallUpdateFields::new()),
+    let options = if let Some(choices) = acp_choices(payload) {
+        choices
+            .iter()
+            .map(|opt| {
+                PermissionOption::new(
+                    opt["acp_id"].as_str().unwrap().to_owned(),
+                    opt["label"].as_str().unwrap_or_default().to_owned(),
+                    match opt["acp_kind"].as_str() {
+                        Some("allow_once") => PermissionOptionKind::AllowOnce,
+                        Some("allow_always") => PermissionOptionKind::AllowAlways,
+                        Some("reject_always") => PermissionOptionKind::RejectAlways,
+                        _ => PermissionOptionKind::RejectOnce,
+                    },
+                )
+            })
+            .collect()
+    } else {
         vec![
             PermissionOption::new("allow", "Allow once", PermissionOptionKind::AllowOnce),
             PermissionOption::new("reject", "Reject", PermissionOptionKind::RejectOnce),
-        ],
+        ]
+    };
+    let request = RequestPermissionRequest::new(
+        id.clone(),
+        ToolCallUpdate::new(call_id.clone(), ToolCallUpdateFields::new()),
+        options,
     );
+    let mut answers = None;
     let accepted = match cx.send_request(request).block_task().await {
         Ok(reply) => match &reply.outcome {
             RequestPermissionOutcome::Selected(selected) => {
-                let allowed = &*selected.option_id.0 == "allow";
+                let allowed = if let Some(choices) = acp_choices(payload) {
+                    answers = choices
+                        .iter()
+                        .find(|v| v["acp_id"] == *selected.option_id.0)
+                        .and_then(|v| v["label"].as_str())
+                        .map(|label| {
+                            vec![crate::rpc::types::QuestionAnswer {
+                                choices: vec![label.into()],
+                                text: None,
+                                values: None,
+                            }]
+                        });
+                    answers.is_some()
+                } else {
+                    &*selected.option_id.0 == "allow"
+                };
                 if !allowed {
                     tracing::debug!(session_id = %id.0, call_id = %call_id, option_id = %selected.option_id.0, "ACP permission request rejected by client");
                 }
@@ -970,7 +1067,7 @@ async fn confirm(
             ToolCallUpdateFields::new().status(status),
         )),
     )?;
-    Ok(accepted)
+    Ok((accepted, answers))
 }
 
 /// The editor is done with the session. Its work goes on in the daemon; a

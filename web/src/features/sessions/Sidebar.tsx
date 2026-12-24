@@ -1371,6 +1371,19 @@ export const Sidebar: React.FC = () => {
                   onClick={() => {
                     setNewMenuOpen(false);
                     setWorktreeOpen(false);
+                    setActiveModal("external");
+                    if (window.innerWidth < 768) setSidebarOpen(false);
+                  }}
+                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left font-medium hover:bg-[var(--bg-hover)]"
+                >
+                  <FolderOpen size={13} style={{ color: "var(--accent)" }} />
+                  打开 Codex / AGY 历史
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNewMenuOpen(false);
+                    setWorktreeOpen(false);
                     openNewAcpModal(createWorkspace || defaultTargetWorkspace || null);
                   }}
                   className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left hover:bg-[var(--bg-hover)]"

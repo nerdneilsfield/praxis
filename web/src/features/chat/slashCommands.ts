@@ -580,6 +580,7 @@ export async function executeSlashOrBang(
         return true;
       }
       store.openWorkspaceFile({
+        sessionId: ctx.sessionId,
         workspace: ctx.workspace,
         path,
         mode: cmd === "/edit" ? "source" : cmd === "/preview" ? "preview" : undefined,

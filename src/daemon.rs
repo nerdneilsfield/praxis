@@ -1543,7 +1543,10 @@ fn sync_acp_handle_permissions(
                 &val,
                 &handle.config_options(),
             ) {
-                let _ = acp_runtime().block_on(handle.set_config_option(comp_id, comp_val));
+                let result = acp_runtime().block_on(handle.set_config_option(comp_id, comp_val));
+                if preserve_compatible {
+                    result?;
+                }
             }
             applied_value = Some(val);
         }
@@ -1764,7 +1767,68 @@ pub(crate) fn create_acp_session_op(
     Ok((session, name, launch_ws, branch))
 }
 
-fn ensure_acp_handle(
+pub(crate) fn import_external(
+    svc: &Service,
+    config: &Config,
+    source: crate::rpc::types::ExternalSession,
+    messages: Vec<crate::rpc::types::ExternalMessage>,
+    resume: bool,
+) -> Result<crate::rpc::types::ExternalImportResult> {
+    use crate::rpc::types::ExternalImportResult;
+    use rusqlite::OptionalExtension;
+    if messages.is_empty() {
+        return Err("没有可导入的对话文本".into());
+    }
+    let id = history::new_id();
+    let handle = if resume {
+        let existing = history::connect(&svc.state)?
+            .query_row(
+                "SELECT id, workspace FROM sessions
+                 WHERE backend='acp' AND backend_profile=?1 AND acp_session_id=?2",
+                rusqlite::params![source.source, source.id],
+                |row| {
+                    Ok(ExternalImportResult {
+                        session_id: row.get(0)?,
+                        workspace: row.get(1)?,
+                        reused: true,
+                    })
+                },
+            )
+            .optional()?;
+        if let Some(existing) = existing {
+            return Ok(existing);
+        }
+        Some(connect_existing_acp(
+            svc,
+            config,
+            &id,
+            &config.workspace,
+            &source.source,
+            Some(&source.id),
+            None,
+        )?)
+    } else {
+        None
+    };
+    let result = crate::portable::import_transcript(config, id.clone(), &source, messages, resume);
+    if let Some(handle) = handle {
+        if result.is_err() {
+            acp_runtime().block_on(handle.close());
+        } else {
+            svc.acp_sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id.clone(), handle);
+        }
+    }
+    Ok(ExternalImportResult {
+        session_id: id,
+        workspace: result?.target_workspace,
+        reused: false,
+    })
+}
+
+fn connect_existing_acp(
     svc: &Service,
     config: &Config,
     session_id: &str,
@@ -1773,21 +1837,6 @@ fn ensure_acp_handle(
     acp_session_id: Option<&str>,
     cancel: Option<&Cancellation>,
 ) -> Result<Arc<crate::acp_client::AcpSessionHandle>> {
-    if let Some(existing) = svc
-        .acp_sessions
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(session_id)
-        .cloned()
-    {
-        if existing.is_alive() {
-            return Ok(existing);
-        }
-        svc.acp_sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(session_id);
-    }
     let mut spec = config
         .agents
         .resolve_acp_launch(profile, workspace.to_path_buf())?;
@@ -1809,10 +1858,6 @@ fn ensure_acp_handle(
         handle.seed_cost_usd(replay_cost);
     }
     let handle = Arc::new(handle);
-    if let Err(err) = history::set_acp_session_id(&svc.state, session_id, handle.acp_session_id()) {
-        acp_runtime().block_on(handle.close());
-        return Err(err);
-    }
     let kind = crate::acp_client::AcpAgentKind::detect(handle.agent_name(), Some(profile));
     let mode = history::session_mode(&svc.state, session_id).unwrap_or(Mode::Build);
     let perms = history::session_permissions(&svc.state, session_id)
@@ -1822,12 +1867,44 @@ fn ensure_acp_handle(
     if let Err(err) =
         sync_acp_handle_permissions(svc, &handle, session_id, kind, &perms, mode, true)
     {
-        tracing::warn!(
-            profile = %profile,
-            session_id = %session_id,
-            error = %err,
-            "failed to restore permissions on reconnected ACP agent"
+        acp_runtime().block_on(handle.close());
+        return Err(
+            format!("failed to restore permissions on reconnected ACP agent: {err}").into(),
         );
+    }
+    Ok(handle)
+}
+
+fn ensure_acp_handle(
+    svc: &Service,
+    config: &Config,
+    session_id: &str,
+    workspace: &Path,
+    profile: &str,
+    acp_session_id: Option<&str>,
+    cancel: Option<&Cancellation>,
+) -> Result<Arc<crate::acp_client::AcpSessionHandle>> {
+    {
+        let mut guard = svc.acp_sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.get(session_id) {
+            if existing.is_alive() {
+                return Ok(Arc::clone(existing));
+            }
+            guard.remove(session_id);
+        }
+    }
+    let handle = connect_existing_acp(
+        svc,
+        config,
+        session_id,
+        workspace,
+        profile,
+        acp_session_id,
+        cancel,
+    )?;
+    if let Err(err) = history::set_acp_session_id(&svc.state, session_id, handle.acp_session_id()) {
+        acp_runtime().block_on(handle.close());
+        return Err(err);
     }
     {
         let mut guard = svc.acp_sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -1980,16 +2057,16 @@ fn apply_acp_config_option(
                 )
             })?;
         let perms = Permissions::parse(preset).map_err(OpError::classify)?;
-        let report = session
-            .run_control(config, perms.clone().into())
-            .map_err(OpError::classify)?;
-        effective_acp_mode_for_permissions(svc, session, &perms);
         if let Some((cfg_id, val)) = kind.map_praxis_preset(preset, &options) {
             let _ = acp_runtime()
                 .block_on(handle.set_config_option(cfg_id, val))
                 .map_err(|e| OpError::new(crate::rpc::types::RpcErrorCode::Failed, e))?;
             persist_acp_config_if_changed(&svc.state, session, "control", handle);
         }
+        let report = session
+            .run_control(config, perms.clone().into())
+            .map_err(OpError::classify)?;
+        effective_acp_mode_for_permissions(svc, session, &perms);
         let _ = session.record_event_in(
             "control",
             "session_notice",
@@ -2146,14 +2223,19 @@ fn run_acp_control(
                 gpu,
                 writable_roots,
             };
+            let mode = if perms.sandbox == SandboxMode::ReadOnly {
+                history::session_mode(&svc.state, session.id()).unwrap_or(Mode::Build)
+            } else {
+                Mode::Build
+            };
+            let applied =
+                sync_acp_handle_permissions(svc, &handle, session.id(), kind, &perms, mode, false)
+                    .map_err(|e| OpError::new(crate::rpc::types::RpcErrorCode::Failed, e))?;
             let report = session
                 .run_control(config, perms.clone().into())
                 .map_err(OpError::classify)?;
-            let mode = effective_acp_mode_for_permissions(svc, session, &perms);
-            if let Some(val) =
-                sync_acp_handle_permissions(svc, &handle, session.id(), kind, &perms, mode, false)
-                    .map_err(|e| OpError::new(crate::rpc::types::RpcErrorCode::Failed, e))?
-            {
+            effective_acp_mode_for_permissions(svc, session, &perms);
+            if let Some(val) = applied {
                 persist_acp_config_if_changed(&svc.state, session, "control", &handle);
                 return Ok(format!("{report} (ACP mode: {val})"));
             }
@@ -2581,25 +2663,22 @@ fn drive_acp_turn(
                 }
             }
             crate::acp_client::AcpEvent::Permission(perm) => {
-                let auto_approve = !crate::acp_client::is_chooser_permission_request(&perm.options)
-                    && {
-                        let kind = crate::acp_client::AcpAgentKind::detect(
-                            handle.agent_name(),
-                            Some(profile),
-                        );
-                        let is_plan =
-                            history::session_mode(&svc.state, active.id()).ok() == Some(Mode::Plan);
-                        let session_override =
-                            history::session_permissions(&svc.state, active.id())
-                                .ok()
-                                .flatten();
-                        let effective = Permissions::resolve(
-                            is_plan,
-                            session_override.as_ref(),
-                            &config.sandbox.permissions(),
-                        );
-                        kind.should_auto_approve(&handle.config_options(), &effective)
-                    };
+                let chooser = crate::acp_client::is_chooser_permission_request(&perm.options);
+                let auto_approve = !chooser && {
+                    let kind =
+                        crate::acp_client::AcpAgentKind::detect(handle.agent_name(), Some(profile));
+                    let is_plan =
+                        history::session_mode(&svc.state, active.id()).ok() == Some(Mode::Plan);
+                    let session_override = history::session_permissions(&svc.state, active.id())
+                        .ok()
+                        .flatten();
+                    let effective = Permissions::resolve(
+                        is_plan,
+                        session_override.as_ref(),
+                        &config.sandbox.permissions(),
+                    );
+                    kind.should_auto_approve(&handle.config_options(), &effective)
+                };
                 let decision = if !handle.is_alive() || turn.cancellation.is_cancelled() {
                     crate::acp_client::AcpPermissionReply::Cancelled
                 } else if auto_approve {
@@ -2625,17 +2704,48 @@ fn drive_acp_turn(
                         gone: Some(&gone),
                         rule: decider.rule,
                     };
+                    let labels = chooser.then(|| {
+                        perm.options
+                            .iter()
+                            .enumerate()
+                            .map(|(i, option)| format!("{}. {}", i + 1, option.name))
+                            .collect::<Vec<_>>()
+                    });
+                    let questions = labels.as_ref().map(|labels| {
+                        json!([{
+                            "question": perm.title,
+                            "options": labels.iter().zip(&perm.options).map(|(label, opt)| json!({
+                                "label": label, "acp_id": opt.id, "acp_kind": opt.kind,
+                            })).collect::<Vec<_>>(),
+                            "multi_select": false,
+                        }])
+                    });
                     let reply = perm_decider.ask(
-                        "acp_permission",
+                        if chooser {
+                            "question"
+                        } else {
+                            "acp_permission"
+                        },
                         perm.title,
                         perm.paths,
                         perm.diff.as_deref().unwrap_or(""),
-                        None,
+                        questions,
                     );
                     match reply {
                         Ok(_) if turn.cancellation.is_cancelled() || !handle.is_alive() => {
                             crate::acp_client::AcpPermissionReply::Cancelled
                         }
+                        Ok(ans) if chooser && ans.accepted => ans
+                            .answers
+                            .as_ref()
+                            .and_then(|a| a[0]["choices"][0].as_str())
+                            .and_then(|label| labels.as_ref()?.iter().position(|s| s == label))
+                            .map(|i| {
+                                crate::acp_client::AcpPermissionReply::Selected(
+                                    perm.options[i].id.clone(),
+                                )
+                            })
+                            .unwrap_or(crate::acp_client::AcpPermissionReply::Cancelled),
                         Ok(ans) if ans.accepted => perm
                             .options
                             .iter()
@@ -3819,20 +3929,30 @@ pub(crate) fn run_control_op(
     };
     let config = Config::load_for(options, Some(wanted)).map_err(OpError::classify)?;
     let session_slot = slot(&svc.registry, &svc.state, id).map_err(OpError::classify)?;
-    wait_for_turn_cleanup(svc, id);
-    let lifecycle = svc.lifecycle.lock().unwrap();
-    if svc.stopping.load(Ordering::Relaxed) {
-        return Err(OpError::new(
-            crate::rpc::types::RpcErrorCode::Failed,
-            "daemon is stopping",
-        ));
-    }
-    let is_acp = history::session_backend(&svc.state, id)
-        .map_err(OpError::classify)?
-        .0
-        == "acp";
-    let working_op = {
+    let working_op = loop {
+        let lifecycle = svc.lifecycle.lock().unwrap();
+        if svc.stopping.load(Ordering::Relaxed) {
+            return Err(OpError::new(
+                crate::rpc::types::RpcErrorCode::Failed,
+                "daemon is stopping",
+            ));
+        }
+        let is_acp = history::session_backend(&svc.state, id)
+            .map_err(OpError::classify)?
+            .0
+            == "acp";
+
         let mut guard = session_slot.entry.lock().unwrap();
+        if guard
+            .active
+            .as_ref()
+            .is_some_and(|t| t.stream.lock().unwrap().view.phase == "finished")
+        {
+            drop(guard);
+            drop(lifecycle);
+            wait_for_turn_cleanup(svc, id);
+            continue;
+        }
         let allowed_working = matches!(
             &op,
             ControlOp::SetTodo(_)
@@ -3851,21 +3971,50 @@ pub(crate) fn run_control_op(
                 format!("session {id} has a turn or undo in progress"),
             ));
         }
-        if guard.working {
-            true
-        } else {
+        if !guard.working {
             guard.undoing = true;
-            false
+            break false;
         }
+        if is_acp {
+            let (control, report) = match op {
+                ControlOp::SetMode(mode) => {
+                    (ControlOp::SetMode(mode), format!("mode {}", mode.as_str()))
+                }
+                ControlOp::SetPermissions {
+                    sandbox,
+                    approval,
+                    network,
+                    gpu,
+                    writable_roots,
+                } => {
+                    let mut permissions = Permissions {
+                        sandbox,
+                        approval,
+                        network,
+                        gpu,
+                        writable_roots,
+                    };
+                    permissions.normalize().map_err(OpError::classify)?;
+                    let report = permissions.report();
+                    (permissions.into(), report)
+                }
+                ControlOp::SetAcpConfig { config_id, value } => {
+                    return queue_user_acp_config(svc, &session_slot, &mut guard, config_id, value);
+                }
+                _ => break true,
+            };
+            guard.pending_acp_controls.push_back(control);
+            return Ok(format!("已排队，当前回合结束后生效（{report}）"));
+        }
+        break true;
     };
-    drop(lifecycle);
     if working_op {
         return match op {
             ControlOp::SetTodo(inputs) => {
                 queue_user_todo(svc, &session_slot, inputs).map_err(OpError::classify)
             }
             ControlOp::SetMode(mode) => {
-                queue_user_mode(svc, &session_slot, mode, is_acp).map_err(OpError::classify)
+                queue_user_mode(svc, &session_slot, mode).map_err(OpError::classify)
             }
             ControlOp::SetPermissions {
                 sandbox,
@@ -3882,11 +4031,7 @@ pub(crate) fn run_control_op(
                     writable_roots,
                 };
                 permissions.normalize().map_err(OpError::classify)?;
-                queue_user_permissions(svc, &session_slot, permissions, is_acp)
-                    .map_err(OpError::classify)
-            }
-            ControlOp::SetAcpConfig { config_id, value } => {
-                queue_user_acp_config(svc, &session_slot, config_id, value)
+                queue_user_permissions(svc, &session_slot, permissions).map_err(OpError::classify)
             }
             ControlOp::SetGoal { text, check } => {
                 set_goal_while_working(svc, &session_slot, text, check).map_err(OpError::classify)
@@ -4322,12 +4467,7 @@ fn stop_auto_while_working(svc: &Service, slot: &SessionSlot) -> Result<String> 
 
 /// Queue the user's mode switch for the active turn. The turn writes
 /// `mode_changed` before its next model request.
-fn queue_user_mode(
-    svc: &Service,
-    slot: &SessionSlot,
-    mode: crate::mode::Mode,
-    is_acp: bool,
-) -> Result<String> {
+fn queue_user_mode(svc: &Service, slot: &SessionSlot, mode: crate::mode::Mode) -> Result<String> {
     let _events = slot.event_lock.lock().unwrap();
     let mut guard = slot.entry.lock().unwrap();
     let accepting = guard
@@ -4358,11 +4498,6 @@ fn queue_user_mode(
             &json!({"mode": mode.as_str()}),
         )?;
     }
-    if is_acp {
-        guard
-            .pending_acp_controls
-            .push_back(ControlOp::SetMode(mode));
-    }
     Ok(format!("mode {}", mode.as_str()))
 }
 
@@ -4372,10 +4507,8 @@ fn queue_user_permissions(
     svc: &Service,
     slot: &SessionSlot,
     permissions: Permissions,
-    is_acp: bool,
 ) -> Result<String> {
     let report = permissions.report();
-    let acp_op = is_acp.then(|| ControlOp::from(permissions.clone()));
     let _events = slot.event_lock.lock().unwrap();
     let mut guard = slot.entry.lock().unwrap();
     let accepting = guard
@@ -4415,15 +4548,13 @@ fn queue_user_permissions(
         )?;
         send_event(&mut guard, &event);
     }
-    if let Some(op) = acp_op {
-        guard.pending_acp_controls.push_back(op);
-    }
     Ok(report)
 }
 
 fn queue_user_acp_config(
     svc: &Service,
     slot: &SessionSlot,
+    guard: &mut Entry,
     config_id: String,
     value: String,
 ) -> std::result::Result<String, OpError> {
@@ -4438,40 +4569,29 @@ fn queue_user_acp_config(
         })
         .unwrap_or_default();
     let kind = acp_agent_kind(svc, &slot.id, backend_profile.as_deref());
-    let (report, sync_perms, sync_mode) =
-        if config_id == crate::acp_client::PRAXIS_PERMISSIONS_CONFIG_ID {
-            let preset = crate::acp_client::AcpAgentKind::synthetic_value_to_praxis_preset(&value)
-                .ok_or_else(|| {
-                    OpError::new(
-                        crate::rpc::types::RpcErrorCode::Invalid,
-                        format!("unknown permission value `{value}`"),
-                    )
-                })?;
-            let perms = Permissions::parse(preset).map_err(OpError::classify)?;
-            let mode_reset = (perms.sandbox != SandboxMode::ReadOnly).then_some(Mode::Build);
-            (
-                format!("已排队，当前回合结束后生效（{}）", perms.report()),
-                Some(perms),
-                mode_reset,
-            )
-        } else if let Some(opt) = options.iter().find(|opt| opt.id == config_id) {
-            let is_mode_opt =
-                opt.category.as_deref() == Some("mode") || opt.id.eq_ignore_ascii_case("mode");
-            if kind == crate::acp_client::AcpAgentKind::Agy
-                && is_mode_opt
-                && value == crate::acp_client::AGY_FULL_ACCESS_MODE_VALUE
-            {
-                let perms = Permissions::parse("full-access").map_err(OpError::classify)?;
-                (
-                    format!(
-                        "已排队，当前回合结束后生效（{} -> skip-permissions）",
-                        opt.id
-                    ),
-                    Some(perms),
-                    Some(Mode::Build),
+    let report = if config_id == crate::acp_client::PRAXIS_PERMISSIONS_CONFIG_ID {
+        let preset = crate::acp_client::AcpAgentKind::synthetic_value_to_praxis_preset(&value)
+            .ok_or_else(|| {
+                OpError::new(
+                    crate::rpc::types::RpcErrorCode::Invalid,
+                    format!("unknown permission value `{value}`"),
                 )
-            } else {
-                let resolved = if opt.options.is_empty() {
+            })?;
+        let perms = Permissions::parse(preset).map_err(OpError::classify)?;
+        format!("已排队，当前回合结束后生效（{}）", perms.report())
+    } else if let Some(opt) = options.iter().find(|opt| opt.id == config_id) {
+        let is_mode_opt =
+            opt.category.as_deref() == Some("mode") || opt.id.eq_ignore_ascii_case("mode");
+        if kind == crate::acp_client::AcpAgentKind::Agy
+            && is_mode_opt
+            && value == crate::acp_client::AGY_FULL_ACCESS_MODE_VALUE
+        {
+            format!(
+                "已排队，当前回合结束后生效（{} -> skip-permissions）",
+                opt.id
+            )
+        } else {
+            let resolved = if opt.options.is_empty() {
                 Some(value.clone())
             } else {
                 opt.options
@@ -4489,64 +4609,16 @@ fn queue_user_acp_config(
                     ),
                 )
             })?;
-                let sync_perms = kind
-                    .sync_praxis_preset_from_option(&opt.id, opt.category.as_deref(), &resolved)
-                    .and_then(|preset| Permissions::parse(preset).ok());
-                let sync_mode = sync_perms.as_ref().and_then(|perms| {
-                    if perms.sandbox != SandboxMode::ReadOnly {
-                        Some(Mode::Build)
-                    } else if is_mode_opt {
-                        Some(Mode::Plan)
-                    } else {
-                        None
-                    }
-                });
-                (
-                    format!("已排队，当前回合结束后生效（{} -> {resolved}）", opt.id),
-                    sync_perms,
-                    sync_mode,
-                )
-            }
-        } else if !options.is_empty() {
-            return Err(OpError::new(
-                crate::rpc::types::RpcErrorCode::Invalid,
-                format!("ACP profile `{profile}` does not advertise config option `{config_id}`"),
-            ));
-        } else {
-            (
-                format!("已排队，当前回合结束后生效（{config_id} -> {value}）"),
-                None,
-                None,
-            )
-        };
-    let current_mode = history::session_mode(&svc.state, &slot.id).unwrap_or(Mode::Build);
-    let _events = slot.event_lock.lock().unwrap();
-    let mut guard = slot.entry.lock().unwrap();
-    if let Some(perms) = sync_perms {
-        publish_session_event(
-            svc,
-            slot,
-            &mut guard,
-            "sandbox",
-            "sandbox_changed",
-            &json!(&perms),
-        )
-        .map_err(OpError::classify)?;
-    }
-    if let Some(target_mode) = sync_mode
-        && ((target_mode == Mode::Build && current_mode == Mode::Plan)
-            || (target_mode == Mode::Plan && current_mode != Mode::Plan))
-    {
-        publish_session_event(
-            svc,
-            slot,
-            &mut guard,
-            "mode",
-            "mode_changed",
-            &json!({"mode": target_mode.as_str()}),
-        )
-        .map_err(OpError::classify)?;
-    }
+            format!("已排队，当前回合结束后生效（{} -> {resolved}）", opt.id)
+        }
+    } else if !options.is_empty() {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Invalid,
+            format!("ACP profile `{profile}` does not advertise config option `{config_id}`"),
+        ));
+    } else {
+        format!("已排队，当前回合结束后生效（{config_id} -> {value}）")
+    };
     guard
         .pending_acp_controls
         .push_back(ControlOp::SetAcpConfig { config_id, value });
@@ -5603,23 +5675,6 @@ fn flush_pending_session_reload(
     }
 }
 
-fn report_queued_acp_failure(
-    session: &mut Session,
-    handle: &crate::acp_client::AcpSessionHandle,
-    detail: &str,
-) {
-    let _ = session.record_event_in(
-        "control",
-        "session_notice",
-        &json!({ "text": detail, "level": "error" }),
-    );
-    let _ = session.record_event_in(
-        "control",
-        "acp_config_updated",
-        &json!({ "options": handle.config_options() }),
-    );
-}
-
 fn flush_pending_acp_controls(
     svc: &Service,
     slot: &SessionSlot,
@@ -5641,120 +5696,27 @@ fn flush_pending_acp_controls(
     if backend != "acp" {
         return;
     }
-    let handle = match ensure_acp_handle(
-        svc,
-        config,
-        &slot.id,
-        session.workspace(),
-        &profile,
-        acp_session_id.as_deref(),
-        None,
-    ) {
-        Ok(handle) => handle,
-        Err(error) => {
-            tracing::warn!(
-                session_id = %slot.id,
-                error = %error,
-                "failed to acquire ACP handle for queued control"
-            );
+    for op in queued {
+        if let Err(err) = run_acp_control(
+            svc,
+            config,
+            session,
+            &profile,
+            acp_session_id.as_deref(),
+            op,
+        ) {
             let _ = session.record_event_in(
                 "control",
                 "session_notice",
-                &json!({
-                    "text": format!("回合结束后应用已排队 ACP 配置失败：{error}"),
-                    "level": "error",
-                }),
+                &json!({"text": format!("回合结束后应用已排队 ACP 配置失败：{}", err.message), "level": "error"}),
             );
-            return;
-        }
-    };
-    let kind = crate::acp_client::AcpAgentKind::detect(handle.agent_name(), Some(&profile));
-    for op in queued {
-        match op {
-            ControlOp::SetMode(mode) => {
-                match apply_acp_handle_mode(svc, config, &handle, &profile, &slot.id, kind, mode) {
-                    Err(err) => {
-                        tracing::warn!(
-                            session_id = %slot.id,
-                            profile = %profile,
-                            error = %err.message,
-                            "failed to apply queued ACP mode"
-                        );
-                        report_queued_acp_failure(
-                            session,
-                            &handle,
-                            &format!(
-                                "排队切换 ACP 模式 `{}` 失败：{}",
-                                mode.as_str(),
-                                err.message
-                            ),
-                        );
-                    }
-                    Ok((_, synced)) => {
-                        persist_acp_config_if_changed(&svc.state, session, "control", &handle);
-                        if let Some(preset) = synced
-                            && let Ok(perms) = Permissions::parse(&preset)
-                        {
-                            let _ = session.run_control(config, perms.into());
-                        }
-                    }
-                }
+            if let Some(options) = acp_config_options(svc, &slot.id) {
+                let _ = session.record_event_in(
+                    "control",
+                    "acp_config_updated",
+                    &json!({"options":options}),
+                );
             }
-            ControlOp::SetPermissions {
-                sandbox,
-                approval,
-                network,
-                gpu,
-                writable_roots,
-            } => {
-                let perms = Permissions {
-                    sandbox,
-                    approval,
-                    network,
-                    gpu,
-                    writable_roots,
-                };
-                let mode = effective_acp_mode_for_permissions(svc, session, &perms);
-                if let Err(err) =
-                    sync_acp_handle_permissions(svc, &handle, &slot.id, kind, &perms, mode, false)
-                {
-                    tracing::warn!(
-                        session_id = %slot.id,
-                        profile = %profile,
-                        error = %err,
-                        "failed to apply queued ACP permissions"
-                    );
-                    report_queued_acp_failure(
-                        session,
-                        &handle,
-                        &format!("排队同步 ACP 权限失败：{err}"),
-                    );
-                } else {
-                    persist_acp_config_if_changed(&svc.state, session, "control", &handle);
-                }
-            }
-            ControlOp::SetAcpConfig { config_id, value } => {
-                if let Err(err) = apply_acp_config_option(
-                    svc, config, session, &handle, &profile, kind, &config_id, &value,
-                ) {
-                    tracing::warn!(
-                        session_id = %slot.id,
-                        profile = %profile,
-                        config_id = %config_id,
-                        error = %err.message,
-                        "failed to apply queued ACP config"
-                    );
-                    report_queued_acp_failure(
-                        session,
-                        &handle,
-                        &format!(
-                            "排队切换 ACP 配置 `{config_id}` -> `{value}` 失败：{}",
-                            err.message
-                        ),
-                    );
-                }
-            }
-            _ => {}
         }
     }
 }
@@ -11480,6 +11442,83 @@ pub(crate) fn test_service(state: &Path, config: Option<PathBuf>) -> Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acp_config_waits_for_the_turn_and_upstream_before_changing_permissions() {
+        use crate::acp_client::{
+            AcpAgentKind, AcpLaunchSpec, AcpSessionHandle, PRAXIS_PERMISSIONS_CONFIG_ID,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let ws = root.path().join("ws");
+        let cfg_path = root.path().join("config.toml");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(&cfg_path, "").unwrap();
+        let config = Config::load(Options {
+            workspace: Some(ws.clone()),
+            state_dir: Some(state.clone()),
+            config: Some(cfg_path),
+            ..Default::default()
+        })
+        .unwrap();
+        let svc = test_service(&state, None);
+        let mut session = Session::create(&config).unwrap();
+        let id = session.id().to_owned();
+        history::set_session_backend(&state, &id, "acp", Some("fixture")).unwrap();
+        session
+            .record_event_in("control", "mode_changed", &json!({"mode": "plan"}))
+            .unwrap();
+        let slot = slot(&svc.registry, &state, &id).unwrap();
+        slot.entry.lock().unwrap().working = true;
+        queue_user_acp_config(
+            &svc,
+            &slot,
+            &mut slot.entry.lock().unwrap(),
+            PRAXIS_PERMISSIONS_CONFIG_ID.into(),
+            "full-access".into(),
+        )
+        .unwrap();
+        assert_eq!(slot.entry.lock().unwrap().pending_acp_controls.len(), 1);
+        assert_eq!(history::session_mode(&state, &id).unwrap(), Mode::Plan);
+        assert!(history::session_permissions(&state, &id).unwrap().is_none());
+
+        let handle = Arc::new(
+            acp_runtime()
+                .block_on(AcpSessionHandle::connect(
+                    AcpLaunchSpec {
+                        profile: "fixture".into(),
+                        command: "python3".into(),
+                        args: vec![format!(
+                            "{}/tests/fixtures/acp_echo.py",
+                            env!("CARGO_MANIFEST_DIR")
+                        )],
+                        env: Default::default(),
+                        workspace: ws,
+                        mcp_servers: Vec::new(),
+                        inject_mcp: false,
+                    },
+                    None,
+                ))
+                .unwrap(),
+        );
+        acp_runtime().block_on(handle.close());
+        let err = apply_acp_config_option(
+            &svc,
+            &config,
+            &mut session,
+            &handle,
+            "fixture",
+            AcpAgentKind::Generic,
+            PRAXIS_PERMISSIONS_CONFIG_ID,
+            "default",
+        )
+        .unwrap_err();
+        assert!(err.message.contains("process is not running"));
+        assert_eq!(history::session_mode(&state, &id).unwrap(), Mode::Plan);
+        assert!(history::session_permissions(&state, &id).unwrap().is_none());
+    }
 
     #[test]
     fn turn_progress_rolls_back_only_the_uncommitted_suffix() {

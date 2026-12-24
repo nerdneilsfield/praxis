@@ -472,6 +472,14 @@ fn session_outlives_the_editor_and_can_be_loaded() -> Result<()> {
                         cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
                             .block_task()
                             .await?;
+                        let page = cx
+                            .send_request(
+                                agent_client_protocol::v1::schema::ListSessionsRequest::new()
+                                    .cwd(workspace.clone()),
+                            )
+                            .block_task()
+                            .await?;
+                        assert!(page.sessions.iter().any(|s| *s.session_id.0 == id));
                         cx.send_request(
                             agent_client_protocol::v1::schema::LoadSessionRequest::new(
                                 SessionId::new(id),

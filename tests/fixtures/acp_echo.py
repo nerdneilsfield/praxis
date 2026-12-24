@@ -49,7 +49,7 @@ def prompt_text(params):
     return "\n".join(parts)
 
 
-def request_permission(session_id, tool_call_id, title):
+def request_permission(session_id, tool_call_id, title, chooser=False):
     global req_seq
     req_seq += 1
     rid = f"perm-{req_seq}"
@@ -68,6 +68,7 @@ def request_permission(session_id, tool_call_id, title):
             },
             "options": [
                 {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+                *([{"optionId": "second", "name": "Other plan", "kind": "allow_once"}] if chooser else []),
                 {"optionId": "reject_once", "name": "Reject once", "kind": "reject_once"},
             ],
         },
@@ -193,7 +194,7 @@ for raw in sys.stdin:
                 "kind": "edit",
                 "status": "pending",
             })
-            outcome = request_permission(sid, call_id, "Write demo.txt")
+            outcome = request_permission(sid, call_id, "Write demo.txt", "CHOOSER" in text)
             chosen = outcome.get("optionId") if outcome.get("outcome") == "selected" else "cancelled"
             status = "completed" if chosen == "allow_once" else "failed"
             notify(sid, {

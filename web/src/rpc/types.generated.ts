@@ -251,6 +251,13 @@ export type WorkspaceGitActionParams1 =
       message?: string | null;
     };
 /**
+ * Action kind requested through `workspace/prAction`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "WorkspacePrActionKind".
+ */
+export type WorkspacePrActionKind = "create" | "failed_logs" | "merge";
+/**
  * How a scheduled prompt repeats.
  *
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -510,47 +517,6 @@ export interface DaemonStatusResult {
   runtime?: DaemonRuntimeStats;
 }
 /**
- * Host system telemetry reported by `daemon/status`.
- */
-export interface DaemonSystemStats {
-  hostname?: string | null;
-  os_name?: string | null;
-  os_version?: string | null;
-  kernel_version?: string | null;
-  arch: string;
-  cpu_brand?: string | null;
-  physical_cores?: number | null;
-  logical_cores: number;
-  load_avg_1m: number;
-  load_avg_5m: number;
-  load_avg_15m: number;
-  memory_total_bytes: number;
-  memory_used_bytes: number;
-  memory_available_bytes: number;
-  swap_total_bytes: number;
-  swap_used_bytes: number;
-  host_uptime_secs: number;
-  disk_state_total_bytes?: number | null;
-  disk_state_available_bytes?: number | null;
-}
-/**
- * Daemon runtime resource & limit counters reported by `daemon/status`.
- */
-export interface DaemonRuntimeStats {
-  state_dir: string;
-  db_bytes: number;
-  open_fds?: number | null;
-  terminals_active: number;
-  terminals_total: number;
-  ports_active: number;
-  acp_sessions_active: number;
-  watchers_active: number;
-  worktrees_count: number;
-  max_running_agents: number;
-  max_wake_depth: number;
-  max_unattended_wakes: number;
-}
-/**
  * The daemon process, and the descendants it owns: interpreters, background
  * processes, bridges and MCP servers.
  *
@@ -684,6 +650,47 @@ export interface LogLevelCounts {
   trace: number;
 }
 /**
+ * Host system statistics reported by `daemon/status`.
+ */
+export interface DaemonSystemStats {
+  hostname?: string | null;
+  os_name?: string | null;
+  os_version?: string | null;
+  kernel_version?: string | null;
+  arch: string;
+  cpu_brand?: string | null;
+  physical_cores?: number | null;
+  logical_cores: number;
+  load_avg_1m: number;
+  load_avg_5m: number;
+  load_avg_15m: number;
+  memory_total_bytes: number;
+  memory_used_bytes: number;
+  memory_available_bytes: number;
+  swap_total_bytes: number;
+  swap_used_bytes: number;
+  host_uptime_secs: number;
+  disk_state_total_bytes?: number | null;
+  disk_state_available_bytes?: number | null;
+}
+/**
+ * Daemon runtime resource statistics reported by `daemon/status`.
+ */
+export interface DaemonRuntimeStats {
+  state_dir: string;
+  db_bytes: number;
+  open_fds?: number | null;
+  terminals_active: number;
+  terminals_total: number;
+  ports_active: number;
+  acp_sessions_active: number;
+  watchers_active: number;
+  worktrees_count: number;
+  max_running_agents: number;
+  max_wake_depth: number;
+  max_unattended_wakes: number;
+}
+/**
  * Log configuration, disk footprint, and event counts reported by `daemon/status`.
  *
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -702,6 +709,53 @@ export interface DaemonLogStats1 {
   latest_bytes: number;
   daemon_stderr_bytes: number;
   counts: LogLevelCounts;
+}
+/**
+ * Host system statistics reported by `daemon/status`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "DaemonSystemStats".
+ */
+export interface DaemonSystemStats1 {
+  hostname?: string | null;
+  os_name?: string | null;
+  os_version?: string | null;
+  kernel_version?: string | null;
+  arch: string;
+  cpu_brand?: string | null;
+  physical_cores?: number | null;
+  logical_cores: number;
+  load_avg_1m: number;
+  load_avg_5m: number;
+  load_avg_15m: number;
+  memory_total_bytes: number;
+  memory_used_bytes: number;
+  memory_available_bytes: number;
+  swap_total_bytes: number;
+  swap_used_bytes: number;
+  host_uptime_secs: number;
+  disk_state_total_bytes?: number | null;
+  disk_state_available_bytes?: number | null;
+}
+/**
+ * Daemon runtime resource statistics reported by `daemon/status`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "DaemonRuntimeStats".
+ */
+export interface DaemonRuntimeStats1 {
+  state_dir: string;
+  db_bytes: number;
+  open_fds?: number | null;
+  terminals_active: number;
+  terminals_total: number;
+  ports_active: number;
+  acp_sessions_active: number;
+  watchers_active: number;
+  worktrees_count: number;
+  max_running_agents: number;
+  max_wake_depth: number;
+  max_unattended_wakes: number;
 }
 /**
  * Empty result object for `daemon/stop`.
@@ -1802,6 +1856,85 @@ export interface SessionImportResult {
   unknown_fields_ignored?: string[];
 }
 /**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "ExternalImportParams".
+ */
+export interface ExternalImportParams {
+  config?: string | null;
+  source: string;
+  id: string;
+  workspace?: string | null;
+  resume: boolean;
+  origin?: Origin | null;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "ExternalImportResult".
+ */
+export interface ExternalImportResult {
+  session_id: string;
+  workspace: string;
+  reused: boolean;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "ExternalReadParams".
+ */
+export interface ExternalReadParams {
+  source: string;
+  id: string;
+  before?: number | null;
+  limit?: number | null;
+  origin?: Origin | null;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "ExternalReadResult".
+ */
+export interface ExternalReadResult {
+  session: ExternalSession;
+  messages: ExternalMessage[];
+  before: number;
+  total: number;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "ExternalSession".
+ */
+export interface ExternalSession {
+  source: string;
+  id: string;
+  title: string;
+  workspace: string;
+  updated_at: number;
+  child: boolean;
+  available: boolean;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "ExternalMessage".
+ */
+export interface ExternalMessage {
+  role: string;
+  text: string;
+  at: string;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "ExternalListParams".
+ */
+export interface ExternalListParams {
+  source: string;
+  origin?: Origin | null;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "ExternalListResult".
+ */
+export interface ExternalListResult {
+  sessions: ExternalSession[];
+}
+/**
  * Parameters for `models/list`.
  *
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -1832,29 +1965,6 @@ export interface WorkspaceListResult {
   workspaces: string[];
 }
 /**
- * Parameters for `workspace/create`.
- *
- * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
- * via the `definition` "WorkspaceCreateParams".
- */
-export interface WorkspaceCreateParams {
-  path: string;
-  git_init?: boolean | null;
-  trust?: boolean | null;
-}
-/**
- * Result for `workspace/create`.
- *
- * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
- * via the `definition` "WorkspaceCreateResult".
- */
-export interface WorkspaceCreateResult {
-  workspace: string;
-  created: boolean;
-  git_initialized: boolean;
-  trusted: boolean;
-}
-/**
  * Parameters for `workspace/trust`.
  *
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -1877,6 +1987,30 @@ export interface WorkspaceTrustResult {
    * The project root the decision is recorded for.
    */
   root: string;
+}
+/**
+ * Parameters for `workspace/create`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "WorkspaceCreateParams".
+ */
+export interface WorkspaceCreateParams {
+  path: string;
+  git_init?: boolean | null;
+  trust?: boolean | null;
+  origin?: Origin | null;
+}
+/**
+ * Result for `workspace/create`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "WorkspaceCreateResult".
+ */
+export interface WorkspaceCreateResult {
+  workspace: string;
+  created: boolean;
+  git_initialized: boolean;
+  trusted: boolean;
 }
 /**
  * Parameters for `workspace/diff`.
@@ -1995,6 +2129,104 @@ export interface WorkspaceGitActionResult {
   stdout: string;
   stderr: string;
   summary: string;
+}
+/**
+ * Parameters for `workspace/prStatus`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "WorkspacePrStatusParams".
+ */
+export interface WorkspacePrStatusParams {
+  workspace: string;
+  branch?: string | null;
+  origin?: Origin | null;
+}
+/**
+ * Result for `workspace/prStatus`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "WorkspacePrStatusResult".
+ */
+export interface WorkspacePrStatusResult {
+  gh_available: boolean;
+  pr?: PrDetails | null;
+  error?: string | null;
+}
+/**
+ * Pull request status and CI details returned by `workspace/prStatus`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "PrDetails".
+ */
+export interface PrDetails {
+  number: number;
+  title: string;
+  url: string;
+  state: string;
+  is_draft: boolean;
+  mergeable?: string | null;
+  review_decision?: string | null;
+  head_branch: string;
+  base_branch: string;
+  checks: PrCheckInfo[];
+  review_comments: PrReviewComment[];
+}
+/**
+ * One CI check item returned inside `PrDetails`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "PrCheckInfo".
+ */
+export interface PrCheckInfo {
+  name: string;
+  state: string;
+  conclusion?: string | null;
+  url?: string | null;
+  workflow?: string | null;
+}
+/**
+ * One PR review or issue comment returned inside `PrDetails`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "PrReviewComment".
+ */
+export interface PrReviewComment {
+  author: string;
+  body: string;
+  state?: string | null;
+  created_at?: string | null;
+}
+/**
+ * Parameters for `workspace/prAction`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "WorkspacePrActionParams".
+ */
+export interface WorkspacePrActionParams {
+  workspace: string;
+  session_id?: string | null;
+  action: WorkspacePrActionKind;
+  title?: string | null;
+  body?: string | null;
+  base?: string | null;
+  draft?: boolean | null;
+  merge_method?: string | null;
+  delete_branch?: boolean | null;
+  remove_worktree?: boolean | null;
+  origin?: Origin | null;
+}
+/**
+ * Result for `workspace/prAction`.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "WorkspacePrActionResult".
+ */
+export interface WorkspacePrActionResult {
+  ok: boolean;
+  message: string;
+  url?: string | null;
+  logs?: string | null;
+  worktree_removed: boolean;
 }
 /**
  * Parameters for `workspace/complete`.
@@ -2431,6 +2663,10 @@ export interface AgentSpawnParams {
    * Optional named ACP agent profile from user configuration (`[agents.profiles.<name>]`).
    */
   profile?: string | null;
+  /**
+   * Optional initial operating mode (`"build"` or `"plan"`).
+   */
+  mode?: string | null;
 }
 /**
  * Result for `agent/spawn`.
@@ -3801,6 +4037,7 @@ export interface ForumFavoriteParams {
   answer: string;
   title?: string | null;
   tags?: string[] | null;
+  origin?: Origin | null;
 }
 /**
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -4295,88 +4532,6 @@ export interface RpcErrorData {
   code: RpcErrorCode;
 }
 
-/**
- * Parameters for `workspace/prStatus`.
- */
-export interface WorkspacePrStatusParams {
-  workspace: string;
-  branch?: string | null;
-  origin?: Origin | null;
-}
-/**
- * One CI check status entry returned by `workspace/prStatus`.
- */
-export interface PrCheckInfo {
-  name: string;
-  state: string;
-  conclusion?: string | null;
-  url?: string | null;
-  workflow?: string | null;
-}
-/**
- * One PR review comment returned by `workspace/prStatus`.
- */
-export interface PrReviewComment {
-  author: string;
-  body: string;
-  state?: string | null;
-  created_at?: string | null;
-}
-/**
- * Pull Request details returned by `workspace/prStatus` and `workspace/prAction`.
- */
-export interface PrDetails {
-  number: number;
-  title: string;
-  url: string;
-  state: string;
-  is_draft: boolean;
-  mergeable?: string | null;
-  review_decision?: string | null;
-  head_branch: string;
-  base_branch: string;
-  checks: PrCheckInfo[];
-  review_comments: PrReviewComment[];
-}
-/**
- * Result for `workspace/prStatus`.
- */
-export interface WorkspacePrStatusResult {
-  gh_available: boolean;
-  pr?: PrDetails | null;
-  error?: string | null;
-}
-/**
- * Action kind for `workspace/prAction`.
- */
-export type WorkspacePrActionKind = "create" | "failed_logs" | "merge";
-/**
- * Parameters for `workspace/prAction`.
- */
-export interface WorkspacePrActionParams {
-  workspace: string;
-  session_id?: string | null;
-  action: WorkspacePrActionKind;
-  title?: string | null;
-  body?: string | null;
-  base?: string | null;
-  draft?: boolean | null;
-  merge_method?: string | null;
-  delete_branch?: boolean | null;
-  remove_worktree?: boolean | null;
-  origin?: Origin | null;
-}
-/**
- * Result for `workspace/prAction`.
- */
-export interface WorkspacePrActionResult {
-  ok: boolean;
-  message: string;
-  url?: string | null;
-  logs?: string | null;
-  worktree_removed: boolean;
-}
-
 export const PRAXIS_PROTOCOL_VERSION = 1 as const;
 
 export interface RpcMethodMap {
@@ -4427,10 +4582,13 @@ export interface RpcMethodMap {
   "session/export": { params: SessionExportParams; result: SessionExportResult };
   "session/importPreview": { params: SessionImportPreviewParams; result: SessionImportPreviewResult };
   "session/import": { params: SessionImportParams; result: SessionImportResult };
+  "external/import": { params: ExternalImportParams; result: ExternalImportResult };
+  "external/read": { params: ExternalReadParams; result: ExternalReadResult };
+  "external/list": { params: ExternalListParams; result: ExternalListResult };
   "models/list": { params: ModelsListParams; result: unknown };
   "workspace/list": { params: WorkspaceListParams; result: WorkspaceListResult };
-  "workspace/create": { params: WorkspaceCreateParams; result: WorkspaceCreateResult };
   "workspace/trust": { params: WorkspaceTrustParams; result: WorkspaceTrustResult };
+  "workspace/create": { params: WorkspaceCreateParams; result: WorkspaceCreateResult };
   "workspace/git": { params: WorkspaceDiffParams; result: WorkspaceGitResult };
   "workspace/diff": { params: WorkspaceDiffParams; result: WorkspaceDiffResult };
   "workspace/gitStatus": { params: WorkspaceGitStatusParams; result: WorkspaceGitStatusResult };

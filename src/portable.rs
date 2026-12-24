@@ -6,7 +6,7 @@
 
 use crate::{
     Result,
-    config::{SessionConfig, project_root},
+    config::{Config, project_root},
     history,
     images::ImageRef,
     rpc::types::{
@@ -915,11 +915,74 @@ struct ArtifactMeta {
 /// Import a portable bundle into `target_workspace` as a brand-new, inactive session.
 /// Never starts turns, restarts jobs, answers questions, restores permissions, or modifies
 /// any file inside `target_workspace`.
-pub(crate) fn import_session(
-    state: &Path,
-    source: &Path,
-    target_workspace: &Path,
+pub(crate) fn import_session(config: &Config, source: &Path) -> Result<SessionImportResult> {
+    import_doc(config, read_bundle_doc(source)?, history::new_id(), None)
+}
+
+pub(crate) fn import_transcript(
+    config: &Config,
+    session_id: String,
+    source: &crate::rpc::types::ExternalSession,
+    messages: Vec<crate::rpc::types::ExternalMessage>,
+    resume: bool,
 ) -> Result<SessionImportResult> {
+    let mut events = Vec::new();
+    let mut turn = 0;
+    let mut messages = messages.into_iter().peekable();
+    while let Some(m) = messages.next() {
+        let user = m.role == "user";
+        if user || turn == 0 {
+            turn += 1;
+        }
+        let mut push = |kind: &str, payload: Value| {
+            events.push(PortableEvent {
+                seq: events.len() as i64 + 1,
+                turn_id: format!("external-{turn}"),
+                kind: kind.into(),
+                payload,
+                at: m.at.clone(),
+            })
+        };
+        if user {
+            push("user_message", json!({"role":"user","content":m.text}));
+        } else {
+            push(
+                "model_output",
+                json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":m.text}]}]),
+            );
+        }
+        if messages.peek().is_none_or(|next| next.role == "user") {
+            push("turn_finished", json!({"text":if user{""}else{&m.text}}));
+        }
+    }
+    let doc = PortableBundleDoc {
+        format: BUNDLE_FORMAT.into(),
+        version: BUNDLE_VERSION,
+        source_session_id: source.id.clone(),
+        source_workspace: source.workspace.clone(),
+        events,
+        images: vec![],
+        artifacts: vec![],
+        excluded: Default::default(),
+        sensitive_content_warning: String::new(),
+        unknown_fields_ignored: vec![],
+    };
+    import_doc(
+        config,
+        doc,
+        session_id,
+        resume.then_some(source.source.as_str()),
+    )
+}
+
+fn import_doc(
+    config: &Config,
+    doc: PortableBundleDoc<PortableImage, PortableArtifact>,
+    session_id: String,
+    profile: Option<&str>,
+) -> Result<SessionImportResult> {
+    let state = &config.state_dir;
+    let target_workspace = &config.workspace;
     let canonical_ws = target_workspace
         .canonicalize()
         .map_err(|e| format!("target workspace {}: {e}", target_workspace.display()))?;
@@ -943,7 +1006,7 @@ pub(crate) fn import_session(
         excluded,
         unknown_fields_ignored,
         ..
-    } = read_bundle_doc::<PortableImage, PortableArtifact>(source)?;
+    } = doc;
 
     fs::create_dir_all(state)?;
     let mut cleanup = FileCleanup(Vec::new());
@@ -1035,14 +1098,14 @@ pub(crate) fn import_session(
     }
 
     let mut db = history::connect(&state.canonicalize()?)?;
-    let session_id = history::new_id();
     let snapshot_id = history::new_id();
-    let config_json = serde_json::to_string(&SessionConfig::default())?;
+    let config_json = serde_json::to_string(&config.session())?;
+    let snapshot = crate::context::assemble(config)?.to_value().to_string();
 
     let tx = db.transaction()?;
     tx.execute(
-        "INSERT INTO snapshots(id, session_id, body) VALUES (?1, ?2, '{}')",
-        params![snapshot_id, session_id],
+        "INSERT INTO snapshots(id, session_id, body) VALUES (?1, ?2, ?3)",
+        params![snapshot_id, session_id, snapshot],
     )?;
     tx.execute(
         "INSERT INTO sessions(id, workspace, project, config, snapshot_id, parent_session)
@@ -1050,6 +1113,12 @@ pub(crate) fn import_session(
         params![session_id, ws_str, project_str, config_json, snapshot_id],
     )?;
 
+    if let Some(profile) = profile {
+        tx.execute(
+            "UPDATE sessions SET backend='acp',backend_profile=?2,acp_session_id=?3 WHERE id=?1",
+            params![session_id, profile, source_session_id],
+        )?;
+    }
     // As in historical forks, keep gaps so folds and compaction still point at the same history.
     let mut kept = HashSet::new();
     let mut last_seq = 0;
@@ -1145,6 +1214,18 @@ pub(crate) fn import_session(
 }
 
 #[cfg(test)]
+pub(crate) fn test_import_config(state: &Path, ws: &Path) -> Result<Config> {
+    let config = ws.join("config.toml");
+    fs::write(&config, "")?;
+    Config::load(crate::config::Options {
+        state_dir: Some(state.to_owned()),
+        workspace: Some(ws.to_owned()),
+        config: Some(config),
+        ..Default::default()
+    })
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1166,7 +1247,9 @@ mod tests {
             ]
         });
         fs::write(&source, serde_json::to_vec(&bundle)?)?;
-        let imported = import_session(&state, &source, &ws)?;
+        let cfg = test_import_config(&state, &ws)?;
+        let imported = import_session(&cfg, &source)?;
+        crate::agent::Session::resume(&cfg, &imported.session_id)?;
         let db = history::open_state(&state)?;
         db.execute("INSERT INTO events(session_id,seq,turn_id,kind,payload) VALUES (?1,8,'a','job_exited','{}')", [&imported.session_id])?;
         assert_eq!(
@@ -1178,7 +1261,7 @@ mod tests {
             "sha256":"../other","mime":"image/png","width":1,"height":1
         }]);
         fs::write(&source, serde_json::to_vec(&bundle)?)?;
-        assert!(import_session(&state, &source, &ws).is_err());
+        assert!(import_session(&cfg, &source).is_err());
         Ok(())
     }
 
@@ -1238,7 +1321,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            import_session(&state, &bad_sha, &ws)
+            import_session(&test_import_config(&state, &ws).unwrap(), &bad_sha)
                 .unwrap_err()
                 .to_string()
                 .contains("sha256 mismatch")

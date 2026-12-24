@@ -736,7 +736,8 @@ mod tests {
         )?;
         let state2 = root.path().join("state2");
         std::fs::create_dir_all(&state2)?;
-        let imported = crate::portable::import_session(&state2, &bundle, &ws)?;
+        let cfg = crate::portable::test_import_config(&state2, &ws)?;
+        let imported = crate::portable::import_session(&cfg, &bundle)?;
         let imported_hits = run_search(
             &state2,
             SessionSearchParams {

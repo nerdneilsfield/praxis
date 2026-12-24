@@ -27,6 +27,8 @@ mod history_types;
 #[cfg(not(feature = "local"))]
 pub(crate) use history_types as history;
 #[cfg(feature = "local")]
+mod external;
+#[cfg(feature = "local")]
 mod hooks;
 #[cfg(feature = "local")]
 pub mod host;

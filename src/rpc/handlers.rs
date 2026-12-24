@@ -5978,7 +5978,86 @@ pub(super) fn session_import(
     let ws = expand_path(&params.workspace);
     check_origin(svc, params.origin.as_ref(), Permission::Message, Some(&ws))?;
     let source = expand_path(&params.source);
-    crate::portable::import_session(&svc.state, &source, &ws)
+    let options = build_options(
+        svc,
+        params.origin.as_ref(),
+        Some(ws),
+        None,
+        None,
+        None,
+        None,
+    )?;
+    let config = Config::load_for(options, Some(CatalogUse::Turn))
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    crate::portable::import_session(&config, &source).map_err(|e| map_op_err(OpError::classify(e)))
+}
+
+use super::types::{
+    ExternalImportParams, ExternalImportResult, ExternalListParams, ExternalListResult,
+    ExternalReadParams, ExternalReadResult,
+};
+
+pub(super) fn external_list(
+    _svc: &Service,
+    p: ExternalListParams,
+) -> std::result::Result<ExternalListResult, ErrorObjectOwned> {
+    reject_remote(p.origin.as_ref(), "external/list")?;
+    let sessions =
+        crate::external::list(&p.source).map_err(|e| map_op_err(OpError::classify(e)))?;
+    Ok(ExternalListResult { sessions })
+}
+pub(super) fn external_read(
+    _svc: &Service,
+    p: ExternalReadParams,
+) -> std::result::Result<ExternalReadResult, ErrorObjectOwned> {
+    reject_remote(p.origin.as_ref(), "external/read")?;
+    let (session, mut messages) =
+        crate::external::read(&p.source, &p.id).map_err(|e| map_op_err(OpError::classify(e)))?;
+    let total = messages.len();
+    let end = p.before.unwrap_or(total).min(total);
+    let before = end.saturating_sub(p.limit.unwrap_or(80).max(1));
+    messages.truncate(end);
+    Ok(ExternalReadResult {
+        session,
+        messages: messages.split_off(before),
+        before,
+        total,
+    })
+}
+pub(super) fn external_import(
+    svc: &Service,
+    p: ExternalImportParams,
+) -> std::result::Result<ExternalImportResult, ErrorObjectOwned> {
+    reject_remote(p.origin.as_ref(), "external/import")?;
+    let (session, messages) =
+        crate::external::read(&p.source, &p.id).map_err(|e| map_op_err(OpError::classify(e)))?;
+    let target = p.workspace.as_deref().unwrap_or(&session.workspace);
+    if target.trim().is_empty() {
+        return Err(rpc_error(RpcErrorCode::Failed, "请选择目标工作区"));
+    }
+    let ws = expand_path(target);
+    if p.resume && ws != expand_path(&session.workspace) {
+        return Err(rpc_error(
+            RpcErrorCode::Failed,
+            "继续原会话需要使用原工作区",
+        ));
+    }
+    check_origin(svc, p.origin.as_ref(), Permission::Message, Some(&ws))?;
+    let mut options = build_options(
+        svc,
+        p.origin.as_ref(),
+        Some(ws),
+        p.config.as_deref(),
+        None,
+        None,
+        None,
+    )?;
+    if options.config.is_none() {
+        options.config = svc.settings.config.clone();
+    }
+    let config = Config::load_for(options, Some(CatalogUse::Turn))
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    crate::daemon::import_external(svc, &config, session, messages, p.resume)
         .map_err(|e| map_op_err(OpError::classify(e)))
 }
 

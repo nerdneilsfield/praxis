@@ -88,6 +88,9 @@ export function normalizeWorkspacePath(
   }
 
   const joined = baseDir ? `${normalizeSlashes(baseDir)}/${s}` : s;
+  if (baseDir.startsWith("/") || baseDir.startsWith("~/")) {
+    return normalizeWorkspacePath(joined, workspace);
+  }
   const parts = joined.split("/");
   const out: string[] = [];
   for (const p of parts) {

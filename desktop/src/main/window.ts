@@ -23,7 +23,7 @@ import type {
 import { resolveBinary } from "./binary";
 import { EmbeddedBrowserController } from "./browserView";
 import type { ParsedDeepLink } from "./deeplink";
-import { GatewayStartError, ManagedGateway } from "./gateway";
+import { browserGatewayUrl, GatewayStartError, ManagedGateway } from "./gateway";
 import type { ProfileStore } from "./profiles";
 import type { SettingsStore } from "./settings";
 import type { TrayHostSummary } from "./tray";
@@ -1417,6 +1417,18 @@ export class DesktopWindowManager {
     }
   }
 
+  async openInSystemBrowser(entry = this.getFocusedProfileEntry(), target?: string): Promise<void> {
+    if (!entry) return;
+    try {
+      const url = target ?? entry.origin + "/";
+      const token = entry.gateway?.getWebToken() ?? (entry.profile.kind === "direct" ? this.store.getDecryptedToken(entry.profile.id) : null);
+      const link = token ? await browserGatewayUrl(entry.origin, url, token) : url;
+      await getElectron().shell.openExternal(link);
+    } catch (error) {
+      getElectron().dialog.showErrorBox("无法在系统浏览器中打开", error instanceof Error ? error.message : String(error));
+    }
+  }
+
   private installProfileContextMenu(entry: ProfileWindowEntry): void {
     const win = entry.window;
     win.webContents.on("context-menu", (_event, params) => {
@@ -1470,7 +1482,7 @@ export class DesktopWindowManager {
               {
                 label: "在系统浏览器中打开",
                 click: () => {
-                  void getElectron().shell.openExternal(params.linkURL);
+                  void this.openInSystemBrowser(entry, params.linkURL);
                 },
               },
             );

@@ -2761,6 +2761,76 @@ pub struct SessionImportPreviewResult {
     pub unknown_fields_ignored: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ExternalSession {
+    pub source: String,
+    pub id: String,
+    pub title: String,
+    pub workspace: String,
+    pub updated_at: i64,
+    pub child: bool,
+    pub available: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ExternalMessage {
+    pub role: String,
+    pub text: String,
+    pub at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ExternalListParams {
+    pub source: String,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ExternalListResult {
+    pub sessions: Vec<ExternalSession>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ExternalReadParams {
+    pub source: String,
+    pub id: String,
+    #[serde(default)]
+    pub before: Option<usize>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ExternalReadResult {
+    pub session: ExternalSession,
+    pub messages: Vec<ExternalMessage>,
+    pub before: usize,
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ExternalImportParams {
+    #[serde(default)]
+    pub config: Option<String>,
+    pub source: String,
+    pub id: String,
+    #[serde(default)]
+    pub workspace: Option<String>,
+    pub resume: bool,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ExternalImportResult {
+    pub session_id: String,
+    pub workspace: String,
+    pub reused: bool,
+}
+
 /// Parameters for `session/import`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionImportParams {

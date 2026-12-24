@@ -100,6 +100,22 @@ pub enum HandoffCommand {
     },
 }
 
+pub enum ExternalCommand {
+    List {
+        source: String,
+    },
+    Open {
+        source: String,
+        id: String,
+    },
+    Import {
+        source: String,
+        id: String,
+        workspace: Option<String>,
+        resume: bool,
+    },
+}
+
 pub enum Command {
     Images(Option<crate::config::ImageMode>),
     Sidebar(String),
@@ -224,6 +240,7 @@ pub enum Command {
         path: String,
         git_init: bool,
     },
+    External(ExternalCommand),
     /// `/star [seq]` (`/fav`): favorite an assistant answer to the workspace forum post.
     Star(Option<i64>),
 }
@@ -717,6 +734,50 @@ fn workspace_command(arg: &str) -> Result<Command> {
     Ok(Command::Workspace { path, git_init })
 }
 
+fn external_command(arg: &str) -> Result<Command> {
+    const USAGE: &str = "用法: /external list <codex|agy> | /external <open|import|resume> <codex|agy> <ID> [--workspace <路径>（仅 import）]";
+    let (op, rest) = split_word(arg).ok_or(USAGE)?;
+    let (source, rest) = split_word(rest.trim_start()).ok_or(USAGE)?;
+    if !matches!(source.as_str(), "codex" | "agy") {
+        return Err(USAGE.into());
+    }
+    let rest = rest.trim_start();
+    if op == "list" && rest.is_empty() {
+        return Ok(Command::External(ExternalCommand::List { source }));
+    }
+    let (id, rest) = split_word(rest).ok_or(USAGE)?;
+    if id.is_empty() || id.starts_with('-') {
+        return Err(USAGE.into());
+    }
+    let rest = rest.trim_start();
+    let command = match op.as_str() {
+        "open" if rest.is_empty() => ExternalCommand::Open { source, id },
+        "import" | "resume" => {
+            let workspace = if rest.is_empty() {
+                None
+            } else {
+                let (flag, rest) = split_word(rest).ok_or(USAGE)?;
+                if op != "import" || flag != "--workspace" {
+                    return Err(USAGE.into());
+                }
+                let (path, rest) = split_word(rest.trim_start()).ok_or(USAGE)?;
+                if path.is_empty() || !rest.trim().is_empty() {
+                    return Err(USAGE.into());
+                }
+                Some(path)
+            };
+            ExternalCommand::Import {
+                source,
+                id,
+                workspace,
+                resume: op == "resume",
+            }
+        }
+        _ => return Err(USAGE.into()),
+    };
+    Ok(Command::External(command))
+}
+
 fn permissions_command(arg: &str) -> Result<Command> {
     const USAGE: &str = "用法: /permissions [只读|默认|自动|完全访问 | read-only|default|auto|full-access] [--network|--no-network] [--gpu|--no-gpu] [--writable <path>]...";
     if arg.is_empty() {
@@ -1051,6 +1112,7 @@ pub fn parse(input: &str) -> Result<Command> {
         "/trace" => bare(Command::Trace),
         "/attention" => bare(Command::Attention),
         "/workspace" => workspace_command(arg),
+        "/external" => external_command(arg),
         "/star" | "/fav" if arg.is_empty() => Ok(Command::Star(None)),
         "/star" | "/fav" => Ok(Command::Star(Some(seq("/star [seq]")?))),
         "!sh" | "!py" => Ok(Command::Turn(TurnOp::Execute {
@@ -1091,6 +1153,7 @@ impl Command {
                 | Command::Schedules
                 | Command::ScheduleAdd { .. }
                 | Command::Workspace { .. }
+                | Command::External(_)
                 | Command::Star(_)
         )
     }
@@ -1488,6 +1551,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "新建、添加并信任工作区，随后在新标签页中打开。\n支持 `/workspace <路径>` 或 `/workspace --git <路径>`（自动执行 `git init`）。",
     ),
     (
+        "/external",
+        "查看、导入或继续 Codex / Antigravity 会话",
+        "/external list <codex|agy>\n/external open <codex|agy> <ID>（只读，按 p 查看更早消息）\n/external import <codex|agy> <ID> [--workspace <路径>]\n/external resume <codex|agy> <ID>",
+    ),
+    (
         "/star",
         "收藏助手回答到工作区论坛帖 · [seq]",
         "将当前对话最近一条（或指定 `seq` 的）助手回答收藏到当前工作区的论坛收藏帖（别名 `/fav`）。\n支持 `/star`、`/star 12` 或 `/star #12`。",
@@ -1750,6 +1818,7 @@ pub fn takes_argument(name: &str) -> bool {
             | "/advisor"
             | "/source"
             | "/workspace"
+            | "/external"
             | "!sh"
             | "!py"
     )

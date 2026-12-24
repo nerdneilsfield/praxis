@@ -199,6 +199,8 @@ const QuotaBars: React.FC<{ snapshot: QuotaSnapshot }> = ({ snapshot }) => {
   );
 };
 
+const ExternalSessions = React.lazy(() => import("../sessions/ExternalSessions"));
+
 const ModalShell: React.FC<{
   title: string;
   onClose: () => void;
@@ -536,6 +538,16 @@ export const Modals: React.FC<{
   // ============================================================================
   // 1. Raycast/Linear-grade Command Palette powered by `cmdk`
   // ============================================================================
+  if (activeModal === "external") {
+    return (
+      <ModalShell title="外部会话 · 当前网关主机" onClose={close} wide>
+        <React.Suspense fallback={<div className="p-4">加载中…</div>}>
+          <ExternalSessions />
+        </React.Suspense>
+      </ModalShell>
+    );
+  }
+
   if (activeModal === "palette") {
     const sessions = sessionsData?.sessions ?? [];
     const cachedWithArchived = queryClient.getQueryData<SessionsListResult>([

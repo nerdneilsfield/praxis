@@ -173,7 +173,10 @@ export class WsRpcClient {
       unsubscribe: async () => {
         if (unsubscribed) return;
         unsubscribed = true;
-        this.subscriptions.delete(subId);
+        if (this.subscriptions.get(subId) !== handler) return;
+        // Frames already in flight belong to this subscription, not a new one.
+        const discard = () => {};
+        this.subscriptions.set(subId, discard);
         this.earlyNotifs.delete(subId);
         if (this.ws && this.ws.readyState === WebSocket.OPEN) {
           try {
@@ -182,6 +185,7 @@ export class WsRpcClient {
             // Connection may already have closed; Daemon cleans up automatically.
           }
         }
+        if (this.subscriptions.get(subId) === discard) this.subscriptions.delete(subId);
       },
     };
   }
@@ -393,12 +397,13 @@ export class WsRpcClient {
       };
     });
 
-    this.connectPromise = p.finally(() => {
-      if (this.connectPromise === p) {
+    const connecting = p.finally(() => {
+      if (this.connectPromise === connecting) {
         this.connectPromise = null;
       }
     });
-    return this.connectPromise;
+    this.connectPromise = connecting;
+    return connecting;
   }
 
   private scheduleReconnect(delayMs: number): void {

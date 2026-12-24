@@ -283,17 +283,20 @@ export const Composer: React.FC<ComposerProps> = ({
     staleTime: 60_000,
   });
 
-  const currentModel =
-    live.model || (typeof activeShow?.model === "string" ? activeShow.model : "");
-  const currentEffort =
-    live.effort || (typeof activeShow?.effort === "string" ? activeShow.effort : "");
-
   const acpConfig = useMemo(
     () => (isAcp ? parseAcpConfigOptions(activeShow) : null),
     [isAcp, activeShow],
   );
   const acpModelOpt = acpConfig?.modelOpt ?? null;
   const acpEffortOpt = acpConfig?.effortOpt ?? null;
+  const shownModel = typeof activeShow?.model === "string" ? activeShow.model : "";
+  const shownEffort = typeof activeShow?.effort === "string" ? activeShow.effort : "";
+  const currentModel = isAcp
+    ? acpModelOpt?.current_value || shownModel || live.model || ""
+    : live.model || shownModel;
+  const currentEffort = isAcp
+    ? acpEffortOpt?.current_value || shownEffort || live.effort || ""
+    : live.effort || shownEffort;
   const acpModeOpt = acpConfig?.modeOpt ?? null;
   const acpExtraOpts = acpConfig?.extraOpts ?? [];
 

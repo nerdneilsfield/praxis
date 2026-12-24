@@ -22,7 +22,8 @@ use crate::{
             AgentProfileInfo, AgentsProfilesParams, AgentsProfilesResult, ArtifactReadResult,
             ArtifactsReadParams, AuthStatusParams, AuthStatusResult, ConfigShowParams,
             ControlApplyParams, ControlApplyResult, DaemonStatusResult, DecisionAnswerParams,
-            DecisionAnswerResult, DoctorRunParams, ForumFavoriteParams, ForumFavoriteResult,
+            DecisionAnswerResult, DoctorRunParams, ExternalImportResult, ExternalListResult,
+            ExternalMessage, ExternalReadResult, ForumFavoriteParams, ForumFavoriteResult,
             ForumGetParams, ForumGetResult, ForumListParams, ForumListResult, ForwardedPortInfo,
             GoalBlockInfo, HandoffFormat, HandoffResult, ImageInput, InboxDismissParams,
             InboxDismissResult, InboxQueueParams, InboxQueueResult, InboxRedirectParams,
@@ -212,6 +213,13 @@ enum Msg {
     ),
     ForumPostDone(u64, u64, std::result::Result<ForumGetResult, String>),
     WorkspaceCreated(u64, std::result::Result<WorkspaceCreateResult, String>),
+    ExternalListed(u64, String, std::result::Result<ExternalListResult, String>),
+    ExternalRead(
+        u64,
+        Option<Arc<()>>,
+        std::result::Result<ExternalReadResult, String>,
+    ),
+    ExternalImported(u64, bool, std::result::Result<ExternalImportResult, String>),
     FavoriteDone(u64, std::result::Result<ForumFavoriteResult, String>),
     #[allow(clippy::type_complexity)]
     HistoryWindowLoaded(
@@ -1840,6 +1848,63 @@ impl Driver {
                     Err(error) => {
                         if let Some(tab) = self.app.find(tab) {
                             tab.hint = Some(format!("工作区操作失败 · {error}"));
+                        }
+                    }
+                }
+                Vec::new()
+            }
+            Msg::ExternalListed(tab, source, result) => {
+                if let Some(tab) = self.app.find(tab) {
+                    match result {
+                        Ok(res) => {
+                            let count = res.sessions.len();
+                            let lines = res
+                                .sessions
+                                .into_iter()
+                                .map(|session| {
+                                    let child = if session.child { " · 子会话" } else { "" };
+                                    let unavailable = if session.available {
+                                        ""
+                                    } else {
+                                        " · 不可用"
+                                    };
+                                    ratatui::text::Line::raw(external_text(&format!(
+                                        "{}  {}  {}{child}{unavailable}",
+                                        session.id, session.title, session.workspace,
+                                    )))
+                                })
+                                .collect();
+                            let mut pager = popup::Pager::new(
+                                &format!("{source} 外部会话 · {count} 个"),
+                                popup::PagerSource::Lines(lines),
+                            );
+                            pager.scroll = 0;
+                            tab.popups.push(Popup::Pager(pager));
+                        }
+                        Err(error) => tab.hint = Some(error),
+                    }
+                }
+                Vec::new()
+            }
+            Msg::ExternalRead(tab, request, result) => {
+                if let Some(tab) = self.app.find(tab) {
+                    show_external_page(tab, request, result);
+                }
+                Vec::new()
+            }
+            Msg::ExternalImported(tab, resume, result) => {
+                match result {
+                    Ok(res) => {
+                        self.open_in(Some(res.session_id), Some(PathBuf::from(res.workspace)));
+                        self.app.hint = Some(if resume {
+                            "已继续原会话".into()
+                        } else {
+                            "已导入会话副本".into()
+                        });
+                    }
+                    Err(error) => {
+                        if let Some(tab) = self.app.find(tab) {
+                            tab.hint = Some(error);
                         }
                     }
                 }
@@ -3996,6 +4061,54 @@ impl Driver {
                     let _ = tx.send(Msg::WorkspaceCreated(tab, result));
                 });
             }
+            Effect::ListExternal(params) => {
+                tokio::spawn(async move {
+                    let source = params.source.clone();
+                    let result = async {
+                        rpc_connect(&target, client)
+                            .await?
+                            .request("external/list", params)
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())
+                    }
+                    .await;
+                    let _ = tx.send(Msg::ExternalListed(tab, source, result));
+                });
+            }
+            Effect::ReadExternal(params, request) => {
+                tokio::spawn(async move {
+                    let result = async {
+                        rpc_connect(&target, client)
+                            .await?
+                            .request("external/read", params)
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())
+                    }
+                    .await;
+                    let _ = tx.send(Msg::ExternalRead(tab, request, result));
+                });
+            }
+            Effect::ImportExternal(mut params) => {
+                params.config = cfg_path(&cfg);
+                if let Some(workspace) = &mut params.workspace {
+                    let path = Path::new(workspace);
+                    if path.is_relative() && !path.starts_with("~") {
+                        *workspace = cfg.workspace.join(path).to_string_lossy().into_owned();
+                    }
+                }
+                tokio::spawn(async move {
+                    let resume = params.resume;
+                    let result = async {
+                        rpc_connect(&target, client)
+                            .await?
+                            .request("external/import", params)
+                            .await
+                            .map_err(|e| rpc_error(e).to_string())
+                    }
+                    .await;
+                    let _ = tx.send(Msg::ExternalImported(tab, resume, result));
+                });
+            }
             Effect::FavoriteAnswer {
                 workspace,
                 session_id,
@@ -4987,6 +5100,86 @@ async fn request_jobs(
             .map(JobUpdate::Info),
     }
     .map_err(|e| rpc_error(e).to_string())
+}
+
+fn show_external_page(
+    tab: &mut super::state::Tab,
+    request: Option<Arc<()>>,
+    result: std::result::Result<ExternalReadResult, String>,
+) {
+    if let Some(request) = request {
+        for popup in tab.popups.iter_mut().rev() {
+            if let Popup::Pager(pager) = popup
+                && let popup::PagerSource::External(page) = &mut pager.source
+                && page
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| Arc::ptr_eq(pending, &request))
+            {
+                page.pending = None;
+                match result {
+                    Ok(res) => {
+                        let mut lines = external_message_lines(res.messages);
+                        lines.append(&mut page.lines);
+                        page.lines = lines;
+                        page.before = res.before;
+                        page.total = res.total;
+                        pager.scroll = 0;
+                    }
+                    Err(error) => page.error = Some(error),
+                }
+                return;
+            }
+        }
+        return;
+    }
+    match result {
+        Ok(res) => {
+            let session = res.session;
+            let title = external_text(&format!(
+                "{}/{} · {}",
+                session.source, session.id, session.title
+            ));
+            let mut pager = popup::Pager::new(
+                &title,
+                popup::PagerSource::External(popup::ExternalPager {
+                    source: session.source,
+                    id: session.id,
+                    lines: external_message_lines(res.messages),
+                    before: res.before,
+                    total: res.total,
+                    pending: None,
+                    error: None,
+                }),
+            );
+            pager.scroll = 0;
+            tab.popups.push(Popup::Pager(pager));
+        }
+        Err(error) => tab.hint = Some(error),
+    }
+}
+
+fn external_message_lines(messages: Vec<ExternalMessage>) -> Vec<ratatui::text::Line<'static>> {
+    use ratatui::text::Line;
+    let mut lines = Vec::new();
+    for message in messages {
+        lines.push(Line::raw(external_text(&format!(
+            "[{}] {}",
+            message.at, message.role
+        ))));
+        lines.extend(
+            message
+                .text
+                .lines()
+                .map(|line| Line::raw(external_text(&line.replace('\t', "    ")))),
+        );
+        lines.push(Line::raw(""));
+    }
+    lines
+}
+
+fn external_text(text: &str) -> String {
+    text.chars().filter(|ch| !ch.is_control()).collect()
 }
 
 async fn rpc_connect(

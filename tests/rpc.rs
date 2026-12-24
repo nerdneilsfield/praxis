@@ -10365,6 +10365,64 @@ allow = ["read", "message"]
     );
     assert!(t3_auto_text.contains("perm=allow_once"), "{t3_auto_text}");
 
+    // Two allow_once options must remain distinguishable even with full access.
+    let choice: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                session_id: Some(auto_created.session_id.clone()),
+                turn: TurnOp::Message("ASK_PERM CHOOSER".into()),
+                images: Vec::new(),
+                workspace: ws_str.clone(),
+                model: None,
+                effort: None,
+                base_url: None,
+                config: Some(cfg_str.clone()),
+                client_msg_id: None,
+                origin: None,
+            },
+        )
+        .await?;
+    loop {
+        let notification = tokio::time::timeout(Duration::from_secs(5), auto_sub.next())
+            .await?
+            .ok_or("missing ACP choice")??;
+        if let SessionNotification::Event {
+            turn_id,
+            kind,
+            payload,
+            ..
+        } = notification
+            && turn_id == choice.turn_id
+            && kind == "decision_opened"
+        {
+            assert_eq!(payload["kind"], "question");
+            let label = payload["questions"][0]["options"][1]["label"]
+                .as_str()
+                .unwrap();
+            assert!(label.contains("Other plan"));
+            let _: DecisionAnswerResult = client
+                .request(
+                    "decision/answer",
+                    DecisionAnswerParams {
+                        session_id: auto_created.session_id.clone(),
+                        decision_id: payload["decision_id"].as_str().unwrap().into(),
+                        accepted: true,
+                        answers: Some(vec![praxis::rpc::types::QuestionAnswer {
+                            choices: vec![label.into()],
+                            text: None,
+                            values: None,
+                        }]),
+                        origin: None,
+                    },
+                )
+                .await?;
+            break;
+        }
+    }
+    let result = wait_turn_finished(&mut auto_sub, &choice.turn_id).await?;
+    assert!(result["text"].as_str().unwrap().contains("perm=second"));
+
     let _: ControlApplyResult = client
         .request(
             "control/apply",

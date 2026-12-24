@@ -1492,14 +1492,25 @@ export const FileWorkbenchPanel: React.FC<{
     return () => window.removeEventListener("focus", onFocus);
   }, [checkTabStaleness]);
 
-  const openOrActivateFile = (
+  const openOrActivateFile = async (
     rawPath: string,
     requestedMode?: "preview" | "source" | "table",
     line?: number | null,
+    sourceSessionId = useAppStore.getState().activeSessionId,
   ) => {
-    const relPath = normalizeWorkspacePath(rawPath, workspace);
+    let relPath = normalizeWorkspacePath(rawPath, workspace);
     if (!relPath) return;
+    if (relPath.startsWith("../")) relPath = normalizeWorkspacePath(workspace + "/" + relPath, workspace);
     const existing = tabsRef.current.find((t) => t.path === relPath);
+    if (!existing && isExternalWorkspacePath(relPath)) {
+      const show = sourceSessionId
+        ? await rpc.call("session/show", { session_id: sourceSessionId }).catch(() => null) as
+          { mode?: string; permissions?: { mode?: string; approval?: string } } | null
+        : null;
+      if (workspaceRef.current !== workspace) return;
+      const full = show?.mode !== "plan" && show?.permissions?.mode === "off" && show.permissions.approval === "on-request";
+      if (!full && !window.confirm(`允许只读打开工作区外的文件吗？\n\n${relPath}`)) return;
+    }
     if (existing && isTabDirty(existing)) {
       setActivePath(relPath);
       setShowBrowser(false);
@@ -1548,10 +1559,10 @@ export const FileWorkbenchPanel: React.FC<{
   // Honor external openWorkspaceFile triggers (from /open, diff, timeline links)
   useEffect(() => {
     if (!openFileTarget || !workspace) return;
-    if (openFileTarget.workspace === workspace) {
+    if (openFileTarget.workspace === workspace && useAppStore.getState().openFileTarget?.nonce === openFileTarget.nonce) {
       const target = openFileTarget;
       clearOpenFileTarget();
-      openOrActivateFile(target.path, target.mode, target.line);
+      void openOrActivateFile(target.path, target.mode, target.line, target.sessionId);
     }
   }, [openFileTarget?.nonce, workspace]);
 

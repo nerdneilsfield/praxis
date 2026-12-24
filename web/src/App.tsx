@@ -881,6 +881,19 @@ export const App: React.FC = () => {
     setAuthLoading(true);
     try {
       const st = await fetchAuthStatus();
+      if (st.authenticated) {
+        const url = new URL(window.location.href);
+        const target = url.searchParams.get("desktop_target");
+        if (url.searchParams.has("pair") || target) {
+          url.searchParams.delete("pair");
+          url.searchParams.delete("desktop_target");
+          window.history.replaceState(window.history.state, "", url);
+          if (target && URL.canParse(target) && new URL(target).origin === url.origin && target !== url.href) {
+            window.location.replace(target);
+            return;
+          }
+        }
+      }
       setAuth(st);
       useAppStore.getState().setGatewayMeta({
         defaultWorkspace: st.default_workspace,

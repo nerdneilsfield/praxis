@@ -14,9 +14,9 @@ import {
 import { ZoomLightbox } from "./ZoomLightbox";
 import { copyText } from "@/utils/clipboard";
 import { hljs } from "@/utils/hljs";
-import { normalizeWorkspacePath, parseWorkspaceLinkTarget } from "../utils/workspacePath";
+import { isExternalWorkspacePath, normalizeWorkspacePath, parseWorkspaceLinkTarget } from "../utils/workspacePath";
 
-const BARE_FILE_URL_RE = /file:\/\/(?:localhost)?\/[^\s<>[\]"`'，。、；：！？（）【】《》]+/gi;
+const BARE_FILE_URL_RE = /(?:(?:file:\/\/(?:localhost)?)\/|(?<![^\s（(【：])(?:~|\.\.)?\/)[^\s<>[\]"`'，。、；：！？（）【】《》]+/gi;
 
 function trimTrailingFileUrlPunct(raw: string): string {
   let out = raw;
@@ -50,7 +50,7 @@ function remarkFileLinks() {
       const nextChildren: any[] = [];
       let changed = false;
       for (const child of node.children) {
-        if (child?.type === "text" && typeof child.value === "string" && /file:\/\//i.test(child.value)) {
+        if (child?.type === "text" && typeof child.value === "string" && child.value.includes("/")) {
           const text: string = child.value;
           BARE_FILE_URL_RE.lastIndex = 0;
           let lastIdx = 0;
@@ -58,7 +58,7 @@ function remarkFileLinks() {
           let m: RegExpExecArray | null;
           while ((m = BARE_FILE_URL_RE.exec(text)) !== null) {
             const cleaned = trimTrailingFileUrlPunct(m[0]);
-            if (cleaned.length <= "file:///".length) continue;
+            if (!/^(?:file:\/\/|~\/|\.\.\/|\/[^/]+[/.])/i.test(cleaned)) continue;
             matchedAny = true;
             if (m.index > lastIdx) {
               nextChildren.push({ type: "text", value: text.slice(lastIdx, m.index) });
@@ -930,7 +930,7 @@ const SingleMarkdownBlock: React.FC<{
           const isBlock = !isInlineMath && (Boolean(match) || raw.includes("\n"));
           if (!isBlock) {
             const trimmedCode = raw.trim();
-            if (/^file:\/\/(?:localhost)?\/\S+$/i.test(trimmedCode)) {
+            if (/^(?:file:\/\/(?:localhost)?\/|~\/|\.\.\/|\/[^/]+[/.]).+/i.test(trimmedCode)) {
               const mergedClass = className
                 ? `${className} cursor-pointer underline decoration-dotted underline-offset-2 hover:decoration-solid`
                 : "cursor-pointer underline decoration-dotted underline-offset-2 hover:decoration-solid";
@@ -984,6 +984,9 @@ const SingleMarkdownBlock: React.FC<{
           ) {
             const clean = resolvedSrc.split(/[?#]/)[0];
             const rel = normalizeWorkspacePath(clean, workspace, baseDir, true);
+            if (isExternalWorkspacePath(rel)) {
+              return <button className="underline" onClick={() => openFileTarget(clean)}>{alt || rel}</button>;
+            }
             resolvedSrc = rawWorkspaceFileUrl(workspace, rel);
             downloadUrl = rawWorkspaceFileUrl(workspace, rel, true);
             downloadName = rel.split("/").pop() || downloadName;

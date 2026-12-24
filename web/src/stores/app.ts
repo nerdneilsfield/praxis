@@ -51,7 +51,7 @@ export interface PinnedApp {
   html?: string;
   createdAt: number;
 }
-export type ActiveModal = null | "palette" | "search" | "status" | "help" | "new-acp" | "outline";
+export type ActiveModal = null | "palette" | "search" | "status" | "help" | "new-acp" | "external" | "outline";
 export type SidebarSessionFilter = "all" | "active" | "pinned" | "archived";
 export type TabKey = `session:${string}` | `terminal:${string}`;
 
@@ -365,6 +365,7 @@ export interface LiveSessionState {
 }
 
 export interface OpenFileTarget {
+  sessionId?: string | null;
   workspace: string;
   path: string;
   mode?: "preview" | "source" | "table";

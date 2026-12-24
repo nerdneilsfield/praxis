@@ -2024,7 +2024,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
           }}
         >
           <div className="mb-1.5 text-xs font-semibold">{item.title}</div>
-          <RichMarkdown content={item.markdown} workspace={workspace} />
+          <RichMarkdown content={item.markdown} workspace={workspace} onOpenWorkspaceLink={onOpenFile} />
         </div>
       );
     }
@@ -3188,11 +3188,12 @@ export const Timeline: React.FC<TimelineProps> = ({
     (rel: string, line?: number | null) =>
       openWorkspaceFile({
         workspace,
+        sessionId,
         path: rel,
         mode: line ? "source" : "preview",
         line,
       }),
-    [workspace, openWorkspaceFile],
+    [workspace, sessionId, openWorkspaceFile],
   );
   const handleOpenDiff = useCallback(() => openRightTab("diff"), [openRightTab]);
   const handleOpenJobs = useCallback(() => openRightTab("jobs"), [openRightTab]);

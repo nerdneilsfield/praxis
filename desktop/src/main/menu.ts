@@ -45,6 +45,10 @@ export function installApplicationMenu(winMgr: DesktopWindowManager): void {
           },
         },
         {
+          label: "用系统浏览器打开当前工作台",
+          click: () => { void winMgr.openInSystemBrowser(); },
+        },
+        {
           label: "重启当前主机网关",
           click: () => {
             void winMgr.restartFocusedGateway();

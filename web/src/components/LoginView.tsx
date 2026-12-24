@@ -54,7 +54,7 @@ export const LoginView: React.FC<{
     const code = params.get("pair");
     if (!code) return;
     pairAttemptedRef.current = true;
-    // Strip one-time code from browser address bar immediately so refreshes/re-renders never retry it.
+    // Strip pairing code from browser address bar immediately so refreshes/re-renders never retry it.
     params.delete("pair");
     const nextUrl =
       window.location.pathname +
@@ -121,10 +121,10 @@ export const LoginView: React.FC<{
         </div>
 
         <p className="mb-2 text-sm" style={{ color: "var(--text-secondary)" }}>
-          输入启动终端中显示的访问口令，或使用终端 / 已登录端生成的一次性配对链接登录。
+          如果网关由 Desktop 自动启动，请在 Desktop 的「工作区」菜单中选择「用系统浏览器打开当前工作台」，无需查找 Token。
         </p>
         <p className="mb-4 text-xs" style={{ color: "var(--text-muted)" }}>
-          配对码 30 分钟内有效且仅可使用一次；若在 iOS 主屏幕 PWA 打开或配对已过期，可直接在下方输入 Token 登录。
+          配对链接在 30 分钟内可重复使用，过期后请重新打开。手动启动网关时，也可以输入启动终端显示的 Token。
         </p>
 
         <form onSubmit={(e) => void submit(e)} className="space-y-3">

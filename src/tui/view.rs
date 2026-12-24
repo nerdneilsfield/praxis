@@ -2137,6 +2137,7 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
             }
             PagerSource::Transcript => None,
             PagerSource::Lines(lines) => Some(lines.clone()),
+            PagerSource::External(page) => Some(page.lines.clone()),
             PagerSource::Diff(browser) => {
                 header(buffer, area, &browser.title(&app.cfg.workspace));
                 browser.draw(body, buffer);
@@ -2158,6 +2159,28 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
                 return draw_diagram(pager, area, body, tab.hint.as_deref(), buffer);
             };
             let total = draw_pager(pager, &lines, page, jump, None, buffer);
+            if let PagerSource::External(page) = &pager.source {
+                header(
+                    buffer,
+                    area,
+                    &format!("{} · {} 条消息", pager.title, page.total),
+                );
+                let status = if page.pending.is_some() {
+                    "正在读取更早消息…"
+                } else if let Some(error) = &page.error {
+                    return footer(buffer, area, &format!("{error} · p 重试 · q/Esc 关闭"));
+                } else if page.before > 0 {
+                    "p 更早消息"
+                } else {
+                    "已到最早消息"
+                };
+                footer(
+                    buffer,
+                    area,
+                    &format!("{status} · q/Esc 关闭 · ↑↓/PgUp/PgDn 滚动 · ←→ 横向"),
+                );
+                return;
+            }
             header(buffer, area, &format!("{} · {total} 行", pager.title));
             let hint = if matches!(pager.source, PagerSource::Message(_)) {
                 "y 复制 · q/Esc 关闭 · ↑↓/PgUp/PgDn 滚动 · ←→ 横向 · g/G 首尾"

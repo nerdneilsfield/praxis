@@ -346,6 +346,27 @@ pub fn document() -> Value {
         .subschema_for::<types::SessionImportResult>()
         .to_value();
     add("session/import", p, r);
+    let p = generator
+        .subschema_for::<types::ExternalImportParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::ExternalImportResult>()
+        .to_value();
+    add("external/import", p, r);
+    let p = generator
+        .subschema_for::<types::ExternalReadParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::ExternalReadResult>()
+        .to_value();
+    add("external/read", p, r);
+    let p = generator
+        .subschema_for::<types::ExternalListParams>()
+        .to_value();
+    let r = generator
+        .subschema_for::<types::ExternalListResult>()
+        .to_value();
+    add("external/list", p, r);
 
     let p = generator
         .subschema_for::<types::ModelsListParams>()

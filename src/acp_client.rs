@@ -1897,7 +1897,8 @@ impl AcpSessionHandle {
                 .name("praxis")
                 .on_receive_notification(
                     async move |notification: SessionNotification, _cx| {
-                        let ev = translate_update(notification.update);
+                        let tx = notif_active.lock().ok().and_then(|g| g.clone());
+                        let ev = translate_update(notification.update, tx.is_some());
                         match &ev {
                             Some(AcpEvent::ConfigOptions(opts)) => {
                                 if let Ok(mut guard) = notif_configs.lock() {
@@ -1960,7 +1961,6 @@ impl AcpSessionHandle {
                                     | AcpEvent::ModeChanged(_)
                                     | AcpEvent::Usage { .. }
                             );
-                            let tx = notif_active.lock().ok().and_then(|g| g.clone());
                             if let Some(tx) = tx {
                                 if tx.send(ev).is_err() {
                                     let sid = notif_session.lock().ok().and_then(|g| g.clone());
@@ -2068,7 +2068,7 @@ impl AcpSessionHandle {
                         init_res.agent_capabilities.session_capabilities.close.is_some();
                     let agent_name = init_res.agent_info.map(|info| info.name);
 
-                    let (acp_session_id, initial_options) = match resume_session_id {
+                    let (acp_session_id, initial_options, initial_modes) = match resume_session_id {
                         Some(existing_id) => {
                             if !load_session {
                                 tracing::warn!(
@@ -2139,11 +2139,11 @@ impl AcpSessionHandle {
                                 }
                                 Err(err) => return Err(err),
                             };
-                            let opts = merge_legacy_mode(
+                            (
+                                SessionId::new(existing_id),
                                 convert_config_options(loaded.config_options),
                                 loaded.modes,
-                            );
-                            (SessionId::new(existing_id), opts)
+                            )
                         }
                         None => {
                             let created = match cx
@@ -2179,11 +2179,11 @@ impl AcpSessionHandle {
                                 }
                                 Err(err) => return Err(err),
                             };
-                            let opts = merge_legacy_mode(
+                            (
+                                created.session_id,
                                 convert_config_options(created.config_options),
                                 created.modes,
-                            );
-                            (created.session_id, opts)
+                            )
                         }
                     };
 
@@ -2201,10 +2201,13 @@ impl AcpSessionHandle {
 
                     if let Ok(mut guard) = task_configs.lock() {
                         let mut changed = false;
-                        // Preserve ConfigOptionUpdate / CurrentModeUpdate notifications received
-                        // during session/load if the response itself returned no config options.
+                        // A modes-only reply supplements the options received during replay.
                         if !initial_options.is_empty() {
                             *guard = initial_options;
+                            changed = true;
+                        }
+                        if initial_modes.is_some() && !has_mode_option(&guard) {
+                            *guard = merge_legacy_mode(std::mem::take(&mut *guard), initial_modes);
                             changed = true;
                         }
                         if let Some(mode_id) =
@@ -3054,15 +3057,15 @@ fn build_permission_request(
     }
 }
 
-fn translate_update(update: SessionUpdate) -> Option<AcpEvent> {
+fn translate_update(update: SessionUpdate, active_turn: bool) -> Option<AcpEvent> {
     match update {
-        SessionUpdate::AgentMessageChunk(chunk) => {
+        SessionUpdate::AgentMessageChunk(chunk) if active_turn => {
             content_block_text(&chunk.content).map(AcpEvent::TextDelta)
         }
-        SessionUpdate::AgentThoughtChunk(chunk) => {
+        SessionUpdate::AgentThoughtChunk(chunk) if active_turn => {
             content_block_text(&chunk.content).map(AcpEvent::ThoughtDelta)
         }
-        SessionUpdate::ToolCall(call) => {
+        SessionUpdate::ToolCall(call) if active_turn => {
             let (output, diff) = extract_tool_content(&call.content);
             let paths = call
                 .locations
@@ -3082,7 +3085,7 @@ fn translate_update(update: SessionUpdate) -> Option<AcpEvent> {
                 is_update: false,
             }))
         }
-        SessionUpdate::ToolCallUpdate(upd) => {
+        SessionUpdate::ToolCallUpdate(upd) if active_turn => {
             let (output, diff) = upd
                 .fields
                 .content
@@ -3191,6 +3194,81 @@ mod tests {
             inject_mcp: false,
         };
         assert!(bad_cmd.validate().is_err());
+    }
+
+    #[tokio::test]
+    async fn load_with_legacy_modes_keeps_replayed_config_options() {
+        let mut spec = fixture_spec(BTreeMap::new());
+        spec.args = vec![
+            "-c".into(),
+            r#"
+import json, sys
+
+def send(**message):
+    print(json.dumps(dict(jsonrpc="2.0", **message)), flush=True)
+
+for line in sys.stdin:
+    req = json.loads(line)
+    if req["method"] == "initialize":
+        send(id=req["id"], result=dict(protocolVersion=1, agentCapabilities=dict(loadSession=True)))
+    elif req["method"] == "session/load":
+        def update(kind, **fields):
+            send(method="session/update", params=dict(
+                sessionId=req["params"]["sessionId"], update=dict(sessionUpdate=kind, **fields)))
+
+        update("config_option_update", configOptions=[dict(
+            id="model", name="Model", category="model", type="select",
+            currentValue="replayed", options=[dict(value="replayed", name="Replayed")])])
+        update("current_mode_update", currentModeId="plan")
+        update("usage_update", used=100, size=128000)
+        send(id=req["id"], result=dict(modes=dict(currentModeId="build", availableModes=[
+            dict(id="build", name="Build"), dict(id="plan", name="Plan")])))
+"#
+            .into(),
+        ];
+        let handle = AcpSessionHandle::connect(spec, Some("fixture".into()))
+            .await
+            .unwrap();
+        let options = handle.config_options();
+        assert_eq!(options.len(), 2);
+        assert!(
+            options
+                .iter()
+                .any(|o| o.id == "model" && o.current_value == "replayed")
+        );
+        assert!(
+            options
+                .iter()
+                .any(|o| o.id == LEGACY_MODE_CONFIG_ID && o.current_value == "plan")
+        );
+        assert_eq!(handle.last_usage(), Some((100, 128000, None)));
+        handle.close().await;
+    }
+
+    #[test]
+    fn idle_update_translation_skips_text_and_tools() {
+        for update in [
+            serde_json::json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "replayed text"},
+            }),
+            serde_json::json!({
+                "sessionUpdate": "agent_thought_chunk",
+                "content": {"type": "text", "text": "replayed thought"},
+            }),
+            serde_json::json!({
+                "sessionUpdate": "tool_call", "toolCallId": "call", "title": "Tool",
+                "kind": "execute", "status": "in_progress",
+            }),
+            serde_json::json!({
+                "sessionUpdate": "tool_call_update", "toolCallId": "call", "status": "completed",
+            }),
+        ] {
+            assert!(
+                translate_update(serde_json::from_value(update.clone()).unwrap(), false).is_none()
+            );
+            assert!(translate_update(serde_json::from_value(update).unwrap(), true).is_some());
+        }
     }
 
     #[tokio::test]

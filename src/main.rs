@@ -4,6 +4,10 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(feature = "local")]
 use clap::ArgGroup;
 use clap::{Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
+use praxis::rpc::types::{
+    ExternalImportParams, ExternalImportResult, ExternalListParams, ExternalListResult,
+    ExternalReadParams, ExternalReadResult,
+};
 #[cfg(feature = "local")]
 use praxis::{
     ControlOp, Session,
@@ -305,6 +309,11 @@ impl Start {
 enum Action {
     /// Send a message, wait for the turn and print the answer
     Exec(Exec),
+    /// List, read, import, or resume a Codex or Antigravity session
+    External {
+        #[command(subcommand)]
+        op: ExternalOp,
+    },
     /// List session groups
     #[cfg(feature = "local")]
     Groups,
@@ -1384,7 +1393,9 @@ fn action_forbids_stdout_logs(action: Option<&Action>, is_tui: bool) -> bool {
             | ForumOp::Update { json, .. }
             | ForumOp::Delete { json, .. } => *json,
         },
-        Some(Action::Logs { .. } | Action::Acp | Action::Open { .. }) => true,
+        Some(Action::Logs { .. } | Action::Acp | Action::Open { .. } | Action::External { .. }) => {
+            true
+        }
         #[cfg(feature = "web")]
         Some(Action::Web(args)) => args.ready_json,
         Some(Action::Daemon(DaemonAction::Status { json })) => *json,
@@ -1440,7 +1451,7 @@ fn action_forbids_stdout_logs(action: Option<&Action>, is_tui: bool) -> bool {
 
 fn cli() -> Result<ExitCode> {
     let Cli {
-        global,
+        mut global,
         start,
         list_sessions,
         list_workspaces,
@@ -1459,7 +1470,7 @@ fn cli() -> Result<ExitCode> {
     // `grill` and `chat` both open the TUI with their own start options merged
     // over the root command's.
     #[cfg(feature = "local")]
-    let (start, prompt, inline, action) = match action {
+    let (mut start, prompt, inline, action) = match action {
         Some(Action::Grill { start: own, topic }) => (
             own.merge(start),
             Some(praxis::grill_prompt(&topic.join(" "))),
@@ -1479,6 +1490,8 @@ fn cli() -> Result<ExitCode> {
     };
     #[cfg(not(feature = "local"))]
     let inline = false;
+    #[cfg(not(feature = "local"))]
+    let mut start = start;
     if start.session.is_some() && start.last {
         usage_error("--session and --last cannot be used together");
     }
@@ -1504,8 +1517,17 @@ fn cli() -> Result<ExitCode> {
         })
     );
     let is_logs = matches!(action, Some(Action::Logs { .. }));
-    let is_tui =
-        matches!(action, None | Some(Action::Open { .. })) && !list_sessions && !list_workspaces;
+    let terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
+    let is_tui = (matches!(action, None | Some(Action::Open { .. }))
+        || terminal
+            && matches!(
+                action,
+                Some(Action::External {
+                    op: ExternalOp::Resume { .. }
+                })
+            ))
+        && !list_sessions
+        && !list_workspaces;
     let forbid_stdout_logs = action_forbids_stdout_logs(action.as_ref(), is_tui);
     if !is_host && !is_logs && std::env::var_os("PRAXIS_HOST").is_none() {
         let local_cfg = global.config.as_deref().filter(|_| !target.is_remote());
@@ -1592,6 +1614,22 @@ fn cli() -> Result<ExitCode> {
         list_workspaces_cmd(&global, &target)?;
         return Ok(ExitCode::SUCCESS);
     }
+    let action = match action {
+        Some(Action::External { op }) => match external_command(&global, &target, op)? {
+            Some(res) if terminal => {
+                global.workspace = Some(PathBuf::from(res.workspace));
+                start.session = Some(res.session_id);
+                start.last = false;
+                None
+            }
+            Some(res) => {
+                out(res.session_id)?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            None => return Ok(ExitCode::SUCCESS),
+        },
+        action => action,
+    };
     if let Some(Action::Open { path, preview }) = &action {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             usage_error("`praxis open` needs a terminal");
@@ -1908,6 +1946,7 @@ fn cli() -> Result<ExitCode> {
     let cfg_arg = config_arg(&global, &target)?;
     match action {
         Action::Open { .. } => unreachable!("handled before session startup"),
+        Action::External { .. } => unreachable!("handled before session startup"),
         Action::Exec(args) => return exec_command(&global, &target, args),
         #[cfg(feature = "local")]
         Action::Session { id, op } => return session_command(&global, &target, &id, op),
@@ -2683,6 +2722,143 @@ enum HistoryOp {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum ExternalOp {
+    /// List external sessions
+    List {
+        #[arg(value_parser = ["codex", "agy"])]
+        source: String,
+    },
+    /// Read a page of the transcript, starting with the newest messages by default
+    Open {
+        #[arg(value_parser = ["codex", "agy"])]
+        source: String,
+        id: String,
+        /// Cursor printed by the previous page
+        #[arg(long)]
+        before: Option<usize>,
+        /// Maximum number of messages to show
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Create an independent copy, optionally in --workspace
+    Import {
+        #[arg(value_parser = ["codex", "agy"])]
+        source: String,
+        id: String,
+    },
+    /// Continue the original conversation in the TUI
+    Resume {
+        #[arg(value_parser = ["codex", "agy"])]
+        source: String,
+        id: String,
+    },
+}
+
+fn external_command(
+    global: &Global,
+    target: &RpcTarget,
+    op: ExternalOp,
+) -> Result<Option<ExternalImportResult>> {
+    let resume = matches!(&op, ExternalOp::Resume { .. });
+    runtime()?.block_on(async {
+        let client = connect_required_rpc(target, true).await?;
+        match op {
+            ExternalOp::List { source } => {
+                let res: ExternalListResult = client
+                    .request(
+                        "external/list",
+                        ExternalListParams {
+                            source,
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)?;
+                for session in res.sessions {
+                    let child = if session.child { " [child]" } else { "" };
+                    let unavailable = if session.available {
+                        ""
+                    } else {
+                        " [unavailable]"
+                    };
+                    out(format!(
+                        "{}\t{}\t{}{}{}",
+                        external_terminal_text(&session.id),
+                        external_terminal_text(&session.workspace),
+                        external_terminal_text(&session.title),
+                        child,
+                        unavailable,
+                    ))?;
+                }
+            }
+            ExternalOp::Open {
+                source,
+                id,
+                before,
+                limit,
+            } => {
+                let res: ExternalReadResult = client
+                    .request(
+                        "external/read",
+                        ExternalReadParams {
+                            source,
+                            id,
+                            before,
+                            limit,
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)?;
+                for message in res.messages {
+                    out(format!(
+                        "[{}] {}\n{}\n",
+                        external_terminal_text(&message.at),
+                        external_terminal_text(&message.role),
+                        external_terminal_text(&message.text),
+                    ))?;
+                }
+                if res.before > 0 {
+                    eprintln!("Show older messages with --before {}.", res.before);
+                }
+            }
+            ExternalOp::Import { source, id } | ExternalOp::Resume { source, id } => {
+                let workspace = if !resume && global.workspace.is_some() {
+                    workspace_arg(global, target, false)?
+                } else {
+                    None
+                };
+                let res: ExternalImportResult = client
+                    .request(
+                        "external/import",
+                        ExternalImportParams {
+                            config: config_arg(global, target)?,
+                            source,
+                            id,
+                            workspace,
+                            resume,
+                            origin: None,
+                        },
+                    )
+                    .await
+                    .map_err(rpc_error)?;
+                if resume {
+                    return Ok(Some(res));
+                }
+                out(res.session_id)?;
+            }
+        }
+        Ok(None)
+    })
+}
+
+fn external_terminal_text(text: &str) -> String {
+    text.chars()
+        .filter(|ch| !ch.is_control() || matches!(ch, '\t' | '\n'))
+        .collect()
 }
 
 fn handoff_format_arg(raw: &str) -> std::result::Result<HandoffFormat, String> {

@@ -77,6 +77,27 @@ export function buildGatewayArgs(profile: ConnectionProfile): string[] {
   throw new Error(`Profile 类型 ${profile.kind} 不使用托管网关子进程`);
 }
 
+/** Generate a short-lived link for the browser's separate cookie jar. */
+export async function browserGatewayUrl(origin: string, target: string, token: string): Promise<string> {
+  const url = new URL(target);
+  if (url.origin !== origin) return target;
+  const res = await fetch(new URL("/api/auth/pair-code", origin), {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}` },
+    redirect: "error",
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) throw new Error(`获取网关配对码失败 (HTTP ${res.status})`);
+  const { code, no_auth } = await res.json() as { code?: string; no_auth?: boolean };
+  if (no_auth) return target;
+  if (!code) throw new Error("网关未返回配对码");
+  const link = new URL("/", origin);
+  link.searchParams.set("pair", code);
+  url.searchParams.delete("pair");
+  if (url.href !== link.origin + "/") link.searchParams.set("desktop_target", url.href);
+  return link.href;
+}
+
 export function buildGatewayEnv(
   baseEnv: NodeJS.ProcessEnv = process.env,
   token: string = crypto.randomBytes(32).toString("hex"),

@@ -866,11 +866,22 @@ pub enum PagerSource {
     Message(String),
     Transcript,
     Lines(Vec<Line<'static>>),
+    External(ExternalPager),
     Diagrams {
         items: Vec<super::markdown::Diagram>,
         index: usize,
         source: bool,
     },
+}
+
+pub struct ExternalPager {
+    pub source: String,
+    pub id: String,
+    pub lines: Vec<Line<'static>>,
+    pub before: usize,
+    pub total: usize,
+    pub pending: Option<std::sync::Arc<()>>,
+    pub error: Option<String>,
 }
 
 pub struct Pager {
