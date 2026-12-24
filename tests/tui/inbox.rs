@@ -261,8 +261,10 @@ fn pin_and_unpin_use_the_seq_shown_on_the_message() {
     ui.wait("not a user message");
 
     ui.send("/pin x\r");
-    ui.wait("用法: /pin <seq>");
-    assert!(ui.screen().contains("/pin x"));
+    ui.wait_for(
+        |screen| screen.contains("用法: /pin <seq>") && screen.contains("/pin x"),
+        "用法: /pin <seq> with /pin x kept",
+    );
 }
 
 /// Everything here is done by other connections; the terminal only watches.

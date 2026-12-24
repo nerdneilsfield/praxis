@@ -397,7 +397,7 @@ export const TabBar: React.FC<TabBarProps> = ({
       : null;
 
   useEffect(() => {
-    activeTabRef.current?.scrollIntoView({ inline: "end", block: "nearest" });
+    activeTabRef.current?.scrollIntoView({ inline: "nearest", block: "nearest" });
   }, [activeSessionId, activeTerminalTabId, visible.length]);
 
   // Horizontal wheel scrolling on tab strip

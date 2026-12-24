@@ -2082,16 +2082,7 @@ impl Session {
         reason: CompactReason,
     ) -> Result<Option<SummaryWithPinned>> {
         let started = Instant::now();
-        let (auto, settled) = match in_turn {
-            Some((auto, settled)) => (auto, settled),
-            None => {
-                let split = history
-                    .iter()
-                    .position(|item| item.turn == tail.turn)
-                    .unwrap_or(history.len());
-                (false, &history[..split])
-            }
-        };
+        let (auto, settled) = in_turn.unwrap_or((false, history));
         let mut payload = json!({
             "reason": reason.as_str(),
             "auto": auto,
@@ -6121,39 +6112,6 @@ mod tests {
         );
         assert_ne!(session.history.snapshot_id().unwrap(), before_snap);
         assert!(session.skills.read("auto-reloaded").is_ok());
-    }
-
-    #[test]
-    fn manual_compact_excludes_tail_from_summary_input() {
-        let root = tempfile::tempdir().unwrap();
-        let mut session = session(root.path());
-        let old_q = "old question ".repeat(40);
-        let old_a = "old answer ".repeat(40);
-        let mut m1 = script([vec![text(&old_a)]]);
-        session.turn(&mut m1, &old_q).unwrap();
-        let mut m2 = script([vec![text("tail marker answer")]]);
-        session.turn(&mut m2, "tail marker question").unwrap();
-
-        let mut compact_model = script([vec![text("brief summary")]]);
-        session.compact(&mut compact_model).unwrap();
-
-        assert_eq!(compact_model.requests.len(), 1);
-        let input_str = compact_model.requests[0]["input"].to_string();
-        assert!(input_str.contains("old question"), "{input_str}");
-        assert!(input_str.contains("old answer"), "{input_str}");
-        assert!(!input_str.contains("tail marker question"), "{input_str}");
-        assert!(!input_str.contains("tail marker answer"), "{input_str}");
-        let restored = serde_json::to_string(
-            &session
-                .restore()
-                .unwrap()
-                .iter()
-                .map(|i| &i.value)
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
-        assert!(restored.contains("brief summary"), "{restored}");
-        assert!(restored.contains("tail marker question"), "{restored}");
     }
 
     #[test]

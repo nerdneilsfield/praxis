@@ -6,11 +6,12 @@
 //!   `ports/tunnelWrite`, and `ports/tunnelClose` through a `tokio::io::duplex` stream.
 
 use super::AppState;
-use crate::rpc::{build_id, client::RpcClient};
+use crate::rpc::client::RpcClientError;
 use axum::{
+    Json,
     body::{Body, Bytes, to_bytes},
     extract::{
-        ConnectInfo, FromRequestParts, Request, State,
+        ConnectInfo, FromRequestParts, Path as AxumPath, Request, State,
         ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
@@ -19,16 +20,27 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use futures_util::{SinkExt, StreamExt, stream};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpListener,
     sync::mpsc,
+    task::JoinHandle,
 };
 
 const MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_RESPONSE_HEAD_BYTES: usize = 64 * 1024;
 const MAX_WS_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LOCAL_FORWARDS: usize = 32;
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const UPSTREAM_HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 const REMOTE_DUPLEX_CAPACITY: usize = 128 * 1024;
@@ -48,6 +60,346 @@ struct PortsGetParams<'a> {
 struct ForwardedPortInfo {
     id: String,
     port: u16,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+/// Snapshot of a client-side loopback TCP listener (`127.0.0.1:<local_port>`)
+/// forwarding raw TCP connections to a daemon-registered port.
+#[derive(Debug, Clone, Serialize)]
+pub struct LocalPortBindingInfo {
+    pub port_id: String,
+    pub remote_port: u16,
+    pub local_port: u16,
+    pub local_addr: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub active_connections: usize,
+    pub total_connections: u64,
+}
+
+#[derive(Deserialize)]
+pub struct BindLocalPortRequest {
+    pub port_id: String,
+    #[serde(default)]
+    pub local_port: Option<u16>,
+    #[serde(default)]
+    pub fallback_ephemeral: bool,
+}
+
+struct LocalPortEntry {
+    port_id: String,
+    remote_port: u16,
+    local_port: u16,
+    label: Option<String>,
+    active_connections: Arc<AtomicUsize>,
+    total_connections: Arc<AtomicU64>,
+    task: JoinHandle<()>,
+}
+
+impl LocalPortEntry {
+    fn info(&self) -> LocalPortBindingInfo {
+        LocalPortBindingInfo {
+            port_id: self.port_id.clone(),
+            remote_port: self.remote_port,
+            local_port: self.local_port,
+            local_addr: format!("127.0.0.1:{}", self.local_port),
+            label: self.label.clone(),
+            active_connections: self.active_connections.load(Ordering::Relaxed),
+            total_connections: self.total_connections.load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl Drop for LocalPortEntry {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Registry of active client-side TCP port forwards owned by `praxis web`.
+#[derive(Default)]
+pub struct LocalPortForwards {
+    entries: Mutex<HashMap<String, LocalPortEntry>>,
+}
+
+impl LocalPortForwards {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn list(&self) -> Vec<LocalPortBindingInfo> {
+        let guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut items: Vec<LocalPortBindingInfo> =
+            guard.values().map(LocalPortEntry::info).collect();
+        items.sort_by_key(|item| (item.local_port, item.port_id.clone()));
+        items
+    }
+
+    pub fn unbind(&self, port_id: &str) -> bool {
+        let removed = {
+            let mut guard = self
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(port_id)
+        };
+        removed.is_some()
+    }
+}
+
+struct ActiveConnGuard(Arc<AtomicUsize>);
+
+impl ActiveConnGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn valid_port_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// `GET /api/local-ports` — list active client-side loopback TCP forwards.
+pub async fn list_local_handler(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if !state.auth.is_authenticated(&headers, peer.ip()) {
+        return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+    }
+    Json(json!({ "bindings": state.local_ports.list() })).into_response()
+}
+
+/// `POST /api/local-ports` — bind `127.0.0.1:<local_port>` forwarding raw TCP to `port_id`.
+pub async fn bind_local_handler(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<BindLocalPortRequest>,
+) -> Response {
+    if let Err(msg) = state.auth.verify_origin(&headers, peer.ip()) {
+        return (StatusCode::FORBIDDEN, msg).into_response();
+    }
+    if !state.auth.is_authenticated(&headers, peer.ip()) {
+        return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+    }
+    let port_id = req.port_id.trim();
+    if !valid_port_id(port_id) {
+        return (StatusCode::BAD_REQUEST, "invalid port_id").into_response();
+    }
+
+    let info: ForwardedPortInfo = match state
+        .upstream
+        .media_request("ports/get", PortsGetParams { id: port_id })
+        .await
+    {
+        Ok(info) => info,
+        Err(err) => return rpc_lookup_err_response(port_id, &err),
+    };
+    if info.port == 0 {
+        return (StatusCode::BAD_GATEWAY, "forwarded port has invalid port 0").into_response();
+    }
+
+    let requested_port = req.local_port.unwrap_or(info.port);
+
+    {
+        let guard = state
+            .local_ports
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = guard.get(port_id)
+            && (req.local_port.is_none() || existing.local_port == requested_port)
+        {
+            return Json(existing.info()).into_response();
+        }
+        if !guard.contains_key(port_id) && guard.len() >= MAX_LOCAL_FORWARDS {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                format!("maximum of {MAX_LOCAL_FORWARDS} local TCP port forwards reached"),
+            )
+                .into_response();
+        }
+        if requested_port != 0
+            && !req.fallback_ephemeral
+            && guard
+                .values()
+                .any(|entry| entry.port_id != port_id && entry.local_port == requested_port)
+        {
+            return (
+                StatusCode::CONFLICT,
+                format!("local port {requested_port} is already bound to another forward"),
+            )
+                .into_response();
+        }
+    }
+
+    let bind_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, requested_port);
+    let listener = match TcpListener::bind(bind_addr).await {
+        Ok(listener) => listener,
+        Err(err)
+            if err.kind() == std::io::ErrorKind::AddrInUse
+                && requested_port != 0
+                && req.fallback_ephemeral =>
+        {
+            match TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).await {
+                Ok(listener) => listener,
+                Err(fallback_err) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("failed to bind fallback local port: {fallback_err}"),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+            return (
+                StatusCode::CONFLICT,
+                format!("local port {requested_port} is already in use"),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("failed to bind 127.0.0.1:{requested_port}: {err}"),
+            )
+                .into_response();
+        }
+    };
+
+    let bound_port = match listener.local_addr() {
+        Ok(addr) => addr.port(),
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to read bound local port: {err}"),
+            )
+                .into_response();
+        }
+    };
+
+    let active_connections = Arc::new(AtomicUsize::new(0));
+    let total_connections = Arc::new(AtomicU64::new(0));
+    let task_state = Arc::clone(&state);
+    let task_port_id = info.id.clone();
+    let task_remote_port = info.port;
+    let task_active = Arc::clone(&active_connections);
+    let task_total = Arc::clone(&total_connections);
+    let mut shutdown_rx = state.shutdown.clone();
+
+    tracing::info!(
+        port_id = %info.id,
+        local_port = bound_port,
+        remote_port = info.port,
+        "local TCP port forward listening on 127.0.0.1"
+    );
+
+    let task = tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                res = listener.accept() => res,
+            };
+            let (mut tcp, _peer) = match accepted {
+                Ok(pair) => pair,
+                Err(err) => {
+                    tracing::warn!(
+                        port_id = %task_port_id,
+                        local_port = bound_port,
+                        error = %err,
+                        "local TCP port forward accept failed"
+                    );
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            let _ = tcp.set_nodelay(true);
+            task_total.fetch_add(1, Ordering::Relaxed);
+            let conn_state = Arc::clone(&task_state);
+            let conn_port_id = task_port_id.clone();
+            let conn_active = Arc::clone(&task_active);
+            tokio::spawn(async move {
+                let _guard = ActiveConnGuard::enter(&conn_active);
+                let mut upstream =
+                    match open_port_stream(&conn_state, &conn_port_id, task_remote_port).await {
+                        Ok(stream) => stream,
+                        Err((_status, msg)) => {
+                            tracing::debug!(
+                                port_id = %conn_port_id,
+                                local_port = bound_port,
+                                error = %msg,
+                                "local TCP port forward upstream open failed"
+                            );
+                            return;
+                        }
+                    };
+                let _ = tokio::io::copy_bidirectional(&mut tcp, &mut upstream).await;
+            });
+        }
+    });
+
+    let entry = LocalPortEntry {
+        port_id: info.id.clone(),
+        remote_port: info.port,
+        local_port: bound_port,
+        label: info.label,
+        active_connections,
+        total_connections,
+        task,
+    };
+    let response_info = entry.info();
+    let old = {
+        let mut guard = state
+            .local_ports
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(info.id, entry)
+    };
+    drop(old);
+
+    Json(response_info).into_response()
+}
+
+/// `DELETE /api/local-ports/{id}` — stop a client-side loopback TCP forward.
+pub async fn unbind_local_handler(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    AxumPath(port_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(msg) = state.auth.verify_origin(&headers, peer.ip()) {
+        return (StatusCode::FORBIDDEN, msg).into_response();
+    }
+    if !state.auth.is_authenticated(&headers, peer.ip()) {
+        return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
+    }
+    if !valid_port_id(&port_id) {
+        return (StatusCode::BAD_REQUEST, "invalid port_id").into_response();
+    }
+    if state.local_ports.unbind(&port_id) {
+        tracing::info!(port_id = %port_id, "local TCP port forward stopped");
+        Json(json!({ "closed": true, "port_id": port_id })).into_response()
+    } else {
+        (StatusCode::NOT_FOUND, "local port forward not found").into_response()
+    }
 }
 
 #[derive(Serialize)]
@@ -250,53 +602,73 @@ async fn open_remote_tunnel_stream(
     state: &AppState,
     id: &str,
 ) -> std::result::Result<Box<dyn AsyncReadWrite>, (StatusCode, String)> {
-    let raw = state
-        .upstream
-        .open_raw_stream()
-        .await
-        .map_err(|err| (StatusCode::BAD_GATEWAY, err))?;
-    if let Some(mut stderr) = raw.stderr {
-        tokio::spawn(async move {
-            let mut sink = [0u8; 1024];
-            while matches!(stderr.read(&mut sink).await, Ok(n) if n > 0) {}
-        });
+    let mut opened = None;
+    for attempt in 0..2 {
+        let client = state
+            .upstream
+            .tunnel_client()
+            .await
+            .map_err(|err| (StatusCode::BAD_GATEWAY, err))?;
+
+        let mut sub = match client
+            .subscribe::<_, PortsTunnelNotification>(
+                "ports/tunnel",
+                PortsTunnelParams { id },
+                "ports/tunnelUnsubscribe",
+            )
+            .await
+        {
+            Ok(sub) => sub,
+            Err(err) => {
+                let transport_lost = matches!(
+                    err,
+                    RpcClientError::Transport(_) | RpcClientError::RestartNeeded(_)
+                );
+                if transport_lost && attempt == 0 {
+                    state.upstream.invalidate_tunnel_client(&client).await;
+                    continue;
+                }
+                return Err((StatusCode::BAD_GATEWAY, err.to_string()));
+            }
+        };
+
+        let first = match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, sub.next()).await {
+            Ok(Some(Ok(notif))) => notif,
+            Ok(Some(Err(err))) => {
+                if attempt == 0 {
+                    state.upstream.invalidate_tunnel_client(&client).await;
+                    continue;
+                }
+                return Err((StatusCode::BAD_GATEWAY, err.to_string()));
+            }
+            Ok(None) => {
+                if attempt == 0 {
+                    state.upstream.invalidate_tunnel_client(&client).await;
+                    continue;
+                }
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    format!("remote port tunnel closed before handshake for {id}"),
+                ));
+            }
+            Err(_) => {
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    format!("timed out opening remote port tunnel for {id}"),
+                ));
+            }
+        };
+
+        opened = Some((client, sub, first));
+        break;
     }
-    let client = RpcClient::connect_streams(
-        raw.reader,
-        raw.writer,
-        raw._child,
-        "praxis-web-port-tunnel",
-        env!("CARGO_PKG_VERSION"),
-        Some(build_id().to_owned()),
-    )
-    .await
-    .map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string()))?;
-    let client = Arc::new(client);
 
-    let mut sub = client
-        .subscribe::<_, PortsTunnelNotification>(
-            "ports/tunnel",
-            PortsTunnelParams { id },
-            "ports/tunnelUnsubscribe",
+    let (client, mut sub, first) = opened.ok_or_else(|| {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("remote port tunnel unavailable for {id}"),
         )
-        .await
-        .map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string()))?;
-
-    let first = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, sub.next())
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::BAD_GATEWAY,
-                format!("timed out opening remote port tunnel for {id}"),
-            )
-        })?
-        .ok_or_else(|| {
-            (
-                StatusCode::BAD_GATEWAY,
-                format!("remote port tunnel closed before handshake for {id}"),
-            )
-        })?
-        .map_err(|err| (StatusCode::BAD_GATEWAY, err.to_string()))?;
+    })?;
 
     if first.closed {
         let msg = first
@@ -321,6 +693,7 @@ async fn open_remote_tunnel_stream(
     let conn_id = first.conn_id;
     let (client_side, bridge_side) = tokio::io::duplex(REMOTE_DUPLEX_CAPACITY);
     let (mut bridge_read, mut bridge_write) = tokio::io::split(bridge_side);
+    let upstream = Arc::clone(&state.upstream);
 
     tokio::spawn(async move {
         let up_to_local = async {
@@ -355,7 +728,7 @@ async fn open_remote_tunnel_stream(
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         let data_base64 = STANDARD.encode(&buf[..n]);
-                        if write_client
+                        if let Err(err) = write_client
                             .request::<_, Value>(
                                 "ports/tunnelWrite",
                                 PortsTunnelWriteParams {
@@ -364,24 +737,24 @@ async fn open_remote_tunnel_stream(
                                 },
                             )
                             .await
-                            .is_err()
                         {
+                            if matches!(
+                                err,
+                                RpcClientError::Transport(_) | RpcClientError::RestartNeeded(_)
+                            ) {
+                                upstream.invalidate_tunnel_client(&write_client).await;
+                            }
                             break;
                         }
                     }
                 }
             }
-            let _ = write_client
-                .request::<_, Value>(
-                    "ports/tunnelClose",
-                    PortsTunnelCloseParams {
-                        conn_id: write_conn_id,
-                    },
-                )
-                .await;
         };
 
         tokio::join!(up_to_local, local_to_up);
+        let _ = client
+            .request::<_, Value>("ports/tunnelClose", PortsTunnelCloseParams { conn_id })
+            .await;
         drop(client);
     });
 
@@ -1474,6 +1847,7 @@ mod tests {
         let info = ForwardedPortInfo {
             id: "p-1".to_owned(),
             port: 3000,
+            label: None,
         };
         let head = ParsedHttpHead {
             status: StatusCode::OK,

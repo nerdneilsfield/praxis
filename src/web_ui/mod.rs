@@ -20,7 +20,7 @@ use axum::{
     Router,
     extract::DefaultBodyLimit,
     http::StatusCode,
-    routing::{any, get, post},
+    routing::{any, delete, get, post},
 };
 use clap::Args;
 use std::{
@@ -95,6 +95,7 @@ pub struct AppState {
     pub default_workspace: Option<String>,
     pub remote_host: Option<String>,
     pub local_url: String,
+    pub local_ports: Arc<ports::LocalPortForwards>,
     pub shutdown: tokio::sync::watch::Receiver<bool>,
 }
 
@@ -120,6 +121,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(media::upload_handler).layer(DefaultBodyLimit::disable()),
         )
         .route("/api/uploads/status", get(media::upload_status_handler))
+        .route(
+            "/api/local-ports",
+            get(ports::list_local_handler).post(ports::bind_local_handler),
+        )
+        .route("/api/local-ports/{id}", delete(ports::unbind_local_handler))
         .route(
             "/api/ports/{id}",
             any(ports::proxy_handler).layer(DefaultBodyLimit::disable()),
@@ -251,6 +257,7 @@ pub async fn prepare(
         default_workspace,
         remote_host: remote_host.clone(),
         local_url,
+        local_ports: Arc::new(ports::LocalPortForwards::new()),
         shutdown: shutdown_rx,
     });
 

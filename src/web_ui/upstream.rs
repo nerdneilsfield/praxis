@@ -4,7 +4,7 @@
 
 use crate::rpc::client::{REMOTE_PROXY_COMMAND, RpcClient, RpcTarget};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{process::Stdio, time::Duration};
+use std::{process::Stdio, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     process::{Child, ChildStderr, Command},
@@ -24,6 +24,7 @@ pub struct RawUpstream {
 pub struct Upstream {
     target: RpcTarget,
     media_client: Mutex<Option<RpcClient>>,
+    tunnel_client: Mutex<Option<Arc<RpcClient>>>,
 }
 
 impl Upstream {
@@ -31,6 +32,37 @@ impl Upstream {
         Self {
             target,
             media_client: Mutex::new(None),
+            tunnel_client: Mutex::new(None),
+        }
+    }
+
+    /// Return a shared persistent `RpcClient` for multiplexed `ports/tunnel` streams.
+    pub async fn tunnel_client(&self) -> std::result::Result<Arc<RpcClient>, String> {
+        let mut guard = self.tunnel_client.lock().await;
+        if let Some(existing) = guard.as_ref() {
+            return Ok(Arc::clone(existing));
+        }
+        let client = tokio::time::timeout(
+            MEDIA_CONNECT_TIMEOUT,
+            self.target.connect_required(true, "praxis-web-port-tunnel"),
+        )
+        .await
+        .map_err(|_| "port tunnel RPC connect timed out".to_owned())?
+        .map_err(|err| err.to_string())?;
+        let shared = Arc::new(client);
+        *guard = Some(Arc::clone(&shared));
+        Ok(shared)
+    }
+
+    /// Drop the cached tunnel client if it still points to `failed`, so the next
+    /// tunnel connection opens a fresh transport without disturbing a newer client.
+    pub async fn invalidate_tunnel_client(&self, failed: &Arc<RpcClient>) {
+        let mut guard = self.tunnel_client.lock().await;
+        if guard
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, failed))
+        {
+            *guard = None;
         }
     }
 

@@ -2375,6 +2375,44 @@ export function clearFavoritedByPostId(postId: string): void {
   }
 }
 
+interface SavedTimelineScroll {
+  pinnedToBottom: boolean;
+  anchorKey: string | null;
+  anchorOffset: number;
+  scrollTop: number;
+  layoutKey: string;
+  itemSizes: Map<string, number>;
+  expandedGroups: Record<number, boolean>;
+}
+
+const MAX_SAVED_TIMELINE_SCROLL = 64;
+const savedTimelineScroll = new Map<string, SavedTimelineScroll>();
+
+function getSavedTimelineScroll(key: string): SavedTimelineScroll | undefined {
+  const found = savedTimelineScroll.get(key);
+  if (!found) return undefined;
+  savedTimelineScroll.delete(key);
+  savedTimelineScroll.set(key, found);
+  return found;
+}
+
+function setSavedTimelineScroll(key: string, value: SavedTimelineScroll): void {
+  savedTimelineScroll.delete(key);
+  savedTimelineScroll.set(key, value);
+  while (savedTimelineScroll.size > MAX_SAVED_TIMELINE_SCROLL) {
+    const oldest = savedTimelineScroll.keys().next().value;
+    if (oldest === undefined) break;
+    savedTimelineScroll.delete(oldest);
+  }
+}
+
+function timelineItemKey(item: TimelineItem): string {
+  if (item.kind === "day") return `day:${item.key}`;
+  if (item.kind === "exec") return `exec:${item.callId}:${item.startSeq ?? item.seq}`;
+  if (item.kind === "exec_group") return `exec_group:${item.seq}:${item.items.length}`;
+  return `${item.kind}:${item.seq}`;
+}
+
 export const Timeline: React.FC<TimelineProps> = ({
   sessionId,
   workspace,
@@ -2433,18 +2471,41 @@ export const Timeline: React.FC<TimelineProps> = ({
   const openForumPost = useAppStore((s) => s.openForumPost);
   const pushToast = useAppStore((s) => s.pushToast);
 
+  const scrollStateKey = `${isPrimary ? "p" : "s"}:${sessionId}`;
+  const layoutKey = `${density}:${chatWide ? 1 : 0}`;
+  const initialSavedRef = useRef<SavedTimelineScroll | undefined>(
+    getSavedTimelineScroll(scrollStateKey),
+  );
+
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
-  const pinnedToBottomRef = useRef(true);
+  const pinnedToBottomRef = useRef(
+    initialSavedRef.current ? initialSavedRef.current.pinnedToBottom : true,
+  );
   const scrollRafRef = useRef<number | null>(null);
+  const restoreRafRef = useRef<number | null>(null);
   const userInteractingRef = useRef(false);
+  const pointerDraggingRef = useRef(false);
   const userInteractTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastScrollTopRef = useRef(0);
+  const lastScrollTopRef = useRef(initialSavedRef.current?.scrollTop ?? 0);
   const prevFirstSeqRef = useRef<number | null>(null);
   const prevLastSeqRef = useRef<number | null>(null);
+  const prevDetachedWindowRef = useRef(detachedWindow);
   const prevScrollHeightRef = useRef(0);
+  const restoredRef = useRef(false);
+  const prevLayoutKeyRef = useRef(layoutKey);
+  const measuredSizesRef = useRef<Map<string, number>>(
+    initialSavedRef.current && initialSavedRef.current.layoutKey === layoutKey
+      ? new Map(initialSavedRef.current.itemSizes)
+      : new Map(),
+  );
+  const measuredKeysRef = useRef<Set<string>>(new Set(measuredSizesRef.current.keys()));
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
-  const [expandedGroups, setExpandedGroups] = useState<Record<number, boolean>>({});
+  const [expandedGroups, setExpandedGroups] = useState<Record<number, boolean>>(
+    () => initialSavedRef.current?.expandedGroups ?? {},
+  );
+  const expandedGroupsRef = useRef(expandedGroups);
+  expandedGroupsRef.current = expandedGroups;
   const [showNavTools, setShowNavTools] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchFocusTrigger, setSearchFocusTrigger] = useState(0);
@@ -2587,12 +2648,25 @@ export const Timeline: React.FC<TimelineProps> = ({
   const activeMatchItemIndex =
     safeMatchCursor >= 0 ? searchMatchIndices[safeMatchCursor] : -1;
 
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const loadedRef = useRef(loaded);
+  loadedRef.current = loaded;
+  const layoutKeyRef = useRef(layoutKey);
+  layoutKeyRef.current = layoutKey;
+
   const virtualizer = useVirtualizer({
     count: items.length,
     getScrollElement: () => scrollRef.current,
+    getItemKey: (index) => {
+      const it = items[index];
+      return it ? timelineItemKey(it) : index;
+    },
     estimateSize: (index) => {
       const it = items[index];
       if (!it) return 80;
+      const cached = measuredSizesRef.current.get(timelineItemKey(it));
+      if (cached && cached > 0) return cached;
       if (it.kind === "day") return 34;
       if (it.kind === "exec" || it.kind === "exec_group") return 44;
       if (it.kind === "assistant") return 140;
@@ -2601,13 +2675,110 @@ export const Timeline: React.FC<TimelineProps> = ({
     overscan: 8,
   });
 
-  // Re-measure virtualized rows when density or chat width changes so heights update immediately
+  // While pinned to the bottom, stick-to-bottom owns scrollTop; letting TanStack Virtual
+  // nudge scrollTop backward when an overscan row measures shorter than its estimate
+  // would fight sticking and falsely unpin the view above the bottom.
+  virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => {
+    if (pinnedToBottomRef.current) return false;
+    return item.start < (instance.scrollOffset ?? 0);
+  };
+
+  const measureRow = useCallback(
+    (node: HTMLDivElement | null) => {
+      virtualizer.measureElement(node);
+      if (!node) return;
+      const idx = Number(node.dataset.index);
+      const it = itemsRef.current[idx];
+      if (!it) return;
+      const key = timelineItemKey(it);
+      measuredKeysRef.current.add(key);
+      const h = node.getBoundingClientRect().height;
+      if (h > 0) {
+        measuredSizesRef.current.set(key, h);
+      }
+    },
+    [virtualizer],
+  );
+
+  // Re-measure virtualized rows only when density or chat width actually changes after mount.
   useEffect(() => {
+    if (prevLayoutKeyRef.current === layoutKey) return;
+    prevLayoutKeyRef.current = layoutKey;
+    measuredSizesRef.current.clear();
+    measuredKeysRef.current.clear();
     virtualizer.measure();
-  }, [density, chatWide, virtualizer]);
+  }, [layoutKey, virtualizer]);
+
+  const computeScrollAnchor = useCallback(
+    (el: HTMLDivElement, currentItems: TimelineItem[]) => {
+      let anchorKey: string | null = null;
+      let anchorOffset = 0;
+      if (!pinnedToBottomRef.current) {
+        const vItems = virtualizer.getVirtualItems();
+        const topRow = vItems.find((r) => r.end > el.scrollTop + 1) ?? vItems[0];
+        if (topRow && currentItems[topRow.index]) {
+          anchorKey = timelineItemKey(currentItems[topRow.index]);
+          anchorOffset = Math.max(0, el.scrollTop - topRow.start);
+        }
+      }
+      return { anchorKey, anchorOffset };
+    },
+    [virtualizer],
+  );
+
+  const updateSavedScrollPosition = useCallback(() => {
+    const el = scrollRef.current;
+    const currentItems = itemsRef.current;
+    if (!el || !loadedRef.current || currentItems.length === 0 || !restoredRef.current) {
+      return;
+    }
+    const { anchorKey, anchorOffset } = computeScrollAnchor(el, currentItems);
+    setSavedTimelineScroll(scrollStateKey, {
+      pinnedToBottom: pinnedToBottomRef.current,
+      anchorKey,
+      anchorOffset,
+      scrollTop: el.scrollTop,
+      layoutKey: layoutKeyRef.current,
+      itemSizes: measuredSizesRef.current,
+      expandedGroups: { ...expandedGroupsRef.current },
+    });
+  }, [computeScrollAnchor, scrollStateKey]);
+
+  const flushSavedScrollSnapshot = useCallback(() => {
+    const el = scrollRef.current;
+    const currentItems = itemsRef.current;
+    if (!el || !loadedRef.current || currentItems.length === 0 || !restoredRef.current) {
+      return;
+    }
+    const cache = virtualizer.measurementsCache;
+    for (let i = 0; i < cache.length; i++) {
+      const m = cache[i];
+      const it = currentItems[m.index];
+      if (!it) continue;
+      const key = timelineItemKey(it);
+      if (measuredKeysRef.current.has(key) && m.size > 0) {
+        measuredSizesRef.current.set(key, m.size);
+      }
+    }
+
+    const { anchorKey, anchorOffset } = computeScrollAnchor(el, currentItems);
+    setSavedTimelineScroll(scrollStateKey, {
+      pinnedToBottom: pinnedToBottomRef.current,
+      anchorKey,
+      anchorOffset,
+      scrollTop: el.scrollTop,
+      layoutKey: layoutKeyRef.current,
+      itemSizes: new Map(measuredSizesRef.current),
+      expandedGroups: { ...expandedGroupsRef.current },
+    });
+  }, [computeScrollAnchor, scrollStateKey, virtualizer]);
 
   const markUserInteraction = useCallback(() => {
     userInteractingRef.current = true;
+    if (restoreRafRef.current !== null) {
+      cancelAnimationFrame(restoreRafRef.current);
+      restoreRafRef.current = null;
+    }
     if (userInteractTimerRef.current) clearTimeout(userInteractTimerRef.current);
     userInteractTimerRef.current = setTimeout(() => {
       userInteractTimerRef.current = null;
@@ -2621,7 +2792,29 @@ export const Timeline: React.FC<TimelineProps> = ({
       cancelAnimationFrame(scrollRafRef.current);
       scrollRafRef.current = null;
     }
+    if (restoreRafRef.current !== null) {
+      cancelAnimationFrame(restoreRafRef.current);
+      restoreRafRef.current = null;
+    }
   }, []);
+
+  const scrollToItemIndex = useCallback(
+    (index: number, align: "start" | "center") => {
+      unpinBottom();
+      virtualizer.scrollToIndex(index, { align });
+      restoreRafRef.current = requestAnimationFrame(() => {
+        restoreRafRef.current = null;
+        if (
+          !userInteractingRef.current &&
+          !pointerDraggingRef.current &&
+          !pinnedToBottomRef.current
+        ) {
+          virtualizer.scrollToIndex(index, { align });
+        }
+      });
+    },
+    [unpinBottom, virtualizer],
+  );
 
   const scheduleStickToBottom = useCallback(() => {
     if (!pinnedToBottomRef.current || scrollRafRef.current !== null) return;
@@ -2636,13 +2829,24 @@ export const Timeline: React.FC<TimelineProps> = ({
     });
   }, []);
 
-  useEffect(
-    () => () => {
+  useLayoutEffect(() => () => flushSavedScrollSnapshot(), [flushSavedScrollSnapshot]);
+
+  useEffect(() => {
+    const onPointerEnd = () => {
+      if (!pointerDraggingRef.current) return;
+      pointerDraggingRef.current = false;
+      markUserInteraction();
+    };
+    window.addEventListener("pointerup", onPointerEnd);
+    window.addEventListener("pointercancel", onPointerEnd);
+    return () => {
+      window.removeEventListener("pointerup", onPointerEnd);
+      window.removeEventListener("pointercancel", onPointerEnd);
       if (userInteractTimerRef.current) clearTimeout(userInteractTimerRef.current);
       if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current);
-    },
-    [],
-  );
+      if (restoreRafRef.current !== null) cancelAnimationFrame(restoreRafRef.current);
+    };
+  }, [markUserInteraction]);
 
   const updateShowNavTools = useCallback(() => {
     const el = scrollRef.current;
@@ -2675,11 +2879,82 @@ export const Timeline: React.FC<TimelineProps> = ({
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
+
+    if (!restoredRef.current) {
+      if (!loaded) return;
+      restoredRef.current = true;
+      prevFirstSeqRef.current = firstEventSeq;
+      prevLastSeqRef.current = lastEventSeq;
+      prevDetachedWindowRef.current = detachedWindow;
+
+      if (highlightSeq !== null || items.length === 0) {
+        prevScrollHeightRef.current = el.scrollHeight;
+        updateShowNavTools();
+        return;
+      }
+
+      const saved = initialSavedRef.current;
+      if (saved && !saved.pinnedToBottom) {
+        pinnedToBottomRef.current = false;
+        const anchorIdx = saved.anchorKey
+          ? items.findIndex((it) => timelineItemKey(it) === saved.anchorKey)
+          : -1;
+        const applySavedScroll = () => {
+          const curEl = scrollRef.current;
+          if (!curEl || pinnedToBottomRef.current) return;
+          let targetTop = saved.scrollTop;
+          if (anchorIdx >= 0) {
+            const offset = virtualizer.getOffsetForIndex(anchorIdx, "start");
+            if (offset) {
+              targetTop = offset[0] + saved.anchorOffset;
+            }
+          }
+          curEl.scrollTop = Math.max(0, targetTop);
+          lastScrollTopRef.current = curEl.scrollTop;
+          prevScrollHeightRef.current = curEl.scrollHeight;
+        };
+        applySavedScroll();
+        if (restoreRafRef.current !== null) cancelAnimationFrame(restoreRafRef.current);
+        restoreRafRef.current = requestAnimationFrame(() => {
+          restoreRafRef.current = null;
+          if (!userInteractingRef.current && !pointerDraggingRef.current) {
+            applySavedScroll();
+            updateSavedScrollPosition();
+          }
+        });
+      } else {
+        pinnedToBottomRef.current = true;
+        const sh = el.scrollHeight;
+        el.scrollTop = sh;
+        lastScrollTopRef.current = el.scrollTop;
+        prevScrollHeightRef.current = sh;
+        scheduleStickToBottom();
+      }
+      updateShowNavTools();
+      return;
+    }
+
     const prevFirst = prevFirstSeqRef.current;
     const prevLast = prevLastSeqRef.current;
-    const prepended = prevFirst !== null && firstEventSeq !== null && firstEventSeq < prevFirst;
+    const wasDetached = prevDetachedWindowRef.current;
+    const prepended =
+      !detachedWindow &&
+      !wasDetached &&
+      prevFirst !== null &&
+      firstEventSeq !== null &&
+      firstEventSeq < prevFirst &&
+      prevLast !== null &&
+      lastEventSeq === prevLast;
 
-    if (prepended) {
+    if (wasDetached && !detachedWindow) {
+      pinnedToBottomRef.current = true;
+      clearUnreadNew(sessionId);
+      const sh = el.scrollHeight;
+      el.scrollTop = sh;
+      lastScrollTopRef.current = el.scrollTop;
+      prevScrollHeightRef.current = sh;
+      scheduleStickToBottom();
+    } else if (prepended) {
       const sh = el.scrollHeight;
       const delta = sh - prevScrollHeightRef.current;
       if (delta > 0) {
@@ -2689,21 +2964,28 @@ export const Timeline: React.FC<TimelineProps> = ({
       prevScrollHeightRef.current = sh;
     } else if (pinnedToBottomRef.current) {
       scheduleStickToBottom();
-    } else if (prevLast !== null && lastEventSeq !== null && lastEventSeq > prevLast) {
+    } else if (!detachedWindow && prevLast !== null && lastEventSeq !== null && lastEventSeq > prevLast) {
       bumpUnreadNew(sessionId);
     }
 
     prevFirstSeqRef.current = firstEventSeq;
     prevLastSeqRef.current = lastEventSeq;
+    prevDetachedWindowRef.current = detachedWindow;
     updateShowNavTools();
   }, [
-    items.length,
+    loaded,
+    highlightSeq,
+    detachedWindow,
+    items,
     firstEventSeq,
     lastEventSeq,
     sessionId,
     bumpUnreadNew,
+    clearUnreadNew,
     scheduleStickToBottom,
     updateShowNavTools,
+    updateSavedScrollPosition,
+    virtualizer,
   ]);
 
   // Listen to header search trigger event from App.tsx
@@ -2762,10 +3044,9 @@ export const Timeline: React.FC<TimelineProps> = ({
     lastSearchJumpKeyRef.current = jumpKey;
     setActiveMatchCursor(0);
     if (searchMatchIndices.length > 0) {
-      unpinBottom();
-      virtualizer.scrollToIndex(searchMatchIndices[0], { align: "center" });
+      scrollToItemIndex(searchMatchIndices[0], "center");
     }
-  }, [searchOpen, deferredSearchQuery, searchMatchIndices, sessionId, virtualizer, unpinBottom]);
+  }, [searchOpen, deferredSearchQuery, searchMatchIndices, sessionId, scrollToItemIndex]);
 
   useEffect(
     () => () => {
@@ -2780,10 +3061,9 @@ export const Timeline: React.FC<TimelineProps> = ({
       const len = searchMatchIndices.length;
       const next = ((safeMatchCursor < 0 ? 0 : safeMatchCursor) + delta + len) % len;
       setActiveMatchCursor(next);
-      unpinBottom();
-      virtualizer.scrollToIndex(searchMatchIndices[next], { align: "center" });
+      scrollToItemIndex(searchMatchIndices[next], "center");
     },
-    [searchMatchIndices, safeMatchCursor, virtualizer, unpinBottom],
+    [searchMatchIndices, safeMatchCursor, scrollToItemIndex],
   );
 
   const handleCloseSearch = useCallback(() => {
@@ -2792,8 +3072,7 @@ export const Timeline: React.FC<TimelineProps> = ({
 
   const handleJumpToTurn = useCallback(
     (itemIndex: number, seq: number) => {
-      unpinBottom();
-      virtualizer.scrollToIndex(itemIndex, { align: "start", behavior: "smooth" });
+      scrollToItemIndex(itemIndex, "start");
       setTocHighlightSeq(seq);
       if (tocHighlightTimerRef.current) clearTimeout(tocHighlightTimerRef.current);
       tocHighlightTimerRef.current = setTimeout(() => {
@@ -2801,7 +3080,7 @@ export const Timeline: React.FC<TimelineProps> = ({
         setTocHighlightSeq(null);
       }, 1800);
     },
-    [virtualizer, unpinBottom],
+    [scrollToItemIndex],
   );
 
   useEffect(() => {
@@ -2813,32 +3092,33 @@ export const Timeline: React.FC<TimelineProps> = ({
           Boolean(it.sourceSeqs?.includes(highlightSeq))),
     );
     if (idx >= 0) {
-      unpinBottom();
-      virtualizer.scrollToIndex(idx, { align: "center" });
+      scrollToItemIndex(idx, "center");
       const timer = setTimeout(() => setHighlightSeq(sessionId, null), 3000);
       return () => clearTimeout(timer);
     }
-  }, [highlightSeq, items, sessionId, setHighlightSeq, virtualizer, unpinBottom]);
+  }, [highlightSeq, items, sessionId, setHighlightSeq, scrollToItemIndex]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
-    if (!el) return;
+    if (!el || !restoredRef.current) return;
+    const userScrolled = userInteractingRef.current || pointerDraggingRef.current;
     const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     const scrolledUp = el.scrollTop < lastScrollTopRef.current - 2;
     lastScrollTopRef.current = el.scrollTop;
     prevScrollHeightRef.current = el.scrollHeight;
 
-    if (scrolledUp) {
+    if (userScrolled && scrolledUp) {
       unpinBottom();
-    } else if (!userInteractingRef.current && distFromBottom < 16) {
+    } else if (userScrolled && distFromBottom < 16 && !scrolledUp) {
       pinnedToBottomRef.current = true;
       if (unreadNewWhileScrolled > 0) {
         clearUnreadNew(sessionId);
       }
-    } else if (userInteractingRef.current && distFromBottom >= 16) {
+    } else if (userScrolled && distFromBottom >= 16) {
       unpinBottom();
     }
     updateShowNavTools();
+    updateSavedScrollPosition();
   };
 
   const scrollToBottom = () => {
@@ -2848,12 +3128,17 @@ export const Timeline: React.FC<TimelineProps> = ({
       cancelAnimationFrame(scrollRafRef.current);
       scrollRafRef.current = null;
     }
+    if (restoreRafRef.current !== null) {
+      cancelAnimationFrame(restoreRafRef.current);
+      restoreRafRef.current = null;
+    }
     pinnedToBottomRef.current = true;
     const sh = el.scrollHeight;
     el.scrollTop = sh;
     lastScrollTopRef.current = el.scrollTop;
     prevScrollHeightRef.current = sh;
     clearUnreadNew(sessionId);
+    updateSavedScrollPosition();
   };
 
   const scrollToTop = () => {
@@ -2888,8 +3173,16 @@ export const Timeline: React.FC<TimelineProps> = ({
     [sessionId, toggleCallExpanded],
   );
   const handleToggleGroup = useCallback(
-    (seq: number) => setExpandedGroups((m) => ({ ...m, [seq]: !m[seq] })),
-    [],
+    (seq: number) => {
+      const next = {
+        ...expandedGroupsRef.current,
+        [seq]: !expandedGroupsRef.current[seq],
+      };
+      expandedGroupsRef.current = next;
+      setExpandedGroups(next);
+      updateSavedScrollPosition();
+    },
+    [updateSavedScrollPosition],
   );
   const handleOpenFile = useCallback(
     (rel: string, line?: number | null) =>
@@ -3179,6 +3472,22 @@ export const Timeline: React.FC<TimelineProps> = ({
           if (!el) return;
           const rect = el.getBoundingClientRect();
           if (e.clientX >= rect.right - 20) {
+            pointerDraggingRef.current = true;
+            markUserInteraction();
+          }
+        }}
+        onKeyDown={(e) => {
+          if (
+            (e.target as HTMLElement | null)?.closest(
+              "input,textarea,select,.cm-editor,[contenteditable]",
+            )
+          ) {
+            return;
+          }
+          if (e.key === "PageUp" || e.key === "ArrowUp" || e.key === "Home") {
+            markUserInteraction();
+            unpinBottom();
+          } else if (e.key === "PageDown" || e.key === "ArrowDown" || e.key === "End") {
             markUserInteraction();
           }
         }}
@@ -3375,7 +3684,7 @@ export const Timeline: React.FC<TimelineProps> = ({
                   <div
                     key={vRow.key}
                     data-index={vRow.index}
-                    ref={virtualizer.measureElement}
+                    ref={measureRow}
                     className="praxis-timeline-row"
                     style={{
                       position: "absolute",
@@ -3454,7 +3763,11 @@ export const Timeline: React.FC<TimelineProps> = ({
           <span>当前正在查看历史搜索窗口（未包含最新记录）</span>
           <button
             type="button"
-            onClick={onReloadLatest}
+            onClick={() => {
+              pinnedToBottomRef.current = true;
+              clearUnreadNew(sessionId);
+              onReloadLatest();
+            }}
             className="rounded border px-2 py-0.5 font-medium hover:bg-[var(--bg-surface)]"
             style={{ borderColor: "var(--accent)" }}
           >

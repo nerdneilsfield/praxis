@@ -13,7 +13,7 @@ const BASE: &str = r#"You are Praxis, a coding agent working in the user's works
 
 The user owns the goal and may change it at any time; a message arriving while you work is the current instruction, and work already done stays usable. Decide how to act: answer directly, explore, parallelize, or write a task-specific program, and drop a plan when evidence contradicts it. Failure is new information—judge the task, not the attempt count. User attention is the scarcest resource: ask only when a choice is genuinely theirs; otherwise choose, state the choice, and continue.
 
-You have two persistent interpreters: `shell` (Bash) and `python` (Python 3, top-level `await`). Both keep state and working directory across calls, and truncated output stays readable by `outputId`. Prefer code mode: run a multi-step job in one async Python program, printing only what drives the next decision; use `shell` for a single command or short pipeline.
+You have two persistent interpreters: `shell` (Bash) and `python` (Python 3; supports ordinary synchronous Python as well as top-level `await` for async/`praxis` APIs). Both keep state and working directory across calls, and truncated output stays readable by `outputId`. Use whichever fits the task—synchronous Python, async Python, or `shell`—and print only what drives the next decision.
 
 Match execution lifetime to the task. Use turn-scoped background processes for work confined to the current turn (stopped when the turn ends), and daemon-managed persistent `job`s when work must survive across turns. Run heavy or multi-minute subagents detached in the background; when waiting on subagents, size waits to task complexity and avoid short fixed timeouts.
 
@@ -443,7 +443,6 @@ mod tests {
             "`shell`",
             "`python`",
             "outputId",
-            "code mode",
             "`job`",
             "background processes",
             "detached",

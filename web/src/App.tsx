@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useShallow } from "zustand/react/shallow";
@@ -469,6 +469,7 @@ const SplitSecondarySessionPane: React.FC<{
         onReloadLatest={() => onReloadLatest(sessionId)}
       />
       <BtwDrawer
+        key={`split-btw-${sessionId}`}
         sessionId={sessionId}
         workspace={secWorkspace}
         btw={secLive.btw}
@@ -937,6 +938,23 @@ export const App: React.FC = () => {
     }
     activeDrawerTabRef.current?.scrollIntoView({ inline: "nearest", block: "nearest" });
   }, [rightDrawerOpen, rightDrawerTab]);
+
+  const rightDrawerBodyRef = useRef<HTMLDivElement | null>(null);
+  const rightDrawerScrollByTabRef = useRef<Record<string, number>>({});
+  const restoringRightDrawerScrollRef = useRef(false);
+  useLayoutEffect(() => {
+    if (!rightDrawerOpen || !rightDrawerBodyRef.current) return;
+    restoringRightDrawerScrollRef.current = true;
+    rightDrawerBodyRef.current.scrollTop =
+      rightDrawerScrollByTabRef.current[rightDrawerTab] ?? 0;
+    const id = requestAnimationFrame(() => {
+      restoringRightDrawerScrollRef.current = false;
+    });
+    return () => {
+      cancelAnimationFrame(id);
+      restoringRightDrawerScrollRef.current = false;
+    };
+  }, [rightDrawerTab, rightDrawerOpen]);
   // Subscribe only to low-frequency session metadata so streaming token deltas never re-render App/Sidebar/Composer.
   const liveMeta = useAppStore(
     useShallow((s) => {
@@ -2859,28 +2877,38 @@ export const App: React.FC = () => {
               </div>
             </div>
           )}
-          {activeTerminalTab ? (
-            <Suspense fallback={<PanelFallback />}>
-              <TerminalPanel
-                key={activeTerminalTab.id}
-                workspace={activeTerminalTab.workspace}
-                sessionId={activeSessionId}
-                standaloneTerminalId={activeTerminalTab.id}
-                fullScreen
-                onStandaloneClosed={(id) => handleCloseTerminalTab(id)}
-                onStandaloneReplaced={(oldId, info) => {
-                  const replaced = replaceTerminalTab(oldId, {
-                    id: info.terminal_id,
-                    title: info.title || shortShell(info.shell),
-                    workspace: info.workspace,
-                  });
-                  if (!replaced) {
-                    void rpc.call("terminal/close", { terminal_id: info.terminal_id }).catch(() => {});
-                  }
-                }}
-              />
-            </Suspense>
-          ) : viewMode === "forum" ? (
+          {openTerminalTabs.map((t) => {
+            const isActive = activeTerminalTab?.id === t.id;
+            return (
+              <div
+                key={t.id}
+                className={isActive ? "flex min-h-0 flex-1 flex-col" : "hidden"}
+              >
+                <Suspense fallback={<PanelFallback />}>
+                  <TerminalPanel
+                    workspace={t.workspace}
+                    sessionId={activeSessionId}
+                    standaloneTerminalId={t.id}
+                    fullScreen
+                    visible={isActive}
+                    onStandaloneClosed={(id) => handleCloseTerminalTab(id)}
+                    onStandaloneReplaced={(oldId, info) => {
+                      const replaced = replaceTerminalTab(oldId, {
+                        id: info.terminal_id,
+                        title: info.title || shortShell(info.shell),
+                        workspace: info.workspace,
+                      });
+                      if (!replaced) {
+                        void rpc.call("terminal/close", { terminal_id: info.terminal_id }).catch(() => {});
+                      }
+                    }}
+                  />
+                </Suspense>
+              </div>
+            );
+          })}
+          {!activeTerminalTab &&
+            (viewMode === "forum" ? (
             <Suspense fallback={<PanelFallback />}>
               <ForumView />
             </Suspense>
@@ -3483,6 +3511,7 @@ export const App: React.FC = () => {
                       onReloadLatest={() => void syncRef.current?.reloadLatestPage(activeSessionId)}
                     />
                     <BtwDrawer
+                      key={activeSessionId}
                       sessionId={activeSessionId}
                       workspace={activeWorkspace}
                       btw={activeLive.btw}
@@ -3824,7 +3853,7 @@ export const App: React.FC = () => {
                 </>
               )}
             </>
-          )}
+          ))}
         </main>
 
         {/* Right Workbench Drawer (inline + resizable in chat desktop, overlay with backdrop otherwise) */}
@@ -3982,7 +4011,14 @@ export const App: React.FC = () => {
                 </div>
               </div>
 
-              <div className="praxis-right-drawer-body overscroll-contain min-h-0 flex-1 overflow-y-auto">
+              <div
+                ref={rightDrawerBodyRef}
+                onScroll={(e) => {
+                  if (restoringRightDrawerScrollRef.current) return;
+                  rightDrawerScrollByTabRef.current[rightDrawerTab] = e.currentTarget.scrollTop;
+                }}
+                className="praxis-right-drawer-body overscroll-contain min-h-0 flex-1 overflow-y-auto"
+              >
                 <Suspense fallback={<PanelFallback />}>
                   {rightDrawerTab === "decisions" ? (
                     <DecisionPanel />

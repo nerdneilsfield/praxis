@@ -1,4 +1,4 @@
-import React, { useRef } from "react";
+import React, { useEffect, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { GitFork, Loader2, RotateCcw, Send, Square, Trash2, X } from "lucide-react";
 import { rpc } from "../../rpc/client";
@@ -21,6 +21,23 @@ export const BtwDrawer: React.FC<{
   const pushToast = useAppStore((s) => s.pushToast);
   const chatWide = useAppStore((s) => s.chatWide);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const listScrollRef = useRef<HTMLDivElement | null>(null);
+  const pinnedToBottomRef = useRef(true);
+  const prevTurnCountRef = useRef(btw.turns.length);
+
+  useEffect(() => {
+    if (!btw.open) return;
+    const el = listScrollRef.current;
+    if (!el) return;
+    const addedTurn = btw.turns.length > prevTurnCountRef.current;
+    prevTurnCountRef.current = btw.turns.length;
+    if (addedTurn) {
+      pinnedToBottomRef.current = true;
+    }
+    if (pinnedToBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [btw.open, btw.turns.length, btw.streamingAnswer, btw.running, btw.error]);
 
   if (!btw.open) return null;
 
@@ -102,7 +119,15 @@ export const BtwDrawer: React.FC<{
           </div>
         </div>
 
-        <div className="mb-2 min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain">
+        <div
+          ref={listScrollRef}
+          onScroll={() => {
+            const el = listScrollRef.current;
+            if (!el) return;
+            pinnedToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+          }}
+          className="mb-2 min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain"
+        >
           {btw.turns.map((t, idx) => {
             const isLast = idx === btw.turns.length - 1;
             const body = isLast && btw.running ? btw.streamingAnswer : t.answer;

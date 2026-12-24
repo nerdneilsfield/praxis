@@ -11,7 +11,7 @@ A Python subprocess does not inherit the host channel unless you pass `pass_fds=
 
 ## Code mode
 
-Write one program for the whole multi-step job and run independent steps together. Everything below runs as is in the python interpreter.
+Write synchronous Python (`pathlib`, `subprocess.run`, etc.) whenever it is simpler; `await` / `asyncio` is only needed when calling async `praxis.*` APIs or running concurrent coroutines. Top-level `await` works directly when you do use it:
 
 ```python
 import asyncio

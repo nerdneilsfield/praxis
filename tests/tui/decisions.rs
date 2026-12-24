@@ -78,10 +78,13 @@ fn a_session_that_waits_for_a_decision_is_offered_and_asks_when_opened() {
     ui.send("\r");
 
     // The question is put again, with what happens when nobody answers.
-    let screen = ui.wait("确认写入 · MEMORY.md");
-    assert!(
-        screen.contains("剩余 ") && screen.contains("到期后拒绝"),
-        "{screen}"
+    ui.wait_for(
+        |screen| {
+            screen.contains("确认写入 · MEMORY.md")
+                && screen.contains("剩余 ")
+                && screen.contains("到期后拒绝")
+        },
+        "确认写入 · MEMORY.md with expiry countdown",
     );
     ui.send("n");
     ui.wait("● 空闲");

@@ -87,6 +87,29 @@ const CsvTableWorkbench = lazy(() => import("./CsvTableWorkbench"));
 
 const HTML_SCRIPTS_PREF_KEY = "praxis:html-preview-allow-scripts";
 const OVERSIZED_PREVIEW_BYTES = 256 * 1024;
+const SAVED_EDITOR_VIEW_CAP = 128;
+
+const savedEditorViewState = new Map<string, { cursorPos: number; scrollTop: number }>();
+
+function getSavedEditorView(key: string) {
+  const entry = savedEditorViewState.get(key);
+  if (!entry) return undefined;
+  savedEditorViewState.delete(key);
+  savedEditorViewState.set(key, entry);
+  return entry;
+}
+
+function setSavedEditorView(key: string, state: { cursorPos: number; scrollTop: number }) {
+  if (savedEditorViewState.has(key)) {
+    savedEditorViewState.delete(key);
+  }
+  savedEditorViewState.set(key, state);
+  while (savedEditorViewState.size > SAVED_EDITOR_VIEW_CAP) {
+    const oldest = savedEditorViewState.keys().next().value;
+    if (oldest === undefined) break;
+    savedEditorViewState.delete(oldest);
+  }
+}
 
 const KNOWN_BINARY_EXTS = new Set([
   "zip",
@@ -1019,6 +1042,8 @@ export const FileWorkbenchPanel: React.FC<{
   );
   const activeTabRef = useRef<OpenFileTab | null>(activeTab);
   activeTabRef.current = activeTab;
+  const workspaceRef = useRef(workspace);
+  workspaceRef.current = workspace;
   const dirty = Boolean(activeTab && !isTabReadOnly(activeTab) && activeTab.content !== activeTab.savedContent);
   const hasAnyDirty = useMemo(
     () => tabs.some((t) => !isTabReadOnly(t) && t.content !== t.savedContent),
@@ -1875,6 +1900,52 @@ export const FileWorkbenchPanel: React.FC<{
     return { text: matched.join("\n"), count: matched.length, total: lines.length };
   }, [activeTab?.path, activeTab?.logFilter, activeTab?.content]);
 
+  const filteredLogInfoRef = useRef(filteredLogInfo);
+  filteredLogInfoRef.current = filteredLogInfo;
+  const restoringEditorRef = useRef(false);
+
+  const persistEditorViewState = useCallback((view: EditorView) => {
+    if (restoringEditorRef.current || filteredLogInfoRef.current) return;
+    const tab = activeTabRef.current;
+    if (!tab) return;
+    setSavedEditorView(`${workspaceRef.current}::${tab.path}`, {
+      cursorPos: view.state.selection.main.head,
+      scrollTop: view.scrollDOM.scrollTop,
+    });
+  }, []);
+
+  const handleCreateEditor = useCallback(
+    (view: EditorView) => {
+      const tab = activeTabRef.current;
+      if (tab?.pendingLine) {
+        jumpToPendingLine(view);
+        return;
+      }
+      if (filteredLogInfoRef.current || !tab) return;
+      const saved = getSavedEditorView(`${workspaceRef.current}::${tab.path}`);
+      if (!saved) return;
+      restoringEditorRef.current = true;
+      const clamped = Math.max(0, Math.min(saved.cursorPos, view.state.doc.length));
+      view.dispatch({ selection: { anchor: clamped } });
+      requestAnimationFrame(() => {
+        if (cmRef.current?.view === view) {
+          view.scrollDOM.scrollTop = saved.scrollTop;
+        }
+        restoringEditorRef.current = false;
+      });
+    },
+    [jumpToPendingLine],
+  );
+
+  const handleEditorUpdate = useCallback(
+    (vu: { view: EditorView; selectionSet: boolean; docChanged: boolean }) => {
+      if (vu.selectionSet || vu.docChanged) {
+        persistEditorViewState(vu.view);
+      }
+    },
+    [persistEditorViewState],
+  );
+
   const isCodeEditorVisible = Boolean(
     activeTab &&
       !activeTab.isBinary &&
@@ -1886,10 +1957,15 @@ export const FileWorkbenchPanel: React.FC<{
   const cmExtensions = useMemo(
     () => [
       search(),
+      EditorView.domEventHandlers({
+        scroll: (_e, view) => {
+          persistEditorViewState(view);
+        },
+      }),
       ...(lineWrap ? [EditorView.lineWrapping] : []),
       ...langExtensions(activeTab?.path ?? ""),
     ],
-    [activeTab?.path, lineWrap],
+    [activeTab?.path, lineWrap, persistEditorViewState],
   );
 
   // In-file search matches (computed against visible editor text)
@@ -3177,12 +3253,14 @@ export const FileWorkbenchPanel: React.FC<{
                 <div className="relative min-h-0 overflow-hidden rounded border" style={{ borderColor: "var(--border-subtle)" }}>
                   {renderFindBar()}
                   <CodeMirror
+                    key={activeTab.path}
                     ref={cmRef}
                     value={activeTab.content}
                     readOnly={isTabReadOnly(activeTab)}
                     theme={cmTheme}
                     extensions={cmExtensions}
-                    onCreateEditor={(view) => jumpToPendingLine(view)}
+                    onCreateEditor={handleCreateEditor}
+                    onUpdate={handleEditorUpdate}
                     onChange={(val) => {
                       if (!isTabReadOnly(activeTab)) updateActiveTabContent(val);
                     }}
@@ -3264,12 +3342,14 @@ export const FileWorkbenchPanel: React.FC<{
                 <div className="relative min-h-0 flex-1 overflow-hidden rounded border" style={{ borderColor: "var(--border-subtle)" }}>
                   {renderFindBar()}
                   <CodeMirror
+                    key={filteredLogInfo ? `${activeTab.path}::filtered` : activeTab.path}
                     ref={cmRef}
                     value={filteredLogInfo ? filteredLogInfo.text : activeTab.content}
                     readOnly={Boolean(filteredLogInfo) || isTabReadOnly(activeTab)}
                     theme={cmTheme}
                     extensions={cmExtensions}
-                    onCreateEditor={(view) => jumpToPendingLine(view)}
+                    onCreateEditor={handleCreateEditor}
+                    onUpdate={handleEditorUpdate}
                     onChange={(val) => {
                       if (!filteredLogInfo && !isTabReadOnly(activeTab)) updateActiveTabContent(val);
                     }}

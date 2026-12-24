@@ -2355,7 +2355,7 @@ async fn exec_remote_runs_turn_via_fake_ssh_proxy() -> Result<()> {
     fs::write(
         &ssh_script,
         format!(
-            "#!/bin/sh\nset -eu\n[ \"$1\" = \"-T\" ]\n[ \"$2\" = \"--\" ]\n[ \"$3\" = \"mock-remote\" ]\nshift 3\ncase \"$*\" in *'.local/bin/env'*'exec praxis daemon proxy'*) ;; *) echo \"unexpected ssh command: $*\" >&2; exit 1 ;; esac\nexec \"{}\" --state-dir \"{}\" --config \"{}\" daemon proxy\n",
+            "#!/bin/sh\nset -eu\n[ \"$1\" = \"-T\" ]\nshift\nwhile [ \"$1\" = \"-o\" ]; do shift 2; done\n[ \"$1\" = \"--\" ]\n[ \"$2\" = \"mock-remote\" ]\nshift 2\ncase \"$*\" in *'.local/bin/env'*'exec praxis daemon proxy'*) ;; *) echo \"unexpected ssh command: $*\" >&2; exit 1 ;; esac\nexec \"{}\" --state-dir \"{}\" --config \"{}\" daemon proxy\n",
             env!("CARGO_BIN_EXE_praxis"),
             remote_state.display(),
             remote_cfg.display(),
@@ -8442,7 +8442,7 @@ async fn f6a_ssh_proxy_remote_file_isolation() -> Result<()> {
     fs::write(
         &ssh_script,
         format!(
-            "#!/bin/sh\nset -eu\n[ \"$1\" = \"-T\" ]\n[ \"$2\" = \"--\" ]\n[ \"$3\" = \"mock-remote\" ]\nshift 3\ncase \"$*\" in *'.local/bin/env'*'exec praxis daemon proxy'*) ;; *) echo \"unexpected ssh command: $*\" >&2; exit 1 ;; esac\nexec \"{}\" --state-dir \"{}\" --config \"{}\" daemon proxy\n",
+            "#!/bin/sh\nset -eu\n[ \"$1\" = \"-T\" ]\nshift\nwhile [ \"$1\" = \"-o\" ]; do shift 2; done\n[ \"$1\" = \"--\" ]\n[ \"$2\" = \"mock-remote\" ]\nshift 2\ncase \"$*\" in *'.local/bin/env'*'exec praxis daemon proxy'*) ;; *) echo \"unexpected ssh command: $*\" >&2; exit 1 ;; esac\nexec \"{}\" --state-dir \"{}\" --config \"{}\" daemon proxy\n",
             env!("CARGO_BIN_EXE_praxis"),
             state.display(),
             cfg.display(),

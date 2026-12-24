@@ -336,6 +336,7 @@ export interface TerminalPanelProps {
   sessionId?: string | null;
   standaloneTerminalId?: string | null;
   fullScreen?: boolean;
+  visible?: boolean;
   autoSpawnIfEmpty?: boolean;
   onToggleFullScreen?: () => void;
   onCloseDock?: () => void;
@@ -348,6 +349,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
   sessionId,
   standaloneTerminalId = null,
   fullScreen = false,
+  visible = true,
   autoSpawnIfEmpty = false,
   onToggleFullScreen,
   onCloseDock,
@@ -387,6 +389,12 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
   const altStateRef = useRef<ModifierState>("off");
   const writeToPtyRef = useRef<((data: string) => void) | null>(null);
   const fitAndScheduleResizeRef = useRef<((immediate?: boolean) => void) | null>(null);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const savedViewportRef = useRef<{ atBottom: boolean; line: number }>({
+    atBottom: true,
+    line: 0,
+  });
 
   const updateCtrlState = useCallback((next: ModifierState) => {
     ctrlStateRef.current = next;
@@ -631,7 +639,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     };
 
     const fitAndScheduleResize = (immediate = false) => {
-      if (disposed) return;
+      if (disposed || container.clientWidth === 0 || container.clientHeight === 0) return;
       try {
         fitAddon.fit();
       } catch {
@@ -666,6 +674,15 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
       if (!disposed) {
         setHasSelection(term.hasSelection());
       }
+    });
+
+    const scrollDisposable = term.onScroll(() => {
+      if (disposed || !visibleRef.current || container.clientHeight === 0) return;
+      const buf = term.buffer.active;
+      savedViewportRef.current = {
+        atBottom: buf.viewportY >= buf.baseY,
+        line: buf.viewportY,
+      };
     });
 
     // Lightweight OSC 133 shell integration (A: prompt start, B: input start, C: exec start, D;code: done)
@@ -785,6 +802,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
       if (resizeTimer) clearTimeout(resizeTimer);
       resizeObserver.disconnect();
       selDisposable.dispose();
+      scrollDisposable.dispose();
       osc133Disposable.dispose();
       dataDisposable.dispose();
       replayingRef.current = false;
@@ -928,6 +946,24 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     });
     return () => cancelAnimationFrame(id);
   }, [keyboardInset, showKeybar]);
+
+  // Re-fit, restore viewport scroll (display:none resets .xterm-viewport.scrollTop in Chromium), and focus when visible again
+  useEffect(() => {
+    if (!visible || !termRef.current) return;
+    const id = requestAnimationFrame(() => {
+      fitAndScheduleResizeRef.current?.(true);
+      const term = termRef.current;
+      if (!term) return;
+      const saved = savedViewportRef.current;
+      if (saved.atBottom) {
+        term.scrollToBottom();
+      } else {
+        term.scrollToLine(saved.line);
+      }
+      term.focus();
+    });
+    return () => cancelAnimationFrame(id);
+  }, [visible]);
 
   // Live theme & font-scale sync without recreating PTY session
   useEffect(() => {

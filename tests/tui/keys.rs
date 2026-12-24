@@ -84,7 +84,7 @@ fn quit_and_exit_end_the_tui() {
 
 #[test]
 fn diagnostics_are_local_without_credentials() {
-    let mut ui = Ui::new(96, 32);
+    let mut ui = Ui::new(96, 44);
     ui.start();
     ui.enter("/version");
     ui.wait(concat!("praxis ", env!("CARGO_PKG_VERSION")));

@@ -7,11 +7,13 @@ import {
   ExternalLink,
   Eye,
   Globe,
+  Link2,
   Loader2,
   Pin,
   Plus,
   RefreshCw,
   Trash2,
+  Unlink,
   X,
 } from "lucide-react";
 import { rpc } from "../../rpc/client";
@@ -30,6 +32,52 @@ export interface ForwardedPortInfo {
   session_id?: string | null;
   workspace?: string | null;
   created_at?: number;
+}
+
+export interface LocalPortBindingInfo {
+  port_id: string;
+  remote_port: number;
+  local_port: number;
+  local_addr: string;
+  label?: string | null;
+  active_connections: number;
+  total_connections: number;
+}
+
+async function fetchLocalPortBindings(): Promise<LocalPortBindingInfo[]> {
+  const res = await fetch("/api/local-ports", { credentials: "same-origin" });
+  if (!res.ok) {
+    throw new Error((await res.text()) || `HTTP ${res.status}`);
+  }
+  const data = (await res.json()) as { bindings?: LocalPortBindingInfo[] };
+  return Array.isArray(data.bindings) ? data.bindings : [];
+}
+
+async function bindLocalPortApi(params: {
+  port_id: string;
+  local_port?: number;
+  fallback_ephemeral?: boolean;
+}): Promise<LocalPortBindingInfo> {
+  const res = await fetch("/api/local-ports", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+  if (!res.ok) {
+    throw new Error((await res.text()) || `HTTP ${res.status}`);
+  }
+  return (await res.json()) as LocalPortBindingInfo;
+}
+
+async function unbindLocalPortApi(portId: string): Promise<void> {
+  const res = await fetch(`/api/local-ports/${encodeURIComponent(portId)}`, {
+    method: "DELETE",
+    credentials: "same-origin",
+  });
+  if (!res.ok && res.status !== 404) {
+    throw new Error((await res.text()) || `HTTP ${res.status}`);
+  }
 }
 
 export interface PortsPanelProps {
@@ -66,14 +114,20 @@ export const PortsPanel: React.FC<PortsPanelProps> = ({ sessionId, workspace }) 
     typeof window !== "undefined" && Boolean(window.praxisDesktop?.supportsNativeBrowser);
 
   const [ports, setPorts] = useState<ForwardedPortInfo[]>([]);
+  const [localBindings, setLocalBindings] = useState<Record<string, LocalPortBindingInfo>>({});
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [portInput, setPortInput] = useState("3000");
+  const [localPortInput, setLocalPortInput] = useState("");
   const [labelInput, setLabelInput] = useState("");
   const [forwarding, setForwarding] = useState(false);
   const [closingId, setClosingId] = useState<string | null>(null);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const [bindingPortId, setBindingPortId] = useState<string | null>(null);
+  const [bindingDraftPort, setBindingDraftPort] = useState("");
+  const [localBusyId, setLocalBusyId] = useState<string | null>(null);
 
   const [previewPort, setPreviewPort] = useState<ForwardedPortInfo | null>(null);
   const [previewSubPath, setPreviewSubPath] = useState("/");
@@ -85,8 +139,16 @@ export const PortsPanel: React.FC<PortsPanelProps> = ({ sessionId, workspace }) 
     setLoading(true);
     setError(null);
     try {
-      const res = await portsRpc.call("ports/list", {});
+      const [res, bindings] = await Promise.all([
+        portsRpc.call("ports/list", {}),
+        fetchLocalPortBindings().catch(() => [] as LocalPortBindingInfo[]),
+      ]);
       setPorts(unwrapPortsList(res));
+      const map: Record<string, LocalPortBindingInfo> = {};
+      for (const b of bindings) {
+        map[b.port_id] = b;
+      }
+      setLocalBindings(map);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -115,19 +177,46 @@ export const PortsPanel: React.FC<PortsPanelProps> = ({ sessionId, workspace }) 
     e?.preventDefault();
     const num = overridePort ?? Number(portInput.trim());
     if (!Number.isInteger(num) || num < 1 || num > 65535) {
-      pushToast("warn", "请输入有效端口号 (1–65535)");
+      pushToast("warn", "请输入有效远端端口号 (1–65535)");
       return;
+    }
+    const rawLocal = overridePort === undefined ? localPortInput.trim() : "";
+    let parsedLocal: number | undefined;
+    if (rawLocal !== "") {
+      const lp = Number(rawLocal);
+      if (!Number.isInteger(lp) || lp < 0 || lp > 65535) {
+        pushToast("warn", "本机端口需为 0–65535（0 表示自动分配）");
+        return;
+      }
+      parsedLocal = lp;
     }
     setForwarding(true);
     try {
-      await portsRpc.call("ports/forward", {
+      const created = (await portsRpc.call("ports/forward", {
         port: num,
         label: labelInput.trim() || undefined,
         session_id: sessionId || undefined,
         workspace: workspace || undefined,
-      });
+      })) as ForwardedPortInfo;
       setLabelInput("");
-      pushToast("ok", `已转发端口 127.0.0.1:${num}`);
+      if (parsedLocal !== undefined && created?.id) {
+        try {
+          const bound = await bindLocalPortApi({
+            port_id: created.id,
+            local_port: parsedLocal,
+            fallback_ephemeral: false,
+          });
+          setLocalPortInput("");
+          pushToast("ok", `已映射本机 ${bound.local_addr} → 远端 :${num}`);
+        } catch (bindErr) {
+          pushToast(
+            "warn",
+            `已建立代理 :${num}，但本机端口绑定失败: ${bindErr instanceof Error ? bindErr.message : String(bindErr)}`,
+          );
+        }
+      } else {
+        pushToast("ok", `已转发端口 127.0.0.1:${num}`);
+      }
       await fetchPorts();
     } catch (err) {
       pushToast("error", `转发失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -136,14 +225,69 @@ export const PortsPanel: React.FC<PortsPanelProps> = ({ sessionId, workspace }) 
     }
   };
 
+  const handleBindLocal = async (
+    item: ForwardedPortInfo,
+    requestedPort: number,
+    fallbackEphemeral = false,
+  ) => {
+    if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 65535) {
+      pushToast("warn", "本机端口需为 0–65535（0 表示自动分配）");
+      return;
+    }
+    setLocalBusyId(item.id);
+    try {
+      const bound = await bindLocalPortApi({
+        port_id: item.id,
+        local_port: requestedPort,
+        fallback_ephemeral: fallbackEphemeral,
+      });
+      setLocalBindings((prev) => ({ ...prev, [item.id]: bound }));
+      setBindingPortId(null);
+      pushToast("ok", `本机 TCP 已监听 ${bound.local_addr} → 远端 :${item.port}`);
+    } catch (err) {
+      pushToast(
+        "error",
+        `本机映射失败: ${err instanceof Error ? err.message : String(err)}（可换端口或点「自动端口」）`,
+      );
+    } finally {
+      setLocalBusyId(null);
+    }
+  };
+
+  const handleUnbindLocal = async (item: ForwardedPortInfo) => {
+    setLocalBusyId(item.id);
+    try {
+      await unbindLocalPortApi(item.id);
+      setLocalBindings((prev) => {
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
+      pushToast("ok", `已停止端口 ${item.port} 的本机 TCP 映射`);
+    } catch (err) {
+      pushToast("error", `停止映射失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setLocalBusyId(null);
+    }
+  };
+
   const handleClosePort = async (item: ForwardedPortInfo) => {
     setClosingId(item.id);
     try {
+      if (localBindings[item.id]) {
+        await unbindLocalPortApi(item.id).catch(() => {});
+      }
       await portsRpc.call("ports/close", { id: item.id });
       if (previewPort?.id === item.id) {
         setPreviewPort(null);
       }
       setPorts((prev) => prev.filter((p) => p.id !== item.id));
+      setLocalBindings((prev) => {
+        if (!prev[item.id]) return prev;
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
       pushToast("ok", `已关闭端口 ${item.port} 的转发`);
     } catch (err) {
       pushToast("error", `关闭失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -152,16 +296,22 @@ export const PortsPanel: React.FC<PortsPanelProps> = ({ sessionId, workspace }) 
     }
   };
 
+  const copyWithFeedback = async (key: string, text: string) => {
+    if (await copyText(text)) {
+      setCopiedKey(key);
+      setTimeout(() => {
+        setCopiedKey((cur) => (cur === key ? null : cur));
+      }, 1500);
+    } else {
+      pushToast("warn", "无法写入剪贴板");
+    }
+  };
+
   const handleCopyUrl = async (item: ForwardedPortInfo) => {
     const path = buildPortProxyPath(item.id, "/");
     const full =
       typeof window !== "undefined" ? `${window.location.origin}${path}` : path;
-    if (await copyText(full)) {
-      setCopiedId(item.id);
-      setTimeout(() => setCopiedId(null), 1500);
-    } else {
-      pushToast("warn", "无法写入剪贴板");
-    }
+    await copyWithFeedback(`proxy:${item.id}`, full);
   };
 
   const openPreview = (item: ForwardedPortInfo) => {
@@ -227,15 +377,27 @@ export const PortsPanel: React.FC<PortsPanelProps> = ({ sessionId, workspace }) 
             max={65535}
             value={portInput}
             onChange={(e) => setPortInput(e.target.value)}
-            placeholder="端口"
-            className="mono w-20 rounded-md border px-2 py-1.5 text-xs"
+            placeholder="远端端口"
+            title="远端服务监听的回环端口 (127.0.0.1:<端口>)"
+            className="mono w-22 rounded-md border px-2 py-1.5 text-xs"
+            style={{ borderColor: "var(--border-default)", background: "var(--bg-input)" }}
+          />
+          <input
+            type="number"
+            min={0}
+            max={65535}
+            value={localPortInput}
+            onChange={(e) => setLocalPortInput(e.target.value)}
+            placeholder="本机端口(可选)"
+            title="可选：同时在本机 127.0.0.1:<端口> 开启独立 TCP 监听（填 0 自动分配端口，留空仅用 HTTP 代理）"
+            className="mono w-28 rounded-md border px-2 py-1.5 text-xs"
             style={{ borderColor: "var(--border-default)", background: "var(--bg-input)" }}
           />
           <input
             value={labelInput}
             onChange={(e) => setLabelInput(e.target.value)}
-            placeholder="标签（可选，如 Vite / API）"
-            className="min-w-0 flex-1 rounded-md border px-2 py-1.5 text-xs"
+            placeholder="标签（可选，如 Vite / DB）"
+            className="min-w-28 flex-1 rounded-md border px-2 py-1.5 text-xs"
             style={{ borderColor: "var(--border-default)", background: "var(--bg-input)" }}
           />
           <button
@@ -301,6 +463,9 @@ export const PortsPanel: React.FC<PortsPanelProps> = ({ sessionId, workspace }) 
             const proxyPath = buildPortProxyPath(item.id, "/");
             const isPreviewOpen = previewPort?.id === item.id;
             const belongsToCurrentSession = Boolean(sessionId && item.session_id === sessionId);
+            const localBinding = localBindings[item.id];
+            const isBindingOpen = bindingPortId === item.id;
+            const isLocalBusy = localBusyId === item.id;
             return (
               <div
                 key={item.id}
@@ -361,11 +526,186 @@ export const PortsPanel: React.FC<PortsPanelProps> = ({ sessionId, workspace }) 
                       >
                         {proxyPath}
                       </span>
+                      {localBinding && (
+                        <span
+                          className="mono inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium"
+                          style={{
+                            background: "var(--ok-soft, rgba(34,197,94,0.12))",
+                            color: "var(--ok)",
+                          }}
+                          title={`本机 TCP 监听 ${localBinding.local_addr}，累计连接 ${localBinding.total_connections} 次`}
+                        >
+                          <Link2 size={10} />
+                          <span>
+                            本机 TCP {localBinding.local_addr}
+                            {localBinding.active_connections > 0
+                              ? ` · ${localBinding.active_connections} 连接`
+                              : ""}
+                          </span>
+                        </span>
+                      )}
                     </div>
                   </div>
                 </div>
 
+                {localBinding ? (
+                  <div
+                    className="mt-2 flex flex-wrap items-center gap-1.5 rounded-md border px-2 py-1.5"
+                    style={{
+                      borderColor: "var(--border-subtle)",
+                      background: "var(--bg-elevated)",
+                    }}
+                  >
+                    <span className="mono text-[11px]" style={{ color: "var(--text-primary)" }}>
+                      {localBinding.local_addr}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void copyWithFeedback(`local:${item.id}`, localBinding.local_addr)
+                      }
+                      className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] hover:bg-[var(--bg-hover)]"
+                      style={{
+                        borderColor: "var(--border-default)",
+                        color: "var(--text-secondary)",
+                      }}
+                      title="复制本机 TCP 地址（可直接用于数据库/终端客户端）"
+                    >
+                      {copiedKey === `local:${item.id}` ? <Check size={10} /> : <Copy size={10} />}
+                      <span>{copiedKey === `local:${item.id}` ? "已复制" : "复制地址"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const localHttp = `http://${localBinding.local_addr}`;
+                        if (supportsNativeBrowser) {
+                          window.dispatchEvent(
+                            new CustomEvent("praxis:open-native-browser", {
+                              detail: {
+                                url: localHttp,
+                                label: item.label || `本机 :${localBinding.local_port}`,
+                              },
+                            }),
+                          );
+                        } else {
+                          window.open(localHttp, "_blank", "noopener,noreferrer");
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] hover:bg-[var(--bg-hover)]"
+                      style={{
+                        borderColor: "var(--accent-border)",
+                        background: "var(--accent-soft)",
+                        color: "var(--accent)",
+                      }}
+                      title={`打开 http://${localBinding.local_addr}`}
+                    >
+                      <ExternalLink size={10} />
+                      <span>本机打开</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isLocalBusy}
+                      onClick={() => void handleUnbindLocal(item)}
+                      className="ml-auto inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] hover:bg-[var(--bg-hover)] disabled:opacity-45"
+                      style={{
+                        borderColor: "var(--border-default)",
+                        color: "var(--danger)",
+                      }}
+                      title="停止本机 TCP 端口监听"
+                    >
+                      {isLocalBusy ? (
+                        <Loader2 size={10} className="animate-spin" />
+                      ) : (
+                        <Unlink size={10} />
+                      )}
+                      <span>停映射</span>
+                    </button>
+                  </div>
+                ) : isBindingOpen ? (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const portNum =
+                        bindingDraftPort.trim() === "" ? 0 : Number(bindingDraftPort.trim());
+                      void handleBindLocal(item, portNum, false);
+                    }}
+                    className="mt-2 flex flex-wrap items-center gap-1.5 rounded-md border px-2 py-1.5"
+                    style={{
+                      borderColor: "var(--accent-border)",
+                      background: "var(--bg-elevated)",
+                    }}
+                  >
+                    <span className="mono text-[11px]" style={{ color: "var(--text-muted)" }}>
+                      127.0.0.1:
+                    </span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={65535}
+                      value={bindingDraftPort}
+                      onChange={(e) => setBindingDraftPort(e.target.value)}
+                      placeholder={String(item.port)}
+                      className="mono w-20 rounded border px-1.5 py-0.5 text-[11px]"
+                      style={{
+                        borderColor: "var(--border-default)",
+                        background: "var(--bg-input)",
+                      }}
+                      autoFocus
+                    />
+                    <button
+                      type="submit"
+                      disabled={isLocalBusy}
+                      className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] font-medium disabled:opacity-45"
+                      style={{ background: "var(--accent)", color: "var(--text-inverse)" }}
+                    >
+                      {isLocalBusy ? <Loader2 size={10} className="animate-spin" /> : null}
+                      <span>绑定</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isLocalBusy}
+                      onClick={() => void handleBindLocal(item, 0, true)}
+                      className="rounded border px-1.5 py-0.5 text-[10px] hover:bg-[var(--bg-hover)] disabled:opacity-45"
+                      style={{
+                        borderColor: "var(--border-default)",
+                        color: "var(--text-secondary)",
+                      }}
+                      title="由系统自动分配空闲本机端口"
+                    >
+                      自动端口
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setBindingPortId(null)}
+                      className="ml-auto rounded p-0.5 hover:bg-[var(--bg-hover)]"
+                      style={{ color: "var(--text-muted)" }}
+                      title="取消"
+                    >
+                      <X size={12} />
+                    </button>
+                  </form>
+                ) : null}
+
                 <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                  {!localBinding && !isBindingOpen && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBindingPortId(item.id);
+                        setBindingDraftPort(String(item.port));
+                      }}
+                      className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium hover:bg-[var(--bg-hover)]"
+                      style={{
+                        borderColor: "var(--accent-border)",
+                        background: "var(--accent-soft)",
+                        color: "var(--accent)",
+                      }}
+                      title="在本机 127.0.0.1 上开启独立 TCP 端口映射（类似 ssh -L）"
+                    >
+                      <Link2 size={12} />
+                      <span>映射本机端口</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => openPreview(item)}
@@ -405,14 +745,13 @@ export const PortsPanel: React.FC<PortsPanelProps> = ({ sessionId, workspace }) 
                       }}
                       className="inline-flex items-center gap-1 rounded border px-2 py-1 text-[11px] font-medium hover:bg-[var(--bg-hover)]"
                       style={{
-                        borderColor: "var(--accent-border)",
-                        background: "var(--accent-soft)",
-                        color: "var(--accent)",
+                        borderColor: "var(--border-default)",
+                        color: "var(--text-primary)",
                       }}
-                      title="在桌面端原生浏览器面板中打开"
+                      title="在桌面端原生浏览器面板中打开代理地址"
                     >
                       <AppWindow size={12} />
-                      <span>原生浏览器打开</span>
+                      <span>原生浏览器</span>
                     </button>
                   )}
                   <button
@@ -437,8 +776,8 @@ export const PortsPanel: React.FC<PortsPanelProps> = ({ sessionId, workspace }) 
                     }}
                     title="复制完整代理 URL"
                   >
-                    {copiedId === item.id ? <Check size={12} /> : <Copy size={12} />}
-                    <span>{copiedId === item.id ? "已复制" : "复制链接"}</span>
+                    {copiedKey === `proxy:${item.id}` ? <Check size={12} /> : <Copy size={12} />}
+                    <span>{copiedKey === `proxy:${item.id}` ? "已复制" : "复制链接"}</span>
                   </button>
                   <button
                     type="button"

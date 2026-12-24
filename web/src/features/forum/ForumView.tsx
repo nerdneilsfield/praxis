@@ -220,6 +220,7 @@ export const ForumView: React.FC = () => {
   const replyTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const activePostIdRef = useRef<string | null>(activePostId);
   activePostIdRef.current = activePostId;
+  const detailScrollRef = useRef<HTMLDivElement | null>(null);
   const [highlightTarget, setHighlightTarget] = useState<{
     postId: string;
     replyId: string;
@@ -261,12 +262,13 @@ export const ForumView: React.FC = () => {
     return () => clearTimeout(timer);
   }, [searchInput]);
 
-  // Reset per-post composer state when switching active post
+  // Reset per-post composer state and detail scroll position when switching active post
   useEffect(() => {
     setReplyBody("");
     setReplyPreview(false);
     setReplyingTo(null);
     setConfirmDelete(false);
+    detailScrollRef.current?.scrollTo({ top: 0 });
   }, [activePostId]);
 
   // Sync default workspace into new post form when modal opens
@@ -1079,7 +1081,10 @@ export const ForumView: React.FC = () => {
           ) : (
             <>
               {/* Scrollable Detail + Replies */}
-              <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+              <div
+                ref={detailScrollRef}
+                className="min-h-0 flex-1 overflow-y-auto overscroll-contain"
+              >
                 {/* Mobile Back Bar + Quick Actions */}
                 <div
                   className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2 text-xs sm:px-5"

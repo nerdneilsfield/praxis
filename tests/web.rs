@@ -864,6 +864,189 @@ async fn web_gateway_streams_session_file_uploads_to_temp_dir() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn web_gateway_local_tcp_port_forward_lifecycle() -> Result<()> {
+    let scratch = common::Scratch::new("prx-web-local-tcp-");
+    let workspace = scratch.path().join("ws");
+    let state = scratch.path().join("state");
+    let config_path = scratch.path().join("config.toml");
+    fs::create_dir_all(&workspace)?;
+    fs::create_dir_all(&state)?;
+    fs::write(&config_path, "")?;
+
+    let _daemon = spawn_daemon(&state, &config_path)?;
+
+    // Start a raw TCP echo server standing in for a remote service (e.g. DB / dev server).
+    let echo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let echo_port = echo_listener.local_addr()?.port();
+    let echo_task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = echo_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                while let Ok(n) = stream.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if stream.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let mut args = default_web_args("127.0.0.1:0".parse().unwrap());
+    args.token = Some("tcp-forward-secret".to_owned());
+    let target = RpcTarget::Local {
+        state_dir: state.clone(),
+        config: Some(config_path.clone()),
+    };
+    let (listener, router, info) =
+        web_ui::prepare(&args, target, Some(workspace.display().to_string())).await?;
+    let addr = info.local_addr;
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::builder().no_proxy().build()?;
+
+    // 1. Unauthenticated requests are rejected.
+    assert_eq!(
+        http.get(format!("{base}/api/local-ports"))
+            .send()
+            .await?
+            .status(),
+        401
+    );
+    assert_eq!(
+        http.post(format!("{base}/api/local-ports"))
+            .header("Origin", &base)
+            .json(&json!({ "port_id": "missing" }))
+            .send()
+            .await?
+            .status(),
+        401
+    );
+
+    // 2. Authenticate and register the echo server via `ports/forward`.
+    let login_resp = http
+        .post(format!("{base}/api/auth/login"))
+        .header("Origin", &base)
+        .json(&json!({ "token": "tcp-forward-secret" }))
+        .send()
+        .await?;
+    assert_eq!(login_resp.status(), 200);
+    let cookie_kv = login_resp
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(';').next())
+        .expect("session cookie")
+        .to_owned();
+
+    let rpc_client = RpcTarget::Local {
+        state_dir: state.clone(),
+        config: Some(config_path.clone()),
+    }
+    .connect_required(false, "local-tcp-test")
+    .await?;
+    let forwarded: praxis::rpc::types::ForwardedPortInfo = rpc_client
+        .request(
+            "ports/forward",
+            praxis::rpc::types::PortsForwardParams {
+                port: echo_port,
+                label: Some("echo-db".into()),
+                session_id: None,
+                workspace: None,
+                origin: None,
+            },
+        )
+        .await?;
+
+    // Cross-origin POST is rejected.
+    assert_eq!(
+        http.post(format!("{base}/api/local-ports"))
+            .header("Origin", "https://evil.example")
+            .header("Cookie", &cookie_kv)
+            .json(&json!({ "port_id": forwarded.id, "local_port": 0 }))
+            .send()
+            .await?
+            .status(),
+        403
+    );
+
+    // 3. Bind an ephemeral local TCP listener and verify raw TCP bytes round-trip.
+    let bind_resp = http
+        .post(format!("{base}/api/local-ports"))
+        .header("Origin", &base)
+        .header("Cookie", &cookie_kv)
+        .json(&json!({ "port_id": forwarded.id, "local_port": 0 }))
+        .send()
+        .await?;
+    assert_eq!(bind_resp.status(), 200);
+    let bound: Value = bind_resp.json().await?;
+    let local_port = bound["local_port"].as_u64().expect("local_port") as u16;
+    assert_ne!(local_port, 0);
+    assert_ne!(local_port, echo_port);
+    assert_eq!(bound["remote_port"], echo_port);
+    assert_eq!(bound["label"], "echo-db");
+
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", local_port)).await?;
+    tcp.write_all(b"PING-RAW-TCP-0123").await?;
+    let mut reply = [0u8; 17];
+    tcp.read_exact(&mut reply).await?;
+    assert_eq!(&reply, b"PING-RAW-TCP-0123");
+    drop(tcp);
+
+    // 4. List reports the active binding with connection count >= 1.
+    let list_body: Value = http
+        .get(format!("{base}/api/local-ports"))
+        .header("Cookie", &cookie_kv)
+        .send()
+        .await?
+        .json()
+        .await?;
+    let bindings = list_body["bindings"].as_array().expect("bindings array");
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0]["port_id"], forwarded.id);
+    assert!(bindings[0]["total_connections"].as_u64().unwrap_or(0) >= 1);
+
+    // 5. Binding to an already-occupied port returns 409 Conflict unless fallback_ephemeral is set.
+    let conflict = http
+        .post(format!("{base}/api/local-ports"))
+        .header("Origin", &base)
+        .header("Cookie", &cookie_kv)
+        .json(&json!({ "port_id": forwarded.id, "local_port": echo_port, "fallback_ephemeral": false }))
+        .send()
+        .await?;
+    assert_eq!(conflict.status(), 409);
+
+    // 6. Unbind closes the local TCP listener.
+    let unbind = http
+        .delete(format!("{base}/api/local-ports/{}", forwarded.id))
+        .header("Origin", &base)
+        .header("Cookie", &cookie_kv)
+        .send()
+        .await?;
+    assert_eq!(unbind.status(), 200);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", local_port))
+            .await
+            .is_err(),
+        "local TCP port should stop listening after unbind"
+    );
+
+    echo_task.abort();
+    server_task.abort();
+    Ok(())
+}
+
 async fn recv_json<S>(ws: &mut S) -> Result<Value>
 where
     S: StreamExt<Item = std::result::Result<WsMessage, tokio_tungstenite::tungstenite::Error>>
