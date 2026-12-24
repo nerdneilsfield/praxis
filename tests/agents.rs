@@ -1105,6 +1105,45 @@ fn python_keeps_an_agent_handle_across_code_blocks() -> Result<()> {
 }
 
 #[test]
+fn idle_child_releases_both_interpreters() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let _daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let _exec = exec(&layout, &gateway.base_url(), false, "check cleanup")?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(python(
+        "child = await praxis.spawn('record pids')\nprint(await child.wait())",
+    ))?;
+    let child = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(user_text(&child), "record pids");
+    gateway.respond(function_call("echo $$ > shell.pid"))?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(python(
+        "import os, pathlib\npathlib.Path('python.pid').write_text(str(os.getpid()))",
+    ))?;
+    gateway.request(Duration::from_secs(10))?;
+    gateway.respond(final_answer("recorded"))?;
+    let parent = gateway.request(Duration::from_secs(10))?;
+    assert!(tool_blob(&parent).contains("recorded"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for file in ["shell.pid", "python.pid"] {
+        let pid = std::fs::read_to_string(layout.workspace.join(file))?
+            .trim()
+            .parse::<i32>()?;
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(Instant::now() < deadline, "{file} {pid} still alive");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+    }
+    gateway.respond(final_answer("ok"))?;
+    Ok(())
+}
+
+#[test]
 fn python_child_sees_its_owner() -> Result<()> {
     let layout = Layout::new()?;
     let mut gateway = Gateway::start()?;

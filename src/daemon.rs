@@ -400,9 +400,16 @@ pub(crate) struct SessionSlot {
     project: String,
     /// The owning session, when this one was spawned.
     parent: Option<String>,
+    model_fork: bool,
     /// Always acquired before `entry` when persisting an event and broadcasting it.
     pub(crate) event_lock: Arc<Mutex<()>>,
     turn_released: Arc<Condvar>,
+}
+
+impl SessionSlot {
+    fn is_subagent(&self) -> bool {
+        self.parent.is_some() || self.model_fork
+    }
 }
 
 // Subscribers can start the next turn as soon as the terminal event arrives.
@@ -5944,20 +5951,18 @@ fn session_project(svc: &Service, id: &str) -> std::result::Result<String, OpErr
         })
 }
 
-fn running_children(svc: &Service, project: &str) -> std::result::Result<u32, OpError> {
-    let forks = history::model_forks(&svc.state).map_err(OpError::classify)?;
+fn running_children(svc: &Service, project: &str) -> u32 {
     let target = canonical_or_raw(Path::new(project));
-    Ok(svc
-        .registry
+    svc.registry
         .lock()
         .unwrap()
-        .iter()
-        .filter(|(id, slot)| {
-            (slot.parent.is_some() || forks.contains(id))
+        .values()
+        .filter(|slot| {
+            slot.is_subagent()
                 && canonical_or_raw(Path::new(&slot.project)) == target
                 && slot.entry.lock().unwrap().working
         })
-        .count() as u32)
+        .count() as u32
 }
 
 fn child_running(svc: &Service, id: &str) -> bool {
@@ -6171,7 +6176,7 @@ pub(crate) fn require_fork(
     }
     let project = session_project(svc, caller)?;
     let max = agents.max_running;
-    if running_children(svc, &project)? >= max {
+    if running_children(svc, &project) >= max {
         return Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Limit,
             format!("max_running {max} reached"),
@@ -6280,7 +6285,7 @@ pub(crate) fn agent_spawn_op(
     let agents = svc.agents();
     let project = session_project(svc, caller)?;
     let max = agents.max_running;
-    if running_children(svc, &project)? >= max {
+    if running_children(svc, &project) >= max {
         return Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Limit,
             format!("max_running {max} reached"),
@@ -6390,23 +6395,14 @@ pub(crate) fn agent_spawn_op(
                 "daemon is stopping",
             ));
         }
-        match running_children(svc, &project) {
-            Ok(running) if running >= max => {
-                drop(lifecycle);
-                acp_runtime().block_on(handle.close());
-                session.abandon(&parent_path, worktree);
-                return Err(OpError::new(
-                    crate::rpc::types::RpcErrorCode::Limit,
-                    format!("max_running {max} reached"),
-                ));
-            }
-            Ok(_) => {}
-            Err(error) => {
-                drop(lifecycle);
-                acp_runtime().block_on(handle.close());
-                session.abandon(&parent_path, worktree);
-                return Err(error);
-            }
+        if running_children(svc, &project) >= max {
+            drop(lifecycle);
+            acp_runtime().block_on(handle.close());
+            session.abandon(&parent_path, worktree);
+            return Err(OpError::new(
+                crate::rpc::types::RpcErrorCode::Limit,
+                format!("max_running {max} reached"),
+            ));
         }
         if let Err(error) = history::set_acp_session_id(&svc.state, &id, handle.acp_session_id()) {
             drop(lifecycle);
@@ -7426,11 +7422,9 @@ fn post_queue(svc: &Service, id: &str, send: &AgentSend<'_>) -> Result<Posted> {
         .is_some_and(|due| due.created_by.as_deref() == Some(history::QUOTA_PARK_CREATOR));
     let agents = svc.agents();
     let slot = slot(&svc.registry, &svc.state, id)?;
-    let child = slot.parent.is_some() || history::model_forks(&svc.state)?.iter().any(|f| f == id);
     let lifecycle = svc.lifecycle.lock().unwrap();
-    let full = !auto
-        && child
-        && running_children(svc, &slot.project).map_err(|e| e.message)? >= agents.max_running;
+    let full =
+        !auto && slot.is_subagent() && running_children(svc, &slot.project) >= agents.max_running;
     if svc.stopping.load(Ordering::Relaxed) {
         return Err("daemon is stopping".into());
     }
@@ -10230,7 +10224,11 @@ fn drive(
         armed: true,
     };
     session.set_hosted();
-    session.kernels = slot.kernels.clone();
+    // Child kernels belong to this drive loop. Dropping the session after
+    // the queue drains reaps both process groups, even on cancellation.
+    if !slot.is_subagent() {
+        session.kernels = slot.kernels.clone();
+    }
     let allow_delegation = slot.parent.is_none();
     let mut session = Some(session);
     loop {
@@ -11258,6 +11256,7 @@ pub(crate) fn slot(registry: &Registry, state: &Path, id: &str) -> Result<Sessio
                 workspace: meta.workspace,
                 project: meta.project,
                 parent: meta.parent,
+                model_fork: meta.model_fork,
                 ..Default::default()
             }
         })
@@ -13091,8 +13090,8 @@ mod tests {
             );
         }
 
-        assert_eq!(running_children(&svc, "/w/proj-a").unwrap(), 1);
-        assert_eq!(running_children(&svc, "/w/proj-b").unwrap(), 2);
+        assert_eq!(running_children(&svc, "/w/proj-a"), 1);
+        assert_eq!(running_children(&svc, "/w/proj-b"), 2);
     }
 
     #[test]

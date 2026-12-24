@@ -5,7 +5,7 @@ description: Read when a shell or python call behaves unexpectedly (state lost, 
 
 # The shell and python tools
 
-`shell(command)` runs Bash, `python(code)` runs Python 3 (ordinary synchronous code or top-level `await`). Each interpreter is one persistent process per session: variables, functions, imports and the working directory survive between calls. The two share the workspace files but not memory. Children of a session start with fresh interpreters.
+`shell(command)` runs Bash, `python(code)` runs Python 3 (ordinary synchronous code or top-level `await`). Each interpreter is one persistent process per session: variables, functions, imports and the working directory survive between calls. The two share the workspace files but not memory. Spawned agents and model-created forks release both interpreters when their queue drains. After waking from idle they start fresh.
 
 Arguments, all optional besides the program text:
 

@@ -704,6 +704,7 @@ pub(crate) struct SlotMeta {
     pub workspace: String,
     pub project: String,
     pub parent: Option<String>,
+    pub model_fork: bool,
     pub queue_paused: bool,
 }
 
@@ -718,7 +719,8 @@ pub(crate) fn slot_meta(state: &Path, session: &str) -> Result<Option<SlotMeta>>
             "SELECT workspace, project, parent_session,
                     (SELECT json_extract(payload,'$.paused') FROM events
                      WHERE session_id=?1 AND kind='inbox_pause'
-                     ORDER BY seq DESC LIMIT 1)
+                     ORDER BY seq DESC LIMIT 1),
+                    EXISTS(SELECT 1 FROM session_forks WHERE child=?1)
              FROM sessions WHERE id=?1",
             [session],
             |row| {
@@ -731,6 +733,7 @@ pub(crate) fn slot_meta(state: &Path, session: &str) -> Result<Option<SlotMeta>>
                     workspace,
                     parent,
                     queue_paused: queue_paused.unwrap_or(false),
+                    model_fork: row.get(4)?,
                 })
             },
         )
@@ -1692,19 +1695,6 @@ pub(crate) fn is_fork_of(state: &Path, parent: &str, child: &str) -> Result<bool
         params![parent, child],
         |row| row.get(0),
     )?)
-}
-
-/// Every session created by a model fork.
-pub(crate) fn model_forks(state: &Path) -> Result<Vec<String>> {
-    if !state.join("history.db").exists() {
-        return Ok(Vec::new());
-    }
-    let db = connect(&state.canonicalize()?)?;
-    let mut stmt = db.prepare("SELECT child FROM session_forks")?;
-    let rows = stmt
-        .query_map([], |row| row.get(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
 }
 
 /// Sessions owned by `parent`, in creation order.
