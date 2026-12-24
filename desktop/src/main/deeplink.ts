@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 export type ParsedDeepLink =
+  | { kind: "bots"; profile?: string }
   | { kind: "session"; sessionId: string; profile?: string }
   | { kind: "open"; workspace: string; profile?: string }
   | { kind: "profile"; profile: string };
@@ -58,6 +59,13 @@ export function parseDeepLink(rawUrl: string): ParsedDeepLink | null {
   const profileParam = parseOptionalProfile(parsed.searchParams);
   if (!profileParam.valid) {
     return null;
+  }
+
+  if (host === "bots") {
+    if (parsed.pathname && parsed.pathname !== "/") return null;
+    return profileParam.profile
+      ? { kind: "bots", profile: profileParam.profile }
+      : { kind: "bots" };
   }
 
   if (host === "session") {

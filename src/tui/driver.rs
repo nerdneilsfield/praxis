@@ -262,7 +262,7 @@ enum Msg {
     SessionsDone(
         u64,
         Option<Arc<()>>,
-        std::result::Result<(Vec<popup::PickerRow>, usize, Vec<(String, Option<String>)>), String>,
+        std::result::Result<SessionPickerData, String>,
     ),
     ModelsDone(
         u64,
@@ -2198,11 +2198,19 @@ impl Driver {
                     Some(Popup::Picker(picker)) if picker.kind == PickerKind::Sessions
                 );
                 match result {
-                    Ok((rows, selected, names)) => {
-                        for (id, name) in names {
-                            self.app.note_name(&id, name);
+                    Ok((rows, selected, sessions)) => {
+                        self.app.bot_workspaces.clear();
+                        for session in sessions {
+                            self.app.note_name(&session.session_id, session.name);
+                            if session.bot_instructions.is_some() {
+                                self.app
+                                    .bot_workspaces
+                                    .insert(session.session_id, session.workspace.into());
+                            }
                         }
-                        let title = if self.app.sessions_include_archived {
+                        let title = if self.app.picking_bots {
+                            "Bots"
+                        } else if self.app.sessions_include_archived {
                             "会话（含归档）"
                         } else {
                             "会话"
@@ -2215,7 +2223,9 @@ impl Driver {
                                 picker.title = title.to_owned();
                             }
                         } else if rows.is_empty() {
-                            self.app.hint = Some(if self.app.sessions_include_archived {
+                            self.app.hint = Some(if self.app.picking_bots {
+                                "还没有 Bot，请运行 praxis bots 新建".into()
+                            } else if self.app.sessions_include_archived {
                                 "此工作区没有会话".into()
                             } else {
                                 "此工作区没有会话（可用 /sessions archived 查看归档）".into()
@@ -3592,18 +3602,17 @@ impl Driver {
                 let current = self.app.session.clone();
                 let prefer = self.app.waiting().map(|(id, _)| id.to_owned());
                 let waiting = self.app.waiting_sessions();
-                let include_archived = self.app.sessions_include_archived;
+                let params = SessionsListParams {
+                    workspace: (!self.app.picking_bots)
+                        .then(|| cfg.workspace.to_string_lossy().into_owned()),
+                    all: Some(true),
+                    include_archived: self.app.sessions_include_archived.then_some(true),
+                    ..Default::default()
+                };
                 tokio::spawn(async move {
-                    let result = fetch_sessions(
-                        &target,
-                        client,
-                        &cfg,
-                        current,
-                        prefer,
-                        &waiting,
-                        include_archived,
-                    )
-                    .await;
+                    let result =
+                        fetch_sessions(&target, client, &cfg, current, prefer, &waiting, params)
+                            .await;
                     let _ = tx.send(Msg::SessionsDone(tab, instance, result));
                 });
             }
@@ -3930,7 +3939,10 @@ impl Driver {
                 let inherited = (ws != self.app.cfg.workspace.as_path()).then(|| ws.to_path_buf());
                 self.open_in(None, inherited);
             }
-            Effect::Open(Some(session)) => self.open(Some(session)),
+            Effect::Open(Some(session)) => {
+                let workspace = self.app.bot_workspaces.get(&session).cloned();
+                self.open_in(Some(session), workspace);
+            }
             Effect::Search(params) => {
                 tokio::spawn(async move {
                     let result = async {
@@ -5954,6 +5966,12 @@ async fn fetch_status(
     })
 }
 
+type SessionPickerData = (
+    Vec<popup::PickerRow>,
+    usize,
+    Vec<crate::rpc::types::SessionSummary>,
+);
+
 async fn fetch_sessions(
     target: &RpcTarget,
     existing: Option<Arc<RpcClient>>,
@@ -5961,19 +5979,17 @@ async fn fetch_sessions(
     current: Option<String>,
     prefer: Option<String>,
     waiting: &[String],
-    include_archived: bool,
-) -> std::result::Result<(Vec<popup::PickerRow>, usize, Vec<(String, Option<String>)>), String> {
+    params: SessionsListParams,
+) -> std::result::Result<SessionPickerData, String> {
     let client = rpc_connect(target, existing).await?;
+    let bots = params.workspace.is_none();
     let mut listed: SessionsListResult = client
-        .sessions_list(SessionsListParams {
-            workspace: Some(cfg.workspace.to_string_lossy().into_owned()),
-            all: Some(true),
-            include_archived: include_archived.then_some(true),
-            config: None,
-            origin: None,
-        })
+        .sessions_list(params)
         .await
         .map_err(|e| rpc_error(e).to_string())?;
+    listed
+        .sessions
+        .retain(|s| s.bot_instructions.is_some() == bots);
     // Surface children with pending decisions or unread results.
     listed.sessions.retain(|s| {
         s.parent.is_none()
@@ -6044,12 +6060,7 @@ async fn fetch_sessions(
         .and_then(find_idx)
         .or_else(|| current.as_deref().and_then(find_idx))
         .unwrap_or(0);
-    let names = listed
-        .sessions
-        .iter()
-        .map(|s| (s.session_id.clone(), s.name.clone()))
-        .collect();
-    Ok((rows, selected, names))
+    Ok((rows, selected, listed.sessions))
 }
 
 async fn fetch_models(

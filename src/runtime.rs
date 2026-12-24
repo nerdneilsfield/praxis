@@ -1319,6 +1319,25 @@ impl Kernels {
                         req => {
                             let result = (|| -> Result<Value> {
                                 Ok(match req {
+                                    Request::BotWorkspaces | Request::BotCreateChat { .. } => {
+                                        if !hosted || history.prompt_key()?.1.is_none() {
+                                            return Err(host::failure("denied", "requires a daemon bot session"));
+                                        }
+                                        let list = daemon_call::<_, crate::rpc::types::WorkspaceListResult>(
+                                            &history.state, "workspace/list", crate::rpc::types::WorkspaceListParams::default(),
+                                        )?;
+                                        if let Request::BotCreateChat { workspace } = req {
+                                            if !list.workspaces.contains(&workspace) {
+                                                return Err(host::failure("denied", "choose a registered workspace from praxis.workspaces()"));
+                                            }
+                                            daemon_call::<_, Value>(&history.state, "session/create", json!({
+                                                "workspace": workspace,
+                                                "config": stored_session(history)?.config_path,
+                                            }))?
+                                        } else {
+                                            json!(list.workspaces)
+                                        }
+                                    }
                                     Request::HistorySearch(mut params) => {
                                         let mut resolved = history::resolve_search(&params)?;
                                         if hosted {

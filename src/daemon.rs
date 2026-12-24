@@ -3381,7 +3381,10 @@ pub(crate) fn record_custom_workspace(state_dir: &Path, workspace: &Path) -> Res
 /// explicitly recorded subdirectories that still exist and belong to a
 /// currently admitted project root.
 pub(crate) fn workspaces(svc: &Service) -> Vec<String> {
+    // Trust makes a bot reachable by bridges, not a target for new project chats.
+    let bots = svc.state.join("bots");
     let mut out = admitted(svc);
+    out.retain(|root| !Path::new(root).starts_with(&bots));
     let admitted_roots: HashSet<PathBuf> = out.iter().map(PathBuf::from).collect();
     let mut seen: HashSet<String> = out.iter().cloned().collect();
     for raw in read_custom_workspaces(&svc.state) {
@@ -9337,6 +9340,10 @@ pub(crate) fn session_peers_op(svc: &Service) -> std::result::Result<Vec<Value>,
             json!({
                 "session_id": row.id,
                 "name": row.name,
+                "workspace": row.workspace,
+                "project": row.project,
+                "is_bot": row.is_bot,
+                "archived": row.archived,
                 "parent": row.parent,
                 "status": status,
             })

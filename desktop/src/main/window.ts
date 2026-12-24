@@ -2103,7 +2103,11 @@ export class DesktopWindowManager {
   }
 
   private requiresRendererReady(action: DesktopShortcutAction): boolean {
-    return action.type === "focus-session" || action.type === "open-workspace";
+    return (
+      action.type === "focus-session" ||
+      action.type === "open-workspace" ||
+      action.type === "open-bots"
+    );
   }
 
   private sendActionToEntry(
@@ -2192,6 +2196,8 @@ export class DesktopWindowManager {
         type: "open-workspace",
         workspace: link.workspace,
       });
+    } else if (link.kind === "bots") {
+      this.sendActionToProfile(resolvedProfileId, { type: "open-bots" });
     } else if (link.kind === "profile") {
       this.focusProfileWindow(resolvedProfileId);
     }

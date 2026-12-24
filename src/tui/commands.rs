@@ -167,6 +167,7 @@ pub enum Command {
     Close,
     Board,
     Sessions(bool),
+    Bots,
     /// `/archive [会话 ID]`
     Archive(Option<String>),
     /// `/unarchive [会话 ID]`
@@ -913,6 +914,7 @@ pub fn parse(input: &str) -> Result<Command> {
         "/version" => bare(Command::Version),
         "/quit" | "/exit" => bare(Command::Quit),
         "/new" => bare(Command::New),
+        "/bots" => bare(Command::Bots),
         "/close" => bare(Command::Close),
         "/board" => bare(Command::Board),
         "/sessions" | "/resume" => match arg {
@@ -1268,6 +1270,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "/board",
         "打开看板 · Ctrl+G",
         "全屏展开同一 project 下的分组、父子缩进与最多四格同屏对比。\n看板内按键见文档：Enter 打开、m 排队、s 补充、x 取消、a 应答。",
+    ),
+    (
+        "/bots",
+        "打开全局 Bots",
+        "切换到已有 Bot。在终端运行 `praxis bots` 可新建 Bot。",
     ),
     (
         "/sessions",

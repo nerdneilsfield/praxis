@@ -762,6 +762,8 @@ pub struct Tab {
     pub state_loaded: bool,
     /// Whether the `/sessions` picker includes archived sessions.
     pub sessions_include_archived: bool,
+    pub picking_bots: bool,
+    pub bot_workspaces: std::collections::HashMap<String, PathBuf>,
     /// Effects of a submit that failed, such as asking the daemon again.
     side: Vec<Effect>,
 }
@@ -884,6 +886,8 @@ impl Tab {
             plain_turns: HashSet::new(),
             state_loaded,
             sessions_include_archived: false,
+            picking_bots: false,
+            bot_workspaces: Default::default(),
             initial,
             initial_literal: false,
             side: Vec::new(),
@@ -3538,6 +3542,7 @@ impl Tab {
                 )));
             }
             KeyCode::Char('p') if ctrl => {
+                self.picking_bots = false;
                 self.sessions_include_archived = false;
                 return vec![Effect::Sessions];
             }
@@ -5460,6 +5465,7 @@ impl Tab {
                 Command::Query(_)
                 | Command::Help
                 | Command::Version
+                | Command::Bots
                 | Command::Sessions(_)
                 | Command::Agent(_)
                 | Command::Board
@@ -5874,7 +5880,13 @@ impl Tab {
             Command::Terminal => vec![Effect::NewTerminal],
             Command::Close => vec![Effect::Close],
             Command::Board => vec![Effect::Board],
+            Command::Bots => {
+                self.picking_bots = true;
+                self.sessions_include_archived = false;
+                vec![Effect::Sessions]
+            }
             Command::Sessions(archived) => {
+                self.picking_bots = false;
                 self.sessions_include_archived = archived;
                 vec![Effect::Sessions]
             }

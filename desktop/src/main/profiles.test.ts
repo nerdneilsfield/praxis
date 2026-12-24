@@ -783,7 +783,13 @@ describe("tools.buildEditorInvocation", () => {
 });
 
 describe("deeplink", () => {
-  test("parses valid session, open, and profile URLs and rejects invalid ones", () => {
+  test("parses valid bots, session, open, and profile URLs and rejects invalid ones", () => {
+    expect(parseDeepLink("praxis://bots")).toEqual({ kind: "bots" });
+    expect(parseDeepLink("praxis://bots?profile=My%20Host")).toEqual({
+      kind: "bots",
+      profile: "My Host",
+    });
+    expect(parseDeepLink("praxis://bots/extra")).toBeNull();
     expect(parseDeepLink("praxis://session/sess-123")).toEqual({
       kind: "session",
       sessionId: "sess-123",

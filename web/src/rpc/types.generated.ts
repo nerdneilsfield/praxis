@@ -1211,6 +1211,30 @@ export interface SessionCreateResult {
   branch?: string | null;
 }
 /**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "BotCreateParams".
+ */
+export interface BotCreateParams {
+  name: string;
+  instructions?: string;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "BotUpdateParams".
+ */
+export interface BotUpdateParams {
+  session_id: string;
+  name: string;
+  instructions: string;
+}
+/**
+ * Empty acknowledgment result.
+ *
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "EmptyResult".
+ */
+export interface EmptyResult {}
+/**
  * Result for `session/revert`.
  *
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -1296,13 +1320,6 @@ export interface SessionEnqueueParams {
   op: TurnOp;
 }
 /**
- * Empty acknowledgment result.
- *
- * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
- * via the `definition` "EmptyResult".
- */
-export interface EmptyResult {}
-/**
  * Parameters for `session/btw`.
  *
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -1371,6 +1388,10 @@ export interface SessionsListResult {
  * via the `definition` "SessionSummary".
  */
 export interface SessionSummary {
+  /**
+   * Present for global bots, including bots with no custom instructions.
+   */
+  bot_instructions?: string | null;
   can_redo?: boolean;
   interrupted_seq?: number | null;
   /**
@@ -4606,6 +4627,8 @@ export interface RpcMethodMap {
   "control/apply": { params: ControlApplyParams; result: ControlApplyResult };
   "decision/answer": { params: DecisionAnswerParams; result: DecisionAnswerResult };
   "session/create": { params: SessionCreateParams; result: SessionCreateResult };
+  "bot/create": { params: BotCreateParams; result: SessionCreateResult };
+  "bot/update": { params: BotUpdateParams; result: EmptyResult };
   "session/revert": { params: SessionIdParams; result: SessionRevertResult };
   "session/revertFork": { params: SessionForkParams; result: SessionForkResult };
   "session/revertPreview": { params: SessionForkParams; result: unknown };

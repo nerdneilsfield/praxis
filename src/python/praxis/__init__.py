@@ -1153,7 +1153,13 @@ class _Inbox:
 class Session:
     """一个会话的句柄。只保存 id，下一个代码块里仍可调用。"""
 
-    def __init__(self, id, name=None, *, wire_id=None, _self=False):
+    def __init__(self, id, name=None, *, wire_id=None, _self=False, workspace=None,
+                 project=None, state=None, is_bot=False, archived=False):
+        self.workspace = workspace
+        self.project = project
+        self.state = state
+        self.is_bot = is_bot
+        self.archived = archived
         self.id = id
         self.name = name
         self._wire_id = id if wire_id is None else wire_id
@@ -2307,8 +2313,22 @@ async def sessions():
     """Daemon 里的全部会话。"""
     rows = await _call("session.list")
     return [
-        Session(row["session_id"], name=row.get("name")) for row in rows
+        Session(row["session_id"], name=row.get("name"), workspace=row.get("workspace"),
+                project=row.get("project"), state=row.get("status"),
+                is_bot=row.get("is_bot", False), archived=row.get("archived", False))
+        for row in rows
     ]
+
+
+async def workspaces():
+    """Bot 可用于创建会话的已登记工作区路径。"""
+    return await _call("bot.workspaces")
+
+
+async def create_chat(workspace):
+    """Bot 在指定工作区创建普通会话。用返回的 Session.send_message 派活。"""
+    row = await _call("bot.createChat", workspace=os.fspath(workspace))
+    return Session(row["session_id"], name=row.get("name"), workspace=row["workspace"], state="idle")
 
 
 async def watches():

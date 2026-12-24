@@ -45,6 +45,13 @@ export function installApplicationMenu(winMgr: DesktopWindowManager): void {
           },
         },
         {
+          label: "Bots",
+          accelerator: "CmdOrCtrl+Shift+B",
+          click: () => {
+            void winMgr.handleDeepLink({ kind: "bots" });
+          },
+        },
+        {
           label: "用系统浏览器打开当前工作台",
           click: () => { void winMgr.openInSystemBrowser(); },
         },

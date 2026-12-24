@@ -170,6 +170,22 @@ pub fn document() -> Value {
         .subschema_for::<types::SessionCreateResult>()
         .to_value();
     add("session/create", p, r);
+    add(
+        "bot/create",
+        generator
+            .subschema_for::<types::BotCreateParams>()
+            .to_value(),
+        generator
+            .subschema_for::<types::SessionCreateResult>()
+            .to_value(),
+    );
+    add(
+        "bot/update",
+        generator
+            .subschema_for::<types::BotUpdateParams>()
+            .to_value(),
+        generator.subschema_for::<types::EmptyResult>().to_value(),
+    );
 
     let p = generator
         .subschema_for::<types::SessionIdParams>()

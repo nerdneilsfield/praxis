@@ -747,6 +747,76 @@ pub(super) fn session_ask_user(
     Ok(SessionAskUserResult { accepted, answers })
 }
 
+fn bot_name(name: &str) -> std::result::Result<&str, ErrorObjectOwned> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            "a bot needs a single-line name",
+        ));
+    }
+    Ok(name)
+}
+
+pub(super) fn bot_create(
+    svc: &Service,
+    params: super::types::BotCreateParams,
+) -> std::result::Result<SessionCreateResult, ErrorObjectOwned> {
+    let name = bot_name(&params.name)?;
+    let workspace = svc.state.join("bots").join(history::new_id());
+    std::fs::create_dir_all(&workspace).map_err(|e| map_op_err(OpError::classify(e)))?;
+    let create = || -> crate::Result<Session> {
+        let config = Config::load_for(
+            Options {
+                state_dir: Some(svc.state.clone()),
+                config: svc.settings.config.clone(),
+                workspace: Some(workspace.clone()),
+                ..Default::default()
+            },
+            Some(CatalogUse::Turn),
+        )?;
+        Session::create_with_bot(&config, Some((name, params.instructions.trim())))
+    };
+    let session = create().map_err(|e| {
+        let _ = std::fs::remove_dir(&workspace);
+        map_op_err(OpError::classify(e))
+    })?;
+    Ok(native_session_result(&session, Some(name.to_owned()), None))
+}
+
+pub(super) fn bot_update(
+    svc: &Service,
+    params: super::types::BotUpdateParams,
+) -> std::result::Result<EmptyResult, ErrorObjectOwned> {
+    let name = bot_name(&params.name)?;
+    let db = history::open_state(&svc.state).map_err(|e| map_op_err(OpError::classify(e)))?;
+    let changed = db.execute(
+        "UPDATE sessions SET name=?2, bot_instructions=?3 WHERE id=?1 AND bot_instructions IS NOT NULL",
+        [&params.session_id, name, params.instructions.trim()],
+    ).map_err(|e| map_op_err(OpError::classify(e)))?;
+    if changed == 0 {
+        return Err(rpc_error(RpcErrorCode::NotFound, "unknown bot"));
+    }
+    Ok(EmptyResult {})
+}
+
+fn native_session_result(
+    session: &Session,
+    name: Option<String>,
+    branch: Option<String>,
+) -> SessionCreateResult {
+    SessionCreateResult {
+        session_id: session.id().to_owned(),
+        model: session.fixed().model.name.clone(),
+        effort: session.fixed().model.effort.clone(),
+        name,
+        backend: Some("native".to_owned()),
+        backend_profile: None,
+        workspace: Some(session.workspace().display().to_string()),
+        branch,
+    }
+}
+
 pub(super) fn session_create(
     svc: &Service,
     params: SessionCreateParams,
@@ -818,7 +888,7 @@ pub(super) fn session_create(
             let name = session
                 .name()
                 .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
-            let (workspace, branch) = if let Some(base) = worktree_base.as_deref() {
+            let branch = if let Some(base) = worktree_base.as_deref() {
                 match daemon::attach_session_worktree(
                     &svc.state,
                     &config.workspace,
@@ -827,25 +897,16 @@ pub(super) fn session_create(
                     requested_branch.as_deref(),
                     base,
                 ) {
-                    Ok((dest, branch)) => (dest.display().to_string(), Some(branch)),
+                    Ok((_, branch)) => Some(branch),
                     Err(e) => {
                         let _ = session.discard();
                         return Err(rpc_error(RpcErrorCode::Failed, e.to_string()));
                     }
                 }
             } else {
-                (session.workspace().display().to_string(), None)
+                None
             };
-            Ok(SessionCreateResult {
-                session_id: session.id().to_owned(),
-                model: session.fixed().model.name.clone(),
-                effort: session.fixed().model.effort.clone(),
-                name,
-                backend: Some("native".to_owned()),
-                backend_profile: None,
-                workspace: Some(workspace),
-                branch,
-            })
+            Ok(native_session_result(&session, name, branch))
         }
         (Some("native"), Some(_)) => Err(rpc_error(
             RpcErrorCode::Invalid,
@@ -1349,6 +1410,7 @@ pub(super) fn sessions_list(
             .flatten()
             .map(|(reason, category)| GoalBlockInfo { reason, category });
         sessions.push(SessionSummary {
+            bot_instructions: row.bot_instructions,
             can_redo: !busy && redo.contains(&summary.id),
             interrupted_seq: brief.interrupted_seq.filter(|_| !busy),
             own_cost_usd: brief.own_cost_usd,

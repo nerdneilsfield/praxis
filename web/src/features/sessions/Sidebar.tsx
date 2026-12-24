@@ -318,7 +318,7 @@ function SessionSidebar({ storageKey }: { storageKey: string }) {
     queryFn: () => rpc.call("agents/profiles", {}),
   });
 
-  const allSessions = sessionsData?.sessions ?? [];
+  const allSessions = useMemo(() => (sessionsData?.sessions ?? []).filter((s) => s.bot_instructions == null), [sessionsData]);
   const sessionsById = useMemo(() => {
     const map = new Map<string, SessionSummary>();
     for (const s of allSessions) map.set(s.session_id, s);

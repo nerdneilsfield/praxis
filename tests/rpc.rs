@@ -544,6 +544,116 @@ async fn wait_turn_started(
 }
 
 #[tokio::test]
+async fn bot_manages_registered_workspaces_and_keeps_its_role() -> Result<()> {
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, _, _guard) = setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-rpc-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let other = root.path.join("other");
+    fs::create_dir_all(&other)?;
+    for ws in [&workspace, &other] {
+        let _: Value = client
+            .request("workspace/trust", json!({"workspace":ws, "set":true}))
+            .await?;
+    }
+    let bot: Value = client
+        .request("bot/create", json!({"name":"dispatcher"}))
+        .await?;
+    let id = bot["session_id"].as_str().unwrap();
+    assert!(
+        client
+            .request::<_, Value>("bot/create", json!({"name":"dispatcher"}))
+            .await
+            .is_err()
+    );
+    let _: Value = client
+        .request(
+            "bot/update",
+            json!({"session_id":id, "name":"lead", "instructions":"verify-every-result"}),
+        )
+        .await?;
+    let listed = client
+        .sessions_list(SessionsListParams {
+            all: Some(true),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(listed.sessions.len(), 1);
+    assert_eq!(
+        listed.sessions[0].bot_instructions.as_deref(),
+        Some("verify-every-result")
+    );
+    let turn: TurnStartResult = client
+        .request(
+            "turn/start",
+            TurnStartParams {
+                workspace: bot["workspace"].as_str().unwrap().to_owned(),
+                session_id: Some(id.to_owned()),
+                turn: TurnOp::Message("coordinate".into()),
+                model: None,
+                effort: None,
+                base_url: None,
+                config: None,
+                client_msg_id: None,
+                origin: None,
+                images: vec![],
+            },
+        )
+        .await?;
+    let mut sub = client.subscribe_session(id, 0).await?;
+    let first = gateway.next_request().await?;
+    assert!(first.to_string().contains("verify-every-result"));
+    let code = format!(
+        r#"paths = await praxis.workspaces()
+assert {a:?} in paths and {b:?} in paths, paths
+try:
+    await praxis.create_chat('/')
+except Exception as exc:
+    assert 'registered workspace' in str(exc), str(exc)
+else:
+    raise AssertionError('unregistered workspace accepted')
+peer = await praxis.create_chat({b:?})
+row = next(s for s in await praxis.sessions() if s.id == peer.id)
+assert row.workspace == {b:?} and not row.is_bot and not row.archived
+assert isinstance(await row.recap(), str)
+delivery = await row.send_message('task-from-lead', how='queue', notify=True)
+assert delivery.session_id == row.id
+print('bot-directory-ok')"#,
+        a = workspace.canonicalize()?,
+        b = other.canonicalize()?
+    );
+    gateway.respond(json!([{"type":"function_call","name":"python","call_id":"bot-directory","arguments":json!({"code":code}).to_string()}]))?;
+    // The project chat and the bot can reach the gateway in either order.
+    let mut saw_worker = false;
+    let mut saw_receipt = false;
+    for _ in 0..2 {
+        let request = gateway.next_request().await?;
+        if request.to_string().contains("verify-every-result") {
+            let output = call_output(&request)?;
+            assert!(output.contains("bot-directory-ok"), "{output}");
+            saw_receipt = true;
+            gateway.respond(final_answer("queued"))?;
+        } else {
+            assert!(request.to_string().contains("task-from-lead"));
+            saw_worker = true;
+            gateway.respond(final_answer("worker-completed-task"))?;
+        }
+    }
+    assert!(saw_worker && saw_receipt);
+    wait_turn_finished(&mut sub, &turn.turn_id).await?;
+    let report = gateway.next_request().await?;
+    assert!(report.to_string().contains("worker-completed-task"));
+    gateway.respond(final_answer("verified"))?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn rpc_btw_answers_during_a_turn_without_touching_history() -> Result<()> {
     let root = TempDir::new()?;
     let mut gateway = StubGateway::start()?;

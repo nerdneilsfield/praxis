@@ -164,6 +164,8 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
     );
     register_blocking(&mut module, "control/apply", handlers::control_apply);
     register_blocking(&mut module, "decision/answer", handlers::decision_answer);
+    register_blocking(&mut module, "bot/create", handlers::bot_create);
+    register_blocking(&mut module, "bot/update", handlers::bot_update);
     register_blocking(&mut module, "session/create", handlers::session_create);
     register_blocking(&mut module, "session/revert", handlers::session_revert);
     register_blocking(

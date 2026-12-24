@@ -189,7 +189,7 @@ pub(crate) struct History {
 /// Serializes SQLite schema creation/migration inside this process.
 static MIGRATE: Mutex<()> = Mutex::new(());
 
-const SCHEMA_VERSION: i64 = 27;
+const SCHEMA_VERSION: i64 = 28;
 const MAX_POOLED_DBS: usize = 16;
 const MAX_IDLE_PER_DB: usize = 8;
 const MAX_MIGRATED_KEYS: usize = 128;
@@ -381,7 +381,7 @@ fn backfill_projects(db: &Connection) -> Result<()> {
 }
 
 /// Schema steps in order: the first creates version 3, each later one adds one.
-const MIGRATIONS: [&str; 25] = [
+const MIGRATIONS: [&str; 26] = [
     include_str!("../migrations/001.sql"),
     include_str!("../migrations/002.sql"),
     include_str!("../migrations/003.sql"),
@@ -407,6 +407,7 @@ const MIGRATIONS: [&str; 25] = [
     include_str!("../migrations/023.sql"),
     include_str!("../migrations/024.sql"),
     include_str!("../migrations/025.sql"),
+    include_str!("../migrations/026.sql"),
 ];
 
 fn open_configured(db_path: &Path) -> Result<Connection> {
@@ -477,7 +478,7 @@ fn ensure_migrated(db: &mut Connection) -> Result<()> {
             let from_version = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
             let step = match from_version {
                 0 => 0,
-                v @ 3..=26 => v - 2,
+                v @ 3..=27 => v - 2,
                 SCHEMA_VERSION => break,
                 v => {
                     tracing::error!(
@@ -1427,6 +1428,7 @@ fn pending_inbox_count_on(db: &Connection, session: &str) -> Result<usize> {
 
 /// Summary row together with the per-session list fields fetched on one connection.
 pub(crate) struct ListSummary {
+    pub bot_instructions: Option<String>,
     pub summary: Summary,
     pub brief: Brief,
     pub depth: u32,
@@ -1445,6 +1447,7 @@ type RawSummaryRow = (
     String,
     Option<String>,
     Option<i64>,
+    Option<String>,
 );
 
 fn summary_rows(
@@ -1455,7 +1458,7 @@ fn summary_rows(
 ) -> Result<Vec<RawSummaryRow>> {
     let mut stmt = db.prepare(
         "SELECT id, workspace, project, COALESCE((SELECT MAX(seq) FROM events WHERE session_id=sessions.id),0),
-                parent_session, name, group_name, unattended_wakes, backend, backend_profile, archived_at
+                parent_session, name, group_name, unattended_wakes, backend, backend_profile, archived_at, bot_instructions
          FROM sessions WHERE (?2 OR parent_session IS NULL) AND (?1 IS NULL OR project=?1) AND (?3 OR archived_at IS NULL)
          ORDER BY COALESCE((SELECT MAX(rowid) FROM events WHERE session_id=sessions.id),0), rowid",
     )?;
@@ -1473,6 +1476,7 @@ fn summary_rows(
                 r.get::<_, String>(8)?,
                 r.get::<_, Option<String>>(9)?,
                 r.get::<_, Option<i64>>(10)?,
+                r.get::<_, Option<String>>(11)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1507,6 +1511,7 @@ pub fn summaries(workspace: Option<&Path>, state: &Path, children: bool) -> Resu
                 backend,
                 backend_profile,
                 archived_at,
+                _,
             )| {
                 let pending = pending_inbox_count_on(&db, &id)?;
                 Ok(Summary {
@@ -1560,6 +1565,7 @@ pub(crate) fn list_summaries(
         backend,
         backend_profile,
         archived_at,
+        bot_instructions,
     ) in rows
     {
         if let Some(allowed) = admitted
@@ -1573,6 +1579,7 @@ pub(crate) fn list_summaries(
         let depth = turn_depth_on(&db, &id)?;
         let limited = unattended >= max_unattended_wakes && unattended_blocked_on(&db, &id)?;
         out.push(ListSummary {
+            bot_instructions,
             summary: Summary {
                 id,
                 workspace,
@@ -2218,6 +2225,10 @@ pub fn set_session_archived(state: &Path, id: &str, archived: bool) -> Result<Op
 
 /// One session row used when listing every session.
 pub(crate) struct SessionRow {
+    pub workspace: String,
+    pub project: String,
+    pub is_bot: bool,
+    pub archived: bool,
     pub id: String,
     pub name: Option<String>,
     pub parent: Option<String>,
@@ -2233,10 +2244,17 @@ pub(crate) fn peer_statuses(
         return Ok(Vec::new());
     }
     let db = connect(&state.canonicalize()?)?;
-    let mut stmt = db.prepare("SELECT id, name, parent_session FROM sessions ORDER BY rowid")?;
+    let mut stmt = db.prepare(
+        "SELECT id, name, parent_session, workspace, project, bot_instructions IS NOT NULL,
+        archived_at IS NOT NULL FROM sessions ORDER BY rowid",
+    )?;
     let rows = stmt
         .query_map([], |row| {
             Ok(SessionRow {
+                workspace: row.get(3)?,
+                project: row.get(4)?,
+                is_bot: row.get(5)?,
+                archived: row.get(6)?,
                 id: row.get(0)?,
                 name: row.get(1)?,
                 parent: row.get(2)?,
@@ -4037,6 +4055,17 @@ impl History {
         body: &Value,
         parent_session: Option<&str>,
     ) -> Result<Self> {
+        Self::create_with_bot(workspace, state, config, body, parent_session, None)
+    }
+
+    pub(crate) fn create_with_bot(
+        workspace: &Path,
+        state: &Path,
+        config: &SessionConfig,
+        body: &Value,
+        parent_session: Option<&str>,
+        bot: Option<(&str, &str)>,
+    ) -> Result<Self> {
         fs::create_dir_all(state)?;
         // Sessions, tool output and logs are private to the user.
         fs::set_permissions(state, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
@@ -4053,17 +4082,21 @@ impl History {
             params![session, body.to_string()],
         )?;
         let config = serde_json::to_string(config)?;
-        let name = crate::nickname::allocate(&tx, parent_session)?;
+        let (name, instructions) = match bot {
+            Some((name, instructions)) => (Some(name.to_owned()), Some(instructions)),
+            None => (crate::nickname::allocate(&tx, parent_session)?, None),
+        };
         tx.execute(
-            "INSERT INTO sessions(id,workspace,project,config,snapshot_id,parent_session,name) \
-             VALUES (?1,?2,?3,?4,?1,?5,?6)",
+            "INSERT INTO sessions(id,workspace,project,config,snapshot_id,parent_session,name,bot_instructions) \
+             VALUES (?1,?2,?3,?4,?1,?5,?6,?7)",
             params![
                 session,
                 workspace.to_str().ok_or("non UTF-8 workspace")?,
                 project,
                 config,
                 parent_session,
-                name
+                name,
+                instructions
             ],
         )?;
         tx.commit()?;
@@ -4237,6 +4270,21 @@ impl History {
             |r| r.get(0),
         )?;
         Ok(serde_json::from_str(&body)?)
+    }
+
+    pub(crate) fn prompt_key(&self) -> Result<(String, Option<(String, String)>)> {
+        Ok(self.db.query_row(
+            "SELECT snapshot_id, name, bot_instructions FROM sessions WHERE id=?1",
+            [&self.session],
+            |row| {
+                let role = row.get::<_, Option<String>>(2)?;
+                let bot = match role {
+                    Some(role) => Some((row.get(1)?, role)),
+                    None => None,
+                };
+                Ok((row.get(0)?, bot))
+            },
+        )?)
     }
 
     pub fn snapshot_id(&self) -> Result<String> {

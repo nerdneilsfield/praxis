@@ -307,6 +307,8 @@ impl Start {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Open or create a global bot, independent of the current workspace
+    Bots,
     /// Send a message, wait for the turn and print the answer
     Exec(Exec),
     /// List, read, import, or resume a Codex or Antigravity session
@@ -1244,6 +1246,96 @@ async fn rpc_continued_session(
     }
 }
 
+async fn pick_bot(client: &RpcClient) -> Result<Option<(String, String)>> {
+    use std::io::{self, Write};
+
+    fn prompt(label: &str) -> io::Result<Option<String>> {
+        eprint!("{label}");
+        io::stderr().flush()?;
+        let mut line = String::new();
+        if io::stdin().read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
+        Ok(Some(line.trim_end_matches(['\r', '\n']).to_owned()))
+    }
+
+    let bots = client
+        .sessions_list(SessionsListParams {
+            all: Some(true),
+            ..Default::default()
+        })
+        .await
+        .map_err(rpc_error)?
+        .sessions
+        .into_iter()
+        .filter(|session| session.bot_instructions.is_some())
+        .collect::<Vec<_>>();
+
+    loop {
+        eprintln!("\nBots");
+        for (index, bot) in bots.iter().enumerate() {
+            let name = bot.name.as_deref().unwrap_or(&bot.session_id);
+            eprintln!("  {}. {}", index + 1, name);
+        }
+        eprintln!("  n. 新建 Bot");
+        eprintln!("  q. 退出");
+
+        let Some(choice) = prompt("> ")? else {
+            return Ok(None);
+        };
+        match choice.trim() {
+            "q" | "Q" | "" => return Ok(None),
+            "n" | "N" => {
+                let Some(name) = prompt("名称（留空取消） ")? else {
+                    return Ok(None);
+                };
+                let name = name.trim();
+                if name.is_empty() {
+                    continue;
+                }
+
+                eprintln!("长期职责（单独输入 . 结束）");
+                let mut lines = Vec::new();
+                loop {
+                    let Some(line) = prompt("  ")? else {
+                        return Ok(None);
+                    };
+                    if line == "." {
+                        break;
+                    }
+                    lines.push(line);
+                }
+
+                let created = client
+                    .request::<_, SessionCreateResult>(
+                        "bot/create",
+                        serde_json::json!({
+                            "name": name,
+                            "instructions": lines.join("\n"),
+                        }),
+                    )
+                    .await
+                    .map_err(rpc_error)?;
+                return Ok(Some((
+                    created.workspace.ok_or("bot workspace missing")?,
+                    created.session_id,
+                )));
+            }
+            value => {
+                if let Some(bot) = value
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|number| number.checked_sub(1))
+                    .and_then(|index| bots.get(index))
+                {
+                    return Ok(Some((bot.workspace.clone(), bot.session_id.clone())));
+                }
+                eprintln!("请选择编号，输入 n 新建或 q 退出。");
+            }
+        }
+    }
+}
+
 async fn collect_workspaces(
     client: &RpcClient,
     cfg_arg: Option<&str>,
@@ -1252,7 +1344,7 @@ async fn collect_workspaces(
         .request("workspace/list", WorkspaceListParams { origin: None })
         .await
         .map_err(rpc_error)?;
-    let listed: SessionsListResult = client
+    let mut listed: SessionsListResult = client
         .sessions_list(SessionsListParams {
             workspace: None,
             all: Some(true),
@@ -1262,6 +1354,7 @@ async fn collect_workspaces(
         })
         .await
         .map_err(rpc_error)?;
+    listed.sessions.retain(|s| s.bot_instructions.is_none());
     let mut workspaces: Vec<(String, usize)> = Vec::new();
     let mut index_by_path: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
@@ -1524,6 +1617,8 @@ fn cli() -> Result<ExitCode> {
     );
     let is_logs = matches!(action, Some(Action::Logs { .. }));
     let terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
+    let bots = matches!(action, Some(Action::Bots));
+    let action = action.filter(|_| !bots);
     let is_tui = (matches!(action, None | Some(Action::Open { .. }))
         || terminal
             && matches!(
@@ -1717,7 +1812,7 @@ fn cli() -> Result<ExitCode> {
             usage_error("the TUI needs a terminal; use `praxis exec` in a script");
         }
         #[cfg(feature = "local")]
-        if !target.is_remote() && start.session.is_none() && !start.last {
+        if !bots && !target.is_remote() && start.session.is_none() && !start.last {
             let opts = options(&global, Some(&start));
             let trust = prepare_trust_local(&opts)?;
             let config = Config::load_with_trust(opts, None, trust)?;
@@ -1775,7 +1870,13 @@ fn cli() -> Result<ExitCode> {
         let state_dir_cli = (!target.is_remote()).then_some(global.state_dir.is_some());
         #[cfg(not(feature = "local"))]
         let state_dir_cli = None;
-        let (client, ws, session) = if target.is_remote()
+        let (client, ws, session) = if bots {
+            let client = rt.block_on(connect_required_rpc(&target, true))?;
+            let Some((ws, id)) = rt.block_on(pick_bot(&client))? else {
+                return Ok(ExitCode::SUCCESS);
+            };
+            (client, ws, Some(id))
+        } else if target.is_remote()
             && global.workspace.is_none()
             && start.session.is_none()
             && !start.last
@@ -1813,7 +1914,9 @@ fn cli() -> Result<ExitCode> {
             })?
         };
         let (show_cfg, tabs_dir) = rt.block_on(async {
-            prepare_trust_rpc(&client, &ws).await?;
+            if !bots {
+                prepare_trust_rpc(&client, &ws).await?;
+            }
             let show_cfg: Value = client
                 .request(
                     "config/show",
@@ -1951,7 +2054,7 @@ fn cli() -> Result<ExitCode> {
     #[cfg(feature = "local")]
     let cfg_arg = config_arg(&global, &target)?;
     match action {
-        Action::Open { .. } => unreachable!("handled before session startup"),
+        Action::Bots | Action::Open { .. } => unreachable!("handled before session startup"),
         Action::External { .. } => unreachable!("handled before session startup"),
         Action::Exec(args) => return exec_command(&global, &target, args),
         #[cfg(feature = "local")]

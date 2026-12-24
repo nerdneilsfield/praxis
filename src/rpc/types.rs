@@ -355,6 +355,9 @@ pub struct GoalBlockInfo {
 /// Summary row for a session in `sessions/list`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionSummary {
+    /// Present for global bots, including bots with no custom instructions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_instructions: Option<String>,
     #[serde(default)]
     pub can_redo: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -791,6 +794,22 @@ pub struct QuestionAnswer {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DecisionAnswerResult {
     pub resolved: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BotCreateParams {
+    pub name: String,
+    #[serde(default)]
+    pub instructions: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BotUpdateParams {
+    pub session_id: String,
+    pub name: String,
+    pub instructions: String,
 }
 
 /// Parameters for `session/create`.

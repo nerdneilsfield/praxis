@@ -1,3 +1,5 @@
+import { BotsView } from "./features/bots/BotsView";
+import { Bot } from "lucide-react";
 import React, { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -967,7 +969,7 @@ export const App: React.FC = () => {
   }, [auth?.authenticated, activeSessionId]);
 
   const {
-    data: sessionsData,
+    data: directory,
     isFetching: sessionsFetching,
     isSuccess: sessionsSuccess,
   } = useQuery({
@@ -976,6 +978,16 @@ export const App: React.FC = () => {
     enabled: Boolean(auth?.authenticated) && connectionState === "connected",
   });
 
+  const [route, setRoute] = useState(() => window.location.hash);
+  useEffect(() => {
+    const update = () => setRoute(window.location.hash);
+    window.addEventListener("hashchange", update);
+    return () => window.removeEventListener("hashchange", update);
+  }, []);
+  const botsRoute = /^#\/bots(?:\/([^/]+))?$/.exec(route);
+  const sessionsData = useMemo(() => directory && ({
+    ...directory, sessions: directory.sessions.filter((s) => s.bot_instructions == null),
+  }), [directory]);
   const sessionsById = useMemo(() => {
     const map = new Map<string, SessionSummary>();
     for (const s of sessionsData?.sessions ?? []) {
@@ -1077,6 +1089,7 @@ export const App: React.FC = () => {
             el.closest(".cm-editor")),
       );
     const onKeyDown = (e: KeyboardEvent) => {
+      if (window.location.hash.startsWith("#/bots")) return;
       if (shortcutsOpenRef.current) {
         if (
           e.key === "?" &&
@@ -1624,6 +1637,13 @@ export const App: React.FC = () => {
         st.setNativeBrowserState(action.state);
         return;
       }
+      if (window.location.hash.startsWith("#/bots")) {
+        if (action.type === "close-tab") {
+          window.location.hash = window.location.hash === "#/bots" ? "" : "/bots";
+          return;
+        }
+        if (action.type !== "open-bots") window.location.hash = "";
+      }
       if (action.type === "close-tab") {
         if (!authenticated) {
           void desktopBridge.closeWindow();
@@ -1636,6 +1656,8 @@ export const App: React.FC = () => {
         } else {
           void desktopBridge.closeWindow();
         }
+      } else if (action.type === "open-bots") {
+        window.location.hash = "/bots";
       } else if (action.type === "new-tab") {
         if (!authenticated) return;
         if (st.activeTerminalTabId !== null || st.viewMode === "terminal") {
@@ -2358,7 +2380,7 @@ export const App: React.FC = () => {
   useEffect(() => setPhoneTools(false), [activeSessionId, viewMode]);
 
   const isChatStageActive =
-    !activeTerminalTab && viewMode === "chat" && Boolean(activeSessionId && activeLive);
+    Boolean(botsRoute?.[1]) || (!activeTerminalTab && viewMode === "chat" && Boolean(activeSessionId && activeLive));
 
   useLayoutEffect(() => {
     const viewport = window.visualViewport;
@@ -2394,6 +2416,34 @@ export const App: React.FC = () => {
     );
   }
 
+  const desktopTitleBar = desktopBridge && (desktopBridge.titleBarInset || desktopBridge.titleBarOverlay) && (
+    <div
+      className={`glass-surface flex h-9 min-h-9 shrink-0 items-center justify-between border-b text-xs ${
+        desktopBridge.titleBarInset
+          ? "desktop-drag-region pl-[76px] pr-2.5"
+          : "desktop-drag-region pl-2.5 pr-[144px]"
+      }`}
+      style={{
+        borderColor: "var(--border-subtle)",
+        color: "var(--text-secondary)",
+      }}
+    >
+      <span className="truncate font-medium">
+        Praxis · {desktopBridge.profileName}
+      </span>
+      {desktopBridge.profileKind !== "local" && (
+        <button
+          type="button"
+          onClick={() => void desktopBridge.openHub()}
+          className="rounded px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
+          style={{ color: "var(--text-secondary)" }}
+        >
+          连接中心
+        </button>
+      )}
+    </div>
+  );
+
   if (!auth?.authenticated) {
     return (
       <div
@@ -2404,33 +2454,7 @@ export const App: React.FC = () => {
           borderColor: desktopBridge?.titleBarOverlay ? "var(--border-subtle)" : undefined,
         }}
       >
-        {desktopBridge && (desktopBridge.titleBarInset || desktopBridge.titleBarOverlay) && (
-          <div
-            className={`glass-surface flex h-9 min-h-9 shrink-0 items-center justify-between border-b text-xs ${
-              desktopBridge.titleBarInset
-                ? "desktop-drag-region pl-[76px] pr-2.5"
-                : "desktop-drag-region pl-2.5 pr-[144px]"
-            }`}
-            style={{
-              borderColor: "var(--border-subtle)",
-              color: "var(--text-secondary)",
-            }}
-          >
-            <span className="truncate font-medium">
-              Praxis · {desktopBridge.profileName}
-            </span>
-            {desktopBridge.profileKind !== "local" && (
-              <button
-                type="button"
-                onClick={() => void desktopBridge.openHub()}
-                className="rounded px-2 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
-                style={{ color: "var(--text-secondary)" }}
-              >
-                连接中心
-              </button>
-            )}
-          </div>
-        )}
+        {desktopTitleBar}
         {desktopBridge && gatewayStatus && (
           <Suspense fallback={null}>
             <DesktopGatewayBanner
@@ -2528,6 +2552,31 @@ export const App: React.FC = () => {
     (activeGitStatus?.unstaged?.length ?? 0) +
     (activeGitStatus?.untracked?.length ?? 0);
 
+  if (botsRoute) {
+    const bots = directory?.sessions.filter((s) => s.bot_instructions != null) ?? [];
+    const active = bots.find((s) => s.session_id === botsRoute[1]);
+    return (
+      <div className="flex h-full min-h-0 flex-col">
+        {desktopTitleBar}
+        <BotsView bots={bots} active={active}>
+          <Toaster theme={theme} position={isMobile ? "top-center" : "bottom-right"} />
+          {active && (
+            <SplitSecondarySessionPane
+              sessionId={active.session_id}
+              fallbackWorkspace={active.workspace}
+              summary={active}
+              onLoadOlder={(sid) => void syncRef.current?.loadOlderPage(sid)}
+              onReloadLatest={(sid) => void syncRef.current?.reloadLatestPage(sid)}
+              onStartBtw={(sid, ws, q) => void startBtwFor(sid, ws, q)}
+              onCancelBtw={(sid, clear) => void cancelBtwFor(sid, clear)}
+              onJumpToSeq={(sid, seq) => void syncRef.current?.jumpToSeq(sid, seq)}
+            />
+          )}
+        </BotsView>
+      </div>
+    );
+  }
+
   const stageNavItems = [
     ["chat", "对话", <MessageSquare key="c" size={12} />, 0],
     ["forum", "论坛", <MessageSquareText key="fo" size={12} />, forumUnreadCount],
@@ -2572,6 +2621,10 @@ export const App: React.FC = () => {
           >
             <PanelLeft size={15} />
           </button>
+          <a href="#/bots" title="Bots" aria-label="Bots"
+            className="inline-flex h-7 shrink-0 items-center gap-1 rounded px-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--signal)]">
+            <Bot size={16} /><span className="hidden sm:inline">Bots</span>
+          </a>
 
           {isChatStageActive && (
             <button

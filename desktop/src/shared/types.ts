@@ -112,6 +112,7 @@ export interface DesktopClipboardData {
 
 export type DesktopShortcutAction =
   | { type: "close-tab" }
+  | { type: "open-bots" }
   | { type: "new-tab" }
   | { type: "switch-tab"; index: number }
   | { type: "focus-session"; sessionId: string }
