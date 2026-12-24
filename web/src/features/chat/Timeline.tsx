@@ -2201,12 +2201,31 @@ TimelineRow.displayName = "TimelineRow";
 const EMPTY_EVENTS: SessionEvent[] = [];
 const EMPTY_EXPANDED_CALLS: Record<string, boolean> = {};
 
+function latestSubagent(items: TimelineItem[], turnId: string | null) {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item.kind !== "exec" || item.turnId !== turnId || !item.subagent) continue;
+    const { action, label, agents, provider } = item.subagent;
+    if (!item.ok) return;
+    if (item.running && action === "wait") {
+      return { text: "正在等待 · " + label, at: item.at };
+    }
+    // AGY finishes the dispatch call before the child reports back.
+    if (action === "spawn" && provider === "agy" && !item.running) {
+      if (agents.some((a) => a.message || a.status)) return;
+      return { text: "最近派发 · " + label, at: item.at };
+    }
+    return;
+  }
+}
+
 const StreamingTurnTail: React.FC<{
+  subtask?: ReturnType<typeof latestSubagent>;
   sessionId: string;
   workspace: string;
   showThinking: boolean;
   expandThinking: boolean;
-}> = React.memo(({ sessionId, workspace, showThinking, expandThinking }) => {
+}> = React.memo(({ sessionId, workspace, showThinking, expandThinking, subtask }) => {
   const { busy, progress, streamText, streamReasoning, streamToolStarted } = useAppStore(
     useShallow((s) => {
       const cur = s.sessions[sessionId];
@@ -2227,11 +2246,13 @@ const StreamingTurnTail: React.FC<{
   const retryAt = progress?.retry?.retry_at ?? null;
 
   useEffect(() => {
-    if (!retryAt) return;
+    if (!retryAt && !subtask?.at) return;
     setNowMs(Date.now());
     const t = setInterval(() => setNowMs(Date.now()), 500);
     return () => clearInterval(t);
-  }, [retryAt]);
+  }, [retryAt, subtask?.at]);
+
+  const seconds = Math.max(0, Math.floor((nowMs - Date.parse(subtask?.at ?? "")) / 1000));
 
   if (!busy && !deferredStreamText && !deferredStreamReasoning) {
     return null;
@@ -2275,6 +2296,16 @@ const StreamingTurnTail: React.FC<{
         )}
       </div>
 
+      {busy && subtask && (
+        <div className="mb-2 flex flex-wrap items-center gap-2 text-xs" style={{ color: "var(--text-secondary)" }}>
+          <span className="min-w-0 break-words">{subtask.text}</span>
+          {Number.isFinite(seconds) && (
+            <span className="tabular" title={subtask.at}>
+              {Math.floor(seconds / 60)} 分 {seconds % 60} 秒
+            </span>
+          )}
+        </div>
+      )}
       {progress?.progress && (
         <div className="mb-2 text-xs" style={{ color: "var(--text-secondary)" }}>
           <div className="flex items-center justify-between">
@@ -2426,6 +2457,7 @@ export const Timeline: React.FC<TimelineProps> = ({
     loadingMore,
     events,
     busy,
+    turnId,
     expandedCalls,
     highlightSeq,
     detachedWindow,
@@ -2440,6 +2472,7 @@ export const Timeline: React.FC<TimelineProps> = ({
         loadingMore: cur?.loadingMore ?? false,
         events: cur?.events ?? EMPTY_EVENTS,
         busy: cur?.busy ?? false,
+        turnId: cur?.turnId ?? null,
         expandedCalls: cur?.expandedCalls ?? EMPTY_EXPANDED_CALLS,
         highlightSeq: cur?.highlightSeq ?? null,
         detachedWindow: cur?.detachedWindow ?? false,
@@ -2533,6 +2566,11 @@ export const Timeline: React.FC<TimelineProps> = ({
   const items = useMemo(
     () => buildTimelineItems(events, detailConfig),
     [events, detailConfig],
+  );
+
+  const subtask = useMemo(
+    () => (isAcp && busy && !detachedWindow ? latestSubagent(items, turnId) : undefined),
+    [isAcp, busy, detachedWindow, items, turnId],
   );
 
   const [exportSelection, setExportSelection] = useState(() => new Map<number, ChatMessage>());
@@ -3932,6 +3970,7 @@ export const Timeline: React.FC<TimelineProps> = ({
 
           {/* Live streaming area (isolated in React.memo child so token deltas skip Timeline virtual list) */}
           <StreamingTurnTail
+            subtask={subtask}
             sessionId={sessionId}
             workspace={workspace}
             showThinking={detailConfig.showThinking}
