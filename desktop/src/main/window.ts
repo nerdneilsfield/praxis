@@ -1421,6 +1421,9 @@ export class DesktopWindowManager {
     if (!entry) return;
     try {
       const url = target ?? entry.origin + "/";
+      if (entry.restarting && new URL(url).origin === entry.origin) {
+        throw new Error("网关正在重启，请在重启完成后重试");
+      }
       const token = entry.gateway?.getWebToken() ?? (entry.profile.kind === "direct" ? this.store.getDecryptedToken(entry.profile.id) : null);
       const link = token ? await browserGatewayUrl(entry.origin, url, token) : url;
       await getElectron().shell.openExternal(link);
@@ -1707,8 +1710,12 @@ export class DesktopWindowManager {
         if (entry.window.isDestroyed() || entry.restarting) {
           return;
         }
-        if (entry.gateway) {
-          const healthy = await entry.gateway.checkHealth();
+        const gateway = entry.gateway;
+        if (gateway) {
+          const healthy = await gateway.checkHealth();
+          if (this.profileWindows.get(profileId) !== entry || entry.gateway !== gateway || entry.restarting) {
+            return;
+          }
           if (!healthy) {
             await this.restartGateway(profileId);
             return;
@@ -1721,10 +1728,10 @@ export class DesktopWindowManager {
         }
       }),
       ...hibernatedTargets.map(async ([profileId, entry]) => {
-        if (!entry.gateway) return;
-        const healthy = await entry.gateway.checkHealth();
-        if (!healthy) {
-          await entry.gateway.stop();
+        const gateway = entry.gateway;
+        if (!gateway) return;
+        const healthy = await gateway.checkHealth();
+        if (!healthy && this.hibernatedProfiles.get(profileId) === entry && entry.gateway === gateway) {
           entry.gateway = null;
           entry.gatewayStatus = {
             state: "crashed",
@@ -1732,6 +1739,7 @@ export class DesktopWindowManager {
             message: "系统休眠恢复后网关连接已断开，唤醒时将自动重连",
             updatedAt: Date.now(),
           };
+          await gateway.stop();
           this.callbacks?.onStateChanged?.();
         }
       }),
