@@ -527,7 +527,7 @@ pub struct Session {
     /// Persistent Python interpreter for `before_execution` / `after_execution` hooks,
     /// initialized lazily on the first Python hook invocation.
     hook_kernels: Option<runtime::Kernels>,
-    history: History,
+    pub(crate) history: History,
     fixed: SessionConfig,
     catalog: Arc<ModelCatalog>,
     cancellation: Cancellation,
@@ -655,7 +655,15 @@ fn pinned_item(seq: i64, text: &str) -> PromptItem {
     )
 }
 
-type SummaryWithPinned = (context_budget::CompactedSummary, Vec<(i64, String)>);
+type SummaryWithPinned = (context_budget::CompactedSummary, Vec<PromptItem>);
+
+fn recent_instruction(seq: i64, text: String) -> PromptItem {
+    PromptItem::event(
+        json!({"role":"user","content":text}),
+        seq,
+        "context-recent".into(),
+    )
+}
 
 impl Session {
     #[allow(clippy::too_many_arguments)]
@@ -886,6 +894,12 @@ impl Session {
         op.check()?;
         match op {
             TurnOp::Message(text) => {
+                self.run_turn(&text, &[], None, None, None, true, approver, |session| {
+                    make_model(session)
+                })
+            }
+            TurnOp::Continue { failed_seq } => {
+                let text = self.continuation(failed_seq)?;
                 self.run_turn(&text, &[], None, None, None, true, approver, |session| {
                     make_model(session)
                 })
@@ -1529,6 +1543,20 @@ impl Session {
         self.history.fork_with_btw(parent, btw_turns)
     }
 
+    pub(crate) fn continuation(&self, failed_seq: Option<i64>) -> Result<String> {
+        use rusqlite::OptionalExtension;
+        let turn = self.history.db.query_row(
+            "SELECT turn_id FROM (SELECT seq,turn_id,kind,payload FROM events WHERE session_id=?1
+             AND kind IN ('turn_started','user_message','turn_failed','turn_finished','turn_cancelled') ORDER BY seq DESC LIMIT 1)
+             WHERE kind='turn_failed' AND payload->>'reason'='interrupted by daemon restart'
+             AND payload->>'can_continue'=1 AND (?2 IS NULL OR ?2=seq)",
+            rusqlite::params![self.id(),failed_seq],|row|row.get::<_,String>(0)).optional()?
+            .ok_or("没有待继续的中断请求，或会话已有新进展")?;
+        Ok(format!(
+            "请继续处理因服务重启而中断的上一条用户请求（回合 {turn}）。先检查当前文件、命令和外部操作的实际结果，避免重复执行已经完成的步骤。"
+        ))
+    }
+
     pub fn last_reply(&self) -> Result<String> {
         self.history.db.query_row(
             "SELECT json_extract(payload,'$.text') FROM events WHERE session_id=?1 AND kind='turn_finished' AND turn_id NOT LIKE 'compact-%' ORDER BY seq DESC LIMIT 1",
@@ -1537,6 +1565,14 @@ impl Session {
             rusqlite::Error::QueryReturnedNoRows => "no assistant reply to copy".into(),
             _ => err.into(),
         })
+    }
+
+    pub(crate) fn revert_fork(
+        &self,
+        turn: &str,
+        approver: &mut dyn undo::Approver,
+    ) -> Result<crate::rpc::types::SessionForkResult> {
+        undo::revert_fork(&self.history, turn, approver)
     }
 
     /// Restore the latest recorded workspace changes.
@@ -2094,6 +2130,13 @@ impl Session {
         let result = (|| -> Result<_> {
             let (mut compacted, pinned) =
                 self.build_summary(model, history, before, tail, request, settled)?;
+            payload["retained_user_seqs"] = json!(
+                pinned
+                    .iter()
+                    .filter(|item| item.turn == "context-recent")
+                    .map(|item| item.seq)
+                    .collect::<Vec<_>>()
+            );
             payload["estimated_before"] = compacted.estimated_before.into();
             payload["estimated_after"] = compacted.estimated_after.into();
             if compacted.estimated_after >= compacted.estimated_before {
@@ -2142,7 +2185,7 @@ impl Session {
         tail: &checkpoint::PromptUnit,
         request: Option<&str>,
         settled: &[PromptItem],
-    ) -> Result<(context_budget::CompactedSummary, Vec<(i64, String)>)> {
+    ) -> Result<SummaryWithPinned> {
         let cached = self.cached_snapshot()?;
         let tools = &cached.tools;
         let instructions = &cached.instructions;
@@ -2221,23 +2264,56 @@ impl Session {
         let source_from_seq = previous_from.map_or(first_from, |from| first_from.min(from));
         let tail_start_seq = tail.first_seq();
         let pinned = self.pinned()?;
-        let pinned_items: Vec<PromptItem> = pinned
+        let mut pinned_items: Vec<PromptItem> = pinned
             .iter()
             .filter(|(seq, _)| *seq < tail_start_seq)
             .map(|(seq, text)| pinned_item(*seq, text))
             .collect();
-        Ok((
-            context_budget::compacted_summary(
-                &items,
-                summary,
-                &pinned_items,
-                tail,
-                (source_from_seq, source_to_seq),
-                instructions,
-                tools,
-            ),
-            pinned,
-        ))
+        let mut compacted = context_budget::compacted_summary(
+            &items,
+            summary,
+            &pinned_items,
+            tail,
+            (source_from_seq, source_to_seq),
+            instructions,
+            tools,
+        );
+        // Keep complete messages, never a cut-off instruction. Leave at least half
+        // the savings available to the caller, even during an overflow retry.
+        let mut remaining = 2048
+            .min(
+                compacted
+                    .estimated_before
+                    .saturating_sub(compacted.estimated_after)
+                    / 2,
+            )
+            .min(
+                self.context_budget()
+                    .saturating_sub(compacted.estimated_after),
+            );
+        let mut stmt = self.history.db.prepare(
+            "SELECT seq, payload->>'content' FROM events WHERE session_id=?1 AND seq<?2
+             AND kind='user_message' AND payload->>'from' IS NULL AND length(payload->>'content')>0
+             ORDER BY seq DESC LIMIT 3",
+        )?;
+        for row in stmt.query_map(rusqlite::params![self.id(), tail_start_seq], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let (seq, text) = row?;
+            if pinned_items.iter().any(|item| item.seq == seq) {
+                continue;
+            }
+            let item = recent_instruction(seq, text);
+            let cost = context_budget::item_tokens(&item);
+            if cost > remaining {
+                break;
+            }
+            remaining -= cost;
+            compacted.estimated_after += cost;
+            pinned_items.push(item);
+        }
+        pinned_items.sort_by_key(|item| item.seq);
+        Ok((compacted, pinned_items))
     }
 
     fn record_compact(
@@ -2301,11 +2377,7 @@ impl Session {
             compacted.source_from_seq,
             compacted.source_to_seq,
         )];
-        for (seq, text) in pinned {
-            if seq < compacted.tail_start_seq {
-                next.push(pinned_item(seq, &text));
-            }
-        }
+        next.extend(pinned);
         next.extend(tail.items);
         *input = next;
         Ok(true)
@@ -4263,6 +4335,21 @@ impl Session {
             {
                 input.push(pinned_item(seq, &text));
             }
+            if let Some(seqs) = event.payload["retained_user_seqs"].as_array() {
+                use rusqlite::OptionalExtension;
+                for seq in seqs.iter().filter_map(Value::as_i64) {
+                    if seq >= replay_from || input.iter().any(|item| item.seq == seq) {
+                        continue;
+                    }
+                    let text = self.history.db.query_row(
+                        "SELECT payload->>'content' FROM events WHERE session_id=?1 AND seq=?2 AND kind='user_message'",
+                        rusqlite::params![self.id(),seq], |row|row.get::<_,String>(0)).optional()?;
+                    if let Some(text) = text {
+                        input.push(recent_instruction(seq, text));
+                    }
+                }
+                input[1..].sort_by_key(|item| item.seq);
+            }
         }
         let events = self.history.restore_events(replay_from, open)?;
         let mut pending = Vec::<(Value, i64, String)>::new();
@@ -5187,6 +5274,37 @@ mod tests {
         })
         .unwrap();
         Session::create(&config).unwrap()
+    }
+
+    #[test]
+    fn continuation_requires_current_interrupted_user_message() -> crate::Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut s = session(root.path());
+        let state = root.path().join("state");
+        let id = s.id().to_owned();
+        s.history
+            .event_in("t1", "turn_started", &json!({"kind":"message"}))?;
+        s.history.event_in(
+            "t1",
+            "user_message",
+            &json!({"role":"user","content":"finish this"}),
+        )?;
+        drop(s);
+        crate::history::recover(&state)?;
+        let config = Config::load(Options {
+            workspace: Some(root.path().join("work")),
+            config: Some(root.path().join("config.toml")),
+            state_dir: Some(state),
+            ..Default::default()
+        })?;
+        let mut s = Session::resume(&config, &id)?;
+        let seq = s.history.last_seq();
+        assert!(s.continuation(Some(seq))?.contains("t1"));
+        assert!(s.continuation(Some(seq - 1)).is_err());
+        s.history
+            .event_in("t2", "turn_started", &json!({"kind":"message"}))?;
+        assert!(s.continuation(None).is_err());
+        Ok(())
     }
 
     fn shape(request: &Value) -> Vec<String> {

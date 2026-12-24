@@ -19,6 +19,11 @@ export type TurnOp =
       message: string;
     }
   | {
+      continue: {
+        failed_seq?: number | null;
+      };
+    }
+  | {
       compact: {};
     }
   | {
@@ -146,6 +151,7 @@ export type TodoInput =
       text?: string;
       status?: string | null;
       phase?: string | null;
+      notes?: string | null;
     };
 /**
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -1214,6 +1220,7 @@ export interface SessionRevertResult {
  * via the `definition` "SessionForkParams".
  */
 export interface SessionForkParams {
+  expected_seq?: number | null;
   turn_id?: string | null;
   boundary?: ForkBoundary | null;
   session_id: string;
@@ -1358,6 +1365,8 @@ export interface SessionsListResult {
  * via the `definition` "SessionSummary".
  */
 export interface SessionSummary {
+  can_redo?: boolean;
+  interrupted_seq?: number | null;
   /**
    * This session alone, excluding descendants. Unknown if any request is unpriced.
    */
@@ -1580,6 +1589,10 @@ export interface SearchHit {
  * via the `definition` "SessionHistoryPageParams".
  */
 export interface SessionHistoryPageParams {
+  /**
+   * Include turn and tool starts and file changes for timeline navigation.
+   */
+  timeline?: boolean;
   session_id: string;
   /**
    * Exclusive sequence bound. Omit to start at the latest event.
@@ -2391,6 +2404,24 @@ export interface SkillsReadResult {
   description: string;
   source: string;
   content: string;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "McpToolsParams".
+ */
+export interface McpToolsParams {
+  workspace: string;
+  server: string;
+  origin?: Origin | null;
+}
+/**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "McpTool".
+ */
+export interface McpTool {
+  name: string;
+  description?: string | null;
+  inputSchema: unknown;
 }
 /**
  * Parameters for `doctor/run`.
@@ -4556,6 +4587,10 @@ export interface RpcMethodMap {
   "decision/answer": { params: DecisionAnswerParams; result: DecisionAnswerResult };
   "session/create": { params: SessionCreateParams; result: SessionCreateResult };
   "session/revert": { params: SessionIdParams; result: SessionRevertResult };
+  "session/revertFork": { params: SessionForkParams; result: SessionForkResult };
+  "session/revertPreview": { params: SessionForkParams; result: unknown };
+  "session/redoPreview": { params: SessionForkParams; result: unknown };
+  "session/redo": { params: SessionForkParams; result: unknown };
   "session/fork": { params: SessionForkParams; result: SessionForkResult };
   "session/enqueue": { params: SessionEnqueueParams; result: EmptyResult };
   "session/arm_auto": { params: SessionIdParams; result: EmptyResult };
@@ -4603,6 +4638,7 @@ export interface RpcMethodMap {
   "skills/list": { params: WorkspaceConfigParams; result: unknown };
   "skills/read": { params: SkillsReadParams; result: SkillsReadResult };
   "mcp/list": { params: WorkspaceConfigParams; result: unknown };
+  "mcp/tools": { params: McpToolsParams; result: unknown };
   "doctor/run": { params: DoctorRunParams; result: unknown };
   "auth/status": { params: AuthStatusParams; result: AuthStatusResult };
   "auth/use": { params: AuthUseParams; result: EmptyResult };

@@ -10,12 +10,15 @@ export interface TocTurnEntry {
   seq: number;
   /** First-line preview text */
   snippet: string;
+  searchText?: string;
   /** RFC3339 timestamp */
   at?: string;
 }
 
 export interface ConversationTocProps {
   turns: TocTurnEntry[];
+  tools: TocTurnEntry[];
+  files: TocTurnEntry[];
   /** 0-based index into `turns` corresponding to the currently visible viewport range */
   activeTurnIdx: number;
   onJumpToTurn: (itemIndex: number, seq: number) => void;
@@ -37,9 +40,24 @@ function formatRelativeTime(at?: string): string {
 }
 
 export const ConversationToc: React.FC<ConversationTocProps> = React.memo(
-  ({ turns, activeTurnIdx, onJumpToTurn }) => {
+  ({ turns, tools, files, activeTurnIdx, onJumpToTurn }) => {
     const [open, setOpen] = useState(false);
+    const [tab, setTab] = useState("问题");
+    const [query, setQuery] = useState("");
+    const sections = [
+      { label: "问题", entries: turns },
+      { label: "工具", entries: tools },
+      { label: "文件", entries: files },
+    ];
+    const selected = sections.find(section => section.label === tab && section.entries.length)
+      ?? sections.find(section => section.entries.length);
+    const filter = query.trim().toLowerCase();
+    const rows = !filter ? selected?.entries : selected?.entries.filter(entry =>
+      entry.snippet.toLowerCase().includes(filter) ||
+      entry.searchText?.toLowerCase().includes(filter)
+    );
     const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const navRef = useRef<HTMLElement>(null);
     const activeRowRef = useRef<HTMLButtonElement | null>(null);
 
     const handleEnter = () => {
@@ -54,7 +72,7 @@ export const ConversationToc: React.FC<ConversationTocProps> = React.memo(
       if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
       closeTimerRef.current = setTimeout(() => {
         closeTimerRef.current = null;
-        setOpen(false);
+        if (!navRef.current?.querySelector("input:focus, :focus-visible")) setOpen(false);
       }, 130);
     };
 
@@ -67,18 +85,36 @@ export const ConversationToc: React.FC<ConversationTocProps> = React.memo(
 
     useEffect(() => {
       if (open && activeRowRef.current) {
-        activeRowRef.current.scrollIntoView({ block: "nearest" });
+        const row = activeRowRef.current;
+        const list = row.parentElement!;
+        const top = row.offsetTop - list.scrollTop;
+        if (top < 0) list.scrollTop += top;
+        else if (top + row.offsetHeight > list.clientHeight) {
+          list.scrollTop += top + row.offsetHeight - list.clientHeight;
+        }
       }
-    }, [open, activeTurnIdx]);
+    }, [open, activeTurnIdx, tab, filter]);
 
-    if (turns.length < 3) return null;
+    if (!selected || !rows) return null;
 
     return (
       <nav
+        ref={navRef}
         aria-label="对话目录"
         onMouseEnter={handleEnter}
         onMouseLeave={handleLeave}
-        className="pointer-events-auto absolute right-2 top-1/2 z-20 hidden -translate-y-1/2 items-center lg:flex"
+        onFocus={handleEnter}
+        onBlur={event => {
+          if (!event.currentTarget.contains(event.relatedTarget)) handleLeave();
+        }}
+        onKeyDown={event => {
+          event.stopPropagation();
+          if (event.key === "Escape") {
+            (event.target as HTMLElement).blur();
+            setOpen(false);
+          }
+        }}
+        className="pointer-events-auto absolute right-2 top-1/2 z-20 flex -translate-y-1/2 items-center"
       >
         {/* Translucent glass popover on hover */}
         {open && (
@@ -96,19 +132,45 @@ export const ConversationToc: React.FC<ConversationTocProps> = React.memo(
                 color: "var(--text-muted)",
               }}
             >
-              <span className="font-medium tracking-wide">对话目录</span>
+              <span className="font-medium tracking-wide">对话目录 · 已加载</span>
               <span className="tabular">{turns.length} 轮</span>
             </div>
-            <div className="max-h-[52vh] overflow-y-auto py-1">
-              {turns.map((turn, idx) => {
-                const isActive = idx === activeTurnIdx;
+            <div className="flex justify-around px-2 py-1 text-xs">
+              {sections.map(({ label, entries }) => (
+                <button
+                  key={label}
+                  type="button"
+                  disabled={!entries.length}
+                  aria-pressed={selected.label === label}
+                  className="px-1 py-1 aria-pressed:text-[var(--signal)] disabled:opacity-40"
+                  onClick={() => setTab(label)}
+                >
+                  {label} {entries.length}
+                </button>
+              ))}
+            </div>
+            <input
+              aria-label="筛选目录"
+              placeholder={`筛选${selected.label}`}
+              value={query}
+              onChange={event => setQuery(event.target.value)}
+              className="mx-2 rounded border border-[var(--border-subtle)] bg-transparent px-2 py-1 text-xs"
+            />
+            <div className="relative max-h-[42vh] overflow-y-auto overscroll-contain py-1">
+              {!rows.length && <p className="p-3 text-xs">无匹配项</p>}
+              {rows.map((turn, idx) => {
+                const isActive = turn === turns[activeTurnIdx];
                 const relTime = formatRelativeTime(turn.at);
                 return (
                   <button
-                    key={turn.seq}
+                    key={`${turn.seq}-${idx}`}
                     ref={isActive ? activeRowRef : undefined}
                     type="button"
-                    onClick={() => onJumpToTurn(turn.itemIndex, turn.seq)}
+                    onClick={event => {
+                      event.currentTarget.blur();
+                      setOpen(false);
+                      onJumpToTurn(turn.itemIndex, turn.seq);
+                    }}
                     className="group relative flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs hover:bg-[var(--bg-hover)]"
                     style={{
                       background: isActive ? "var(--signal-soft)" : "transparent",
@@ -127,7 +189,7 @@ export const ConversationToc: React.FC<ConversationTocProps> = React.memo(
                         color: isActive ? "var(--signal)" : "var(--text-muted)",
                       }}
                     >
-                      #{turn.turnNumber}
+                      {turn.turnNumber ? `#${turn.turnNumber}` : "·"}
                     </span>
                     <span
                       className="min-w-0 flex-1 truncate"
@@ -156,11 +218,14 @@ export const ConversationToc: React.FC<ConversationTocProps> = React.memo(
 
         {/* Minimalist horizontal tick rail */}
         <div
-          className="flex max-h-[54vh] flex-col items-end gap-1.5 overflow-y-auto rounded-full px-1.5 py-2"
+          className="flex max-h-[54vh] flex-col items-end gap-1.5 overflow-y-auto overscroll-contain rounded-full px-1.5 py-2"
           style={{
             background: open ? "var(--bg-surface-glass)" : "transparent",
           }}
         >
+          <button type="button" aria-label="打开对话目录" title="对话目录" aria-expanded={open}
+            className="rounded p-1 text-xs text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
+            onClick={handleEnter}>☰</button>
           {turns.map((turn, idx) => {
             const isActive = idx === activeTurnIdx;
             return (
@@ -170,7 +235,7 @@ export const ConversationToc: React.FC<ConversationTocProps> = React.memo(
                 onClick={() => onJumpToTurn(turn.itemIndex, turn.seq)}
                 aria-label={`跳转到第 ${turn.turnNumber} 轮：${turn.snippet}`}
                 title={`#${turn.turnNumber} ${turn.snippet}`}
-                className="flex h-2.5 items-center justify-end py-1"
+                className="hidden h-2.5 items-center justify-end py-1 lg:flex"
               >
                 <span
                   className="block rounded-full transition-all"

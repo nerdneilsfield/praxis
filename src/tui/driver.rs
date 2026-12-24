@@ -279,6 +279,7 @@ enum Msg {
     #[cfg(feature = "local")]
     ProvidersDone(std::result::Result<Vec<popup::PickerRow>, String>),
     ForkDone {
+        revert: bool,
         source_tab: u64,
         result: std::result::Result<(SessionForkResult, Vec<EditorImage>), String>,
         prompt: Option<String>,
@@ -2381,6 +2382,7 @@ impl Driver {
                 Vec::new()
             }
             Msg::ForkDone {
+                revert,
                 source_tab,
                 result,
                 prompt,
@@ -2415,7 +2417,9 @@ impl Driver {
                             self.app.editor.set(&draft);
                         }
                         let short: String = fork.chars().take(8).collect();
-                        self.app.notice(if from_btw {
+                        self.app.notice(if revert {
+                            format!("已回退到回合前 · 新会话 {short} · 原对话已保留")
+                        } else if from_btw {
                             format!("已从 /btw 派生新标签页 · {short}")
                         } else if let Some(boundary) = result.boundary {
                             let at = match boundary {
@@ -2428,7 +2432,11 @@ impl Driver {
                         });
                     }
                     Err(error) => {
-                        self.app.hint = Some(error.clone());
+                        self.app.hint = Some(if revert {
+                            format!("回退未完成 · {error}")
+                        } else {
+                            error.clone()
+                        });
                         if from_btw
                             && let Some(draft) = draft
                             && let Some(source) = self.app.find(source_tab)
@@ -2690,6 +2698,7 @@ impl Driver {
                         .request(
                             "session/historyPage",
                             SessionHistoryPageParams {
+                                timeline: false,
                                 session_id,
                                 before: None,
                                 limit: 100,
@@ -3726,6 +3735,7 @@ impl Driver {
                 self.send_diagram_job(job);
             }
             Effect::Fork {
+                revert,
                 target: position,
                 session,
                 prompt,
@@ -3734,13 +3744,22 @@ impl Driver {
                 from_btw,
                 btw_req_id,
             } => {
+                if revert {
+                    let after = self.app.find(tab).map(|t| t.last_seq).unwrap_or_default();
+                    self.ensure_subscribed(tab, &session, after, false);
+                }
                 tokio::spawn(async move {
                     let res = async {
                         let client = rpc_connect(&target, client).await?;
                         let forked: SessionForkResult = client
                             .request(
-                                "session/fork",
+                                if revert {
+                                    "session/revertFork"
+                                } else {
+                                    "session/fork"
+                                },
                                 SessionForkParams {
+                                    expected_seq: None,
                                     turn_id: position.as_ref().map(|t| t.0.clone()),
                                     boundary: position.map(|t| t.1),
                                     session_id: session.clone(),
@@ -3768,6 +3787,7 @@ impl Driver {
                     }
                     .await;
                     let _ = tx.send(Msg::ForkDone {
+                        revert,
                         source_tab: tab,
                         result: res,
                         prompt,

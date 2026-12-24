@@ -1087,6 +1087,7 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
         );
     }
     history::release_unanswered(&state)?;
+    history::recover_completion_reminders(&state)?;
     let listener = Arc::new(UnixListener::bind(&path)?);
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
     let bound_id = fs::symlink_metadata(&path)
@@ -3840,6 +3841,14 @@ pub(crate) fn start_turn_op(
         Some(id) => Session::resume(&config, id).map_err(OpError::classify)?,
         None => Session::create(&config).map_err(OpError::classify)?,
     };
+    let op = match op {
+        TurnOp::Continue { failed_seq } => TurnOp::Message(
+            session
+                .continuation(failed_seq)
+                .map_err(OpError::classify)?,
+        ),
+        other => other,
+    };
     let created = id.is_none();
     let session_id = session.id().to_owned();
     let name = session.name().map_err(OpError::classify)?;
@@ -4329,7 +4338,7 @@ fn queue_user_todo(
     let _events = slot.event_lock.lock().unwrap();
     let mut guard = slot.entry.lock().unwrap();
     let history = history::History::open(Path::new(&slot.workspace), &svc.state, &slot.id, false)?;
-    let items = crate::todo::normalize(inputs, history.next_todo_id()?)?;
+    let items = crate::todo::normalize(inputs, history.next_todo_id()?, &history.todo_items()?)?;
     let report = crate::todo::report(&items);
     let accepting = guard
         .active
@@ -5426,6 +5435,39 @@ pub(crate) fn acquire_undo(
     Ok((session_slot, flag))
 }
 
+pub(crate) fn redo(svc: &Service, slot: &SessionSlot, session: &Session) -> Result<Value> {
+    crate::undo::redo(
+        &session.history,
+        Some(&mut Decider {
+            svc,
+            slot,
+            turn: UNDO,
+            cancellation: None,
+            gone: None,
+            rule: svc.decisions().undo,
+        }),
+    )
+}
+
+pub(crate) fn revert_fork(
+    svc: &Service,
+    slot: &SessionSlot,
+    session: &Session,
+    turn: &str,
+) -> Result<crate::rpc::types::SessionForkResult> {
+    session.revert_fork(
+        turn,
+        &mut Decider {
+            svc,
+            slot,
+            turn: UNDO,
+            cancellation: None,
+            gone: None,
+            rule: svc.decisions().undo,
+        },
+    )
+}
+
 pub(crate) fn execute_undo(
     svc: &Service,
     session_slot: &SessionSlot,
@@ -5871,7 +5913,11 @@ fn worktree_notice(svc: &Service, id: &str, workspace: &str) -> String {
     let Ok(Some((branch, base))) = history::worktree_tip(&svc.state, id) else {
         return String::new();
     };
-    let count = match crate::worktree::commits_since(Path::new(workspace), &base) {
+    format_worktree_notice(workspace, &branch, &base)
+}
+
+pub(crate) fn format_worktree_notice(workspace: &str, branch: &str, base: &str) -> String {
+    let count = match crate::worktree::commits_since(Path::new(workspace), base) {
         Ok(count) => count.to_string(),
         Err(error) => error.to_string(),
     };
@@ -7719,7 +7765,12 @@ fn fire_notifies(svc: &Service, target: &str, turn_id: &str, body: &str, report:
         return;
     };
     let _replies = source.replies.lock().unwrap();
-    let notes = match history::take_notifies(&svc.state, target, turn_id) {
+    let notes = match history::take_notifies(
+        &svc.state,
+        target,
+        turn_id,
+        body.starts_with("turn_finished\n"),
+    ) {
         Ok(notes) => notes,
         Err(_) => return,
     };
@@ -10258,7 +10309,7 @@ fn drive(
             let report = turn.stream.lock().unwrap().report.take();
             fire_notifies(&svc, &slot.id, &turn_id, &body, report);
         } else if turn.cancellation.is_cancelled() {
-            let _ = history::take_notifies(&svc.state, &slot.id, &turn_id);
+            let _ = history::take_notifies(&svc.state, &slot.id, &turn_id, false);
         }
         match next {
             Some(next) => work = next,

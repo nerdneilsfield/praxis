@@ -187,7 +187,7 @@ pub(crate) struct CompactedSummary {
     pub estimated_after: usize,
 }
 
-fn item_tokens(item: &PromptItem) -> usize {
+pub(crate) fn item_tokens(item: &PromptItem) -> usize {
     let images = item.value["images"].as_array().map_or(0, Vec::len);
     context::estimate_value_tokens(&item.value).max(8) + images * IMAGE_TOKENS
 }

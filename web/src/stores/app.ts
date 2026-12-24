@@ -330,6 +330,7 @@ export interface TodoEntryState {
   text: string;
   status: string;
   phase?: string | null;
+  notes?: string;
 }
 
 export interface LiveSessionState {
@@ -889,6 +890,7 @@ function parseTodoPayload(payload: Record<string, unknown>): TodoEntryState[] {
       text,
       status: String(o.status ?? "pending"),
       phase: typeof o.phase === "string" && o.phase ? o.phase : null,
+      notes: typeof o.notes === "string" ? o.notes : undefined,
     });
   }
   return out;

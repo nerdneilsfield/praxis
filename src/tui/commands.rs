@@ -126,6 +126,7 @@ pub enum Command {
     Steer(InboxTarget),
     Redirect(InboxTarget),
     Outline,
+    Messages,
     Sources,
     Rewind,
     Timeline,
@@ -991,6 +992,7 @@ pub fn parse(input: &str) -> Result<Command> {
         "/effort" => Ok(Command::Control(ControlOp::SetEffort(arg.to_owned()))),
         "/reload" => bare(Command::Control(ControlOp::Reload {})),
         "/unfold" => bare(Command::Control(ControlOp::Unfold {})),
+        "/continue" => bare(Command::Turn(TurnOp::Continue { failed_seq: None })),
         "/compact" => bare(Command::Turn(TurnOp::Compact {})),
         "/fold" if arg.is_empty() => Ok(Command::Control(ControlOp::Fold { through: None })),
         "/fold" => Ok(Command::Control(ControlOp::Fold {
@@ -1043,6 +1045,7 @@ pub fn parse(input: &str) -> Result<Command> {
         }
         "/jump" => Ok(Command::Jump(seq("/jump <回复编号>")? as usize)),
         "/rewind" if arg.is_empty() => Ok(Command::Rewind),
+        "/messages" if arg.is_empty() => Ok(Command::Messages),
         "/outline" if arg.is_empty() => Ok(Command::Outline),
         "/sources" if arg.is_empty() => Ok(Command::Sources),
         "/queue" if arg.is_empty() => Ok(Command::QueueOpen),
@@ -1420,6 +1423,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "选择回复，确认后在新会话编辑原问题和图片，文件不回退。",
     ),
     (
+        "/messages",
+        "搜索消息并选择操作",
+        "选择用户或助手消息，跳转、回退、复制或分叉。全屏下也可右键点击消息。",
+    ),
+    (
         "/outline",
         "按提问或回答搜索并跳转到历史回复 · Ctrl+X o",
         "按时间倒序列出助手回复。输入关键词筛选，PgUp/PgDn 翻页，Enter 跳转，Ctrl+F 分叉，Ctrl+R 重新提问，Esc 关闭。",
@@ -1500,6 +1508,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "固定本会话的一条用户消息 · `/pin <seq>`，例如 `/pin 12`。\n只能按用户消息的序号固定；固定内容每回合都进入模型输入。",
     ),
     ("/unpin", "解除固定 · <seq>", "解除固定 · `/unpin <seq>`。"),
+    (
+        "/continue",
+        "继续中断的请求",
+        "仅继续 daemon 重启打断的最后一条用户请求，先检查已有工作。",
+    ),
     (
         "/compact",
         "压缩上下文",

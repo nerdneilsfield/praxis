@@ -10,6 +10,11 @@ use crate::{
 #[serde(rename_all = "snake_case")]
 pub enum TurnOp {
     Message(String),
+    /// Resume only the latest user request interrupted by daemon restart.
+    Continue {
+        #[serde(default)]
+        failed_seq: Option<i64>,
+    },
     Compact {},
     Refine {
         global: bool,
@@ -32,7 +37,7 @@ impl TurnOp {
     #[cfg(feature = "local")]
     pub(crate) fn kind(&self) -> &'static str {
         match self {
-            Self::Message(_) => "message",
+            Self::Message(_) | Self::Continue { .. } => "message",
             Self::Compact {} => "compact",
             Self::Refine { .. } => "refine",
             Self::Distill { .. } => "distill",

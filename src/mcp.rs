@@ -192,6 +192,67 @@ impl Mcp {
         Ok(value)
     }
 
+    pub(crate) fn search(
+        &self,
+        query: &str,
+        limit: usize,
+        cancellation: &Cancellation,
+        deadline: Option<Instant>,
+    ) -> Result<Value> {
+        let query = query.trim().to_lowercase();
+        if query.is_empty() || limit == 0 {
+            return Err(
+                "invalid host request: MCP search requires a query and a positive limit".into(),
+            );
+        }
+        let mut matches = Vec::new();
+        let mut errors = Map::new();
+        for (server, _, _) in servers(&self.config).filter(|(_, _, enabled)| *enabled) {
+            cancellation.check()?;
+            let tools = match self.cached_tools(server) {
+                Some(tools) => tools,
+                None => match self.tools(server, cancellation, deadline) {
+                    Ok(tools) => tools,
+                    Err(error) => {
+                        cancellation.check()?;
+                        if error
+                            .downcast_ref::<Timeout>()
+                            .is_some_and(|timeout| timeout.execute)
+                        {
+                            return Err(error);
+                        }
+                        errors.insert(server.clone(), Value::String(error.to_string()));
+                        continue;
+                    }
+                },
+            };
+            for tool in tools.as_array().unwrap() {
+                let name = tool["name"].as_str().unwrap();
+                let description = tool["description"].as_str().unwrap_or_default();
+                let name_match = name.to_lowercase().contains(&query);
+                if name_match || description.to_lowercase().contains(&query) {
+                    matches.push((
+                        !name_match,
+                        serde_json::json!({
+                            "server": server, "name": name, "description": description
+                        }),
+                    ));
+                }
+            }
+        }
+        cancellation.check()?;
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(Box::new(Timeout { execute: true }));
+        }
+        matches.sort_by_key(|(description_only, _)| *description_only);
+        let tools: Vec<_> = matches
+            .into_iter()
+            .take(limit)
+            .map(|(_, tool)| tool)
+            .collect();
+        Ok(serde_json::json!({"tools": tools, "errors": errors}))
+    }
+
     pub(crate) fn call(
         &self,
         server: &str,

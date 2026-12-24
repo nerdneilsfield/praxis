@@ -40,6 +40,8 @@ const SHORTCUT_SECTIONS: ShortcutSection[] = [
     items: [
       { keys: "Alt + 1..6", desc: "直达工作台主视图：对话 / 论坛 / 文件 / Git / 终端 / 看板" },
       { keys: "Alt + 7..9", desc: "快速切换顶部第 7–9 个已打开标签页" },
+      { keys: "Cmd/Ctrl + Shift + L", desc: "搜索已打开的标签，↑ / ↓ 选择，Enter 切换" },
+      { keys: "Ctrl + Shift + [ / ]", desc: "按标签栏顺序向左 / 右循环切换" },
       { keys: "Alt + /", desc: "按最近使用顺序 (MRU) 切换标签页" },
       { keys: "↑ / ↓ (空输入框)", desc: "翻阅历史发送记录" },
     ],

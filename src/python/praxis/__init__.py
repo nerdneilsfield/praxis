@@ -364,6 +364,7 @@ class Todo:
     text: str
     status: str
     phase: str | None = None
+    notes: str | None = None
 
 
 @dataclass
@@ -656,6 +657,11 @@ class mcp:
         return await _call("mcp.servers")
 
     @staticmethod
+    async def search(query, limit=8):
+        """按名称或描述搜索已启用服务的工具。返回 tools 摘要和按服务名索引的 errors。"""
+        return await _call("mcp.search", query=query, limit=limit)
+
+    @staticmethod
     async def tools(server):
         """返回该服务的工具列表。"""
         rows = await _call("mcp.tools", server=server)
@@ -794,7 +800,7 @@ class todo:
 
     @staticmethod
     async def set(items):
-        """替换整个列表。items 的每项是字符串或 {id?, text, status?, phase?} 字典。多步工作按阶段分组：phase 用「调研」「实现」「验证」这类短名，同名属于同一阶段，同一时刻只留一项 in_progress。"""
+        """替换整个列表。items 的每项是字符串或 {id?, text, status?, phase?, notes?} 字典。多步工作按阶段分组：phase 用「调研」「实现」「验证」这类短名，同名属于同一阶段，同一时刻只留一项 in_progress。"""
         if isinstance(items, (str, dict)):
             items = [items]
         normalized = []
@@ -809,9 +815,9 @@ class todo:
         return [_take(Todo, row) for row in rows]
 
     @staticmethod
-    async def update(id, *, status=None, text=None):
-        """修改一项的状态或文本，返回修改后的 Todo。"""
-        row = await _call("todo.update", id=id, status=status, text=text)
+    async def update(id, *, status=None, text=None, notes=None):
+        """修改一项的状态、文本或验收备注。传入空字符串清空备注。"""
+        row = await _call("todo.update", id=id, status=status, text=text, notes=notes)
         return _take(Todo, row)
 
 

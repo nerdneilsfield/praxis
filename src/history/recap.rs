@@ -36,7 +36,7 @@ pub(crate) fn read(
                 "in_progress" => "正在做",
                 _ => "待办",
             },
-            t.text
+            t.text_with_notes()
         ));
     }
     let events=query_events(db,"SELECT rowid,seq,turn_id,kind,payload,at FROM events WHERE session_id=?1 AND seq IN

@@ -1613,6 +1613,7 @@ fn parse_todo_inputs(raw_items: &[Value]) -> std::result::Result<Vec<TodoInput>,
             text,
             status,
             phase,
+            notes: optional_str(entry, "notes")?,
         });
     }
     Ok(inputs)
@@ -1978,6 +1979,10 @@ fn tool_definitions() -> Vec<Value> {
                                 "phase": {
                                     "type": "string",
                                     "description": "Optional phase label grouping related items."
+                                },
+                                "notes": {
+                                    "type": "string",
+                                    "description": "Acceptance notes. Omit to keep existing notes by ID or pass an empty string to clear."
                                 }
                             },
                             "required": ["text"]

@@ -341,6 +341,7 @@ pub enum Effect {
     /// Edit the draft in `$VISUAL` or `$EDITOR`.
     Edit(String),
     Fork {
+        revert: bool,
         target: Option<(String, crate::rpc::types::ForkBoundary)>,
         session: String,
         prompt: Option<String>,
@@ -642,7 +643,7 @@ pub struct Tab {
     pub popups: Vec<Popup>,
     pub schedule_runs: Vec<crate::rpc::types::ScheduleRun>,
     pub btw: BtwState,
-    question_turns: HashMap<i64, String>,
+    pub(super) message_turns: HashMap<i64, String>,
     /// The records of the conversation; the first `printed` are in the scrollback.
     pub cells: Vec<Cell>,
     /// Event `seq` associated with each entry in `cells` (kept in lockstep with `cells`).
@@ -806,7 +807,7 @@ impl Tab {
             popups: Vec::new(),
             schedule_runs: Vec::new(),
             btw: BtwState::default(),
-            question_turns: HashMap::new(),
+            message_turns: HashMap::new(),
             cells: Vec::new(),
             cell_seqs: Vec::new(),
             cells_rev: 0,
@@ -958,7 +959,7 @@ impl Tab {
         self.printed = 0;
         self.panel_updates.clear();
         self.stream.cells_start = None;
-        self.question_turns.clear();
+        self.message_turns.clear();
         self.changed_files.clear();
         self.changed_files_index.clear();
         self.open_file_notices.clear();
@@ -1558,7 +1559,10 @@ impl Tab {
         }
     }
 
-    fn assistant_block_at(&self, idx: usize) -> Option<(Option<i64>, Option<String>, String)> {
+    pub(super) fn assistant_block_at(
+        &self,
+        idx: usize,
+    ) -> Option<(Option<i64>, Option<String>, String)> {
         if !matches!(self.cells.get(idx), Some(Cell::Assistant { .. })) {
             return None;
         }
@@ -1789,7 +1793,9 @@ impl Tab {
                             self.end = Some(End::Failed);
                         }
                         let reason = event.payload["reason"].as_str().unwrap_or("turn failed");
-                        let text = if reason == "output_limit" {
+                        let text = if event.payload["can_continue"] == true {
+                            "服务重启打断了请求，输入 /continue 核对进度并继续".to_owned()
+                        } else if reason == "output_limit" {
                             "模型输出达到上限".to_owned()
                         } else {
                             reason.to_owned()
@@ -1892,7 +1898,7 @@ impl Tab {
                     .get("images")
                     .and_then(|images| serde_json::from_value(images.clone()).ok())
                     .unwrap_or_default();
-                self.question_turns.insert(event.seq, event.turn.clone());
+                self.message_turns.insert(event.seq, event.turn.clone());
                 if let Some(entry) = self.trace_entry_mut(&event.turn)
                     && entry.label.is_empty()
                 {
@@ -1972,7 +1978,14 @@ impl Tab {
                     let combined = texts.join("\n\n");
                     let digest = Self::answer_digest(&combined);
                     if self.turn_answers.get(&event.turn) != Some(&digest) {
+                        let before = self.cells.len();
                         self.assistant_message(&event.turn, &combined, &stored_reasoning);
+                        if self.cells.len() > before
+                            && matches!(self.cells.last(), Some(Cell::Assistant { .. }))
+                        {
+                            self.message_turns.insert(event.seq, event.turn.clone());
+                            *self.cell_seqs.last_mut().unwrap() = Some(event.seq);
+                        }
                         self.record_turn_answer_digest(event.turn.clone(), digest);
                     } else {
                         self.deferred_streams.remove(&event.turn);
@@ -2096,6 +2109,7 @@ impl Tab {
                 }
             }
             "turn_finished" => {
+                self.message_turns.insert(event.seq, event.turn.clone());
                 if let Some(entry) = self.trace_entry_mut(&event.turn) {
                     entry.status = "完成";
                 }
@@ -2156,7 +2170,8 @@ impl Tab {
                     .rev()
                     .take_while(|(_, c)| !matches!(c, Cell::User { .. }))
                     .find_map(|(i, c)| matches!(c, Cell::Assistant { .. }).then_some(i))
-                    && self.cell_seqs[idx].is_none()
+                    && self.cell_seqs[idx]
+                        .is_none_or(|seq| self.message_turns.get(&seq) == Some(&event.turn))
                 {
                     self.cell_seqs[idx] = Some(event.seq);
                 }
@@ -2208,7 +2223,9 @@ impl Tab {
                     self.end = Some(End::Failed);
                 }
                 let reason = payload["reason"].as_str().unwrap_or("turn failed");
-                let text = if reason == "output_limit" {
+                let text = if payload["can_continue"] == true {
+                    "服务重启打断了请求，输入 /continue 核对进度并继续".to_owned()
+                } else if reason == "output_limit" {
                     "模型输出达到上限".to_owned()
                 } else {
                     reason.to_owned()
@@ -4207,10 +4224,21 @@ impl Tab {
                         Some(request),
                     )];
                 }
-                if let PagerSource::Diff(browser) = &mut pager.source
-                    && !matches!(key.code, KeyCode::Esc | KeyCode::Char('q'))
-                {
-                    return browser.key(key.code);
+                if let PagerSource::Diff(browser) = &mut pager.source {
+                    if key.code == KeyCode::Esc && browser.anchor.take().is_some() {
+                        return vec![];
+                    }
+                    if key.code == KeyCode::Enter
+                        && let Some(note) = browser.annotation()
+                    {
+                        self.popups.pop();
+                        self.editor.insert(&note);
+                        self.hint = Some("Diff 选区已插入草稿，请填写批注".into());
+                        return vec![];
+                    }
+                    if !matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+                        return browser.key(key.code);
+                    }
                 }
                 if key.code == KeyCode::Char('y')
                     && key.modifiers.is_empty()
@@ -4231,7 +4259,7 @@ impl Tab {
                     match key.code {
                         KeyCode::Esc => {
                             todo.editing = None;
-                            todo.phase_edit = false;
+                            todo.field = popup::TodoField::Text;
                         }
                         KeyCode::Backspace => {
                             if let Some((_, text)) = &mut todo.editing {
@@ -4298,7 +4326,14 @@ impl Tab {
                         if let Some(item) = todo.items.get(todo.selected) {
                             todo.editing =
                                 Some((Some(todo.selected), item.phase.clone().unwrap_or_default()));
-                            todo.phase_edit = true;
+                            todo.field = popup::TodoField::Phase;
+                        }
+                    }
+                    KeyCode::Char('n') => {
+                        if let Some(item) = todo.items.get(todo.selected) {
+                            todo.editing =
+                                Some((Some(todo.selected), item.notes.clone().unwrap_or_default()));
+                            todo.field = popup::TodoField::Notes;
                         }
                     }
                     KeyCode::Char('d') => {
@@ -4572,7 +4607,15 @@ impl Tab {
     fn pick(&mut self, kind: PickerKind, id: String) -> Vec<Effect> {
         match kind {
             PickerKind::Rewind => self.preview_fork(&id, true),
-            PickerKind::Fork(turn, boundary) => vec![Effect::Fork {
+            PickerKind::Messages => {
+                if let Ok(index) = id.parse() {
+                    self.message_actions(index);
+                }
+                Vec::new()
+            }
+            PickerKind::MessageActions(index) => self.message_action(index, &id),
+            PickerKind::Fork(turn, boundary, revert) => vec![Effect::Fork {
+                revert,
                 session: id,
                 target: Some((turn, boundary)),
                 prompt: None,
@@ -5066,6 +5109,7 @@ impl Tab {
         };
         self.popups.retain(|p| !matches!(p, Popup::Btw(_)));
         Ok(vec![Effect::Fork {
+            revert: false,
             target: None,
             session,
             prompt,
@@ -5431,6 +5475,7 @@ impl Tab {
                 | Command::Jobs
                 | Command::Files
                 | Command::Todo
+                | Command::Messages
                 | Command::Outline
                 | Command::Timeline
                 | Command::Rewind
@@ -5628,6 +5673,10 @@ impl Tab {
                     self.outline_rows(),
                     0,
                 );
+                Vec::new()
+            }
+            Command::Messages => {
+                self.open_messages();
                 Vec::new()
             }
             Command::Outline => {
@@ -5832,6 +5881,7 @@ impl Tab {
             Command::Agent(None) => vec![Effect::AgentProfiles],
             Command::Agent(Some(profile)) => vec![Effect::CreateAcpSession(profile)],
             Command::Fork(prompt) => vec![Effect::Fork {
+                revert: false,
                 target: None,
                 session: self.session.clone().ok_or("没有活动会话")?,
                 prompt,
@@ -6387,15 +6437,7 @@ impl Tab {
 }
 
 fn todo_inputs(items: &[TodoItem]) -> Vec<TodoInput> {
-    items
-        .iter()
-        .map(|item| TodoInput::Item {
-            id: (item.id > 0).then_some(item.id),
-            text: item.text.clone(),
-            status: Some(item.status.clone()),
-            phase: item.phase.clone(),
-        })
-        .collect()
+    items.iter().map(TodoInput::from).collect()
 }
 
 /// The channel a message came from, when it did not come from a terminal.

@@ -166,6 +166,22 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
     register_blocking(&mut module, "decision/answer", handlers::decision_answer);
     register_blocking(&mut module, "session/create", handlers::session_create);
     register_blocking(&mut module, "session/revert", handlers::session_revert);
+    register_blocking(
+        &mut module,
+        "session/revertFork",
+        handlers::session_revert_fork,
+    );
+    register_blocking(
+        &mut module,
+        "session/revertPreview",
+        handlers::session_revert_preview,
+    );
+    register_blocking(
+        &mut module,
+        "session/redoPreview",
+        handlers::session_redo_preview,
+    );
+    register_blocking(&mut module, "session/redo", handlers::session_redo);
     register_blocking(&mut module, "session/fork", handlers::session_fork);
     register_blocking(&mut module, "session/enqueue", handlers::session_enqueue);
     register_blocking(&mut module, "session/arm_auto", handlers::session_arm_auto);
@@ -274,6 +290,7 @@ fn build_module(svc: daemon::Service) -> RpcModule<daemon::Service> {
     register_blocking_default(&mut module, "skills/list", handlers::skills_list);
     register_blocking(&mut module, "skills/read", handlers::skills_read);
     register_blocking_default(&mut module, "mcp/list", handlers::mcp_list);
+    register_blocking(&mut module, "mcp/tools", handlers::mcp_tools);
     register_blocking_default(&mut module, "doctor/run", handlers::doctor_run);
     register_blocking_default(&mut module, "auth/status", handlers::auth_status);
     register_blocking(&mut module, "auth/use", handlers::auth_use);

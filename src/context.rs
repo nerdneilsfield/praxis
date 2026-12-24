@@ -133,7 +133,7 @@ pub(crate) fn assemble(config: &Config) -> Result<Snapshot> {
         .collect();
     if !mcp_servers.is_empty() {
         base.push_str(
-            "\nMCP servers below are queried with `await praxis.mcp.tools(\"SERVER\")` and called via `await praxis.mcp.call(...)` (or `praxis host mcp`).",
+            "\nSearch enabled MCP servers with `await praxis.mcp.search(query)` or `praxis host mcp search QUERY`. Use `await praxis.mcp.tools(\"SERVER\")` for schemas and `await praxis.mcp.call(...)` to call a tool.",
         );
         for name in mcp_servers {
             base.push_str(&format!("\nMCP {name}"));

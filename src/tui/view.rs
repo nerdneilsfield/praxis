@@ -1111,7 +1111,7 @@ fn hint_line(
         Some(Popup::Ask(_)) => "↑↓ 移动 · Enter 选择 · ←→ 换题 · PgUp/PgDn 滚动 · Esc 拒绝回答",
         Some(Popup::Todo(todo)) if todo.editing.is_some() => "输入文本 · Enter 保存 · Esc 取消",
         Some(Popup::Todo(_)) => {
-            "a 新增 · e/Enter 编辑 · p 阶段 · d 删除 · Space 切换状态 · Shift+↑↓ 移动 · Esc 关闭"
+            "a 新增 · e/Enter 编辑 · p 阶段 · n 备注 · d 删除 · Space 切换状态 · Shift+↑↓ 移动 · Esc 关闭"
         }
         Some(Popup::Inbox(_)) => "↑↓ 选择 · p 暂停/恢复 · Esc/q 关闭",
         Some(Popup::Jobs(jobs)) => jobs_help(jobs),
@@ -1330,7 +1330,7 @@ fn inline_popup(
                             },
                             theme::muted(),
                         ),
-                        Span::raw(item.text.clone()),
+                        Span::raw(item.text_with_notes()),
                     ]),
                     width,
                 );
@@ -1347,14 +1347,19 @@ fn inline_popup(
             }
             if let Some((index, text)) = &todo.editing {
                 let label = match index {
-                    Some(index) => match todo.items.get(*index) {
-                        Some(item) if todo.phase_edit && item.id > 0 => {
-                            format!("阶段 #{}: ", item.id)
+                    Some(index) => {
+                        let field = match todo.field {
+                            popup::TodoField::Text => "编辑",
+                            popup::TodoField::Phase => "阶段",
+                            popup::TodoField::Notes => "验收备注",
+                        };
+                        let id = todo.items[*index].id;
+                        if id > 0 {
+                            format!("{field} #{id}: ")
+                        } else {
+                            format!("{field}: ")
                         }
-                        Some(_) if todo.phase_edit => "阶段: ".to_owned(),
-                        Some(item) if item.id > 0 => format!("编辑 #{}: ", item.id),
-                        _ => "编辑: ".to_owned(),
-                    },
+                    }
                     None => "新增: ".to_owned(),
                 };
                 lines.push(Line::styled(format!("{label}{text}▏"), theme::selected()));
@@ -1363,7 +1368,7 @@ fn inline_popup(
                 if todo.editing.is_some() {
                     "Enter 保存 · Esc 取消"
                 } else {
-                    "a 新增 · e/Enter 编辑 · p 阶段 · d 删除 · Space 状态 · Shift+↑↓ 移动 · Esc 关闭"
+                    "a 新增 · e/Enter 编辑 · p 阶段 · n 备注 · d 删除 · Space 状态 · Shift+↑↓ 移动 · Esc 关闭"
                 },
                 theme::muted(),
             ));
@@ -2144,7 +2149,7 @@ pub fn fullscreen(app: &mut App, frame: &mut Frame) {
                 footer(
                     buffer,
                     area,
-                    "Tab 切组 · ↑↓ 选择 · Enter 查看 · o/p 快看 · Backspace 返回 · y 复制新增行 · Esc 关闭",
+                    "v 选区 · ↑↓ 移动 · Enter 查看/批注 · Tab 切组 · o/p 快看 · Backspace 返回 · y 复制新增行 · Esc 取消/关闭",
                 );
                 return;
             }
@@ -2702,7 +2707,7 @@ fn append_todo_items(
                 Span::raw(indent),
                 Span::styled(todo_icon(&item.status), todo_color(&item.status)),
                 Span::styled(format!("{} ", item.id), theme::muted()),
-                Span::raw(item.text.clone()),
+                Span::raw(item.text_with_notes()),
             ]),
             width,
         )
@@ -3117,7 +3122,11 @@ fn sidebar_panel(app: &App, area: Rect, buffer: &mut Buffer) -> Vec<(Rect, Strin
             .or_else(|| app.todo.iter().find(|item| item.status != "done"))
         {
             lines.push(cut(
-                Line::raw(format!("{} {}", todo_icon(&item.status), item.text)),
+                Line::raw(format!(
+                    "{} {}",
+                    todo_icon(&item.status),
+                    item.text_with_notes()
+                )),
                 area.width,
             ));
         }
@@ -5567,6 +5576,7 @@ mod todo_strip_tests {
             text: String::new(),
             status: status.to_owned(),
             phase: phase.map(str::to_owned),
+            notes: None,
         }
     }
 

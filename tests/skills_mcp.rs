@@ -246,6 +246,7 @@ fn stdio_mcp_reloads_and_reconnects_without_replaying() -> Result<()> {
     assert!(!start_log.exists(), "discovery must not launch the server");
     let mut model = Fixture {
         replies: vec![
+            execute("search", "praxis host mcp search TEXT --limit 1"),
             execute(
                 "mcp",
                 "praxis host mcp list; praxis host mcp tools echo; praxis host mcp call echo echo '{\"text\":\"hello\"}'; praxis host mcp call echo error; praxis host mcp call echo echo '{\"text\":\"still connected\"}'; praxis host mcp call echo crash; praxis host mcp tools echo; praxis host mcp call echo echo '{\"text\":\"recovered\"}' ",
@@ -256,7 +257,14 @@ fn stdio_mcp_reloads_and_reconnects_without_replaying() -> Result<()> {
         requests: vec![],
     };
     session.turn(&mut model, "use and recover the echo server")?;
-    let output = call_output(&model.requests[1], "mcp");
+    assert_eq!(
+        call_output(&model.requests[1], "search"),
+        json!({
+            "tools": [{"server": "echo", "name": "echo", "description": "Echo a text value"}],
+            "errors": {}
+        })
+    );
+    let output = call_output(&model.requests[2], "mcp");
     assert_eq!(output["servers"], json!(["echo"]), "{output}");
     assert_eq!(output["tools"][0]["name"], "echo", "{output}");
     assert_eq!(output["first"]["content"][0]["text"], "hello", "{output}");

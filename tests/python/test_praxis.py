@@ -731,6 +731,17 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 host.release.set()
 
+    async def test_mcp_search_preserves_partial_results(self):
+        result = {
+            "tools": [{"server": "echo", "name": "echo", "description": "Echo text"}],
+            "errors": {"offline": "connection failed"},
+        }
+        async with FakeHost({"result": result}) as host:
+            self.assertEqual(await praxis.mcp.search("text", limit=1), result)
+        self.assertEqual(
+            host.requests[0][1], {"op": "mcp.search", "query": "text", "limit": 1}
+        )
+
     async def test_mcp_call_prefers_structured_content_and_maps_is_error(self):
         async with FakeHost(
             {
@@ -809,13 +820,13 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
             if op == "todo.set":
                 return {"result": [{"id": 1, "text": "a", "status": "pending"}]}
             if op == "todo.update":
-                return {"result": {"id": 1, "text": "a", "status": "done"}}
+                return {"result": {"id": 1, "text": "a", "status": "done", "notes": "verified"}}
             raise AssertionError(op)
 
         async with FakeHost(reply) as host:
             current = await praxis.todo.get()
             replaced = await praxis.todo.set(["a", {"text": "b", "status": "in_progress"}])
-            updated = await praxis.todo.update(1, status="done")
+            updated = await praxis.todo.update(1, status="done", notes="verified")
         self.assertEqual(current[0].text, "a")
         self.assertEqual(replaced[0].id, 1)
         self.assertEqual(
@@ -824,9 +835,10 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(
             host.requests[2][1],
-            {"op": "todo.update", "id": 1, "status": "done"},
+            {"op": "todo.update", "id": 1, "status": "done", "notes": "verified"},
         )
         self.assertEqual(updated.status, "done")
+        self.assertEqual(updated.notes, "verified")
 
     async def test_pin_request(self):
         async with FakeHost({"result": {"seq": 3}}) as host:

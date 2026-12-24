@@ -1,5 +1,5 @@
 import React, { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useShallow } from "zustand/react/shallow";
 import {
@@ -33,9 +33,10 @@ import {
 } from "lucide-react";
 import { rpc, newClientMsgId } from "../../rpc/client";
 import { blobImageUrl, rawWorkspaceFileUrl } from "../../rpc/auth";
-import type { SessionEvent, SessionsListResult, UiPanelInfo } from "../../rpc/types.generated";
+import type { SessionEvent, SessionForkResult, SessionsListResult, UiPanelInfo } from "../../rpc/types.generated";
 import {
   useAppStore,
+  useSuspendNativeBrowser,
   type TimelineDetailConfig,
 } from "../../stores/app";
 import { downloadChat, extractAssistantFromModelOutput, parseUserAttachments, readChatMessages, type ChatMessage } from "./chatMarkdown";
@@ -181,6 +182,15 @@ type TimelineItem =
       label: string;
       text: string;
     };
+
+type Message = Extract<TimelineItem, { kind: "user" | "assistant" }>;
+interface Preview {
+  files: { path: string; status: string; diff: string | null; truncated: boolean; binary: boolean }[];
+  conflicts: string[];
+  can_apply: boolean;
+  expected_seq: number;
+  turn_id?: string;
+}
 
 const FILE_EDIT_TOOL_RE =
   /^(?:edit|write|patch|file_write|write_file|edit_file|apply_patch|create_file|delete_file|multi_edit|str_replace|notebook_edit|replace_file_content|multi_replace_file_content)$/i;
@@ -1381,6 +1391,21 @@ const TurnFilesSummaryCard: React.FC<{
 );
 TurnFilesSummaryCard.displayName = "TurnFilesSummaryCard";
 
+async function restoreForkDraft(source: string, result: SessionForkResult) {
+  const { draft, session_id: target } = result;
+  if (!draft) return;
+  const { setDraftText, addDraftImage, pushToast } = useAppStore.getState();
+  setDraftText(target, draft.content);
+  for (const image of draft.images ?? []) {
+    try {
+      const blob = await rpc.call("session/blob", { session_id: source, sha256: image.sha256 });
+      addDraftImage(target, { ...blob, name: image.name, previewUrl: `data:${blob.mime};base64,${blob.data}` });
+    } catch (error) {
+      pushToast("warn", `会话已创建，图片未恢复：${image.name ?? image.sha256.slice(0, 8)} · ${String(error)}`);
+    }
+  }
+}
+
 export function ExportChatButton({ sessionId }: { sessionId: string }) {
   const [saving, setSaving] = useState(false);
   const title = "导出整个会话为 Markdown";
@@ -1442,6 +1467,7 @@ interface TimelineRowProps {
   onFavoriteMessage: (seq: number, answer: string) => void;
   onOpenFavoritePost: (postId: string, replyId: string) => void;
   onRevertTurn: () => void;
+  onMenu: (event: React.MouseEvent, message: Message) => void;
   favoritedTarget?: { postId: string; replyId: string };
   favoriteBusy?: boolean;
   execCount?: number;
@@ -1480,6 +1506,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
     onFavoriteMessage,
     onOpenFavoritePost,
     onRevertTurn,
+    onMenu,
     favoritedTarget,
     favoriteBusy = false,
     execCount = 0,
@@ -1504,8 +1531,17 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
       );
     }
 
+    const contextMenu = (event: React.MouseEvent) => {
+      const selection = window.getSelection();
+      if (selection?.rangeCount && !selection.isCollapsed &&
+          selection.getRangeAt(0).intersectsNode(event.target as Node)) return;
+      event.preventDefault();
+      if (item.kind === "user" || item.kind === "assistant") onMenu(event, item);
+    };
     const exportActions = item.kind === "user" || (item.kind === "assistant" && item.text) ? (
       <div className={`flex items-center gap-1 ${exportSelecting ? "" : "opacity-0 group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100"}`}>
+        <button type="button" aria-label="更多消息操作" className="rounded px-1 hover:bg-[var(--bg-hover)]"
+          onClick={(event) => onMenu(event, item)}>•••</button>
         <button type="button" title="导出此消息为 Markdown" aria-label="导出此消息为 Markdown"
           className="rounded p-1 hover:bg-[var(--bg-hover)]" onClick={() => downloadChat(sessionId, [item], true)}>
           <Download size={13} />
@@ -1522,6 +1558,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
       return (
         <div
           id={`seq-${sessionId}-${item.seq}`}
+          onContextMenu={contextMenu}
           style={{ ...ringStyle, borderColor: "var(--user-bar)" }}
           className="praxis-timeline-card group rounded-md border-l-2 bg-[var(--bg-surface)] px-3.5 py-2.5"
         >
@@ -1683,6 +1720,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
       return (
         <div
           id={`seq-${sessionId}-${item.seq}`}
+          onContextMenu={contextMenu}
           style={{ ...ringStyle, borderColor: "var(--assistant-bar)" }}
           className="praxis-timeline-card group border-l-2 py-1 pl-3.5"
         >
@@ -1858,7 +1896,7 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
                   title="撤销最近一次文件改动（需在审批中心确认）"
                 >
                   <RotateCcw size={11} />
-                  <span>回退到此</span>
+                  <span>撤销最近文件改动</span>
                 </button>
               )}
               {!isAcp && item.turnId && (
@@ -2506,6 +2544,18 @@ export const Timeline: React.FC<TimelineProps> = ({
     });
   }, []);
 
+  const [continuing, setContinuing] = useState(false);
+  const interrupted = useMemo(() => {
+    if (busy || detachedWindow) return;
+    for (let i = events.length - 1; i >= 0; i--) {
+      const event = events[i];
+      if (event.kind === "turn_failed") {
+        return (event.payload as { can_continue?: boolean })?.can_continue ? event : undefined;
+      }
+      if (["turn_started", "user_message", "turn_finished", "turn_cancelled"].includes(event.kind)) return;
+    }
+  }, [events, busy, detachedWindow]);
+
   const prevUserQuestionBySeq = useMemo(() => {
     const map = new Map<number, string>();
     let lastUserText: string | null = null;
@@ -2566,10 +2616,34 @@ export const Timeline: React.FC<TimelineProps> = ({
   }, [events]);
 
   // User turn entries for floating ConversationToc rail.
-  const tocTurns = useMemo<TocTurnEntry[]>(() => {
+  const { tocTurns, tools, files } = useMemo(() => {
     const out: TocTurnEntry[] = [];
+    const tools: TocTurnEntry[] = [];
+    const files: TocTurnEntry[] = [];
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
+      if (it.kind === "exec" || it.kind === "exec_group") {
+        for (const call of it.kind === "exec" ? [it] : it.items) {
+          tools.push({
+            turnNumber: out.length,
+            itemIndex: i,
+            seq: it.seq,
+            snippet: [call.tool, call.command].filter(Boolean).join(" "),
+            at: call.at,
+          });
+        }
+      }
+      if (it.kind === "workspace_changed") {
+        for (const file of it.files) {
+          files.push({
+            turnNumber: out.length,
+            itemIndex: i,
+            seq: it.seq,
+            snippet: file.path,
+            at: it.at,
+          });
+        }
+      }
       if (it.kind !== "user") continue;
       const firstLine =
         it.text
@@ -2586,10 +2660,11 @@ export const Timeline: React.FC<TimelineProps> = ({
         itemIndex: i,
         seq: it.seq,
         snippet,
+        searchText: it.text,
         at: it.at,
       });
     }
-    return out;
+    return { tocTurns: out, tools, files };
   }, [items]);
 
   // In-conversation case-insensitive search matches.
@@ -3191,6 +3266,19 @@ export const Timeline: React.FC<TimelineProps> = ({
     [busy, sessionId, workspace, pushToast],
   );
 
+  const openBranch = useCallback(async (id: string, targetWorkspace = workspace) => {
+    if (isPrimary) {
+      selectSession(id, { workspace: targetWorkspace });
+      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+    } else {
+      await queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      const state = useAppStore.getState();
+      if (state.splitSecondary?.kind === "session") {
+        state.setSplitSecondary({ kind: "session", targetId: id });
+      }
+    }
+  }, [isPrimary, queryClient, selectSession, workspace]);
+
   const handleForkAt = useCallback(
     async (turnId: string, boundary: "before" | "after") => {
       try {
@@ -3200,24 +3288,19 @@ export const Timeline: React.FC<TimelineProps> = ({
           turn_id: turnId,
           boundary,
         });
-        selectSession(res.session_id, {
-          workspace: res.workspace || workspace,
-        });
-        void queryClient.invalidateQueries({ queryKey: ["sessions"] });
-        if (boundary === "before" && res.draft?.content) {
-          setDraftText(res.session_id, res.draft.content);
-        }
+        if (boundary === "before") await restoreForkDraft(sessionId, res);
+        await openBranch(res.session_id, res.workspace || workspace);
         pushToast(
           "ok",
           boundary === "before"
-            ? "已从该提问之前分叉新会话（原草稿已恢复）"
+            ? "已从该提问之前分叉新会话"
             : "已从该回复之后分叉新会话",
         );
       } catch (err) {
         pushToast("error", err instanceof Error ? err.message : String(err));
       }
     },
-    [sessionId, workspace, selectSession, setDraftText, pushToast, queryClient],
+    [sessionId, workspace, openBranch, pushToast],
   );
 
   const handleReuseUserText = useCallback(
@@ -3372,6 +3455,62 @@ export const Timeline: React.FC<TimelineProps> = ({
       });
   }, [onRevert, openRightTab, pushToast, sessionId, workspace, onReloadLatest]);
 
+  const { data: canRedo } = useQuery({
+    queryKey: ["sessions", "with-archived"],
+    queryFn: () => rpc.call("sessions/list", { all: true, include_archived: true }),
+    select: (data) => data.sessions.find((entry) => entry.session_id === sessionId)?.can_redo,
+  });
+  const [menu, setMenu] = useState<{ message: Message; x: number; y: number }>();
+  const [preview, setPreview] = useState<Preview>();
+  useSuspendNativeBrowser(Boolean(menu || preview));
+  const [pending, setPending] = useState(false);
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    setMenu(undefined);
+    setPreview(undefined);
+  }, [sessionId]);
+  useEffect(() => {
+    if (menu || preview) dialog.current?.showModal();
+  }, [menu, preview]);
+
+  const runChange = async (turnId?: string, confirmed?: Preview) => {
+    if (pending) return;
+    dialog.current?.close();
+    setMenu(undefined);
+    setPreview(undefined);
+    setPending(true);
+    const params = { session_id: sessionId, workspace };
+    const forkParams = { ...params, turn_id: turnId };
+    try {
+      if (!confirmed) {
+        const result = turnId
+          ? await rpc.call("session/revertPreview", forkParams)
+          : await rpc.call("session/redoPreview", params);
+        setPreview({ ...result as Preview, turn_id: turnId });
+        return;
+      }
+      if (confirmed.files.length) {
+        openRightTab("decisions");
+        pushToast("info", "请在审批中心确认文件改动");
+      }
+      // Waiting for a human decision may outlast the normal RPC timeout.
+      if (turnId) {
+        const result = await rpc.call("session/revertFork", {
+          ...forkParams, expected_seq: confirmed.expected_seq,
+        }, { timeoutMs: 0 });
+        await restoreForkDraft(sessionId, result);
+        await openBranch(result.session_id, result.workspace || workspace);
+      } else {
+        const result = await rpc.call("session/redo", params, { timeoutMs: 0 }) as { session_id: string };
+        await openBranch(result.session_id);
+      }
+    } catch (error) {
+      pushToast("error", error instanceof Error ? error.message : String(error));
+    } finally {
+      setPending(false);
+    }
+  };
+
   const virtualRows = virtualizer.getVirtualItems();
   const visibleStartIndex = virtualizer.range?.startIndex ?? virtualRows[0]?.index ?? 0;
 
@@ -3391,6 +3530,69 @@ export const Timeline: React.FC<TimelineProps> = ({
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
+      {!isAcp && canRedo && (
+        <button type="button" disabled={busy || pending} className="self-center p-2 text-xs text-[var(--accent)] disabled:opacity-50"
+          onClick={() => void runChange()}>重做</button>
+      )}
+      {(menu || preview) && (
+        <dialog ref={dialog} className="fixed m-auto rounded-lg bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xl backdrop:bg-black/30"
+          style={menu ? { margin: 0, left: Math.min(menu.x, innerWidth - 160), top: Math.min(menu.y, innerHeight - 230) } : undefined}
+          onCancel={() => { setMenu(undefined); setPreview(undefined); }}
+          onClick={(event) => {
+            if (event.target === event.currentTarget) {
+              setMenu(undefined);
+              setPreview(undefined);
+            }
+          }}>
+          {menu && (
+            <div className="grid w-40 p-1 text-sm [&_button]:rounded [&_button]:p-2 [&_button]:text-left [&_button:hover]:bg-[var(--bg-hover)] [&_button:disabled]:opacity-40"
+              onClick={() => setMenu(undefined)}>
+              <button onClick={() => setHighlightSeq(sessionId, menu.message.seq)}>跳转到此消息</button>
+              <button onClick={async () => {
+                if (!await copyText(menu.message.text)) pushToast("error", "复制失败");
+              }}>复制</button>
+              <button onClick={() => downloadChat(sessionId, [menu.message], true)}>导出 Markdown</button>
+              <button disabled={isAcp || !menu.message.turnId} onClick={() =>
+                handleForkAt(menu.message.turnId, menu.message.kind === "user" ? "before" : "after")}>分叉</button>
+              <button disabled={isAcp || busy || pending || !menu.message.turnId}
+                onClick={() => void runChange(menu.message.turnId)}>回退到提问前</button>
+            </div>
+          )}
+          {preview && (
+            <div className="w-[min(42rem,90vw)] space-y-3 p-4 text-sm">
+              <h2 className="font-semibold">{preview.turn_id ? "回退到本轮提问前，保留原会话" : "重做并返回原会话"}</h2>
+              <p>{preview.turn_id ? "将撤销所选回合及之后的文件改动" : "将恢复上次回退的文件改动"}，涉及 {preview.files.length} 个文件</p>
+              {preview.conflicts.map((conflict) => <p key={conflict} className="text-red-500">{conflict}</p>)}
+              {preview.files.map((file) => (
+                <details key={file.path}>
+                  <summary className="cursor-pointer break-all">{{ added: "新增", deleted: "删除", modified: "修改", mode: "权限" }[file.status] ?? file.status} {file.path}</summary>
+                  <pre className="overflow-auto text-xs">{file.diff ?? (file.binary ? "二进制文件" : file.truncated ? "差异过大，仅显示路径" : "文件权限变化")}</pre>
+                </details>
+              ))}
+              <div className="flex justify-end gap-4">
+                <button onClick={() => setPreview(undefined)}>取消</button>
+                <button disabled={!preview.can_apply || pending || busy} className="text-[var(--accent)] disabled:opacity-40"
+                  onClick={() => void runChange(preview.turn_id, preview)}>确认{preview.turn_id ? "回退" : "重做"}</button>
+              </div>
+            </div>
+          )}
+        </dialog>
+      )}
+      {interrupted && (
+        <div className="flex flex-wrap items-center justify-center gap-3 p-2 text-xs">
+          <span>服务重启打断了上一条请求</span>
+          <button type="button" disabled={continuing} className="rounded border px-2 py-1 text-[var(--accent)]"
+            onClick={async () => {
+              setContinuing(true);
+              try {
+                await rpc.call("turn/start", { workspace, session_id: sessionId, client_msg_id: newClientMsgId(),
+                  turn: { continue: { failed_seq: interrupted.seq } } });
+              } catch (error) {
+                pushToast("error", error instanceof Error ? error.message : String(error));
+              } finally { setContinuing(false); }
+            }}>{continuing ? "正在继续…" : "核对进度并继续"}</button>
+        </div>
+      )}
       {exportSelection.size > 0 && (
         <div className="flex shrink-0 items-center justify-center gap-3 border-b py-1.5 text-xs"
           style={{ borderColor: "var(--border-subtle)", background: "var(--bg-surface)" }}>
@@ -3419,6 +3621,8 @@ export const Timeline: React.FC<TimelineProps> = ({
 
       <ConversationToc
         turns={tocTurns}
+        tools={tools}
+        files={files}
         activeTurnIdx={activeTocTurnIdx}
         onJumpToTurn={handleJumpToTurn}
       />
@@ -3705,6 +3909,7 @@ export const Timeline: React.FC<TimelineProps> = ({
                       onSelectExport={selectExport}
                       onFavoriteMessage={handleFavoriteMessage}
                       onOpenFavoritePost={handleOpenFavoritePost}
+                      onMenu={(event, message) => setMenu({ message, x: event.clientX, y: event.clientY })}
                       onRevertTurn={handleRevertTurn}
                       favoritedTarget={
                         item.kind === "assistant"

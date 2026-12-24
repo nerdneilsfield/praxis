@@ -25,6 +25,7 @@ import {
   Terminal as TerminalIcon,
   Trash2,
 } from "lucide-react";
+import { chatMarkdown, downloadMarkdown, readChatMessages } from "../chat/chatMarkdown";
 import { rpc } from "../../rpc/client";
 import type { SessionSummary } from "../../rpc/types.generated";
 import {
@@ -34,6 +35,7 @@ import {
   type SidebarSessionFilter,
 } from "../../stores/app";
 import { HankoMark } from "../../components/HankoMark";
+import { TaskCenter } from "./TaskCenter";
 import { workspaceDotColor } from "../../components/TabBar";
 import { copyText } from "../../utils/clipboard";
 
@@ -92,6 +94,12 @@ function parseLiveMeta(encoded: string | undefined): {
 }
 
 export const Sidebar: React.FC = () => {
+  const remote = useAppStore(s => s.remoteHost);
+  const scope = JSON.stringify([window.praxisDesktop?.profileId, remote]);
+  return <SessionSidebar key={scope} storageKey={`praxis-sidebar-groups:${scope}`} />;
+};
+
+function SessionSidebar({ storageKey }: { storageKey: string }) {
   const queryClient = useQueryClient();
   const visibleChatId = useAppStore(selectVisibleChatId);
   const activeSessionId = useAppStore((s) => s.activeSessionId);
@@ -137,6 +145,20 @@ export const Sidebar: React.FC = () => {
       ? window.praxisDesktop
       : undefined;
 
+  const [groups, setGroups] = useState<Record<string, string>>(() => {
+    try {
+      return JSON.parse(localStorage.getItem(storageKey) ?? "{}");
+    } catch {
+      return {};
+    }
+  });
+  const [group, setGroup] = useState("");
+  const [groupName, setGroupName] = useState("");
+  const checkGateway = () => {
+    if (useAppStore.getState().remoteHost !== remoteHost) throw new Error("网关已切换，已停止批量操作");
+  };
+  const [selected, setSelected] = useState<string[] | null>(null);
+  const [busy, setBusy] = useState(false);
   const [filter, setFilter] = useState("");
   const [expandedParents, setExpandedParents] = useState<Record<string, boolean>>({});
   const [renamingId, setRenamingId] = useState<string | null>(null);
@@ -450,6 +472,7 @@ export const Sidebar: React.FC = () => {
   } = useMemo(() => {
     const q = filter.trim().toLowerCase();
     const baseFiltered = allSessions.filter((s) => {
+      if (group && groups[s.session_id] !== group) return false;
       if (selectedWorkspace && s.project !== selectedWorkspace && s.workspace !== selectedWorkspace) {
         return false;
       }
@@ -580,6 +603,8 @@ export const Sidebar: React.FC = () => {
     allSessions,
     selectedWorkspace,
     filter,
+    group,
+    groups,
     sidebarFilter,
     liveMetaEncoded,
     waitingBySession,
@@ -847,30 +872,88 @@ export const Sidebar: React.FC = () => {
 
   const archiveSession = async (sessionId: string, archived: boolean) => {
     try {
-      await rpc.call("session/archive", { session_id: sessionId, archived });
+      await applyArchive(sessionId, archived);
       await queryClient.invalidateQueries({ queryKey: ["sessions"] });
-      if (archived) {
-        const state = useAppStore.getState();
-        if (state.activeSessionId === sessionId || state.openTabs.includes(sessionId)) {
-          state.closeTab(sessionId);
-        }
-        state.removeSessionUiState(sessionId, { purge: false });
-      }
       pushToast("info", archived ? "已归档会话" : "已取消归档");
     } catch (err) {
-      pushToast(
-        "error",
-        `${archived ? "归档" : "取消归档"}失败: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      pushToast("error", `归档操作失败：${String(err)}`);
     }
   };
 
+  const applyArchive = async (sessionId: string, archived: boolean) => {
+    checkGateway();
+    await rpc.call("session/archive", { session_id: sessionId, archived });
+    checkGateway();
+    if (archived) {
+      const state = useAppStore.getState();
+      if (state.activeSessionId === sessionId || state.openTabs.includes(sessionId)) {
+        state.closeTab(sessionId);
+      }
+      state.removeSessionUiState(sessionId, { purge: false });
+    }
+  };
+
+  const batch = async (action: "archive" | "close" | "export" | "group", name = "") => {
+    if (!selected?.length || busy) return;
+    setBusy(true);
+    const remaining = new Set(selected.filter(id => visibleIds.includes(id)));
+    try {
+      if (action === "archive") {
+        for (const id of remaining) {
+          await applyArchive(id, sidebarFilter !== "archived");
+          remaining.delete(id);
+        }
+      } else if (action === "close") {
+        const state = useAppStore.getState();
+        for (const id of remaining) {
+          if (state.openTabs.includes(id)) state.closeTab(id);
+          remaining.delete(id);
+        }
+      } else if (action === "group") {
+        const next = { ...groups };
+        for (const id of remaining) {
+          if (name) next[id] = name;
+          else delete next[id];
+        }
+        localStorage.setItem(storageKey, JSON.stringify(next));
+        setGroups(next);
+        if (!Object.values(next).includes(group)) setGroup("");
+      } else {
+        const sections: string[] = [];
+        for (const id of remaining) {
+          const messages = await readChatMessages(async (after, limit) => {
+            checkGateway();
+            return (await rpc.call("session/history", { session_id: id, after, limit })).events;
+          },
+          );
+          const title = sessionLabel(sessionsById.get(id)!).replace(/[\`*_<>\[\]]/g, "\\$&").replace(/\s+/g, " ");
+          sections.push(`# ${title} (${id})\n\n${chatMarkdown(messages)}`);
+        }
+        downloadMarkdown(sections.join("\n\n---\n\n"), "praxis-sessions.md");
+      }
+      setSelected(null);
+    } catch (err) {
+      setSelected([...remaining]);
+      pushToast("error", `批量操作失败：${String(err)}`);
+    } finally {
+      if (action === "archive") void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+      setBusy(false);
+    }
+  };
+
+  const visibleIds: string[] = [];
+  useEffect(() => {
+    if (busy || !selected) return;
+    const visible = selected.filter(id => visibleIds.includes(id));
+    if (visible.length !== selected.length) setSelected(visible);
+  });
   const renderSessionRow = (
     s: SessionSummary,
     depth: number,
     childrenByParent: Map<string, SessionSummary[]>,
     showWorkspaceBadge = false,
   ) => {
+    visibleIds.push(s.session_id);
     const kids = childrenByParent.get(s.session_id) ?? [];
     const hasWaitingDescendant = kids.some(
       (k) => k.waiting || (waitingBySession.get(k.session_id) ?? 0) > 0,
@@ -889,10 +972,10 @@ export const Sidebar: React.FC = () => {
     return (
       <div key={s.session_id}>
         <div
-          onMouseEnter={(e) => scheduleHoverOpen(s.session_id, e.currentTarget)}
+          onMouseEnter={(e) => !selected && scheduleHoverOpen(s.session_id, e.currentTarget)}
           onMouseLeave={scheduleHoverClose}
           onContextMenu={(e) => {
-            if (renamingId === s.session_id) return;
+            if (selected || renamingId === s.session_id) return;
             e.preventDefault();
             clearHoverTimers();
             setHoverState(null);
@@ -947,14 +1030,22 @@ export const Sidebar: React.FC = () => {
           ) : (
             <button
               type="button"
+              aria-pressed={selected?.includes(s.session_id)}
               onClick={() => {
                 clearHoverTimers();
                 setHoverState(null);
+                if (selected) {
+                  if (!busy) setSelected(selected.includes(s.session_id)
+                    ? selected.filter(id => id !== s.session_id)
+                    : [...selected, s.session_id]);
+                  return;
+                }
                 selectSession(s.session_id, { workspace: s.workspace });
                 if (window.innerWidth < 768) setSidebarOpen(false);
               }}
               className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
             >
+              {selected && <span aria-hidden="true">{selected.includes(s.session_id) ? "☑" : "☐"}</span>}
               <span
                 className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
                 style={{
@@ -1055,7 +1146,7 @@ export const Sidebar: React.FC = () => {
             )}
             <div
               className={`${
-                isActive
+                selected ? "hidden" : isActive
                   ? "flex"
                   : "hidden group-hover:flex group-focus-within:flex [@media(hover:none)]:flex"
               } items-center gap-0.5`}
@@ -1170,6 +1261,7 @@ export const Sidebar: React.FC = () => {
         background: "var(--bg-shell)",
       }}
     >
+      <TaskCenter sessions={allSessions} waiting={waitingBySession} />
       {/* Top header */}
       <div
         className="flex h-11 items-center justify-between px-3"
@@ -1643,6 +1735,33 @@ export const Sidebar: React.FC = () => {
           )}
         </div>
 
+        <fieldset disabled={busy} className="flex flex-wrap gap-2 text-xs [&_button]:rounded [&_button]:px-1 [&_button]:hover:bg-[var(--bg-hover)]">
+          <button onClick={() => {
+            clearHoverTimers();
+            setHoverState(null);
+            setRenamingId(null);
+            setSelected(selected ? null : []);
+          }}>{selected ? `退出多选（${selected.length}）` : "多选"}</button>
+          {Array.from(new Set(Object.values(groups))).map(name => (
+            <button key={name} aria-pressed={group === name} className="max-w-full truncate aria-pressed:text-[var(--accent)]"
+              onClick={() => setGroup(group === name ? "" : name)}>{name}</button>
+          ))}
+          {selected && <button onClick={() => setSelected([...visibleIds])}>全选可见</button>}
+          {!!selected?.length && <>
+            <button onClick={() => void batch("archive")}>{sidebarFilter === "archived" ? "取消归档" : "归档"}</button>
+            <button onClick={() => void batch("close")}>关闭标签</button>
+            <button onClick={() => void batch("export")}>合并导出 Markdown</button>
+            <form className="flex min-w-0 w-full gap-1" onSubmit={(e) => {
+              e.preventDefault();
+              if (groupName.trim()) void batch("group", groupName.trim());
+            }}>
+              <input aria-label="分组名称" placeholder="已有或新分组名称" value={groupName}
+                onChange={e => setGroupName(e.target.value)} className="w-0 flex-1 rounded border bg-transparent px-1" />
+              <button disabled={!groupName.trim()}>移至分组</button>
+            </form>
+            <button onClick={() => void batch("group")}>移出分组</button>
+          </>}
+        </fieldset>
         <div className="relative">
           <Search
             size={13}

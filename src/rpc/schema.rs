@@ -185,6 +185,18 @@ pub fn document() -> Value {
     let r = generator
         .subschema_for::<types::SessionForkResult>()
         .to_value();
+    add("session/revertFork", p.clone(), r.clone());
+    let preview = generator.subschema_for::<serde_json::Value>().to_value();
+    add("session/revertPreview", p.clone(), preview.clone());
+    add("session/redoPreview", p.clone(), preview);
+    add(
+        "session/redo",
+        p.clone(),
+        serde_json::json!({
+            "type": "object", "required": ["session_id"],
+            "properties": {"session_id": {"type": "string"}}
+        }),
+    );
     add("session/fork", p, r);
 
     let p = generator
@@ -495,6 +507,12 @@ pub fn document() -> Value {
         .subschema_for::<types::WorkspaceConfigParams>()
         .to_value();
     add("mcp/list", p, json!({ "type": "object" }));
+
+    let p = generator
+        .subschema_for::<types::McpToolsParams>()
+        .to_value();
+    let r = generator.subschema_for::<Vec<types::McpTool>>().to_value();
+    add("mcp/tools", p, r);
 
     let p = generator
         .subschema_for::<types::DoctorRunParams>()

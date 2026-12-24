@@ -1329,6 +1329,7 @@ async fn rpc_full_turn_queue_decision_and_history() -> Result<()> {
     assert!(history.events.windows(2).all(|w| w[0].seq < w[1].seq));
 
     let page = SessionHistoryPageParams {
+        timeline: false,
         outline: false,
         session_id: first.session_id,
         before: None,
@@ -1381,6 +1382,17 @@ async fn rpc_full_turn_queue_decision_and_history() -> Result<()> {
                 ))
                 .map(|e| e.seq))
     );
+    let timeline: SessionHistoryPageResult = client
+        .request(
+            "session/historyPage",
+            SessionHistoryPageParams {
+                timeline: true,
+                limit: 100,
+                ..page.clone()
+            },
+        )
+        .await?;
+    assert!(timeline.events.iter().any(|e| e.kind == "turn_started"));
     let reply: SessionHistoryPageResult = client
         .request(
             "session/historyPage",
@@ -10707,6 +10719,7 @@ allow = ["read", "message"]
         .request::<_, praxis::rpc::types::SessionForkResult>(
             "session/fork",
             praxis::rpc::types::SessionForkParams {
+                expected_seq: None,
                 session_id: sid.clone(),
                 turn_id: None,
                 boundary: None,

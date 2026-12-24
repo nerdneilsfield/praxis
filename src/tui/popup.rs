@@ -768,7 +768,9 @@ pub enum PickerKind {
     ForumSearch(Box<super::search::ForumSearch>),
     Outline,
     Rewind,
-    Fork(String, crate::rpc::types::ForkBoundary),
+    Messages,
+    MessageActions(usize),
+    Fork(String, crate::rpc::types::ForkBoundary, bool),
     Sessions,
     AgentProfiles,
     Remote,
@@ -972,14 +974,21 @@ impl Form {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub enum TodoField {
+    #[default]
+    Text,
+    Phase,
+    Notes,
+}
+
 /// Editing the session's todo list with `/todo`.
 pub struct TodoEdit {
     pub items: Vec<TodoItem>,
     pub selected: usize,
     /// The text being typed: `None` index adds a new item.
     pub editing: Option<(Option<usize>, String)>,
-    /// The text field holds the selected item's phase, not its text.
-    pub phase_edit: bool,
+    pub field: TodoField,
 }
 
 impl TodoEdit {
@@ -988,7 +997,7 @@ impl TodoEdit {
             items: items.to_vec(),
             selected: 0,
             editing: None,
-            phase_edit: false,
+            field: TodoField::Text,
         }
     }
 
@@ -1029,38 +1038,30 @@ impl TodoEdit {
         let Some((index, text)) = self.editing.take() else {
             return false;
         };
-        if std::mem::take(&mut self.phase_edit) {
-            let phase = Some(text.trim().to_owned()).filter(|phase| !phase.is_empty());
-            return match index.and_then(|index| self.items.get_mut(index)) {
-                Some(item) => {
-                    item.phase = phase;
-                    true
-                }
-                None => false,
-            };
+        let field = std::mem::take(&mut self.field);
+        if let Some(index) = index {
+            let item = &mut self.items[index];
+            let value = Some(text.trim().to_owned()).filter(|value| !value.is_empty());
+            match field {
+                TodoField::Phase => item.phase = value,
+                TodoField::Notes => item.notes = value,
+                TodoField::Text if value.is_none() => return false,
+                TodoField::Text => item.text = text,
+            }
+            return true;
         }
         if text.trim().is_empty() {
             return false;
         }
-        match index {
-            Some(index) => match self.items.get_mut(index) {
-                Some(item) => {
-                    item.text = text;
-                    true
-                }
-                None => false,
-            },
-            None => {
-                self.items.push(TodoItem {
-                    id: 0,
-                    text,
-                    status: "pending".to_owned(),
-                    phase: None,
-                });
-                self.selected = self.items.len() - 1;
-                true
-            }
-        }
+        self.items.push(TodoItem {
+            id: 0,
+            text,
+            status: "pending".to_owned(),
+            phase: None,
+            notes: None,
+        });
+        self.selected = self.items.len() - 1;
+        true
     }
 }
 

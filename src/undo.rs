@@ -316,6 +316,157 @@ pub(crate) fn undo(history: &mut History, approver: &mut impl Approver) -> Resul
     ))
 }
 
+/// Restore all recorded changes from the selected turn and continue in a new
+/// branch. The original conversation and its evidence remain available.
+pub(crate) fn revert_fork(
+    history: &History,
+    turn: &str,
+    approver: &mut dyn Approver,
+) -> Result<crate::rpc::types::SessionForkResult> {
+    let changes = range_changes(history, turn)?;
+    confirm(history, turn, &changes, approver, false)?;
+    history.fork_with_files(
+        None,
+        &[],
+        Some(turn.to_owned()),
+        Some(crate::rpc::types::ForkBoundary::Before),
+        Some(&|| restore(history, &changes)),
+    )
+}
+
+fn range_changes(history: &History, turn: &str) -> Result<Vec<Change>> {
+    let start:i64=history.db.query_row(
+        "SELECT min(seq) FROM events WHERE session_id=?1 AND turn_id=?2 AND kind IN ('turn_started','user_message') HAVING count(*)>0",
+        params![history.session, turn], |r|r.get(0))?;
+    let mut stmt = history.db.prepare(
+        "SELECT turn_id,kind FROM events WHERE session_id=?1 AND seq>=?2
+         AND kind IN ('workspace_changed','workspace_snapshot_unavailable') ORDER BY seq",
+    )?;
+    let mut net = BTreeMap::<String, Change>::new();
+    for row in stmt.query_map(params![history.session, start], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let (id, kind) = row?;
+        if kind == "workspace_snapshot_unavailable" {
+            return Err(format!("回合 {id} 缺少快照，未修改文件").into());
+        }
+        for change in turn_changes(history, &id)? {
+            if let Some(previous) = net.get_mut(&change.path) {
+                if previous.after != change.before {
+                    return Err(format!("{} 在回合间被修改，未回退", change.path).into());
+                }
+                previous.after = change.after;
+            } else {
+                net.insert(change.path.clone(), change);
+            }
+        }
+    }
+    Ok(net.into_values().filter(|c| c.before != c.after).collect())
+}
+
+fn confirm(
+    history: &History,
+    turn: &str,
+    changes: &[Change],
+    approver: &mut dyn Approver,
+    redo: bool,
+) -> Result<()> {
+    if !changes.is_empty() {
+        let blocked = conflicts(history, changes)?;
+        if !blocked.is_empty() {
+            return Err(format!("回退冲突，未修改文件：\n{}", blocked.join("\n")).into());
+        }
+        let paths: Vec<_> = changes.iter().map(|c| c.path.clone()).collect();
+        let preview = format!(
+            "{}，恢复 {} 个文件并保留原对话\n{}",
+            if redo {
+                "恢复到原会话".to_owned()
+            } else {
+                format!("回退到 {turn} 前")
+            },
+            paths.len(),
+            changes.iter().map(describe).collect::<Vec<_>>().join("\n")
+        );
+        if !approver.confirm(&paths, &preview)? {
+            return Err("已取消回退，未修改文件".into());
+        }
+    }
+    Ok(())
+}
+
+fn restore(history: &History, changes: &[Change]) -> Result<()> {
+    let blocked = conflicts(history, changes)?;
+    if !blocked.is_empty() {
+        return Err(blocked.join("\n").into());
+    }
+    apply(&history.workspace, changes)
+}
+
+fn preview_files(
+    history: &History,
+    turn: &str,
+    changes: &mut [Change],
+) -> Result<serde_json::Value> {
+    let blocked = conflicts(history, changes)?;
+    // apply writes before, while changed_payload displays before → after.
+    for change in changes.iter_mut() {
+        std::mem::swap(&mut change.before, &mut change.after);
+    }
+    Ok(json!({
+        "turn_id": turn,
+        "files": changed_payload(turn, changes)["files"],
+        "conflicts": blocked,
+        "source_session_id": history.session,
+        "target_session_id": null,
+        "expected_seq": history.last_seq(),
+        "can_apply": blocked.is_empty()
+    }))
+}
+
+pub(crate) fn revert_preview(history: &History, turn: &str) -> Result<serde_json::Value> {
+    preview_files(history, turn, &mut range_changes(history, turn)?)
+}
+
+pub(crate) fn redo(
+    branch: &History,
+    approver: Option<&mut dyn Approver>,
+) -> Result<serde_json::Value> {
+    let workspace = branch.workspace.to_string_lossy();
+    let (id, turn): (String, String) = branch
+        .db
+        .query_row(
+            "SELECT source, turn FROM workspace_redo_ready WHERE workspace=?1 AND branch=?2",
+            params![workspace, branch.session],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .ok_or("没有可重做的回退，或会话已有新进展")?;
+    let source = History::open(&branch.workspace, &branch.state, &id, approver.is_some())?;
+    let mut changes = range_changes(&source, &turn)?;
+    for change in &mut changes {
+        std::mem::swap(&mut change.before, &mut change.after);
+    }
+    if let Some(approver) = approver {
+        confirm(&source, &turn, &changes, approver, true)?;
+        let tx = branch.db.unchecked_transaction()?;
+        if tx.execute(
+            "DELETE FROM workspace_redo WHERE workspace=?1 AND branch=?2
+             AND EXISTS (SELECT 1 FROM workspace_redo_ready WHERE workspace=?1 AND branch=?2)",
+            params![workspace, branch.session],
+        )? != 1
+        {
+            return Err("回退记录已变更".into());
+        }
+        restore(&source, &changes)?;
+        tx.commit()?;
+        return Ok(json!({"session_id": id}));
+    }
+    let mut preview = preview_files(&source, &turn, &mut changes)?;
+    preview["source_session_id"] = json!(branch.session);
+    preview["target_session_id"] = json!(id);
+    Ok(preview)
+}
+
 fn latest_turn(history: &History) -> Result<Option<String>> {
     history
         .db
@@ -332,10 +483,9 @@ fn latest_turn(history: &History) -> Result<Option<String>> {
         .map_err(Into::into)
 }
 
-fn prepare(history: &History) -> Result<Prepared> {
-    let turn = latest_turn(history)?.ok_or("no recorded workspace changes")?;
-    let before = load_side(history, &turn, "before", None)?;
-    let after = load_side(history, &turn, "after", None)?;
+fn turn_changes(history: &History, turn: &str) -> Result<Vec<Change>> {
+    let before = load_side(history, turn, "before", None)?;
+    let after = load_side(history, turn, "after", None)?;
     let mut paths = BTreeSet::new();
     paths.extend(before.keys().cloned());
     paths.extend(after.keys().cloned());
@@ -348,8 +498,14 @@ fn prepare(history: &History) -> Result<Prepared> {
         })
         .collect();
     if changes.is_empty() {
-        return Err("no completed ordinary turn with recorded workspace changes".into());
+        return Err(format!("回合 {turn} 的文件快照已过期或已撤销，未修改文件").into());
     }
+    Ok(changes)
+}
+
+fn prepare(history: &History) -> Result<Prepared> {
+    let turn = latest_turn(history)?.ok_or("no recorded workspace changes")?;
+    let changes = turn_changes(history, &turn)?;
     let mut preview = format!("Undo {turn} ({})", changes.len());
     preview.push_str(if changes.len() == 1 {
         " file:\n"
@@ -495,6 +651,31 @@ fn conflicts(history: &History, changes: &[Change]) -> Result<Vec<String>> {
 }
 
 fn apply(root: &Path, changes: &[Change]) -> Result<()> {
+    let mut written = Vec::new();
+    if let Err(error) = apply_files(root, changes, &mut written) {
+        if !written.is_empty() {
+            let restore: Vec<_> = written
+                .into_iter()
+                .map(|change| Change {
+                    path: change.path.clone(),
+                    before: change.after.clone(),
+                    after: change.before.clone(),
+                })
+                .collect();
+            if let Err(rollback) = apply_files(root, &restore, &mut Vec::new()) {
+                return Err(format!("{error}；部分文件未能恢复：{rollback}").into());
+            }
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn apply_files<'a>(
+    root: &Path,
+    changes: &'a [Change],
+    written: &mut Vec<&'a Change>,
+) -> Result<()> {
     let mut staged = Vec::new();
     let mut stage = || -> Result<()> {
         let mut counter = 0u64;
@@ -526,7 +707,7 @@ fn apply(root: &Path, changes: &[Change]) -> Result<()> {
                     .open(&path)
                 {
                     Ok(mut file) => {
-                        staged.push((path, target));
+                        staged.push((path, target, change));
                         file.write_all(&before.data)?;
                         file.set_permissions(fs::Permissions::from_mode(before.mode))?;
                         break;
@@ -539,25 +720,26 @@ fn apply(root: &Path, changes: &[Change]) -> Result<()> {
         recheck_current(root, changes)
     };
     if let Err(error) = stage() {
-        for (temporary, _) in &staged {
+        for (temporary, _, _) in &staged {
             let _ = fs::remove_file(temporary);
         }
         return Err(error);
     }
     let mut staged = staged.into_iter();
-    while let Some((temporary, target)) = staged.next() {
+    while let Some((temporary, target, change)) = staged.next() {
         if let Err(error) = fs::rename(&temporary, target) {
             let _ = fs::remove_file(temporary);
-            for (temporary, _) in staged {
+            for (temporary, _, _) in staged {
                 let _ = fs::remove_file(temporary);
             }
             return Err(error.into());
         }
+        written.push(change);
     }
     for change in changes.iter().filter(|change| change.before.is_none()) {
         let target = root.join(&change.path);
         match fs::remove_file(target) {
-            Ok(()) => {}
+            Ok(()) => written.push(change),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
@@ -1175,6 +1357,103 @@ pub(crate) fn diff(history: &History, range: &TurnRange) -> Result<serde_json::V
 #[cfg(test)]
 mod tests {
     use std::{fs, path::Path, process::Command};
+
+    #[test]
+    fn revert_fork_restores_range_and_keeps_source() -> crate::Result<()> {
+        use serde_json::json;
+        struct Consent(bool);
+        impl super::Approver for Consent {
+            fn confirm(&mut self, paths: &[String], _: &str) -> crate::Result<bool> {
+                assert_eq!(paths, ["example.txt"]);
+                Ok(self.0)
+            }
+        }
+        let dir = tempfile::tempdir()?;
+        let ws = dir.path().join("ws");
+        fs::create_dir(&ws)?;
+        let state = dir.path().join("state");
+        let path = ws.join("example.txt");
+        let mut h = super::History::create(
+            &ws,
+            &state,
+            &crate::config::SessionConfig::default(),
+            &json!({}),
+            None,
+        )?;
+        fs::write(&path, "before")?;
+        for body in ["first", "second", "third"] {
+            h.begin_turn()?;
+            h.event("turn_started", &json!({"kind":"message"}))?;
+            h.event("user_message", &json!({"role":"user","content":body}))?;
+            let mut snapshot = super::Workspace::default();
+            snapshot.begin(&mut h)?;
+            fs::write(&path, body)?;
+            snapshot.finish(&mut h)?;
+            h.event("turn_finished", &json!({"text":"ok"}))?;
+        }
+        assert!(super::revert_fork(&h, "t2", &mut Consent(false)).is_err());
+        assert_eq!(fs::read_to_string(&path)?, "third");
+        fs::write(&path, "manual")?;
+        assert!(super::revert_fork(&h, "t2", &mut Consent(true)).is_err());
+        assert_eq!(fs::read_to_string(&path)?, "manual");
+        fs::write(&path, "third")?;
+        let preview = super::revert_preview(&h, "t2")?;
+        assert!(
+            preview["files"][0]["diff"]
+                .as_str()
+                .unwrap()
+                .contains("+first")
+        );
+        let branch = super::revert_fork(&h, "t2", &mut Consent(true))?;
+        assert_eq!(fs::read_to_string(&path)?, "first");
+        assert_eq!(branch.draft.unwrap().content, "second");
+        assert_eq!(
+            crate::history::read(&state, &h.session, 0)?
+                .iter()
+                .filter(|e| e.kind == "user_message")
+                .count(),
+            3
+        );
+        assert_eq!(
+            crate::history::read(&state, &branch.session_id, 0)?
+                .iter()
+                .filter(|e| e.kind == "user_message")
+                .count(),
+            1
+        );
+        drop(h);
+        let mut fork = super::History::open(&ws, &state, &branch.session_id, true)?;
+        fork.event("decision_opened", &json!({}))?;
+        fork.event("decision_resolved", &json!({}))?;
+        let preview = super::redo(&fork, None)?;
+        assert!(
+            preview["files"][0]["diff"]
+                .as_str()
+                .unwrap()
+                .contains("+third")
+        );
+        fs::write(&path, "manual")?;
+        assert_eq!(super::redo(&fork, None)?["can_apply"], false);
+        assert!(super::redo(&fork, Some(&mut Consent(true))).is_err());
+        fs::write(&path, "first")?;
+        assert_eq!(
+            super::redo(&fork, Some(&mut Consent(true)))?["session_id"],
+            preview["target_session_id"]
+        );
+        assert_eq!(fs::read_to_string(&path)?, "third");
+        assert!(super::redo(&fork, None).is_err());
+        fs::write(&path, "first")?;
+        let copy = fork.fork_at(None, &[], Some("t1".into()), None)?;
+        let copy = super::History::open(&ws, &state, &copy.session_id, true)?;
+        let empty = super::revert_fork(&copy, "t1", &mut Consent(true))?;
+        let mut empty = super::History::open(&ws, &state, &empty.session_id, true)?;
+        assert!(super::redo(&empty, None).is_ok());
+        empty.begin_turn()?;
+        empty.event("turn_started", &json!({"kind":"message"}))?;
+        assert!(super::redo(&empty, Some(&mut Consent(true))).is_err());
+        assert_eq!(fs::read_to_string(&path)?, "before");
+        Ok(())
+    }
 
     #[test]
     fn check_ignore_handles_output_larger_than_a_pipe() {

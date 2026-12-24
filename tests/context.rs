@@ -221,6 +221,7 @@ fn long_secondary_compaction_keeps_initial_recent_and_source() -> Result<()> {
             "estimated_before",
             "from_seq",
             "reason",
+            "retained_user_seqs",
             "start_seq",
             "summary",
             "tail_start_seq",
@@ -240,6 +241,13 @@ fn long_secondary_compaction_keeps_initial_recent_and_source() -> Result<()> {
     resumed.turn(&mut model, "after reopen")?;
     let restored = model.requests.last().unwrap();
     assert!(restored.to_string().contains("second handoff"));
+    assert_eq!(
+        values(restored)
+            .iter()
+            .filter(|item| item["content"] == "fourth request")
+            .count(),
+        1
+    );
     assert_eq!(values(restored)[0]["role"], "user");
     assert_eq!(last_user(restored), Some("after reopen"));
     Ok(())

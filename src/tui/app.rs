@@ -4562,6 +4562,13 @@ impl App {
                     }
                 });
             }
+            MouseEventKind::Down(MouseButton::Right) if area.contains(at) => {
+                let tab = &mut self.tabs[self.active];
+                let row = tab.timeline.scroll.min(tab.timeline.max) + usize::from(at.y - area.y);
+                if let Some(index) = tab.rendered.cell_at(row, &tab.cells) {
+                    tab.message_actions(index);
+                }
+            }
             MouseEventKind::Down(MouseButton::Left) => {
                 self.drag = None;
                 let tab = self.layout.tabs.iter().find(|(rect, _)| rect.contains(at));

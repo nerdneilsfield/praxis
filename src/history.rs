@@ -186,7 +186,7 @@ pub(crate) struct History {
 /// Serializes SQLite schema creation/migration inside this process.
 static MIGRATE: Mutex<()> = Mutex::new(());
 
-const SCHEMA_VERSION: i64 = 26;
+const SCHEMA_VERSION: i64 = 27;
 const MAX_POOLED_DBS: usize = 16;
 const MAX_IDLE_PER_DB: usize = 8;
 const MAX_MIGRATED_KEYS: usize = 128;
@@ -378,7 +378,7 @@ fn backfill_projects(db: &Connection) -> Result<()> {
 }
 
 /// Schema steps in order: the first creates version 3, each later one adds one.
-const MIGRATIONS: [&str; 24] = [
+const MIGRATIONS: [&str; 25] = [
     include_str!("../migrations/001.sql"),
     include_str!("../migrations/002.sql"),
     include_str!("../migrations/003.sql"),
@@ -403,6 +403,7 @@ const MIGRATIONS: [&str; 24] = [
     include_str!("../migrations/022.sql"),
     include_str!("../migrations/023.sql"),
     include_str!("../migrations/024.sql"),
+    include_str!("../migrations/025.sql"),
 ];
 
 fn open_configured(db_path: &Path) -> Result<Connection> {
@@ -473,7 +474,7 @@ fn ensure_migrated(db: &mut Connection) -> Result<()> {
             let from_version = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
             let step = match from_version {
                 0 => 0,
-                v @ 3..=25 => v - 2,
+                v @ 3..=26 => v - 2,
                 SCHEMA_VERSION => break,
                 v => {
                     tracing::error!(
@@ -860,6 +861,16 @@ fn insert_event_db(
         "INSERT INTO events(session_id,seq,turn_id,kind,payload,at) VALUES (?1,?2,?3,?4,?5,?6)",
         params![session, seq, turn, kind, payload.to_string(), at],
     )?;
+    // A completion reminder is acknowledged by the same transaction that
+    // puts it in the parent's inbox, not by the attempt to deliver it.
+    if kind == "inbox_queued"
+        && let Some(turn) = payload["reminder_turn"].as_str()
+    {
+        tx.execute(
+            "DELETE FROM notifies WHERE automatic AND holder=?1 AND target=?2 AND turn_id=?3",
+            params![session, payload["from"].as_str(), turn],
+        )?;
+    }
     // A withdrawn steer must not report the outcome of the turn it never joined.
     if kind == "inbox_dismissed" {
         tx.execute(
@@ -1243,6 +1254,7 @@ pub(crate) fn read_page(
     before: Option<i64>,
     limit: i64,
     outline: bool,
+    timeline: bool,
     turn_id: Option<&str>,
 ) -> Result<(Vec<Event>, bool)> {
     let mut events = read_events(state, |db| {
@@ -1254,6 +1266,7 @@ pub(crate) fn read_page(
                AND (NOT ?5 OR (kind='turn_finished' AND turn_id NOT LIKE 'compact-%'))
                AND (kind IN ('turn_finished','turn_failed','turn_cancelled')
                     OR (?3 IS NULL AND kind IN ('user_message','execution_finished'))
+                    OR (?3 IS NULL AND ?6 AND kind IN ('turn_started','execution_started','workspace_changed'))
                     OR (?3 IS NOT NULL AND kind='model_output'))
              ORDER BY seq DESC LIMIT ?4",
             params![
@@ -1261,7 +1274,8 @@ pub(crate) fn read_page(
                 before.unwrap_or(i64::MAX),
                 turn_id,
                 limit.saturating_add(1),
-                outline
+                outline,
+                timeline
             ],
         )
     })?;
@@ -2789,7 +2803,76 @@ pub(crate) fn consume_reminder(
         .optional()?)
 }
 
-pub(crate) fn take_notifies(state: &Path, target: &str, turn_id: &str) -> Result<Vec<Notify>> {
+pub(crate) fn recover_completion_reminders(state: &Path) -> Result<()> {
+    if !state.join("history.db").exists() {
+        return Ok(());
+    }
+    let mut db = connect(&state.canonicalize()?)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let rows = {
+        let mut stmt=tx.prepare(
+            "SELECT n.holder,n.target,n.turn_id,min(n.depth),s.name,s.worktree_branch,s.worktree_base,s.workspace,
+               coalesce((SELECT nullif(r.payload->>'summary','') FROM events r
+                WHERE r.session_id=n.target AND r.turn_id=n.turn_id AND r.kind='agent_report'
+                ORDER BY r.seq DESC LIMIT 1), e.payload->>'text','')
+             FROM notifies n JOIN sessions s ON s.id=n.target JOIN sessions h ON h.id=n.holder
+             JOIN events e ON e.session_id=n.target AND e.turn_id=n.turn_id AND e.kind='turn_finished'
+             WHERE n.automatic GROUP BY n.holder,n.target,n.turn_id ORDER BY min(e.rowid)")?;
+        stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, u32>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (holder, target, turn, depth, name, branch, base, workspace, body) in rows {
+        let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND kind='inbox_queued' AND payload->>'from'=?2 AND payload->>'reminder_turn'=?3)",params![holder,target,turn],|r|r.get(0))?;
+        if exists {
+            tx.execute(
+                "DELETE FROM notifies WHERE automatic AND holder=?1 AND target=?2 AND turn_id=?3",
+                params![holder, target, turn],
+            )?;
+        } else {
+            // Inject on the next user turn. Restarting the daemon must not start model work.
+            let mut preview = body.chars().take(240).collect::<String>();
+            if preview.len() < body.len() {
+                preview.push('…');
+            }
+            if let (Some(branch), Some(base)) = (branch, base) {
+                preview.push_str(&crate::daemon::format_worktree_notice(
+                    &workspace, &branch, &base,
+                ));
+            }
+            insert_event_db(
+                &tx,
+                &holder,
+                "inbox",
+                "inbox_queued",
+                &json!({
+                  "text":format!("已完成 · {preview}"),"from":target,"from_name":name,"depth":depth+1,
+                  "sender_turn":turn,"reminder_turn":turn,"how":"inject","target_turn":"inbox"
+                }),
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn take_notifies(
+    state: &Path,
+    target: &str,
+    turn_id: &str,
+    completed: bool,
+) -> Result<Vec<Notify>> {
     if !state.join("history.db").exists() {
         return Ok(Vec::new());
     }
@@ -2811,7 +2894,9 @@ pub(crate) fn take_notifies(state: &Path, target: &str, turn_id: &str) -> Result
     };
     let mut notifies = Vec::new();
     for (id, holder, depth, automatic) in rows {
-        tx.execute("DELETE FROM notifies WHERE id=?1", [&id])?;
+        if !automatic || !completed {
+            tx.execute("DELETE FROM notifies WHERE id=?1", [&id])?;
+        }
         notifies.push(Notify {
             automatic,
             holder,
@@ -3603,6 +3688,7 @@ pub fn turn_outcome(state: &Path, session: &str) -> Result<Option<Event>> {
 
 /// What the session picker shows of a session besides its id.
 pub(crate) struct Brief {
+    pub interrupted_seq: Option<i64>,
     pub own_cost_usd: Option<f64>,
     pub unread: (Option<i64>, usize),
     pub title: String,
@@ -3648,14 +3734,15 @@ fn brief_on(db: &Connection, session: &str, include_archived: bool) -> Result<Br
         .ok()
         .flatten()
         .unwrap_or_default();
-    let last: Option<String> = db
+    let last: Option<(String, Option<i64>)> = db
         .prepare_cached(
-            "SELECT kind FROM events WHERE session_id=?1
-               AND kind IN ('turn_finished','turn_cancelled','turn_failed')
+            "SELECT kind, CASE WHEN kind='turn_failed' AND payload->>'can_continue'=1
+             AND NOT EXISTS (SELECT 1 FROM events newer WHERE newer.session_id=?1 AND newer.seq>e.seq
+              AND newer.kind IN ('turn_started','user_message')) THEN seq END
+             FROM events e WHERE session_id=?1 AND kind IN ('turn_finished','turn_cancelled','turn_failed')
              ORDER BY seq DESC LIMIT 1",
         )?
-        .query_row([session], |row| row.get(0))
-        .ok();
+        .query_row([session], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
     let children: i64 = if include_archived {
         db.prepare_cached("SELECT COUNT(*) FROM sessions WHERE parent_session=?1")?
             .query_row([session], |row| row.get(0))?
@@ -3683,7 +3770,8 @@ fn brief_on(db: &Connection, session: &str, include_archived: bool) -> Result<Br
             .chars()
             .take(60)
             .collect(),
-        failed: last.as_deref() == Some("turn_failed"),
+        failed: last.as_ref().is_some_and(|(kind, _)| kind == "turn_failed"),
+        interrupted_seq: last.and_then(|(_, seq)| seq),
         children: usize::try_from(children).unwrap_or_default(),
     })
 }
@@ -3865,7 +3953,15 @@ pub(crate) fn recover_detailed(state: &Path) -> Result<Vec<RecoveredSession>> {
                 params![id, seq, turn, "decision_resolved", payload.to_string(), ts],
             )?;
         }
-        for (turn, payload) in turns {
+        for (turn, mut payload) in turns {
+            let resumable:bool=tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM events s JOIN events u ON u.session_id=s.session_id AND u.turn_id=s.turn_id
+                 WHERE s.session_id=?1 AND s.turn_id=?2 AND s.kind='turn_started' AND s.payload->>'kind'='message'
+                 AND s.payload->>'from' IS NULL AND u.kind='user_message' AND u.payload->>'from' IS NULL)",
+                params![id,turn],|r|r.get(0))?;
+            if resumable {
+                payload["can_continue"] = json!(true);
+            }
             seq += 1;
             tx.execute(
                 "INSERT INTO events(session_id,seq,turn_id,kind,payload,at) VALUES (?1,?2,?3,?4,?5,?6)",
@@ -4315,18 +4411,19 @@ impl History {
     /// Replace the whole todo list with normalized caller items.
     pub fn set_todo(&mut self, turn: &str, inputs: Vec<TodoInput>) -> Result<Vec<TodoItem>> {
         let next = self.next_todo_id()?;
-        let items = todo::normalize(inputs, next)?;
+        let items = todo::normalize(inputs, next, &self.todo_items()?)?;
         self.write_todo(turn, &items)?;
         Ok(items)
     }
 
-    /// Change the status or text of one todo item.
+    /// Change the status, text or notes of one todo item.
     pub fn update_todo(
         &mut self,
         turn: &str,
         id: u32,
         status: Option<String>,
         text: Option<String>,
+        notes: Option<String>,
     ) -> Result<TodoItem> {
         let mut items = self.todo_items()?;
         let item = items
@@ -4342,6 +4439,9 @@ impl History {
                 return Err("invalid todo item: text cannot be empty".into());
             }
             item.text = text;
+        }
+        if let Some(notes) = notes {
+            item.notes = Some(notes).filter(|notes| !notes.trim().is_empty());
         }
         let updated = item.clone();
         self.write_todo(turn, &items)?;
@@ -4639,7 +4739,7 @@ pub(crate) fn text_of(kind: &str, payload: &Value) -> String {
         "todo_updated" => match todo::parse_items(payload) {
             Ok(items) => items
                 .iter()
-                .map(|item| format!("{}. [{}] {}", item.id, item.status, item.text))
+                .map(|item| format!("{}. [{}] {}", item.id, item.status, item.text_with_notes()))
                 .collect::<Vec<_>>()
                 .join("\n"),
             Err(_) => payload.to_string(),
@@ -6395,6 +6495,39 @@ mod tests {
     }
 
     #[test]
+    fn completion_reminder_survives_restart_once() {
+        let fx = fixture();
+        let id = &fx.history.session;
+        insert_notify(true, &fx.state, id, 0, id, None, Some("t1")).unwrap();
+        publish(
+            &fx.state,
+            id,
+            "t1",
+            "agent_report",
+            &json!({"summary":"verified"}),
+            |_| {},
+        )
+        .unwrap();
+        publish(
+            &fx.state,
+            id,
+            "t1",
+            "turn_finished",
+            &json!({"text":"done"}),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(take_notifies(&fx.state, id, "t1", true).unwrap().len(), 1);
+        recover_completion_reminders(&fx.state).unwrap();
+        recover_completion_reminders(&fx.state).unwrap();
+        let messages = pending_inbox_messages(&fx.state, id).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].how, "inject");
+        assert!(messages[0].text.contains("verified"));
+        assert!(take_notifies(&fx.state, id, "t1", true).unwrap().is_empty());
+    }
+
+    #[test]
     fn take_notifies_consumes_rows_once() {
         let fx = fixture();
         let id = fx.history.session.clone();
@@ -6414,13 +6547,17 @@ mod tests {
         std::thread::scope(|scope| {
             for _ in 0..4 {
                 scope.spawn(|| {
-                    let got = take_notifies(&fx.state, &id, "t1").unwrap();
+                    let got = take_notifies(&fx.state, &id, "t1", true).unwrap();
                     consumed.fetch_add(got.len(), std::sync::atomic::Ordering::Relaxed);
                 });
             }
         });
         assert_eq!(consumed.load(std::sync::atomic::Ordering::Relaxed), 8);
-        assert!(take_notifies(&fx.state, &id, "t1").unwrap().is_empty());
+        assert!(
+            take_notifies(&fx.state, &id, "t1", true)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

@@ -1,3 +1,4 @@
+import { fuzzyMatch } from "./fuzzyMatch";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -5,7 +6,8 @@ import { useShallow } from "zustand/react/shallow";
 import {
   Archive,
   Check,
-  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Copy,
   ExternalLink,
   Filter,
@@ -315,6 +317,7 @@ export const TabBar: React.FC<TabBarProps> = ({
   const [renameState, setRenameState] = useState<RenameState | null>(null);
   const [renameBusy, setRenameBusy] = useState(false);
   const [managerOpen, setManagerOpen] = useState(false);
+  const [resultIndex, setResultIndex] = useState(0);
   const [managerQuery, setManagerQuery] = useState("");
   const [managerRect, setManagerRect] = useState<DOMRect | null>(null);
   useSuspendNativeBrowser(Boolean(contextMenu || renameState || managerOpen));
@@ -562,6 +565,7 @@ export const TabBar: React.FC<TabBarProps> = ({
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
@@ -661,18 +665,17 @@ export const TabBar: React.FC<TabBarProps> = ({
   const filteredManagerTabs = useMemo(() => {
     const q = managerQuery.trim().toLowerCase();
     if (!q) return allSorted;
-    return allSorted.filter((t) => {
-      if (t.title.toLowerCase().includes(q)) return true;
-      if (t.workspace.toLowerCase().includes(q)) return true;
-      if (t.kind === "session") {
-        if (t.summary?.backend_profile?.toLowerCase().includes(q)) return true;
-        if (t.summary?.backend?.toLowerCase().includes(q)) return true;
-        if (t.model?.toLowerCase().includes(q)) return true;
-      } else {
-        if (t.info?.shell?.toLowerCase().includes(q)) return true;
-      }
-      return false;
-    });
+    return allSorted.filter((t) =>
+      fuzzyMatch(
+        q,
+        t.id,
+        t.title,
+        t.workspace,
+        ...(t.kind === "session"
+          ? [t.summary?.name, t.summary?.backend_profile, t.summary?.backend, t.model]
+          : [t.info?.shell]),
+      ),
+    );
   }, [allSorted, managerQuery]);
 
   const managerGroups = useMemo(() => {
@@ -717,16 +720,63 @@ export const TabBar: React.FC<TabBarProps> = ({
     };
   }, [managerOpen]);
 
-  const toggleManager = () => {
+  const toggleManager = useCallback(() => {
     if (managerOpen) {
       setManagerOpen(false);
       return;
     }
+    setResultIndex(0);
     setManagerQuery("");
     if (managerBtnRef.current) {
       setManagerRect(managerBtnRef.current.getBoundingClientRect());
     }
     setManagerOpen(true);
+  }, [managerOpen]);
+
+  const switchTab = useCallback((step: number) => {
+    if (visible.length < 2) return;
+    const index = visible.findIndex((tab) => tab.active);
+    const next = index < 0 ? (step < 0 ? visible.length - 1 : 0) : (index + step + visible.length) % visible.length;
+    activateTab(visible[next]);
+  }, [visible, activateTab]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || !allSorted.length ||
+          contextMenu || renameState || document.querySelector('[aria-modal="true"],dialog[open]')) return;
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && e.code === "KeyL") {
+        e.preventDefault();
+        if (!e.repeat) toggleManager();
+      } else if (visible.length > 1 && !e.altKey && e.ctrlKey && !e.metaKey && e.shiftKey &&
+          (e.code === "BracketLeft" || e.code === "BracketRight")) {
+        e.preventDefault();
+        setManagerOpen(false);
+        switchTab(e.code === "BracketLeft" ? -1 : 1);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [allSorted.length, visible.length, contextMenu, renameState, switchTab, toggleManager]);
+
+  const results = managerGroups.flatMap((group) => group.items);
+  const selectedIndex = Math.min(resultIndex, results.length - 1);
+  const selectedResult = results[selectedIndex];
+  useLayoutEffect(() => {
+    if (managerOpen) {
+      managerPanelRef.current?.querySelector('[data-selected="true"]')?.scrollIntoView({ block: "nearest" });
+    }
+  }, [managerOpen, selectedResult?.key]);
+
+  const onSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229 || !selectedResult) return;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      setResultIndex((selectedIndex + (e.key === "ArrowDown" ? 1 : -1) + results.length) % results.length);
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      activateTab(selectedResult);
+      setManagerOpen(false);
+    }
   };
 
   // Compute clamped hover card coordinates
@@ -970,9 +1020,22 @@ export const TabBar: React.FC<TabBarProps> = ({
         <Plus size={10} />
       </button>
 
-      {/* Tab Manager Popover trigger ("全部标签 ▾") */}
+      {/* Tab navigation */}
       {allSorted.length > 0 && (
-        <div className="relative shrink-0">
+        <div className="desktop-no-drag flex shrink-0 items-center">
+          {[-1, 1].map((step) => (
+            <button
+              key={step}
+              type="button"
+              disabled={visible.length < 2}
+              onClick={() => switchTab(step)}
+              title={step < 0 ? "左侧标签 (Ctrl+Shift+[)" : "右侧标签 (Ctrl+Shift+])"}
+              aria-label={step < 0 ? "左侧标签" : "右侧标签"}
+              className="flex h-7 w-5 items-center justify-center rounded hover:bg-[var(--bg-hover)] disabled:opacity-40 sm:h-6"
+            >
+              {step < 0 ? <ChevronLeft size={13} /> : <ChevronRight size={13} />}
+            </button>
+          ))}
           <button
             ref={managerBtnRef}
             type="button"
@@ -991,8 +1054,8 @@ export const TabBar: React.FC<TabBarProps> = ({
                   ? "var(--accent)"
                   : "var(--text-secondary)",
             }}
-            title="全部打开的标签页总览与批量清理"
-            aria-label="全部标签总览"
+            title="搜索标签 (Cmd/Ctrl+Shift+L)"
+            aria-label="搜索标签"
             aria-expanded={managerOpen}
           >
             {anyRunningOrWaiting && (
@@ -1001,8 +1064,8 @@ export const TabBar: React.FC<TabBarProps> = ({
                 style={{ background: "var(--signal)" }}
               />
             )}
-            <span className="tabular">{countLabel}</span>
-            <ChevronDown size={11} />
+            <span className="tabular hidden sm:inline">{countLabel}</span>
+            <Search size={13} />
           </button>
         </div>
       )}
@@ -1484,7 +1547,7 @@ export const TabBar: React.FC<TabBarProps> = ({
           document.body,
         )}
 
-      {/* Tab Manager Popover ("全部标签 ▾") */}
+      {/* Tab Manager Popover */}
       {managerOpen &&
         typeof document !== "undefined" &&
         createPortal(
@@ -1510,14 +1573,21 @@ export const TabBar: React.FC<TabBarProps> = ({
                 <input
                   autoFocus
                   value={managerQuery}
-                  onChange={(e) => setManagerQuery(e.target.value)}
-                  placeholder="搜索已打开标签、工作区、模型..."
+                  onKeyDown={onSearchKeyDown}
+                  onChange={(e) => {
+                    setResultIndex(0);
+                    setManagerQuery(e.target.value);
+                  }}
+                  placeholder="搜索标签、ID、工作区、模型..."
                   className="min-w-0 flex-1 border-0 bg-transparent text-xs outline-none"
                 />
                 {managerQuery && (
                   <button
                     type="button"
-                    onClick={() => setManagerQuery("")}
+                    onClick={() => {
+                      setResultIndex(0);
+                      setManagerQuery("");
+                    }}
                     className="rounded p-0.5 hover:bg-[var(--bg-hover)]"
                     aria-label="清空搜索"
                   >
@@ -1607,13 +1677,14 @@ export const TabBar: React.FC<TabBarProps> = ({
                         return (
                           <div
                             key={tab.key}
+                            data-selected={tab.key === selectedResult?.key}
                             onClick={() => {
                               activateTab(tab);
                               setManagerOpen(false);
                             }}
                             className="group flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 hover:bg-[var(--bg-hover)]"
                             style={{
-                              background: tab.active ? "var(--bg-active)" : "transparent",
+                              background: tab.key === selectedResult?.key ? "var(--bg-active)" : "transparent",
                             }}
                           >
                             <span

@@ -316,9 +316,18 @@ pub(crate) fn capabilities(
         ),
         entry("memory.delete", "await praxis.memory.delete(id)", daemon),
         entry("mcp.tools", "await praxis.mcp.servers()", bridge.or(mcp)),
+        entry(
+            "mcp.search",
+            "await praxis.mcp.search(query)",
+            bridge.or(mcp)
+        ),
         entry("process.network", "/permissions", bridge.or(network)),
         entry("workspace.write", "/permissions", bridge.or(write)),
     ])
+}
+
+fn default_mcp_search_limit() -> usize {
+    8
 }
 
 fn default_true() -> bool {
@@ -373,6 +382,12 @@ pub(crate) enum Request {
     McpServers,
     #[serde(rename = "mcp.tools")]
     McpTools { server: String },
+    #[serde(rename = "mcp.search")]
+    McpSearch {
+        query: String,
+        #[serde(default = "default_mcp_search_limit")]
+        limit: usize,
+    },
     #[serde(rename = "mcp.call")]
     McpCall {
         server: String,
@@ -815,6 +830,8 @@ pub(crate) enum Request {
         status: Option<String>,
         #[serde(default)]
         text: Option<String>,
+        #[serde(default)]
+        notes: Option<String>,
     },
     #[serde(rename = "schedule.add")]
     ScheduleAdd {
@@ -1205,6 +1222,11 @@ pub enum Skill {
 #[derive(Subcommand)]
 pub enum Mcp {
     List,
+    Search {
+        query: String,
+        #[arg(long, default_value_t = default_mcp_search_limit())]
+        limit: usize,
+    },
     Tools {
         server: String,
     },
@@ -1782,6 +1804,7 @@ fn to_request(action: Action) -> Result<Request> {
         } => Request::SkillsRead { name },
         Action::Skills { .. } => Request::SkillsList,
         Action::Mcp(Mcp::List) => Request::McpServers,
+        Action::Mcp(Mcp::Search { query, limit }) => Request::McpSearch { query, limit },
         Action::Mcp(Mcp::Tools { server }) => Request::McpTools { server },
         Action::Mcp(Mcp::Call {
             server,

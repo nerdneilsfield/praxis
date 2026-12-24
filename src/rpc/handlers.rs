@@ -21,13 +21,13 @@ use super::{
         InboxQueueParams, InboxQueueResult, InboxRedirectParams, InboxRedirectResult,
         InboxSteerParams, InboxSteerResult, JobInfo, JobsGetParams, JobsListParams, JobsListResult,
         JobsReadParams, JobsReadResult, JobsStartParams, JobsStopParams, MAX_FILE_READ_CHUNK_BYTES,
-        MAX_FILE_RPC_BYTES, MemoryCreateParams, MemoryDeleteResult, MemoryDigestParams,
-        MemoryDigestResult, MemoryHitInfo, MemoryIdParams, MemoryInfo, MemoryListParams,
-        MemoryListResult, MemorySearchParams, MemorySearchResult, MemorySetSettingsParams,
-        MemorySettingsInfo, MemorySettingsParams, MemoryUpdateParams, ModelsListParams,
-        NotifySendParams, NotifySendResult, Origin, PortsForwardParams, PortsIdParams,
-        PortsListParams, PortsListResult, PortsTunnelCloseParams, PrCheckInfo, PrDetails,
-        PrReviewComment, RpcErrorCode, RpcErrorData, ScheduleAddParams, ScheduleInfo,
+        MAX_FILE_RPC_BYTES, McpTool, McpToolsParams, MemoryCreateParams, MemoryDeleteResult,
+        MemoryDigestParams, MemoryDigestResult, MemoryHitInfo, MemoryIdParams, MemoryInfo,
+        MemoryListParams, MemoryListResult, MemorySearchParams, MemorySearchResult,
+        MemorySetSettingsParams, MemorySettingsInfo, MemorySettingsParams, MemoryUpdateParams,
+        ModelsListParams, NotifySendParams, NotifySendResult, Origin, PortsForwardParams,
+        PortsIdParams, PortsListParams, PortsListResult, PortsTunnelCloseParams, PrCheckInfo,
+        PrDetails, PrReviewComment, RpcErrorCode, RpcErrorData, ScheduleAddParams, ScheduleInfo,
         ScheduleListParams, ScheduleListResult, ScheduleRemoveParams, ScheduleRunsParams,
         ScheduleRunsResult, SessionArchiveParams, SessionArchiveResult, SessionAskUserParams,
         SessionAskUserResult, SessionBlobParams, SessionBlobResult, SessionBtwCancelParams,
@@ -349,7 +349,10 @@ pub(super) fn turn_start(
     params: TurnStartParams,
     surface: Option<ClientSurfaceInfo>,
 ) -> std::result::Result<TurnStartResult, ErrorObjectOwned> {
-    let needed = if matches!(params.turn, crate::TurnOp::Message(_)) {
+    let needed = if matches!(
+        params.turn,
+        crate::TurnOp::Message(_) | crate::TurnOp::Continue { .. }
+    ) {
         Permission::Message
     } else {
         Permission::Control
@@ -918,6 +921,93 @@ pub(super) fn session_revert(
     Ok(SessionRevertResult { text })
 }
 
+pub(super) fn session_revert_fork(
+    svc: &Service,
+    p: SessionForkParams,
+) -> std::result::Result<SessionForkResult, ErrorObjectOwned> {
+    with_undo_session(svc, p, "session/revertFork", |slot, session, turn| {
+        daemon::revert_fork(svc, slot, session, turn)
+    })
+}
+
+pub(super) fn session_revert_preview(
+    svc: &Service,
+    p: SessionForkParams,
+) -> std::result::Result<Value, ErrorObjectOwned> {
+    with_undo_session(svc, p, "session/revertPreview", |_, session, turn| {
+        crate::undo::revert_preview(&session.history, turn)
+    })
+}
+
+pub(super) fn session_redo_preview(
+    svc: &Service,
+    p: SessionForkParams,
+) -> std::result::Result<Value, ErrorObjectOwned> {
+    with_undo_session(svc, p, "session/redoPreview", |_, session, _| {
+        crate::undo::redo(&session.history, None)
+    })
+}
+
+pub(super) fn session_redo(
+    svc: &Service,
+    p: SessionForkParams,
+) -> std::result::Result<Value, ErrorObjectOwned> {
+    with_undo_session(svc, p, "session/redo", |slot, session, _| {
+        daemon::redo(svc, slot, session)
+    })
+}
+
+fn with_undo_session<T>(
+    svc: &Service,
+    p: SessionForkParams,
+    method: &str,
+    run: impl FnOnce(&daemon::SessionSlot, &Session, &str) -> crate::Result<T>,
+) -> std::result::Result<T, ErrorObjectOwned> {
+    reject_remote(p.origin.as_ref(), method)?;
+    let turn = p.turn_id.as_deref().unwrap_or_default();
+    if method.starts_with("session/revert") && turn.is_empty() {
+        return Err(rpc_error(RpcErrorCode::Invalid, "请选择一个回合"));
+    }
+    let ws = authorize_session(
+        svc,
+        None,
+        Permission::Control,
+        &p.session_id,
+        p.workspace.as_deref(),
+    )?;
+    if history::session_backend(&svc.state, &p.session_id)
+        .map_err(|e| map_op_err(OpError::classify(e)))?
+        .0
+        == "acp"
+    {
+        return Err(rpc_error(
+            RpcErrorCode::Invalid,
+            "ACP 会话不支持文件回退和分叉",
+        ));
+    }
+    let options = build_options(svc, None, Some(ws), p.config.as_deref(), None, None, None)?;
+    let config =
+        Config::load(options).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    let (slot, flag) = daemon::acquire_undo(svc, &p.session_id).map_err(map_op_err)?;
+    let result = (|| {
+        let session = Session::resume(&config, &p.session_id)
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+        ensure_session_trust_not_revoked(&config, &session, &p.session_id)?;
+        if p.expected_seq
+            .is_some_and(|seq| seq != session.history.last_seq())
+        {
+            return Err(rpc_error(
+                RpcErrorCode::Invalid,
+                "预览后会话已更新，请重新预览",
+            ));
+        }
+        run(&slot, &session, turn).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))
+    })();
+    drop(flag);
+    daemon::flush_pending_idle_reload(svc, &slot);
+    result
+}
+
 pub(super) fn session_fork(
     svc: &Service,
     params: SessionForkParams,
@@ -1241,6 +1331,17 @@ pub(super) fn sessions_list(
         })
         .collect();
 
+    let mut redo = std::collections::HashSet::new();
+    if !rows.is_empty() && params.origin.is_none() {
+        let db = history::open_state(&svc.state).map_err(|e| map_op_err(OpError::classify(e)))?;
+        let mut stmt = db
+            .prepare_cached("SELECT branch FROM workspace_redo_ready")
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+        redo = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .and_then(|rows| rows.collect())
+            .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    }
     let mut sessions = Vec::with_capacity(rows.len());
     for row in rows {
         let summary = row.summary;
@@ -1260,6 +1361,8 @@ pub(super) fn sessions_list(
             .flatten()
             .map(|(reason, category)| GoalBlockInfo { reason, category });
         sessions.push(SessionSummary {
+            can_redo: !busy && redo.contains(&summary.id),
+            interrupted_seq: brief.interrupted_seq.filter(|_| !busy),
             own_cost_usd: brief.own_cost_usd,
             first_unread_seq,
             unread_count,
@@ -1582,6 +1685,7 @@ pub(super) fn session_history_page(
         params.before,
         params.limit,
         params.outline,
+        params.timeline,
         params.turn_id.as_deref(),
     )
     .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
@@ -4697,7 +4801,7 @@ pub(super) fn mcp_list(
 ) -> std::result::Result<Value, ErrorObjectOwned> {
     let ws = params.workspace.as_deref().map(expand_path);
     check_config_query(svc, params.origin.as_ref(), ws.as_deref())?;
-    let options = build_options(
+    let mut options = build_options(
         svc,
         params.origin.as_ref(),
         ws,
@@ -4706,6 +4810,7 @@ pub(super) fn mcp_list(
         None,
         None,
     )?;
+    options.config = options.config.or_else(|| svc.settings.config.clone());
     let config =
         Config::load(options).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     Ok(inspect::mcp_json(&config))
@@ -6096,7 +6201,8 @@ fn prepare_web_rpc(
         }
         None => (None, None),
     };
-    let options = build_options(svc, origin, Some(ws), None, None, None, None)?;
+    let mut options = build_options(svc, origin, Some(ws), None, None, None, None)?;
+    options.config = options.config.or_else(|| svc.settings.config.clone());
     let config =
         Config::load(options).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     let mut env_refs = config.env_references.clone();
@@ -6132,6 +6238,24 @@ impl WebRpcContext {
             deadline: self.deadline,
         }
     }
+}
+
+pub(super) fn mcp_tools(
+    svc: &Service,
+    params: McpToolsParams,
+) -> std::result::Result<Vec<McpTool>, ErrorObjectOwned> {
+    let ctx = prepare_web_rpc(
+        svc,
+        params.origin.as_ref(),
+        Permission::Read,
+        &params.workspace,
+        None,
+    )?;
+    let tools = ctx
+        .mcp
+        .tools(&params.server, &ctx.cancellation, ctx.deadline)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    serde_json::from_value(tools).map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))
 }
 
 pub(super) fn web_search(

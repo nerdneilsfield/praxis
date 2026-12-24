@@ -355,6 +355,10 @@ pub struct GoalBlockInfo {
 /// Summary row for a session in `sessions/list`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionSummary {
+    #[serde(default)]
+    pub can_redo: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted_seq: Option<i64>,
     /// This session alone, excluding descendants. Unknown if any request is unpriced.
     pub own_cost_usd: Option<f64>,
     pub first_unread_seq: Option<i64>,
@@ -851,6 +855,8 @@ pub struct SessionIdParams {
 /// Parameters for `session/fork`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionForkParams {
+    #[serde(default)]
+    pub expected_seq: Option<i64>,
     pub turn_id: Option<String>,
     pub boundary: Option<ForkBoundary>,
     pub session_id: String,
@@ -1102,6 +1108,9 @@ pub struct SessionSearchResult {
 /// Parameters for `session/historyPage`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionHistoryPageParams {
+    /// Include turn and tool starts and file changes for timeline navigation.
+    #[serde(default)]
+    pub timeline: bool,
     pub session_id: String,
     /// Exclusive sequence bound. Omit to start at the latest event.
     pub before: Option<i64>,
@@ -1701,6 +1710,22 @@ pub struct ConfigShowParams {
     pub env: Option<ConfigEnvParams>,
     #[serde(default)]
     pub origin: Option<Origin>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct McpToolsParams {
+    pub workspace: String,
+    pub server: String,
+    #[serde(default)]
+    pub origin: Option<Origin>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct McpTool {
+    pub name: String,
+    pub description: Option<String>,
+    pub input_schema: serde_json::Value,
 }
 
 /// Parameters for `skills/list` and `mcp/list`.

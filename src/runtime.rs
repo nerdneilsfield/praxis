@@ -1028,6 +1028,7 @@ impl Kernels {
                                         &history.state,
                                         "session/fork",
                                         SessionForkParams {
+                                            expected_seq: None,
                                             turn_id,
                                             boundary,
                                             session_id: history.session.clone(),
@@ -1106,6 +1107,14 @@ impl Kernels {
                         | Request::MemoryUpdate { .. }
                         | Request::MemoryDelete { .. } => {
                             serve_memory(stream, req, history, hosted)?;
+                        }
+                        Request::McpSearch { query, limit } => {
+                            spawn_scoped(scope, move || {
+                                let result = mcp
+                                    .search(&query, limit, &cancellation, deadline)
+                                    .map_err(host::mcp_failure);
+                                host::respond(stream, result);
+                            });
                         }
                         Request::McpTools { server } => {
                             spawn_scoped(scope, move || {
@@ -1716,9 +1725,14 @@ impl Kernels {
                                         let turn = history.turn_id().to_owned();
                                         json!(history.set_todo(&turn, items)?)
                                     }
-                                    Request::TodoUpdate { id, status, text } => {
+                                    Request::TodoUpdate {
+                                        id,
+                                        status,
+                                        text,
+                                        notes,
+                                    } => {
                                         let turn = history.turn_id().to_owned();
-                                        json!(history.update_todo(&turn, id, status, text)?)
+                                        json!(history.update_todo(&turn, id, status, text, notes)?)
                                     }
                                     Request::ForumList {
                                         category,
@@ -1851,6 +1865,7 @@ impl Kernels {
                                     | Request::Sleep { .. }
                                     | Request::McpServers
                                     | Request::McpTools { .. }
+                                    | Request::McpSearch { .. }
                                     | Request::McpCall { .. }
                                     | Request::OutputLines { .. }
                                     | Request::UserAsk { .. }

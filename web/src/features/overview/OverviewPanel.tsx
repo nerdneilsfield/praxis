@@ -153,6 +153,7 @@ interface TodoEntry {
   text: string;
   status: string;
   phase?: string | null;
+  notes?: string;
 }
 
 interface CatalogModel {
@@ -181,6 +182,7 @@ export const OverviewPanel: React.FC<{
   const [acpFilters, setAcpFilters] = useState<Record<string, string>>({});
   const [newTodoText, setNewTodoText] = useState("");
   const [newTodoPhase, setNewTodoPhase] = useState("");
+  const [newTodoNotes, setNewTodoNotes] = useState("");
   const [collapsedPhases, setCollapsedPhases] = useState<Record<string, boolean>>({});
   const [busyOp, setBusyOp] = useState(false);
   const [confirmRemoveWorktree, setConfirmRemoveWorktree] = useState(false);
@@ -355,14 +357,18 @@ export const OverviewPanel: React.FC<{
     }
   };
 
-  const saveTodos = async (next: TodoEntry[]) => {
-    await applyControl({
+  const todoWrites = React.useRef(Promise.resolve());
+  const saveTodos = (next: TodoEntry[]) => {
+    const changed = new Map(todos.map(t => [t.id, t.notes]));
+    todoWrites.current = todoWrites.current.then(() => applyControl({
       set_todo: next.map((t) => ({
+        id: t.id == null ? undefined : Number(t.id),
         text: t.text,
+        notes: t.id != null && changed.get(t.id) === t.notes ? undefined : t.notes,
         status: t.status,
         phase: t.phase ?? null,
       })),
-    });
+    }));
   };
 
   const cycleTodoStatus = (index: number) => {
@@ -382,9 +388,11 @@ export const OverviewPanel: React.FC<{
         text: newTodoText.trim(),
         status: "pending",
         phase: newTodoPhase.trim() || null,
+        notes: newTodoNotes.trim(),
       },
     ];
     setNewTodoText("");
+    setNewTodoNotes("");
     void saveTodos(next);
   };
 
@@ -1162,7 +1170,7 @@ export const OverviewPanel: React.FC<{
                   const isDone = item.status === "done" || item.status === "completed";
                   return (
                   <div
-                    key={index}
+                    key={`todo-${sessionId}-${item.id ?? index}`}
                     className="group flex items-start gap-1.5 rounded px-1.5 py-1 hover:bg-[var(--bg-hover)]"
                   >
                     <button
@@ -1185,11 +1193,24 @@ export const OverviewPanel: React.FC<{
                     >
                       {isDone ? "✓" : item.status === "in_progress" ? "…" : "○"}
                     </button>
-                    <span
-                      className={`min-w-0 flex-1 break-words ${isDone ? "line-through opacity-60" : ""}`}
-                    >
-                      {item.text}
-                    </span>
+                    <div className="min-w-0 flex-1 break-words">
+                      <span className={isDone ? "line-through opacity-60" : ""}>{item.text}</span>
+                      <textarea
+                        key={item.notes}
+                        rows={1}
+                        aria-label="验收备注"
+                        placeholder="验收备注"
+                        defaultValue={item.notes}
+                        onBlur={(e) => {
+                          const notes = e.target.value.trim();
+                          if (notes !== (item.notes ?? "")) {
+                            void saveTodos(todos.map((t, i) => (i === index ? { ...t, notes } : t)));
+                          }
+                        }}
+                        className="block w-full resize-y bg-transparent text-[11px]"
+                        style={{ color: "var(--text-secondary)" }}
+                      />
+                    </div>
                     <button
                       type="button"
                       onClick={() => deleteTodo(index)}
@@ -1233,6 +1254,13 @@ export const OverviewPanel: React.FC<{
             value={newTodoPhase}
             onChange={(e) => setNewTodoPhase(e.target.value)}
             placeholder="阶段名（可选）"
+            className="w-full min-w-0 rounded border px-2 py-1 text-[11px]"
+            style={{ background: "var(--bg-input)", borderColor: "var(--border-subtle)" }}
+          />
+          <input
+            value={newTodoNotes}
+            onChange={(e) => setNewTodoNotes(e.target.value)}
+            placeholder="验收备注（可选）"
             className="w-full min-w-0 rounded border px-2 py-1 text-[11px]"
             style={{ background: "var(--bg-input)", borderColor: "var(--border-subtle)" }}
           />

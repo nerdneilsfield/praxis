@@ -20,6 +20,8 @@ pub struct TodoItem {
     /// appearance in the list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
 }
 
 /// One entry a caller supplies to `SetTodo` or `praxis.todo.set`: a plain
@@ -37,16 +39,20 @@ pub enum TodoInput {
         status: Option<String>,
         #[serde(default)]
         phase: Option<String>,
+        #[serde(default)]
+        notes: Option<String>,
     },
 }
 
 impl From<&TodoItem> for TodoInput {
     fn from(item: &TodoItem) -> Self {
         Self::Item {
-            id: Some(item.id),
+            id: (item.id > 0).then_some(item.id),
             text: item.text.clone(),
             status: Some(item.status.clone()),
             phase: item.phase.clone(),
+            // A full snapshot must explicitly clear removed notes.
+            notes: Some(item.notes.clone().unwrap_or_default()),
         }
     }
 }
@@ -103,19 +109,24 @@ pub(crate) fn validate_status(status: &str) -> Result<()> {
 /// Turn caller input into the complete normalized list. Missing ids are
 /// assigned from `next_id` up, so ids keep growing within a session.
 #[cfg(feature = "local")]
-pub(crate) fn normalize(inputs: Vec<TodoInput>, next_id: u32) -> Result<Vec<TodoItem>> {
+pub(crate) fn normalize(
+    inputs: Vec<TodoInput>,
+    next_id: u32,
+    previous: &[TodoItem],
+) -> Result<Vec<TodoItem>> {
     let mut next = next_id.max(1);
     let mut seen = HashSet::new();
     let mut items = Vec::with_capacity(inputs.len());
     for input in inputs {
-        let (id, text, status, phase) = match input {
-            TodoInput::Text(text) => (None, text, None, None),
+        let (id, text, status, phase, notes) = match input {
+            TodoInput::Text(text) => (None, text, None, None, None),
             TodoInput::Item {
                 id,
                 text,
                 status,
                 phase,
-            } => (id, text, status, phase),
+                notes,
+            } => (id, text, status, phase, notes),
         };
         if text.trim().is_empty() {
             return Err("invalid todo item: text cannot be empty".into());
@@ -138,11 +149,15 @@ pub(crate) fn normalize(inputs: Vec<TodoInput>, next_id: u32) -> Result<Vec<Todo
             return Err(format!("invalid todo item: duplicate id {id}").into());
         }
         let phase = phase.filter(|phase| !phase.trim().is_empty());
+        let notes = notes
+            .or_else(|| previous.iter().find(|item| item.id == id)?.notes.clone())
+            .filter(|notes| !notes.trim().is_empty());
         items.push(TodoItem {
             id,
             text,
             status,
             phase,
+            notes,
         });
     }
     Ok(items)
@@ -170,15 +185,27 @@ pub(crate) fn note(items: &[TodoItem]) -> String {
     text
 }
 
+impl TodoItem {
+    pub fn text_with_notes(&self) -> String {
+        match &self.notes {
+            Some(notes) => format!("{} · {notes}", self.text),
+            None => self.text.clone(),
+        }
+    }
+}
+
 /// One line per item: `id. [status] text`, with `(phase)` before the text
 /// when the item has a phase.
 #[cfg(feature = "local")]
 pub(crate) fn list(items: &[TodoItem]) -> String {
     items
         .iter()
-        .map(|item| match &item.phase {
-            Some(phase) => format!("{}. [{}] ({phase}) {}\n", item.id, item.status, item.text),
-            None => format!("{}. [{}] {}\n", item.id, item.status, item.text),
+        .map(|item| {
+            let text = item.text_with_notes();
+            match &item.phase {
+                Some(phase) => format!("{}. [{}] ({phase}) {text}\n", item.id, item.status),
+                None => format!("{}. [{}] {text}\n", item.id, item.status),
+            }
         })
         .collect()
 }

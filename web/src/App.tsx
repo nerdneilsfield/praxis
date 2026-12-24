@@ -92,6 +92,7 @@ import {
 import { ResizeHandle } from "./components/ResizeHandle";
 import { SplitPaneWorkspace } from "./components/SplitPaneWorkspace";
 import { SubagentTrack, SubagentTrackPill } from "./components/SubagentTrack";
+import { SplitSessionPicker } from "./components/SplitSessionPicker";
 import { TabBar, computeVisibleTabs } from "./components/TabBar";
 import { Sidebar } from "./features/sessions/Sidebar";
 import { ExportChatButton, Timeline } from "./features/chat/Timeline";
@@ -3335,28 +3336,12 @@ export const App: React.FC = () => {
                     const secSid = resolvedSecondarySessionId;
                     return (
                       <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                        <select
-                          value={secSid ?? ""}
-                          onChange={(e) =>
-                            setSplitSecondary({
-                              ...splitSecondary,
-                              targetId: e.target.value,
-                            })
-                          }
-                          className="min-w-0 flex-1 truncate rounded border px-1.5 py-0.5 text-[11px]"
-                          style={{
-                            background: "var(--bg-input)",
-                            borderColor: "var(--border-default)",
-                            color: "var(--text-primary)",
-                          }}
-                        >
-                          {unarchivedSplitSessions.map((s) => (
-                            <option key={s.session_id} value={s.session_id}>
-                              {s.name || s.title || s.session_id.slice(0, 8)}
-                              {s.session_id === activeSessionId ? " (主栏)" : ""}
-                            </option>
-                          ))}
-                        </select>
+                        <SplitSessionPicker
+                          sessions={unarchivedSplitSessions}
+                          current={secSid}
+                          primary={activeSessionId}
+                          onSelect={(targetId) => setSplitSecondary({ ...splitSecondary, targetId })}
+                        />
                         {secSid && secSid !== activeSessionId && (
                           <button
                             type="button"

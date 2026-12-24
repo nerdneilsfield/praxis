@@ -117,13 +117,13 @@ An `asyncio.create_task(...)` is not a background process. The interpreter's eve
 ## Todo, goal, questions
 
 ```python
-items = await praxis.todo.set([                           # returns the items with their ids; replaces the list; items are str or {id?, text, status?, phase?}
+items = await praxis.todo.set([                           # returns the items with their ids; replaces the list; items are str or {id?, text, status?, phase?, notes?}
     {"text": "read the tests", "phase": "调研", "status": "in_progress"},
     {"text": "fix the parser", "phase": "实现"},
     {"text": "run cargo test", "phase": "验证"},
 ])
 await praxis.todo.update(items[0].id, status="done")             # status: pending | in_progress | done
-print(await praxis.todo.get())                           # [Todo(id, text, status, phase)]
+print(await praxis.todo.get())                           # [Todo(id, text, status, phase, notes)]
 
 await praxis.goal.set("all tests pass")      # the check command can only come from the user
 print(await praxis.goal.get())               # {text, check, done, summary} or None
@@ -135,6 +135,8 @@ answers = await praxis.ask_user([
     {"question": "Anything else to know?"},        # no options: a text box
 ])   # [{"choices": [labels], "text": other_or_None}, ...]; raises praxis.Declined if refused or timed out
 ```
+
+Use notes for acceptance criteria. Both set (by existing id) and update preserve omitted notes. Pass notes="" to clear them.
 
 For multi-step work group the items into a few named phases with short names such as "调研", "实现", "验证" (items with the same name belong to one phase) and keep one item in_progress at a time. `ask_user` needs the daemon.
 
@@ -187,7 +189,10 @@ await praxis.context.compact(instructions="keep the failing test names")   # tak
 ```python
 for s in await praxis.skills.list(): print(s.name, s.description)
 print(await praxis.skills.read("praxis-agents"))
-tools = await praxis.mcp.tools("server"); result = await praxis.mcp.call("server", "tool", arg=1)   # raises McpError on isError
+hits = await praxis.mcp.search("issues", limit=8)  # also praxis host mcp search issues --limit 8
+print(hits["tools"], hits["errors"])  # server/name/description summaries and per-server errors
+tools = await praxis.mcp.tools("server")  # load schemas for the selected server
+result = await praxis.mcp.call("server", "tool", arg=1)   # raises McpError on isError
 for m in await praxis.models(): print(m.key, m.context_window, m.pricing, m.usable, m.current)
 await praxis.self.control("set_model", name=m.key)    # or "set_effort", effort="high"; applies from the next model request
 ```

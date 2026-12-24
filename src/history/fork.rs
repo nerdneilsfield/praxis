@@ -10,6 +10,17 @@ impl History {
         turn: Option<String>,
         requested: Option<crate::rpc::types::ForkBoundary>,
     ) -> Result<crate::rpc::types::SessionForkResult> {
+        self.fork_with_files(parent, btw_turns, turn, requested, None)
+    }
+
+    pub(crate) fn fork_with_files(
+        &self,
+        parent: Option<&str>,
+        btw_turns: &[crate::rpc::types::BtwTurn],
+        turn: Option<String>,
+        requested: Option<ForkBoundary>,
+        restore: Option<&dyn Fn() -> Result<()>>,
+    ) -> Result<SessionForkResult> {
         let tx = self.db.unchecked_transaction()?;
         let (source_workspace, source_project, worktree_branch): (
             String,
@@ -21,8 +32,8 @@ impl History {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         let project = source_project.unwrap_or_else(|| source_workspace.clone());
-        // Forked sessions do not inherit an isolated git worktree directory; fall back to the main project workspace.
-        let target_workspace = if worktree_branch.is_some() {
+        // Ordinary forks leave the isolated worktree. Revert continues where it restored files.
+        let target_workspace = if worktree_branch.is_some() && restore.is_none() {
             project.clone()
         } else {
             source_workspace
@@ -50,6 +61,23 @@ impl History {
              AND kind NOT IN ('inbox_queued','inbox_steered','inbox_redirected','inbox_dismissed','model_usage','auto_started','auto_stopped','process_started','process_exited','progress_updated','job_started','job_exited')",
             params![session, self.session, result.through_seq],
         )?;
+        // User branches can revert inherited turns only in the same workspace.
+        if restore.is_some()
+            || (worktree_branch.is_none() && parent.is_none() && btw_turns.is_empty())
+        {
+            tx.execute(
+                "INSERT INTO workspace_turns(session_id,turn_id,status,created_at)
+                 SELECT ?1,turn_id,status,created_at FROM workspace_turns WHERE session_id=?2
+                 AND turn_id IN (SELECT turn_id FROM events WHERE session_id=?1 AND kind='workspace_changed') ORDER BY rowid",
+                params![session, self.session],
+            )?;
+            tx.execute(
+                "INSERT INTO workspace_files(session_id,turn_id,side,path,mode,size,data)
+                 SELECT ?1,turn_id,side,path,mode,size,data FROM workspace_files WHERE session_id=?2
+                 AND turn_id IN (SELECT turn_id FROM workspace_turns WHERE session_id=?1)",
+                params![session, self.session],
+            )?;
+        }
         // Pins open no turn; keep those whose message the fork has.
         tx.execute(
             "INSERT INTO events(session_id,seq,turn_id,kind,payload,at) \
@@ -104,6 +132,17 @@ impl History {
             "UPDATE sessions SET read_through=COALESCE((SELECT MAX(seq) FROM events WHERE session_id=?1),0) WHERE id=?1",
             [session],
         )?;
+        // Prepare the branch first. A conflict applying the files rolls back the fork.
+        if let Some(restore) = restore {
+            tx.execute(
+                "INSERT OR REPLACE INTO workspace_redo
+                 SELECT ?1,?2,?3,?4,
+                    (SELECT max(seq) FROM events WHERE session_id=?2 AND kind NOT IN ('decision_opened','decision_resolved')),
+                    (SELECT coalesce(max(seq),0) FROM events WHERE session_id=?3 AND kind NOT IN ('decision_opened','decision_resolved'))",
+                params![target_workspace, self.session, session, result.turn_id],
+            )?;
+            restore()?;
+        }
         tx.commit()?;
         Ok(result)
     }
@@ -126,7 +165,7 @@ impl History {
             return Ok(result);
         };
         let (start, end): (i64, Option<i64>) = self.db.query_row(
-            "SELECT min(seq) FILTER (WHERE kind='turn_started'),
+            "SELECT min(seq) FILTER (WHERE kind IN ('turn_started','user_message')),
                     max(seq) FILTER (WHERE kind IN ('turn_finished','turn_cancelled','turn_failed'))
              FROM events WHERE session_id=?1 AND turn_id=?2 HAVING count(*)>0",
             params![self.session, turn],

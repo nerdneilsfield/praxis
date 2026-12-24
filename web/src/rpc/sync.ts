@@ -195,6 +195,7 @@ export class SessionSyncManager {
     store.setLoadingMore(sessionId, true);
     try {
       const page = await rpc.call("session/historyPage", {
+        timeline: true,
         session_id: sessionId,
         before: earliestSeq,
         limit: 80,
@@ -236,6 +237,7 @@ export class SessionSyncManager {
   async reloadLatestPage(sessionId: string): Promise<void> {
     try {
       const page = await rpc.call("session/historyPage", {
+        timeline: true,
         session_id: sessionId,
         limit: 120,
       });
@@ -315,6 +317,7 @@ export class SessionSyncManager {
     if (!cur.loaded) {
       try {
         const page = await rpc.call("session/historyPage", {
+          timeline: true,
           session_id: sessionId,
           limit: 120,
         });

@@ -47,6 +47,7 @@ import {
 } from "lucide-react";
 import { rpc } from "../../rpc/client";
 import type {
+  McpTool,
   ForumPostSummary,
   QuotaSnapshot,
   QuotaWindow,
@@ -2228,39 +2229,11 @@ export const Modals: React.FC<{
           {statusTab === "mcp" && (
             <div className="space-y-2">
               {Array.isArray(mcpServers) && mcpServers.length > 0 ? (
-                mcpServers.map((srv, idx) => (
-                  <div
-                    key={idx}
-                    className="rounded-md border p-2.5"
-                    style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="inline-flex items-center gap-1.5 font-semibold">
-                        <Server size={13} style={{ color: "var(--accent)" }} />
-                        {String(srv.name ?? `server-${idx}`)}
-                      </span>
-                      <span
-                        className="mono rounded px-1.5 py-0.5 text-[10px]"
-                        style={{ background: "var(--bg-elevated)", color: "var(--text-secondary)" }}
-                      >
-                        {String(srv.transport ?? srv.state ?? "configured")}
-                      </span>
-                    </div>
-                    {Array.isArray(srv.tools) && srv.tools.length > 0 && (
-                      <div className="mt-1.5 flex flex-wrap gap-1">
-                        {(srv.tools as Array<Record<string, unknown>>).slice(0, 20).map((t, i) => (
-                          <span
-                            key={i}
-                            className="mono rounded border px-1.5 py-0.5 text-[10px]"
-                            style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
-                          >
-                            {String(t.name ?? t)}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                ))
+                <McpBrowser
+                  key={effectiveWorkspace}
+                  workspace={effectiveWorkspace}
+                  servers={mcpServers}
+                />
               ) : (
                 <pre
                   className="mono max-h-[55dvh] overflow-auto whitespace-pre-wrap rounded border p-3 text-[11px]"
@@ -2828,3 +2801,99 @@ export const Modals: React.FC<{
     </ModalShell>
   );
 };
+
+function McpBrowser({ workspace, servers }: {
+  workspace?: string;
+  servers: Array<Record<string, unknown>>;
+}) {
+  const [filter, setFilter] = useState("");
+  const query = filter.trim().toLowerCase();
+  return (
+    <div className="space-y-2">
+      <input
+        className="w-full rounded border bg-transparent p-2"
+        placeholder="筛选服务、工具名或描述"
+        value={filter}
+        onChange={(event) => setFilter(event.target.value)}
+      />
+      {servers.map((server) => (
+        <McpServerTools
+          key={String(server.name)}
+          name={String(server.name)}
+          state={server.enabled === false ? "已禁用" : String(server.transport ?? server.state ?? "configured")}
+          workspace={workspace}
+          query={query}
+        />
+      ))}
+    </div>
+  );
+}
+
+function McpServerTools({ name, state, workspace, query }: {
+  name: string;
+  state: string;
+  workspace?: string;
+  query: string;
+}) {
+  const pushToast = useAppStore((s) => s.pushToast);
+  const tools = useQuery({
+    queryKey: ["mcp-tools", workspace, name],
+    queryFn: () => rpc.call("mcp/tools", { workspace: workspace!, server: name }) as Promise<McpTool[]>,
+    enabled: false,
+    retry: false,
+  });
+  const matches = tools.data?.filter((tool) =>
+    name.toLowerCase().includes(query) ||
+    tool.name.toLowerCase().includes(query) ||
+    tool.description?.toLowerCase().includes(query)
+  );
+
+
+  return (
+    <div className="rounded-md border p-2.5" style={{ borderColor: "var(--border-subtle)" }}>
+      <div className="flex items-center gap-2">
+        <Server size={13} />
+        <strong>{name}</strong>
+        <span className="mono text-[10px]">{state}</span>
+        <button
+          className="ml-auto rounded border px-2 py-1"
+          disabled={!workspace || state === "已禁用" || tools.isFetching}
+          onClick={() => void tools.refetch()}
+        >
+          {tools.isFetching ? "加载中…" : tools.data ? "刷新工具" : "加载工具"}
+        </button>
+      </div>
+      {tools.error && <p role="alert">{String(tools.error)}</p>}
+      {matches?.length === 0 && <p>{query ? "无匹配工具" : "暂无工具"}</p>}
+      {matches?.map((tool) => {
+        const schema = tool.inputSchema as { required?: string[]; properties?: Record<string, { type?: string; minimum?: number; enum?: unknown[]; default?: unknown }> };
+        const args = Object.fromEntries((schema.required ?? []).map((key) => {
+          const p = schema.properties?.[key];
+          const value = p?.default ?? p?.enum?.[0] ?? (
+            p?.type === "integer" || p?.type === "number" ? p.minimum ?? 1 :
+            p?.type === "boolean" ? false : p?.type === "array" ? [] : p?.type === "object" ? {} : "..."
+          );
+          return [key, value];
+        }));
+        const example = `import json\nawait praxis.mcp.call(${JSON.stringify(name)}, ${JSON.stringify(tool.name)}, **json.loads(${JSON.stringify(JSON.stringify(args))}))`;
+        return (
+          <details key={tool.name} className="mt-2">
+            <summary className="cursor-pointer mono">{tool.name}</summary>
+            <p className="whitespace-pre-wrap">{tool.description}</p>
+            <pre className="mono overflow-auto text-[11px]">{JSON.stringify(schema, null, 2)}</pre>
+            <code className="break-all">{example}</code>
+            <button
+              className="ml-2 rounded border px-2"
+              onClick={async () => {
+                if (await copyText(example)) pushToast("ok", "已复制调用示例");
+                else pushToast("warn", "无法写入剪贴板");
+              }}
+            >
+              复制
+            </button>
+          </details>
+        );
+      })}
+    </div>
+  );
+}

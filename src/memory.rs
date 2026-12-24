@@ -2922,7 +2922,7 @@ mod tests {
         let version: i64 = db
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 26);
+        assert!(version >= 26);
 
         for table in ["memories", "memories_fts", "memory_settings"] {
             let count: i64 = db

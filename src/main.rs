@@ -951,13 +951,16 @@ enum TodoAction {
     },
     /// Replace the list; every argument becomes a pending item
     Set { items: Vec<String> },
-    /// Change one item's status or text
+    /// Change one item's status, text or notes
     Update {
         id: u32,
         #[arg(long)]
         status: Option<String>,
         #[arg(long)]
         text: Option<String>,
+        /// Acceptance notes. Pass an empty string to clear.
+        #[arg(long)]
+        notes: Option<String>,
     },
 }
 
@@ -5492,7 +5495,7 @@ fn session_command(
                                 out("no todo items")?;
                             } else {
                                 for item in &items {
-                                    out(format!("{}. [{}] {}", item.id, item.status, item.text))?;
+                                    out(format!("{}. [{}] {}", item.id, item.status, item.text_with_notes()))?;
                                 }
                             }
                         }
@@ -5500,6 +5503,7 @@ fn session_command(
                             id: item_id,
                             status,
                             text,
+                            notes,
                         } => {
                             let item = items
                                 .iter_mut()
@@ -5510,6 +5514,9 @@ fn session_command(
                             }
                             if let Some(text) = text {
                                 item.text = text;
+                            }
+                            if notes.is_some() {
+                                item.notes = notes;
                             }
                             let inputs = items.iter().map(TodoInput::from).collect();
                             apply_control(ControlOp::SetTodo(inputs)).await?;

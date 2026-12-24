@@ -24,6 +24,7 @@ pub struct Browser {
     line_starts: Vec<usize>,
     file: usize,
     row: usize,
+    pub(super) anchor: Option<usize>,
     left: usize,
 }
 impl Browser {
@@ -43,10 +44,12 @@ impl Browser {
             line_starts: Vec::new(),
             file: 0,
             row: 0,
+            anchor: None,
             left: 0,
         }
     }
     pub fn set_result(&mut self, result: Result<Box<WorkspaceDiffResult>, String>) {
+        self.anchor = None;
         if let Ok(data) = &result {
             self.diff_len = data.diff.len();
             self.line_starts = build_line_starts(&data.diff);
@@ -76,7 +79,55 @@ impl Browser {
             .get(self.file)
             .map(|f| f.path.as_str())
     }
+    pub(super) fn annotation(&self) -> Option<String> {
+        let anchor = self.anchor?;
+        let path = self.request.path.as_ref()?;
+        let data = self.result.as_ref()?.as_ref().ok()?;
+        let (start, end) = (anchor.min(self.row), anchor.max(self.row));
+        let mut snippet = String::new();
+        let mut cursor = None;
+        let mut old = Vec::new();
+        let mut new = Vec::new();
+        for (i, line) in data.diff.lines().enumerate().take(end + 1) {
+            if i >= start {
+                snippet.push_str(line);
+                snippet.push('\n');
+            }
+            if let Some(header) = line.strip_prefix("@@ -") {
+                let mut ranges = header.split_whitespace();
+                let number = |s: &str| s.split(',').next()?.parse::<usize>().ok();
+                cursor = Some((
+                    number(ranges.next()?)?,
+                    number(ranges.next()?.strip_prefix('+')?)?,
+                ));
+            } else if let Some((a, b)) = &mut cursor {
+                if line.starts_with([' ', '-']) {
+                    if i >= start {
+                        old.push(*a);
+                    }
+                    *a += 1;
+                }
+                if line.starts_with([' ', '+']) {
+                    if i >= start {
+                        new.push(*b);
+                    }
+                    *b += 1;
+                }
+            }
+        }
+        let mut location = format!("{path} · Diff L{}–{}", start + 1, end + 1);
+        for (label, lines) in [("原", old), ("新", new)] {
+            if let (Some(a), Some(b)) = (lines.first(), lines.last()) {
+                location.push_str(&format!(" · {label} L{a}–{b}"));
+            }
+        }
+        Some(format!("\n{location}\n```diff\n{snippet}```\n批注："))
+    }
+
     pub fn key(&mut self, key: KeyCode) -> Vec<Effect> {
+        if matches!(key, KeyCode::Tab | KeyCode::Backspace) {
+            self.anchor = None;
+        }
         if key == KeyCode::Tab {
             self.request.scope = match self.request.scope {
                 Scope::Head => Scope::Staged,
@@ -118,6 +169,13 @@ impl Browser {
         let pos = if patch { &mut self.row } else { &mut self.file };
         let last = len.saturating_sub(1);
         match key {
+            KeyCode::Char('v') if patch && len > 0 => {
+                self.anchor = if self.anchor.is_some() {
+                    None
+                } else {
+                    Some(self.row)
+                }
+            }
             KeyCode::Down | KeyCode::Char('j') => *pos = (*pos + 1).min(last),
             KeyCode::Up | KeyCode::Char('k') => *pos = pos.saturating_sub(1),
             KeyCode::Left => self.left = self.left.saturating_sub(8),
@@ -178,7 +236,14 @@ impl Browser {
                 title += &format!(" · {:.10} → {:.10}", data.base, data.target)
             }
             if let Some(path) = &self.request.path {
-                title += &format!(" · {path} · L{}", self.row + 1)
+                title += &format!(" · {path} · L{}", self.row + 1);
+                if let Some(anchor) = self.anchor {
+                    title += &format!(
+                        " · 选区 L{}–{} · Enter 批注",
+                        anchor.min(self.row) + 1,
+                        anchor.max(self.row) + 1
+                    );
+                }
             }
             title += &format!(" · {}", data.branch);
         }
@@ -213,7 +278,11 @@ impl Browser {
                     let mut lines = (!cached_lines && patch).then(|| data.diff.lines().skip(top));
                     for i in 0..area.height as usize {
                         let n = top + i;
-                        let style = if n == selected {
+                        let style = if n == selected
+                            || self
+                                .anchor
+                                .is_some_and(|a| (a.min(selected)..=a.max(selected)).contains(&n))
+                        {
                             Style::default().add_modifier(Modifier::REVERSED)
                         } else {
                             Style::default()
@@ -367,7 +436,13 @@ mod tests {
             );
             assert!(matches!(&browser.key(KeyCode::Char('y'))[..],[Effect::Copy(s)] if s=="新行"));
         }
+        browser.key(KeyCode::Char('v'));
+        assert!(browser.title(dir).contains("选区 L"));
+        browser.key(KeyCode::Up);
+        let note = browser.annotation().unwrap();
+        assert!(note.contains("中文") && note.contains("+新行") && note.contains("新 L"));
         browser.key(KeyCode::Tab);
+        assert!(browser.annotation().is_none());
         assert_eq!(browser.request.scope, Scope::Staged);
         assert!(browser.request.path.is_none() && browser.result.is_none());
     }

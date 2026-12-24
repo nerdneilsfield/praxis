@@ -152,10 +152,14 @@ export async function readChatMessages(
 }
 
 export function downloadChat(sessionId: string, messages: ChatMessage[], single = false) {
-  const blob = new Blob([chatMarkdown(messages, single)], { type: "text/markdown;charset=utf-8" });
+  downloadMarkdown(chatMarkdown(messages, single), `praxis-${sessionId.slice(0, 8)}-${single ? messages[0].seq : "chat"}.md`);
+}
+
+export function downloadMarkdown(markdown: string, filename: string) {
+  const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
   const link = document.createElement("a");
   link.href = URL.createObjectURL(blob);
-  link.download = `praxis-${sessionId.slice(0, 8)}-${single ? messages[0].seq : "chat"}.md`;
+  link.download = filename;
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 }

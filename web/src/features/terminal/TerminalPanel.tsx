@@ -2,10 +2,14 @@ import { base64ToBytes } from "../../utils/base64";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Terminal as XTerm, type ITheme } from "@xterm/xterm";
+import { SearchAddon } from "@xterm/addon-search";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import "@xterm/xterm/css/xterm.css";
 import {
+  ArrowDown,
+  ArrowUp,
+  Search,
   Eraser,
   Keyboard,
   Maximize2,
@@ -377,6 +381,36 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<XTerm | null>(null);
+  const searchRef = useRef<SearchAddon | null>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const [found, setFound] = useState(true);
+
+  const openSearch = useCallback(() => {
+    setSearchOpen(true);
+    searchInput.current?.select();
+    searchInput.current?.focus();
+  }, []);
+
+  useEffect(() => {
+    if (searchOpen) searchInput.current?.focus();
+  }, [searchOpen]);
+
+  function closeSearch() {
+    setSearchOpen(false);
+    if (query) termRef.current?.clearSelection();
+    setQuery("");
+    setFound(true);
+    termRef.current?.focus();
+  }
+
+  function find(previous: boolean) {
+    const addon = searchRef.current;
+    if (!addon || !query) return;
+    setFound(previous ? addon.findPrevious(query) : addon.findNext(query));
+  }
+
   const fitAddonRef = useRef<FitAddon | null>(null);
   const autoSpawnedKeyRef = useRef<string | null>(null);
   const lastCmdByTerminalRef = useRef<Record<string, TerminalLastCommand>>({});
@@ -616,6 +650,17 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     });
     const fitAddon = new FitAddon();
     const webLinksAddon = new WebLinksAddon();
+    const search = new SearchAddon();
+    searchRef.current = search;
+    term.loadAddon(search);
+    term.attachCustomKeyEventHandler((event) => {
+      if (event.key.toLowerCase() !== "f" || event.altKey ||
+          !((event.metaKey && !event.shiftKey) || (event.ctrlKey && event.shiftKey && !event.metaKey))) return true;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.type === "keydown") openSearch();
+      return false;
+    });
     term.loadAddon(fitAddon);
     term.loadAddon(webLinksAddon);
     term.open(container);
@@ -672,7 +717,7 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
     // Initial fit on next animation frame so container layout is settled
     const rafId = requestAnimationFrame(() => {
       fitAndScheduleResize(true);
-      if (!disposed && visibleRef.current) term.focus();
+      if (!disposed && visibleRef.current && !searchInput.current) term.focus();
     });
 
     const resizeObserver = new ResizeObserver(() => {
@@ -823,6 +868,10 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
         fitAndScheduleResizeRef.current = null;
       }
       term.dispose();
+      searchRef.current = null;
+      setSearchOpen(false);
+      setQuery("");
+      setFound(true);
       if (termRef.current === term) termRef.current = null;
       if (fitAddonRef.current === fitAddon) fitAddonRef.current = null;
       setHasSelection(false);
@@ -1220,6 +1269,17 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
 
           <button
             type="button"
+            disabled={!activeTerminal}
+            onClick={openSearch}
+            className="inline-flex h-8 w-8 items-center justify-center rounded-md hover:bg-[var(--bg-hover)] disabled:opacity-35 sm:h-6 sm:w-6"
+            title="搜索终端 (⌘F / Ctrl+Shift+F)"
+            aria-label="搜索终端"
+          >
+            <Search size={13} />
+          </button>
+
+          <button
+            type="button"
             onClick={() => setKeybarOverride((prev) => !(prev ?? autoShowKeybar))}
             className="inline-flex h-8 w-8 sm:h-6 sm:w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)]"
             style={{
@@ -1289,6 +1349,43 @@ export const TerminalPanel: React.FC<TerminalPanelProps> = ({
 
       {/* Terminal Viewport or Architectural Empty State */}
       <div className="relative min-h-0 flex-1 overflow-hidden">
+        {searchOpen && activeTerminal && (
+          <div
+            className="absolute right-2 top-2 z-10 flex max-w-[calc(100%-1rem)] items-center gap-2 rounded-md border bg-[var(--bg-surface)] p-2 text-xs text-[var(--text-primary)] shadow"
+            onKeyDown={(event) => {
+              event.stopPropagation();
+              if (event.nativeEvent.isComposing) return;
+              if (event.key === "Escape") {
+                event.preventDefault();
+                closeSearch();
+              }
+            }}
+          >
+            <input
+              ref={searchInput}
+              className="min-w-0 rounded bg-[var(--bg-code)] px-2 py-1"
+              placeholder="搜索终端"
+              aria-label="搜索终端内容"
+              value={query}
+              onChange={(event) => {
+                const value = event.target.value;
+                setQuery(value);
+                if (!value) termRef.current?.clearSelection();
+                setFound(!value || !!searchRef.current?.findNext(value, { incremental: true }));
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                  find(event.shiftKey);
+                }
+              }}
+            />
+            {!found && <span className="shrink-0">无匹配</span>}
+            <button type="button" aria-label="上一个匹配" onClick={() => find(true)}><ArrowUp size={15} /></button>
+            <button type="button" aria-label="下一个匹配" onClick={() => find(false)}><ArrowDown size={15} /></button>
+            <button type="button" aria-label="关闭搜索" onClick={closeSearch}><X size={15} /></button>
+          </div>
+        )}
         {activeTerminal ? (
           <div
             ref={containerRef}
