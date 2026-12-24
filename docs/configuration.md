@@ -168,7 +168,7 @@ Web 网关（`praxis web`）额外读取以下环境变量（命令行同名参�
 | `[model].context_window` | `128000` | 默认模型上下文窗口大小（须大于 `0` 且大于 `reserve_output_tokens`） |
 | `[model].reserve_output_tokens` | `16384` | 为响应预留的输出上限，须小于 `context_window` |
 | `[execution].shell` | `"/bin/bash"` | 执行 Shell 命令使用的解释器路径 |
-| `[execution].timeout_ms` | 未设置 | 单次执行、MCP 调用与同步委派共享的超时上限（毫秒） |
+| `[execution].timeout_ms` | 未设置 | 单次执行、MCP 调用与同步委派共享的超时上限（毫秒）。与调用参数同时设置时取较短值。两者均未设置时，前台 Shell 默认 10 分钟，Python 无默认时限。长时间构建可在调用时指定更长时限。 |
 | `[execution].result_bytes` | `16384` | 单次执行返回截断字节上限 |
 | `[execution].env_exclude` | `[]` | 从模型进程与本地 MCP 子进程中移除的环境变量名列表，支持 `*` 通配 |
 | `[goal].check` | 未设置 | 用户在设置目标时未指定检查命令时，`goal.done` 默认运行的检查命令；在工作区经会话 shell 于 sandbox 内执行，在本次 `goal.done` 执行的期限内运行，受 `[execution].timeout_ms` 约束，最多 10 分钟 |

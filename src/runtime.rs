@@ -77,6 +77,7 @@ pub(crate) fn exit_code(status: ExitStatus) -> i32 {
         .unwrap_or(-1)
 }
 
+const DEFAULT_SHELL_TIMEOUT_MS: u64 = 600_000;
 const GOAL_CHECK_TIMEOUT: Duration = Duration::from_secs(600);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -509,6 +510,18 @@ impl Drop for Files {
     }
 }
 
+fn execution_timeout_ms(
+    configured: Option<u64>,
+    requested: Option<u64>,
+    python: bool,
+) -> Option<u64> {
+    configured
+        .into_iter()
+        .chain(requested)
+        .min()
+        .or((!python).then_some(DEFAULT_SHELL_TIMEOUT_MS))
+}
+
 impl Kernels {
     pub(crate) fn clear(&mut self) {
         self.bash = None;
@@ -542,11 +555,7 @@ impl Kernels {
         let options = &config.execution;
         let env_references = &config.env_references()[..];
         let started = Instant::now();
-        let deadline = options
-            .timeout_ms
-            .into_iter()
-            .chain(program.timeout_ms)
-            .min()
+        let deadline = execution_timeout_ms(options.timeout_ms, program.timeout_ms, program.python)
             .and_then(|ms| started.checked_add(Duration::from_millis(ms)));
         let (cancel, deadline) = history.cancellation().follow_with_deadline(deadline);
         history.cancellation().check()?;
@@ -5911,6 +5920,21 @@ pub(crate) fn remove_stale_dirs(root: &Path) {
 mod tests {
     use super::{exit_code, output_lines, remove_stale_dirs};
     use serde_json::json;
+    #[test]
+    fn only_unbounded_shell_calls_get_the_default_deadline() {
+        use super::execution_timeout_ms;
+        assert_eq!(execution_timeout_ms(None, None, false), Some(600_000));
+        assert_eq!(execution_timeout_ms(None, None, true), None);
+        assert_eq!(
+            execution_timeout_ms(None, Some(900_000), false),
+            Some(900_000)
+        );
+        assert_eq!(
+            execution_timeout_ms(Some(900_000), None, false),
+            Some(900_000)
+        );
+    }
+
     #[test]
     fn execution_directories_of_an_ended_process_are_removed() {
         let root = tempfile::tempdir().unwrap();

@@ -9,7 +9,7 @@ description: Read when a shell or python call behaves unexpectedly (state lost, 
 
 Arguments, all optional besides the program text:
 
-- `timeout_ms`: limit for this call. If the user also configured a limit, the shorter wins. With neither there is no limit.
+- `timeout_ms`: limit for this call. If the user also configured a limit, the shorter wins. With neither, shell calls time out after 10 minutes and Python calls have no limit. Set a longer limit for slow builds. Use `bash -n script.sh` to check syntax without disabling execution in the persistent shell.
 - `reset`: true restarts that interpreter before running.
 - `escalate` with `justification`: see below.
 

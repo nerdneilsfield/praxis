@@ -244,7 +244,7 @@ fn tools() -> Vec<Value> {
     [("shell","command","Run Bash in this session."),("python","code","Run Python in this session.")].into_iter().map(|(name,arg,description)|json!({
         "type":"function","name":name,"description":description,
         "parameters":{"type":"object","properties":{
-            (arg):{"type":"string"},"timeout_ms":{"type":"integer","description":"Optional hard limit in milliseconds. Omit when no cap is needed; size to task complexity and avoid short timeouts when waiting on subagents."},"reset":{"type":"boolean","description":"Restart this interpreter first, dropping its variables and working directory."},
+            (arg):{"type":"string"},"timeout_ms":{"type":"integer","description":"Optional hard limit in milliseconds. Without a configured or explicit limit, shell defaults to 600000 ms and Python has no limit. Allow enough time for builds and agent waits."},"reset":{"type":"boolean","description":"Restart this interpreter first, dropping its variables and working directory."},
             "escalate":{"type":"boolean","description":"Run this once outside the sandbox after the user approves. It runs in a fresh process that does not share variables, imports or working directory with the persistent interpreter."},
             "justification":{"type":"string","description":"With escalate: why this program needs to leave the sandbox, shown to the user."}
         },"required":[arg],"additionalProperties":false}

@@ -383,9 +383,10 @@ fn the_shorter_of_call_and_configured_timeout_applies() {
     let out = run_calls(
         dir.path(),
         "",
-        vec![sh("sleep 20").timeout(300), sh("sleep 0.5; echo ok")],
+        vec![sh("set -n").timeout(300), sh("sleep 0.5; echo ok")],
     );
     assert_eq!(out[0]["timedOut"], true);
+    assert_eq!(out[0]["stateReset"], true);
     assert_eq!(out[1]["output"], "ok\n");
 }
 
