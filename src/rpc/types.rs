@@ -352,10 +352,19 @@ pub struct GoalBlockInfo {
     pub category: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BotScope {
+    Global,
+    Workspace,
+}
+
 /// Summary row for a session in `sessions/list`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionSummary {
-    /// Present for global bots, including bots with no custom instructions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_scope: Option<BotScope>,
+    /// Present for both scopes, including bots with no custom instructions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_instructions: Option<String>,
     #[serde(default)]
@@ -799,6 +808,9 @@ pub struct DecisionAnswerResult {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BotCreateParams {
+    /// A registered workspace. Omit for a global bot with its own directory.
+    #[serde(default)]
+    pub workspace: Option<String>,
     pub name: String,
     #[serde(default)]
     pub instructions: String,

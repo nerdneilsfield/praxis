@@ -1273,7 +1273,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "/bots",
-        "打开全局 Bots",
+        "打开全局和当前工作区的 Bots",
         "切换到已有 Bot。在终端运行 `praxis bots` 可新建 Bot。",
     ),
     (

@@ -586,6 +586,10 @@ async fn bot_manages_registered_workspaces_and_keeps_its_role() -> Result<()> {
         .await?;
     assert_eq!(listed.sessions.len(), 1);
     assert_eq!(
+        listed.sessions[0].bot_scope,
+        Some(praxis::rpc::types::BotScope::Global)
+    );
+    assert_eq!(
         listed.sessions[0].bot_instructions.as_deref(),
         Some("verify-every-result")
     );
@@ -649,6 +653,95 @@ print('bot-directory-ok')"#,
     wait_turn_finished(&mut sub, &turn.turn_id).await?;
     let report = gateway.next_request().await?;
     assert!(report.to_string().contains("worker-completed-task"));
+    gateway.respond(final_answer("verified"))?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn workspace_bot_only_coordinates_its_own_directory() -> Result<()> {
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config, _guard) = setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-rpc-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let workspace = workspace.canonicalize()?;
+    let sub = workspace.join("frontend");
+    fs::create_dir(&sub)?;
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&workspace)
+            .args(["init", "-q"])
+            .status()?
+            .success()
+    );
+    let create = json!({"name":"maintainer", "workspace":sub});
+    assert!(
+        client
+            .request::<_, Value>("bot/create", &create)
+            .await
+            .is_err()
+    );
+    let _: Value = client
+        .request("workspace/create", json!({"path":sub, "trust":true}))
+        .await?;
+    let bot: Value = client.request("bot/create", &create).await?;
+    assert_eq!(bot["workspace"], json!(sub));
+    let id = bot["session_id"].as_str().unwrap();
+    let other: Value = client
+        .request(
+            "session/create",
+            json!({"workspace":workspace,"config":config}),
+        )
+        .await?;
+    let outside = other["session_id"].as_str().unwrap();
+    let turn: TurnStartResult = client
+        .request(
+            "turn/start",
+            json!({"workspace":workspace,"session_id":outside,"turn":{"message":"outsidework"}}),
+        )
+        .await?;
+    let mut sub_events = client.subscribe_session(outside, 0).await?;
+    gateway.next_request().await?;
+    gateway.respond(final_answer("outsideanswer"))?;
+    wait_turn_finished(&mut sub_events, &turn.turn_id).await?;
+    let _: TurnStartResult = client
+        .request(
+            "turn/start",
+            json!({"workspace":sub,"session_id":id,"turn":{"message":"insidework"}}),
+        )
+        .await?;
+    let request = gateway.next_request().await?;
+    assert!(request.to_string().contains("this workspace only"));
+    let code = format!(
+        r#"import os
+assert os.getcwd() == {sub:?}
+assert await praxis.workspaces() == [{sub:?}]
+peer = await praxis.create_chat({sub:?})
+rows = await praxis.sessions()
+assert {{s.id for s in rows}} == {{peer.id, {id:?}}}, rows
+assert next(s for s in rows if s.is_bot).bot_scope == 'workspace'
+assert isinstance(await peer.recap(), str)
+assert not (await praxis.history.search('outsidework')).items
+assert (await praxis.history.search('insidework')).items
+outside = praxis.session({outside:?})
+for action in [lambda: praxis.create_chat({workspace:?}), outside.recap, lambda: outside.send_message('blocked'), lambda: praxis.history.search('outsidework', session=outside), lambda: praxis.history.around(outside, 1)]:
+    try:
+        await action()
+    except Exception as exc:
+        assert 'workspace' in str(exc), exc
+    else:
+        raise AssertionError('cross-workspace access')
+print('workspace-bot-ok')"#
+    );
+    gateway.respond(json!([{"type":"function_call","name":"python","call_id":"scope","arguments":json!({"code":code}).to_string()}]))?;
+    let output = call_output(&gateway.next_request().await?)?;
+    assert!(output.contains("workspace-bot-ok"), "{output}");
     gateway.respond(final_answer("verified"))?;
     Ok(())
 }

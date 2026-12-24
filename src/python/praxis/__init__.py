@@ -448,7 +448,7 @@ class history:
         """搜索问题、回答、报告和错误，不标记已读。kinds 可选 question、answer、report、error。
         支持多词、短语、-排除词及 inline filter；sort 可选 recent 或 relevance。
         将 next_before 传给 before 翻页（仅 recent 排序），None 表示已到末页。
-        默认搜索守护进程可见的会话，独立运行时默认只搜当前会话。
+        工作区 Bot 只搜索本工作区，其他会话默认搜索守护进程可见的会话，独立运行时默认只搜当前会话。
         """
         ref = session.id if isinstance(session, Session) else session
         scope = {
@@ -1154,11 +1154,12 @@ class Session:
     """一个会话的句柄。只保存 id，下一个代码块里仍可调用。"""
 
     def __init__(self, id, name=None, *, wire_id=None, _self=False, workspace=None,
-                 project=None, state=None, is_bot=False, archived=False):
+                 project=None, state=None, is_bot=False, bot_scope=None, archived=False):
         self.workspace = workspace
         self.project = project
         self.state = state
         self.is_bot = is_bot
+        self.bot_scope = bot_scope
         self.archived = archived
         self.id = id
         self.name = name
@@ -2310,12 +2311,13 @@ async def agents():
 
 
 async def sessions():
-    """Daemon 里的全部会话。"""
+    """列出可见会话。工作区 Bot 仅能列出当前目录的会话。"""
     rows = await _call("session.list")
     return [
         Session(row["session_id"], name=row.get("name"), workspace=row.get("workspace"),
                 project=row.get("project"), state=row.get("status"),
-                is_bot=row.get("is_bot", False), archived=row.get("archived", False))
+                is_bot=row.get("is_bot", False), bot_scope=row.get("bot_scope"),
+                archived=row.get("archived", False))
         for row in rows
     ]
 

@@ -5987,9 +5987,11 @@ async fn fetch_sessions(
         .sessions_list(params)
         .await
         .map_err(|e| rpc_error(e).to_string())?;
-    listed
-        .sessions
-        .retain(|s| s.bot_instructions.is_some() == bots);
+    listed.sessions.retain(|s| {
+        s.bot_instructions.is_some() == bots
+            && (s.bot_scope != Some(crate::rpc::types::BotScope::Workspace)
+                || std::path::Path::new(&s.workspace) == cfg.workspace)
+    });
     // Surface children with pending decisions or unread results.
     listed.sessions.retain(|s| {
         s.parent.is_none()
@@ -6048,6 +6050,14 @@ async fn fetch_sessions(
                 backend_profile: s.backend_profile.clone(),
                 archived: s.archived_at.is_some(),
             });
+            if bots {
+                let label = if s.bot_scope == Some(crate::rpc::types::BotScope::Workspace) {
+                    "[当前工作区] "
+                } else {
+                    "[全局] "
+                };
+                row.line.spans.insert(0, ratatui::text::Span::raw(label));
+            }
             if current.as_ref() == Some(&row.id) {
                 row.line.spans.insert(0, ratatui::text::Span::raw("当前 "));
             }

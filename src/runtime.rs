@@ -1323,9 +1323,12 @@ impl Kernels {
                                         if !hosted || history.prompt_key()?.1.is_none() {
                                             return Err(host::failure("denied", "requires a daemon bot session"));
                                         }
-                                        let list = daemon_call::<_, crate::rpc::types::WorkspaceListResult>(
+                                        let mut list = daemon_call::<_, crate::rpc::types::WorkspaceListResult>(
                                             &history.state, "workspace/list", crate::rpc::types::WorkspaceListParams::default(),
                                         )?;
+                                        if let Some(ws) = history::bot_workspace(&history.state, &history.session)? {
+                                            list.workspaces.retain(|path| path == &ws);
+                                        }
                                         if let Request::BotCreateChat { workspace } = req {
                                             if !list.workspaces.contains(&workspace) {
                                                 return Err(host::failure("denied", "choose a registered workspace from praxis.workspaces()"));
@@ -1340,7 +1343,16 @@ impl Kernels {
                                     }
                                     Request::HistorySearch(mut params) => {
                                         let mut resolved = history::resolve_search(&params)?;
-                                        if hosted {
+                                        resolved.workspace = history::bot_workspace(&history.state, &history.session)?;
+                                        if hosted && resolved.workspace.is_some() {
+                                            if let Some(id) = &resolved.session_id {
+                                                let id = history::resolve_session(&history.state, id)?;
+                                                history::require_workspace(&history.workspace, &history.state, &id)?;
+                                                resolved.session_id = Some(id);
+                                            }
+                                            let project = resolved.project.as_ref().map(|p| history.workspace.join(p));
+                                            serde_json::to_value(history::search(&history.state, &resolved, project.as_deref(), None)?)?
+                                        } else if hosted {
                                             if let Some(id) = resolved.session_id.take() {
                                                 params.scope.session_id =
                                                     Some(history::resolve_session(&history.state, &id)?);
@@ -1380,6 +1392,7 @@ impl Kernels {
                                         if hosted {
                                             let resolved =
                                                 history::resolve_session(&history.state, &id)?;
+                                            history::check_bot_target(&history.state, &history.session, &resolved)?;
                                             daemon_call::<_, Value>(
                                                 &history.state,
                                                 "session/historyAround",
@@ -4716,10 +4729,10 @@ fn serve_session(
             host::respond(stream, result.map(|rows| json!(rows)));
         }
         Request::SessionCallOutput(params) => {
-            host::respond(
-                stream,
-                daemon_call(&history.state, "session/callOutput", params),
-            );
+            let result =
+                history::check_bot_target(&history.state, &history.session, &params.session_id)
+                    .and_then(|_| daemon_call(&history.state, "session/callOutput", params));
+            host::respond(stream, result);
         }
         Request::SessionStatus { session } => {
             let result = daemon_call::<_, SessionPeerStatusResult>(
@@ -4784,14 +4797,18 @@ fn serve_session(
                     },
                 )
             } else {
-                daemon_call::<_, AgentSendResult>(
-                    &history.state,
-                    "inbox/delivery",
-                    crate::rpc::types::InboxDismissParams {
-                        session_id: session,
-                        seq,
-                        workspace: None,
-                        origin: None,
+                history::check_bot_target(&history.state, &history.session, &session).and_then(
+                    |_| {
+                        daemon_call::<_, AgentSendResult>(
+                            &history.state,
+                            "inbox/delivery",
+                            crate::rpc::types::InboxDismissParams {
+                                session_id: session,
+                                seq,
+                                workspace: None,
+                                origin: None,
+                            },
+                        )
                     },
                 )
             };

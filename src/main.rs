@@ -38,22 +38,22 @@ use praxis::{
         client::{RpcClient, RpcTarget, SendResult, rpc_error, warn_remote_mismatch},
         format as rpc_format,
         types::{
-            AgentsProfilesParams, AgentsProfilesResult, ConfigShowParams, ControlApplyParams,
-            ControlApplyResult, DaemonLogsParams, DaemonLogsResult, DaemonStatusResult,
-            ForumCreatePostParams, ForumCreatePostResult, ForumCreateReplyParams,
-            ForumCreateReplyResult, ForumDeletePostParams, ForumDeletePostResult, ForumGetParams,
-            ForumGetResult, ForumListParams, ForumListResult, ForumUpdatePostParams,
-            ForumUpdatePostResult, ForwardedPortInfo, HandoffFormat, HandoffResult,
-            MemoryCreateParams, MemoryDeleteResult, MemoryDigestParams, MemoryDigestResult,
-            MemoryIdParams, MemoryInfo, MemoryListParams, MemoryListResult, MemorySearchParams,
-            MemorySearchResult, MemorySetSettingsParams, MemorySettingsInfo, MemoryUpdateParams,
-            PortsForwardParams, PortsIdParams, PortsListParams, PortsListResult, SearchScope,
-            SearchSort, SessionCreateParams, SessionCreateResult, SessionHandoffParams,
-            SessionHandoffReadParams, SessionHistoryAroundParams, SessionHistoryAroundResult,
-            SessionIdParams, SessionResolveParams, SessionResolveResult, SessionSearchParams,
-            SessionSearchResult, SessionSummary, SessionsListParams, SessionsListResult,
-            TrustStatusKind, WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams,
-            WorkspaceTrustResult,
+            AgentsProfilesParams, AgentsProfilesResult, BotScope, ConfigShowParams,
+            ControlApplyParams, ControlApplyResult, DaemonLogsParams, DaemonLogsResult,
+            DaemonStatusResult, ForumCreatePostParams, ForumCreatePostResult,
+            ForumCreateReplyParams, ForumCreateReplyResult, ForumDeletePostParams,
+            ForumDeletePostResult, ForumGetParams, ForumGetResult, ForumListParams,
+            ForumListResult, ForumUpdatePostParams, ForumUpdatePostResult, ForwardedPortInfo,
+            HandoffFormat, HandoffResult, MemoryCreateParams, MemoryDeleteResult,
+            MemoryDigestParams, MemoryDigestResult, MemoryIdParams, MemoryInfo, MemoryListParams,
+            MemoryListResult, MemorySearchParams, MemorySearchResult, MemorySetSettingsParams,
+            MemorySettingsInfo, MemoryUpdateParams, PortsForwardParams, PortsIdParams,
+            PortsListParams, PortsListResult, SearchScope, SearchSort, SessionCreateParams,
+            SessionCreateResult, SessionHandoffParams, SessionHandoffReadParams,
+            SessionHistoryAroundParams, SessionHistoryAroundResult, SessionIdParams,
+            SessionResolveParams, SessionResolveResult, SessionSearchParams, SessionSearchResult,
+            SessionSummary, SessionsListParams, SessionsListResult, TrustStatusKind,
+            WorkspaceListParams, WorkspaceListResult, WorkspaceTrustParams, WorkspaceTrustResult,
         },
     },
     tui::{RemoteChoice, WorkerConfig, pick_remote_target, resume_command, run as run_tui},
@@ -307,7 +307,7 @@ impl Start {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Open or create a global bot, independent of the current workspace
+    /// Open or create a global bot or a bot for the current workspace
     Bots,
     /// Send a message, wait for the turn and print the answer
     Exec(Exec),
@@ -1223,7 +1223,7 @@ async fn rpc_continued_session(
             listed
                 .sessions
                 .into_iter()
-                .last()
+                .rfind(|s| s.bot_instructions.is_none())
                 .map(|s| s.session_id)
                 .ok_or("no sessions in this workspace")?,
         ));
@@ -1246,7 +1246,10 @@ async fn rpc_continued_session(
     }
 }
 
-async fn pick_bot(client: &RpcClient) -> Result<Option<(String, String)>> {
+async fn pick_bot(
+    client: &RpcClient,
+    workspace: Option<String>,
+) -> Result<Option<(String, String)>> {
     use std::io::{self, Write};
 
     fn prompt(label: &str) -> io::Result<Option<String>> {
@@ -1259,6 +1262,11 @@ async fn pick_bot(client: &RpcClient) -> Result<Option<(String, String)>> {
         Ok(Some(line.trim_end_matches(['\r', '\n']).to_owned()))
     }
 
+    let registered: WorkspaceListResult = client
+        .request("workspace/list", WorkspaceListParams { origin: None })
+        .await
+        .map_err(rpc_error)?;
+    let workspace = workspace.filter(|ws| registered.workspaces.contains(ws));
     let bots = client
         .sessions_list(SessionsListParams {
             all: Some(true),
@@ -1268,16 +1276,30 @@ async fn pick_bot(client: &RpcClient) -> Result<Option<(String, String)>> {
         .map_err(rpc_error)?
         .sessions
         .into_iter()
-        .filter(|session| session.bot_instructions.is_some())
+        .filter(|s| {
+            s.bot_instructions.is_some()
+                && (s.bot_scope != Some(BotScope::Workspace)
+                    || workspace.as_ref() == Some(&s.workspace))
+        })
         .collect::<Vec<_>>();
 
     loop {
         eprintln!("\nBots");
         for (index, bot) in bots.iter().enumerate() {
             let name = bot.name.as_deref().unwrap_or(&bot.session_id);
-            eprintln!("  {}. {}", index + 1, name);
+            let scope = if bot.bot_scope == Some(BotScope::Workspace) {
+                "当前工作区"
+            } else {
+                "全局"
+            };
+            eprintln!("  {}. [{scope}] {}", index + 1, name);
         }
-        eprintln!("  n. 新建 Bot");
+        eprintln!("  n. 新建全局 Bot");
+        if let Some(ws) = &workspace {
+            eprintln!("  w. 新建当前工作区 Bot（{ws}）");
+        } else {
+            eprintln!("  工作区 Bot 需要已登记的工作区，可用 --workspace 指定。");
+        }
         eprintln!("  q. 退出");
 
         let Some(choice) = prompt("> ")? else {
@@ -1285,7 +1307,13 @@ async fn pick_bot(client: &RpcClient) -> Result<Option<(String, String)>> {
         };
         match choice.trim() {
             "q" | "Q" | "" => return Ok(None),
-            "n" | "N" => {
+            "n" | "N" | "w" | "W" => {
+                let bot_workspace = if choice.trim().eq_ignore_ascii_case("w") {
+                    let Some(ws) = &workspace else { continue };
+                    Some(ws)
+                } else {
+                    None
+                };
                 let Some(name) = prompt("名称（留空取消） ")? else {
                     return Ok(None);
                 };
@@ -1312,6 +1340,7 @@ async fn pick_bot(client: &RpcClient) -> Result<Option<(String, String)>> {
                         serde_json::json!({
                             "name": name,
                             "instructions": lines.join("\n"),
+                            "workspace": bot_workspace,
                         }),
                     )
                     .await
@@ -1330,7 +1359,7 @@ async fn pick_bot(client: &RpcClient) -> Result<Option<(String, String)>> {
                 {
                     return Ok(Some((bot.workspace.clone(), bot.session_id.clone())));
                 }
-                eprintln!("请选择编号，输入 n 新建或 q 退出。");
+                eprintln!("请选择编号或菜单中的字母。");
             }
         }
     }
@@ -1430,7 +1459,7 @@ async fn resolve_target_workspace_and_session(
             let last = listed
                 .sessions
                 .into_iter()
-                .rfind(|s| s.parent.is_none())
+                .rfind(|s| s.parent.is_none() && s.bot_instructions.is_none())
                 .ok_or("no sessions on remote daemon")?;
             return Ok((last.workspace, Some(last.session_id)));
         }
@@ -1872,7 +1901,18 @@ fn cli() -> Result<ExitCode> {
         let state_dir_cli = None;
         let (client, ws, session) = if bots {
             let client = rt.block_on(connect_required_rpc(&target, true))?;
-            let Some((ws, id)) = rt.block_on(pick_bot(&client))? else {
+            let workspace = if target.is_remote() {
+                workspace_arg(&global, &target, false)?
+            } else {
+                let path = global
+                    .workspace
+                    .as_deref()
+                    .unwrap_or(std::path::Path::new("."));
+                path.canonicalize()
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned())
+            };
+            let Some((ws, id)) = rt.block_on(pick_bot(&client, workspace))? else {
                 return Ok(ExitCode::SUCCESS);
             };
             (client, ws, Some(id))
@@ -4676,6 +4716,7 @@ fn sessions(
                 "pending": s.pending,
                 "parent": s.parent,
                 "name": s.name,
+                "bot_scope": s.bot_scope,
                 "backend": s.backend,
                 "backend_profile": s.backend_profile,
                 "archived_at": s.archived_at,
@@ -4717,6 +4758,9 @@ fn sessions(
             (Some(name), _, _) => Some(name.to_owned()),
             (None, _, _) => None,
         };
+        if let (Some(scope), Some(name)) = (row["bot_scope"].as_str(), label.as_mut()) {
+            name.push_str(&format!(" [{scope} bot]"));
+        }
         if !row["archived_at"].is_null() {
             match label.as_mut() {
                 Some(text) => text.push_str(" [archived]"),

@@ -177,6 +177,11 @@ export type Approval = "on-request" | "never";
  */
 export type ForkBoundary = "before" | "after";
 /**
+ * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
+ * via the `definition` "BotScope".
+ */
+export type BotScope = "global" | "workspace";
+/**
  * Execution state of a session.
  *
  * This interface was referenced by `__PraxisSchemaDefs`'s JSON-Schema
@@ -1215,6 +1220,10 @@ export interface SessionCreateResult {
  * via the `definition` "BotCreateParams".
  */
 export interface BotCreateParams {
+  /**
+   * A registered workspace. Omit for a global bot with its own directory.
+   */
+  workspace?: string | null;
   name: string;
   instructions?: string;
 }
@@ -1388,8 +1397,9 @@ export interface SessionsListResult {
  * via the `definition` "SessionSummary".
  */
 export interface SessionSummary {
+  bot_scope?: BotScope | null;
   /**
-   * Present for global bots, including bots with no custom instructions.
+   * Present for both scopes, including bots with no custom instructions.
    */
   bot_instructions?: string | null;
   can_redo?: boolean;

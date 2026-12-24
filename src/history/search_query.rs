@@ -95,6 +95,7 @@ impl ParsedQuery {
 /// Validated, merged search parameters ready for authorization and SQL execution.
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedSearch {
+    pub workspace: Option<String>,
     pub positive: Vec<TermMatcher>,
     pub negative: Vec<TermMatcher>,
     pub fts_match: Option<String>,
@@ -492,6 +493,7 @@ pub(crate) fn resolve_search(
 
     let fts_match = parsed.to_fts_match();
     Ok(ResolvedSearch {
+        workspace: None,
         positive: parsed.positive,
         negative: parsed.negative,
         fts_match,

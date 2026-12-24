@@ -2558,7 +2558,7 @@ export const App: React.FC = () => {
     return (
       <div className="flex h-full min-h-0 flex-col">
         {desktopTitleBar}
-        <BotsView bots={bots} active={active}>
+        <BotsView bots={bots} active={active} workspace={activeWorkspace}>
           <Toaster theme={theme} position={isMobile ? "top-center" : "bottom-right"} />
           {active && (
             <SplitSecondarySessionPane

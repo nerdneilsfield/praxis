@@ -763,8 +763,26 @@ pub(super) fn bot_create(
     params: super::types::BotCreateParams,
 ) -> std::result::Result<SessionCreateResult, ErrorObjectOwned> {
     let name = bot_name(&params.name)?;
-    let workspace = svc.state.join("bots").join(history::new_id());
-    std::fs::create_dir_all(&workspace).map_err(|e| map_op_err(OpError::classify(e)))?;
+    let local = params.workspace.is_some();
+    let workspace = if let Some(path) = params.workspace {
+        let path = expand_path(&path)
+            .canonicalize()
+            .map_err(|e| map_op_err(OpError::classify(e)))?;
+        if !daemon::workspaces(svc)
+            .iter()
+            .any(|ws| Path::new(ws) == path)
+        {
+            return Err(rpc_error(
+                RpcErrorCode::Denied,
+                "choose a registered workspace",
+            ));
+        }
+        path
+    } else {
+        let dir = svc.state.join("bots").join(history::new_id());
+        std::fs::create_dir_all(&dir).map_err(|e| map_op_err(OpError::classify(e)))?;
+        dir
+    };
     let create = || -> crate::Result<Session> {
         let config = Config::load_for(
             Options {
@@ -775,10 +793,12 @@ pub(super) fn bot_create(
             },
             Some(CatalogUse::Turn),
         )?;
-        Session::create_with_bot(&config, Some((name, params.instructions.trim())))
+        Session::create_with_bot(&config, Some((name, params.instructions.trim(), local)))
     };
     let session = create().map_err(|e| {
-        let _ = std::fs::remove_dir(&workspace);
+        if !local {
+            let _ = std::fs::remove_dir(&workspace);
+        }
         map_op_err(OpError::classify(e))
     })?;
     Ok(native_session_result(&session, Some(name.to_owned()), None))
@@ -1410,6 +1430,13 @@ pub(super) fn sessions_list(
             .flatten()
             .map(|(reason, category)| GoalBlockInfo { reason, category });
         sessions.push(SessionSummary {
+            bot_scope: row.bot_instructions.as_ref().map(|_| {
+                if row.workspace_bot {
+                    super::types::BotScope::Workspace
+                } else {
+                    super::types::BotScope::Global
+                }
+            }),
             bot_instructions: row.bot_instructions,
             can_redo: !busy && redo.contains(&summary.id),
             interrupted_seq: brief.interrupted_seq.filter(|_| !busy),
@@ -5509,9 +5536,9 @@ pub(super) fn agent_cancel(
 
 pub(super) fn session_peers(
     svc: &Service,
-    _params: AgentCallerParams,
+    params: AgentCallerParams,
 ) -> std::result::Result<SessionPeersResult, ErrorObjectOwned> {
-    let sessions = daemon::session_peers_op(svc).map_err(map_op_err)?;
+    let sessions = daemon::session_peers_op(svc, &params.session_id).map_err(map_op_err)?;
     Ok(SessionPeersResult { sessions })
 }
 

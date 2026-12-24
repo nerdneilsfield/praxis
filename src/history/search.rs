@@ -166,6 +166,9 @@ fn search_conn(
         // Keep a direct equality on session_id for the (session_id, seq) index.
         inner_where.push(format!("e.session_id = {}", push(sid.clone().into())));
     }
+    if let Some(ws) = &resolved.workspace {
+        inner_where.push(format!("s.workspace = {}", push(ws.clone().into())));
+    }
     if let Some(p) = project {
         inner_where.push(format!("s.project = {}", push(p.to_owned().into())));
     }

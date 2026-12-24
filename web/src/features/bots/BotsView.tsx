@@ -1,4 +1,4 @@
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   Archive,
@@ -11,11 +11,12 @@ import {
   X,
 } from "lucide-react";
 import { rpc } from "../../rpc/client";
-import type { SessionSummary } from "../../rpc/types.generated";
+import type { BotScope, SessionSummary } from "../../rpc/types.generated";
 
 interface BotsViewProps {
   bots: SessionSummary[];
   active?: SessionSummary;
+  workspace: string;
   children: ReactNode;
 }
 
@@ -23,6 +24,7 @@ interface BotEditor {
   sessionId?: string;
   name: string;
   instructions: string;
+  workspace?: string;
 }
 
 function botHref(sessionId: string) {
@@ -33,13 +35,40 @@ function botName(bot: SessionSummary) {
   return bot.name || bot.title || "未命名 Bot";
 }
 
-export function BotsView({ bots, active, children }: BotsViewProps) {
+export function BotsView({
+  bots,
+  active,
+  workspace,
+  children,
+}: BotsViewProps) {
   const queryClient = useQueryClient();
   const [editor, setEditor] = useState<BotEditor | null>(null);
   const [showArchived, setShowArchived] = useState(false);
+  const [scope, setScope] = useState<BotScope>("global");
 
-  const available = bots.filter((bot) => !bot.archived_at);
-  const archived = bots.filter((bot) => bot.archived_at);
+  const activeScope = active?.bot_scope;
+
+  useEffect(() => {
+    if (activeScope) setScope(activeScope);
+  }, [active?.session_id, activeScope]);
+
+  const visibleBots = bots.filter((bot) =>
+    scope === "global"
+      ? bot.bot_scope !== "workspace"
+      : Boolean(workspace) &&
+        bot.bot_scope === "workspace" &&
+        bot.workspace === workspace,
+  );
+
+  const available = visibleBots.filter((bot) => !bot.archived_at);
+  const archived = visibleBots.filter((bot) => bot.archived_at);
+
+  function selectScope(next: BotScope) {
+    if (next === scope) return;
+    setScope(next);
+    setShowArchived(false);
+    if (active) window.location.hash = "#/bots";
+  }
 
   const save = useMutation({
     mutationFn: async (draft: BotEditor) => {
@@ -55,7 +84,12 @@ export function BotsView({ bots, active, children }: BotsViewProps) {
         return draft.sessionId;
       }
 
-      const result = await rpc.call("bot/create", { name, instructions });
+      const params = {
+        name,
+        instructions,
+        ...(draft.workspace ? { workspace: draft.workspace } : {}),
+      };
+      const result = await rpc.call("bot/create", params);
       return result.session_id;
     },
     onSuccess: async (sessionId) => {
@@ -91,7 +125,11 @@ export function BotsView({ bots, active, children }: BotsViewProps) {
 
   function createBot() {
     save.reset();
-    setEditor({ name: "", instructions: "" });
+    setEditor({
+      name: "",
+      instructions: "",
+      workspace: scope === "workspace" ? workspace : undefined,
+    });
   }
 
   function editBot(bot: SessionSummary) {
@@ -171,11 +209,46 @@ export function BotsView({ bots, active, children }: BotsViewProps) {
             </button>
           </div>
 
+          <div
+            role="group"
+            aria-label="Bot 范围"
+            className="mt-3 flex gap-1 rounded-lg bg-black/5 p-1 dark:bg-white/5"
+          >
+            {(["global", "workspace"] as const).map((value) => (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={scope === value}
+                disabled={value === "workspace" && !workspace}
+                onClick={() => selectScope(value)}
+                className="min-h-9 min-w-0 flex-1 rounded-md px-2 text-xs font-medium transition-colors disabled:opacity-40"
+                style={{
+                  color: scope === value ? "var(--signal)" : "var(--text-muted)",
+                  backgroundColor:
+                    scope === value
+                      ? "color-mix(in srgb, var(--signal) 12%, transparent)"
+                      : undefined,
+                }}
+              >
+                {value === "global" ? "全局" : "当前工作区"}
+              </button>
+            ))}
+          </div>
+
           <p
             className="mt-2 px-1 text-xs leading-5"
             style={{ color: "var(--text-muted)" }}
           >
-            跨项目查阅历史、分派任务，每个 Bot 都有独立的长期指令。
+            {scope === "global" ? (
+              "全局 Bot 可跨项目使用。"
+            ) : (
+              <>
+                在当前工作区运行
+                <span className="block break-all font-mono" title={workspace}>
+                  {workspace}
+                </span>
+              </>
+            )}
           </p>
         </div>
 
@@ -252,9 +325,20 @@ export function BotsView({ bots, active, children }: BotsViewProps) {
               className="hidden shrink-0 md:block"
               style={{ color: "var(--signal)" }}
             />
-            <h2 className="min-w-0 flex-1 truncate text-sm font-semibold">
-              {botName(active)}
-            </h2>
+            <div className="min-w-0 flex-1">
+              <h2 className="truncate text-sm font-semibold">
+                {botName(active)}
+              </h2>
+              <div
+                className="truncate text-xs"
+                style={{ color: "var(--text-muted)" }}
+                title={active.bot_scope === "workspace" ? active.workspace : undefined}
+              >
+                {active.bot_scope !== "workspace"
+                  ? "全局"
+                  : `${active.workspace === workspace ? "当前工作区" : "工作区"} · ${active.workspace}`}
+              </div>
+            </div>
 
             {active.archived_at && (
               <span
@@ -389,6 +473,48 @@ export function BotsView({ bots, active, children }: BotsViewProps) {
                 <X size={17} />
               </button>
             </div>
+
+            {!editor.sessionId && (
+              <fieldset className="mb-4 min-w-0" disabled={save.isPending}>
+                <legend className="mb-1.5 text-sm font-medium">运行范围</legend>
+
+                <div className="flex flex-wrap gap-x-5 gap-y-2 text-sm">
+                  <label className="inline-flex min-h-9 items-center gap-2">
+                    <input
+                      type="radio"
+                      name="bot-scope"
+                      checked={!editor.workspace}
+                      onChange={() =>
+                        setEditor({ ...editor, workspace: undefined })
+                      }
+                    />
+                    全局
+                  </label>
+
+                  <label className="inline-flex min-h-9 items-center gap-2">
+                    <input
+                      type="radio"
+                      name="bot-scope"
+                      disabled={!workspace}
+                      checked={Boolean(editor.workspace)}
+                      onChange={() => setEditor({ ...editor, workspace })}
+                    />
+                    当前工作区
+                  </label>
+                </div>
+
+                <p
+                  className="mt-1 break-all text-xs leading-5"
+                  style={{ color: "var(--text-muted)" }}
+                >
+                  {editor.workspace ? (
+                    <span className="font-mono">{editor.workspace}</span>
+                  ) : (
+                    "可跨项目使用"
+                  )}
+                </p>
+              </fieldset>
+            )}
 
             <label htmlFor="bot-name" className="mb-1.5 text-sm font-medium">
               名称

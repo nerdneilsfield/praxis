@@ -6622,6 +6622,14 @@ fn require_group(
             "only a member or the creator can use this group",
         ));
     }
+    if let Some(ws) = history::bot_workspace(&svc.state, caller).map_err(OpError::classify)?
+        && members.iter().any(|member| member.workspace != ws)
+    {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Denied,
+            "group includes another workspace",
+        ));
+    }
     Ok(members)
 }
 
@@ -9307,7 +9315,7 @@ pub(crate) fn caller_target_op(
             "session request needs a session id",
         ));
     }
-    if raw == "parent" {
+    let target = if raw == "parent" {
         match history::identity(&svc.state, caller).map_err(OpError::classify)? {
             Some((Some(parent), _)) => Ok(parent),
             _ => Err(OpError::new(
@@ -9317,14 +9325,20 @@ pub(crate) fn caller_target_op(
         }
     } else {
         history::resolve_session(&svc.state, raw).map_err(OpError::classify)
-    }
+    }?;
+    history::check_bot_target(&svc.state, caller, &target)
+        .map_err(|e| OpError::new(crate::rpc::types::RpcErrorCode::Denied, e.to_string()))?;
+    Ok(target)
 }
 
 fn session_running(svc: &Service, id: &str) -> bool {
     child_running(svc, id)
 }
 
-pub(crate) fn session_peers_op(svc: &Service) -> std::result::Result<Vec<Value>, OpError> {
+pub(crate) fn session_peers_op(
+    svc: &Service,
+    caller: &str,
+) -> std::result::Result<Vec<Value>, OpError> {
     let running: HashSet<String> = svc
         .registry
         .lock()
@@ -9333,7 +9347,9 @@ pub(crate) fn session_peers_op(svc: &Service) -> std::result::Result<Vec<Value>,
         .filter(|(_, slot)| slot.entry.lock().unwrap().working)
         .map(|(id, _)| id.clone())
         .collect();
-    let rows = history::peer_statuses(&svc.state, &running).map_err(OpError::classify)?;
+    let workspace = history::bot_workspace(&svc.state, caller).map_err(OpError::classify)?;
+    let rows = history::peer_statuses(&svc.state, &running, workspace.as_deref())
+        .map_err(OpError::classify)?;
     let sessions = rows
         .into_iter()
         .map(|(row, status)| {
@@ -9343,6 +9359,7 @@ pub(crate) fn session_peers_op(svc: &Service) -> std::result::Result<Vec<Value>,
                 "workspace": row.workspace,
                 "project": row.project,
                 "is_bot": row.is_bot,
+                "bot_scope": row.is_bot.then_some(if row.workspace_bot { "workspace" } else { "global" }),
                 "archived": row.archived,
                 "parent": row.parent,
                 "status": status,
