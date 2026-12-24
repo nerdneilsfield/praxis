@@ -19,7 +19,7 @@ Praxis 用 Rust 编写，支持 Linux 与 macOS 的 `x86_64`、`aarch64` 架构�
 
 离开电脑之后，会话仍由 Daemon 持有：编辑器通过 `praxis acp`（模型、模式与推理强度作为会话配置项暴露给编辑器）接入同一个会话，[Paseo](https://paseo.sh) 经 [paseo-praxis](https://github.com/nerdneilsfield/paseo-praxis) 插件走同一条 ACP 通道；飞书与 Telegram 分别通过独立的 Bridge 进程 [praxis-feishu](https://github.com/nerdneilsfield/praxis-feishu) 与 `praxis-telegram`（随 `praxis-feishu` 仓库同源分发）接入，只能操作本机已信任的项目；[magpie-praxis](https://github.com/nerdneilsfield/magpie-praxis) 则把 magpie 的模型、指令、MCP 服务与技能写进 Praxis 的全局配置。
 
-用 [Bots](docs/bots.md) 统一管理同一台 Daemon 上的多个项目。运行 `praxis bots`，或在 Web、Desktop 打开 **Bots**，创建一个有长期职责的助理。它可以查阅已有 Chat、分派任务并汇总回报。飞书和 Telegram 经主机授权后也可用 `/bots` 继续对话。
+运行 `praxis bots`，或在 Web、Desktop 打开 **[Bots](docs/bots.md)**。工作区 Bot 在当前目录处理文件、协调本工作区的 Chat。全局 Bot 可跨项目查阅同一台 Daemon 上的 Chat、分派任务并汇总回报。飞书和 Telegram 经主机授权后也可用 `/bots` 继续对话。
 
 ## 安装
 

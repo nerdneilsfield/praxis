@@ -80,6 +80,7 @@ class Session:
     project: str | None
     state: str | None
     is_bot: bool
+    bot_scope: str | None  # "global"、"workspace" 或普通 Chat 的 None
     archived: bool
     id: str
     name: str | None
@@ -329,6 +330,8 @@ sleep(seconds: float) -> {"elapsed": float, "woken": bool}
 `fork`、`auto.start`、`refine`、`distill` 与 `revert` 需要 Daemon；在 `exec --foreground` 下调用返回 `denied`，消息说明需要 Daemon。
 
 ## Bot 跨项目派活
+
+全局 Bot 可以跨项目派活。工作区 Bot 的 `workspaces()` 只返回自己绑定且仍已登记的目录。`sessions()`、`history.search()`、`create_chat()` 和会话间的派活均按实际工作区路径限定。即使已知其他目录的会话 ID，也不能用它读取摘要、查历史或派活。
 
 在 Bot 的 Python 解释器中，先查询目录，核对工作区和目标 ID。`sessions()` 返回查询时的状态，包含已归档会话。需要最新状态时调用 `await peer.status()`。
 

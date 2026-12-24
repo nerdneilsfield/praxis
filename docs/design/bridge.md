@@ -57,7 +57,9 @@ allow = ["read", "message", "decide"]
 
 `praxis-feishu` 和 `praxis-telegram` 通过带 `origin` 的 `sessions/list` 读取可见会话。`/bots` 选取 `bot_instructions` 非空值的行（包括空字符串），`/sessions` 只列普通 Chat。`/bots archived` 同时列出归档条目。选择后沿用该 Bot 的会话 ID 和工作目录，普通消息走现有的 `turn/start` 或 `inbox/queue`。
 
-主机用户先[单独信任 Bot 目录](../bots.md)。`workspace/list` 会隐藏这些目录，避免自动绑定或新建项目 Chat 时误选。选择 Bot 后，先用 `/workspace` 回到项目再执行 `/new`。`bot/create` 与 `bot/update` 均不接受 `origin`，Bridge 不代用户创建 Bot 或配置长期职责。
+工作区 Bot 沿用项目的信任设置。`/workspace` 选择目录后，`/bots` 同时列出全局 Bot 和路径完全匹配的工作区 Bot。绑定或归档工作区 Bot 后仍可在该目录用 `/new` 新建普通 Chat。
+
+全局 Bot 需要主机用户[单独信任 Bot 目录](../bots.md)。`workspace/list` 会隐藏这些私有目录。绑定全局 Bot 后，先用 `/workspace` 回到项目再执行 `/new`。`bot/create` 与 `bot/update` 均不接受 `origin`，Bridge 不代用户创建 Bot 或配置长期职责。
 
 ## Daemon 侧支撑能力
 
