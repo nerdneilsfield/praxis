@@ -2190,7 +2190,7 @@ fn output(
             http2: false,
         }) as Box<dyn std::error::Error>
     })?;
-    let output_limit = matches!(stop.raw(), "max_tokens" | "length" | "max_output_tokens");
+    let output_limit = matches!(stop, genai::chat::StopReason::MaxTokens(_));
     let usage = end
         .captured_usage
         .as_ref()
@@ -2889,6 +2889,22 @@ fn server_delay_info_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gemini_truncation_requests_continuation() {
+        for (reason, truncated) in [("MAX_TOKENS", true), ("STOP", false)] {
+            let end = StreamEnd {
+                captured_stop_reason: Some(reason.to_owned().into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                output(end, None, ReportedCache::default())
+                    .unwrap()
+                    .output_limit,
+                truncated
+            );
+        }
+    }
 
     #[test]
     fn auth_headers_are_promoted_and_removed_case_insensitively() {
