@@ -140,7 +140,8 @@ impl TurnStream {
                         reasoning.push_str(part.as_str().unwrap_or_default());
                     }
                 }
-                if view.text.len() == self.committed_text {
+                if !text.is_empty() {
+                    view.text.truncate(self.committed_text);
                     view.text.push_str(&text);
                 }
                 if view.reasoning.len() == self.committed_reasoning {
@@ -11639,6 +11640,10 @@ mod tests {
         assert_eq!((state.committed_text, state.committed_reasoning), (9, 4));
         state.delta(&Delta::Text("续写"));
         assert_eq!(state.view.text, "已完成续写");
+        let mut completed: history::Event = event("model_output");
+        completed.payload = json!([{"content":[{"type":"output_text","text":"续写完成"}]}]);
+        state.event(&completed);
+        assert_eq!(state.view.text, "已完成续写完成");
     }
 
     fn message(seq: i64) -> InboxMessage {

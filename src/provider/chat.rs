@@ -1462,22 +1462,16 @@ async fn exchange(
         let maybe_usage = raw.contains("usage");
         let maybe_hosted =
             scan_hosted && (raw.contains("web_search_call") || raw.contains("url_citation"));
-        let maybe_message = raw.contains("output_item.") || raw.contains("response.completed");
+        let maybe_message = raw.contains("response.output_item.done")
+            || raw.contains("response.completed")
+            || raw.contains("response.incomplete");
         if !maybe_usage && !maybe_hosted && !maybe_message {
             return;
         }
         if let Some(frame) = frame.json() {
             let mut state = frames.lock().unwrap();
-            // genai merges assistant text and discards the Responses message phase.
             if maybe_message {
-                let last = frame
-                    .pointer("/response/output")
-                    .and_then(Value::as_array)
-                    .and_then(|items| items.iter().rev().find(|i| i["type"] == "message"))
-                    .or_else(|| frame.get("item").filter(|i| i["type"] == "message"));
-                if let Some(item) = last {
-                    state.commentary = item["phase"] == "commentary";
-                }
+                state.scan_messages(&frame);
             }
             if maybe_usage {
                 state.reported.scan(&frame);
@@ -1594,22 +1588,11 @@ async fn exchange(
                 first_token_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
             }
             ChatStreamEvent::End(end) => {
-                let (reported, hosted, commentary) = {
-                    let mut state = frame_state.lock().unwrap();
-                    (
-                        state.reported,
-                        std::mem::take(&mut state.hosted),
-                        state.commentary,
-                    )
-                };
-                let mut res = output(end, first_token_ms, reported)?;
-                if commentary
-                    && let Some(message) = res.output.iter_mut().find(|i| i["type"] == "message")
-                {
-                    message["phase"] = "commentary".into();
-                }
+                let state = std::mem::take(&mut *frame_state.lock().unwrap());
+                let mut res = output(end, first_token_ms, state.reported)?;
+                restore_messages(&mut res.output, state.messages);
                 if scan_hosted {
-                    let (searches, citations) = hosted.finish(hosted_tool);
+                    let (searches, citations) = state.hosted.finish(hosted_tool);
                     res.web_searches = searches;
                     res.citations = citations;
                 }
@@ -1937,9 +1920,64 @@ fn reasoning_effort(effort: &str) -> Result<ReasoningEffort> {
 
 #[derive(Default)]
 struct FrameState {
-    commentary: bool,
+    messages: BTreeMap<u64, Value>,
     reported: ReportedCache,
     hosted: HostedSearchState,
+}
+
+// genai merges Responses text deltas. Recover message boundaries and phases from
+// completed items, including streams with no deltas or no terminal output array.
+impl FrameState {
+    fn scan_messages(&mut self, frame: &Value) {
+        if frame["type"] == "response.output_item.done" {
+            if let Some(index) = frame["output_index"].as_u64() {
+                self.record_message(index, &frame["item"]);
+            }
+        } else if let Some(items) = frame.pointer("/response/output").and_then(Value::as_array) {
+            for (index, item) in items.iter().enumerate() {
+                self.record_message(index as u64, item);
+            }
+        }
+    }
+
+    fn record_message(&mut self, index: u64, item: &Value) {
+        if item["type"] != "message" || item["role"] != "assistant" {
+            return;
+        }
+        let Some(content) = item["content"].as_array() else {
+            return;
+        };
+        let text: String = content
+            .iter()
+            .filter(|part| part["type"] == "output_text")
+            .filter_map(|part| part["text"].as_str())
+            .collect();
+        if text.is_empty() {
+            return;
+        }
+        let message = self
+            .messages
+            .entry(index)
+            .or_insert_with(|| json!({"type":"message", "role":"assistant"}));
+        message["content"] = json!([{"type":"output_text","text":text}]);
+        if let Some(phase) = item["phase"].as_str() {
+            message["phase"] = phase.into();
+        }
+    }
+}
+
+fn restore_messages(output: &mut Vec<Value>, messages: BTreeMap<u64, Value>) {
+    if messages.is_empty() {
+        return;
+    }
+    let mut messages: Vec<_> = messages.into_values().collect();
+    if output.first().is_some_and(|i| i["type"] == "message") {
+        let mut merged = output.remove(0);
+        if let Some(reasoning) = merged.get_mut("reasoning_content") {
+            messages[0]["reasoning_content"] = reasoning.take();
+        }
+    }
+    output.splice(..0, messages);
 }
 
 /// Cache counts the provider put on the wire, 0 included.
@@ -2981,6 +3019,24 @@ mod tests {
     }
 
     #[test]
+    fn responses_keep_progress_separate_from_the_final_answer() {
+        let mut state = FrameState::default();
+        for (index, phase, text) in [(1, "final_answer", "done"), (0, "commentary", "checking")] {
+            state.scan_messages(&json!({"type":"response.output_item.done", "output_index":index,
+                "item":{"type":"message","role":"assistant","phase":phase,"content":[{"type":"output_text","text":text}]}}));
+        }
+        state.scan_messages(&json!({"type":"response.completed","response":{"output":[]}}));
+        let mut output =
+            vec![json!({"type":"message","reasoning_content":"thought","content":"checkingdone"})];
+        restore_messages(&mut output, state.messages);
+        assert_eq!(output.len(), 2);
+        assert_eq!(output[0]["phase"], "commentary");
+        assert_eq!(output[0]["reasoning_content"], "thought");
+        assert_eq!(output[1]["phase"], "final_answer");
+        assert_eq!(content_text(&output[1]), "done");
+    }
+
+    #[test]
     fn codex_websocket_disconnect_retries_the_failed_stream() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2998,12 +3054,9 @@ mod tests {
                         "output":[{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"ok"}]}],
                         "usage":{"input_tokens":1,"output_tokens":1}}})
                 };
-                let delta = if response["type"] == "response.completed" {
-                    "event: response.output_text.delta\r\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"ok\"}\r\n\r\n"
-                } else { "" };
                 httpmock::HttpMockResponse::builder().status(200)
                     .header("content-type", "text/event-stream")
-                    .body(format!("{delta}event: {}\r\ndata: {response}\r\n\r\n", response["type"].as_str().unwrap()))
+                    .body(format!("event: {}\r\ndata: {response}\r\n\r\n", response["type"].as_str().unwrap()))
                     .build()
             });
         });
