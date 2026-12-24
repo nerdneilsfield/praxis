@@ -29,6 +29,8 @@ rustc-ice-*.txt
 
 __pycache__/
 *.pyc
+/.claude/
+/.commandcode/
 /.cw/
 /web/node_modules/
 /web/dist/
