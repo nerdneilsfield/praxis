@@ -397,6 +397,109 @@ function encodeProfileMeta(profile: ConnectionProfile): string {
   ).toString("base64url");
 }
 
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function buildConnectingPageDataUrl(profile: ConnectionProfile): string {
+  const isDark = getElectron().nativeTheme.shouldUseDarkColors;
+  const bg = isDark ? "#131519" : "#fbfaf5";
+  const fg = isDark ? "#f2f0ea" : "#262626";
+  const muted = isDark ? "#9aa1ad" : "#6b7280";
+  const border = isDark ? "rgba(255,255,255,0.12)" : "rgba(0,0,0,0.12)";
+  const accent = isDark ? "#e5e7eb" : "#1f2937";
+
+  const title = escapeHtml(profile.name);
+  const modeLabel = profile.kind === "ssh" ? "SSH 远程连接" : "本地工作区";
+  const targetParts: string[] = [];
+  if (profile.kind === "ssh" && profile.sshHost) {
+    targetParts.push(profile.sshHost);
+  }
+  if (profile.workspace) {
+    targetParts.push(profile.workspace);
+  }
+  const targetText =
+    targetParts.length > 0
+      ? escapeHtml(targetParts.join(" · "))
+      : profile.kind === "ssh"
+        ? "正在建立 SSH 隧道…"
+        : "正在启动本地网关…";
+  const statusText =
+    profile.kind === "ssh"
+      ? "正在建立 SSH 隧道并等待网关就绪…"
+      : "正在启动本地网关并等待就绪…";
+
+  const html = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>[${title}] Praxis Desktop</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    height: 100%;
+    background: ${bg};
+    color: ${fg};
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+    user-select: none;
+    -webkit-app-region: drag;
+  }
+  .wrap {
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    padding: 32px;
+    text-align: center;
+  }
+  .spinner {
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    border: 2.5px solid ${border};
+    border-top-color: ${accent};
+    animation: spin 0.8s linear infinite;
+  }
+  @keyframes spin {
+    to { transform: rotate(360deg); }
+  }
+  .name {
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+  .target {
+    font-size: 13px;
+    color: ${muted};
+    max-width: 520px;
+    word-break: break-all;
+  }
+  .status {
+    font-size: 12px;
+    color: ${muted};
+  }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="spinner"></div>
+    <div class="name">${title}</div>
+    <div class="target">${escapeHtml(modeLabel)} · ${targetText}</div>
+    <div class="status">${statusText}</div>
+  </div>
+</body>
+</html>`;
+
+  return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
+}
+
 function iconPath(): string {
   return path.join(getElectron().app.getAppPath(), "assets", "icon.png");
 }
@@ -425,6 +528,7 @@ export class DesktopWindowManager {
   private profileWindows = new Map<string, ProfileWindowEntry>();
   private hibernatedProfiles = new Map<string, HibernatedProfileEntry>();
   private connectingPromises = new Map<string, Promise<HubConnectResult>>();
+  private connectingWindows = new Map<string, BrowserWindow>();
   private deletedProfileIds = new Set<string>();
   private hubOpeningPromise: Promise<void> | null = null;
   private idleCheckTimer: ReturnType<typeof setInterval> | null = null;
@@ -437,6 +541,9 @@ export class DesktopWindowManager {
     const hub = this.getHubWindow();
     if (hub) {
       applyThemeChromeToWindow(hub);
+    }
+    for (const win of this.connectingWindows.values()) {
+      applyThemeChromeToWindow(win);
     }
     for (const entry of this.profileWindows.values()) {
       applyThemeChromeToWindow(entry.window);
@@ -658,6 +765,7 @@ export class DesktopWindowManager {
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
+        spellcheck: false,
       },
     });
 
@@ -705,17 +813,26 @@ export class DesktopWindowManager {
 
   focusProfileWindow(profileId: string): boolean {
     const entry = this.profileWindows.get(profileId);
-    if (!entry || entry.window.isDestroyed()) {
-      return false;
+    if (entry && !entry.window.isDestroyed()) {
+      if (entry.window.isMinimized()) {
+        entry.window.restore();
+      }
+      entry.window.show();
+      entry.browser?.restoreFromTray();
+      entry.window.focus();
+      entry.lastFocusedAt = Date.now();
+      return true;
     }
-    if (entry.window.isMinimized()) {
-      entry.window.restore();
+    const connectingWin = this.connectingWindows.get(profileId);
+    if (connectingWin && !connectingWin.isDestroyed()) {
+      if (connectingWin.isMinimized()) {
+        connectingWin.restore();
+      }
+      connectingWin.show();
+      connectingWin.focus();
+      return true;
     }
-    entry.window.show();
-    entry.browser?.restoreFromTray();
-    entry.window.focus();
-    entry.lastFocusedAt = Date.now();
-    return true;
+    return false;
   }
 
   focusBestWindow(): void {
@@ -752,16 +869,16 @@ export class DesktopWindowManager {
     if (this.deletedProfileIds.has(profileId)) {
       return { ok: false, error: "配置已删除" };
     }
+    const inflight = this.connectingPromises.get(profileId);
+    if (inflight) {
+      this.focusProfileWindow(profileId);
+      return inflight;
+    }
     if (this.focusProfileWindow(profileId)) {
       if (!opts?.newWindow) {
         this.closeHubWindow();
       }
       return { ok: true };
-    }
-
-    const inflight = this.connectingPromises.get(profileId);
-    if (inflight) {
-      return inflight;
     }
 
     const promise = (async (): Promise<HubConnectResult> => {
@@ -843,101 +960,14 @@ export class DesktopWindowManager {
     }
   }
 
-  private async connectResolvedProfile(
+  private createProfileBrowserWindow(
     profile: ConnectionProfile,
-    opts?: HubConnectOptions,
-  ): Promise<HubConnectResult> {
-    const partition = `persist:profile-${profile.id}`;
-    const ses = getElectron().session.fromPartition(partition);
-
-    let gateway: ManagedGateway | null = null;
-    let targetUrl: string;
-    let origin: string;
-
-    try {
-      if (profile.kind === "local" || profile.kind === "ssh") {
-        gateway = new ManagedGateway();
-        const binaryPath = resolveBinary({
-          profileBinaryPath: profile.binaryPath,
-          isPackaged: getElectron().app.isPackaged,
-          desktopRoot: getElectron().app.getAppPath(),
-        });
-        const ready = await gateway.start(profile, binaryPath, {
-          onUnexpectedExit: ({ code, signal, stderr }) => {
-            this.handleGatewayUnexpectedExit(profile.id, gateway!, code, signal, stderr);
-          },
-        });
-        origin = new URL(ready.url).origin;
-        targetUrl = ready.pair_code
-          ? `${origin}/?pair=${encodeURIComponent(ready.pair_code)}`
-          : ready.url;
-      } else {
-        targetUrl = profile.url!;
-        origin = new URL(targetUrl).origin;
-        const token = this.store.getDecryptedToken(profile.id);
-        if (token) {
-          await injectDirectSessionCookie(ses, origin, token);
-        }
-      }
-    } catch (err) {
-      if (gateway) {
-        await gateway.stop();
-      }
-      const message = err instanceof Error ? err.message : String(err);
-      const stderr = err instanceof GatewayStartError ? err.stderr : undefined;
-      this.lastError = {
-        profileId: profile.id,
-        message,
-        stderr,
-      };
-      return { ok: false, error: message, stderr };
-    }
-
-    const initialGatewayStatus: DesktopGatewayStatus = gateway
-      ? gateway.getStatus(profile.id)
-      : {
-          state: "running",
-          profileId: profile.id,
-          updatedAt: Date.now(),
-        };
-
-    return this.openProfileWindowWithConnection({
-      profile,
-      origin,
-      targetUrl,
-      partition,
-      gateway,
-      gatewayStatus: initialGatewayStatus,
-      opts,
-    });
-  }
-
-  private async openProfileWindowWithConnection(params: {
-    profile: ConnectionProfile;
-    origin: string;
-    targetUrl: string;
-    partition: string;
-    gateway: ManagedGateway | null;
-    gatewayStatus: DesktopGatewayStatus;
-    opts?: HubConnectOptions;
-  }): Promise<HubConnectResult> {
-    const {
-      profile,
-      origin,
-      targetUrl,
-      partition,
-      gateway,
-      gatewayStatus,
-      opts,
-    } = params;
-    if (this.deletedProfileIds.has(profile.id)) {
-      if (gateway) {
-        await gateway.stop();
-      }
-      return { ok: false, error: "配置已删除" };
-    }
+    partition: string,
+  ): {
+    win: BrowserWindow;
+    savedBounds: ReturnType<SettingsStore["getWindowBounds"]>;
+  } {
     const savedBounds = this.settingsStore.getWindowBounds(profile.id);
-
     const { BrowserWindow: ElectronBrowserWindow } = getElectron();
     const win = new ElectronBrowserWindow({
       width: savedBounds?.width ?? DEFAULT_WIDTH,
@@ -958,8 +988,228 @@ export class DesktopWindowManager {
         nodeIntegration: false,
         sandbox: true,
         backgroundThrottling: true,
+        spellcheck: false,
       },
     });
+    return { win, savedBounds };
+  }
+
+  private async connectResolvedProfile(
+    profile: ConnectionProfile,
+    opts?: HubConnectOptions,
+  ): Promise<HubConnectResult> {
+    if (this.deletedProfileIds.has(profile.id)) {
+      return { ok: false, error: "配置已删除" };
+    }
+    const partition = `persist:profile-${profile.id}`;
+    const ses = getElectron().session.fromPartition(partition);
+
+    if (profile.kind === "direct") {
+      try {
+        const targetUrl = profile.url!;
+        const origin = new URL(targetUrl).origin;
+        const token = this.store.getDecryptedToken(profile.id);
+        if (token) {
+          await injectDirectSessionCookie(ses, origin, token);
+        }
+        return await this.openProfileWindowWithConnection({
+          profile,
+          origin,
+          targetUrl,
+          partition,
+          gateway: null,
+          gatewayStatus: {
+            state: "running",
+            profileId: profile.id,
+            updatedAt: Date.now(),
+          },
+          opts,
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.lastError = {
+          profileId: profile.id,
+          message,
+        };
+        return { ok: false, error: message };
+      }
+    }
+
+    let binaryPath: string;
+    try {
+      binaryPath = resolveBinary({
+        profileBinaryPath: profile.binaryPath,
+        isPackaged: getElectron().app.isPackaged,
+        desktopRoot: getElectron().app.getAppPath(),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.lastError = {
+        profileId: profile.id,
+        message,
+      };
+      return { ok: false, error: message };
+    }
+
+    const { win, savedBounds } = this.createProfileBrowserWindow(profile, partition);
+    this.connectingWindows.set(profile.id, win);
+
+    const gateway = new ManagedGateway();
+    let cancelled = false;
+    const loadingUrl = buildConnectingPageDataUrl(profile);
+
+    const onConnectingWillNavigate = (
+      event: Electron.Event<Electron.WebContentsWillNavigateEventParams>,
+    ) => {
+      if (!event.isMainFrame) return;
+      if (event.url !== loadingUrl) {
+        event.preventDefault();
+      }
+    };
+    const onConnectingWillRedirect = (
+      event: Electron.Event<Electron.WebContentsWillRedirectEventParams>,
+    ) => {
+      if (!event.isMainFrame) return;
+      if (event.url !== loadingUrl) {
+        event.preventDefault();
+      }
+    };
+    const onConnectingClose = () => {
+      this.saveWindowBoundsNow(win, profile.id);
+    };
+    const onConnectingClosed = () => {
+      cancelled = true;
+      if (this.connectingWindows.get(profile.id) === win) {
+        this.connectingWindows.delete(profile.id);
+      }
+      void gateway.stop();
+    };
+    const cleanupConnecting = () => {
+      if (this.connectingWindows.get(profile.id) === win) {
+        this.connectingWindows.delete(profile.id);
+      }
+      if (!win.isDestroyed()) {
+        win.removeListener("close", onConnectingClose);
+        win.removeListener("closed", onConnectingClosed);
+        win.webContents.removeListener("will-navigate", onConnectingWillNavigate);
+        win.webContents.removeListener("will-redirect", onConnectingWillRedirect);
+      }
+    };
+
+    win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+    win.webContents.on("will-navigate", onConnectingWillNavigate);
+    win.webContents.on("will-redirect", onConnectingWillRedirect);
+    win.on("close", onConnectingClose);
+    win.on("closed", onConnectingClosed);
+
+    void win.loadURL(loadingUrl).catch(() => {});
+    if (savedBounds?.maximized) {
+      win.maximize();
+    }
+    win.show();
+    win.focus();
+
+    let targetUrl: string;
+    let origin: string;
+    try {
+      const ready = await gateway.start(profile, binaryPath, {
+        onUnexpectedExit: ({ code, signal, stderr }) => {
+          this.handleGatewayUnexpectedExit(profile.id, gateway, code, signal, stderr);
+        },
+      });
+      if (this.deletedProfileIds.has(profile.id)) {
+        cleanupConnecting();
+        if (!win.isDestroyed()) {
+          win.destroy();
+        }
+        await gateway.stop();
+        return { ok: false, error: "配置已删除" };
+      }
+      if (cancelled || win.isDestroyed()) {
+        cleanupConnecting();
+        await gateway.stop();
+        this.lastError = undefined;
+        return { ok: false, error: "已取消连接" };
+      }
+      origin = new URL(ready.url).origin;
+      targetUrl = ready.pair_code
+        ? `${origin}/?pair=${encodeURIComponent(ready.pair_code)}`
+        : ready.url;
+    } catch (err) {
+      cleanupConnecting();
+      if (!win.isDestroyed()) {
+        win.destroy();
+      }
+      await gateway.stop();
+      if (this.deletedProfileIds.has(profile.id)) {
+        return { ok: false, error: "配置已删除" };
+      }
+      if (cancelled) {
+        this.lastError = undefined;
+        return { ok: false, error: "已取消连接" };
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      const stderr = err instanceof GatewayStartError ? err.stderr : undefined;
+      this.lastError = {
+        profileId: profile.id,
+        message,
+        stderr,
+      };
+      return { ok: false, error: message, stderr };
+    }
+
+    cleanupConnecting();
+
+    return this.openProfileWindowWithConnection({
+      profile,
+      origin,
+      targetUrl,
+      partition,
+      gateway,
+      gatewayStatus: gateway.getStatus(profile.id),
+      opts,
+      existingWindow: win,
+    });
+  }
+
+  private async openProfileWindowWithConnection(params: {
+    profile: ConnectionProfile;
+    origin: string;
+    targetUrl: string;
+    partition: string;
+    gateway: ManagedGateway | null;
+    gatewayStatus: DesktopGatewayStatus;
+    opts?: HubConnectOptions;
+    existingWindow?: BrowserWindow;
+  }): Promise<HubConnectResult> {
+    const {
+      profile,
+      origin,
+      targetUrl,
+      partition,
+      gateway,
+      gatewayStatus,
+      opts,
+      existingWindow,
+    } = params;
+    if (this.deletedProfileIds.has(profile.id)) {
+      if (existingWindow && !existingWindow.isDestroyed()) {
+        existingWindow.destroy();
+      }
+      if (gateway) {
+        await gateway.stop();
+      }
+      return { ok: false, error: "配置已删除" };
+    }
+    const reusingWindow = Boolean(
+      existingWindow && !existingWindow.isDestroyed(),
+    );
+    const { win, savedBounds } = reusingWindow
+      ? {
+          win: existingWindow!,
+          savedBounds: this.settingsStore.getWindowBounds(profile.id),
+        }
+      : this.createProfileBrowserWindow(profile, partition);
 
     const entry: ProfileWindowEntry = {
       profile,
@@ -988,9 +1238,11 @@ export class DesktopWindowManager {
     this.installProfileGuards(entry);
     this.installProfileContextMenu(entry);
 
-    const readyPromise = new Promise<void>((resolve) => {
-      win.once("ready-to-show", () => resolve());
-    });
+    const readyPromise = reusingWindow
+      ? Promise.resolve()
+      : new Promise<void>((resolve) => {
+          win.once("ready-to-show", () => resolve());
+        });
 
     try {
       await win.loadURL(targetUrl);
@@ -1014,10 +1266,12 @@ export class DesktopWindowManager {
       return { ok: false, error: message };
     }
 
-    await Promise.race([
-      readyPromise,
-      new Promise<void>((resolve) => setTimeout(resolve, 1500)),
-    ]);
+    if (!reusingWindow) {
+      await Promise.race([
+        readyPromise,
+        new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+      ]);
+    }
 
     if (this.deletedProfileIds.has(profile.id)) {
       if (this.profileWindows.get(profile.id) === entry) {
@@ -1037,7 +1291,7 @@ export class DesktopWindowManager {
       return { ok: false, error: "配置已删除" };
     }
 
-    if (!win.isDestroyed()) {
+    if (!reusingWindow && !win.isDestroyed()) {
       if (savedBounds?.maximized) {
         win.maximize();
       }
@@ -1136,6 +1390,11 @@ export class DesktopWindowManager {
   async handleProfileDeleted(profileId: string): Promise<void> {
     this.deletedProfileIds.add(profileId);
     try {
+      const connectingWin = this.connectingWindows.get(profileId);
+      if (connectingWin && !connectingWin.isDestroyed()) {
+        connectingWin.destroy();
+      }
+
       const inflight = this.connectingPromises.get(profileId);
       if (inflight) {
         await inflight.catch(() => {});
@@ -1286,6 +1545,9 @@ export class DesktopWindowManager {
     for (const entry of candidates) {
       if (!allowHibernateAll && this.profileWindows.size <= 1) {
         break;
+      }
+      if (this.profileWindows.size <= 1 && entry.window.isVisible()) {
+        continue;
       }
       this.hibernateProfileWindow(entry.profile.id);
     }
@@ -1480,7 +1742,7 @@ export class DesktopWindowManager {
               {
                 label: "复制链接地址",
                 click: () => {
-                  getElectron().clipboard.writeText(params.linkURL);
+                  void getElectron().clipboard.writeText(params.linkURL);
                 },
               },
               {
@@ -1998,6 +2260,12 @@ export class DesktopWindowManager {
       this.idleCheckTimer = null;
     }
     getElectron().nativeTheme.removeListener("updated", this.onThemeUpdated);
+    for (const win of this.connectingWindows.values()) {
+      if (!win.isDestroyed()) {
+        win.destroy();
+      }
+    }
+    this.connectingWindows.clear();
     const entries = Array.from(this.profileWindows.values());
     this.profileWindows.clear();
     const hibernatedEntries = Array.from(this.hibernatedProfiles.values());
@@ -2204,6 +2472,7 @@ export class DesktopWindowManager {
               contextIsolation: true,
               nodeIntegration: false,
               sandbox: true,
+              spellcheck: false,
             },
           },
         };

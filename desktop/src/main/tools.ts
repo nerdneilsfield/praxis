@@ -57,6 +57,16 @@ const EDITOR_SPECS: readonly EditorSpec[] = [
 ];
 
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const TOOL_DETECT_TTL_MS = 60_000;
+
+interface ToolDetectCacheEntry {
+  key: string;
+  expiresAt: number;
+  tools: DesktopDetectedTool[];
+}
+
+let editorsCache: ToolDetectCacheEntry | null = null;
+let terminalsCache: ToolDetectCacheEntry | null = null;
 
 export function resolveExternalPath(
   rawPath: string,
@@ -120,7 +130,13 @@ export function findInPath(
 export function detectEditors(
   platform: NodeJS.Platform = process.platform,
 ): DesktopDetectedTool[] {
-  return EDITOR_SPECS.map((spec) => {
+  const key = `${platform}\0${process.env.PATH ?? ""}`;
+  const now = Date.now();
+  if (editorsCache && editorsCache.key === key && now < editorsCache.expiresAt) {
+    return editorsCache.tools.map((tool) => ({ ...tool }));
+  }
+
+  const tools = EDITOR_SPECS.map((spec) => {
     const inPath = findInPath(spec.bin, platform);
     if (inPath) {
       return {
@@ -154,11 +170,30 @@ export function detectEditors(
       supportsSshRemote: spec.supportsSshRemote,
     };
   });
+
+  editorsCache = {
+    key,
+    expiresAt: now + TOOL_DETECT_TTL_MS,
+    tools,
+  };
+  return tools.map((tool) => ({ ...tool }));
 }
 
 export function detectTerminals(
   platform: NodeJS.Platform = process.platform,
 ): DesktopDetectedTool[] {
+  const key = `${platform}\0${process.env.PATH ?? ""}`;
+  const now = Date.now();
+  if (
+    terminalsCache &&
+    terminalsCache.key === key &&
+    now < terminalsCache.expiresAt
+  ) {
+    return terminalsCache.tools.map((tool) => ({ ...tool }));
+  }
+
+  let tools: DesktopDetectedTool[] = [];
+
   if (platform === "darwin") {
     const ghostty =
       findInPath("ghostty", platform) ??
@@ -169,7 +204,7 @@ export function detectTerminals(
       findInPath("kitty", platform) ??
       (existsPath("/Applications/kitty.app") ? "kitty" : null);
 
-    return [
+    tools = [
       {
         id: "ghostty",
         name: "Ghostty",
@@ -201,9 +236,7 @@ export function detectTerminals(
         available: true,
       },
     ];
-  }
-
-  if (platform === "linux") {
+  } else if (platform === "linux") {
     const linuxSpecs = [
       { id: "ghostty", name: "Ghostty", bin: "ghostty" },
       { id: "kitty", name: "kitty", bin: "kitty" },
@@ -217,7 +250,7 @@ export function detectTerminals(
         bin: "x-terminal-emulator",
       },
     ];
-    return linuxSpecs.map((spec) => {
+    tools = linuxSpecs.map((spec) => {
       const found = findInPath(spec.bin, platform);
       return {
         id: spec.id,
@@ -226,15 +259,13 @@ export function detectTerminals(
         available: Boolean(found),
       };
     });
-  }
-
-  if (platform === "win32") {
+  } else if (platform === "win32") {
     const wt = findInPath("wt", platform);
     const pwsh =
       findInPath("pwsh", platform) ??
       findInPath("powershell", platform) ??
       "powershell.exe";
-    return [
+    tools = [
       {
         id: "wt",
         name: "Windows Terminal",
@@ -250,7 +281,12 @@ export function detectTerminals(
     ];
   }
 
-  return [];
+  terminalsCache = {
+    key,
+    expiresAt: now + TOOL_DETECT_TTL_MS,
+    tools,
+  };
+  return tools.map((tool) => ({ ...tool }));
 }
 
 function validateRemotePath(rawPath: string): string {

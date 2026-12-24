@@ -451,6 +451,7 @@ export class EmbeddedBrowserController {
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
+        spellcheck: false,
       },
     });
     this.view = view;

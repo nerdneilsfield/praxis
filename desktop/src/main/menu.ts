@@ -1,4 +1,4 @@
-import { Menu, type MenuItemConstructorOptions } from "electron";
+import { app, Menu, type MenuItemConstructorOptions } from "electron";
 import type { DesktopWindowManager } from "./window";
 
 export function installApplicationMenu(winMgr: DesktopWindowManager): void {
@@ -100,7 +100,7 @@ export function installApplicationMenu(winMgr: DesktopWindowManager): void {
       submenu: [
         { role: "reload" },
         { role: "forceReload" },
-        { role: "toggleDevTools" },
+        ...(app.isPackaged ? [] : [{ role: "toggleDevTools" as const }]),
         { type: "separator" },
         { role: "resetZoom" },
         { role: "zoomIn" },

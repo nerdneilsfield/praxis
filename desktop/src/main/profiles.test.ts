@@ -410,7 +410,7 @@ describe("SettingsStore", () => {
       preferredTerminal: "ghostty",
       preventSleepWhenBusy: false,
       openAtLogin: true,
-      idleHibernateMinutes: 0,
+      idleHibernateMinutes: 30,
     });
 
     const reloaded = new SettingsStore(dir);
@@ -471,7 +471,7 @@ describe("SettingsStore", () => {
     const dir = makeTempDir();
     const store = new SettingsStore(dir);
 
-    expect(store.getSettings().idleHibernateMinutes).toBe(0);
+    expect(store.getSettings().idleHibernateMinutes).toBe(30);
 
     expect(store.updateSettings({ idleHibernateMinutes: 30 }).idleHibernateMinutes).toBe(30);
     expect(store.updateSettings({ idleHibernateMinutes: -10 }).idleHibernateMinutes).toBe(0);

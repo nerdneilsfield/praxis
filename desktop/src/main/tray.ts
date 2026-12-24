@@ -52,12 +52,20 @@ function formatHostLabel(host: TrayHostSummary): string {
   return `${host.name} (${host.kind}) — ${tags.join(" · ")}`;
 }
 
+const TRAY_UPDATE_DEBOUNCE_MS = 100;
+
 export class DesktopTrayManager {
   private tray: Tray | null = null;
   private contextMenu: Menu | null = null;
   private callbacks: TrayCallbacks | null = null;
   private registeredShortcut: string | null = null;
   private registeredTrigger: (() => void) | null = null;
+  private lastSignature: string | null = null;
+  private updateTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingUpdate: {
+    hosts: TrayHostSummary[];
+    globalShortcut: string;
+  } | null = null;
 
   init(iconPath: string, callbacks: TrayCallbacks): void {
     this.callbacks = callbacks;
@@ -92,7 +100,27 @@ export class DesktopTrayManager {
   update(hosts: TrayHostSummary[], globalShortcut: string): void {
     if (!this.tray) return;
 
-    const { Menu: ElectronMenu } = getElectron();
+    if (this.lastSignature === null) {
+      this.applyUpdate(hosts, globalShortcut);
+      return;
+    }
+
+    this.pendingUpdate = { hosts, globalShortcut };
+    if (this.updateTimer) return;
+
+    this.updateTimer = setTimeout(() => {
+      this.updateTimer = null;
+      const latest = this.pendingUpdate;
+      this.pendingUpdate = null;
+      if (!latest || !this.tray) return;
+      this.applyUpdate(latest.hosts, latest.globalShortcut);
+    }, TRAY_UPDATE_DEBOUNCE_MS);
+    this.updateTimer.unref?.();
+  }
+
+  private applyUpdate(hosts: TrayHostSummary[], globalShortcut: string): void {
+    if (!this.tray) return;
+
     let totalBusy = 0;
     let totalDecisions = 0;
     let crashedCount = 0;
@@ -107,27 +135,45 @@ export class DesktopTrayManager {
     if (totalBusy > 0) tooltipParts.push(`${totalBusy} 运行中`);
     if (totalDecisions > 0) tooltipParts.push(`${totalDecisions} 待审批`);
     if (crashedCount > 0) tooltipParts.push(`${crashedCount} 网关异常`);
-    this.tray.setToolTip(
+    const tooltip =
       tooltipParts.length > 1
         ? `${tooltipParts[0]} — ${tooltipParts.slice(1).join(" · ")}`
-        : "Praxis",
+        : "Praxis";
+
+    const hostItems = hosts.map((host) => ({
+      profileId: host.profileId,
+      label: formatHostLabel(host),
+    }));
+    const hasHibernatable = hosts.some(
+      (h) => !h.hibernated && h.busyCount === 0 && h.decisionCount === 0,
     );
+    const trimmedShortcut = globalShortcut.trim();
+
+    const signature = JSON.stringify([
+      tooltip,
+      hostItems.map((h) => `${h.profileId}\0${h.label}`),
+      hasHibernatable,
+      trimmedShortcut,
+    ]);
+    if (signature === this.lastSignature) {
+      return;
+    }
+    this.lastSignature = signature;
+
+    const { Menu: ElectronMenu } = getElectron();
+    this.tray.setToolTip(tooltip);
 
     const template: MenuItemConstructorOptions[] = [];
 
-    if (hosts.length > 0) {
-      for (const host of hosts) {
+    if (hostItems.length > 0) {
+      for (const host of hostItems) {
         template.push({
-          label: formatHostLabel(host),
+          label: host.label,
           click: () => this.callbacks?.onFocusProfile(host.profileId),
         });
       }
       template.push({ type: "separator" });
     }
-
-    const hasHibernatable = hosts.some(
-      (h) => !h.hibernated && h.busyCount === 0 && h.decisionCount === 0,
-    );
 
     template.push({
       label: "休眠所有空闲后台窗口",
@@ -140,7 +186,6 @@ export class DesktopTrayManager {
       click: () => this.callbacks?.onOpenHub(),
     });
 
-    const trimmedShortcut = globalShortcut.trim();
     if (trimmedShortcut) {
       template.push({
         label: `全局快捷键: ${trimmedShortcut}`,
@@ -230,6 +275,13 @@ export class DesktopTrayManager {
   }
 
   dispose(): void {
+    if (this.updateTimer) {
+      clearTimeout(this.updateTimer);
+      this.updateTimer = null;
+    }
+    this.pendingUpdate = null;
+    this.lastSignature = null;
+
     if (this.registeredShortcut) {
       try {
         getElectron().globalShortcut.unregister(this.registeredShortcut);

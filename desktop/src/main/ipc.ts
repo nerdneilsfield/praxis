@@ -133,7 +133,8 @@ export function registerIpcHandlers(
     patch?: Partial<DesktopSettings>,
   ) => void,
 ): void {
-  const { clipboard, dialog, ipcMain, Notification, shell } = getElectron();
+  const { clipboard, dialog, ipcMain, nativeImage, Notification, shell } =
+    getElectron();
 
   const applyUpdatedSettings = (
     patch: Partial<DesktopSettings>,
@@ -497,28 +498,42 @@ export function registerIpcHandlers(
     });
   });
 
-  ipcMain.handle("desktop:readClipboard", (event) => {
+  ipcMain.handle("desktop:readClipboard", async (event) => {
     if (!resolveProfileEntry(event)) {
       return { text: "", hasImage: false };
     }
-    const text = clipboard.readText();
-    const img = clipboard.readImage();
-    if (!img.isEmpty()) {
-      return {
-        text,
-        hasImage: true,
-        imageDataUrl: img.toDataURL(),
-      };
+    const [text, items] = await Promise.all([
+      clipboard.readText(),
+      clipboard.read(),
+    ]);
+    for (const item of items) {
+      const imageMime = item.types.find((type) => type.startsWith("image/"));
+      if (!imageMime) continue;
+      const payload = await item.getType(imageMime);
+      if (payload instanceof Blob) {
+        const buffer = Buffer.from(await payload.arrayBuffer());
+        const img = nativeImage.createFromBuffer(buffer);
+        if (!img.isEmpty()) {
+          return {
+            text,
+            hasImage: true,
+            imageDataUrl: img.toDataURL(),
+          };
+        }
+      }
     }
     return { text, hasImage: false };
   });
 
-  ipcMain.handle("desktop:writeClipboardText", (event, rawText: unknown) => {
-    if (!resolveProfileEntry(event)) return;
-    if (typeof rawText === "string") {
-      clipboard.writeText(rawText);
-    }
-  });
+  ipcMain.handle(
+    "desktop:writeClipboardText",
+    async (event, rawText: unknown) => {
+      if (!resolveProfileEntry(event)) return;
+      if (typeof rawText === "string") {
+        await clipboard.writeText(rawText);
+      }
+    },
+  );
 
   ipcMain.handle("desktop:listProfiles", (event) => {
     if (!resolveProfileEntry(event)) return [];

@@ -10,7 +10,7 @@ export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
   preferredTerminal: "auto",
   preventSleepWhenBusy: true,
   openAtLogin: false,
-  idleHibernateMinutes: 0,
+  idleHibernateMinutes: 30,
 };
 
 export interface WindowBounds {
@@ -33,6 +33,8 @@ const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
 export class SettingsStore {
   private readonly filePath: string;
+  private cachedFile: StoredSettingsFile | null = null;
+  private cachedStat: { mtimeMs: number; size: number } | null = null;
 
   constructor(storageDir: string) {
     this.filePath = path.join(storageDir, "settings.json");
@@ -98,8 +100,12 @@ export class SettingsStore {
       );
     }
 
-    data.settings = next;
-    this.writeFile(data);
+    const nextData: StoredSettingsFile = {
+      version: 1,
+      settings: next,
+      windowBounds: { ...data.windowBounds },
+    };
+    this.writeFile(nextData);
     return { ...next };
   }
 
@@ -117,16 +123,46 @@ export class SettingsStore {
     }
     const normalized = validateWindowBounds(bounds);
     const data = this.readFile();
-    data.windowBounds[trimmedKey] = normalized;
-    this.writeFile(data);
+    const nextData: StoredSettingsFile = {
+      version: 1,
+      settings: { ...data.settings },
+      windowBounds: {
+        ...data.windowBounds,
+        [trimmedKey]: normalized,
+      },
+    };
+    this.writeFile(nextData);
   }
 
   private readFile(): StoredSettingsFile {
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(this.filePath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        this.cachedFile = null;
+        this.cachedStat = null;
+        return defaultStoredFile();
+      }
+      throw err;
+    }
+
+    if (
+      this.cachedFile &&
+      this.cachedStat &&
+      stat.mtimeMs === this.cachedStat.mtimeMs &&
+      stat.size === this.cachedStat.size
+    ) {
+      return this.cachedFile;
+    }
+
     let raw: string;
     try {
       raw = fs.readFileSync(this.filePath, "utf8");
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        this.cachedFile = null;
+        this.cachedStat = null;
         return defaultStoredFile();
       }
       throw err;
@@ -138,6 +174,8 @@ export class SettingsStore {
     } catch (err) {
       if (err instanceof SyntaxError) {
         this.backupCorruptFile();
+        this.cachedFile = null;
+        this.cachedStat = null;
         return defaultStoredFile();
       }
       throw err;
@@ -145,6 +183,8 @@ export class SettingsStore {
 
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       this.backupCorruptFile();
+      this.cachedFile = null;
+      this.cachedStat = null;
       return defaultStoredFile();
     }
 
@@ -165,11 +205,14 @@ export class SettingsStore {
       }
     }
 
-    return {
+    const data: StoredSettingsFile = {
       version: 1,
       settings,
       windowBounds,
     };
+    this.cachedFile = data;
+    this.cachedStat = { mtimeMs: stat.mtimeMs, size: stat.size };
+    return data;
   }
 
   private backupCorruptFile(): void {
@@ -189,6 +232,9 @@ export class SettingsStore {
       mode: 0o600,
     });
     fs.renameSync(tmpPath, this.filePath);
+    const stat = fs.statSync(this.filePath);
+    this.cachedFile = data;
+    this.cachedStat = { mtimeMs: stat.mtimeMs, size: stat.size };
   }
 }
 
