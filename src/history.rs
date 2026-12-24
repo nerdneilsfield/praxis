@@ -26,8 +26,7 @@ static ORDER: Mutex<()> = Mutex::new(());
 pub use crate::history_types::InboxEntry;
 pub(crate) use crate::history_types::{BoardSession, Event, output_text};
 
-pub(crate) const UNKNOWN: &str =
-    "result unknown: the execution did not finish before the session ended";
+pub(crate) const UNKNOWN: &str = "result unknown: execution started but no result was recorded. It may have completed. Verify its effects before retrying.";
 
 /// The latest goal state of a session, rebuilt from its events.
 #[derive(Clone, Debug, serde::Serialize)]

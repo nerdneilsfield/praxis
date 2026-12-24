@@ -4580,7 +4580,7 @@ impl Session {
 
     fn interrupt(input: &mut Vec<PromptItem>, pending: &mut Vec<(Value, i64, String)>) {
         for (id, seq, turn) in pending.drain(..) {
-            input.push(PromptItem::event(json!({"type":"function_call_output","call_id":id,"output":"interrupted: result unknown"}),seq,turn));
+            input.push(PromptItem::event(json!({"type":"function_call_output","call_id":id,"output":"interrupted before execution started"}),seq,turn));
         }
     }
 
