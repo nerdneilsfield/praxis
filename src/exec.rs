@@ -60,7 +60,6 @@ pub struct Confirmer {
     yes: bool,
     batch: BatchDecision,
     refused: Vec<String>,
-    #[cfg(feature = "local")]
     approved_programs: std::collections::HashSet<(bool, String)>,
 }
 
@@ -222,6 +221,7 @@ fn ask_batch_io(detail: &str, question: &str) -> io::Result<BatchAnswer> {
     Ok(parse_batch_answer(&answer))
 }
 
+#[cfg(feature = "local")]
 fn ask(detail: &str, question: &str) -> Result<bool> {
     Ok(ask_io(detail, question)?)
 }

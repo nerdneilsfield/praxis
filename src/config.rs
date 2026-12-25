@@ -1913,6 +1913,7 @@ impl Permissions {
 }
 
 impl Sandbox {
+    #[cfg(feature = "local")]
     pub(crate) fn allows_unix_sockets(&self) -> bool {
         self.mode == SandboxMode::WorkspaceWrite && self.approval == Approval::Auto && self.network
     }
