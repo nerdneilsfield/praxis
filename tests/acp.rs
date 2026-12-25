@@ -357,11 +357,11 @@ fn session_options_show_and_switch_the_mode() -> Result<()> {
             .send_request(SetSessionConfigOptionRequest::new(
                 session.clone(),
                 "permissions",
-                "default",
+                "low",
             ))
             .block_task()
             .await?;
-        assert_eq!(current(&default_p.config_options, "permissions"), "default");
+        assert_eq!(current(&default_p.config_options, "permissions"), "low");
         let full = cx
             .send_request(SetSessionConfigOptionRequest::new(
                 session,

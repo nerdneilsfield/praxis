@@ -1661,7 +1661,7 @@ impl Tui {
 
 /// Where the session's programs may write and whether they reach the
 /// network, set by the user. The interpreters take it when they start.
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Sandbox {
     pub mode: SandboxMode,
@@ -1669,6 +1669,18 @@ pub struct Sandbox {
     pub gpu: bool,
     pub writable_roots: Vec<PathBuf>,
     pub approval: Approval,
+}
+
+impl Default for Sandbox {
+    fn default() -> Self {
+        Self {
+            mode: SandboxMode::default(),
+            network: true,
+            gpu: true,
+            writable_roots: Vec::new(),
+            approval: Approval::default(),
+        }
+    }
 }
 
 #[derive(
@@ -1715,7 +1727,7 @@ impl SandboxMode {
     }
 }
 
-/// Whether the model may ask to run one program outside the sandbox.
+/// How to handle a request to run outside the sandbox.
 #[derive(
     Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize, schemars::JsonSchema,
 )]
@@ -1723,6 +1735,7 @@ impl SandboxMode {
 pub enum Approval {
     OnRequest,
     #[default]
+    Auto,
     Never,
 }
 
@@ -1730,6 +1743,7 @@ impl Approval {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::OnRequest => "on-request",
+            Self::Auto => "auto",
             Self::Never => "never",
         }
     }
@@ -1764,7 +1778,7 @@ impl Permissions {
             },
         ),
         (
-            "default",
+            "low",
             Self {
                 sandbox: SandboxMode::WorkspaceWrite,
                 approval: Approval::OnRequest,
@@ -1777,7 +1791,7 @@ impl Permissions {
             "auto",
             Self {
                 sandbox: SandboxMode::WorkspaceWrite,
-                approval: Approval::Never,
+                approval: Approval::Auto,
                 network: None,
                 gpu: None,
                 writable_roots: None,
@@ -1795,7 +1809,7 @@ impl Permissions {
         ),
     ];
 
-    /// The preset name, `read-only`, `default`, `auto` or `full-access`.
+    /// The preset name, `read-only`, `low`, `auto` or `full-access`.
     /// With the sandbox off or read-only the approval does not matter: plan
     /// mode forces read-only with `never`, and that still reads as read-only.
     pub fn preset(&self) -> Option<&'static str> {
@@ -1815,10 +1829,8 @@ impl Permissions {
             .find(|(name, _)| *name == raw)
             .map(|(_, preset)| preset.clone())
             .ok_or_else(|| {
-                format!(
-                    "invalid permissions {raw:?}; expected read-only, default, auto or full-access"
-                )
-                .into()
+                format!("invalid permissions {raw:?}; expected read-only, low, auto or full-access")
+                    .into()
             })
     }
 
@@ -1901,6 +1913,10 @@ impl Permissions {
 }
 
 impl Sandbox {
+    pub(crate) fn allows_unix_sockets(&self) -> bool {
+        self.mode == SandboxMode::WorkspaceWrite && self.approval == Approval::Auto && self.network
+    }
+
     pub fn permissions(&self) -> Permissions {
         Permissions {
             sandbox: self.mode,
@@ -6023,7 +6039,7 @@ auto_compact = 0.15
 
 [sandbox]
 mode = "workspace-write"
-network = true
+network = false
 writable_roots = []
 approval = "on-request"
 
@@ -6049,7 +6065,7 @@ name = "magpie/group/night-work"
         let (merged, added) = merge_toml_template(old_user_cfg, GLOBAL_CONFIG).unwrap();
         assert!(merged.contains("# 我的自定义注释"));
         assert!(merged.contains("shell = \"/bin/zsh\""));
-        assert!(merged.contains("network = true"));
+        assert!(merged.contains("network = false"));
         assert!(merged.contains("max_width = 120"));
         assert!(merged.contains("max_running = 8"));
         assert!(merged.contains("name = \"magpie/group/night-work\""));
@@ -6067,8 +6083,8 @@ name = "magpie/group/night-work"
 
         let parsed: Global = toml::from_str(&merged).expect("merged config must deserialize");
         assert_eq!(parsed.execution.shell, "/bin/zsh");
-        assert!(parsed.sandbox.network);
-        assert!(!parsed.sandbox.gpu);
+        assert!(!parsed.sandbox.network);
+        assert!(parsed.sandbox.gpu);
         assert_eq!(parsed.tui.max_width, 120);
         assert_eq!(parsed.tui.images, ImageMode::Auto);
         assert_eq!(parsed.tui.density, Density::Auto);

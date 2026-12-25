@@ -50,7 +50,7 @@ const DecisionCard: React.FC<{ item: PendingDecisionItem }> = ({ item }) => {
     ? Math.max(0, Math.ceil((item.expires_at - nowMs) / 1000))
     : null;
 
-  const submitAnswer = async (accepted: boolean, alsoCancel = false) => {
+  const submitAnswer = async (accepted: boolean, alsoCancel = false, remember = false) => {
     setSubmitting(true);
     setError(null);
     try {
@@ -79,6 +79,7 @@ const DecisionCard: React.FC<{ item: PendingDecisionItem }> = ({ item }) => {
         session_id: item.session_id,
         decision_id: item.decision_id,
         accepted,
+        ...(remember && { remember }),
         answers: normalizedAnswers,
       });
       removeDecision(item.decision_id);
@@ -348,8 +349,19 @@ const DecisionCard: React.FC<{ item: PendingDecisionItem }> = ({ item }) => {
           style={{ background: "var(--ok)", color: "var(--text-inverse)" }}
         >
           <Check size={13} />
-          <span>{item.kind === "question" ? "提交回答" : "批准"}</span>
+          <span>{item.kind === "question" ? "提交回答" : item.kind === "escalate" ? "允许一次" : "批准"}</span>
         </button>
+        {item.kind === "escalate" && (
+          <button
+            type="button"
+            disabled={submitting}
+            title="本会话中，同一解释器再次执行完全相同的命令时自动允许"
+            onClick={() => void submitAnswer(true, false, true)}
+            className="min-h-9 rounded-md border border-[var(--border-subtle)] px-3 text-xs font-medium hover:bg-[var(--ok-soft)] disabled:opacity-50 sm:min-h-7"
+          >
+            本会话记住
+          </button>
+        )}
         <button
           type="button"
           disabled={submitting}

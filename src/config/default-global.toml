@@ -28,10 +28,10 @@ mode = "auto"
 
 [sandbox]
 mode = "workspace-write"
-network = false
-gpu = false
+network = true
+gpu = true
 writable_roots = []
-approval = "never"
+approval = "auto"
 
 [tui]
 fullscreen = true

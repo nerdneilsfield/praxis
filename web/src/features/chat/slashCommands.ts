@@ -47,7 +47,7 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   { name: "/plan", usage: "/plan", desc: "在 Build / Plan 模式间切换", group: "model" },
   {
     name: "/permissions",
-    usage: "/permissions [read-only|default|auto|full-access] [--network] [--gpu]",
+    usage: "/permissions [read-only|low|auto|full-access] [--network] [--gpu]",
     desc: "查看或切换权限预设与网络/GPU授权",
     group: "model",
   },
@@ -161,7 +161,8 @@ export function permissionsPresetControl(
           writable_roots,
         },
       };
-    case "default":
+    case "低权限模式":
+    case "low":
       return {
         set_permissions: {
           sandbox: "workspace-write",
@@ -175,7 +176,7 @@ export function permissionsPresetControl(
       return {
         set_permissions: {
           sandbox: "workspace-write",
-          approval: "never",
+          approval: "auto",
           network,
           gpu,
           writable_roots,
@@ -663,7 +664,7 @@ export async function executeSlashOrBang(
         writable_roots: writable.length > 0 ? writable : null,
       });
       if (!ctrl) {
-        store.pushToast("warn", "无效权限预设，可选: read-only, default, auto, full-access");
+        store.pushToast("warn", "可选的权限预设有 read-only、low、auto 和 full-access");
         return true;
       }
       await applyControl(ctrl);

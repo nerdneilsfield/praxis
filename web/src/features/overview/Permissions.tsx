@@ -15,16 +15,16 @@ interface ShowPermissions {
 function derivePermissionsPreset(p: ShowPermissions | null | undefined): string | null {
   if (!p?.mode || !p?.approval) return null;
   if (p.mode === "read-only") return "read-only";
-  if (p.mode === "workspace-write" && p.approval === "on-request") return "default";
-  if (p.mode === "workspace-write" && p.approval === "never") return "auto";
+  if (p.mode === "workspace-write" && p.approval === "on-request") return "low";
+  if (p.mode === "workspace-write" && p.approval === "auto") return "auto";
   if (p.mode === "off") return "full-access";
   return null;
 }
 
 const presets = [
   { id: "read-only", label: "只读", hint: "工作区只读，仍可写入临时目录。" },
-  { id: "default", label: "默认", hint: "允许写入工作区，越过沙箱限制时可请求批准。" },
-  { id: "auto", label: "自动", hint: "允许写入工作区，越过沙箱限制时直接拒绝。" },
+  { id: "low", label: "低权限模式", hint: "允许写入工作区，越过沙箱限制时可请求批准。" },
+  { id: "auto", label: "自动", hint: "默认使用自动模式。需要在沙箱外执行时自动放行。" },
   { id: "full-access", label: "完全访问", hint: "关闭执行沙箱，命令可使用主机账户的权限。" },
 ];
 
@@ -61,7 +61,7 @@ export function PermissionControls({ permissions, busy, applyControl }: {
       {current && (
         <p className="text-[var(--text-secondary)]">{active?.hint ?? [current.mode, current.approval].join(" · ")}</p>
       )}
-      <div className="flex gap-2">
+      {current?.mode !== "off" && <div className="flex gap-2">
         {(["network", "gpu"] as const).map((key) => (
           <button
             key={key}
@@ -79,7 +79,7 @@ export function PermissionControls({ permissions, busy, applyControl }: {
             {key === "network" ? "网络" : "GPU"} {current?.[key] ? "开" : "关"}
           </button>
         ))}
-      </div>
+      </div>}
     </fieldset>
   );
 }

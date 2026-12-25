@@ -23,6 +23,9 @@ pub struct Args {
     /// Allow network access
     #[arg(long)]
     network: bool,
+    /// Allow connections to local Unix sockets as well.
+    #[arg(long, requires = "network")]
+    unix_sockets: bool,
     /// Allow GPU / accelerator access
     #[arg(long)]
     gpu: bool,
@@ -67,13 +70,14 @@ pub fn run(args: Args) -> Result<()> {
                 }
             })
             .collect();
-        command = restrict(command, &roots, args.network, args.gpu).inspect_err(|error| {
-            tracing::error!(
-                mode = %args.mode.as_str(),
-                error = %error,
-                "sandbox setup failed"
-            );
-        })?;
+        command = restrict(command, &roots, args.network, args.unix_sockets, args.gpu)
+            .inspect_err(|error| {
+                tracing::error!(
+                    mode = %args.mode.as_str(),
+                    error = %error,
+                    "sandbox setup failed"
+                );
+            })?;
     }
     let error = command.exec();
     tracing::error!(
@@ -105,7 +109,13 @@ fn gpu_paths() -> Vec<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn restrict(command: Command, roots: &[PathBuf], network: bool, gpu: bool) -> Result<Command> {
+fn restrict(
+    command: Command,
+    roots: &[PathBuf],
+    network: bool,
+    unix_sockets: bool,
+    gpu: bool,
+) -> Result<Command> {
     use landlock::{
         ABI, AccessFs, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetError, RulesetStatus,
         path_beneath_rules,
@@ -128,7 +138,9 @@ fn restrict(command: Command, roots: &[PathBuf], network: bool, gpu: bool) -> Re
     if status.ruleset == RulesetStatus::NotEnforced {
         return Err("this kernel does not enforce Landlock, so the sandbox cannot start; set [sandbox] mode = \"off\" in config.toml to run programs without it".into());
     }
-    deny_sockets(network)?;
+    if !unix_sockets {
+        deny_sockets(network)?;
+    }
     Ok(command)
 }
 
@@ -171,7 +183,13 @@ fn deny_sockets(network: bool) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn restrict(command: Command, roots: &[PathBuf], network: bool, gpu: bool) -> Result<Command> {
+fn restrict(
+    command: Command,
+    roots: &[PathBuf],
+    network: bool,
+    unix_sockets: bool,
+    gpu: bool,
+) -> Result<Command> {
     const BASE: &str = include_str!("sandbox/seatbelt_base_policy.sbpl");
     const NETWORK: &str = include_str!("sandbox/seatbelt_network_policy.sbpl");
     let mut policy = format!("{BASE}\n(allow file-read*)\n");
@@ -199,8 +217,10 @@ fn restrict(command: Command, roots: &[PathBuf], network: bool, gpu: bool) -> Re
     if network {
         policy.push_str("(allow network-outbound)\n(allow network-inbound)\n");
         policy.push_str(NETWORK);
-        // A Unix socket could reach the daemon or another local service.
-        policy.push_str("(deny network-outbound (remote unix-socket))\n");
+        policy.push_str("(allow network-bind)\n");
+        if !unix_sockets {
+            policy.push_str("(deny network-outbound (remote unix-socket))\n");
+        }
     }
     seatbelt
         .arg("-p")
@@ -233,6 +253,9 @@ pub(crate) fn command(
     command.args(["sandbox", "--mode", policy.mode.as_str()]);
     if policy.network {
         command.arg("--network");
+    }
+    if policy.allows_unix_sockets() {
+        command.arg("--unix-sockets");
     }
     if policy.gpu {
         command.arg("--gpu");

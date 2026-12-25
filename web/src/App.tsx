@@ -191,10 +191,10 @@ function derivePermissionsPreset(p: unknown): string {
   if (typeof obj.preset === "string" && obj.preset) return obj.preset;
   const mode = obj.mode;
   const approval = obj.approval;
-  if (mode === "read-only" && approval === "on-request") return "read-only";
-  if (mode === "workspace-write" && approval === "on-request") return "default";
-  if (mode === "workspace-write" && approval === "never") return "auto";
-  if (mode === "off" && approval === "on-request") return "full-access";
+  if (mode === "read-only") return "read-only";
+  if (mode === "workspace-write" && approval === "on-request") return "low";
+  if (mode === "workspace-write" && approval === "auto") return "auto";
+  if (mode === "off") return "full-access";
   if (typeof mode === "string" && mode) return mode;
   return "";
 }
@@ -3739,7 +3739,7 @@ export const App: React.FC = () => {
                       className="hidden hover:text-[var(--text-primary)] md:inline"
                       title="点击调整权限预设"
                     >
-                      权限:{activePermPreset}
+                      权限 {activePermPreset === "low" ? "低权限模式" : activePermPreset}
                     </button>
                   )}
                   {ctxPct !== null && (

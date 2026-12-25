@@ -289,6 +289,7 @@ pub enum Effect {
         session: String,
         decision: String,
         accepted: bool,
+        remember: bool,
         /// The answers to a question.
         answers: Option<Vec<QuestionAnswer>>,
     },
@@ -3195,6 +3196,7 @@ impl Tab {
             session: self.session.clone().unwrap_or_default(),
             decision: ask.question.id,
             accepted: answers.is_some(),
+            remember: false,
             answers,
         }]
     }
@@ -4158,7 +4160,11 @@ impl Tab {
         match popup {
             Popup::Confirm(confirm) => {
                 let write = confirm.question.kind != ConfirmKind::Revert;
+                let remember = confirm.question.kind == ConfirmKind::Escalate
+                    && matches!(key.code, KeyCode::Char('s' | 'S'))
+                    && !ctrl;
                 let answer = match key.code {
+                    _ if remember => Some(true),
                     KeyCode::Char('y' | 'Y') => Some(true),
                     KeyCode::Char('n' | 'N') | KeyCode::Esc => Some(false),
                     KeyCode::Char('c') if ctrl => Some(false),
@@ -4197,6 +4203,7 @@ impl Tab {
                     session,
                     decision,
                     accepted,
+                    remember,
                     answers: None,
                 }];
                 if ctrl && write {

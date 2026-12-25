@@ -1506,7 +1506,7 @@ export const FileWorkbenchPanel: React.FC<{
           { mode?: string; permissions?: { mode?: string; approval?: string } } | null
         : null;
       if (workspaceRef.current !== workspace) return;
-      const full = show?.mode !== "plan" && show?.permissions?.mode === "off" && show.permissions.approval === "on-request";
+      const full = show?.mode !== "plan" && show?.permissions?.mode === "off";
       if (!full && !window.confirm(`允许只读打开工作区外的文件吗？\n\n${relPath}`)) return;
     }
     if (existing && isTabDirty(existing)) {

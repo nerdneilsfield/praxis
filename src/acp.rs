@@ -402,7 +402,7 @@ async fn config_options(
     let permissions_preset = serde_json::from_value::<Permissions>(show["permissions"].clone())
         .ok()
         .and_then(|p| p.preset())
-        .unwrap_or("default")
+        .unwrap_or("low")
         .to_owned();
     let permission_values: Vec<String> = Permissions::PRESETS
         .iter()
@@ -827,7 +827,7 @@ async fn follow_turn(
                 };
                 // Ordinary forms have no ACP equivalent. Preserve native permission choosers.
                 let decision = if payload["kind"] == "question" && acp_choices(&payload).is_none() {
-                    Some(Ok((false, None)))
+                    Some(Ok((false, false, None)))
                 } else {
                     let mut confirm_fut =
                         std::pin::pin!(confirm(cx, id, confirms, &payload, &call_sent));
@@ -910,7 +910,7 @@ async fn follow_turn(
                 let Some(decision) = decision else {
                     continue;
                 };
-                let (accepted, answers) = decision.as_ref().cloned().unwrap_or_default();
+                let (accepted, remember, answers) = decision.as_ref().cloned().unwrap_or_default();
                 let answer = client
                     .request::<_, DecisionAnswerResult>(
                         "decision/answer",
@@ -918,6 +918,7 @@ async fn follow_turn(
                             session_id: (*id.0).to_owned(),
                             decision_id,
                             accepted,
+                            remember,
                             answers,
                             origin: None,
                         },
@@ -959,7 +960,7 @@ async fn confirm(
     number: usize,
     payload: &Value,
     call_sent: &AtomicBool,
-) -> AcpResult<(bool, Option<Vec<crate::rpc::types::QuestionAnswer>>)> {
+) -> AcpResult<(bool, bool, Option<Vec<crate::rpc::types::QuestionAnswer>>)> {
     let call_id = format!("confirm-{number}");
     let path = payload["paths"][0].as_str().unwrap_or_default();
     let diff = payload["diff"].as_str().unwrap_or_default();
@@ -1005,10 +1006,24 @@ async fn confirm(
             })
             .collect()
     } else {
-        vec![
-            PermissionOption::new("allow", "Allow once", PermissionOptionKind::AllowOnce),
-            PermissionOption::new("reject", "Reject", PermissionOptionKind::RejectOnce),
-        ]
+        let mut options = vec![PermissionOption::new(
+            "allow",
+            "Allow once",
+            PermissionOptionKind::AllowOnce,
+        )];
+        if payload["kind"] == "escalate" {
+            options.push(PermissionOption::new(
+                "remember",
+                "Allow this command for this session",
+                PermissionOptionKind::AllowAlways,
+            ));
+        }
+        options.push(PermissionOption::new(
+            "reject",
+            "Reject",
+            PermissionOptionKind::RejectOnce,
+        ));
+        options
     };
     let request = RequestPermissionRequest::new(
         id.clone(),
@@ -1016,6 +1031,7 @@ async fn confirm(
         options,
     );
     let mut answers = None;
+    let mut remember = false;
     let accepted = match cx.send_request(request).block_task().await {
         Ok(reply) => match &reply.outcome {
             RequestPermissionOutcome::Selected(selected) => {
@@ -1033,7 +1049,9 @@ async fn confirm(
                         });
                     answers.is_some()
                 } else {
-                    &*selected.option_id.0 == "allow"
+                    remember =
+                        payload["kind"] == "escalate" && &*selected.option_id.0 == "remember";
+                    remember || &*selected.option_id.0 == "allow"
                 };
                 if !allowed {
                     tracing::debug!(session_id = %id.0, call_id = %call_id, option_id = %selected.option_id.0, "ACP permission request rejected by client");
@@ -1067,7 +1085,7 @@ async fn confirm(
             ToolCallUpdateFields::new().status(status),
         )),
     )?;
-    Ok((accepted, answers))
+    Ok((accepted, remember, answers))
 }
 
 /// The editor is done with the session. Its work goes on in the daemon; a

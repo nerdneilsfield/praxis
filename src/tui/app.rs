@@ -4991,6 +4991,7 @@ impl App {
                         session,
                         decision,
                         accepted,
+                        remember: false,
                         answers: None,
                     },
                 )],

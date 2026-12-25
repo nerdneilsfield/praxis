@@ -855,7 +855,7 @@ enum SessionOp {
         #[arg(long, conflicts_with = "level")]
         json: bool,
     },
-    /// Set the session permissions: read-only, default, auto or full-access
+    /// Set the session permissions: read-only, low, auto or full-access
     Permissions {
         #[arg(value_parser = permissions_arg)]
         preset: Permissions,

@@ -544,6 +544,48 @@ async fn wait_turn_started(
 }
 
 #[tokio::test]
+async fn new_chats_and_bots_default_to_auto() -> Result<()> {
+    let root = TempDir::new()?;
+    let workspace = root.path.join("ws");
+    let state = root.path.join("state");
+    let config = root.path.join("config.toml");
+    praxis::config::init_global_files(Some(&config), false)?;
+    let _guard = spawn_daemon(&state, &config)?;
+    let client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-rpc-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let _: Value = client
+        .request("workspace/create", json!({"path":workspace, "trust":true}))
+        .await?;
+    for (method, params) in [
+        (
+            "session/create",
+            json!({"workspace":workspace,"config":config}),
+        ),
+        ("bot/create", json!({"name":"local", "workspace":workspace})),
+        ("bot/create", json!({"name":"global"})),
+    ] {
+        let created: SessionCreateResult = client.request(method, &params).await?;
+        let shown: Value = client
+            .request(
+                "session/show",
+                json!({"session_id":created.session_id,"config":config}),
+            )
+            .await?;
+        let permissions = &shown["permissions"];
+        assert_eq!(permissions["mode"], "workspace-write", "{params}");
+        assert_eq!(permissions["approval"], "auto", "{params}");
+        assert_eq!(permissions["network"], true, "{params}");
+        assert_eq!(permissions["gpu"], true, "{params}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn bot_manages_registered_workspaces_and_keeps_its_role() -> Result<()> {
     let root = TempDir::new()?;
     let mut gateway = StubGateway::start()?;
@@ -717,7 +759,7 @@ async fn workspace_bot_only_coordinates_its_own_directory() -> Result<()> {
         )
         .await?;
     let request = gateway.next_request().await?;
-    assert!(request.to_string().contains("this workspace only"));
+    assert!(request.to_string().contains("coordinate chats here"));
     let code = format!(
         r#"import os
 assert os.getcwd() == {sub:?}
@@ -1497,6 +1539,7 @@ async fn rpc_full_turn_queue_decision_and_history() -> Result<()> {
         .request(
             "decision/answer",
             DecisionAnswerParams {
+                remember: false,
                 session_id: first.session_id.clone(),
                 decision_id,
                 accepted: true,
@@ -3756,7 +3799,7 @@ fn call_output(request: &Value) -> Result<String> {
 }
 
 #[tokio::test]
-async fn escalation_runs_outside_the_sandbox_only_when_approved() -> Result<()> {
+async fn low_permissions_remember_only_the_approved_program() -> Result<()> {
     let root = TempDir::new()?;
     let mut gateway = StubGateway::start()?;
     let (workspace, state, config_path, _guard) = setup_gateway_daemon_with(
@@ -3817,6 +3860,7 @@ async fn escalation_runs_outside_the_sandbox_only_when_approved() -> Result<()> 
     assert_eq!(opened["summary"], "write the cache");
     assert_eq!(opened["diff"], escalated);
     let answer = |decision: &Value, accepted| DecisionAnswerParams {
+        remember: false,
         session_id: turn.session_id.clone(),
         decision_id: decision["decision_id"].as_str().unwrap().to_owned(),
         accepted,
@@ -3824,12 +3868,39 @@ async fn escalation_runs_outside_the_sandbox_only_when_approved() -> Result<()> 
         origin: None,
     };
     let _: DecisionAnswerResult = client
-        .request("decision/answer", answer(&opened, true))
+        .request(
+            "decision/answer",
+            DecisionAnswerParams {
+                remember: true,
+                ..answer(&opened, true)
+            },
+        )
         .await?;
     let request = gateway.next_request().await?;
     let output: Value = serde_json::from_str(&call_output(&request)?)?;
     assert_eq!(output["exitCode"], 0, "{output}");
     assert_eq!(output["output"], "ok\n");
+    assert!(outside.exists());
+    fs::remove_file(&outside)?;
+
+    gateway.respond(final_answer("next turn"))?;
+    wait_turn_finished(&mut sub, &turn.turn_id).await?;
+    let turn: TurnStartResult = client
+        .request(
+            "turn/start",
+            json!({
+                "workspace": workspace, "session_id": turn.session_id, "turn":{"message":"repeat"}
+            }),
+        )
+        .await?;
+    gateway.next_request().await?;
+    gateway.respond(call(
+        "remembered",
+        json!({"command": escalated, "escalate": true}),
+    ))?;
+    let request = gateway.next_request().await?;
+    let output: Value = serde_json::from_str(&call_output(&request)?)?;
+    assert_eq!(output["exitCode"], 0, "{output}");
     assert!(outside.exists());
     fs::remove_file(&outside)?;
 
@@ -4305,6 +4376,7 @@ async fn a_background_process_an_escalation_starts_stays_in_the_sandbox() -> Res
     ))?;
     let opened = wait_decision(&mut sub, &turn.turn_id).await?;
     let answer = DecisionAnswerParams {
+        remember: false,
         session_id: turn.session_id.clone(),
         decision_id: opened["decision_id"].as_str().unwrap().to_owned(),
         accepted: true,
@@ -4756,6 +4828,7 @@ async fn a_confined_program_cannot_change_what_an_escalation_runs() -> Result<()
     ))?;
     let opened = wait_decision(&mut sub, &turn.turn_id).await?;
     let answer = DecisionAnswerParams {
+        remember: false,
         session_id: turn.session_id.clone(),
         decision_id: opened["decision_id"].as_str().unwrap().to_owned(),
         accepted: true,
@@ -6390,6 +6463,7 @@ async fn ui_select_form_table_panel_and_legacy_ask_user() -> Result<()> {
         .request(
             "decision/answer",
             DecisionAnswerParams {
+                remember: false,
                 session_id: session.clone(),
                 decision_id: sel_id.clone(),
                 accepted: true,
@@ -6406,6 +6480,7 @@ async fn ui_select_form_table_panel_and_legacy_ask_user() -> Result<()> {
         .request::<_, DecisionAnswerResult>(
             "decision/answer",
             DecisionAnswerParams {
+                remember: false,
                 session_id: session.clone(),
                 decision_id: sel_id,
                 accepted: true,
@@ -6441,6 +6516,7 @@ async fn ui_select_form_table_panel_and_legacy_ask_user() -> Result<()> {
         .request::<_, DecisionAnswerResult>(
             "decision/answer",
             DecisionAnswerParams {
+                remember: false,
                 session_id: session.clone(),
                 decision_id: form_id.clone(),
                 accepted: true,
@@ -6463,6 +6539,7 @@ async fn ui_select_form_table_panel_and_legacy_ask_user() -> Result<()> {
         .request(
             "decision/answer",
             DecisionAnswerParams {
+                remember: false,
                 session_id: session.clone(),
                 decision_id: form_id,
                 accepted: true,
@@ -6491,6 +6568,7 @@ async fn ui_select_form_table_panel_and_legacy_ask_user() -> Result<()> {
         .request(
             "decision/answer",
             DecisionAnswerParams {
+                remember: false,
                 session_id: session.clone(),
                 decision_id: legacy_id,
                 accepted: true,
@@ -6593,6 +6671,7 @@ async fn form_decision_rejects_missing_or_malformed_answers_without_consuming() 
         .request::<_, DecisionAnswerResult>(
             "decision/answer",
             DecisionAnswerParams {
+                remember: false,
                 session_id: session.clone(),
                 decision_id: decision_id.clone(),
                 accepted: true,
@@ -6612,6 +6691,7 @@ async fn form_decision_rejects_missing_or_malformed_answers_without_consuming() 
         .request::<_, DecisionAnswerResult>(
             "decision/answer",
             DecisionAnswerParams {
+                remember: false,
                 session_id: session.clone(),
                 decision_id: decision_id.clone(),
                 accepted: true,
@@ -6631,6 +6711,7 @@ async fn form_decision_rejects_missing_or_malformed_answers_without_consuming() 
         .request::<_, DecisionAnswerResult>(
             "decision/answer",
             DecisionAnswerParams {
+                remember: false,
                 session_id: session.clone(),
                 decision_id: decision_id.clone(),
                 accepted: true,
@@ -6654,6 +6735,7 @@ async fn form_decision_rejects_missing_or_malformed_answers_without_consuming() 
         .request::<_, DecisionAnswerResult>(
             "decision/answer",
             DecisionAnswerParams {
+                remember: false,
                 session_id: session.clone(),
                 decision_id: decision_id.clone(),
                 accepted: true,
@@ -6677,6 +6759,7 @@ async fn form_decision_rejects_missing_or_malformed_answers_without_consuming() 
         .request(
             "decision/answer",
             DecisionAnswerParams {
+                remember: false,
                 session_id: session.clone(),
                 decision_id: decision_id.clone(),
                 accepted: true,
@@ -6696,6 +6779,7 @@ async fn form_decision_rejects_missing_or_malformed_answers_without_consuming() 
         .request::<_, DecisionAnswerResult>(
             "decision/answer",
             DecisionAnswerParams {
+                remember: false,
                 session_id: session,
                 decision_id,
                 accepted: true,
@@ -10619,6 +10703,7 @@ allow = ["read", "message"]
                     .request(
                         "decision/answer",
                         DecisionAnswerParams {
+                            remember: false,
                             session_id: sid.clone(),
                             decision_id: did,
                             accepted: false,
@@ -10758,6 +10843,7 @@ allow = ["read", "message"]
                 .request(
                     "decision/answer",
                     DecisionAnswerParams {
+                        remember: false,
                         session_id: auto_created.session_id.clone(),
                         decision_id: payload["decision_id"].as_str().unwrap().into(),
                         accepted: true,
@@ -10837,6 +10923,7 @@ allow = ["read", "message"]
                     .request(
                         "decision/answer",
                         DecisionAnswerParams {
+                            remember: false,
                             session_id: sid.clone(),
                             decision_id: did,
                             accepted: true,

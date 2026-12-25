@@ -4053,6 +4053,20 @@ fn session_sandbox_override_changes_execution_and_notes_the_model() -> Result<()
     let daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
     let session = settle(&layout, &mut gateway, "prepare")?;
 
+    let proc = resume(&layout, &gateway.base_url(), &session, "write a cache file")?;
+    gateway.request(Duration::from_secs(10))?;
+    let args = json!({"command": "echo cached > \"$HOME/cache.txt\"", "escalate": true});
+    gateway.respond(json!([{"type":"function_call", "name":"shell", "call_id":"cache", "arguments":args.to_string()}]))?;
+    let result = gateway.request(Duration::from_secs(10))?;
+    assert_eq!(
+        fs::read_to_string(layout.home.join("cache.txt"))?,
+        "cached\n",
+        "{}",
+        tool_blob(&result)
+    );
+    gateway.respond(final_answer("cached"))?;
+    finish(proc)?;
+
     let applied = rpc_request(
         &layout.state,
         "control/apply",

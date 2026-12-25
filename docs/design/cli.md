@@ -59,7 +59,7 @@ praxis host <宿主操作>                       只供回合内的程序使用
 
 `--remote <HOST>` 启动 `ssh -T -- <HOST> praxis daemon proxy` 在标准输入输出上运行 JSON-RPC 协议，不与 `--foreground` 同时使用，也不加载本机配置或访问本机状态目录；远端模式下需要工作区的命令要求显式传 `--workspace`。`daemon proxy` 把标准输入输出与本机 `daemon.sock` 双向转发；`daemon schema` 输出全部请求、结果与通知的 JSON Schema。关闭默认 `local` feature、启用 `web` feature 编译的 `praxis-remote` 瘦客户端（支持 Windows、macOS 与 Linux）强制要求 `--remote` 或 `PRAXIS_REMOTE`，命令树只保留可经远端 Daemon 执行的入口：`exec`（不含 `--foreground`）、`sessions`、`--list-sessions`、`--list-workspaces`、`daemon status|stop`、`search`、`history around`、`handoff`、`agent`、`artifacts read`、`skill`、`logs`（不含 `--follow`）、`web`（完整支持 `--token`、`--trust-proxy`、`--trust-proxies`、`--trust-clients`/`--trust-client`、`--allowed-origin`、`--dev-origin`、`--allow-daemon-stop`、`--no-qr`、`--no-auth`、`--unsafe-no-auth` 及对应 `PRAXIS_WEB_*` 环境变量）、`acp`、`open` 与远程 TUI。
 
-`--session`、`--last`（二者互斥）、`--model`、`--effort` 和 `--base-url` 出现在根命令、`chat`、`grill` 和 `exec` 上，用来决定要打开或续接的会话以及新会话的模型配置。`--permissions <PRESET>` 是全局选项，取 `read-only`、`default`、`auto` 或 `full-access`，为这条命令新建的会话设置权限（创建后立即写入 `sandbox_changed`）。
+`--session`、`--last`（二者互斥）、`--model`、`--effort` 和 `--base-url` 出现在根命令、`chat`、`grill` 和 `exec` 上，用来决定要打开或续接的会话以及新会话的模型配置。`--permissions <PRESET>` 是全局选项，取 `read-only`、`low`、`auto` 或 `full-access`，为这条命令新建的会话设置权限（创建后立即写入 `sandbox_changed`）。
 
 `praxis chat` 始终以紧凑 inline 快聊模式运行（强制 `fullscreen = false`、不恢复主 TUI 标签且 `tabs_dir = None`），保留首问、追问、图片附件、`--session`/`--last`、原生滚动复制及完整工具与权限体系，退出时保留终端回滚区中的最终答案。所有交互 TUI（全屏、inline 与 `praxis chat`，无论空闲还是忙碌）遵循统一的退出继续会话约定：正常退出并恢复终端后，只要存在有效 `session_id`，就在标准错误打印醒目的“继续会话”与独立一行严格 POSIX 单引号转义、可直接粘贴执行的续聊命令（按入口使用 `praxis`、`praxis chat` 或远端精简版 `praxis-remote`，保留 `--workspace`、`--remote` 以及显式传入的 `--config`、`--state-dir`、`--model`；绝不输出 `--base-url`、API key、token 或其他密钥）。没有有效会话时不打印无效命令；若退出时仍有后台回合运行，`turn continues in background` 仅打印一次（位于续聊命令前）。
 
@@ -153,7 +153,7 @@ praxis host <宿主操作>                       只供回合内的程序使用
 
 ### 确认约定
 
-`refine`、`distill` 和 `revert` 在修改工作区或记忆文件前需要确认。标准输入是终端时，在标准错误展示差异并询问（同时可通过已授权 TUI 或远程 Bridge 的 `decision/answer` 应答）；标准输入不是终端时一律拒绝，并在标准错误列出被拒绝的路径后以退出码 `1` 失败。`--yes` 接受这些文件写入与撤销确认，但从不批准模型程序的 sandbox 越权（`escalate` 仅在终端询问，无终端时拒绝）。普通消息回合不需要逐次确认，模型执行程序的权限边界由项目信任、`[sandbox]` 和文件撤销机制守住，见 [Core](core.md)。
+`refine`、`distill` 和 `revert` 在修改工作区或记忆文件前需要确认。标准输入是终端时，在标准错误展示差异并询问（同时可通过已授权 TUI 或远程 Bridge 的 `decision/answer` 应答）；标准输入不是终端时一律拒绝，并在标准错误列出被拒绝的路径后以退出码 `1` 失败。`--yes` 接受这些文件写入与撤销确认，但从不批准模型程序的 sandbox 越权（`auto` 自动允许，低权限模式仅在终端询问，无终端时拒绝）。普通消息回合不需要逐次确认，模型执行程序的权限边界由项目信任、`[sandbox]` 和文件撤销机制守住，见 [Core](core.md)。
 
 ## 终端样式与纯文本控制
 
@@ -165,7 +165,7 @@ praxis host <宿主操作>                       只供回合内的程序使用
 
 回合内的 Bash 和 Python 程序通过 `praxis host` 调用宿主能力，例如 `praxis host output lines`、`praxis host agent spawn`、`praxis host session fold --through 20`。完整列表见 [Core 的宿主接口](core.md#哪些能力仍然需要宿主)。
 
-`host` 是固定的命名空间。环境变量 `PRAXIS_HOST` 与 `PRAXIS_CALL_TOKEN` 只提供回连地址与凭据，不劫持其他 CLI 子命令的参数解析。因此模型在程序里运行 `praxis exec` 或 `praxis sessions` 时，含义和在用户终端里完全相同；不过 sandbox 禁止新建 Unix socket，这些命令在 sandbox 内连不上 Daemon，见 [Core](core.md#sandbox-与越权)。`praxis host` 在回合外运行时报错，明确限制它只能在执行中的程序里使用。所有宿主子命令统一输出单行 JSON。
+`host` 是固定的命名空间。环境变量 `PRAXIS_HOST` 与 `PRAXIS_CALL_TOKEN` 只提供回连地址与凭据，不劫持其他 CLI 子命令的参数解析。因此模型在程序里运行 `praxis exec` 或 `praxis sessions` 时，含义和在用户终端里完全相同；低权限和只读模式限制 Unix socket，这些命令在 sandbox 内连不上 Daemon，见 [Core](core.md#sandbox-与越权)。`praxis host` 在回合外运行时报错，明确限制它只能在执行中的程序里使用。所有宿主子命令统一输出单行 JSON。
 
 ## 环境与诊断
 

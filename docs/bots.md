@@ -40,14 +40,16 @@ Web 和 Desktop 的 **Bots** 页面有 **全局** 和 **当前工作区** 两个
 
 ## 修改 Bot 权限
 
+新安装后，普通 Chat、工作区 Bot 和全局 Bot 都默认使用 `auto`，可使用网络、Unix socket 和 GPU，模型请求在沙箱外执行时自动放行。全局 Bot 可以直接处理项目文件，也可以委派给项目 Chat。已有的 `[sandbox]` 配置会继续用于新会话。
+
 在 Web 或 Desktop 打开 **Bots → 目标 Bot → 权限**，也可以在 Bot 对话中发送 `/permissions` 或 `/trust`。Plan 模式下工作区只读，先切换到 Build 再选择执行权限。执行权限只影响当前 Bot，工作区 Bot 可查看和调度的会话范围保持不变。
 
-0.7.6 的 Web 和 Desktop 还没有这个按钮。可以直接在 Bot 输入框中发送以下命令，TUI 也支持这些命令。
+以下命令适用于新版 Web、Desktop 和 TUI。
 
 | 需要 | 命令 |
 | --- | --- |
-| 允许联网和写入工作区，越界时直接拒绝 | `/permissions auto --network` |
-| 允许写入工作区，越界时可申请批准 | `/permissions default` |
+| 自动允许沙箱外执行 | `/permissions auto` |
+| 低权限模式，可允许一次或在本会话记住同一命令 | `/permissions low` |
 | 关闭执行沙箱，允许命令使用主机账户权限 | `/permissions full-access` |
 | 信任或撤销信任 | `/trust on` 或 `/trust off` |
 

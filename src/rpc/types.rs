@@ -780,6 +780,9 @@ pub struct DecisionAnswerParams {
     pub session_id: String,
     pub decision_id: String,
     pub accepted: bool,
+    /// Remember an accepted escalation for this command and interpreter in this session.
+    #[serde(default)]
+    pub remember: bool,
     /// The answers to a `question` decision, one per question in order.
     #[serde(default)]
     pub answers: Option<Vec<QuestionAnswer>>,

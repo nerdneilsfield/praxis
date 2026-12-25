@@ -805,7 +805,7 @@ fn status_bar(app: &App, width: u16, sidebar: bool) -> Line<'static> {
     let permissions = app.effective_permissions();
     let (perm_sym, perm_style) = match permissions.preset() {
         Some("read-only") => ("RO", theme::fg(theme::palette().warn)),
-        Some("default") => ("RW", theme::muted()),
+        Some("low") => ("LOW", theme::muted()),
         Some("auto") => ("AUTO", theme::fg(theme::palette().violet)),
         Some("full-access") => (
             "FULL",
@@ -1095,6 +1095,9 @@ fn hint_line(
 ) -> Line<'static> {
     let items = menu.map_or(&[][..], |(items, _)| items.as_slice());
     let keys = match app.popups.last() {
+        Some(Popup::Confirm(c)) if c.question.kind == ConfirmKind::Escalate => {
+            "y 允许一次 · s 本会话记住 · n/Esc 拒绝"
+        }
         Some(Popup::Confirm(_)) => "y 接受 · n/Esc 拒绝 · PgUp/PgDn 滚动",
         Some(Popup::Ask(ask)) if ask.item().is_form() => {
             "↑↓/Tab 字段 · ←→ 选项 · Ctrl+S 提交 · Esc 拒绝"
@@ -1254,7 +1257,14 @@ fn inline_popup(
             );
             let revert = confirm.question.kind == ConfirmKind::Revert;
             let mut line = vec![
-                Span::styled("y 接受", theme::fg(theme::palette().ok)),
+                Span::styled(
+                    if confirm.question.kind == ConfirmKind::Escalate {
+                        "y 允许一次 · s 本会话记住"
+                    } else {
+                        "y 接受"
+                    },
+                    theme::fg(theme::palette().ok),
+                ),
                 Span::styled(
                     format!(
                         " · n/Esc 拒绝{}",

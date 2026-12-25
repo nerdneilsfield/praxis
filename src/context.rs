@@ -202,7 +202,7 @@ fn read_document(scope: &str, kind: &str, path: &Path) -> Result<Document> {
 }
 
 /// What the programs may do, as the model reads it.
-fn sandbox_note(sandbox: &Sandbox) -> String {
+pub(crate) fn sandbox_note(sandbox: &Sandbox) -> String {
     let writable = match sandbox.mode {
         SandboxMode::Off => {
             return "\nPrograms run with the user's privileges, without a sandbox.".into();
@@ -219,7 +219,9 @@ fn sandbox_note(sandbox: &Sandbox) -> String {
         }
         SandboxMode::ReadOnly => "/tmp and $TMPDIR".into(),
     };
-    let network = if sandbox.network {
+    let network = if sandbox.allows_unix_sockets() {
+        "Network access and Unix sockets are allowed"
+    } else if sandbox.network {
         "Network access is allowed, but not Unix sockets"
     } else {
         "Network access is blocked, including Unix sockets"
@@ -230,6 +232,9 @@ fn sandbox_note(sandbox: &Sandbox) -> String {
         ""
     };
     let escalation = match sandbox.approval {
+        Approval::Auto => {
+            "For work beyond these paths, set escalate=true directly. It runs automatically outside the sandbox in a fresh process starting in the workspace. Use absolute paths."
+        }
         Approval::OnRequest => {
             "When a program needs more, call the tool again with escalate=true and a one-line justification. If the user approves, it runs once outside the sandbox in a fresh process that shares no variables, imports or working directory with the persistent interpreter."
         }
@@ -245,7 +250,7 @@ fn tools() -> Vec<Value> {
         "type":"function","name":name,"description":description,
         "parameters":{"type":"object","properties":{
             (arg):{"type":"string"},"timeout_ms":{"type":"integer","description":"Optional hard limit in milliseconds. Without a configured or explicit limit, shell defaults to 600000 ms and Python has no limit. Allow enough time for builds and agent waits."},"reset":{"type":"boolean","description":"Restart this interpreter first, dropping its variables and working directory."},
-            "escalate":{"type":"boolean","description":"Run this once outside the sandbox after the user approves. It runs in a fresh process that does not share variables, imports or working directory with the persistent interpreter."},
+            "escalate":{"type":"boolean","description":"Run this once outside the sandbox according to the active approval policy. It runs in a fresh process that does not share variables, imports or working directory with the persistent interpreter."},
             "justification":{"type":"string","description":"With escalate: why this program needs to leave the sandbox, shown to the user."}
         },"required":[arg],"additionalProperties":false}
     })).collect()

@@ -65,6 +65,19 @@ fn writes_stay_in_the_workspace_and_no_socket_connects() {
     }
     let run = sandbox(workspace.path(), &["--network"], &tcp);
     assert_eq!(String::from_utf8_lossy(&run.stdout), "connected\n");
+    let run = sandbox(
+        workspace.path(),
+        &["--network", "--unix-sockets"],
+        &format!(
+            "{unix}\nserver = socket.socket()\nserver.bind(('127.0.0.1', 0))\nserver.listen()"
+        ),
+    );
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "connected\n");
 }
 
 #[test]

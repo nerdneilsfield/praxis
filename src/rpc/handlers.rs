@@ -724,6 +724,7 @@ pub(super) fn decision_answer(
         &params.decision_id,
         daemon::Reply {
             accepted: params.accepted,
+            remember: params.remember,
             answers: params.answers.map(|answers| json!(answers)),
             origin: origin_json(params.origin.as_ref()),
         },

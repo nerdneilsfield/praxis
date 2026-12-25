@@ -230,7 +230,7 @@ impl Question {
             ConfirmKind::Revert => "确认撤销".into(),
             ConfirmKind::Auto => format!("确认启动自主模式 · {}", self.path),
             ConfirmKind::Question => format!("提问 · {}", self.path),
-            ConfirmKind::Escalate => format!("允许在 sandbox 外运行一次 · {}", self.path),
+            ConfirmKind::Escalate => format!("在沙箱外运行 · {}", self.path),
             ConfirmKind::AcpPermission => format!("ACP 权限确认 · {}", self.path),
         }
     }
@@ -1088,8 +1088,8 @@ impl PermissionsEdit {
             })
             .unwrap_or_default();
         Self {
-            network: current.network.unwrap_or(false),
-            gpu: current.gpu.unwrap_or(false),
+            network: current.network.unwrap_or(true),
+            gpu: current.gpu.unwrap_or(true),
             writable,
             focus: 0,
         }
@@ -1635,15 +1635,11 @@ pub const PRESETS: [(&str, &str, &str); 4] = [
         "只能写临时目录 · 网络按配置 · 越权需确认",
     ),
     (
-        "default",
-        "默认",
+        "low",
+        "低权限模式",
         "可写工作区与临时目录 · 网络按配置 · 越权需确认",
     ),
-    (
-        "auto",
-        "自动",
-        "可写工作区与临时目录 · 不询问越权 · 可继续开放网络 / GPU / 目录",
-    ),
+    ("auto", "自动", "默认 · 需要在沙箱外运行时自动放行"),
     ("full-access", "完全访问", "不隔离，可写任意位置 · 不询问"),
 ];
 

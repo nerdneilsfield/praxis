@@ -5318,7 +5318,7 @@ fn permissions_command_sets_a_preset_and_the_info_bar_shows_it() {
         op,
         crate::ControlOp::SetPermissions {
             sandbox: crate::config::SandboxMode::WorkspaceWrite,
-            approval: crate::config::Approval::Never,
+            approval: crate::config::Approval::Auto,
             network: None,
             gpu: None,
             writable_roots: None,
@@ -5330,7 +5330,7 @@ fn permissions_command_sets_a_preset_and_the_info_bar_shows_it() {
         "sandbox_changed",
         json!({
             "mode": "workspace-write",
-            "approval": "never",
+            "approval": "auto",
             "network": true,
             "gpu": true,
             "writable_roots": ["/tmp/data"]
@@ -5359,7 +5359,7 @@ fn permissions_picker_auto_opens_capability_grants_and_applies() {
         panic!("expected permissions picker");
     };
     assert!(picker.kind == popup::PickerKind::Permissions);
-    // Select "auto" (index 2: read-only, default, auto, full-access).
+    // Select "auto" (index 2: read-only, low, auto, full-access).
     picker.selected = 2;
     let effects = app.key(key(KeyCode::Enter));
     assert!(effects.is_empty());
@@ -5386,7 +5386,7 @@ fn permissions_picker_auto_opens_capability_grants_and_applies() {
         op,
         crate::ControlOp::SetPermissions {
             sandbox: crate::config::SandboxMode::WorkspaceWrite,
-            approval: crate::config::Approval::Never,
+            approval: crate::config::Approval::Auto,
             network: Some(true),
             gpu: Some(true),
             writable_roots: Some(roots),

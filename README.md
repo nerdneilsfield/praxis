@@ -77,7 +77,7 @@ praxis --help
 
 ## 快速开始
 
-> 警告：模型生成的命令与钩子默认在 `[sandbox]`（`workspace-write`、`approval = "never"`，即 `auto` 权限预设）限制下运行，Linux 使用 Landlock 与 seccomp，macOS 使用 Seatbelt，只允许写入工作区、`/tmp`、`$TMPDIR` 及显式配置的 `writable_roots`，禁止联网与新建 Unix socket。但读权限仍覆盖当前操作系统用户可读的文件，且 `full-access` 预设（或 `[sandbox].mode = "off"`）、批准 `escalate` 越权请求，以及受信任项目 `.praxis/mcp.json` 中的本地 `stdio` MCP 启动命令都不经过此限制。只在信任的项目中执行 `praxis trust allow`，并在全局 `[execution].env_exclude` 中过滤需要隔离的环境变量。
+> 新安装的普通 Chat、工作区 Bot 和全局 Bot 默认使用 `auto`。网络、Unix socket 和 GPU 默认开启。模型请求在工作区外运行命令时，Praxis 自动放行，该命令可以读写当前系统账户有权访问的文件。选择 `/permissions low` 可逐条确认或记住同一命令，`/permissions full-access` 则让程序从启动时就使用账户权限。已有配置继续生效。详见[执行权限](docs/configuration.md)。
 
 1. 配置模型认证（或直接接入本地模型平台）
 

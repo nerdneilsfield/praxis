@@ -34,7 +34,7 @@
 | 全局选项 | `--config <FILE>` | 指定全局配置文件路径，默认为 `$HOME/.config/praxis/config.toml` |
 | 全局选项 | `--state-dir <DIR>` | 指定状态目录，默认为 `$HOME/.local/state/praxis`（仅在启用 `local` feature 的构建中提供） |
 | 全局选项 | `--remote <HOST>` | 经 SSH 连接远端 Daemon；也可由 `PRAXIS_REMOTE` 指定 |
-| 全局选项 | `--permissions <PRESET>` | 为这条命令新建的会话设置权限：`read-only`、`default`、`auto` 或 `full-access`；创建后立即写入 `sandbox_changed`。适用于 TUI 新会话、`praxis chat` 与 `praxis exec` |
+| 全局选项 | `--permissions <PRESET>` | 为这条命令新建的会话设置权限：`read-only`、`low`、`auto` 或 `full-access`；创建后立即写入 `sandbox_changed`。适用于 TUI 新会话、`praxis chat` 与 `praxis exec` |
 | 全局选项 | `-h`, `--help` | 输出命令行帮助 |
 | 全局选项 | `-V`, `--version` | 输出版本号 |
 | 根命令选项 | `--list-sessions` | 列出已知会话（未传 `--workspace` 时列出全部工作区）并退出（与 `--list-workspaces`、`--session`、`--last`、`[PROMPT]` 及子命令互斥） |
@@ -112,7 +112,7 @@
 | `worktree show` / `worktree remove [--force]` | `show` 查看子会话 worktree 检出路径、自创建起的改动、未合并提交与活动作业；`remove` 删除子会话的 Git worktree 目录并保留分支（忙碌时拒绝；移除后该会话及从它分叉的会话保留只读历史，不再受理新回合） |
 | `todo show [--json]` / `todo set [<TEXT>...]` / `todo update <ID> [--status <STATUS>] [--text <TEXT>]` | 查看或替换该会话的 Todo 列表；`set` 把每个参数作为 `pending` 项，`update` 修改指定项的 `status` 或文本 |
 | `plan [build\|plan]` | 切换会话的 build / plan 模式；省略模式时按当前模式切换（空闲时立即写入，回合进行中随下次模型请求写入） |
-| `permissions <PRESET>` | 设置会话的权限预设：`read-only`、`default`、`auto` 或 `full-access`（经 `control/apply` 的 `set_permissions`；回合进行中也可用，下一次模型请求会收到说明） |
+| `permissions <PRESET>` | 设置会话的权限预设：`read-only`、`low`、`auto` 或 `full-access`（经 `control/apply` 的 `set_permissions`；回合进行中也可用，下一次模型请求会收到说明） |
 
 > 警示：当子会话的 worktree 目录仍有未提交改动或相对父工作区 `HEAD` 有未合并提交时，`praxis session <ID> worktree remove` 默认拒绝移除。传入 `--force` 会直接删除该目录内尚未提交或未合并的文件改动且无法恢复，运行前先提交或合并需要的分支修改。
 
@@ -246,7 +246,7 @@ TUI 有两种屏幕模式，由 `config.toml` 的 `[tui].fullscreen` 选择（�
 | 选择框 | `/login`、`/model`、`/schedule`、`/permissions`、`/trust`、`Ctrl+P` | `↑` / `↓` 移动，`PgUp` / `PgDn` 翻页（标题显示 `第 n/m 页 · k 项`），`Enter` 选中，`Esc` 关闭，顶部搜索行按输入做模糊匹配并按得分排序（多个词须全部匹配；`/` 命令菜单同样模糊匹配，名称前缀匹配者在前）；输入 `@` 打开工作区文件（递归 `workspace/complete`）与历史会话（`@session:<id>`）补全；`Ctrl+P` 会话按工作区分组，标题行不可选中；`/login` 列出已保存账户（选中即激活）、未认证 provider、`add named account` 与 `custom provider` 入口；`/schedule` 列出当前会话的定时任务并按 `d` 删除；`/permissions` 交互式选择 `只读`、`默认`、`自动`、`完全访问` 并切换会话级 `network`、`gpu`、`writable_roots` 授权（选中即发 `control/apply`）；信息栏始终显示当前有效预设（plan 模式显示 `只读`），与预设都不符的组合显示 `sandbox <mode> · <approval>`；`Ctrl+P` 列出当前 `project` 顶层会话与等待决定的子会话，并标注运行状态、待决定事项、失败状态、待交付消息数及子会话折叠计数（`▸ N 个子会话`），按 `Ctrl+A` 切换是否显示已归档会话（标注 `[archived]`） |
 | 登录表单 | `/login` 选中 API key provider、`add named account` 或 `custom provider` | 在 TUI 内逐项填写 provider、账户名、base URL、API 格式与 API key，key 以圆点遮盖；`Tab` / `↑` / `↓` 切换字段，`Enter` 进入下一项，在最后一项按 `Enter` 提交，`Esc` 取消。OAuth 登录不离开 TUI：授权链接与验证码显示在对话中，后台等待浏览器完成，等待期间按 `Esc` 取消。登录成功后，没有模型的标签页改用该 provider 的默认模型；provider 没有默认模型时打开模型选择框 |
 | 分页器 | `Ctrl+T`、`/diff` | `q` / `Esc` 关闭；`↑` / `k`、`↓` / `j` 逐行滚动；`PageUp`、`PageDown` / `Space` 翻页；`Home` / `g`、`End` / `G` 跳到首尾；`←` / `h`、`→` / `l` 横向滚动长代码行 |
-| 确认框 | 写入、越权与撤销审批 | `y` / `Y` 同意，`n` / `N` 或 `Esc` 拒绝，`↑` / `↓` 与 `PageUp` / `PageDown` 滚动预览内容。越权审批的标题为“允许在 sandbox 外运行一次 · 理由”，正文是完整程序。在写入或越权确认时按 `Ctrl+C` 会拒绝并同时取消回合；在撤销确认时按 `Ctrl+C` 仅拒绝 |
+| 确认框 | 写入、越权与撤销审批 | `y` / `Y` 同意，`n` / `N` 或 `Esc` 拒绝，`↑` / `↓` 与 `PageUp` / `PageDown` 滚动预览内容。低权限模式的沙箱外执行确认显示完整程序，`y` 允许一次，`s` 在本会话记住同一解释器的相同命令。在写入或越权确认时按 `Ctrl+C` 会拒绝并同时取消回合；在撤销确认时按 `Ctrl+C` 仅拒绝 |
 | 提问框 | 模型调用 `praxis.ask_user` | 每页一题，`←` / `→` 或 `Tab` / `Shift+Tab` 换题，`↑` / `↓` 移动。单选题 `Enter` 选中并跳到下一道未答的题；多选题 `Space` 勾选、`Enter` 确认本题。最后一项“其他”按 `Enter`（多选题也可按 `Space`）进入多行输入，`Enter` 确定，`Shift+Enter` 换行，`Esc` 放弃这次输入并恢复原来的选择。没有选项的题直接打开这个输入框，`Alt+E` 在自适应、半屏、全屏高度间切换。题干和选项说明完整换行显示，放不下时 `PageUp` / `PageDown` 或滚轮滚动，正在输入答案时也滚动题目，`↑` / `↓` 会把光标所在选项滚进视野。全部答完后提交；同时有几个提问时逐个弹出；`Esc` 或 `Ctrl+C` 拒绝回答。全屏模式下可以点击选项，效果同单选的 `Enter`、多选的 `Space`。看板上的 `a` 只能拒绝提问，回答要到会话的标签页里 |
 | 看板 | `Ctrl+G` / `/board` | `↑` / `k`、`↓` / `j` 选择会话，`Tab` 切换分格模式，`Space` 勾选或取消关注（分格最多同时展示 4 个会话进度），`Enter` 在标签页中打开，`m` 发送 `queue` 消息，`s` 发送 `steer` 补充，`x` 取消活动回合，`a` 应答当前待决定事项，`Esc` 退出看板。看板里，自上次查看后有回合结束或新决定的会话在列表行末标 `● 新`；选中会话的进度区顶部给出自上次查看起的摘要（完成与失败的回合数、执行次数与失败数、待回答的问题与决定，以及最近答复的最后一行）。摘要由已读取的记录直接算出，不调用模型；“上次查看”只记在本次 TUI 运行的内存里，TUI 启动前已有的记录一律算已看过。历史记录不含结构化的文件改动和检查结果，摘要因此不统计它们。 |
 | Todo 编辑框 | `/todo` | `↑` / `↓` 选择，`a` 新增，`e` 或 `Enter` 编辑文本，`p` 设置所选条目的阶段（文本框预填当前阶段，留空表示无阶段），`d` 删除，`Space` 在 `pending` → `in_progress` → `done` 间切换，`Shift+↑` / `Shift+↓` 移动条目；添加或编辑文本时 `Enter` 保存、`Esc` 取消；空闲时直接修改并记录，回合进行中经 steer 队列由运行中的回合在下次模型请求前写入并通知模型 |

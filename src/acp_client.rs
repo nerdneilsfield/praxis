@@ -366,7 +366,7 @@ impl AcpAgentKind {
             | "trust-all"
             | "skip-permissions-unsafe" => Some("full-access"),
             "auto" | "auto-high" | "auto-medium" => Some("auto"),
-            "default" | "ask" | "off" | "normal" => Some("default"),
+            "low" | "default" | "ask" | "off" | "normal" => Some("low"),
             "read-only" | "deny" | "plan" => Some("read-only"),
             _ => None,
         }
@@ -415,7 +415,7 @@ impl AcpAgentKind {
                 .iter()
                 .any(|opt| opt.id == PRAXIS_PERMISSIONS_CONFIG_ID)
         {
-            let preset = perms.preset().unwrap_or("default");
+            let preset = perms.preset().unwrap_or("low");
             let (name, current_value, choices) = match self {
                 Self::OpenCode | Self::Kilo => {
                     let cur = match preset {
@@ -700,8 +700,8 @@ impl AcpAgentKind {
                             ),
                         },
                         AcpConfigChoice {
-                            value: "default".to_owned(),
-                            name: "Ask".to_owned(),
+                            value: "low".to_owned(),
+                            name: "Low permissions".to_owned(),
                             description: Some(
                                 "Prompt for approval when the agent requests permission."
                                     .to_owned(),
@@ -798,7 +798,7 @@ impl AcpAgentKind {
         Vec::new()
     }
 
-    /// Map a Praxis permission preset (`read-only`, `default`, `auto`, `full-access`)
+    /// Map a Praxis permission preset (`read-only`, `low`, `auto`, `full-access`)
     /// to the agent's native `(config_id, value)` option when advertised.
     pub fn map_praxis_preset(
         self,
@@ -816,20 +816,20 @@ impl AcpAgentKind {
             let candidates: &[&str] = match (self, preset) {
                 (Self::Copilot, "full-access") => &["on"],
                 (Self::Copilot, "auto") => &["auto"],
-                (Self::Copilot, "default" | "read-only") => &["off"],
+                (Self::Copilot, "low" | "read-only") => &["off"],
                 (Self::Gemini | Self::Qwen, "full-access") => &["yolo"],
                 (Self::Gemini | Self::Qwen, "auto") => &["auto_edit", "auto-edit"],
-                (Self::Gemini | Self::Qwen, "default") => &["default"],
+                (Self::Gemini | Self::Qwen, "low") => &["default"],
                 (Self::Gemini | Self::Qwen, "read-only") => &["plan"],
                 (Self::FactoryDroid, "full-access") => {
                     &["skip-permissions-unsafe", "high", "auto-high"]
                 }
                 (Self::FactoryDroid, "auto") => &["auto-high", "high", "auto-medium", "medium"],
-                (Self::FactoryDroid, "default") => &["default", "normal", "low", "off"],
+                (Self::FactoryDroid, "low") => &["default", "normal", "low", "off"],
                 (Self::FactoryDroid, "read-only") => &["read-only", "off"],
                 (Self::Pi, "full-access") => &["full-access", "yolo", "allow", "bypass", "on"],
                 (Self::Pi, "auto") => &["auto", "auto-edit", "auto_edit"],
-                (Self::Pi, "default") => &["default", "ask", "normal", "off"],
+                (Self::Pi, "low") => &["default", "ask", "normal", "off"],
                 (Self::Pi, "read-only") => &["read-only", "plan", "deny", "off"],
                 (_, "full-access") => &[
                     "full-access",
@@ -841,7 +841,7 @@ impl AcpAgentKind {
                     "skip-permissions-unsafe",
                 ],
                 (_, "auto") => &["auto", "auto_edit", "auto-edit", "auto-high"],
-                (_, "default") => &["default", "off", "ask", "normal"],
+                (_, "low") => &["default", "off", "ask", "normal"],
                 (_, "read-only") => &["read-only", "plan", "off"],
                 _ => &[],
             };
@@ -862,57 +862,55 @@ impl AcpAgentKind {
 
         let candidates: &[&str] = match (self, preset) {
             (Self::Codex, "read-only") => &["read-only"],
-            (Self::Codex, "default") => &["workspace-write", "default"],
+            (Self::Codex, "low") => &["workspace-write", "default"],
             (Self::Codex, "auto") => &["agent", "auto"],
             (Self::Codex, "full-access") => &["agent-full-access", "full-access"],
 
             (Self::Claude, "read-only") => &["plan"],
-            (Self::Claude, "default") => &["default"],
+            (Self::Claude, "low") => &["default"],
             (Self::Claude, "auto") => &["auto", "acceptEdits"],
             (Self::Claude, "full-access") => &["bypassPermissions", "bypass"],
 
             (Self::CommandCode, "read-only") => &["plan"],
-            (Self::CommandCode, "default") => &["default"],
+            (Self::CommandCode, "low") => &["default"],
             (Self::CommandCode, "auto") => &["dont-ask", "auto-accept"],
             (Self::CommandCode, "full-access") => &["bypass"],
 
             (Self::Agy, "read-only") => &["plan"],
-            (Self::Agy, "default") => &["default"],
+            (Self::Agy, "low") => &["default"],
             (Self::Agy, "auto") => &["auto", "accept-edits"],
             (Self::Agy, "full-access") => &["auto"],
 
             (Self::Gemini | Self::Qwen, "read-only") => &["plan"],
-            (Self::Gemini | Self::Qwen, "default") => &["default"],
+            (Self::Gemini | Self::Qwen, "low") => &["default"],
             (Self::Gemini | Self::Qwen, "auto") => &["auto_edit", "auto-edit", "auto"],
             (Self::Gemini | Self::Qwen, "full-access") => &["yolo"],
 
             (Self::Goose, "read-only") => &["chat", "approve"],
-            (Self::Goose, "default") => &["approve"],
+            (Self::Goose, "low") => &["approve"],
             (Self::Goose, "auto") => &["smart_approve", "smart-approve", "auto"],
             (Self::Goose, "full-access") => &["auto"],
 
             (Self::Cline, "read-only") => &["plan"],
-            (Self::Cline, "default") => &["act", "default"],
+            (Self::Cline, "low") => &["act", "default"],
             (Self::Cline, "auto") => &["dontAsk", "act"],
             (Self::Cline, "full-access") => &["bypassPermissions", "yolo", "act"],
 
             (Self::FactoryDroid, "read-only") => &["plan", "read-only", "off"],
-            (Self::FactoryDroid, "default") => &["default", "normal", "low"],
+            (Self::FactoryDroid, "low") => &["default", "normal", "low"],
             (Self::FactoryDroid, "auto") => &["auto-high", "high", "auto-medium", "medium"],
             (Self::FactoryDroid, "full-access") => {
                 &["skip-permissions-unsafe", "auto-high", "high"]
             }
 
             (Self::Cursor, "read-only") => &["plan", "ask"],
-            (Self::Cursor, "default" | "auto" | "full-access") => &["agent"],
+            (Self::Cursor, "low" | "auto" | "full-access") => &["agent"],
 
             (Self::OpenCode | Self::Kilo, "read-only") => &["plan"],
-            (Self::OpenCode | Self::Kilo, "default" | "auto" | "full-access") => {
-                &["build", "general"]
-            }
+            (Self::OpenCode | Self::Kilo, "low" | "auto" | "full-access") => &["build", "general"],
 
             (Self::Pi, "read-only") => &["read-only", "plan", "ask"],
-            (Self::Pi, "default") => &["default", "normal", "ask", "build", "code"],
+            (Self::Pi, "low") => &["default", "normal", "ask", "build", "code"],
             (Self::Pi, "auto") => &["auto", "auto-edit", "auto_edit", "build", "code"],
             (Self::Pi, "full-access") => &[
                 "full-access",
@@ -924,12 +922,12 @@ impl AcpAgentKind {
             ],
 
             (Self::Kimi, "read-only") => &["plan", "read-only"],
-            (Self::Kimi, "default") => &["default", "manual"],
+            (Self::Kimi, "low") => &["default", "manual"],
             (Self::Kimi, "auto") => &["auto"],
             (Self::Kimi, "full-access") => &["yolo", "auto"],
 
             (_, "read-only") => &["read-only", "plan"],
-            (_, "default") => &["default", "workspace-write", "manual", "approve", "build"],
+            (_, "low") => &["default", "workspace-write", "manual", "approve", "build"],
             (_, "auto") => &[
                 "auto",
                 "agent",
@@ -988,13 +986,13 @@ impl AcpAgentKind {
         match self {
             Self::OpenCode | Self::Kilo | Self::Cursor if is_mode_opt => match low.as_str() {
                 "plan" | "ask" | "read-only" => Some("read-only"),
-                "build" | "general" | "agent" | "code" => Some("default"),
+                "build" | "general" | "agent" | "code" => Some("low"),
                 _ => None,
             },
             Self::Copilot if is_perm_opt => match low.as_str() {
                 "on" => Some("full-access"),
                 "auto" => Some("auto"),
-                "off" => Some("default"),
+                "off" => Some("low"),
                 _ => None,
             },
             Self::Copilot if is_mode_opt => {
@@ -1003,20 +1001,20 @@ impl AcpAgentKind {
                 } else if low.ends_with("#plan") || low == "plan" {
                     Some("read-only")
                 } else if low.ends_with("#agent") || low == "agent" {
-                    Some("default")
+                    Some("low")
                 } else {
                     None
                 }
             }
             Self::Agy if is_mode_opt => match low.as_str() {
                 "plan" => Some("read-only"),
-                "default" | "accept-edits" | "auto" => Some("default"),
+                "default" | "accept-edits" | "auto" => Some("low"),
                 _ => None,
             },
             Self::Goose if is_mode_opt => match low.as_str() {
                 "auto" => Some("full-access"),
                 "smart_approve" | "smart-approve" => Some("auto"),
-                "approve" => Some("default"),
+                "approve" => Some("low"),
                 "chat" => Some("read-only"),
                 _ => None,
             },
@@ -1026,7 +1024,7 @@ impl AcpAgentKind {
                 }
                 "auto" | "auto-edit" | "auto_edit" => Some("auto"),
                 "read-only" | "plan" | "deny" => Some("read-only"),
-                "default" | "normal" | "ask" | "off" => Some("default"),
+                "default" | "normal" | "ask" | "off" => Some("low"),
                 _ => None,
             },
             _ => match low.as_str() {
@@ -1043,7 +1041,7 @@ impl AcpAgentKind {
                 | "auto-high" | "auto-medium" => Some("auto"),
                 "read-only" | "plan" | "deny" => Some("read-only"),
                 "workspace-write" | "default" | "accept-edits" | "acceptedits" | "auto-accept"
-                | "normal" | "off" => Some("default"),
+                | "normal" | "off" => Some("low"),
                 _ => None,
             },
         }
@@ -1057,84 +1055,6 @@ impl AcpAgentKind {
             && (opt.options.is_empty() || opt.options.iter().any(|c| c.value == value))
             && self.sync_praxis_preset_from_option(&opt.id, opt.category.as_deref(), value)
                 == Some(preset)
-    }
-
-    /// Whether an incoming `session/request_permission` from this agent should
-    /// be auto-approved without blocking on a manual decision prompt.
-    pub fn should_auto_approve(
-        self,
-        options: &[AcpConfigOption],
-        effective_perms: &crate::config::Permissions,
-    ) -> bool {
-        if effective_perms.sandbox == crate::config::SandboxMode::Off {
-            return true;
-        }
-        if effective_perms.sandbox == crate::config::SandboxMode::ReadOnly
-            || effective_perms.approval == crate::config::Approval::OnRequest
-        {
-            return false;
-        }
-        // Only treat Praxis `auto` (WorkspaceWrite + Never) as blanket auto-approve
-        // when the agent lacks native security levels. Agents with native tiers
-        // (e.g. Codex `Auto review`, Claude `Auto`, Copilot `Assisted`, AGY `Auto`,
-        // Gemini `Auto Edit`) decide internally what to auto-approve and only send
-        // `session/request_permission` when escalating to the user.
-        if !Self::has_native_security_option(options)
-            && effective_perms.sandbox == crate::config::SandboxMode::WorkspaceWrite
-            && effective_perms.approval == crate::config::Approval::Never
-        {
-            return true;
-        }
-        if let Some(perm_opt) = options.iter().find(|opt| {
-            opt.category.as_deref() == Some("permissions")
-                || opt.id.eq_ignore_ascii_case("permissions")
-                || opt.id.eq_ignore_ascii_case("allow_all")
-                || opt.id.eq_ignore_ascii_case("approval_mode")
-                || opt.id.eq_ignore_ascii_case("autonomy")
-        }) {
-            let cur = perm_opt.current_value.to_ascii_lowercase();
-            if matches!(
-                cur.as_str(),
-                "on" | "yolo" | "full-access" | "allow" | "trust-all" | "skip-permissions-unsafe"
-            ) {
-                return true;
-            }
-            if self == Self::Pi
-                && matches!(cur.as_str(), "auto" | "auto-edit" | "auto_edit")
-                && effective_perms.sandbox == crate::config::SandboxMode::WorkspaceWrite
-                && effective_perms.approval == crate::config::Approval::Never
-            {
-                return true;
-            }
-        }
-        if let Some(mode_opt) = options.iter().find(|opt| {
-            opt.category.as_deref() == Some("mode") || opt.id.eq_ignore_ascii_case("mode")
-        }) {
-            let cur = mode_opt.current_value.to_ascii_lowercase();
-            if self == Self::Goose && cur == "auto" {
-                return true;
-            }
-            if self == Self::Pi
-                && matches!(cur.as_str(), "auto" | "auto-edit" | "auto_edit")
-                && effective_perms.sandbox == crate::config::SandboxMode::WorkspaceWrite
-                && effective_perms.approval == crate::config::Approval::Never
-            {
-                return true;
-            }
-            return matches!(
-                cur.as_str(),
-                "agent-full-access"
-                    | "bypass"
-                    | "bypasspermissions"
-                    | "yolo"
-                    | "full-access"
-                    | "dont-ask"
-                    | "dontask"
-                    | "skip-permissions-unsafe"
-                    | "trust-all"
-            ) || cur.ends_with("#autopilot");
-        }
-        false
     }
 }
 
@@ -3429,7 +3349,7 @@ for line in sys.stdin:
                     })
                     .collect(),
             };
-        let default_perms = crate::config::Permissions::parse("default").unwrap();
+        let low_perms = crate::config::Permissions::parse("low").unwrap();
         let full_perms = crate::config::Permissions::parse("full-access").unwrap();
 
         // Codex exposes native read-only / workspace-write / agent / agent-full-access without duplicate permissions dropdown.
@@ -3441,7 +3361,7 @@ for line in sys.stdin:
             "workspace-write",
             &["read-only", "workspace-write", "agent", "agent-full-access"],
         )];
-        codex.augment_config_options(&mut codex_opts, &default_perms);
+        codex.augment_config_options(&mut codex_opts, &low_perms);
         assert_eq!(codex_opts.len(), 1);
         assert_eq!(
             codex.map_praxis_preset("full-access", &codex_opts),
@@ -3455,15 +3375,6 @@ for line in sys.stdin:
             codex.sync_praxis_preset_from_option("mode", Some("mode"), "agent-full-access"),
             Some("full-access")
         );
-        let auto_perms = crate::config::Permissions::parse("auto").unwrap();
-        let codex_auto_review = vec![mk_opt(
-            "mode",
-            Some("mode"),
-            "agent",
-            &["read-only", "workspace-write", "agent", "agent-full-access"],
-        )];
-        assert!(!codex.should_auto_approve(&codex_auto_review, &auto_perms));
-        assert!(codex.should_auto_approve(&codex_auto_review, &full_perms));
 
         // GitHub Copilot exposes native `allow_all` (Manual / Assisted / Allow All).
         let copilot = AcpAgentKind::detect(Some("Copilot"), Some("copilot"));
@@ -3486,7 +3397,7 @@ for line in sys.stdin:
                 &["off", "auto", "on"],
             ),
         ];
-        copilot.augment_config_options(&mut copilot_opts, &default_perms);
+        copilot.augment_config_options(&mut copilot_opts, &low_perms);
         assert_eq!(copilot_opts.len(), 2);
         assert_eq!(
             copilot.map_praxis_preset("full-access", &copilot_opts),
@@ -3546,7 +3457,7 @@ for line in sys.stdin:
             "default",
             &["default", "auto-accept", "plan", "dont-ask", "bypass"],
         )];
-        cc.augment_config_options(&mut cc_opts, &default_perms);
+        cc.augment_config_options(&mut cc_opts, &low_perms);
         assert_eq!(cc_opts.len(), 1);
         assert_eq!(
             cc.map_praxis_preset("full-access", &cc_opts),
@@ -3805,15 +3716,13 @@ for line in sys.stdin:
         );
 
         // OpenCode detection, normalization (agent -> mode, variant -> thought_level, model -> model),
-        // preset mapping, and auto-approve behavior.
+        // and preset mapping.
         assert_eq!(
             AcpAgentKind::detect(Some("open-code"), Some("custom")),
             AcpAgentKind::OpenCode
         );
         let oc = AcpAgentKind::detect(Some("OpenCode"), Some("opencode"));
         assert_eq!(oc, AcpAgentKind::OpenCode);
-        let read_only = crate::config::Permissions::parse("read-only").unwrap();
-        let default_perms = crate::config::Permissions::parse("default").unwrap();
         let auto_perms = crate::config::Permissions::parse("auto").unwrap();
         let full_perms = crate::config::Permissions::parse("full-access").unwrap();
 
@@ -3845,21 +3754,17 @@ for line in sys.stdin:
             oc.map_praxis_preset("full-access", &oc_opts),
             Some(("agent".into(), "Build".into()))
         );
-        assert!(oc.should_auto_approve(&oc_opts[..3], &full_perms));
-        assert!(oc.should_auto_approve(&oc_opts[..3], &auto_perms));
-        assert!(!oc.should_auto_approve(&oc_opts[..3], &default_perms));
-        assert!(!oc.should_auto_approve(&oc_opts[..3], &read_only));
         assert_eq!(
             oc.sync_praxis_preset_from_option("agent", Some("mode"), "Plan"),
             Some("read-only")
         );
         assert_eq!(
             oc.sync_praxis_preset_from_option("agent", Some("mode"), "Build"),
-            Some("default")
+            Some("low")
         );
         assert_eq!(
             oc.sync_praxis_preset_from_option("agent", Some("mode"), "general"),
-            Some("default")
+            Some("low")
         );
         assert_eq!(
             AcpAgentKind::Cursor.sync_praxis_preset_from_option("mode", Some("mode"), "ask"),
@@ -3867,7 +3772,7 @@ for line in sys.stdin:
         );
         assert_eq!(
             AcpAgentKind::Cursor.sync_praxis_preset_from_option("mode", Some("mode"), "agent"),
-            Some("default")
+            Some("low")
         );
         assert_eq!(
             AcpAgentKind::Kilo.sync_praxis_preset_from_option("mode", Some("mode"), "read-only"),
@@ -3875,7 +3780,7 @@ for line in sys.stdin:
         );
         assert_eq!(
             AcpAgentKind::Kilo.sync_praxis_preset_from_option("mode", Some("mode"), "code"),
-            Some("default")
+            Some("low")
         );
 
         // Pi thinking normalization, model option, presets, and auto-approve rules.
@@ -3899,17 +3804,13 @@ for line in sys.stdin:
         assert_eq!(pi_opts[1].category.as_deref(), Some("model"));
         assert_eq!(pi_opts[2].id, PRAXIS_PERMISSIONS_CONFIG_ID);
         assert_eq!(pi_opts[2].current_value, "full-access");
-        assert!(pi.should_auto_approve(&pi_opts[..2], &full_perms));
-        assert!(pi.should_auto_approve(&pi_opts[..2], &auto_perms));
-        assert!(!pi.should_auto_approve(&pi_opts[..2], &default_perms));
-        assert!(!pi.should_auto_approve(&pi_opts[..2], &read_only));
 
         // Pi with native mode/permissions option maps presets and honors auto vs on-request/read-only.
         let pi_native_auto = vec![mk_opt(
             "mode",
             Some("mode"),
             "auto",
-            &["read-only", "default", "auto", "full-access"],
+            &["read-only", "low", "auto", "full-access"],
         )];
         assert_eq!(
             pi.map_praxis_preset("read-only", &pi_native_auto),
@@ -3927,9 +3828,6 @@ for line in sys.stdin:
             pi.sync_praxis_preset_from_option("mode", Some("mode"), "auto"),
             Some("auto")
         );
-        assert!(pi.should_auto_approve(&pi_native_auto, &auto_perms));
-        assert!(!pi.should_auto_approve(&pi_native_auto, &default_perms));
-        assert!(!pi.should_auto_approve(&pi_native_auto, &read_only));
 
         // Directory segment named "pi" must not misclassify another agent as Pi.
         assert_eq!(
@@ -3940,27 +3838,6 @@ for line in sys.stdin:
             AcpAgentKind::detect(Some("Custom Agent"), Some("/opt/pi/my-bot")),
             AcpAgentKind::Generic
         );
-
-        // Restricted Praxis effective permissions (read-only / Plan / on-request) block auto-approve
-        // even when native ACP options are set to full-access/yolo.
-        let plan_ro = crate::config::Permissions {
-            sandbox: crate::config::SandboxMode::ReadOnly,
-            approval: crate::config::Approval::Never,
-            network: None,
-            gpu: None,
-            writable_roots: None,
-        };
-        let yolo_mode = vec![mk_opt(
-            "mode",
-            Some("mode"),
-            "yolo",
-            &["default", "auto_edit", "yolo", "plan"],
-        )];
-        let gemini = AcpAgentKind::Gemini;
-        assert!(gemini.should_auto_approve(&yolo_mode, &full_perms));
-        assert!(!gemini.should_auto_approve(&yolo_mode, &read_only));
-        assert!(!gemini.should_auto_approve(&yolo_mode, &plan_ro));
-        assert!(!gemini.should_auto_approve(&yolo_mode, &default_perms));
 
         // OpenCode `task` subagent extraction (spawn & resume) + Pi `subagent` extraction.
         let oc_task = serde_json::json!({
@@ -4108,11 +3985,11 @@ for line in sys.stdin:
                 Some("mode"),
                 "https://agentclientprotocol.com/protocol/session-modes#agent",
             ),
-            Some("default")
+            Some("low")
         );
         assert_eq!(
             copilot.sync_praxis_preset_from_option("mode", Some("mode"), "agent"),
-            Some("default")
+            Some("low")
         );
         assert_eq!(
             copilot.sync_praxis_preset_from_option(
@@ -4131,12 +4008,12 @@ for line in sys.stdin:
             Some("read-only")
         );
         assert_eq!(
-            copilot.map_praxis_preset("default", &opts_with_off),
+            copilot.map_praxis_preset("low", &opts_with_off),
             Some(("allow_all".into(), "off".into()))
         );
         assert_eq!(
             copilot.sync_praxis_preset_from_option("allow_all", Some("permissions"), "off"),
-            Some("default")
+            Some("low")
         );
     }
 

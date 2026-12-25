@@ -60,14 +60,15 @@ pub struct Confirmer {
     yes: bool,
     batch: BatchDecision,
     refused: Vec<String>,
+    #[cfg(feature = "local")]
+    approved_programs: std::collections::HashSet<(bool, String)>,
 }
 
 impl Confirmer {
     pub fn new(yes: bool) -> Self {
         Self {
             yes,
-            batch: BatchDecision::Prompt,
-            refused: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -162,35 +163,23 @@ impl Confirmer {
         .await
     }
 
-    fn outside(&mut self, justification: &str, code: &str) -> Result<bool> {
+    fn ask_outside(detail: &str) -> io::Result<(bool, bool)> {
         if !io::stdin().is_terminal() {
-            let s = crate::cli_style::Style::stderr();
-            eprintln!(
-                "{} escalation: standard input is not a terminal",
-                s.error("refused")
-            );
-            return Ok(false);
+            eprintln!("refused escalation: standard input is not a terminal");
+            return Ok((false, false));
         }
-        ask(
-            &format!("{justification}\n{code}"),
-            "run this once outside the sandbox?",
-        )
+        show(detail);
+        eprint!("Run outside the sandbox? [y once / s this command for this session / N] ");
+        io::stderr().flush()?;
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer)?;
+        let remember = answer.trim().eq_ignore_ascii_case("s");
+        Ok((remember || accept_answer(&answer), remember))
     }
 
-    async fn outside_async(&mut self, justification: &str, code: &str) -> Result<bool> {
-        if !io::stdin().is_terminal() {
-            let s = crate::cli_style::Style::stderr();
-            eprintln!(
-                "{} escalation: standard input is not a terminal",
-                s.error("refused")
-            );
-            return Ok(false);
-        }
-        ask_async(
-            format!("{justification}\n{code}"),
-            "run this once outside the sandbox?".to_owned(),
-        )
-        .await
+    async fn outside_async(&mut self, justification: &str, code: &str) -> Result<(bool, bool)> {
+        let detail = format!("{justification}\n{code}");
+        Ok(tokio::task::spawn_blocking(move || Self::ask_outside(&detail)).await??)
     }
 
     /// Fail when a confirmation was refused for lack of a terminal.
@@ -254,8 +243,16 @@ impl Approver for Confirmer {
         self.path(path, diff)
     }
 
-    fn escalate(&mut self, _python: bool, code: &str, justification: &str) -> Result<bool> {
-        self.outside(justification, code)
+    fn escalate(&mut self, python: bool, code: &str, justification: &str) -> Result<bool> {
+        let key = (python, code.to_owned());
+        if self.approved_programs.contains(&key) {
+            return Ok(true);
+        }
+        let (accepted, remember) = Self::ask_outside(&format!("{justification}\n{code}"))?;
+        if remember {
+            self.approved_programs.insert(key);
+        }
+        Ok(accepted)
     }
 }
 
@@ -831,12 +828,15 @@ async fn answer_decision(
 ) -> Result<()> {
     let diff = payload["diff"].as_str().unwrap_or_default();
     // Structured questions need the TUI; `exec` declines them.
+    let mut remember = false;
     let accepted = match payload["kind"].as_str() {
         Some("question") => false,
         Some("escalate") => {
-            confirm
+            let (allowed, session) = confirm
                 .outside_async(payload["summary"].as_str().unwrap_or_default(), diff)
-                .await?
+                .await?;
+            remember = session;
+            allowed
         }
         Some("undo") => confirm.undo_async(diff).await?,
         Some("auto") => {
@@ -855,6 +855,7 @@ async fn answer_decision(
         session_id,
         payload["decision_id"].as_str().unwrap_or_default(),
         accepted,
+        remember,
     )
     .await
 }
@@ -864,6 +865,7 @@ async fn send_decision_answer(
     session_id: &str,
     decision_id: &str,
     accepted: bool,
+    remember: bool,
 ) -> Result<()> {
     match client
         .request::<_, DecisionAnswerResult>(
@@ -872,6 +874,7 @@ async fn send_decision_answer(
                 session_id: session_id.to_owned(),
                 decision_id: decision_id.to_owned(),
                 accepted,
+                remember,
                 answers: None,
                 origin: None,
             },
@@ -1204,6 +1207,7 @@ pub async fn revert_rpc(
                             session_id,
                             payload["decision_id"].as_str().unwrap_or_default(),
                             accepted,
+                            false,
                         )
                         .await?;
                     }

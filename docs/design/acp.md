@@ -27,7 +27,7 @@
 
 ## 会话配置项
 
-`session/new` 与 `session/load` 的响应带四个下拉式 `configOptions`：`model`（类别 model，取模型目录里的 `<provider>/<id>`，当前模型不在目录里时补在最前）、`mode`（类别 mode，`build` 或 `plan`）、`effort`（类别 thought_level，`default` 加各推理强度）与 `permissions`（`read-only`、`default`、`auto`、`full-access`）。编辑器用 `session/set_config_option` 修改，`acp` 把它翻译成与 TUI 的 `/model`、`/plan`、`/effort`、`/permissions` 相同的 `control/apply`，再返回更新后的完整配置项；`effort` 取 `default` 时去掉会话级覆盖，回到配置文件的默认值。计划获批使会话从 `plan` 切回 `build` 或权限变更时，服务端主动通知编辑器更新配置项。
+`session/new` 与 `session/load` 的响应带四个下拉式 `configOptions`：`model`（类别 model，取模型目录里的 `<provider>/<id>`，当前模型不在目录里时补在最前）、`mode`（类别 mode，`build` 或 `plan`）、`effort`（类别 thought_level，`default` 加各推理强度）与 `permissions`（`read-only`、`low`、`auto`、`full-access`）。编辑器用 `session/set_config_option` 修改，`acp` 把它翻译成与 TUI 的 `/model`、`/plan`、`/effort`、`/permissions` 相同的 `control/apply`，再返回更新后的完整配置项；`effort` 取 `default` 时去掉会话级覆盖，回到配置文件的默认值。计划获批使会话从 `plan` 切回 `build` 或权限变更时，服务端主动通知编辑器更新配置项。
 
 ## 事件到 `session/update`
 
@@ -59,7 +59,7 @@
 
 取消只停止回合，已完成的调用和写入仍是事实，与 [TUI](tui.md) 里取消的含义一致。`session/cancel` 之后回合照常记录 `turn_cancelled`，`session/prompt` 以 `cancelled` 返回。
 
-Daemon 要求确认写文件（例如 `refine`）、撤销修改（`undo`）、开启自主模式（`auto`）或放行越权执行（`escalate`）时，会话写入 `decision_opened`。`acp` 按类型发出对应 `tool_call`（`write` 的 `kind` 为 `edit`、标题为 `Write <path>`、内容为差异；`undo` 的 `kind` 为 `edit`、标题为 `Undo changes: <summary>`；`auto` 的 `kind` 为 `execute`、标题为 `Start autonomous mode: <summary>`；`escalate` 的 `kind` 为 `execute`、标题为 `Run outside the sandbox: <summary>`、内容为程序源码），再发 `session/request_permission`，选项是允许一次（`allow`）和拒绝（`reject`），编辑器的回答经 Daemon 的 `decision/answer` 提交。只有选中 `allow` 才回答接受；编辑器取消或连接断开都回答拒绝。其他人先回答时，Daemon 返回 `already_resolved`，编辑器的后到回答不再生效。回合等待期间，待决定事项不因编辑器断开而关闭，仍可在终端或远程渠道应答，见 [Daemon](daemon.md)。
+Daemon 要求确认写文件（例如 `refine`）、撤销修改（`undo`）、开启自主模式（`auto`）或放行越权执行（`escalate`）时，会话写入 `decision_opened`。`acp` 按类型发出对应 `tool_call`（`write` 的 `kind` 为 `edit`、标题为 `Write <path>`、内容为差异；`undo` 的 `kind` 为 `edit`、标题为 `Undo changes: <summary>`；`auto` 的 `kind` 为 `execute`、标题为 `Start autonomous mode: <summary>`；`escalate` 的 `kind` 为 `execute`、标题为 `Run outside the sandbox: <summary>`、内容为程序源码），再发 `session/request_permission`，选项是允许一次（`allow`）和拒绝（`reject`），编辑器的回答经 Daemon 的 `decision/answer` 提交。沙箱外执行还提供 `remember`，选中后在本会话记住该命令。选中 `allow` 则仅批准本次；编辑器取消或连接断开都回答拒绝。其他人先回答时，Daemon 返回 `already_resolved`，编辑器的后到回答不再生效。回合等待期间，待决定事项不因编辑器断开而关闭，仍可在终端或远程渠道应答，见 [Daemon](daemon.md)。
 
 ## 暂不支持
 

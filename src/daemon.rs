@@ -260,6 +260,7 @@ struct Subscriber {
 #[derive(Clone)]
 pub(crate) struct Reply {
     pub(crate) accepted: bool,
+    pub(crate) remember: bool,
     pub(crate) answers: Option<Value>,
     pub(crate) origin: Option<Value>,
 }
@@ -274,6 +275,7 @@ pub(crate) struct Entry {
     pub(crate) working: bool,
     pub(crate) undoing: bool,
     pub(crate) decisions: HashMap<String, Answer>,
+    approved_programs: HashSet<(bool, String)>,
     queue: VecDeque<InboxMessage>,
     /// Model-requested refine/distill turns to run after the current turn.
     ops: VecDeque<TurnOp>,
@@ -2701,8 +2703,6 @@ fn drive_acp_turn(
             crate::acp_client::AcpEvent::Permission(perm) => {
                 let chooser = crate::acp_client::is_chooser_permission_request(&perm.options);
                 let auto_approve = !chooser && {
-                    let kind =
-                        crate::acp_client::AcpAgentKind::detect(handle.agent_name(), Some(profile));
                     let is_plan =
                         history::session_mode(&svc.state, active.id()).ok() == Some(Mode::Plan);
                     let session_override = history::session_permissions(&svc.state, active.id())
@@ -2713,7 +2713,7 @@ fn drive_acp_turn(
                         session_override.as_ref(),
                         &config.sandbox.permissions(),
                     );
-                    kind.should_auto_approve(&handle.config_options(), &effective)
+                    matches!(effective.preset(), Some("auto" | "full-access"))
                 };
                 let decision = if !handle.is_alive() || turn.cancellation.is_cancelled() {
                     crate::acp_client::AcpPermissionReply::Cancelled
@@ -10615,6 +10615,9 @@ impl Decider<'_> {
             self.wait(&answer, slot, deadline);
         };
         let mut resolved = json!({"decision_id": id, "accepted": reply.accepted});
+        if reply.accepted && reply.remember && kind == "escalate" {
+            resolved["remember"] = json!(true);
+        }
         if let Some(answers) = &reply.answers {
             resolved["answers"] = answers.clone();
         }
@@ -10690,12 +10693,14 @@ impl Decider<'_> {
     fn default(&self) -> Reply {
         if self.cancelled() {
             return Reply {
+                remember: false,
                 accepted: false,
                 answers: None,
                 origin: None,
             };
         }
         Reply {
+            remember: false,
             accepted: self.rule.on_timeout == OnTimeout::Accept,
             answers: None,
             origin: Some(json!({"channel": "timeout"})),
@@ -10742,14 +10747,33 @@ impl Approver for Decider<'_> {
     }
 
     /// The question waits for the user: a timeout never lets a program out.
-    fn escalate(&mut self, _python: bool, code: &str, justification: &str) -> Result<bool> {
+    fn escalate(&mut self, python: bool, code: &str, justification: &str) -> Result<bool> {
+        let key = (python, code.to_owned());
+        if self
+            .slot
+            .entry
+            .lock()
+            .unwrap()
+            .approved_programs
+            .contains(&key)
+        {
+            return Ok(true);
+        }
         self.rule = Decision::default();
         let summary = match justification.trim() {
             "" => "run outside the sandbox",
             text => text,
         };
-        self.ask("escalate", summary.to_owned(), Vec::new(), code, None)
-            .map(|reply| reply.accepted)
+        let reply = self.ask("escalate", summary.to_owned(), Vec::new(), code, None)?;
+        if reply.accepted && reply.remember {
+            self.slot
+                .entry
+                .lock()
+                .unwrap()
+                .approved_programs
+                .insert(key);
+        }
+        Ok(reply.accepted)
     }
 }
 
@@ -11762,7 +11786,7 @@ mod tests {
             "fixture",
             AcpAgentKind::Generic,
             PRAXIS_PERMISSIONS_CONFIG_ID,
-            "default",
+            "low",
         )
         .unwrap_err();
         assert!(err.message.contains("process is not running"));

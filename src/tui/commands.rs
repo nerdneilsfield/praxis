@@ -782,7 +782,7 @@ fn external_command(arg: &str) -> Result<Command> {
 }
 
 fn permissions_command(arg: &str) -> Result<Command> {
-    const USAGE: &str = "用法: /permissions [只读|默认|自动|完全访问 | read-only|default|auto|full-access] [--network|--no-network] [--gpu|--no-gpu] [--writable <path>]...";
+    const USAGE: &str = "用法: /permissions [只读|低权限模式|自动|完全访问 | read-only|low|auto|full-access] [--network|--no-network] [--gpu|--no-gpu] [--writable <path>]...";
     if arg.is_empty() {
         return Ok(Command::Permissions);
     }
@@ -1348,8 +1348,8 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "/permissions",
-        "设置本会话的权限 · [只读|默认|自动|完全访问]",
-        "`/permissions` 打开选择框（选 `自动` 可继续勾选网络、GPU 与额外可写目录），也支持 `/permissions auto --network --gpu --writable <path>`。\n预设名可用 read-only、default、auto、full-access；别名 `/permission`。",
+        "设置本会话的权限 · [只读|低权限模式|自动|完全访问]",
+        "`/permissions` 打开选择框（选 `自动` 可继续勾选网络、GPU 与额外可写目录），也支持 `/permissions auto --network --gpu --writable <path>`。\n预设名可用 read-only、low、auto、full-access；别名 `/permission`。",
     ),
     (
         "/schedule",
@@ -1991,7 +1991,7 @@ mod tests {
             parse("/permissions auto --network --gpu --writable /data --writable=/logs").unwrap(),
             Command::Control(ControlOp::SetPermissions {
                 sandbox: crate::config::SandboxMode::WorkspaceWrite,
-                approval: crate::config::Approval::Never,
+                approval: crate::config::Approval::Auto,
                 network: Some(true),
                 gpu: Some(true),
                 writable_roots: Some(roots),
