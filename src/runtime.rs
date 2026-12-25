@@ -5924,8 +5924,8 @@ fn output_lines(
     let mut total_bytes = 0usize;
     let mut next = offset;
     let mut held = false;
-    while limit.map_or_else(
-        || lines.len() < MAX_UNLIMITED_LINES && total_bytes < MAX_UNLIMITED_BYTES,
+    while limit.map_or(
+        lines.len() < MAX_UNLIMITED_LINES && total_bytes < MAX_UNLIMITED_BYTES,
         |n| lines.len() < n,
     ) {
         bytes.clear();

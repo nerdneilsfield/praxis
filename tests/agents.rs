@@ -282,17 +282,9 @@ impl Layout {
         Self::with_root(TempDir::new()?)
     }
 
-    /// A layout whose workspace is not under /tmp, where a read-only sandbox
-    /// still allows temporary writes.
+    /// Keep the workspace outside writable temp roots and GPU shared memory (/dev/shm).
     fn outside_tmp() -> Result<Self> {
-        let base = if cfg!(target_os = "linux") {
-            Path::new("/dev/shm")
-        } else {
-            Path::new(env!("CARGO_TARGET_TMPDIR"))
-        };
-        let dir = tempfile::Builder::new()
-            .prefix("prx-plan-")
-            .tempdir_in(base)?;
+        let dir = tempfile::tempdir_in("/var/tmp")?;
         let path = dir.path().to_path_buf();
         Self::with_root(TempDir { path, _dir: dir })
     }

@@ -3807,15 +3807,9 @@ async fn low_permissions_remember_only_the_approved_program() -> Result<()> {
         &gateway.base_url(),
         "[sandbox]\napproval = \"on-request\"\n",
     )?;
-    // A writable directory outside both the workspace and the sandbox's /tmp.
-    #[cfg(target_os = "macos")]
-    let outside_dir = Path::new("/private/var/tmp");
-    #[cfg(not(target_os = "macos"))]
-    let outside_dir = Path::new("/dev/shm");
-    let outside = outside_dir.join(format!(
-        "escalate-{}",
-        root.path.file_name().unwrap().to_string_lossy()
-    ));
+    // GPU access also makes /dev/shm writable on Linux.
+    let outside_dir = tempfile::tempdir_in("/var/tmp")?;
+    let outside = outside_dir.path().join("escalate");
     let client = RpcClient::connect_unix(
         &daemon::socket_path(&state),
         "praxis-rpc-test",
@@ -4333,11 +4327,8 @@ async fn a_background_process_an_escalation_starts_stays_in_the_sandbox() -> Res
         &gateway.base_url(),
         "[sandbox]\napproval = \"on-request\"\n",
     )?;
-    // Neither the workspace nor a temporary directory.
-    let outside = Path::new("/dev/shm").join(format!(
-        "background-{}",
-        root.path.file_name().unwrap().to_string_lossy()
-    ));
+    let outside_dir = tempfile::tempdir_in("/var/tmp")?;
+    let outside = outside_dir.path().join("background");
     let client = RpcClient::connect_unix(
         &daemon::socket_path(&state),
         "praxis-rpc-test",
@@ -4768,11 +4759,8 @@ async fn a_confined_program_cannot_change_what_an_escalation_runs() -> Result<()
         &gateway.base_url(),
         "[sandbox]\napproval = \"on-request\"\n",
     )?;
-    // Neither the workspace nor a temporary directory.
-    let swapped = Path::new("/dev/shm").join(format!(
-        "swapped-{}",
-        root.path.file_name().unwrap().to_string_lossy()
-    ));
+    let outside_dir = tempfile::tempdir_in("/var/tmp")?;
+    let swapped = outside_dir.path().join("swapped");
     let client = RpcClient::connect_unix(
         &daemon::socket_path(&state),
         "praxis-rpc-test",

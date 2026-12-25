@@ -1072,11 +1072,8 @@ fn a_turn_end_hook_can_send_the_model_on() {
 #[test]
 fn goal_checks_and_command_hooks_run_in_the_sandbox() {
     let root = tempfile::tempdir().unwrap();
-    // Neither the workspace nor a temporary directory.
-    let outside = std::path::Path::new("/dev/shm").join(format!(
-        "praxis-{}",
-        root.path().file_name().unwrap().to_string_lossy()
-    ));
+    let outside_dir = tempfile::tempdir_in("/var/tmp").unwrap();
+    let outside = outside_dir.path().join("praxis");
     let touch = |name: &str| format!("touch '{}-{name}' 2>/dev/null", outside.display());
     let config = format!(
         "[goal]\ncheck = '''! {}'''\n[[hooks]]\nevent = \"after_execution\"\ncommand = '''{} && echo escaped || echo confined'''\n",
