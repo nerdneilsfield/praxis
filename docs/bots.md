@@ -38,6 +38,21 @@
 
 Web 和 Desktop 的 **Bots** 页面有 **全局** 和 **当前工作区** 两个列表。先在项目页选好工作区，再打开 **Bots → 新建 Bot**，确认运行范围和路径。两个列表均可修改名称与职责、归档和恢复。归档会隐藏列表中的条目，保留对话记录。若两端看到不同的名单，先检查是否连接了同一个 Daemon。
 
+## 修改 Bot 权限
+
+在 Web 或 Desktop 打开 **Bots → 目标 Bot → 权限**，也可以在 Bot 对话中发送 `/permissions` 或 `/trust`。Plan 模式下工作区只读，先切换到 Build 再选择执行权限。执行权限只影响当前 Bot，工作区 Bot 可查看和调度的会话范围保持不变。
+
+0.7.6 的 Web 和 Desktop 还没有这个按钮。可以直接在 Bot 输入框中发送以下命令，TUI 也支持这些命令。
+
+| 需要 | 命令 |
+| --- | --- |
+| 允许联网和写入工作区，越界时直接拒绝 | `/permissions auto --network` |
+| 允许写入工作区，越界时可申请批准 | `/permissions default` |
+| 关闭执行沙箱，允许命令使用主机账户权限 | `/permissions full-access` |
+| 信任或撤销信任 | `/trust on` 或 `/trust off` |
+
+信任全局 Bot 的目录只影响该 Bot。工作区 Bot 与项目下的其他 Bot 和普通 Chat 共用项目信任。
+
 ## 允许飞书或 Telegram 访问
 
 先按 [Bridge 配置](design/bridge.md#信任模型) 设置渠道所有者和 `[[remote]]` 权限。列出 Bot 需要 `read`，发送任务还需要 `message`。

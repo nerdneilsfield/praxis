@@ -13,7 +13,6 @@ import {
   Play,
   Plus,
   RefreshCw,
-  Shield,
   Sparkles,
   Square,
   Target,
@@ -22,14 +21,12 @@ import {
 } from "lucide-react";
 import { rpc, newClientMsgId } from "../../rpc/client";
 import type {
-  Approval,
   ControlOp,
   GoalBlockInfo as GoalBlock,
-  SandboxMode,
 } from "../../rpc/types.generated";
 import { useAppStore } from "../../stores/app";
 import { copyText } from "@/utils/clipboard";
-import { permissionsPresetControl } from "../chat/slashCommands";
+import { PermissionControls, WorkspaceTrust } from "./Permissions";
 import {
   clearWorkspaceTabCache,
   hasUnsavedFileEditsForWorkspace,
@@ -41,14 +38,6 @@ import {
   parseAcpConfigOptions,
   type AcpConfigOption,
 } from "../chat/acpConfig";
-
-interface ShowPermissions {
-  mode?: SandboxMode;
-  approval?: Approval;
-  network?: boolean | null;
-  gpu?: boolean | null;
-  writable_roots?: string[] | null;
-}
 
 interface ShowAutoState {
   budget?: {
@@ -68,15 +57,6 @@ interface UsageContextStats {
   context_window?: number | null;
   effective_context_window?: number | null;
   input_budget?: number | null;
-}
-
-function derivePermissionsPreset(p: ShowPermissions | null | undefined): string | null {
-  if (!p?.mode || !p?.approval) return null;
-  if (p.mode === "read-only" && p.approval === "on-request") return "read-only";
-  if (p.mode === "workspace-write" && p.approval === "on-request") return "default";
-  if (p.mode === "workspace-write" && p.approval === "never") return "auto";
-  if (p.mode === "off" && p.approval === "on-request") return "full-access";
-  return null;
 }
 
 function parseGithubRepoUrl(rawUrl: string): { owner: string; repo: string } | null {
@@ -210,11 +190,6 @@ export const OverviewPanel: React.FC<{
     enabled: Boolean(showRaw) && !isAcp,
   });
 
-  const { data: trustData } = useQuery({
-    queryKey: ["trust", workspace],
-    queryFn: () => rpc.call("workspace/trust", { workspace }),
-  });
-
   const { data: worktreeRaw } = useQuery({
     queryKey: ["worktree", sessionId],
     queryFn: () => rpc.call("session/worktree", { session_id: sessionId }),
@@ -286,8 +261,6 @@ export const OverviewPanel: React.FC<{
   const goalObj = show.goal as { text?: string; check?: string; done?: boolean } | null | undefined;
   const autoObj = (show.auto ?? null) as ShowAutoState | null;
   const autoActive = autoObj != null;
-  const permObj = (show.permissions ?? null) as ShowPermissions | null;
-  const activePreset = derivePermissionsPreset(permObj);
   const ctxObj = (usage.context ?? show.context ?? {}) as UsageContextStats;
   const ctxWindow = Number(
     ctxObj.effective_context_window ?? ctxObj.context_window ?? show.context_window ?? 0,
@@ -416,17 +389,6 @@ export const OverviewPanel: React.FC<{
       pushToast("error", err instanceof Error ? err.message : String(err));
     } finally {
       setBusyOp(false);
-    }
-  };
-
-  const toggleTrust = async (trusted: boolean) => {
-    try {
-      await rpc.call("workspace/trust", { workspace, set: trusted });
-      void queryClient.invalidateQueries({ queryKey: ["trust"] });
-      void queryClient.invalidateQueries({ queryKey: ["workspaces"] });
-      pushToast("ok", trusted ? "已信任工作区" : "已取消工作区信任");
-    } catch (err) {
-      pushToast("error", err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -766,101 +728,7 @@ export const OverviewPanel: React.FC<{
               </div>
             </div>
 
-            {/* Permissions preset */}
-            <div>
-              <label className="mb-1 flex items-center gap-1 text-[11px]" style={{ color: "var(--text-secondary)" }}>
-                <Shield size={11} />
-                <span>权限预设</span>
-                {permObj?.mode && !activePreset && (
-                  <span className="mono ml-auto text-[10px]" style={{ color: "var(--text-muted)" }}>
-                    {permObj.mode} · {permObj.approval}
-                  </span>
-                )}
-              </label>
-              <div className="grid grid-cols-4 gap-1">
-                {[
-                  { id: "read-only", label: "只读" },
-                  { id: "default", label: "默认" },
-                  { id: "auto", label: "自动" },
-                  { id: "full-access", label: "完全" },
-                ].map((p) => {
-                  const active = activePreset === p.id;
-                  return (
-                    <button
-                      key={p.id}
-                      type="button"
-                      disabled={busyOp}
-                      onClick={() => {
-                        const ctrl = permissionsPresetControl(p.id, {
-                          network: permObj?.network ?? null,
-                          gpu: permObj?.gpu ?? null,
-                          writable_roots: permObj?.writable_roots ?? null,
-                        });
-                        if (ctrl) void applyControl(ctrl);
-                      }}
-                      className="rounded border py-1 text-[11px]"
-                      style={{
-                        borderColor: active ? "var(--accent)" : "var(--border-subtle)",
-                        background: active ? "var(--accent-soft)" : "transparent",
-                        color: active ? "var(--accent)" : "var(--text-secondary)",
-                      }}
-                    >
-                      {p.label}
-                    </button>
-                  );
-                })}
-              </div>
-              <div className="mt-1.5 flex items-center gap-2 text-[11px]">
-                <button
-                  type="button"
-                  disabled={busyOp || !permObj?.mode || !permObj?.approval}
-                  onClick={() => {
-                    if (!permObj?.mode || !permObj?.approval) return;
-                    void applyControl({
-                      set_permissions: {
-                        sandbox: permObj.mode,
-                        approval: permObj.approval,
-                        network: !permObj.network,
-                        gpu: permObj.gpu ?? null,
-                        writable_roots: permObj.writable_roots ?? null,
-                      },
-                    });
-                  }}
-                  className="rounded border px-2 py-0.5 disabled:opacity-40"
-                  style={{
-                    borderColor: permObj?.network ? "var(--ok)" : "var(--border-subtle)",
-                    background: permObj?.network ? "var(--ok-soft)" : "transparent",
-                    color: permObj?.network ? "var(--ok)" : "var(--text-secondary)",
-                  }}
-                >
-                  网络: {permObj?.network ? "开" : "关"}
-                </button>
-                <button
-                  type="button"
-                  disabled={busyOp || !permObj?.mode || !permObj?.approval}
-                  onClick={() => {
-                    if (!permObj?.mode || !permObj?.approval) return;
-                    void applyControl({
-                      set_permissions: {
-                        sandbox: permObj.mode,
-                        approval: permObj.approval,
-                        network: permObj.network ?? null,
-                        gpu: !permObj.gpu,
-                        writable_roots: permObj.writable_roots ?? null,
-                      },
-                    });
-                  }}
-                  className="rounded border px-2 py-0.5 disabled:opacity-40"
-                  style={{
-                    borderColor: permObj?.gpu ? "var(--ok)" : "var(--border-subtle)",
-                    background: permObj?.gpu ? "var(--ok-soft)" : "transparent",
-                    color: permObj?.gpu ? "var(--ok)" : "var(--text-secondary)",
-                  }}
-                >
-                  GPU: {permObj?.gpu ? "开" : "关"}
-                </button>
-              </div>
-            </div>
+            <PermissionControls permissions={show.permissions} busy={busyOp} applyControl={applyControl} />
           </div>
         </section>
       )}
@@ -1276,43 +1144,7 @@ export const OverviewPanel: React.FC<{
         className="space-y-2 rounded-md border p-2.5"
         style={{ borderColor: "var(--border-subtle)", background: "var(--bg-canvas)" }}
       >
-        <div className="flex items-center justify-between">
-          <span className="font-semibold">工作区信任</span>
-          <span
-            className="rounded px-1.5 py-0.5 text-[10px]"
-            style={{
-              background:
-                trustData?.trust === "trusted" ? "var(--ok-soft)" : "var(--warn-soft)",
-              color: trustData?.trust === "trusted" ? "var(--ok)" : "var(--warn)",
-            }}
-          >
-            {trustData?.trust ?? "checking"}
-          </span>
-        </div>
-        <div className="mono break-all text-[11px]" style={{ color: "var(--text-secondary)" }}>
-          {workspace}
-        </div>
-        <div className="flex gap-1.5">
-          {trustData?.trust !== "trusted" ? (
-            <button
-              type="button"
-              onClick={() => void toggleTrust(true)}
-              className="rounded border px-2 py-1 text-[11px]"
-              style={{ borderColor: "var(--ok)", color: "var(--ok)" }}
-            >
-              信任此项目
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => void toggleTrust(false)}
-              className="rounded border px-2 py-1 text-[11px]"
-              style={{ borderColor: "var(--border-default)", color: "var(--text-secondary)" }}
-            >
-              取消信任
-            </button>
-          )}
-        </div>
+        <WorkspaceTrust workspace={workspace} />
 
         {(() => {
           const showWorktreeObj =

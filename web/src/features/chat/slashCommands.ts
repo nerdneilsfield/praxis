@@ -47,9 +47,8 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   { name: "/plan", usage: "/plan", desc: "在 Build / Plan 模式间切换", group: "model" },
   {
     name: "/permissions",
-    usage: "/permissions <read-only|default|auto|full-access> [--network] [--gpu]",
-    desc: "切换权限预设与网络/GPU授权",
-    needsArg: true,
+    usage: "/permissions [read-only|default|auto|full-access] [--network] [--gpu]",
+    desc: "查看或切换权限预设与网络/GPU授权",
     group: "model",
   },
   {
@@ -140,6 +139,7 @@ export interface SlashExecContext {
   onKeepDraft?: () => void;
   onStartBtw: (question: string) => void;
   onRefreshSession: () => void | Promise<unknown>;
+  onOpenPermissions?: () => void;
   onJumpToSeq?: (sessionId: string, seq: number) => void;
 }
 
@@ -513,6 +513,8 @@ export async function executeSlashOrBang(
         await rpc.call("workspace/trust", { workspace: ctx.workspace, set: arg === "on" });
         store.pushToast("ok", arg === "on" ? "已信任工作区" : "已取消工作区信任");
         ctx.onRefreshSession();
+      } else if (ctx.onOpenPermissions) {
+        ctx.onOpenPermissions();
       } else {
         store.openRightTab("overview");
       }
@@ -639,7 +641,8 @@ export async function executeSlashOrBang(
     }
     case "/permissions": {
       if (!arg) {
-        store.openRightTab("overview");
+        if (ctx.onOpenPermissions) ctx.onOpenPermissions();
+        else store.openRightTab("overview");
         return true;
       }
       const tokens = arg.split(/\s+/);

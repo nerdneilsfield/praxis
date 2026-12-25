@@ -1,5 +1,5 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Archive,
   ArchiveRestore,
@@ -8,16 +8,18 @@ import {
   ChevronLeft,
   Pencil,
   Plus,
+  Shield,
   X,
 } from "lucide-react";
 import { rpc } from "../../rpc/client";
-import type { BotScope, SessionSummary } from "../../rpc/types.generated";
+import { PermissionControls, WorkspaceTrust } from "../overview/Permissions";
+import type { BotScope, ControlOp, SessionSummary } from "../../rpc/types.generated";
 
 interface BotsViewProps {
   bots: SessionSummary[];
   active?: SessionSummary;
   workspace: string;
-  children: ReactNode;
+  children: (openPermissions: () => void) => ReactNode;
 }
 
 interface BotEditor {
@@ -42,6 +44,7 @@ export function BotsView({
   children,
 }: BotsViewProps) {
   const queryClient = useQueryClient();
+  const [permissionsOpen, setPermissionsOpen] = useState(false);
   const [editor, setEditor] = useState<BotEditor | null>(null);
   const [showArchived, setShowArchived] = useState(false);
   const [scope, setScope] = useState<BotScope>("global");
@@ -49,6 +52,7 @@ export function BotsView({
   const activeScope = active?.bot_scope;
 
   useEffect(() => {
+    setPermissionsOpen(false);
     if (activeScope) setScope(activeScope);
   }, [active?.session_id, activeScope]);
 
@@ -351,6 +355,14 @@ export function BotsView({
 
             <button
               type="button"
+              aria-haspopup="dialog"
+              onClick={() => setPermissionsOpen(true)}
+              className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-md px-2 text-xs hover:bg-black/5 dark:hover:bg-white/5"
+            >
+              <Shield size={15} /> 权限
+            </button>
+            <button
+              type="button"
               title="修改名称和职责"
               aria-label="修改名称和职责"
               disabled={archive.isPending}
@@ -399,7 +411,10 @@ export function BotsView({
             key={active.session_id}
             className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
           >
-            {children}
+            {children(() => setPermissionsOpen(true))}
+            {permissionsOpen && (
+              <BotPermissions bot={active} onClose={() => setPermissionsOpen(false)} />
+            )}
           </div>
         </main>
       ) : (
@@ -594,5 +609,57 @@ export function BotsView({
         </div>
       )}
     </div>
+  );
+}
+
+function BotPermissions({ bot, onClose }: { bot: SessionSummary; onClose: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => { dialog.current?.showModal(); }, []);
+  const client = useQueryClient();
+  const { session_id, workspace } = bot;
+  const show = useQuery({
+    queryKey: ["session-show", session_id],
+    queryFn: () => rpc.call("session/show", { session_id }),
+  });
+  const change = useMutation({
+    mutationFn: (control: ControlOp) => rpc.call("control/apply", { session_id, workspace, control }),
+    onSuccess: async () => {
+      void client.invalidateQueries({ queryKey: ["sessions"] });
+      await show.refetch();
+    },
+  });
+  const details = show.data as { permissions?: unknown; mode?: string } | undefined;
+  return (
+    <dialog
+      ref={dialog}
+      aria-label="Bot 权限"
+      className="m-auto w-[min(26rem,92vw)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-primary)] shadow-xl backdrop:bg-black/40"
+      onCancel={onClose}
+      onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
+    >
+      <div className="space-y-4 p-4 text-xs">
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="truncate text-sm font-semibold">{botName(bot)} · 权限</h2>
+          <button type="button" aria-label="关闭" className="p-2" onClick={onClose}>
+            <X size={16} />
+          </button>
+        </div>
+        {details?.mode === "plan" ? (
+          <div className="flex items-center justify-between gap-2">
+            <span>Plan 模式下工作区只读。</span>
+            <button type="button" disabled={change.isPending} onClick={() => change.mutate({ set_mode: "build" })}
+              className="rounded border border-[var(--border-default)] px-2 py-1">
+              切换到 Build
+            </button>
+          </div>
+        ) : (
+          <PermissionControls permissions={details?.permissions} busy={change.isPending} applyControl={change.mutate} />
+        )}
+        {(show.error || change.error) && <p role="alert">{(show.error ?? change.error)?.message}</p>}
+        {change.data?.report && <p role="status">{change.data.report}</p>}
+        <hr className="border-[var(--border-subtle)]" />
+        <WorkspaceTrust workspace={workspace} scope={bot.bot_scope ?? "global"} />
+      </div>
+    </dialog>
   );
 }

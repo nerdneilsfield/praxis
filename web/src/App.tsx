@@ -281,6 +281,7 @@ const SplitSecondarySessionPane: React.FC<{
   onReloadLatest: (sid: string) => void;
   onStartBtw: (sid: string, workspace: string, question: string) => void;
   onCancelBtw: (sid: string, clearTopic?: boolean) => void;
+  onOpenPermissions?: () => void;
   onJumpToSeq: (sid: string, seq: number) => void;
 }> = ({
   sessionId,
@@ -291,6 +292,7 @@ const SplitSecondarySessionPane: React.FC<{
   onStartBtw,
   onCancelBtw,
   onJumpToSeq,
+  onOpenPermissions,
 }) => {
   const queryClient = useQueryClient();
   const activeSessionId = useAppStore((s) => s.activeSessionId);
@@ -392,6 +394,7 @@ const SplitSecondarySessionPane: React.FC<{
         activeUsage={secUsage}
         onStartBtw={(q) => onStartBtw(sessionId, secWorkspace, q)}
         onJumpToSeq={onJumpToSeq}
+        onOpenPermissions={onOpenPermissions}
         onRefreshSession={() =>
           Promise.all([
             queryClient.invalidateQueries({ queryKey: ["sessions"] }),
@@ -2559,9 +2562,9 @@ export const App: React.FC = () => {
       <div className="flex h-full min-h-0 flex-col">
         {desktopTitleBar}
         <BotsView bots={bots} active={active} workspace={activeWorkspace}>
-          <Toaster theme={theme} position={isMobile ? "top-center" : "bottom-right"} />
-          {active && (
+          {(openPermissions) => active && (
             <SplitSecondarySessionPane
+              onOpenPermissions={openPermissions}
               sessionId={active.session_id}
               fallbackWorkspace={active.workspace}
               summary={active}
@@ -2573,6 +2576,7 @@ export const App: React.FC = () => {
             />
           )}
         </BotsView>
+        <Toaster theme={theme} position={isMobile ? "top-center" : "bottom-right"} />
       </div>
     );
   }

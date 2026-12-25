@@ -177,6 +177,7 @@ export interface ComposerProps {
   live: LiveSessionState;
   onStartBtw: (question: string) => void;
   onRefreshSession: () => void;
+  onOpenPermissions?: () => void;
   onJumpToSeq?: (sessionId: string, seq: number) => void;
 }
 
@@ -192,6 +193,7 @@ export const Composer: React.FC<ComposerProps> = ({
   onStartBtw,
   onRefreshSession,
   onJumpToSeq,
+  onOpenPermissions,
 }) => {
   const draft = useAppStore((s) => s.drafts[sessionId]) ?? EMPTY_DRAFT;
   const draftFiles = draft.files ?? EMPTY_FILES;
@@ -1201,6 +1203,7 @@ export const Composer: React.FC<ComposerProps> = ({
           onStartBtw,
           onRefreshSession,
           onJumpToSeq,
+          onOpenPermissions,
         });
         if (handled) {
           if (!keepDraft) {
