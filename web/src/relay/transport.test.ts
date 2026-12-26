@@ -22,8 +22,8 @@ async function peer(fault?: "kem" | "signature" | "pin") {
   const host = await createHost({
     v: 2,
     name: "Home",
-    relay: "https://relay.test/base",
-    down: "http://127.0.0.1:9999/stream",
+    relay: "https://relay.test:8443/base",
+    down: "http://down.test:9999/stream",
     route: "home",
     key: Buffer.concat([localStatic.publicKey, pin]).toString("base64url"),
     invite: "once",
@@ -53,13 +53,13 @@ async function peer(fault?: "kem" | "signature" | "pin") {
     return frame(keys.send.encryptWithAd(empty, Buffer.concat([Buffer.from([more]), text])));
   }
   globalThis.fetch = (async (url: string, init: RequestInit) => {
-    if (url === "https://relay.test/base/v1/open") {
+    if (url === "https://relay.test:8443/base/v1/open") {
       expect(JSON.parse(String(init.body))).toEqual({ route: "home" });
       return Response.json({ id: "id", ticket: "ticket" });
     }
     const headers = new Headers(init.headers);
     expect(headers.get("authorization")).toBe("Bearer ticket");
-    if (url === "http://127.0.0.1:9999/stream/v1/down") {
+    if (url === "http://down.test:9999/stream/v1/down") {
       return new Response(
         new ReadableStream<Uint8Array>({
           start(controller) {
@@ -71,7 +71,7 @@ async function peer(fault?: "kem" | "signature" | "pin") {
         }),
       );
     }
-    expect(url).toBe("https://relay.test/base/v1/up");
+    expect(url).toBe("https://relay.test:8443/base/v1/up");
     expect(headers.get("x-sequence")).toBe(String(seq++));
     expect(pending).toBe(false);
     pending = true;
@@ -213,7 +213,7 @@ test("invalid host endpoints are rejected before the browser contacts a relay", 
     opened = true;
     throw new Error();
   }) as typeof fetch;
-  p.host.down = "http://insecure.example";
+  p.host.down = "ftp://invalid.example";
   await expect(p.open()).rejects.toThrow("中继地址无效");
   delete p.host.down;
   p.host.relay = "https://user@relay.example";

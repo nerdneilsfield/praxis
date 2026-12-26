@@ -94,6 +94,7 @@ function Remote({ initial, invitation }: { initial: Host; invitation?: string })
   const [paired, setPaired] = useState(!invitation);
 
   useEffect(() => {
+    const usesHttp = initial.relay.startsWith("http:") || initial.down?.startsWith("http:");
     let invite = pendingInvite.current;
     let timer: ReturnType<typeof setTimeout>;
     let active: AbortController;
@@ -113,7 +114,11 @@ function Remote({ initial, invitation }: { initial: Host; invitation?: string })
         controller.abort();
         current = undefined;
         setOnline(false);
-        setError(invite ? "配对未完成，请在主机上重新生成邀请。" : reason.message || "与主机的连接已断开。");
+        if (usesHttp && reason instanceof TypeError) {
+          setError("无法连接 HTTP 中继。请检查中继地址和浏览器的本地网络访问权限，或为中继配置 HTTPS。");
+        } else {
+          setError(invite ? "配对未完成，请在主机上重新生成邀请。" : reason.message || "与主机的连接已断开。");
+        }
         if (
           invite ||
           reason instanceof ProtocolMismatch ||

@@ -104,15 +104,14 @@ async function deviceProof(host: Host, hash: Uint8Array, invite?: string) {
 function endpoint(base: string) {
   if (typeof base !== "string" || !base) throw new Error("未配置中继地址");
   const url = new URL(base);
-  const local = /^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/.test(url.hostname);
   if (
-    (url.protocol !== "https:" && !(url.protocol === "http:" && local)) ||
+    (url.protocol !== "https:" && url.protocol !== "http:") ||
     url.username ||
     url.password ||
     url.href.includes("?") ||
     url.href.includes("#")
   )
-    throw new Error("中继地址无效，请使用 HTTPS 或本机回环地址");
+    throw new Error("中继地址无效，请使用不含凭证、查询参数和片段的 HTTP 或 HTTPS 地址");
   return url.href.replace(/\/$/, "");
 }
 

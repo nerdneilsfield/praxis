@@ -7,7 +7,7 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     ports:
-      - "127.0.0.1:43879:43879"
+      - "${PRAXIS_RELAY_PUBLISH:-127.0.0.1:43879}:43879"
     environment:
       PRAXIS_RELAY_REGISTRATION_TOKEN: ${PRAXIS_RELAY_REGISTRATION_TOKEN:?Set PRAXIS_RELAY_REGISTRATION_TOKEN}
     configs:

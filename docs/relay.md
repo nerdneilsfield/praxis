@@ -19,7 +19,7 @@
 | Relay | `ghcr.io/nerdneilsfield/praxis-relay` | [relay/compose.yaml](../relay/compose.yaml) | `127.0.0.1:43879` |
 | Web | `ghcr.io/nerdneilsfield/praxis-web` | [web/compose.yaml](../web/compose.yaml) | `127.0.0.1:43880` |
 
-在目标服务器上安装 Docker Engine 和 Docker Compose。将上表中需要的 `compose.yaml` 分别保存到 `~/.config/praxis-relay/` 和 `~/.config/praxis-web/`，无需克隆仓库、安装 Rust 或 Bun，也无需另外上传网页文件。以下命令假定镜像已发布且有拉取权限。私有包需先登录 GHCR。请把示例域名 `app.example` 和 `relay.example` 换成自己的 HTTPS 域名。
+在目标服务器上安装 Docker Engine 和 Docker Compose。将上表中需要的 `compose.yaml` 分别保存到 `~/.config/praxis-relay/` 和 `~/.config/praxis-web/`，无需克隆仓库、安装 Rust 或 Bun，也无需另外上传网页文件。以下命令假定镜像已发布且有拉取权限。私有包需先登录 GHCR。请将示例域名和 IP 地址换成实际部署地址。
 
 ### Relay 服务器
 
@@ -54,7 +54,9 @@ docker compose --env-file relay.env logs --tail 20 relay
 curl -i -X POST http://127.0.0.1:43879/v1/register
 ```
 
-日志应显示 `praxis-relay listening on 0.0.0.0:43879`。上面的请求没有携带注册令牌，应返回 `401`。Compose 只在宿主机的 `127.0.0.1:43879` 发布端口。接下来配置[反向代理](#反向代理)并部署[Web 服务器](#web-服务器)。
+日志应显示 `praxis-relay listening on 0.0.0.0:43879`。上面的请求没有携带注册令牌，应返回 `401`。Compose 默认在宿主机的 `127.0.0.1:43879` 发布 HTTP 端口。使用 [HTTPS 反向代理](#反向代理)时可以保留这个默认值，让代理在外部端口（例如 `8443`）终止 TLS。
+
+如需在受信任的内网直接提供 HTTP 服务，在 `relay.env` 中设置 `PRAXIS_RELAY_PUBLISH=192.168.10.20:8080`，使用宿主机实际的内网 IP。重新执行 `docker compose --env-file relay.env up -d` 后，主机与浏览器通过 `http://192.168.10.20:8080` 连接。容器内部仍监听 `43879`。更改端口不会自动启用 TLS。
 
 ### Web 服务器
 
@@ -110,9 +112,16 @@ praxis-relay serve --config relay.toml
 
 两种部署方式每分钟最多允许注册 60 次。登记信息保存在 `routes.sqlite3`，停用主机后登记记录仍计入 `max_routes`。
 
+## Relay 地址与端口
+
+`--relay-url` 和 `--down-url` 都支持 HTTP、HTTPS、自定义端口和路径前缀。地址应为服务根地址，不含账号、密码、查询参数、片段或末尾的 `/v1`。配对链接会保留所选协议和端口。`--app-url` 仍需使用 HTTPS 来源，只有回环地址可使用 HTTP。
+
+- 公网建议使用带可信证书的 HTTPS，例如 `https://relay.example:8443`。浏览器通常会拦截 HTTPS 网页向公网 HTTP 地址发起的请求。在 Chrome 中访问内网 HTTP 中继时，优先使用私有 IP 或 `.local` 域名，并按提示授予本地网络访问权限。普通域名即使解析到内网 IP，也可能被拦截。
+- 普通 HTTP 仅建议用于可信网络。会话内容仍受端到端加密保护，但 HTTP 主地址会暴露注册令牌、路由密钥和连接票据。单独使用 HTTP 下载地址也会暴露下载票据。
+
 ## 反向代理
 
-用 HTTPS 反向代理把 `https://relay.example/v1/` 转发给此进程，保留 `/v1/` 前缀。允许 `OPTIONS`、`GET`、`POST` 和 `Authorization`、`Content-Type`、`X-Sequence` 请求头。关闭缓存和响应缓冲，及时发送响应头，允许至少 256 KiB 的请求体和超过 90 秒的流式连接空闲时间。关闭对上传请求的自动重试。不要记录请求体或授权头。按来源限制注册和打开连接的频率，知道路由标识的人也能消耗该路由的待领取名额。
+用 HTTPS 反向代理把 `https://relay.example:8443/v1/` 转发给此进程，保留 `/v1/` 前缀。允许 `OPTIONS`、`GET`、`POST` 和 `Authorization`、`Content-Type`、`X-Sequence` 请求头。关闭缓存和响应缓冲，及时发送响应头，允许至少 256 KiB 的请求体和超过 90 秒的流式连接空闲时间。关闭对上传请求的自动重试。不要记录请求体或授权头。按来源限制注册和打开连接的频率，知道路由标识的人也能消耗该路由的待领取名额。
 
 `/v1/up` 接收按序提交的密文，`/v1/down` 持续返回对端的字节流。可将后者代理到独立域名，在主机注册时用 `--down-url` 指定。配对链接会携带该地址，省略时下载走主地址。控制流 `/v1/control` 始终走主地址。两侧的所有请求都要到达同一个中继进程，连接票据和队列只保存在内存中。
 
@@ -124,16 +133,16 @@ praxis-relay serve --config relay.toml
 
 ```sh
 # 在工作站上执行
-praxis relay enable --relay-url https://relay.example --app-url https://app.example --name 工作站
+praxis relay enable --relay-url https://relay.example:8443 --app-url https://app.example --name 工作站
 
 # 在笔记本上执行，使用另一个中继和独立下载域名
-praxis relay enable --relay-url https://relay-b.example --down-url https://down-b.example \
+praxis relay enable --relay-url https://relay-b.example --down-url https://down-b.example:9443 \
   --app-url https://app.example --name 笔记本
 ```
 
 注册不会重启正在工作的 daemon。下次启动时 daemon 会管理连接器，已有任务请等空闲后再重启。`praxis relay connect` 供前台运行连接器使用，不能和同一状态目录的托管连接器并行。在每台主机上确认 `praxis relay status` 显示 `online` 后，运行 `praxis relay pair`。
 
-两台主机生成的链接都以 `https://app.example/#offer=` 开头。片段包含该主机的中继地址、可选下载地址、路由、主机公钥信息、名称和一次性邀请凭证。请只打开可信主机生成的链接，打开时浏览器就会联系其中指定的中继。主机和浏览器都必须能访问这些地址。生产环境使用 HTTPS，HTTP 仅限本机回环测试。
+两台主机生成的链接都以 `https://app.example/#offer=` 开头。片段包含该主机的中继地址、可选下载地址、路由、主机公钥信息、名称和一次性邀请凭证。请只打开可信主机生成的链接，打开时浏览器就会联系其中指定的中继。主机和浏览器都必须能访问这些地址。
 
 1. 用目标浏览器打开终端中的链接或扫描二维码。邀请限用一次，有效期为 180 秒。页面读取后会清除 URL 中的邀请片段。确认网页显示的中继地址与主机配置一致。
 2. 对照网页和终端的 32 位十六进制设备指纹。只有相符时才在终端输入 `y`。保持网页打开，直至终端显示 `Paired`。主机在确认后会通过加密通道再次检查浏览器是否在线。配对成功后，浏览器按主机保存中继和下载地址。刷新书签时不需要再次使用邀请。

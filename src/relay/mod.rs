@@ -34,14 +34,14 @@ use url::Url;
 pub enum Action {
     /// Register this host. Takes effect on the next daemon start.
     Enable {
-        /// HTTPS URL for registration, control and uploads
+        /// HTTP or HTTPS URL for registration, control and uploads (optional port)
         #[arg(long, value_parser = endpoint)]
         relay_url: String,
-        /// Optional download endpoint served by the same relay
+        /// Optional HTTP or HTTPS download URL served by the same relay
         #[arg(long, value_parser = endpoint)]
         down_url: Option<String>,
-        /// Origin of the hosted Praxis web application
-        #[arg(long, value_parser = endpoint)]
+        /// HTTPS origin of the hosted Praxis web application (HTTP on loopback only)
+        #[arg(long, value_parser = app_origin)]
         app_url: String,
         #[arg(long, default_value = "Praxis")]
         name: String,
@@ -69,24 +69,30 @@ pub enum Action {
 
 fn endpoint(raw: &str) -> std::result::Result<String, String> {
     let url = Url::parse(raw).map_err(|e| e.to_string())?;
+    if !matches!(url.scheme(), "https" | "http")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("expected an HTTP or HTTPS URL without credentials, query or fragment".into());
+    }
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
+fn app_origin(raw: &str) -> std::result::Result<String, String> {
+    let origin = endpoint(raw)?;
+    let url = Url::parse(&origin).map_err(|e| e.to_string())?;
     let local = match url.host() {
         Some(url::Host::Domain("localhost")) => true,
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
         _ => false,
     };
-    if !(url.scheme() == "https" || url.scheme() == "http" && local)
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(
-            "expected an HTTPS URL (HTTP only on loopback), without credentials, query or fragment"
-                .into(),
-        );
+    if url.path() != "/" || url.scheme() == "http" && !local {
+        return Err("expected an HTTPS app origin (HTTP only on loopback)".into());
     }
-    Ok(url.as_str().trim_end_matches('/').to_owned())
+    Ok(origin)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -183,14 +189,8 @@ pub async fn run(action: Action, state: &Path) -> Result<()> {
         name,
     } = action
     {
-        if Url::parse(&app_url)?.path() != "/"
-            || name.trim().is_empty()
-            || name.len() > 96
-            || name.chars().any(char::is_control)
-        {
-            return Err(
-                "provide an app origin and a nonempty host name of at most 96 bytes".into(),
-            );
+        if name.trim().is_empty() || name.len() > 96 || name.chars().any(char::is_control) {
+            return Err("provide a nonempty host name of at most 96 bytes".into());
         }
         fs::create_dir_all(&dir)?;
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
@@ -202,6 +202,16 @@ pub async fn run(action: Action, state: &Path) -> Result<()> {
         struct Registration {
             route: String,
             secret: String,
+        }
+        if relay_url.starts_with("http://") {
+            eprintln!(
+                "Warning: HTTP exposes the registration token, route secret and connection tickets to the network. Use HTTPS on untrusted networks."
+            );
+        } else if down_url
+            .as_deref()
+            .is_some_and(|url| url.starts_with("http://"))
+        {
+            eprintln!("Warning: HTTP downloads expose connection tickets to the network.");
         }
         let mut request = http()?.post(format!("{relay_url}/v1/register"));
         if let Ok(token) = std::env::var("PRAXIS_RELAY_REGISTRATION_TOKEN") {
