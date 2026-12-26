@@ -1,0 +1,19 @@
+FROM rust:1.100-slim-trixie AS build
+WORKDIR /build
+# Cargo resolves all workspace members against the root lockfile.
+COPY Cargo.toml Cargo.lock ./
+COPY src/lib.rs src/main.rs ./src/
+COPY benches/session_resume.rs ./benches/
+COPY third_party/ ./third_party/
+COPY relay/Cargo.toml ./relay/
+COPY relay/src/ ./relay/src/
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    cargo build --locked --release -p praxis-relay
+
+FROM debian:trixie-slim
+RUN install -d -o 65532 -g 65532 -m 0700 /var/lib/praxis-relay
+COPY --from=build /build/target/release/praxis-relay /usr/local/bin/praxis-relay
+USER 65532:65532
+EXPOSE 43879
+ENTRYPOINT ["/usr/local/bin/praxis-relay"]
+CMD ["serve", "--config", "/etc/praxis-relay.toml"]

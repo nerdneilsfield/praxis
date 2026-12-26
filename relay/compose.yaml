@@ -1,0 +1,26 @@
+name: praxis-relay
+services:
+  relay:
+    build:
+      context: ..
+      dockerfile: relay/Dockerfile
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports:
+      - "127.0.0.1:43879:43879"
+    environment:
+      PRAXIS_RELAY_REGISTRATION_TOKEN: ${PRAXIS_RELAY_REGISTRATION_TOKEN:?Set PRAXIS_RELAY_REGISTRATION_TOKEN}
+    configs:
+      - source: relay
+        target: /etc/praxis-relay.toml
+    volumes:
+      - routes:/var/lib/praxis-relay
+
+configs:
+  relay:
+    file: ${HOME}/.config/praxis-relay/relay.toml
+
+volumes:
+  routes:

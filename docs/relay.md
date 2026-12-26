@@ -12,6 +12,44 @@
 
 ## 部署中继
 
+### Docker Compose
+
+在中继服务器上安装 Docker Engine、Docker Compose 和 OpenSSL。以下命令都在仓库根目录执行，只启动 `praxis-relay`。网页和 HTTPS 反向代理需要单独部署。
+
+首次部署时，将 `https://app.example` 换成浏览器访问的网页源，保留协议和非默认端口，去掉路径和末尾的斜杠。配置文件不含令牌，容器内的 UID 65532 需要能读取它。
+
+```sh
+mkdir -p "$HOME/.config/praxis-relay"
+cat > "$HOME/.config/praxis-relay/relay.toml" <<'EOF_CONFIG'
+bind = "0.0.0.0:43879"
+state_dir = "/var/lib/praxis-relay"
+app_origin = "https://app.example"
+EOF_CONFIG
+chmod 644 "$HOME/.config/praxis-relay/relay.toml"
+```
+
+生成注册令牌，保存在仓库外。将同一令牌安全地提供给获准注册的主机，用于 `praxis relay enable`。不要把令牌写入网页构建或日志。
+
+```sh
+env_file="$HOME/.config/praxis-relay/relay.env"
+if [ ! -e "$env_file" ]; then
+  (umask 077 && printf 'PRAXIS_RELAY_REGISTRATION_TOKEN=%s\n' "$(openssl rand -hex 32)" > "$env_file")
+fi
+```
+
+启动或升级中继时，复用已有的配置和令牌。重建容器会中断活动连接，已注册的主机可以重新连接。命名卷 `praxis-relay_routes` 保存注册数据库。**不要执行 `down -v`，它会删除注册数据。**
+
+```sh
+env_file="$HOME/.config/praxis-relay/relay.env"
+docker compose --env-file "$env_file" -f relay/compose.yaml up -d --build
+docker compose --env-file "$env_file" -f relay/compose.yaml logs --tail 20 relay
+curl -i -X POST http://127.0.0.1:43879/v1/register
+```
+
+日志应显示 `praxis-relay listening on 0.0.0.0:43879`。上面的请求没有携带注册令牌，应返回 `401`。Compose 只在宿主机的 `127.0.0.1:43879` 发布端口。接下来配置[反向代理](#反向代理)并[发布网页](#发布网页)。
+
+### 直接运行二进制
+
 从仓库根目录构建 `praxis-relay` 和 `praxis`。下面使用 macOS 的项目脚本，Linux 使用 `scripts/cargo-slot.sh build -j2 --release --workspace`。
 
 ```sh
@@ -32,7 +70,11 @@ max_connections = 128
 praxis-relay serve --config relay.toml
 ```
 
-对外开放之前，给中继进程和获准注册的主机上的 `praxis relay enable` 命令提供相同的环境变量 `PRAXIS_RELAY_REGISTRATION_TOKEN`。不要将它注入网页构建或记录在日志中。未设置时允许匿名注册。注册每分钟最多 60 次。登记信息保存在 `routes.sqlite3`，停用主机后登记记录仍计入 `max_routes`。
+对外开放之前，给中继进程和获准注册的主机上的 `praxis relay enable` 命令提供相同的环境变量 `PRAXIS_RELAY_REGISTRATION_TOKEN`。不要将它注入网页构建或记录在日志中。直接运行二进制时，未设置此变量将允许匿名注册。Compose 要求令牌非空。
+
+两种部署方式每分钟最多允许注册 60 次。登记信息保存在 `routes.sqlite3`，停用主机后登记记录仍计入 `max_routes`。
+
+### 反向代理
 
 用 HTTPS 反向代理把 `https://relay.example/v1/` 转发给此进程，保留 `/v1/` 前缀。允许 `OPTIONS`、`GET`、`POST` 和 `Authorization`、`Content-Type`、`X-Sequence` 请求头。关闭缓存和响应缓冲，及时发送响应头，允许至少 256 KiB 的请求体和超过 90 秒的流式连接空闲时间。关闭对上传请求的自动重试。不要记录请求体或授权头。按来源限制注册和打开连接的频率，知道路由标识的人也能消耗该路由的待领取名额。
 
