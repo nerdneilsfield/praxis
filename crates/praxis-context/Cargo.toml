@@ -1,0 +1,9 @@
+[package]
+name = "praxis-context"
+version.workspace = true
+edition = "2024"
+publish = false
+
+[dependencies]
+praxis-protocol = { path = "../praxis-protocol" }
+serde_json = "1"

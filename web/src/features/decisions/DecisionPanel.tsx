@@ -1,13 +1,15 @@
 import React from "react";
 import { AlertTriangle, Check, Clock, ShieldAlert, X } from "lucide-react";
 import { KIND_LABELS, useDecision } from "./useDecision";
-import { useAppStore, type PendingDecisionItem } from "../../stores/app";
+import { useStore } from "zustand";
+import { showConnectedSession, useConnections, type Connection } from "../../rpc/connection";
+import { cancelOriginal, retryReply, checkReply, dismissReply } from "../../rpc/replies";
+import { decisionKey, type PendingDecisionItem } from "../../stores/app";
 import { DiffViewer } from "../../components/DiffViewer";
 
-const DecisionCard: React.FC<{ item: PendingDecisionItem }> = ({ item }) => {
-  const selectSession = useAppStore((s) => s.selectSession);
+const DecisionCard: React.FC<{ conn: Connection; item: PendingDecisionItem }> = ({ conn, item }) => {
   const { questions, answers, setAnswers, remainingSecs, submitting, submitAnswer, error } =
-    useDecision(item);
+    useDecision(conn, item);
 
   return (
     <div
@@ -38,7 +40,8 @@ const DecisionCard: React.FC<{ item: PendingDecisionItem }> = ({ item }) => {
           )}
           <button
             type="button"
-            onClick={() => selectSession(item.session_id)}
+            disabled={conn.client.getState() !== "connected"}
+            onClick={() => showConnectedSession(conn, item.session_id)}
             className="mono rounded px-1.5 py-0.5 text-[11px] hover:bg-[var(--bg-hover)]"
             style={{ color: "var(--accent)" }}
           >
@@ -172,7 +175,7 @@ const DecisionCard: React.FC<{ item: PendingDecisionItem }> = ({ item }) => {
                         >
                           <input
                             type={q.multi_select ? "checkbox" : "radio"}
-                            name={`q-${item.decision_id}-${qIdx}`}
+                            name={JSON.stringify([conn.key, item.session_id, item.decision_id, qIdx])}
                             checked={selected}
                             onChange={() => {
                               const next = answers.slice();
@@ -298,26 +301,34 @@ const DecisionCard: React.FC<{ item: PendingDecisionItem }> = ({ item }) => {
   );
 };
 
-export const DecisionPanel: React.FC = () => {
-  const decisions = useAppStore((s) => s.decisions);
+function HostDecisions({ conn, primary }: { conn: Connection; primary: boolean }) {
+  const decisions = useStore(conn.store, s => s.decisions);
+  const replies = useStore(conn.replies, s => s);
+  const online = conn.canReply();
   const list = Object.values(decisions).sort((a, b) => a.seq - b.seq);
-
-  if (list.length === 0) {
-    return (
-      <div className="p-6 text-center text-xs" style={{ color: "var(--text-muted)" }}>
-        当前没有待决定事项。
-        <div className="mt-1">
-          当模型请求写入、越权执行、提问或 ACP 权限确认时，会立刻同步到此处。
-        </div>
-      </div>
-    );
-  }
-
-  return (
-    <div className="space-y-3 p-3">
-      {list.map((item) => (
-        <DecisionCard key={`${item.session_id}/${item.decision_id}`} item={item} />
-      ))}
+  return <section hidden={!primary} className="space-y-2 p-3 text-xs">
+    <h3 className="break-all font-semibold"><bdi>{conn.label}</bdi> · {conn.key.slice(0,8)} · {online ? `${list.length} 项待办` : "离线，等待重连"}</h3>
+    {Object.entries(replies).map(([key, reply]) => <div key={key} role="status" className="flex flex-wrap items-center gap-2 rounded bg-[var(--bg-surface)] p-2">
+      <code title={reply.session_id}>{reply.session_id.slice(0,8)} / {reply.decision_id.slice(0,8)}</code>
+      <span>{reply.message}</span>
+      {(reply.state === "unknown" || reply.state === "retry" || reply.state === "editing") && <button disabled={!online} className="text-[var(--accent)] disabled:opacity-50" onClick={() => void checkReply(conn, reply)}>核对原结果</button>}
+      {reply.state === "retry" && decisions[key] && <button disabled={!online} className="text-[var(--accent)] disabled:opacity-50" onClick={() => retryReply(conn, key)}>解锁手动重试</button>}
+      {reply.state === "cancel" && <button disabled={!online} className="text-[var(--accent)] disabled:opacity-50" onClick={() => void cancelOriginal(conn, key)}>取消原回合</button>}
+      {(reply.state === "confirmed" || reply.state === "error") && <button className="ml-auto" onClick={() => dismissReply(conn,key)}>收起</button>}
+    </div>)}
+    <div hidden={!primary} className="space-y-2">
+      {list.map(item => <DecisionCard key={decisionKey(item.session_id, item.decision_id)} conn={conn} item={item} />)}
     </div>
-  );
-};
+  </section>;
+}
+
+export function DecisionPanel() {
+  const connections = useConnections();
+  return <div className="divide-y divide-[var(--border-subtle)]">
+    {connections.map(conn => {
+      const primary = !conn.instanceKey || (connections.find(c => c.instanceKey === conn.instanceKey && c.canReply())
+        ?? connections.find(c => c.instanceKey === conn.instanceKey)) === conn;
+      return <HostDecisions key={conn.key} conn={conn} primary={primary} />;
+    })}
+  </div>;
+}

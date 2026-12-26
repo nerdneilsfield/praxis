@@ -1,3 +1,5 @@
+import { createStore } from "zustand/vanilla";
+import { createDecisionSpace, checkReply, answerOn } from "./replies";
 import { useSyncExternalStore } from "react";
 import { QueryClient } from "@tanstack/react-query";
 import type { StoreApi } from "zustand";
@@ -26,6 +28,7 @@ import type {
 export interface ConnectionOptions {
   /** Locator of the host instance: relay alias, desktop profile id or "local". */
   key: string;
+  label?: string;
   socketFactory?: () => RpcSocket;
   /** Namespaced storage for this instance's tabs, pins, tags, history and pinned apps. */
   storage?: KeyValueStorage;
@@ -35,7 +38,21 @@ export interface ConnectionOptions {
 /** One host the browser talks to. Everything it learns or owns lives on this object. */
 export class Connection implements ActiveConnection {
   readonly key: string;
+  readonly label: string;
   readonly client = new WsRpcClient();
+  readonly decisionSpace = createStore<ReturnType<typeof createDecisionSpace>>(() => createDecisionSpace());
+  readonly identityPending = createStore<boolean>(() => false);
+  get replies() { return this.decisionSpace.getState().replies; }
+  canReply() { return !this.identityPending.getState() && this.client.getState() === "connected"; }
+  reconcileReplies() {
+    for (const receipt of Object.values(this.replies.getState())) {
+      if (receipt.state === "unknown" || receipt.state === "retry" || receipt.state === "editing") void checkReply(this, receipt);
+    }
+  }
+  // Execute inside the owning document so RPC errors and notifications use its realm.
+  readonly answer: (params: RpcMethodMap["decision/answer"]["params"], cancelTurn?: string) => Promise<void> =
+    (params, cancelTurn) => answerOn(this, params, cancelTurn);
+  instanceKey?: string;
   readonly uploads = new UploadTable();
   readonly storage: KeyValueStorage;
   readonly store: StoreApi<AppStore>;
@@ -53,16 +70,30 @@ export class Connection implements ActiveConnection {
 
   constructor(options: ConnectionOptions) {
     this.key = options.key;
+    this.label = options.label ?? options.key;
     this.storage = options.storage ?? memoryStorage();
     if (options.socketFactory) this.client.socketFactory = options.socketFactory;
     this.store = createAppStore({ storage: this.storage, uploads: this.uploads });
+    this.decisionSpace.getState().routes.add(this);
+    this.client.onConnected(() => {
+      if (this.canReply()) this.reconcileReplies();
+    });
     this.sync = new SessionSyncManager({
       client: this.client,
       store: this.store,
       queryClient: this.queryClient,
       platform: options.platform,
-      activate: () => activateConnection(this.key),
+      activate: () => this.present(),
     });
+  }
+
+  isPresented = (): boolean => getActiveConnection() === this;
+  present = () => { activateConnection(this.key); };
+
+  showChat(sessionId: string) {
+    this.present();
+    if (typeof window !== "undefined" && location.hash.startsWith("#/bots")) location.hash = "";
+    this.store.getState().selectSession(sessionId);
   }
 
   start(): void {
@@ -110,6 +141,78 @@ export class Connection implements ActiveConnection {
   }
 }
 
+// Hosted workbenches each have their own Worker client and active store. Only
+// the explicitly opened connections are shared with their enclosing switcher.
+export class ConnectionList {
+  private snapshot: readonly Connection[] = [];
+  private listeners = new Set<() => void>();
+  list = () => this.snapshot;
+  subscribe = (fn: () => void) => {
+    this.listeners.add(fn);
+    return () => { this.listeners.delete(fn); };
+  };
+  private publish(next: readonly Connection[]) {
+    this.snapshot = next;
+    for (const fn of this.listeners) fn();
+  }
+  add(conn: Connection, identify: boolean) {
+    const stop = conn.client.onStateChange((state, auth) => {
+      if (identify) conn.identityPending.setState(true);
+      this.publish(this.snapshot.includes(conn) ? [...this.snapshot] : [...this.snapshot, conn]);
+      if (identify && state === "connected") {
+        // Only the authenticated daemon can identify two routes as one target.
+        let verified = false;
+        void conn.client.call("bot/delivery", { op: "identity" }).then(result => {
+          if (!this.snapshot.includes(conn) || conn.client.getInitInfo() !== auth) return;
+          const key = (result as { public_key?: string })?.public_key;
+          if (typeof key !== "string" || !key) return;
+          if (conn.instanceKey && conn.instanceKey !== key) {
+            conn.stop();
+            return;
+          }
+          const peer = this.snapshot.find(c => c !== conn && c.instanceKey === key);
+          if (peer && peer.replies !== conn.replies) {
+            const shared = peer.decisionSpace.getState();
+            const local = conn.decisionSpace.getState();
+            shared.replies.setState({ ...local.replies.getState(), ...shared.replies.getState() });
+            shared.drafts.setState({ ...local.drafts.getState(), ...shared.drafts.getState() });
+            local.routes.delete(conn);
+            shared.routes.add(conn);
+            conn.decisionSpace.setState(shared, true);
+          }
+          conn.instanceKey = key;
+          verified = true;
+        }).catch(() => { /* A first-time unidentified route stays isolated. */ }).finally(() => {
+          if (!this.snapshot.includes(conn) || conn.client.getInitInfo() !== auth) return;
+          if (!verified && conn.instanceKey) return;
+          conn.identityPending.setState(false);
+          conn.reconcileReplies();
+          this.publish([...this.snapshot]);
+        });
+      }
+    });
+    return () => {
+      stop();
+      conn.decisionSpace.getState().routes.delete(conn);
+      this.publish(this.snapshot.filter(c => c !== conn));
+    };
+  }
+}
+
+export const workbenchConnections = new ConnectionList();
+let directory = workbenchConnections;
+export const listConnections = () => directory.list();
+export function useConnections() {
+  return useSyncExternalStore(directory.subscribe, directory.list);
+}
+
+export function showConnectedSession(conn: Connection, sessionId: string): boolean {
+  if (!directory.list().includes(conn) || conn.client.getState() !== "connected") return false;
+  conn.showChat(sessionId);
+  return true;
+}
+
+const detach = new Map<Connection, () => void>();
 const connections = new Map<string, Connection>();
 const recent: Connection[] = [];
 let generation = 0;
@@ -130,14 +233,16 @@ function flushParked(conn: Connection, switched: boolean): void {
 }
 
 /** Opens the instance for `key`, or brings the already open one to the front. */
-export function openConnection(options: ConnectionOptions): Connection {
+export function openConnection(options: ConnectionOptions, shared?: ConnectionList): Connection {
   const existing = connections.get(options.key);
   if (existing) {
     activate(existing);
     return existing;
   }
+  if (shared) directory = shared;
   const conn = new Connection(options);
   connections.set(conn.key, conn);
+  detach.set(conn, directory.add(conn, Boolean(shared)));
   activate(conn);
   return conn;
 }
@@ -154,6 +259,8 @@ export function closeConnection(key: string): void {
   const conn = connections.get(key);
   if (!conn) return;
   connections.delete(key);
+  detach.get(conn)?.();
+  detach.delete(conn);
   const index = recent.indexOf(conn);
   if (index >= 0) recent.splice(index, 1);
   conn.dispose();
@@ -208,7 +315,7 @@ function deliver<T>(
   if (getActiveConnection() === conn) {
     return outcome.ok ? Promise.resolve(outcome.value) : Promise.reject(outcome.error);
   }
-  if (!connections.has(conn.key)) return Promise.reject(new ConnectionSwitchedError(conn.key));
+  if (connections.get(conn.key) !== conn) return Promise.reject(new ConnectionSwitchedError(conn.key));
   return new Promise<T>((resolve, reject) => {
     conn.parked.push((switched) => {
       if (switched) reject(new ConnectionSwitchedError(conn.key));

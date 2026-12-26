@@ -91,7 +91,7 @@ jobs:
       - name: Python SDK tests
         run: python3 -m unittest discover -s tests/python
       - name: Clippy
-        run: cargo clippy --locked -p praxis -p praxis-client -p praxis-relay --all-targets -- -D warnings
+        run: cargo clippy --locked -p praxis -p 'praxis-*' --all-targets -- -D warnings
 
   ubuntu:
     needs: web
@@ -117,11 +117,11 @@ jobs:
         run: |
           cargo check --locked -p praxis --no-default-features
           cargo check --locked -p praxis --no-default-features --features local
-          cargo test --locked -p praxis-client
+          cargo check --locked -p praxis --no-default-features --features web
+          cargo check --locked -p praxis-client -p praxis-core -p praxis-protocol
       - name: Test
         run: |
-          cargo test --locked -p praxis -p praxis-client
-          cargo test --locked -p praxis-relay
+          cargo test --locked -p praxis -p 'praxis-*'
 
   release-build:
     needs: web

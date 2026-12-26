@@ -1,0 +1,104 @@
+[package]
+name = "praxis-daemon"
+version.workspace = true
+edition = "2024"
+publish = false
+
+[features]
+default = ["local", "web"]
+web = ["dep:praxis-web", "dep:axum", "dep:tower", "dep:webbrowser"]
+local = [
+    "dep:praxis-acp-backend",
+    "praxis-web?/local",
+    "dep:praxis-core",
+    "dep:praxis-execution",
+    "dep:praxis-provider",
+    "dep:praxis-runtime",
+    "dep:praxis-workspace",
+    "praxis-config/local",
+    "praxis-tools/local",
+    "praxis-protocol/schema",
+    "praxis-store/local",
+    "dep:rusqlite",
+    "dep:libc",
+    "dep:serde-saphyr",
+    "dep:walkdir",
+    "dep:reqwest",
+    "dep:aws-lc-rs",
+    "dep:snow",
+    "dep:tokio-util",
+    "dep:htmd",
+    "dep:rand",
+    "dep:uuid",
+    "dep:rustix",
+    "dep:sysinfo",
+    "jsonrpsee/server-core",
+    "agent-client-protocol/process",
+    "agent-client-protocol/unstable_session_fork",
+]
+
+[dependencies]
+praxis-tools = { path = "../praxis-tools", default-features = false }
+webbrowser = { version = "1.2.8", default-features = false, optional = true }
+
+praxis-acp-backend = { path = "../praxis-acp-backend", optional = true }
+praxis-client = { path = "../praxis-client", features = ["clap"] }
+praxis-config = { path = "../praxis-config", default-features = false }
+praxis-context = { path = "../praxis-context" }
+praxis-policy = { path = "../praxis-policy" }
+praxis-protocol = { path = "../praxis-protocol", features = ["clap"] }
+praxis-schedule = { path = "../praxis-schedule" }
+praxis-store = { path = "../praxis-store", default-features = false }
+praxis-core = { path = "../praxis-core", optional = true }
+praxis-execution = { path = "../praxis-execution", optional = true }
+praxis-provider = { path = "../praxis-provider", optional = true }
+praxis-runtime = { path = "../praxis-runtime", optional = true }
+praxis-workspace = { path = "../praxis-workspace", optional = true }
+praxis-web = { path = "../praxis-web", optional = true }
+agent-client-protocol = { version = "5.10.0", features = ["stdio"] }
+arboard = { version = "3.7", features = ["wayland-data-control"] }
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"], optional = true }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws", "json", "query"], optional = true }
+base64 = "0.23"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4.6", features = ["derive"] }
+comfy-table = { version = "8.0.1", default-features = false }
+fast_image_resize = { version = "6", features = ["image"] }
+futures-util = "0.3.34"
+htmd = { version = "0.8", optional = true }
+humantime = "2.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+jsonrpsee = { version = "0.26", features = ["async-client", "jsonrpsee-types"] }
+libc = { version = "0.2.192", optional = true }
+rand = { version = "0.10", optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form", "stream"], optional = true }
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"], optional = true }
+rustix = { version = "1.1.7", features = ["net"], optional = true }
+schemars = "1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde-saphyr = { version = "3.1.0", default-features = false, features = ["deserialize"], optional = true }
+serde_json = "1"
+sha2 = "0.11.3"
+shellexpand = "3.1.2"
+snow = { version = "0.10", default-features = false, features = ["std", "use-getrandom", "use-sha2", "use-chacha20poly1305", "use-curve25519"], optional = true }
+sysinfo = { version = "0.40", default-features = false, features = ["system"], optional = true }
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "sync", "net", "io-util", "io-std", "fs", "process", "signal"] }
+tokio-util = { version = "0.7", features = ["io", "rt"], optional = true }
+tower = { version = "0.5", features = ["util"], optional = true }
+tracing = "0.1"
+unicode-width = "0.2"
+url = "2.5.9"
+uuid = { version = "1.30.0", features = ["v4"], optional = true }
+walkdir = { version = "3.1.1", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.4"
+
+[dev-dependencies]
+praxis-workspace = { path = "../praxis-workspace", features = ["test-hooks"] }
+agent-client-protocol = { version = "5.10.0", features = ["process"] }
+httpmock = { version = "0.9", default-features = false }
+
+[build-dependencies]
+sha2 = "0.11.3"

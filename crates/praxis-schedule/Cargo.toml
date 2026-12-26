@@ -1,0 +1,12 @@
+[package]
+name = "praxis-schedule"
+version.workspace = true
+edition = "2024"
+publish = false
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+croner = "5"
+humantime = "2.4"
+praxis-protocol = { path = "../praxis-protocol" }
+tracing = "0.1"

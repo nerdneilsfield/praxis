@@ -1,0 +1,13 @@
+---
+source: crates/praxis-tui/src/tests.rs
+expression: "text.join(\"\\n\")"
+---
+
+  ┃ 助手
+  ┃ Let me look.
+
+  ┃ ✓ Python  print('start')   1.2s
+  1 新会话 ●
+  ⠋ 提交中 · 0s · local/model · AUTO · ◧0/100K · work
+  ›  输入消息，/ 查看命令
+  F1 / ? 帮助 · Enter 排队 · Esc 取消回合 · Ctrl+O 详情

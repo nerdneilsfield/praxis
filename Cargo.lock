@@ -3958,99 +3958,242 @@ name = "praxis"
 version = "0.7.7"
 dependencies = [
  "agent-client-protocol",
+ "axum",
+ "base64 0.23.1",
+ "clap",
+ "criterion",
+ "flate2",
+ "futures-util",
+ "httpmock",
+ "image",
+ "jsonrpsee",
+ "libc",
+ "mimalloc",
+ "portable-pty",
+ "praxis-daemon",
+ "praxis-tui",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "url",
+ "vt100",
+]
+
+[[package]]
+name = "praxis-acp-backend"
+version = "0.7.7"
+dependencies = [
+ "agent-client-protocol",
+ "libc",
+ "praxis-config",
+ "praxis-execution",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "praxis-client"
+version = "0.7.7"
+dependencies = [
+ "jsonrpsee",
+ "praxis-protocol",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "praxis-config"
+version = "0.7.7"
+dependencies = [
+ "agent-client-protocol",
+ "base64 0.23.1",
+ "futures-util",
+ "httpmock",
+ "humantime",
+ "indexmap 2.15.0",
+ "jsonwebtoken",
+ "oauth2",
+ "praxis-logging",
+ "praxis-protocol",
+ "rand 0.10.5",
+ "reqwest",
+ "rpassword",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "shellexpand",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+ "url",
+ "webbrowser",
+]
+
+[[package]]
+name = "praxis-context"
+version = "0.7.7"
+dependencies = [
+ "praxis-protocol",
+ "serde_json",
+]
+
+[[package]]
+name = "praxis-core"
+version = "0.7.7"
+dependencies = [
+ "praxis-context",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "praxis-daemon"
+version = "0.7.7"
+dependencies = [
+ "agent-client-protocol",
  "arboard",
  "aws-lc-rs",
  "axum",
- "backon",
  "base64 0.23.1",
  "chrono",
  "clap",
  "comfy-table",
- "criterion",
- "croner",
- "crossterm",
- "csv",
- "encoding_rs",
  "fast_image_resize",
- "flate2",
  "futures-util",
- "genai",
  "htmd",
- "httpdate",
  "httpmock",
  "humantime",
  "image",
- "indexmap 2.15.0",
- "insta",
  "jsonrpsee",
- "jsonwebtoken",
- "landlock",
  "libc",
- "mdwright-latex",
- "mermaid-text",
- "mermaid-to-svg",
- "mimalloc",
- "mime_guess",
- "nucleo-matcher",
- "oauth2",
- "portable-pty",
+ "praxis-acp-backend",
  "praxis-client",
- "pulldown-cmark",
- "qrcode",
+ "praxis-config",
+ "praxis-context",
+ "praxis-core",
+ "praxis-execution",
+ "praxis-policy",
+ "praxis-protocol",
+ "praxis-provider",
+ "praxis-runtime",
+ "praxis-schedule",
+ "praxis-store",
+ "praxis-tools",
+ "praxis-web",
+ "praxis-workspace",
  "rand 0.10.5",
- "ratatui",
- "ratatui-image",
- "ratatui-textarea",
  "reqwest",
- "resvg",
- "rmcp",
- "rpassword",
  "rusqlite",
- "rust-embed",
  "rustix 1.1.7",
  "schemars 1.2.3",
- "seccompiler",
  "serde",
  "serde-saphyr",
  "serde_json",
  "sha2 0.11.3",
  "shellexpand",
  "signal-hook 0.4.6",
- "similar 3.3.0",
  "snow",
  "sysinfo",
  "tempfile",
- "terminal-colorsaurus",
  "tokio",
- "tokio-tungstenite 0.30.0",
  "tokio-util",
- "toml",
  "tower",
  "tracing",
- "tracing-appender",
- "tracing-subscriber",
- "tui-chart",
- "tui-markdown",
  "unicode-width",
- "unicodeit",
  "url",
  "uuid",
- "vt100",
  "walkdir 3.1.1",
  "webbrowser",
 ]
 
 [[package]]
-name = "praxis-client"
-version = "0.1.0"
+name = "praxis-execution"
+version = "0.7.7"
 dependencies = [
  "clap",
- "jsonrpsee",
+ "landlock",
+ "libc",
+ "portable-pty",
+ "praxis-config",
+ "praxis-protocol",
+ "praxis-schedule",
+ "rand 0.10.5",
+ "schemars 1.2.3",
+ "seccompiler",
+ "serde",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "praxis-logging"
+version = "0.7.7"
+dependencies = [
+ "chrono",
+ "humantime",
+ "serde",
+ "shellexpand",
+ "tempfile",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "praxis-policy"
+version = "0.7.7"
+dependencies = [
+ "praxis-protocol",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "praxis-protocol"
+version = "0.7.7"
+dependencies = [
+ "clap",
+ "jsonrpsee-types",
  "schemars 1.2.3",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "praxis-provider"
+version = "0.7.7"
+dependencies = [
+ "backon",
+ "chrono",
+ "futures-util",
+ "genai",
+ "httpdate",
+ "httpmock",
+ "humantime",
+ "praxis-config",
+ "praxis-context",
+ "praxis-execution",
+ "praxis-protocol",
+ "praxis-schedule",
+ "reqwest",
+ "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -4072,6 +4215,150 @@ dependencies = [
  "toml",
  "tower",
  "tower-http",
+]
+
+[[package]]
+name = "praxis-runtime"
+version = "0.7.7"
+dependencies = [
+ "libc",
+ "praxis-config",
+ "praxis-execution",
+ "rand 0.10.5",
+ "serde_json",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
+name = "praxis-schedule"
+version = "0.7.7"
+dependencies = [
+ "chrono",
+ "croner",
+ "humantime",
+ "praxis-protocol",
+ "tracing",
+]
+
+[[package]]
+name = "praxis-store"
+version = "0.7.7"
+dependencies = [
+ "chrono",
+ "praxis-config",
+ "praxis-protocol",
+ "praxis-schedule",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "praxis-tools"
+version = "0.7.7"
+dependencies = [
+ "encoding_rs",
+ "htmd",
+ "praxis-config",
+ "praxis-execution",
+ "praxis-protocol",
+ "reqwest",
+ "rmcp",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "url",
+ "walkdir 3.1.1",
+]
+
+[[package]]
+name = "praxis-tui"
+version = "0.7.7"
+dependencies = [
+ "arboard",
+ "base64 0.23.1",
+ "chrono",
+ "crossterm",
+ "csv",
+ "futures-util",
+ "image",
+ "insta",
+ "libc",
+ "mdwright-latex",
+ "mermaid-text",
+ "mermaid-to-svg",
+ "nucleo-matcher",
+ "praxis-config",
+ "praxis-daemon",
+ "praxis-protocol",
+ "praxis-schedule",
+ "praxis-store",
+ "pulldown-cmark",
+ "ratatui",
+ "ratatui-image",
+ "ratatui-textarea",
+ "resvg",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "shellexpand",
+ "signal-hook 0.4.6",
+ "similar 3.3.0",
+ "tempfile",
+ "terminal-colorsaurus",
+ "tokio",
+ "tracing",
+ "tui-chart",
+ "tui-markdown",
+ "unicode-width",
+ "unicodeit",
+ "vt100",
+]
+
+[[package]]
+name = "praxis-web"
+version = "0.7.7"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "flate2",
+ "futures-util",
+ "libc",
+ "mime_guess",
+ "praxis-client",
+ "praxis-config",
+ "praxis-policy",
+ "qrcode",
+ "rand 0.10.5",
+ "rust-embed",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "shellexpand",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "praxis-workspace"
+version = "0.7.7"
+dependencies = [
+ "libc",
+ "serde_json",
+ "sha2 0.11.3",
+ "similar 3.3.0",
+ "tempfile",
+ "uuid",
 ]
 
 [[package]]

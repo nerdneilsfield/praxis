@@ -1,8 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
 import { memoryStorage, useAppStore } from "../stores/app";
+import { checkReply } from "./replies";
 import type { RpcSocket } from "./client";
 import {
   ConnectionSwitchedError,
+  listConnections,
+  showConnectedSession,
   activateConnection,
   closeConnection,
   openConnection,
@@ -350,4 +353,44 @@ test("closing one instance leaves the other running, and uploads stay per instan
   expect(texts(b, "same-id")).toEqual(["from B", "still live"]);
   expect(a.store.getState().sessions).toEqual({});
   expect(uploadB.signal.aborted).toBe(false);
+});
+
+
+test("an attached owner answers and checks only the target even with identical decision IDs", async () => {
+  const hostA = new FakeHost();
+  const hostB = new FakeHost();
+  const a = open(hostA, "host-a");
+  const b = open(hostB, "host-b");
+  activateConnection(a.key);
+  expect(showConnectedSession(b, "same")).toBe(false);
+  a.start();
+  b.start();
+  await attach(a, "same");
+  await attach(b, "same");
+  expect(listConnections().map(c => c.key)).toEqual([a.key, b.key]);
+  const target = { session_id: "same", decision_id: "id" };
+  for (const c of [a,b]) c.store.getState().upsertDecision({ ...target, kind: "write", summary: "edit", seq: 1, raw: {} });
+  hostB.hold.add("decision/answer");
+  const answer = b.answer({ ...target, accepted: true });
+  await until(() => hostB.sockets[0].held.length === 1, "B to receive reply");
+  b.store.getState().removeDecision("same", "id");
+  hostB.sockets[0].held[0].release({ resolved: false });
+  await answer;
+  expect(Object.values(b.replies.getState())[0].state).toBe("unknown");
+  expect(hostB.sockets[0].count("decision/get")).toBe(1);
+  hostB.hold.add("decision/get");
+  const check = checkReply(b, target);
+  await until(() => hostB.sockets[0].held.length === 2, "B to receive reconciliation");
+  hostB.sockets[0].held[1].release({ resolution: { accepted: false } });
+  await check;
+  expect(Object.values(b.replies.getState())[0].message).toBe("主机记录为未接受");
+  expect(hostB.sockets[0].count("decision/answer")).toBe(1);
+  expect(hostA.sockets[0].count("decision/answer")).toBe(0);
+  expect(hostA.sockets[0].count("decision/get")).toBe(0);
+  expect(Object.keys(a.store.getState().decisions)).toHaveLength(1);
+  expect(useAppStore.getState()).toBe(a.store.getState());
+  expect(showConnectedSession(b, "target")).toBe(true);
+  expect(useAppStore.getState().activeSessionId).toBe("target");
+  closeConnection(b.key);
+  expect(showConnectedSession(b, "target")).toBe(false);
 });

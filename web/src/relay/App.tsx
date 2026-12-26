@@ -4,6 +4,7 @@ import { HankoMark } from "../components/HankoMark";
 import { copyText } from "../utils/clipboard";
 import { forgetHost, getHost, listHosts, parseOffer, saveHost } from "./hosts";
 import { connect, createHost, deviceId, type Host } from "./transport";
+import { HostDesk } from "./HostDesk";
 import { openWorkspace } from "./workspace";
 import "./relay.css";
 
@@ -115,7 +116,7 @@ function Remote({ initial, invitation, mountWorkbench }: { initial: Host; invita
 
   return (
     <main className="relay relay-home">
-      <a href="/" className="relay-brand">
+      <a href="/" target="_top" className="relay-brand">
         <HankoMark size={28} />
         返回主机列表
       </a>
@@ -171,6 +172,7 @@ export default function RelayApp({ offer, mountWorkbench }: { offer: string | nu
     };
   }, [offer, alias]);
 
+  if (target && !target.invite && window.parent === window) return <HostDesk initial={target.host} />;
   if (target) return <Remote mountWorkbench={mountWorkbench} initial={target.host} invitation={target.invite} />;
   if (target === null || (offer === null && !alias)) return <Hosts missing={target === null} />;
   return (

@@ -1,0 +1,24 @@
+[package]
+name = "praxis-store"
+version.workspace = true
+edition = "2024"
+publish = false
+
+[features]
+default = ["local"]
+local = ["dep:praxis-config", "dep:praxis-protocol", "dep:praxis-schedule", "dep:rusqlite", "dep:sha2", "dep:tracing", "dep:uuid", "dep:chrono"]
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1"
+praxis-config = { path = "../praxis-config", features = ["local"], optional = true }
+praxis-protocol = { path = "../praxis-protocol", optional = true }
+praxis-schedule = { path = "../praxis-schedule", optional = true }
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"], optional = true }
+sha2 = { version = "0.11.3", optional = true }
+tracing = { version = "0.1", optional = true }
+uuid = { version = "1.30.0", features = ["v4"], optional = true }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"], optional = true }
+
+[dev-dependencies]
+tempfile = "3"

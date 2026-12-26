@@ -1,0 +1,54 @@
+[package]
+name = "praxis-tui"
+version.workspace = true
+edition = "2024"
+publish = false
+
+[features]
+default = []
+local = ["praxis-config/local", "praxis-daemon/local"]
+web = ["praxis-daemon/web"]
+
+[dependencies]
+praxis-config = { path = "../praxis-config" }
+praxis-daemon = { path = "../praxis-daemon", default-features = false }
+praxis-protocol = { path = "../praxis-protocol" }
+praxis-store = { path = "../praxis-store", default-features = false }
+praxis-schedule = { path = "../praxis-schedule" }
+arboard = { version = "3.7", features = ["wayland-data-control"] }
+base64 = "0.23"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+crossterm = { version = "0.29", features = ["osc52", "event-stream"] }
+csv = "1"
+futures-util = "0.3.34"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+mdwright-latex = "0.1.3"
+mermaid-text = "0.58"
+mermaid-to-svg = { path = "../../third_party/grok-mermaid-2bdd1d6/mermaid-to-svg" }
+nucleo-matcher = "0.3.1"
+pulldown-cmark = { version = "0.13", default-features = false }
+ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
+ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
+ratatui-textarea = "0.9.5"
+resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11.3"
+shellexpand = "3.1.2"
+similar = "3"
+tempfile = "3"
+terminal-colorsaurus = "1.0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "sync", "net", "io-util", "io-std", "fs", "process", "signal"] }
+tracing = "0.1"
+tui-chart = "0.7"
+tui-markdown = "0.3.15"
+unicode-width = "0.2"
+unicodeit = "0.2.2"
+vt100 = "0.18"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.192"
+signal-hook = "0.4"
+
+[dev-dependencies]
+insta = "1"

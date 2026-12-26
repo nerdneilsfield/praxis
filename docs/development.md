@@ -55,8 +55,9 @@ bun test           # 运行前端 Bun 测试
 
 ```bash
 cargo fmt --all -- --check
-cargo test --locked
-cargo clippy --locked --all-targets -- -D warnings
+cargo build --locked -p praxis
+cargo test --locked -p praxis -p 'praxis-*'
+cargo clippy --locked -p praxis -p 'praxis-*' --all-targets -- -D warnings
 ```
 
 `tests/` 下的集成测试会在临时目录启动子进程、连接 `127.0.0.1` 回环模拟网关，并运行 `tests/skills_mcp.rs` 与 `tests/reconnect.rs` 中的 Bun stdio MCP 测试夹具；运行全量测试需环境允许本地回环监听、子进程创建和 `bun`。在 macOS 上另设 `macos-sandbox` 任务执行 `cargo test --locked --test sandbox` 验证 Seatbelt 沙盒行为（Linux 下的 Landlock 与 seccomp 测试随默认 `cargo test` 运行）。
@@ -71,37 +72,32 @@ cargo bench --bench session_resume
 
 ## 代码结构
 
-调用路径从 [`src/lib.rs`](../src/lib.rs) 与 [`src/main.rs`](../src/main.rs) 进入，主要模块分工如下：
+从 [`src/main.rs`](../src/main.rs) 进入 CLI。根包 `praxis` 组装终端和后台服务，`crates/praxis-daemon/build.rs` 为客户端和后台服务生成共同的构建标识。`local` 启用本地执行，`web` 启用 Web 网关。只改终端渲染时，Cargo 可以复用后台服务的编译结果。
 
-| 路径 | 职责 |
+下表中的库位于 [`crates/`](../crates)。独立中继服务位于 [`relay/`](../relay)。
+
+| 库 | 代码职责 |
 | --- | --- |
-| `src/lib.rs` / `src/ops.rs` / `src/history_types.rs` | crate 入口与共享协议类型；默认启用的 `local` feature 控制本机执行核心、Daemon 与认证存储，关闭时只编译 `praxis-remote` 瘦客户端 |
-| `src/main.rs` | `clap` CLI 参数定义、首次项目信任提示、本地 `daemon`/`auth`/`host`/`acp` 入口与 RPC 客户端分发 |
-| `src/daemon.rs` / `src/daemon/queue.rs` | Daemon 进程管理、单写者会话锁、事件广播、收件箱调度与队列控制、Bridge 托管与决策超时 |
-| `src/rpc/` | JSON-RPC 2.0 协议层：`types.rs`、`schema.rs`、`server.rs`、`handlers.rs`、`client.rs`、`proxy.rs`、`format.rs` |
-| `src/tui/` | 基于 inline 回滚区、`ratatui` 与 `crossterm` 的多标签页与看板 TUI（`app.rs`、`state.rs`、`board.rs`、`term.rs`、`driver.rs`、`commands.rs` 等） |
-| `src/web_ui/` | 内嵌 Web UI HTTP/WebSocket 网关（`mod.rs`、`assets.rs`、`auth.rs`、`media.rs`、`upstream.rs`、`ws.rs`）：鉴权配对、`/ws` RPC 中继、媒体流与静态资源托管 |
-| `src/acp.rs` / `src/acp_client.rs` | 基于 `agent-client-protocol` 的 stdio ACP 服务端适配器（`praxis acp`）与 Daemon 持有的长生命周期外部 ACP 客户端 |
-| `src/mcp_server.rs` | 暴露给外部 ACP 会话的 stdio MCP 协作服务端（`praxis mcp serve`） |
-| `src/agent.rs` | 单会话回合循环、`TurnOp`/`ControlOp` 执行与 `--foreground` 本地子会话运行 |
-| `src/exec.rs` | `praxis exec`、`attach`、`revert` 的 RPC 与前台事件格式化及退出码映射 |
-| `src/config.rs` / `src/config/catalog.rs` / `src/config/metadata.rs` / `src/builtin-models.json` | 全局 `config.toml`、`models.json`、`mcp.json`、远端 `catalog.cache`、模型元数据补全（`model-metadata.json`）与自定义模型同步、目录合并及 `trust.toml` 信任读写 |
-| `src/auth.rs` / `src/auth/{codex,minimax,zcode}.rs` | `auth.json` 与 `active-accounts.json` 读写、多账户切换、OAuth 授权刷新与 API key 管理 |
-| `src/provider.rs` / `src/provider/{chat,cooldown,quota}.rs` | 基于 `genai` 的多协议模型调用适配器、冷却退避、用量与配额快照解析及错误处理 |
-| `src/context.rs` / `src/context_budget.rs` / `src/checkpoint.rs` | `AGENTS.md`/`MEMORY.md` 入口快照、技能目录阈值裁剪、工作视图预算裁剪与压缩检查点 |
-| `src/history.rs` / `src/history/{fork,recap,search,search_query}.rs` / `migrations/001.sql`..`021.sql` | SQLite WAL 持久化、迁移（至 `SCHEMA_VERSION = 23`）、事件读写、FTS5 全文检索、会话分叉与摘要、`handoffs`、崩溃恢复、锁、收件箱、组、回调、定时任务、ACP 会话字段与 `project` 列 |
-| `src/portable.rs` | 会话可移植导出、导入预览与安全导入 |
-| `src/pty.rs` | Daemon 持有的交互式 PTY 终端管理与回滚缓冲区 |
-| `src/undo.rs` | 会话文件基线对比与还原，限制边界见 [核心设计](design/core.md) |
-| `src/mode.rs` / `src/todo.rs` / `src/schedule.rs` | `build` / `plan` 模式定义与规则、Todo 规范化及 `at`/`every`/`cron` 定时调度解析与格式化 |
-| `src/hooks.rs` / `src/python/hooks_runner.py` | 命令钩子与 Python 钩子的规划、进程组运行及退出码 / JSON 判定解析 |
-| `src/sandbox.rs` / `src/sandbox/*.sbpl` | 隐藏子命令 `praxis sandbox`：Linux Landlock + seccomp 与 macOS Seatbelt 沙盒启动器 |
-| `src/runtime.rs` / `src/host.rs` / `src/python/praxis/__init__.py` | 持久化 Bash/Python 解释器、`PRAXIS_HOST`（`fd:99`）与 `SCM_RIGHTS` 回连服务及内嵌 `praxis` Python 库 |
-| `src/web.rs` / `src/web_search.rs` | 网页抓取与本地解析（`web.fetch` / `scrape` / `map`）及统一 `web.search` 能力路由与结果归一 |
-| `src/logging.rs` / `src/cli_style.rs` / `src/images.rs` | 结构化日志与轮转检索、终端 ANSI 着色门控、消息图片缩放与 `blobs/` 内容哈希去重 |
-| `src/cancel.rs` / `src/process.rs` / `src/worktree.rs` | 进程组取消、后台进程生命周期管理与子会话 Git worktree 操作 |
-| `src/refine.rs` / `src/skills.rs` / `src/mcp.rs` / `src/diagnostics.rs` / `src/inspect.rs` / `src/inspect/diff.rs` | 记忆整理/提炼、技能发现、基于 `rmcp` 的 MCP 客户端、`doctor` 检查与工作区 Git diff 检视 |
-| `benches/session_resume.rs` | 512 轮历史 `resume` 与 `context_stats` Criterion 微基准 |
+| `praxis-protocol` | RPC 值、方法、版本和可选的 Schema 生成 |
+| `praxis-client` | 客户端传输、订阅和重连 |
+| `praxis-core` | 回合推进、工具调用排序、去重与中断恢复 |
+| `praxis-context` | 输入预算、检查点与上下文统计 |
+| `praxis-provider` | 模型请求、历史投影、配额与冷却 |
+| `praxis-acp-backend` | 外部 ACP 客户端、文件和终端回调 |
+| `praxis-runtime` | 持久化解释器内核 |
+| `praxis-execution` | 取消、沙箱、PTY 和端口转发 |
+| `praxis-tools` | 技能、Hook、MCP 客户端、网页抓取 |
+| `praxis-workspace` | Git worktree、文件快照和撤销恢复 |
+| `praxis-store` | SQLite 连接、[迁移](../migrations)、事件、投递和查询 |
+| `praxis-schedule` | 时间表达式解析、首次与后续触发时间 |
+| `praxis-config` | 配置、模型目录、账户与权限选项 |
+| `praxis-policy` | 身份、Owner 与远程授权规则 |
+| `praxis-logging` | 结构化日志、轮转、过滤与脱敏 |
+| `praxis-daemon` | 会话和队列、RPC 分发、宿主工具、存储及模型适配、跨机投递 |
+| `praxis-tui` | 终端交互、渲染和会话状态 |
+| `praxis-web` | 静态资源、WebSocket、登录和网关路由 |
+
+要检查纯回合行为，可以单独运行 `cargo test --locked -p praxis-core`。要追踪工具执行，从 `crates/praxis-daemon/src/agent.rs` 进入 `praxis_core::turn::Turn`，再回到宿主的 `runtime.rs` 调用解释器。Python SDK 和内置技能分别在 `src/python/` 和 `src/skills/`。改动协议后，先构建根包，再到 `web/` 运行 `PRAXIS_BIN=../target/debug/praxis bun run gen:types`。
 
 ### 协议与运行时扩展入口
 

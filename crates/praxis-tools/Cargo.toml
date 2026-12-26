@@ -1,0 +1,37 @@
+[package]
+name = "praxis-tools"
+version.workspace = true
+edition = "2024"
+publish = false
+
+[features]
+default = ["local"]
+local = [
+    "praxis-config/local", "dep:praxis-execution", "dep:encoding_rs", "dep:htmd",
+    "dep:reqwest", "dep:rmcp", "dep:serde-saphyr", "dep:walkdir", "dep:tokio",
+]
+
+[dependencies]
+tempfile = "3"
+praxis-config = { path = "../praxis-config" }
+praxis-protocol = { path = "../praxis-protocol" }
+praxis-execution = { path = "../praxis-execution", optional = true }
+encoding_rs = { version = "0.8", optional = true }
+htmd = { version = "0.8", optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form", "stream"], optional = true }
+rmcp = { version = "3.17.0", default-features = false, optional = true, features = [
+    "base64",
+    "client",
+    "macros",
+    "server",
+    "transport-child-process",
+    "transport-streamable-http-client-reqwest",
+    "reqwest",
+] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde-saphyr = { version = "3.1.0", default-features = false, features = ["deserialize"], optional = true }
+serde_json = "1"
+tokio = { optional = true, version = "1", features = ["rt-multi-thread", "time", "macros", "sync", "net", "io-util", "io-std", "fs", "process", "signal"] }
+tracing = "0.1"
+url = "2.5.9"
+walkdir = { version = "3.1.1", optional = true }

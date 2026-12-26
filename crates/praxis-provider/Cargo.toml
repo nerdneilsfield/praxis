@@ -1,0 +1,27 @@
+[package]
+name = "praxis-provider"
+version.workspace = true
+edition = "2024"
+publish = false
+
+[dependencies]
+backon = { version = "1.7", default-features = false, features = ["std"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+futures-util = "0.3.34"
+genai = "0.7"
+httpdate = "1"
+humantime = "2.4"
+praxis-config = { path = "../praxis-config", features = ["local"] }
+praxis-schedule = { path = "../praxis-schedule" }
+praxis-context = { path = "../praxis-context" }
+praxis-execution = { path = "../praxis-execution" }
+praxis-protocol = { path = "../praxis-protocol" }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form", "stream"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "sync", "net", "io-util", "io-std", "fs", "process", "signal"] }
+tracing = "0.1"
+url = "2.5.9"
+
+[dev-dependencies]
+httpmock = { version = "0.9", default-features = false }
+tempfile = "3"

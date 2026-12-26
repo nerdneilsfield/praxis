@@ -1,6 +1,7 @@
 import type { RpcSocket } from "../rpc/client";
-import { openConnection, prefixedStorage } from "../rpc/connection";
+import { closeConnection, openConnection, prefixedStorage } from "../rpc/connection";
 import { AccessDenied, HostAuthenticationError, connect, type Host } from "./transport";
+import { browserSyncPlatform } from "../rpc/sync";
 import { RelayHttp } from "./http";
 
 export function relaySocket(
@@ -60,13 +61,26 @@ export async function openWorkspace(host: Host, denied: (message: string) => voi
   let http: RelayHttp;
   const prefix = `praxis:${host.alias}:`;
   const storage = window.localStorage;
-  const { client } = openConnection({
+  const frame = window.parent.praxisHostFrame?.(window, host.alias);
+  if (!frame) throw new Error("请从主机列表打开工作台。");
+  const conn = openConnection({
     key: host.alias,
+    label: host.name,
+    platform: {
+      ...browserSyncPlatform,
+      isVisible: () => frame.visible() && browserSyncPlatform.isVisible(),
+    },
     storage: prefixedStorage(storage, prefix),
     socketFactory: () => relaySocket(host, undefined, (message) => {
-      client.stop();
+      closeConnection(host.alias);
       denied(message);
     }, (connection) => { http = connection; }),
+  }, frame.directory);
+  conn.present = frame.present;
+  conn.isPresented = frame.visible;
+  const { client } = conn;
+  window.addEventListener("pagehide", event => {
+    if (!event.persisted) closeConnection(host.alias);
   });
   Object.defineProperty(window, "localStorage", { value: {
     getItem: (key: string) => storage.getItem(prefix + key),

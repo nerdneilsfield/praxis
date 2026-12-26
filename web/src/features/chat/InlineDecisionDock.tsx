@@ -9,6 +9,7 @@ import {
   ShieldAlert,
   X,
 } from "lucide-react";
+import { useConnection } from "../../rpc/connection";
 import { KIND_LABELS, useDecision } from "../decisions/useDecision";
 import { useAppStore, type PendingDecisionItem } from "../../stores/app";
 import { DiffViewer } from "../../components/DiffViewer";
@@ -27,7 +28,7 @@ const InlineDecisionItem: React.FC<{
   const openRightTab = useAppStore((s) => s.openRightTab);
   const [showDiff, setShowDiff] = useState(false);
   const { questions, answers, setAnswers, remainingSecs, submitting, submitAnswer, error } =
-    useDecision(item, onRefreshSession);
+    useDecision(useConnection(), item, onRefreshSession);
 
   const isEscalate = item.kind === "escalate";
 

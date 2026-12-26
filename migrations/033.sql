@@ -1,0 +1,12 @@
+ALTER TABLE delivery_grants ADD COLUMN scopes TEXT NOT NULL DEFAULT '["send"]';
+ALTER TABLE delivery_grants ADD COLUMN parent_grant TEXT;
+ALTER TABLE delivery_targets ADD COLUMN scopes TEXT;
+ALTER TABLE delivery_outbox ADD COLUMN op TEXT NOT NULL DEFAULT 'send';
+ALTER TABLE delivery_outbox ADD COLUMN parent_id TEXT;
+ALTER TABLE delivery_outbox ADD COLUMN requested_turn TEXT;
+ALTER TABLE delivery_inbox ADD COLUMN op TEXT NOT NULL DEFAULT 'send';
+ALTER TABLE delivery_inbox ADD COLUMN parent_id TEXT;
+ALTER TABLE delivery_inbox ADD COLUMN requested_turn TEXT;
+ALTER TABLE delivery_outbox ADD COLUMN review_version INTEGER;
+ALTER TABLE delivery_inbox ADD COLUMN review_version INTEGER;
+PRAGMA user_version = 35;

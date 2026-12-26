@@ -1,0 +1,14 @@
+---
+source: crates/praxis-tui/src/markdown.rs
+assertion_line: 565
+expression: "text(markdown, 60)"
+---
+Inline: x²+α₁*2 and ℝ, $x^2$.
+
+         n(n+1)
+  ∑ⁿᵢ₌₁i=──────
+           2
+
+  ┌───────┐  ┌─────┐
+  │ Start │─▸│ End │
+  └───────┘  └─────┘

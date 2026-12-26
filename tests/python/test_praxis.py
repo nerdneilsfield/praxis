@@ -73,6 +73,16 @@ class FakeHost:
 
 
 class PraxisTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bot_delivery_preserves_target_turn_and_review_reference(self):
+        async with FakeHost({"result": {"status": "pending"}}) as host:
+            await praxis.bot_delivery("stop", grant_id="g", delivery_id="a", turn_id="turn")
+            await praxis.bot_delivery("review", grant_id="g", delivery_id="b",
+                                      parent_id="a", review_version=42, text="Check the diff")
+        stop, review = (request[1] for request in host.requests)
+        self.assertEqual((stop["op"], stop["action"], stop["turn_id"]), ("bot.delivery", "stop", "turn"))
+        self.assertEqual(review["review_version"], 42)
+        self.assertEqual((review["delivery_id"], review["parent_id"]), ("b", "a"))
+
     async def test_workflow_resumes_after_first_report(self):
         import runpy
         from unittest.mock import patch

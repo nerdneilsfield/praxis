@@ -2353,13 +2353,18 @@ async def sessions():
     ]
 
 
-async def bot_delivery(action="list", *, grant_id=None, delivery_id=None, text=None):
-    """全局 Bot 用 list 查看委派目标和回执，用 send 派发，用 get 按 delivery_id 查询。
+async def bot_delivery(action="list", *, grant_id=None, delivery_id=None, text=None,
+                       turn_id=None, parent_id=None, review_version=None):
+    """全局 Bot 用 list 查看授权目标，用 get 按 delivery_id 查询回执。
 
-    send 需要 grant_id、delivery_id 和 text。重试时沿用同一个 delivery_id。
+    远端操作需要 grant_id 和新的 delivery_id。重试同一请求时沿用原 ID。
+    discover 查询目标，create 创建 Chat，send 和 followup 发送 text。
+    steer 和 stop 需指定目标 turn_id，steer 还需 text。status、result 和
+    review 用 parent_id 引用原投递，review 还需 text 和查询回执中的 review_version。目标主机逐项校验权限。
     """
     return await _call(
         "bot.delivery", action=action, grant_id=grant_id, delivery_id=delivery_id, text=text,
+        turn_id=turn_id, parent_id=parent_id, review_version=review_version,
     )
 
 

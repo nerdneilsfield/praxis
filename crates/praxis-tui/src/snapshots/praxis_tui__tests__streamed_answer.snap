@@ -1,0 +1,17 @@
+---
+source: crates/praxis-tui/src/tests.rs
+expression: "text.join(\"\\n\")"
+---
+
+  ┃ 助手
+  ┃ Here is the code:
+  ┃
+  ┃   fn main() {
+  ┃       println!("hi");
+  ┃   }
+  ┃
+  ┃ Done.
+  1 新会话
+  ● 空闲 · local/model · AUTO · ◧0/100K · work
+  ›  输入消息，/ 查看命令
+  F1 / ? 帮助 · Enter 发送 · Shift+Enter 换行

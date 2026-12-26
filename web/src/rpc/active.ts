@@ -10,6 +10,7 @@ import type { WsRpcClient } from "./client";
  */
 export interface ActiveConnection {
   readonly key: string;
+  isPresented?(): boolean;
   readonly generation: number;
   readonly client: WsRpcClient;
   readonly store: StoreApi<AppStore>;
@@ -37,5 +38,5 @@ export function subscribeActiveConnection(listener: () => void): () => void {
 
 /** True while `conn`, as activated at `generation`, is still the instance in front of the user. */
 export function isActiveConnection(conn: ActiveConnection, generation: number): boolean {
-  return active === conn && conn.generation === generation;
+  return active === conn && conn.generation === generation && conn.isPresented?.() !== false;
 }

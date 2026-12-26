@@ -1,0 +1,19 @@
+[package]
+name = "praxis-workspace"
+version.workspace = true
+edition = "2024"
+publish = false
+
+[features]
+# Crash points of a restore, for the application's fault-injection tests.
+test-hooks = []
+
+[dependencies]
+libc = "0.2.192"
+serde_json = "1"
+sha2 = "0.11.3"
+similar = "3"
+uuid = { version = "1.30.0", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"

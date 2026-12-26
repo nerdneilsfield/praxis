@@ -9,8 +9,10 @@ src/*
 !src/lib.rs
 !src/main.rs
 !crates
-crates/*
-!crates/praxis-client
+crates/**
+!crates/*/Cargo.toml
+!crates/*/build.rs
+!crates/*/src/lib.rs
 !third_party
 !relay
 relay/*

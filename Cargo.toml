@@ -1,157 +1,47 @@
 [workspace]
-members = ["relay", "crates/praxis-client"]
+members = ["relay", "crates/praxis-*"]
 resolver = "3"
+
+[workspace.package]
+version = "0.7.7"
 
 [package]
 name = "praxis"
-version = "0.7.7"
+version.workspace = true
 edition = "2024"
 
 [features]
 default = ["local", "web"]
-web = [
-    "dep:axum",
-    "dep:tower",
-    "dep:flate2",
-    "dep:rust-embed",
-    "dep:mime_guess",
-    "dep:qrcode",
-    "dep:rand",
-    "dep:webbrowser",
-]
-local = [
-    "dep:rusqlite",
-    "dep:libc",
-    "dep:indexmap",
-    "dep:rmcp",
-    "dep:serde-saphyr",
-    "dep:walkdir",
-    "dep:genai",
-    "dep:backon",
-    "dep:httpdate",
-    "dep:reqwest",
-    "dep:aws-lc-rs",
-    "dep:snow",
-    "dep:tokio-util",
-    "dep:htmd",
-    "dep:encoding_rs",
-    "dep:jsonwebtoken",
-    "dep:oauth2",
-    "dep:rpassword",
-    "dep:rand",
-    "dep:webbrowser",
-    "dep:uuid",
-    "dep:rustix",
-    "dep:sysinfo",
-    "dep:landlock",
-    "dep:seccompiler",
-    "dep:portable-pty",
-    "jsonrpsee/server-core",
-    "agent-client-protocol/process",
-    "agent-client-protocol/unstable_session_fork",
-]
+local = ["praxis-daemon/local", "praxis-tui/local"]
+web = ["praxis-daemon/web", "praxis-tui/web"]
 
 [dependencies]
-praxis-client = { path = "crates/praxis-client", features = ["clap"] }
-serde_json = "1"
-tower = { version = "0.5", features = ["util"], optional = true }
-tracing = "0.1"
-tracing-appender = "0.2"
-tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter", "registry"] }
-indexmap = { version = "2.15.0", features = ["serde"], optional = true }
-rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"], optional = true }
-toml = "1.2"
-serde = { version = "1.0.230", features = ["derive"] }
-sha2 = "0.11.3"
-libc = { version = "0.2.192", optional = true }
-similar = "3"
-tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "sync", "net", "io-util", "io-std", "fs", "process", "signal"] }
-jsonrpsee = { version = "0.26", features = ["async-client", "jsonrpsee-types"] }
-schemars = "1"
-unicode-width = "0.2"
-nucleo-matcher = "0.3.1"
-ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
-crossterm = { version = "0.29", features = ["osc52", "event-stream"] }
-ratatui-textarea = "0.9.5"
-tui-markdown = "0.3.15"
-pulldown-cmark = { version = "0.13", default-features = false }
-mdwright-latex = "0.1.3"
-mermaid-text = "0.58"
-mermaid-to-svg = { path = "third_party/grok-mermaid-2bdd1d6/mermaid-to-svg" }
-resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
-tui-chart = "0.7"
-terminal-colorsaurus = "1.0.3"
-futures-util = "0.3.34"
-rmcp = { version = "3.17.0", default-features = false, optional = true, features = [
-    "base64",
-    "client",
-    "macros",
-    "server",
-    "transport-child-process",
-    "transport-streamable-http-client-reqwest",
-    "reqwest",
-] }
-serde-saphyr = { version = "3.1.0", default-features = false, features = ["deserialize"], optional = true }
-walkdir = { version = "3.1.1", optional = true }
-shellexpand = "3.1.2"
-genai = { version = "0.7", optional = true }
-backon = { version = "1.7", default-features = false, features = ["std"], optional = true }
-httpdate = { version = "1", optional = true }
-url = "2.5.9"
-aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"], optional = true }
-snow = { version = "0.10", default-features = false, features = ["std", "use-getrandom", "use-sha2", "use-chacha20poly1305", "use-curve25519"], optional = true }
-tokio-util = { version = "0.7", features = ["io", "rt"], optional = true }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form", "stream"], optional = true }
-htmd = { version = "0.8", optional = true }
-encoding_rs = { version = "0.8", optional = true }
-jsonwebtoken = { version = "12.0.0", default-features = false, optional = true }
-tempfile = "3"
-oauth2 = { version = "5.0.0", default-features = false, optional = true }
-rpassword = { version = "7", optional = true }
-rand = { version = "0.10", optional = true }
-webbrowser = { version = "1.2.8", default-features = false, optional = true }
+praxis-daemon = { path = "crates/praxis-daemon", default-features = false }
+praxis-tui = { path = "crates/praxis-tui", default-features = false }
 clap = { version = "4.6", features = ["derive"] }
-agent-client-protocol = { version = "5.10.0", features = ["stdio"] }
-humantime = "2.4"
-uuid = { version = "1.30.0", features = ["v4"], optional = true }
-croner = "5"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-rustix = { version = "1.1.7", features = ["net"], optional = true }
-base64 = "0.23"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
-fast_image_resize = { version = "6", features = ["image"] }
-arboard = { version = "3.7", features = ["wayland-data-control"] }
-ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
-vt100 = "0.18"
-sysinfo = { version = "0.40", default-features = false, features = ["system"], optional = true }
-unicodeit = "0.2.2"
-comfy-table = { version = "8.0.1", default-features = false }
-csv = "1"
 mimalloc = "3"
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws", "json", "query"], optional = true }
-flate2 = { version = "1", optional = true }
-rust-embed = { version = "8", optional = true }
-mime_guess = { version = "2", default-features = false, optional = true }
-qrcode = { version = "0.15", default-features = false, optional = true }
-portable-pty = { version = "0.9", optional = true }
-
-[target.'cfg(unix)'.dependencies]
-signal-hook = "0.4"
-
-[target.'cfg(target_os = "linux")'.dependencies]
-landlock = { version = "0.4.8", optional = true }
-seccompiler = { version = "0.5.0", optional = true }
-
-[build-dependencies]
-sha2 = "0.11.3"
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "sync", "net", "io-util", "io-std", "fs", "process", "signal"] }
 
 [dev-dependencies]
 agent-client-protocol = { version = "5.10.0", features = ["process"] }
-tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws", "json", "query"] }
+base64 = "0.23"
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+flate2 = { version = "1" }
+futures-util = "0.3.34"
 httpmock = { version = "0.9", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+jsonrpsee = { version = "0.26", features = ["async-client", "jsonrpsee-types"] }
+libc = { version = "0.2.192" }
 portable-pty = "0.9"
-insta = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form", "stream"] }
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
+serde = { version = "1.0.230", features = ["derive"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
+url = "2.5.9"
+vt100 = "0.18"
 
 [[bench]]
 name = "session_resume"

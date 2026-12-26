@@ -1,0 +1,31 @@
+[package]
+name = "praxis-web"
+version.workspace = true
+edition = "2024"
+publish = false
+
+[features]
+# Direct workspace access for a daemon on this machine; a remote gateway only proxies.
+local = []
+
+[dependencies]
+tempfile = "3"
+praxis-client = { path = "../praxis-client" }
+praxis-config = { path = "../praxis-config", default-features = false }
+praxis-policy = { path = "../praxis-policy" }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws", "json", "query"] }
+base64 = "0.23"
+flate2 = "1"
+futures-util = "0.3.34"
+libc = "0.2.192"
+mime_guess = { version = "2", default-features = false }
+qrcode = { version = "0.15", default-features = false }
+rand = "0.10"
+rust-embed = "8"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11.3"
+shellexpand = "3.1.2"
+tokio = { version = "1", features = ["rt", "time", "macros", "sync", "net", "io-util", "fs", "process"] }
+tracing = "0.1"
+url = "2.5.9"

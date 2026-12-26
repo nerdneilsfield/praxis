@@ -28,7 +28,7 @@ import { useAppStore } from "../../stores/app";
 import { DiffViewer } from "../../components/DiffViewer";
 import { SelectionCommentBar } from "../../components/SelectionCommentBar";
 
-interface TurnDiffFile {
+export interface TurnDiffFile {
   path: string;
   kind?: string;
   added?: number;
@@ -40,7 +40,7 @@ interface TurnDiffFile {
 
 interface TurnDiffResult {
   review_version?: number | null;
-  reviews?: Array<{ note: string; actor: { role: string; device?: string; user?: string; session?: string } }>;
+  reviews?: Array<{ note: string; actor: { bot_id?: string; role: string; device?: string; user?: string; session?: string } }>;
   turns?: string[];
   complete?: boolean;
   missing?: string[];
@@ -1518,7 +1518,7 @@ export const DiffPanel: React.FC<{
               <div className="max-h-32 overflow-auto">
                 {turnDiff.reviews?.map(({ note, actor }, index) => (
                   <p key={index} className="whitespace-pre-wrap break-words pb-1">
-                    <strong>{actor.user ?? actor.device ?? actor.session ?? actor.role}</strong> · {note}
+                    <strong>{actor.bot_id ? `Bot ${actor.bot_id}` : actor.user ?? actor.device ?? actor.session ?? actor.role}</strong> · {note}
                   </p>
                 ))}
               </div>

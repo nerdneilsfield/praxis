@@ -1,5 +1,15 @@
 import { expect, test } from "bun:test";
-import { fingerprint, parseSource, parseTarget, sourceCard, targetCard, sendRequest } from "./delivery";
+import {
+  fingerprint,
+  parseSource,
+  parseTarget,
+  sourceCard,
+  targetCard,
+  deliveryRequest,
+  needsReceiptRefresh,
+  targetSnapshot,
+  reviewSubject,
+} from "./delivery";
 
 const sender = "A".repeat(43);
 const receiver = "B".repeat(42) + "A";
@@ -39,7 +49,7 @@ test("pasted data cannot override the operation, destination or address", () => 
 });
 
 test("separate intentional sends have distinct IDs and preserve the exact task", () => {
-  const first = sendRequest("b", "g", " task\n");
+  const first = deliveryRequest("b", "g", { op: "send", text: " task\n" });
   expect(first).toEqual({
     op: "send",
     bot_id: "b",
@@ -47,8 +57,7 @@ test("separate intentional sends have distinct IDs and preserve the exact task",
     delivery_id: expect.any(String),
     text: " task\n",
   });
-  expect(sendRequest("b", "g", first.text, first)).toBe(first);
-  expect(sendRequest("b", "g", first.text).delivery_id).not.toBe(first.delivery_id);
+  expect(deliveryRequest("b", "g", { op: "send", text: " task\n" }).delivery_id).not.toBe(first.delivery_id);
 });
 
 import { RpcError } from "../../rpc/client";
@@ -87,4 +96,73 @@ test("区分明确超限拒绝、未确认的网络错误和后台超限终态",
   expect(oversizedError(new RpcError("oversized delivery", -32000))).toBe(true);
   expect(oversizedError(new Error("timeout"))).toBe(false);
   expect(deliveryStatus({ grant_id: "g", delivery_id: "d", status: "oversized" })).toBe("投递内容超限");
+});
+
+test("跨机操作仅携带指定回合或原投递，读结果不会再次发送任务", () => {
+  expect(deliveryRequest("b", "g", { op: "stop", turn_id: "t1" })).toEqual({
+    op: "stop",
+    bot_id: "b",
+    grant_id: "g",
+    turn_id: "t1",
+    delivery_id: expect.any(String),
+  });
+  expect(deliveryRequest("b", "g", { op: "result", parent_id: "d1" })).toEqual({
+    op: "result",
+    bot_id: "b",
+    grant_id: "g",
+    parent_id: "d1",
+    delivery_id: expect.any(String),
+  });
+});
+
+test("同名 Chat 按授权隔离，刷新旧回执不会让过期回合重新可控", () => {
+  const target = { grant_id: "g", target_key: receiver, session_id: "same", target_version: 2 };
+  const first = {
+    delivery_id: "one",
+    grant_id: "g",
+    op: "discover" as const,
+    status: "finished",
+    receipt: {
+      working: true,
+      turn_id: "t1",
+      session_id: "same",
+      target_version: 2,
+      scopes: ["stop" as const],
+    },
+  };
+  const second = { ...first, delivery_id: "two", receipt: { ...first.receipt, turn_id: "t2" } };
+  const other = { ...first, delivery_id: "three", grant_id: "other" };
+  const rows = recordDelivery({ targets: [target], deliveries: [other, second, first] }, first).deliveries;
+  expect(targetSnapshot(target, rows).turn).toBe("t2");
+  expect(targetSnapshot({ ...target, target_version: 3 }, rows).turn).toBeNull();
+  expect(targetSnapshot(target, [{ ...second, status: "revoked" }, first]).scopes).toEqual([]);
+  expect(targetSnapshot(target, [{ ...second, status: "unconfirmed" }, first]).turn).toBeNull();
+});
+
+test("审阅只引用状态或结果回执中的原任务与差异版本", () => {
+  const row = {
+    delivery_id: "query",
+    grant_id: "g",
+    parent_id: "task",
+    status: "finished",
+    op: "result" as const,
+    receipt: { delivery: { turn_id: "t" }, target_version: 7, review_version: 93 },
+  };
+  expect(reviewSubject(row)).toEqual({ parent_id: "task", review_version: 93 });
+  expect(
+    reviewSubject({ ...row, op: "status", receipt: { ...row.receipt, review_version: null } }),
+  ).toBeNull();
+  expect(reviewSubject({ ...row, op: "review" })).toBeNull();
+  expect(reviewSubject({ ...row, status: "stale" })).toBeNull();
+  expect(deliveryStatus({ status: "finished", receipt: { cancel_requested: true } })).toContain("已请求停止");
+});
+
+
+test("pending receipts keep refreshing through approval and recovery until terminal", () => {
+  for (const status of ["unconfirmed", "queued", "waiting", "retained", "running"]) {
+    expect(needsReceiptRefresh({ status })).toBe(true);
+  }
+  for (const status of ["finished", "cancelled", "failed", "revoked"]) {
+    expect(needsReceiptRefresh({ status })).toBe(false);
+  }
 });

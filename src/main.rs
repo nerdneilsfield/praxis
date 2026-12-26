@@ -1482,7 +1482,7 @@ fn usage_error(message: &str) -> ! {
 }
 
 fn load_log_config(path: Option<&Path>, quiet_stderr: bool) -> praxis::config::Log {
-    match praxis::config::Log::load(path) {
+    match praxis::config::load_log(path) {
         Ok(cfg) => cfg,
         Err(error) => {
             if !quiet_stderr {

@@ -118,7 +118,7 @@ Daemon 是 Core 的本地常驻宿主。CLI 可以加 `--foreground` 在前台�
 
 ### 启动与配置
 
-Daemon 启动时只读取一次指定用户配置文件（来自 `--config`、`PRAXIS_CONFIG` 或默认 `$HOME/.config/praxis/config.toml`；`daemon start` 会把调用方指定的 `--config` 传递给后台进程），从中加载 `[[bridge]]`、`[[remote]]`、`[decisions]` 与 `[agents]`。修改这些服务端配置需要重启 Daemon 才能生效。通过 `agent/spawn` 派生的子会话也会继承父会话创建时记录的显式 `--config` 路径（`config_path`），不会在子会话中意外退回默认配置文件。`daemon start` 拉起后台进程时以追加模式（权限 `0600`）打开 `<state_dir>/daemon.stderr`，保留重启前的崩溃或 panic 现场；主日志由 `logging::shutdown()` 在进程退出前刷新并释放 `FILE_GUARD`。
+Daemon 启动时读取指定用户配置文件（来自 `--config`、`PRAXIS_CONFIG` 或默认 `$HOME/.config/praxis/config.toml`；`daemon start` 会把调用方指定的 `--config` 传递给后台进程），从中加载 `[[bridge]]`、`[[remote]]`、`[decisions]` 与 `[agents]`。修改 `[[bridge]]` 需要重启 Daemon。`[[remote]]`、`[decisions]` 和 `[agents]` 使用最近一次成功发布的用户配置。Bridge 连接保持渠道绑定，每次请求以及历史回放和实时推送前都重新检查用户授权。撤销 `read` 或移除用户后，Daemon 在下一次发送前终止相关订阅。通过 `agent/spawn` 派生的子会话也会继承父会话创建时记录的显式 `--config` 路径（`config_path`），不会在子会话中意外退回默认配置文件。`daemon start` 拉起后台进程时以追加模式（权限 `0600`）打开 `<state_dir>/daemon.stderr`，保留重启前的崩溃或 panic 现场；主日志由 `logging::shutdown()` 在进程退出前刷新并释放 `FILE_GUARD`。
 
 配置中的每个 `[[bridge]]`（`name`、`command`、`args`）在监听 socket 就绪后拉起，标准输出与标准错误以追加模式（权限 `0600`）写入 `<state_dir>/bridge-<name>.log`；每次重启前若文件达到 `16 MiB`（`MAX_BRIDGE_LOG_BYTES`），自动轮转为单份备份 `bridge-<name>.log.1`。Bridge 异常退出或启动失败时 Daemon 会在 `bridge_states` 记录状态，并在运行期间按 2 秒起、每次翻倍、封顶 60 秒的退避间隔自动拉起（稳定运行满 30 秒后重置退避）；收到 `daemon stop`、`SIGTERM` 或 `SIGINT` 时，Daemon 先取消活动回合、等待其结束并清理持久解释器与外部 ACP 会话，再向所有受管 bridge 发 `SIGTERM`，等待最多 5 秒，仍未退出的强制终止，随后移除自身 socket 并关闭。
 

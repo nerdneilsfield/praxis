@@ -1,17 +1,5 @@
 //! JSON-RPC 2.0 client over Unix domain sockets and child-process stdio.
 
-use super::{
-    PROTOCOL_VERSION,
-    protocol::{
-        ClientInfo, DaemonStatusResult, DaemonStopResult, EventsWatchParams, ForumCreatePostParams,
-        ForumCreatePostResult, ForumCreateReplyParams, ForumCreateReplyResult,
-        ForumDeletePostParams, ForumDeletePostResult, ForumFavoriteParams, ForumFavoriteResult,
-        ForumGetParams, ForumGetResult, ForumListParams, ForumListResult, ForumUpdatePostParams,
-        ForumUpdatePostResult, InitializeParams, InitializeResult, SessionArchiveParams,
-        SessionArchiveResult, SessionNotification, SessionSubscribeParams, SessionsListParams,
-        SessionsListResult, WatchNotification, WorkspaceCreateParams, WorkspaceCreateResult,
-    },
-};
 pub use jsonrpsee::core::client::Error as RpcClientError;
 use jsonrpsee::{
     async_client::{Client, ClientBuilder},
@@ -22,6 +10,18 @@ use jsonrpsee::{
         },
         params::ObjectParams,
         traits::ToRpcParams,
+    },
+};
+use praxis_protocol::{
+    PROTOCOL_VERSION,
+    protocol::{
+        ClientInfo, DaemonStatusResult, DaemonStopResult, EventsWatchParams, ForumCreatePostParams,
+        ForumCreatePostResult, ForumCreateReplyParams, ForumCreateReplyResult,
+        ForumDeletePostParams, ForumDeletePostResult, ForumFavoriteParams, ForumFavoriteResult,
+        ForumGetParams, ForumGetResult, ForumListParams, ForumListResult, ForumUpdatePostParams,
+        ForumUpdatePostResult, InitializeParams, InitializeResult, SessionArchiveParams,
+        SessionArchiveResult, SessionNotification, SessionSubscribeParams, SessionsListParams,
+        SessionsListResult, WatchNotification, WorkspaceCreateParams, WorkspaceCreateResult,
     },
 };
 use serde::{Serialize, de::DeserializeOwned};
