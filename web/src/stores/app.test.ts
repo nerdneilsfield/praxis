@@ -3,6 +3,7 @@ import {
   computeCommittedBytesForTurn,
   JAPANESE_PALETTES,
   resolveInitialActiveTabs,
+  selectVisibleChatId,
   sessionTabKey,
   terminalTabKey,
   useAppStore,
@@ -13,6 +14,13 @@ import { splitMarkdownBlocks } from "../components/RichMarkdown";
 import { normalizeWorkspacePath, parseWorkspaceLinkTarget } from "../utils/workspacePath";
 
 describe("app store session synchronization invariants", () => {
+  test("Bots route keeps the hidden project chat unread", () => {
+    const chat = { ...useAppStore.getState(), viewMode: "chat" as const, activeSessionId: "project", activeTerminalTabId: null };
+    expect(selectVisibleChatId({ ...chat, botRoute: null })).toBeNull();
+    expect(selectVisibleChatId({ ...chat, botRoute: "bot" })).toBe("bot");
+    expect(selectVisibleChatId({ ...chat, botRoute: undefined })).toBe("project");
+  });
+
   test("model_retry rollback truncates UTF-8 safely without splitting multibyte chars", () => {
     const sid = "test-retry-utf8";
     const store = useAppStore.getState();

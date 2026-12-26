@@ -8,6 +8,7 @@
 !public
 public/*
 !public/icon.svg
+!public/relay-worker.js
 !public/manifest.webmanifest
 !src
 src/**/*.test.ts

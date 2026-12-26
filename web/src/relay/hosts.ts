@@ -17,7 +17,7 @@ export function parseOffer(fragment: string): Offer {
 // Wait for commit before publishing the bookmark. IndexedDB clones the non-extractable device keys.
 function hosts<T>(mode: IDBTransactionMode, action: (store: IDBObjectStore) => IDBRequest<T>) {
   return new Promise<T>((resolve, reject) => {
-    const open = indexedDB.open("praxis-relay", 1);
+    const open = indexedDB.open("praxis-owners", 1);
     open.onupgradeneeded = () => open.result.createObjectStore("hosts", { keyPath: "alias" });
     open.onerror = () => reject(open.error);
     open.onsuccess = () => {

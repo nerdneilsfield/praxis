@@ -692,6 +692,7 @@ function replaceTabKey(list: string[], oldKey: TabKey, newKey: TabKey, storageKe
 }
 
 export function selectVisibleChatId(s: AppStore): string | null {
+  if (s.botRoute !== undefined) return s.botRoute;
   return s.viewMode === "chat" && !s.activeTerminalTabId ? s.activeSessionId : null;
 }
 
@@ -984,6 +985,8 @@ interface AppStore {
   sessionWorkspaces: Record<string, string>;
   sidebarFilter: SidebarSessionFilter;
   openTabs: string[];
+  // Undefined outside Bots, null on its directory page.
+  botRoute?: string | null;
   activeSessionId: string | null;
   openTerminalTabs: StandaloneTerminalTab[];
   activeTerminalTabId: string | null;

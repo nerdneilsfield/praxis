@@ -121,7 +121,7 @@ export async function connect(
   caller: AbortSignal,
   onMessage: (json: string) => void,
   onClose: (error: Error) => void,
-): Promise<{ send: (json: string) => void; permissions: string[] }> {
+): Promise<{ send: (json: string) => void }> {
   caller.throwIfAborted();
   const pin = hostKey(host.key);
   if (!host.pqRoot) throw new HostAuthenticationError("设备密钥缺失，请重新配对。");
@@ -263,11 +263,9 @@ export async function connect(
       break;
     }
     if (typeof result.error === "string") throw new AccessDenied(result.error);
-    if (
-      !Array.isArray(result.permissions) ||
-      !result.permissions.every((p: unknown) => typeof p === "string")
-    ) {
-      throw new Error("主机授权响应无效");
+    switch (result.owner) {
+      case true: break;
+      default: throw new Error("主机未确认配对，请重新配对。");
     }
     signal.throwIfAborted();
     connected = true;
@@ -280,7 +278,7 @@ export async function connect(
       }
     }
     void receive().catch(close);
-    return { send, permissions: result.permissions };
+    return { send };
   } catch (error) {
     close(
       error instanceof NoiseProtocolError

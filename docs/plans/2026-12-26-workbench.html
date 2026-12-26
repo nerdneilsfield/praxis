@@ -1,0 +1,1421 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+    <title>Praxis · 从对话到计划</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      :root {
+        --ink: #232b2b;
+        --muted: #676d6b;
+        --soft: #f1efe8;
+        --line: #deded5;
+        --paper: #fbfaf5;
+        --blue: #165e83;
+        --pale: #e3ecf1;
+        --green: #006e54;
+        --amber: #885200;
+        --warn: #fff3da;
+        --red: #a82a25;
+        --mono: "SFMono-Regular", Consolas, monospace;
+        font:
+          14px/1.6 -apple-system,
+          BlinkMacSystemFont,
+          "PingFang SC",
+          "Microsoft YaHei",
+          sans-serif;
+        color: var(--ink);
+        background: #d9dedc;
+      }
+      body,
+      h1,
+      h2,
+      h3,
+      p {
+        margin: 0;
+      }
+      button,
+      input,
+      textarea {
+        font: inherit;
+        color: inherit;
+      }
+      button {
+        border: 0;
+        background: none;
+        border-radius: 7px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 7px;
+        padding: 7px 10px;
+        cursor: pointer;
+        line-height: 1.45;
+      }
+      button:hover {
+        background: #1c31440c;
+      }
+      button:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      button:focus-visible,
+      a:focus-visible,
+      input:focus-visible,
+      textarea:focus-visible,
+      summary:focus-visible {
+        outline: 3px solid #69a9c9;
+        outline-offset: 1px;
+      }
+      svg {
+        flex-shrink: 0;
+        vertical-align: middle;
+      }
+      .ico {
+        width: 17px;
+        height: 17px;
+      }
+      .logo {
+        width: 27px;
+        height: 27px;
+      }
+      strong {
+        font-weight: 620;
+      }
+      small,
+      .small {
+        font-size: 12px;
+        color: var(--muted);
+      }
+      .mono,
+      code,
+      time {
+        font: 12px/1.6 var(--mono);
+        overflow-wrap: anywhere;
+      }
+      code {
+        background: var(--soft);
+        padding: 2px 5px;
+        border-radius: 4px;
+      }
+      p {
+        overflow-wrap: anywhere;
+      }
+      h1 {
+        font-size: 23px;
+        letter-spacing: -0.5px;
+        line-height: 1.3;
+      }
+      h2 {
+        font-size: 16px;
+        line-height: 1.5;
+      }
+      h3 {
+        font-size: 14px;
+      }
+      hr {
+        border: 0;
+        border-top: 1px solid var(--line);
+        margin: 18px 0;
+      }
+      button.primary,
+      .primary:hover {
+        color: white;
+        background: var(--blue);
+        font-weight: 560;
+      }
+      button.primary:hover {
+        background: #104864;
+      }
+      .secondary {
+        border: 1px solid #ccd0cd;
+        background: white;
+      }
+      .danger {
+        color: var(--red);
+      }
+      .link {
+        color: var(--blue);
+        font-size: 13px;
+        padding: 6px 3px;
+      }
+      .ok {
+        color: var(--green);
+      }
+      .warn {
+        color: var(--amber);
+      }
+      .muted {
+        color: var(--muted);
+      }
+      .line,
+      .spread,
+      .actionbar,
+      .row {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        min-width: 0;
+      }
+      .spread {
+        justify-content: space-between;
+      }
+      .grow {
+        flex: 1;
+        min-width: 0;
+      }
+      .actionbar {
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+      .stack {
+        display: grid;
+        gap: 13px;
+        min-width: 0;
+      }
+      .end {
+        justify-content: flex-end;
+      }
+      .row {
+        padding: 12px 0;
+        border-bottom: 1px solid var(--line);
+      }
+      .row:last-child {
+        border-bottom: 0;
+      }
+      .row > div {
+        flex: 1;
+        min-width: 0;
+      }
+      .row p {
+        margin-top: 3px;
+      }
+      .small svg {
+        width: 14px;
+        height: 14px;
+      }
+      .tag {
+        background: var(--pale);
+        color: var(--blue);
+        font-size: 12px;
+        display: inline-flex;
+        padding: 2px 7px;
+        align-items: center;
+        border-radius: 5px;
+        gap: 5px;
+      }
+      .tag.ok {
+        background: #dfede8;
+        color: var(--green);
+      }
+      .tag.warn {
+        background: var(--warn);
+        color: var(--amber);
+      }
+      .tag.danger {
+        background: #f8e6e4;
+        color: var(--red);
+      }
+      .count {
+        font: 11px var(--mono);
+        background: var(--blue);
+        color: white;
+        padding: 3px 6px;
+        border-radius: 6px;
+        margin-left: auto;
+      }
+      #root {
+        height: 100dvh;
+        display: flex;
+        flex-direction: column;
+      }
+      .demo {
+        background: #202c31;
+        color: #f2f5f4;
+        flex-wrap: wrap;
+        padding: 7px 16px;
+        font-size: 12px;
+        gap: 6px;
+      }
+      .demo b {
+        font: 600 13px var(--mono);
+        letter-spacing: 0.6px;
+      }
+      .demo .hint {
+        color: #b8c8cc;
+        margin-left: 6px;
+      }
+      .demo button {
+        min-height: 32px;
+        padding: 6px 10px;
+        color: #deeaec;
+      }
+      .demo .ico {
+        width: 15px;
+        height: 15px;
+      }
+      .demo button[aria-pressed="true"],
+      .demo button:hover {
+        background: #43535a;
+        color: white;
+      }
+      .demo .modes {
+        gap: 2px;
+      }
+      .frame {
+        flex: 1;
+        min-height: 0;
+        display: flex;
+        justify-content: center;
+        align-items: stretch;
+        container-type: size;
+      }
+      .shell {
+        background: var(--paper);
+        width: 100%;
+        display: grid;
+        grid-template-columns: 230px minmax(0, 1fr);
+        position: relative;
+        container-type: inline-size;
+        overflow: hidden;
+      }
+      .shell.phone {
+        width: min(100%, 412px);
+        margin: 13px auto;
+        border-radius: 22px;
+        border: 5px solid #283237;
+        box-shadow: 0 14px 34px #0002;
+        grid-template-columns: 1fr;
+      }
+      .nav {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        overflow: auto;
+        padding: 18px 13px 12px;
+        background: #efede5;
+        border-right: 1px solid var(--line);
+      }
+      .brand {
+        padding: 0 7px 14px;
+        font-size: 19px;
+        letter-spacing: -0.5px;
+        font-weight: 650;
+        gap: 8px;
+      }
+      .nav button {
+        width: 100%;
+        justify-content: flex-start;
+        min-height: 39px;
+      }
+      .nav button.sel,
+      .bottom button.sel {
+        color: var(--blue);
+        background: #dce7ec;
+        font-weight: 600;
+      }
+      .host {
+        border: 1px solid #d7d4cb;
+        background: var(--paper);
+        margin-bottom: 12px;
+      }
+      .host .grow {
+        text-align: left;
+      }
+      .nav .label,
+      .eyebrow {
+        font-size: 12px;
+        color: var(--muted);
+        font-weight: 550;
+      }
+      .nav .label {
+        margin: 18px 10px 6px;
+      }
+      .nav .sub {
+        padding-left: 16px;
+        font-size: 13px;
+      }
+      .mark {
+        width: 8px;
+        height: 8px;
+        border-radius: 100%;
+        display: inline-block;
+        background: var(--green);
+        flex-shrink: 0;
+      }
+      .mark.down {
+        background: #c75c30;
+      }
+      .body {
+        min-width: 0;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+      }
+      .top {
+        height: 59px;
+        flex-shrink: 0;
+        padding: 0 26px;
+        border-bottom: 1px solid var(--line);
+        font-size: 13px;
+      }
+      .crumb {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .content {
+        overflow: auto;
+        min-height: 0;
+        flex: 1;
+      }
+      .page {
+        max-width: 960px;
+        margin: 0 auto;
+        padding: 28px 36px 42px;
+      }
+      .cols {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 242px;
+        align-items: start;
+        gap: 30px;
+        margin-top: 23px;
+      }
+      .aside {
+        border-left: 1px solid var(--line);
+        padding-left: 22px;
+      }
+      .aside p {
+        font-size: 13px;
+        margin: 7px 0 11px;
+      }
+      .aside h3 {
+        font-weight: 600;
+      }
+      .figure {
+        display: inline-grid;
+        place-items: center;
+        flex: none;
+        width: 30px;
+        height: 30px;
+        border-radius: 9px;
+        background: #dbe9f0;
+        color: var(--blue);
+      }
+      .figure.person {
+        background: #eae4ef;
+        color: #654386;
+      }
+      .message {
+        display: flex;
+        gap: 12px;
+        padding: 10px 0 19px;
+        align-items: start;
+      }
+      .message .copy {
+        flex: 1;
+        min-width: 0;
+      }
+      .copy > p {
+        margin-top: 7px;
+        line-height: 1.8;
+      }
+      .copy time {
+        color: var(--muted);
+        padding-left: 7px;
+      }
+      .test {
+        margin: 12px 0 5px;
+        background: #fff;
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        padding: 4px 14px;
+      }
+      .test .row {
+        font-size: 13px;
+        gap: 6px;
+        padding: 10px 0;
+      }
+      .test .row .ico {
+        width: 15px;
+      }
+      .test .row span:last-child {
+        margin-left: auto;
+      }
+      .strip,
+      .notice {
+        border-radius: 9px;
+        background: var(--soft);
+        padding: 12px 14px;
+      }
+      .notice {
+        background: var(--warn);
+        color: #775111;
+      }
+      .notice.ok {
+        background: #e2eee8;
+        color: #145a46;
+      }
+      .notice p,
+      .strip p {
+        margin-top: 4px;
+      }
+      .hintBar {
+        padding: 8px 20px;
+        background: var(--warn);
+        font-size: 13px;
+        color: var(--amber);
+      }
+      .note {
+        color: var(--muted);
+        margin-top: 5px;
+        font-size: 13px;
+      }
+      .compose {
+        border: 1px solid #cbcfc9;
+        background: white;
+        border-radius: 13px;
+        padding: 12px 13px;
+        box-shadow: 0 4px 14px #122d4009;
+        margin: 7px 0 3px;
+      }
+      .compose textarea {
+        background: none;
+        border: 0;
+        padding: 3px;
+        width: 100%;
+        resize: vertical;
+        min-height: 55px;
+        display: block;
+      }
+      .compose textarea:focus {
+        outline: none;
+      }
+      .compose:focus-within {
+        border-color: var(--blue);
+      }
+      .compose .spread {
+        margin-top: 9px;
+      }
+      .compose .line {
+        gap: 3px;
+      }
+      .compose button {
+        font-size: 13px;
+      }
+      .rail {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 8px 0;
+        font-size: 13px;
+      }
+      .rail .ico {
+        color: var(--blue);
+      }
+      .rail svg + span {
+        flex: 1;
+      }
+      .tiny {
+        font-size: 12px;
+      }
+      .segment {
+        font-size: 13px;
+        display: flex;
+        gap: 3px;
+        background: #eae9e2;
+        border-radius: 9px;
+        padding: 3px;
+      }
+      .segment button {
+        flex: 1;
+      }
+      .segment .sel {
+        background: white;
+        box-shadow: 0 1px 3px #3331;
+        color: var(--blue);
+      }
+      .decision {
+        border: 1px solid #e8c27e;
+        border-radius: 12px;
+        background: #fffcf4;
+        padding: 18px;
+      }
+      .cmd {
+        padding: 12px 14px;
+        white-space: pre-wrap;
+        background: #243238;
+        color: #eff7f9;
+        border-radius: 7px;
+        font: 13px/1.7 var(--mono);
+        overflow-wrap: anywhere;
+        margin: 0;
+      }
+      .task {
+        border-left: 3px solid var(--blue);
+        padding: 0 0 0 14px;
+      }
+      .task p {
+        margin: 6px 0;
+      }
+      .block {
+        padding-top: 24px;
+      }
+      .bottom,
+      .compact {
+        display: none;
+      }
+      .item {
+        display: flex;
+        width: 100%;
+        gap: 11px;
+        justify-content: flex-start;
+        text-align: left;
+        margin: 0;
+        padding: 14px 10px;
+      }
+      .item small {
+        display: block;
+        margin-top: 4px;
+      }
+      .item .grow {
+        overflow-wrap: anywhere;
+      }
+      .field {
+        display: grid;
+        gap: 6px;
+        margin: 5px 0;
+      }
+      .field textarea,
+      .field input {
+        padding: 10px;
+        width: 100%;
+        border: 1px solid #cccfc9;
+        border-radius: 8px;
+        background: white;
+        resize: vertical;
+      }
+      .field textarea {
+        min-height: 98px;
+      }
+      .field b {
+        font-size: 13px;
+      }
+      .pop {
+        position: absolute;
+        inset: 0;
+        background: #1f2a303d;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        z-index: 3;
+        padding: 18px;
+      }
+      .sheet {
+        width: min(430px, 100%);
+        background: var(--paper);
+        padding: 21px;
+        box-shadow: 0 15px 50px #0002;
+        border-radius: 14px;
+        max-height: 100%;
+        overflow: auto;
+      }
+      .sheet > header {
+        margin-bottom: 12px;
+      }
+      .sheet > header button {
+        padding: 7px;
+      }
+      .sheet .row {
+        flex-wrap: wrap;
+      }
+      .tray {
+        align-items: flex-start;
+        justify-content: flex-end;
+        padding-top: 10px;
+      }
+      .tray .sheet {
+        width: min(336px, 100%);
+        padding: 15px;
+      }
+      .switch {
+        width: 100%;
+        text-align: left;
+        display: flex;
+        justify-content: space-between;
+        min-height: 42px;
+      }
+      .switch .grow > span {
+        display: block;
+        font-size: 12px;
+        color: var(--muted);
+      }
+      .off {
+        opacity: 0.63;
+      }
+      .bottom {
+        background: var(--paper);
+        padding-bottom: env(safe-area-inset-bottom);
+      }
+      .demo-short {
+        display: none;
+      }
+      .toast {
+        background: #192d36;
+        color: #fff;
+        border-radius: 9px;
+        max-width: min(88%, 520px);
+        position: absolute;
+        bottom: 68px;
+        left: 50%;
+        transform: translateX(-50%);
+        padding: 11px 16px;
+        z-index: 5;
+        font-size: 13px;
+        pointer-events: none;
+        width: max-content;
+      }
+      @container (max-width:1010px) {
+        .cols {
+          grid-template-columns: minmax(0, 1fr);
+          gap: 18px;
+        }
+        .aside {
+          border: 0;
+          border-top: 1px solid var(--line);
+          padding: 14px 0 0;
+        }
+        .page {
+          max-width: 715px;
+          padding: 22px;
+        }
+        .top {
+          padding: 0 18px;
+        }
+      }
+      @container (max-width:730px) {
+        .nav {
+          display: none;
+        }
+        .body {
+          grid-column: 1/-1;
+        }
+        .page {
+          padding: 19px 15px 24px;
+        }
+        .top {
+          height: 49px;
+          padding: 0 12px;
+        }
+        .wide {
+          display: none !important;
+        }
+        .compact {
+          display: flex;
+        }
+        .bottom {
+          display: flex;
+          border-top: 1px solid var(--line);
+          gap: 3px;
+          padding: 5px 6px max(6px, env(safe-area-inset-bottom));
+        }
+        .bottom button {
+          position: relative;
+          flex: 1;
+          flex-direction: column;
+          font-size: 12px;
+          gap: 3px;
+        }
+        .bottom .count {
+          position: absolute;
+          top: 0;
+          right: 12%;
+        }
+        .message {
+          gap: 8px;
+          padding: 5px 0 12px;
+        }
+        .figure {
+          width: 25px;
+          height: 25px;
+          border-radius: 7px;
+        }
+        .figure svg {
+          width: 15px;
+        }
+        h1 {
+          font-size: 20px;
+        }
+        .cols {
+          margin-top: 15px;
+        }
+        .decision {
+          padding: 14px;
+        }
+        .sheet {
+          padding: 16px;
+          border-radius: 16px 16px 0 0;
+        }
+        .pop {
+          padding: 45px 0 0;
+          align-items: flex-end;
+        }
+        .sheet button,
+        .actionbar button,
+        .item,
+        .compose button {
+          min-height: 42px;
+        }
+        .sheet > header {
+          margin-bottom: 8px;
+        }
+        .tray .sheet {
+          width: 100%;
+        }
+        .test {
+          padding: 2px 9px;
+        }
+        .test .row {
+          font-size: 12px;
+        }
+        .compose {
+          padding: 9px;
+        }
+        .compose .small {
+          max-width: 46%;
+        }
+        .task {
+          padding-left: 10px;
+        }
+        .hintBar {
+          padding: 7px 12px;
+        }
+        .row {
+          flex-wrap: wrap;
+        }
+        .row > div {
+          min-width: 120px;
+        }
+        .strip,
+        .notice {
+          padding: 11px;
+        }
+        .paneltitle {
+          flex-wrap: wrap;
+        }
+        .title-action {
+          padding: 8px 5px;
+        }
+        .tiny {
+          font-size: 11px;
+        }
+        .item {
+          padding: 12px 4px;
+        }
+      }
+      @media (max-width: 750px) {
+        .shell {
+          grid-template-columns: 1fr;
+        }
+        .demo {
+          padding: 6px 8px;
+          gap: 3px;
+        }
+        .demo b {
+          font-size: 11px;
+        }
+        .demo .hint,
+        .demo .modes,
+        .demo-wide {
+          display: none;
+        }
+        .demo-short {
+          display: inline;
+        }
+        .demo button {
+          padding: 6px 7px;
+        }
+        .shell.phone {
+          width: 100%;
+          margin: 0;
+          border: 0;
+          border-radius: 0;
+        }
+        .demo .ico {
+          width: 14px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script>
+      const icons = {
+        ChevronRight:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-chevron-right ico" aria-hidden="true"><path d="m9 18 6-6-6-6"></path></svg>',
+        MessagesSquare:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-messages-square ico" aria-hidden="true"><path d="M16 10a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 14.286V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path><path d="M20 9a2 2 0 0 1 2 2v10.286a.71.71 0 0 1-1.212.502l-2.202-2.202A2 2 0 0 0 17.172 19H10a2 2 0 0 1-2-2v-1"></path></svg>',
+        Bot: '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-bot ico" aria-hidden="true"><path d="M12 8V4H8"></path><rect width="16" height="12" x="4" y="8" rx="2"></rect><path d="M2 14h2"></path><path d="M20 14h2"></path><path d="M15 13v2"></path><path d="M9 13v2"></path></svg>',
+        Inbox:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-inbox ico" aria-hidden="true"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"></polyline><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11"></path></svg>',
+        Monitor:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-monitor ico" aria-hidden="true"><rect width="20" height="14" x="2" y="3" rx="2"></rect><line x1="8" x2="16" y1="21" y2="21"></line><line x1="12" x2="12" y1="17" y2="21"></line></svg>',
+        Smartphone:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-smartphone ico" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="2" ry="2"></rect><path d="M12 18h.01"></path></svg>',
+        PanelsTopLeft:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-panels-top-left lucide-layout ico" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"></rect><path d="M3 9h18"></path><path d="M9 21V9"></path></svg>',
+        SlidersHorizontal:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-sliders-horizontal ico" aria-hidden="true"><path d="M10 5H3"></path><path d="M12 19H3"></path><path d="M14 3v4"></path><path d="M16 17v4"></path><path d="M21 12h-9"></path><path d="M21 19h-5"></path><path d="M21 5h-7"></path><path d="M8 10v4"></path><path d="M8 12H3"></path></svg>',
+        RotateCcw:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-rotate-ccw ico" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><path d="M3 3v5h5"></path></svg>',
+        ChevronsUpDown:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-chevrons-up-down ico" aria-hidden="true"><path d="m7 15 5 5 5-5"></path><path d="m7 9 5-5 5 5"></path></svg>',
+        FolderOpen:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-folder-open ico" aria-hidden="true"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"></path></svg>',
+        MessageSquare:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-message-square ico" aria-hidden="true"><path d="M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z"></path></svg>',
+        CircleHelp:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-circle-question-mark lucide-help-circle lucide-circle-help ico" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><path d="M9 9.5a3 2.5 0 0 1 6 0c0 2-2 2-3 3.5"></path><path d="M12 17h.01"></path></svg>',
+        Settings2:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-settings-2 ico" aria-hidden="true"><path d="M14 17H5"></path><path d="M19 7h-9"></path><circle cx="17" cy="17" r="3"></circle><circle cx="7" cy="7" r="3"></circle></svg>',
+        User: '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-user ico" aria-hidden="true"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"></path><circle cx="12" cy="7" r="4"></circle></svg>',
+        Sparkles:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-sparkles lucide-stars ico" aria-hidden="true"><path d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z"></path><path d="M20 2v4"></path><path d="M22 4h-4"></path><circle cx="4" cy="20" r="2"></circle></svg>',
+        FileCode2:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-file-code-corner lucide-file-code-2 ico" aria-hidden="true"><path d="M4 12.15V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.706.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2h-3.35"></path><path d="M14 2v5a1 1 0 0 0 1 1h5"></path><path d="m5 16-3 3 3 3"></path><path d="m9 22 3-3-3-3"></path></svg>',
+        ArrowUpRight:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-arrow-up-right ico" aria-hidden="true"><path d="M7 7h10v10"></path><path d="M7 17 17 7"></path></svg>',
+        ArrowRight:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-arrow-right ico" aria-hidden="true"><path d="M5 12h14"></path><path d="m12 5 7 7-7 7"></path></svg>',
+        GitBranch:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-git-branch ico" aria-hidden="true"><path d="M15 6a9 9 0 0 0-9 9V3"></path><circle cx="18" cy="6" r="3"></circle><circle cx="6" cy="18" r="3"></circle></svg>',
+        Files:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-files ico" aria-hidden="true"><path d="M15 2h-4a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V8"></path><path d="M16.706 2.706A2.4 2.4 0 0 0 15 2v5a1 1 0 0 0 1 1h5a2.4 2.4 0 0 0-.706-1.706z"></path><path d="M5 7a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h8a2 2 0 0 0 1.732-1"></path></svg>',
+        CircleCheck:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-circle-check lucide-check-circle-2 ico" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><path d="m16 9-5.5 5.5L8 12"></path></svg>',
+        CircleDashed:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-circle-dashed ico" aria-hidden="true"><path d="M10.1 2.182a10 10 0 0 1 3.8 0"></path><path d="M13.9 21.818a10 10 0 0 1-3.8 0"></path><path d="M17.609 3.721a10 10 0 0 1 2.69 2.7"></path><path d="M2.182 13.9a10 10 0 0 1 0-3.8"></path><path d="M20.279 17.609a10 10 0 0 1-2.7 2.69"></path><path d="M21.818 10.1a10 10 0 0 1 0 3.8"></path><path d="M3.721 6.391a10 10 0 0 1 2.7-2.69"></path><path d="M6.391 20.279a10 10 0 0 1-2.69-2.7"></path></svg>',
+        Square:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-square ico" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"></rect></svg>',
+        ArrowUp:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-arrow-up ico" aria-hidden="true"><path d="m5 12 7-7 7 7"></path><path d="M12 19V5"></path></svg>',
+        ChevronDown:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-chevron-down ico" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>',
+        ShieldQuestion:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-shield-question-mark lucide-shield-question ico" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"></path><path d="M9 9.5a3 2.5 0 0 1 6 0c0 2-2 2-3 3.5"></path><path d="M12 17h.01"></path></svg>',
+        RefreshCcw:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-refresh-ccw ico" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path><path d="M3 3v5h5"></path><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"></path><path d="M16 16h5v5"></path></svg>',
+        Check:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-check ico" aria-hidden="true"><path d="M20 6 9 17l-5-5"></path></svg>',
+        ArrowLeft:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-arrow-left ico" aria-hidden="true"><path d="m12 19-7-7 7-7"></path><path d="M19 12H5"></path></svg>',
+        Play: '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-play ico" aria-hidden="true"><path d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z"></path></svg>',
+        CalendarClock:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-calendar-clock ico" aria-hidden="true"><path d="M16 2v3"></path><path d="M17 15.5v1.7l1 .625"></path><path d="M21 8.936V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h3.935"></path><path d="M3 9h9.873"></path><path d="M8 2v3"></path><circle cx="17" cy="17" r="5"></circle></svg>',
+        CalendarPlus:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-calendar-plus ico" aria-hidden="true"><path d="M16 18h6"></path><path d="M16 2v3"></path><path d="M19 15v6"></path><path d="M21 11.5V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h8.3"></path><path d="M3 9h18"></path><path d="M8 2v3"></path></svg>',
+        Pencil:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-pencil ico" aria-hidden="true"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"></path><path d="m15 5 4 4"></path></svg>',
+        MapPin:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-map-pin ico" aria-hidden="true"><path d="M20 10c0 4.993-5.539 10.193-7.399 11.799a1 1 0 0 1-1.202 0C9.539 20.193 4 14.993 4 10a8 8 0 0 1 16 0"></path><circle cx="12" cy="10" r="3"></circle></svg>',
+        Laptop:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-laptop ico" aria-hidden="true"><path d="M18 5a2 2 0 0 1 2 2v8.526a2 2 0 0 0 .212.897l1.068 2.127a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45l1.068-2.127A2 2 0 0 0 4 15.526V7a2 2 0 0 1 2-2z"></path><path d="M20.054 15.987H3.946"></path></svg>',
+        Bookmark:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-bookmark ico" aria-hidden="true"><path d="M17 3a2 2 0 0 1 2 2v15a1 1 0 0 1-1.496.868l-4.512-2.578a2 2 0 0 0-1.984 0l-4.512 2.578A1 1 0 0 1 5 20V5a2 2 0 0 1 2-2z"></path></svg>',
+        Fingerprint:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-fingerprint-pattern lucide-fingerprint ico" aria-hidden="true"><path d="M12 10a2 2 0 0 0-2 2c0 1.02-.1 2.51-.26 4"></path><path d="M14 13.12c0 2.38 0 6.38-1 8.88"></path><path d="M17.29 21.02c.12-.6.43-2.3.5-3.02"></path><path d="M2 12a10 10 0 0 1 18-6"></path><path d="M2 16h.01"></path><path d="M21.8 16c.2-2 .131-5.354 0-6"></path><path d="M5 19.5C5.5 18 6 15 6 12a6 6 0 0 1 .34-2"></path><path d="M8.65 22c.21-.66.45-1.32.57-2"></path><path d="M9 6.8a6 6 0 0 1 9 5.2v2"></path></svg>',
+        Wifi: '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-wifi ico" aria-hidden="true"><path d="M12 20h.01"></path><path d="M2 8.82a15 15 0 0 1 20 0"></path><path d="M5 12.859a10 10 0 0 1 14 0"></path><path d="M8.5 16.429a5 5 0 0 1 7 0"></path></svg>',
+        CloudOff:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-cloud-off ico" aria-hidden="true"><path d="M10.94 5.274A7 7 0 0 1 15.71 10h1.79a4.5 4.5 0 0 1 4.222 6.057"></path><path d="M18.796 18.81A4.5 4.5 0 0 1 17.5 19H9A7 7 0 0 1 5.79 5.78"></path><path d="m2 2 20 20"></path></svg>',
+        ListPlus:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-list-plus ico" aria-hidden="true"><path d="M16 5H3"></path><path d="M11 12H3"></path><path d="M16 19H3"></path><path d="M18 9v6"></path><path d="M21 12h-6"></path></svg>',
+        ShieldOff:
+          '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-shield-off ico" aria-hidden="true"><path d="m2 2 20 20"></path><path d="M5 5a1 1 0 0 0-1 1v7c0 5 3.5 7.5 7.67 8.94a1 1 0 0 0 .67.01c2.35-.82 4.48-1.97 5.9-3.71"></path><path d="M9.309 3.652A12.3 12.3 0 0 0 11.24 2.28a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1v7a10 10 0 0 1-.08 1.264"></path></svg>',
+      };
+      const logo = `<svg class="logo" width="512" height="512" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="#F7F4EC" stroke="#1B1F26" stroke-opacity="0.16" stroke-width="1.2" />
+  <path d="M18 14H25.5V19.5L33.5 27.5L25.5 35.5V50H18V14Z" fill="#1B1F26" />
+  <path d="M27.8 14H39.5A8.5 8.5 0 0 1 48 22.5V32.5A8.5 8.5 0 0 1 39.5 41H27.8L41.3 27.5L27.8 14Z" fill="#D94E1F" />
+</svg>
+`;
+      const el = document.getElementById("root");
+      const I = (name) => icons[name] || "";
+      const esc = (value) =>
+        String(value)
+          .replaceAll("&", "&amp;")
+          .replaceAll("<", "&lt;")
+          .replaceAll(">", "&gt;")
+          .replaceAll('"', "&quot;");
+      const b = (key, label, icon = "", cls = "", extra = "") =>
+        `<button type="button" data-act="${key}" class="${cls}" ${extra}>${I(icon)}${label}</button>`;
+      const iconBtn = (key, title, icon) => b(key, "", icon, "", `aria-label="${title}" title="${title}"`);
+      const pill = (name, c = "") => `<span class="tag ${c}">${name}</span>`;
+      const row = (name, sub, action, icon = "") =>
+        `<div class="row">${I(icon)}<div><strong>${name}</strong><p class="small">${sub}</p></div>${action}</div>`;
+      const item = (key, name, sub, icon, end = I("ChevronRight")) =>
+        b(key, `<div class="grow"><b>${name}</b><small>${sub}</small></div>${end}`, icon, "item");
+      const original = "检查订单导出中的时区修复，运行导出测试，汇报失败用例。";
+      const initial = () => ({
+        page: "chat",
+        phone: false,
+        overlay: "",
+        status: "idle",
+        online: true,
+        paired: true,
+        bookmark: true,
+        plan: false,
+        planText: original,
+        at: "09:00",
+        chat: "",
+        draft: original,
+        work: "",
+        messages: [],
+        queue: [],
+        editing: -1,
+        chosen: "",
+        planError: false,
+      });
+      let s = initial(),
+        timer,
+        returnAct = "";
+      const waiting = () => ["pending", "unknown"].includes(s.status);
+      const status = () =>
+        ({
+          idle: "可用",
+          draft: "草稿",
+          pending: "待确认",
+          unknown: "结果待核对",
+          done: "已完成",
+          rejected: "已拒绝",
+          stopped: "已停止",
+        })[s.status];
+      const color = () => (waiting() ? "warn" : s.status === "done" ? "ok" : "");
+      const labels = {
+        chat: "订单导出修复",
+        bots: "我的 Bot",
+        bot: "回归助手",
+        inbox: "待我处理",
+        devices: "主机与设备",
+        plan: "定时计划",
+      };
+      const navdata = [
+        ["chat", "对话", "MessagesSquare"],
+        ["bots", "Bot", "Bot"],
+        ["inbox", "待处理", "Inbox"],
+        ["devices", "主机", "Monitor"],
+      ];
+      function nav(compact = false) {
+        return navdata
+          .map(([k, l, i]) =>
+            b(
+              k,
+              (k === "inbox" && !compact ? "待我处理" : l) +
+                (k === "inbox" && waiting() ? '<span class="count">1</span>' : ""),
+              i,
+              [s.page, ...(["bot", "plan"].includes(s.page) ? ["bots"] : [])].includes(k) ? "sel" : "",
+            ),
+          )
+          .join("");
+      }
+      const machine = () => (s.online ? "已连接" : "已离线");
+      const connection = () => `<span class="mark ${s.online ? "" : "down"}"></span>工作站`;
+      function bar() {
+        return `<div class="demo line"><b>PRAXIS</b> <span class="hint">交互原型 · 模拟数据</span><span class="demo-short">模拟</span><div class="grow"></div><div class="modes line">${b("desk", "桌面", "Monitor", "", `aria-pressed="${!s.phone}"`)}${b("mobile", "手机", "Smartphone", "", `aria-pressed="${s.phone}"`)}</div>${b("tray", "托盘", "PanelsTopLeft")}${b("scenario", "情景", "SlidersHorizontal")}${b("reset", "重置", "RotateCcw")}</div>`;
+      }
+      function side() {
+        return `<nav aria-label="工作台" class="nav"><div class="brand line">${logo}Praxis</div>${b("devices", `<div class="grow">工作站<small style="display:block">${machine()} · Relay</small></div>${I("ChevronsUpDown")}`, "Monitor", "host")}${nav()}<div class="label">工作区</div><div class="line" style="padding-left:10px">${I("FolderOpen")}<b>atlas</b></div>${b("chat", "订单导出修复", "MessageSquare", "sub " + (s.page === "chat" ? "sel" : ""))}${b("bot", "回归助手", "Bot", "sub " + (s.page === "bot" ? "sel" : ""))}<div class="grow"></div><hr>${b("guide", "体验路线", "CircleHelp")}${b("devices", "设备与访问", "Settings2")}</nav>`;
+      }
+      function heading(title, sub, action = "") {
+        return `<div class="spread paneltitle"><div><h1 tabindex="-1">${title}</h1><p class="note">${sub}</p></div>${action}</div>`;
+      }
+      const msg = (who, time, body, mine = false) =>
+        `<div class="message"><span class="figure ${mine ? "person" : ""}">${I(mine ? "User" : "Sparkles")}</span><div class="copy"><strong>${who}</strong><time>${time}</time>${body}</div></div>`;
+      const step = (icon, text, end = "") => `<div class="rail">${I(icon)}<span>${text}</span>${end}</div>`;
+      function chat() {
+        return `${heading("订单导出修复", "atlas / web　·　当前对话", pill("原生会话"))}<div class="cols"><div>${msg("你", "09:14", "<p>导出的日期总是提前一天。找一下原因，改完让回归助手再跑一遍。</p>", true)}${msg("Praxis", "09:18", `<p>导出前先转成了 UTC，零点附近的订单就落到了前一天。我改成了按店铺时区生成日期，并补了跨日用例。</p><div class="test"><div class="row">${I("FileCode2")}<span>export.ts</span><span class="mono ok">+8 &nbsp;−3</span></div><div class="row">${I("FileCode2")}<span>export.test.ts</span><span class="mono ok">+14</span></div></div><p class="note">已改动 2 个文件，等待验证。</p>`)}
+${s.status === "idle" ? `<div class="task"><h3>让回归助手验证这次修改</h3><p class="note">只带上你选定的任务和当前工作区。</p>${b("handoff", "交给 Bot", "ArrowUpRight", "primary")}</div>` : `<div class="strip stack"><div class="spread"><b>回归助手</b>${pill(status(), color())}</div><p>${summary()}</p>${b("bot", s.status === "draft" ? "继续编辑草稿" : "查看这次任务", "ArrowRight", "secondary")}</div>`}
+${s.messages.map((m) => msg("你", "刚刚", "<p>" + esc(m) + "</p>", true)).join("")}<div class="block">${composer("chat", "继续讨论修改…", "send", "发送")}</div></div><aside class="aside"><h3>本次改动</h3>${step("GitBranch", "fix/export-date")}${step("Files", "2 个文件", '<span class="mono ok">+22 −3</span>')}<hr><h3>下一步</h3>${step("CircleCheck", "修复时区转换")}${step(s.status === "done" ? "CircleCheck" : "CircleDashed", "回归测试", s.status === "done" ? pill("通过", "ok") : "")}${step(s.plan ? "CircleCheck" : "CircleDashed", "工作日自动检查")}<hr><h3>交接范围</h3><p>回归助手在工作站的 atlas 项目里执行。你的其他消息和输入框草稿留在这里。</p>${b("guide", "查看演示路线", "CircleHelp", "link")}</aside></div>`;
+      }
+      function field(k, title, v = s[k]) {
+        return `<label class="field"><b>${title}</b><textarea data-field="${k}" rows="3">${esc(v)}</textarea></label>`;
+      }
+      function composer(k, ph, action, name) {
+        return `<div class="compose"><textarea rows="2" data-field="${k}" aria-label="${ph}" placeholder="${ph}">${esc(s[k])}</textarea><div class="spread"><span class="small">${!s.online ? "离线 · 草稿已保留" : k === "work" ? "当前请求仍待处理" : "Enter 发送 · Shift ⇧ 换行"}</span><div class="line">${k === "work" ? b("stop", "停止", "Square", "danger") : ""}${b(action, name, "ArrowUp", "primary")}${k === "work" ? iconBtn("queueMenu", "排队选项", "ChevronDown") : ""}</div></div></div>`;
+      }
+      function summary() {
+        return {
+          idle: "可从当前对话带入任务，也可以直接试跑。",
+          draft: "已填入任务，尚未发送。",
+          pending: "需要你确认一次测试命令。",
+          unknown: "回复未确认，请先查询原请求。",
+          done: "8 个用例全部通过，包含 2 个跨日用例。",
+          rejected: "本次测试未执行，代码改动已保留。",
+          stopped: "回合已停止，之前的改动已保留。",
+        }[s.status];
+      }
+      function bots() {
+        return (
+          heading("我的 Bot", "工作站 · atlas") +
+          `<div class="block stack"><h2>待我处理</h2>${waiting() ? requestItem() : '<p class="muted">没有等待你回复的请求。</p>'}<hr><h2>最近结果</h2>${s.status === "done" ? item("bot", "回归助手 · 8 项通过", "09:21 · 订单导出修复 · 查看原回合", "CircleCheck") : '<p class="muted">完成一次试运行后，结果会留在这里。</p>'}<hr><h2>我的助手</h2>${item("bot", "回归助手", `验证导出与日期边界 · ${s.plan ? "工作日 " + esc(s.plan.at) : "按需运行"}`, "Bot", pill(status(), color()))}${b("handoff", s.status === "idle" ? "从当前对话带入任务" : "打开这次验证", "MessagesSquare", "secondary")}</div>`
+        );
+      }
+      function requestItem() {
+        return item(
+          "bot",
+          "工作站 · 回归助手",
+          "atlas / 订单导出修复 · 运行导出测试",
+          "ShieldQuestion",
+          pill(status(), color()),
+        );
+      }
+      function inbox() {
+        return (
+          heading("待我处理", "工作站 · 打开原会话后再决定") +
+          `<div class="block">${waiting() ? requestItem() : `<div class="strip">${step("CircleCheck", "没有待确认的请求")}${b(s.status === "idle" ? "chat" : "bot", s.status === "idle" ? "返回对话" : "查看原任务", "ArrowRight", "link")}</div>`}</div>`
+        );
+      }
+      function decision() {
+        return `<article class="decision stack"><div class="spread"><h2>运行测试？</h2>${pill("请求 042", "warn")}</div><div class="small">工作站 / atlas　·　回归助手　·　仅此一次</div><pre class="cmd">bun test tests/export.test.ts</pre><p>运行项目中的测试代码，可能写入临时文件。超时将自动拒绝。</p>${s.status === "unknown" ? `<p class="notice">回复未确认。请查询原请求，避免重复批准。</p>${b("lookup", "查询原请求", "RefreshCcw", "secondary")}` : `<div class="actionbar">${b("approve", "允许一次", "Check", "primary")}${b("decline", "拒绝", "", "secondary")}${b("later", "稍后")}</div>`}</article>`;
+      }
+      function bot() {
+        const fresh = ["idle", "draft"].includes(s.status);
+        return (
+          heading("回归助手", "工作站 / atlas　·　工作区 Bot", pill(status(), color())) +
+          `<div class="cols"><div class="stack">${b("chat", "返回「订单导出修复」", "ArrowLeft", "link")}${
+            fresh
+              ? `<div class="task"><h2>先试运行一次</h2><p class="note">${s.status === "draft" ? "来自对话 · 仅填入草稿，尚未发送。" : "验证订单日期和导出逻辑。"}</p></div>${field("draft", "发送给回归助手的任务")}<p class="small">目标固定为工作站的 atlas 工作区。仅发送上面的文字，不附带整段 Chat。Bot 沿用当前工作区的执行策略。</p><div class="actionbar">${b("run", "试运行一次", "Play", "primary")}${b("chat", "保留草稿并返回")}</div>`
+              : `<div class="task"><div class="eyebrow">本次试运行 · #42</div><p>${esc(s.chosen)}</p></div>${waiting() ? decision() : `<div class="stack"><div class="notice ${s.status === "done" ? "ok" : ""}"><h2>${s.status === "done" ? "回归通过 · 8 / 8" : status()}</h2><p>${summary()}</p>${s.status === "done" ? '<p class="small">工作站 · atlas · 09:21 · 用时 1.4 秒</p>' : ""}</div>${s.status === "done" ? `<details><summary>查看本次测试输出</summary><pre class="cmd">export.test.ts\n✓ UTC 跨日边界\n✓ 本地零点\n✓ 其他 6 个用例\n\n8 pass  0 fail</pre></details>${s.plan ? item("plan", "工作日 " + esc(s.plan.at) + " 自动检查", "Asia/Shanghai · 编辑计划", "CalendarClock") : b("plan", "设为工作日计划", "CalendarPlus", "primary")}${b("chat", "回到原对话", "MessagesSquare", "secondary")}` : b("retry", "重新编辑任务", "Pencil", "secondary")}</div>`}
+${s.queue.length ? `<div class="strip"><h3>${waiting() ? "等待本轮结束" : s.status === "stopped" ? "已暂停，保留草稿" : "下一轮 · 待继续"} · ${s.queue.length}</h3>${s.queue.map((v, i) => row(esc(v), "", waiting() ? b("edit" + i, "编辑") : b("copy" + i, "带回对话"))).join("")}</div>` : ""}${waiting() ? composer("work", "补充后续要求…", "enqueue", s.editing >= 0 ? "保存" : "排队") : s.work ? `<div class="strip"><h3>已保留未发送的内容</h3><p>${esc(s.work)}</p></div>` : ""}`
+          }</div><aside class="aside"><h3>这次交接</h3>${step("MapPin", "工作站 / atlas")}${step("MessagesSquare", "订单导出修复")}${step("Bot", "回归助手")}<hr><h3>自动运行</h3><p>${s.plan ? "工作日 " + esc(s.plan.at) + " 上海时间" : "尚未安排计划。试运行后可以单独编辑计划内容。"}</p><hr>${b("devices", "设备与访问", "Monitor", "link")}</aside></div>`
+        );
+      }
+      function schedule() {
+        return (
+          heading(s.plan ? "编辑计划" : "设定工作日计划", "回归助手 · 工作站 / atlas") +
+          `<div class="cols"><div class="stack"><div class="strip">${step("CalendarClock", "每周一至周五")}<label class="field"><b>主机时区 · Asia/Shanghai</b><input type="time" data-field="at" value="${esc(s.at)}" required></label><p class="small">下次执行　12 月 28 日 周一 <span id="next">${esc(s.at)}</span>（模拟）</p></div>${field("planText", "每次只发送下面的任务正文")}<p class="small">不会附带本次对话、测试输出和临时指令。手机离线不影响已保存的计划。</p>
+${s.plan ? `<div class="strip"><h3>当前生效 · 工作日 ${esc(s.plan.at)}</h3><p>${esc(s.plan.text)}</p><small>返回时保留编辑草稿，只有保存后才会生效。</small></div>` : ""}${s.planError ? '<div class="notice">计划未保存。本次验证结果已保留，重试只会保存计划。</div>' : ""}<div class="actionbar">${b("save", s.planError ? "重试保存" : "保存计划", "Check", "primary")}${b("bot", "返回结果")}${s.plan ? b("removePlan", "移除计划", "", "danger") : ""}</div></div><aside class="aside"><h3>来源</h3><p>12 月 26 日 · 试运行 #42</p><p class="ok">8 个用例通过</p><hr><p>每次运行仍依照执行时的权限策略，可能需要你的确认。</p></aside></div>`
+        );
+      }
+      function devices() {
+        return (
+          heading("主机与设备", "当前主机 · 工作站", pill(machine(), s.online ? "ok" : "warn")) +
+          `<div class="block stack"><h2>设备与访问</h2><p class="muted">配对后拥有完整管理权，包括运行终端、修改文件、管理设备和停止服务。</p>${row("桌面端 · 当前设备", "本机 · 工作站", pill("Owner"), "Laptop")}${row("手机浏览器 · 7E4A", s.paired ? "已配对 · 完整管理" : "已撤销 · 需要重新配对", s.paired ? b("revoke", "撤销授权", "", "danger") : pill("已撤销"), "Smartphone")}<h2 class="block">浏览器书签</h2>${row("工作站 · 手机浏览器", s.bookmark ? "保存在手机浏览器内" : "此浏览器不再保存该主机入口", s.bookmark ? b("forget", "忘记书签") : pill("已移除"), "Bookmark")}<div class="strip"><p>${!s.bookmark && s.paired ? "手机没有书签，主机仍保留授权记录。需要收回访问权，请撤销授权。" : "忘记书签只清理浏览器记录。撤销授权会让该设备断开，主机上的个人计划继续运行。"}</p></div>${b("pair", "查看配对流程", "Fingerprint", "secondary")}</div>`
+        );
+      }
+      const views = { chat, bots, bot, inbox, devices, plan: schedule };
+      function sheet() {
+        const [title, body] = {
+          guide: [
+            "体验路线",
+            `<ol><li>在对话下方点击「交给 Bot」。</li><li>检查草稿，试运行一次。</li><li>切到手机，打开「待处理」，回到原请求批准。</li><li>从托盘回到桌面，查看结果并设定计划。</li></ol><p class="note">切换视角共享同一份演示状态。情景菜单可注入断线、回执丢失或保存失败。刷新会重置。</p>${b("chat", "开始体验", "ArrowRight", "primary")}`,
+          ],
+          scenario: [
+            "模拟异常",
+            `<div class="stack">${item("network", s.online ? "断开连接" : "恢复连接", "不自动补发任何操作", "Wifi")}${waiting() ? item("other", "另一端已处理", "模拟桌面端已经批准请求 042", "Laptop") : ""}${s.status === "pending" ? item("lost", "提交后丢失回执", "先查询原请求，不能盲目重发", "CloudOff") : ""}${s.page === "plan" ? item("saveFail", "本次保存失败", "不重跑已完成的测试", "CalendarClock") : ""}<p class="small">故障选项随当前步骤变化。所有数据只在当前演示页内。</p>${b("guide", "体验路线", "CircleHelp", "secondary")}</div>`,
+          ],
+          tray: [
+            "Praxis · 桌面托盘",
+            `${item("trayTarget", "工作站", !s.online ? "离线 · 可尝试重连" : waiting() ? "1 件待处理 · 回归助手" : s.status === "done" ? "回归通过 · 查看本次结果" : "没有待确认的请求", "Monitor")}${item("devices", "设备与访问", "在工作台中管理设备", "Settings2")}<hr><p class="small">托盘只打开目标，不在通知中批准。</p>`,
+          ],
+          stop: [
+            "停止本轮？",
+            `<div class="stack"><p>将停止回归助手的这次验证。已完成步骤保留，排队内容会暂停。</p>${b("stopYes", "停止并暂停队列", "Square", "danger secondary")}${b("dismiss", "继续运行")}</div>`,
+          ],
+          queueMenu: [
+            "排队选项",
+            `<p>当前正在等待确认。新消息只会排在本轮之后。原型只演示排队与编辑，不自动运行下一轮。</p><hr>${b("enqueue", "放入队列", "ListPlus", "secondary")}${b("stop", "停止本轮", "Square", "danger")}`,
+          ],
+          revoke: [
+            "撤销手机浏览器的授权？",
+            `<div class="stack"><p>手机浏览器 · 7E4A 将无法继续访问工作站。已启动的任务和个人计划不会自动停止。</p>${b("revokeYes", "撤销这台设备", "ShieldOff", "danger secondary")}${b("dismiss", "取消")}</div>`,
+          ],
+          forget: [
+            "忘记浏览器书签？",
+            `<div class="stack"><p>将移除手机上的本地记录，主机上的设备授权不变。</p>${b("forgetYes", "仅忘记书签", "Bookmark", "secondary")}${b("dismiss", "取消")}</div>`,
+          ],
+          pair: [
+            "配对新主机",
+            `<div class="stack"><p>在手机打开单次邀请，分别核对手机与工作站显示的指纹。</p><div class="cmd">示例指纹　7E4A · 952D · 18CF</div><p>只有在工作站确认后，设备才获得完整控制权。</p><small>这是流程预览，没有生成真实的邀请或私钥。</small>${b("dismiss", "知道了", "", "primary")}</div>`,
+          ],
+          removePlan: [
+            "移除工作日计划？",
+            `<p>已完成的结果不受影响，不再自动发起新的检查。</p><hr>${b("removeYes", "移除计划", "", "danger secondary")}${b("dismiss", "取消")}`,
+          ],
+        }[s.overlay];
+        return `<div class="pop ${s.overlay === "tray" ? "tray" : ""}"><section role="dialog" aria-modal="true" aria-labelledby="dialogTitle" class="sheet"><header class="spread"><h2 id="dialogTitle">${title}</h2>${iconBtn("dismiss", "关闭", "X")}</header>${body}</section></div>`;
+      }
+      function paint() {
+        const back = { bot: "bots", plan: "bot", chat: "", devices: "chat", inbox: "chat", bots: "chat" }[
+          s.page
+        ];
+        const denied = s.phone && (!s.paired || !s.bookmark);
+        const offline = !s.online;
+        el.innerHTML =
+          bar() +
+          `<div class="frame"><div class="shell ${s.phone ? "phone" : ""}">${side()}<section class="body"><div class="spread top"><div class="line grow">${back ? b(back, "", "ArrowLeft", "compact", `aria-label="返回"`) : ""}<strong class="crumb wide">${s.page === "chat" ? "工作区" : labels[s.page]}</strong><span class="wide muted">/</span>${b("devices", connection(), "", "crumb")}<span class="crumb muted">${s.page === "devices" ? "设备管理" : "atlas"}</span></div><div class="line">${b("scenario", machine(), "", "tiny wide")}${iconBtn("guide", "体验路线", "CircleHelp")}</div></div>${offline ? `<div class="hintBar spread">已离线，草稿已保留。${b("network", "重连", "RefreshCcw", "secondary")}</div>` : ""}<main ${s.overlay ? "inert" : ""} class="content"><div class="page">${denied ? `<section class="stack"><h1>${!s.paired ? "设备授权已撤销" : "此浏览器没有书签"}</h1><p>重新配对后才能继续访问工作站。</p>${b("pair", "查看配对流程", "Fingerprint", "primary")}${b("desk", "切回桌面", "Laptop", "secondary")}</section>` : views[s.page]()}</div></main>${denied ? "" : `<nav class="bottom" aria-label="移动导航">${nav(true)}</nav>`}</section>${s.overlay ? sheet() : ""}<div hidden role="status" class="toast"></div></div></div>`;
+        document
+          .querySelectorAll(".nav,.bottom,.top,.demo,.hintBar")
+          .forEach((v) => (v.inert = Boolean(s.overlay)));
+        document.querySelector("[role=dialog] button")?.focus();
+      }
+      function toast(text) {
+        clearTimeout(timer);
+        const node = el.querySelector(".toast");
+        node.textContent = text;
+        node.hidden = false;
+        timer = setTimeout(() => (node.hidden = true), 2400);
+      }
+      function go(k) {
+        s.page = k;
+        s.overlay = "";
+        paint();
+        document.querySelector("h1")?.focus({ preventScroll: true });
+      }
+      function act(key) {
+        const scroll = el.querySelector("main").scrollTop;
+        let note = "";
+        const openings = [
+          "stop",
+          "queueMenu",
+          "scenario",
+          "guide",
+          "tray",
+          "revoke",
+          "forget",
+          "pair",
+          "removePlan",
+        ];
+        if (openings.includes(key)) {
+          if (!s.overlay) returnAct = key;
+          s.overlay = key;
+          paint();
+          el.querySelector("main").scrollTop = scroll;
+          return;
+        }
+        if (key === "dismiss") {
+          s.overlay = "";
+          paint();
+          el.querySelector("main").scrollTop = scroll;
+          [...document.querySelectorAll(`[data-act="${returnAct}"]`)]
+            .find((n) => n.offsetWidth)
+            ?.focus({ preventScroll: true });
+          return;
+        }
+        if (Object.hasOwn(views, key)) return go(key);
+        if (
+          !s.online &&
+          [
+            "run",
+            "save",
+            "approve",
+            "decline",
+            "revokeYes",
+            "send",
+            "enqueue",
+            "lookup",
+            "removeYes",
+            "stopYes",
+          ].includes(key)
+        )
+          return toast("尚未连接。恢复后请手动重试。");
+        s.overlay = "";
+        switch (key) {
+          case "reset":
+            s = initial();
+            break;
+          case "desk":
+            s.phone = false;
+            break;
+          case "mobile":
+            s.phone = true;
+            break;
+          case "network":
+            s.online = !s.online;
+            note = s.online ? "已重连，没有自动重发" : "已断开模拟连接";
+            break;
+          case "trayTarget":
+            s.phone = false;
+            s.page = !s.online ? "devices" : s.status === "idle" ? "inbox" : "bot";
+            note = !s.online ? "目标离线，未切换到其他主机" : "已定位工作站";
+            break;
+          case "handoff":
+            if (s.status === "idle") s.status = "draft";
+            return go("bot");
+          case "send":
+            if (!s.chat.trim()) return toast("请先输入内容");
+            s.messages.push(s.chat);
+            s.chat = "";
+            note = "模拟消息已加入对话";
+            break;
+          case "run":
+            if (!s.draft.trim()) return toast("请先填写任务");
+            s.chosen = s.draft.trim();
+            s.editing = -1;
+            s.status = "pending";
+            note = "模拟试运行已到达测试步骤";
+            break;
+          case "approve":
+          case "lookup":
+          case "other":
+            s.status = "done";
+            s.page = "bot";
+            note = key === "approve" ? "本次测试已完成" : "已核实，原请求已处理";
+            break;
+          case "lost":
+            s.status = "unknown";
+            break;
+          case "later":
+            s.page = "inbox";
+            note = "请求仍待处理";
+            break;
+          case "stopYes":
+            s.status = "stopped";
+            s.page = "bot";
+            break;
+          case "decline":
+            s.status = "rejected";
+            break;
+          case "retry":
+            s.draft = s.chosen;
+            s.status = "draft";
+            break;
+          case "enqueue":
+            if (!s.work.trim()) {
+              paint();
+              return toast("请先填写排队内容");
+            }
+            if (s.editing < 0) s.queue.push(s.work);
+            else s.queue[s.editing] = s.work;
+            s.work = "";
+            s.editing = -1;
+            break;
+          case "saveFail":
+            s.planError = true;
+            break;
+          case "save":
+            if (!s.planText.trim() || !s.at) return toast("请填写运行时间和任务正文");
+            s.plan = { at: s.at, text: s.planText };
+            s.planError = false;
+            s.page = "bot";
+            note = "计划已保存到模拟工作站";
+            break;
+          case "removeYes":
+            s.plan = false;
+            s.planError = false;
+            s.at = "09:00";
+            s.planText = original;
+            s.page = "bot";
+            note = "已移除模拟计划";
+            break;
+          case "revokeYes":
+            s.paired = false;
+            note = "已撤销手机浏览器的访问权";
+            break;
+          case "forgetYes":
+            s.bookmark = false;
+            note = "已忘记手机上的书签";
+            break;
+          default:
+            if (key.startsWith("copy")) {
+              s.chat = [s.chat, s.queue.splice(Number(key.slice(4)), 1)[0]].filter(Boolean).join("\n");
+              s.page = "chat";
+            } else if (key.startsWith("edit")) {
+              if (s.work.trim()) return toast("请先保存当前输入");
+              s.editing = Number(key.slice(4));
+              s.work = s.queue[s.editing];
+            }
+        }
+        paint();
+        if (note) toast(note);
+        if (["send", "enqueue"].includes(key) || key.startsWith("copy") || key.startsWith("edit"))
+          el.querySelector("main").scrollTop = el.querySelector("main").scrollHeight;
+      }
+      el.onclick = (e) => {
+        const target = e.target.closest("button[data-act]");
+        if (target) act(target.dataset.act);
+        else if (e.target.classList.contains("pop")) act("dismiss");
+      };
+      el.oninput = (e) => {
+        const key = e.target.dataset.field;
+        if (key) s[key] = e.target.value;
+        if (key === "at") el.querySelector("#next").textContent = s.at;
+      };
+      document.addEventListener("keydown", (e) => {
+        if (e.isComposing) return;
+        if (e.key === "Escape" && s.overlay) act("dismiss");
+        if (e.key === "Tab" && s.overlay) {
+          const controls = [...el.querySelectorAll(".sheet button")];
+          const first = controls[0],
+            last = controls.at(-1);
+          if (e.shiftKey && e.target === first) {
+            e.preventDefault();
+            last.focus();
+          } else if (!e.shiftKey && e.target === last) {
+            e.preventDefault();
+            first.focus();
+          }
+        }
+        if (
+          e.key === "Enter" &&
+          !e.shiftKey &&
+          !s.overlay &&
+          ["chat", "work"].includes(e.target.dataset.field)
+        ) {
+          e.preventDefault();
+          act(e.target.dataset.field === "chat" ? "send" : "enqueue");
+        }
+      });
+      paint();
+    </script>
+    <!--
+ISC License
+
+Copyright (c) 2026 Lucide Icons and Contributors
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+---
+
+The following Lucide icons are derived from the Feather project:
+
+airplay, alert-circle, alert-octagon, alert-triangle, aperture, arrow-down-circle, arrow-down-left, arrow-down-right, arrow-down, arrow-left-circle, arrow-left, arrow-right-circle, arrow-right, arrow-up-circle, arrow-up-left, arrow-up-right, arrow-up, at-sign, calendar, cast, check, chevron-down, chevron-left, chevron-right, chevron-up, chevrons-down, chevrons-left, chevrons-right, chevrons-up, circle, clipboard, clock, code, columns, command, compass, corner-down-left, corner-down-right, corner-left-down, corner-left-up, corner-right-down, corner-right-up, corner-up-left, corner-up-right, crosshair, database, divide-circle, divide-square, dollar-sign, download, external-link, feather, frown, hash, headphones, help-circle, info, italic, key, layout, life-buoy, link-2, link, loader, lock, log-in, log-out, maximize, meh, minimize, minimize-2, minus-circle, minus-square, minus, monitor, moon, more-horizontal, more-vertical, move, music, navigation-2, navigation, octagon, pause-circle, percent, plus-circle, plus-square, plus, power, radio, rss, search, server, share, shopping-bag, sidebar, smartphone, smile, square, table-2, tablet, target, terminal, trash-2, trash, triangle, tv, type, upload, x-circle, x-octagon, x-square, x, zoom-in, zoom-out
+
+The MIT License (MIT) (for the icons listed above)
+
+Copyright (c) 2013-present Cole Bemis
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+-->
+  </body>
+</html>

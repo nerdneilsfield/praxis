@@ -427,26 +427,7 @@ fn sanitize_client_frame(
         return SanitizedFrame::Reject(err.to_string());
     }
 
-    if let Some(params) = obj.get_mut("params").and_then(Value::as_object_mut) {
-        // Owner gateway never lets the browser forge or inject `origin`.
-        params.remove("origin");
-        if method == "initialize" {
-            let client = params.entry("client").or_insert_with(
-                || json!({ "name": "praxis-web", "version": env!("CARGO_PKG_VERSION") }),
-            );
-            if let Some(c) = client.as_object_mut() {
-                c.insert("name".to_owned(), Value::String("praxis-web".to_owned()));
-                c.entry("version".to_owned())
-                    .or_insert_with(|| Value::String(env!("CARGO_PKG_VERSION").to_owned()));
-            }
-            let mut surface = serde_json::Map::new();
-            surface.insert("kind".to_owned(), Value::String("web".to_owned()));
-            if let Some(url) = surface_url {
-                surface.insert("url".to_owned(), Value::String(url.to_owned()));
-            }
-            params.insert("surface".to_owned(), Value::Object(surface));
-        }
-    }
+    crate::rpc::owner::browser_frame(&mut value, surface_url);
 
     match serde_json::to_string(&value) {
         Ok(s) => SanitizedFrame::Forward(s),

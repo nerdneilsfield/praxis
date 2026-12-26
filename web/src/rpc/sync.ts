@@ -211,6 +211,10 @@ export class SessionSyncManager {
 
   async jumpToSeq(sessionId: string, seq: number): Promise<void> {
     useAppStore.getState().selectSession(sessionId);
+    return this.jumpWithinSession(sessionId, seq);
+  }
+
+  async jumpWithinSession(sessionId: string, seq: number): Promise<void> {
     try {
       const around = await rpc.call("session/historyAround", {
         session_id: sessionId,
@@ -575,7 +579,7 @@ export class SessionSyncManager {
 
     // Invalidate relevant TanStack Query caches with coalescing.
     this.scheduleInvalidate(["sessions"]);
-    if (notif.session_id === store.activeSessionId) {
+    if (notif.session_id === store.activeSessionId || notif.session_id === store.botRoute) {
       if (
         notif.kind === "turn_finished" ||
         notif.kind === "turn_failed" ||
@@ -706,6 +710,7 @@ export class SessionSyncManager {
     if (selectVisibleChatId(store) !== sessionId || document.visibilityState !== "visible" ||
         !session?.lastSeq || session.detachedWindow) return;
     void rpc.call("session/markRead", { session_id: sessionId, through_seq: session.lastSeq })
+      .then(() => { if (store.botRoute === sessionId) this.scheduleInvalidate(["sessions"]); })
       .catch(() => {});
   }
 

@@ -47,8 +47,15 @@ const AUTH_PROBE_TIMEOUT_MS = 3_500;
 const LIVENESS_PROBE_TIMEOUT_MS = 4_000;
 const STALE_CONNECTING_MS = 5_000;
 
+export type RpcSocket = Pick<WebSocket, "readyState" | "close" | "send"> & {
+  onopen: (() => void) | null;
+  onmessage: ((event: { data: string }) => void) | null;
+  onclose: ((event: { code: number }) => void) | null;
+};
+
 export class WsRpcClient {
-  private ws: WebSocket | null = null;
+  private ws: WebSocket | RpcSocket | null = null;
+  socketFactory?: () => RpcSocket;
   private wsCreatedAt = 0;
   private state: ConnectionState = "disconnected";
   private initInfo: InitializeResult | null = null;
@@ -126,6 +133,10 @@ export class WsRpcClient {
     }
     this.teardownSocket(new Error("RPC client stopped"));
     this.setState("disconnected", null);
+  }
+
+  sendHttp(request: unknown) {
+    this.ws!.send(JSON.stringify({ http: request }));
   }
 
   async ensureConnected(): Promise<InitializeResult> {
@@ -311,7 +322,7 @@ export class WsRpcClient {
     this.setState(this.reconnectAttempt > 0 ? "reconnecting" : "connecting", null);
 
     const p = new Promise<InitializeResult>((resolve, reject) => {
-      const ws = new WebSocket(this.wsUrl());
+      const ws = this.socketFactory?.() ?? new WebSocket(this.wsUrl());
       this.ws = ws;
       this.wsCreatedAt = Date.now();
       let settled = false;
@@ -378,16 +389,12 @@ export class WsRpcClient {
         }
       };
 
-      ws.onmessage = (event) => {
+      ws.onmessage = (event: { data: string }) => {
         if (this.ws !== ws) return;
         this.handleMessage(String(event.data));
       };
 
-      ws.onerror = () => {
-        // Close event follows immediately and triggers reconnect/auth check.
-      };
-
-      ws.onclose = (ev) => {
+      ws.onclose = (ev: { code: number }) => {
         const wasCurrent = this.ws === ws;
         if (!wasCurrent) return;
         const err = new Error(`WebSocket closed (code=${ev.code})`);
@@ -395,7 +402,7 @@ export class WsRpcClient {
         if (this.shouldRun) {
           // Immediately transition away from "connected" before probing auth status.
           this.setState("reconnecting", null);
-          this.probeAuthAndScheduleReconnect();
+          this.socketFactory ? this.scheduleWithBackoff() : this.probeAuthAndScheduleReconnect();
         } else {
           this.setState("disconnected", null);
         }

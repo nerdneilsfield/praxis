@@ -2,6 +2,8 @@
 
 pub mod client;
 pub mod format;
+#[cfg(any(feature = "local", feature = "web"))]
+pub(crate) mod owner;
 #[cfg(feature = "local")]
 mod handlers;
 #[cfg(feature = "local")]

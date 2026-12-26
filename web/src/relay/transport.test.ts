@@ -175,14 +175,13 @@ test("pair with a signed handshake, ignore pings and preserve UTF-8 across recor
   p.write(
     Buffer.concat([
       p.encrypt(empty),
-      p.encrypt(Buffer.from('{"permissions":["read","message"]}')),
+      p.encrypt(Buffer.from('{"owner":true}')),
       p.encrypt(empty),
       p.encrypt(rpc.subarray(0, 12), 1),
       p.encrypt(rpc.subarray(12)),
     ]),
   );
-  const { send, permissions } = await connecting;
-  expect(permissions).toEqual(["read", "message"]);
+  const { send } = await connecting;
   expect(await p.received.promise).toBe(rpc.toString());
   const big = JSON.stringify({ text: "你".repeat(110_000) });
   send(big);
@@ -234,7 +233,7 @@ test("a lost POST response disconnects without replaying the write", async () =>
   const p = await peer();
   const connecting = p.open();
   await p.proof.promise;
-  p.write(p.encrypt(Buffer.from('{"permissions":["read"]}')));
+  p.write(p.encrypt(Buffer.from('{"owner":true}')));
   const { send } = await connecting;
   p.loseAck();
   send('{"id":1}');
@@ -273,7 +272,7 @@ test("a corrupted final record never delivers the partially assembled RPC", asyn
   const p = await peer();
   const connecting = p.open();
   await p.proof.promise;
-  p.write(p.encrypt(Buffer.from('{"permissions":["read"]}')));
+  p.write(p.encrypt(Buffer.from('{"owner":true}')));
   await connecting;
   p.write(p.encrypt(Buffer.from('{"id":'), 1));
   const last = p.encrypt(Buffer.from("1}"));

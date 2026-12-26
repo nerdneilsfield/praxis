@@ -13,13 +13,17 @@ if (import.meta.env.VITE_PRAXIS_HOSTED === "1") {
     const offer = new URLSearchParams(location.hash.slice(1)).get("offer");
     if (offer !== null) history.replaceState(null, "", "/");
     const { default: RelayApp } = await import("./relay/App");
-    if (current === generation) root.render(<RelayApp key={current} offer={offer} />);
+    if (current === generation) root.render(<RelayApp key={current} offer={offer} mountWorkbench={mountWorkbench} />);
   };
   void openRelay();
   window.addEventListener("hashchange", () => {
-    if (new URLSearchParams(location.hash.slice(1)).has("offer")) void openRelay();
+    new URLSearchParams(location.hash.slice(1)).has("offer") && location.reload();
   });
 } else {
+  void mountWorkbench();
+}
+
+export async function mountWorkbench() {
   const queryClient = new QueryClient({
     defaultOptions: {
       queries: {
@@ -29,7 +33,7 @@ if (import.meta.env.VITE_PRAXIS_HOSTED === "1") {
       },
     },
   });
-  void import("./App").then(({ App }) => {
+  await import("./App").then(({ App }) => {
     root.render(
       <React.StrictMode>
         <QueryClientProvider client={queryClient}>

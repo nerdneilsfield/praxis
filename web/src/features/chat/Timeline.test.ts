@@ -40,7 +40,7 @@ function replayMedia(payload: unknown) {
   const [item] = buildTimelineItems([event(1, "model_output", payload)], DETAIL_PRESETS.compact);
   if (item?.kind !== "assistant") throw new Error("missing assistant row");
   const html = item.media?.map((media) => renderToStaticMarkup(
-    createElement(TimelineMedia, { media, onOpenLightbox: () => {} }),
+    createElement(TimelineMedia, { sessionId: "viewer", media, onOpenLightbox: () => {} }),
   )).join("");
   return { text: item.text, html };
 }
@@ -101,4 +101,19 @@ test("archive replay uses the viewing session, follows byte offsets and rejects 
   } finally {
     call.mockRestore();
   }
+});
+
+test("binary archives offer explicit downloads without fetching or embedding file contents", () => {
+  const { html } = replayMedia({ output: [{ type: "message", content: [
+    { type: "output_text", artifact_id: "report", mime_type: "application/pdf" },
+    { type: "output_text", artifact_id: "unknown" },
+    { type: "output_text", artifact_id: "drawing", mime_type: "image/svg+xml",
+      image_url: "https://example.invalid/drawing" },
+  ] }] });
+  expect(html?.match(/<button/g)).toHaveLength(3);
+  expect(html).toContain("下载 report");
+  expect(html).toContain("下载附件 · application/pdf");
+  expect(html).toContain("application/octet-stream");
+  expect(html).toContain("image/svg+xml");
+  expect(html).not.toMatch(/src=|href=|example.invalid/);
 });

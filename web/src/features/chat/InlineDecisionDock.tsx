@@ -33,6 +33,8 @@ const InlineDecisionItem: React.FC<{
   onRefreshSession: () => void;
 }> = ({ item, onRefreshSession }) => {
   const removeDecision = useAppStore((s) => s.removeDecision);
+  const inBot = useAppStore((s) => s.botRoute === item.session_id);
+  const details = React.useRef<HTMLDialogElement>(null);
   const openRightTab = useAppStore((s) => s.openRightTab);
   const pushToast = useAppStore((s) => s.pushToast);
 
@@ -148,14 +150,33 @@ const InlineDecisionItem: React.FC<{
           )}
           <button
             type="button"
-            onClick={() => openRightTab("decisions")}
+            onClick={() => inBot ? details.current?.showModal() : openRightTab("decisions")}
             className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] hover:bg-[var(--bg-hover)]"
             style={{ color: "var(--text-muted)" }}
-            title="在右侧审批中心展开查看"
+            title={inBot ? "查看本次请求" : "在右侧审批中心展开查看"}
           >
             <ExternalLink size={10} />
             <span>详情</span>
           </button>
+          {inBot && (
+            <dialog ref={details} aria-label="Bot 请求详情"
+              className="m-auto max-h-[88dvh] w-[min(36rem,94vw)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-4 text-sm text-[var(--text-primary)] shadow-xl backdrop:bg-black/40">
+              <header className="mb-2 flex items-center justify-between">
+                <h3>{KIND_LABELS[item.kind] ?? item.kind}</h3>
+                <button type="button" aria-label="关闭" className="p-2" onClick={() => details.current?.close()}><X size={16} /></button>
+              </header>
+              <p className="mb-3 break-all text-xs text-[var(--text-muted)]">{item.session_id} · #{item.seq}</p>
+              <div className="space-y-3 text-xs leading-5 [overflow-wrap:anywhere]">
+                {item.workspace && <p>{item.workspace}</p>}
+                <p className="whitespace-pre-wrap">{item.summary}</p>
+                {item.paths?.map((path) => <code className="block" key={path}>{path}</code>)}
+                {item.program && <pre className="whitespace-pre-wrap">{item.program}</pre>}
+                {item.diff && <DiffViewer diff={item.diff} maxHeight="50dvh" />}
+                {questions.map((q, i) => <p key={i}>{q.question}</p>)}
+                <p className="text-[var(--text-muted)]">关闭详情后，在原卡片中回答或审批。</p>
+              </div>
+            </dialog>
+          )}
         </div>
       </div>
 

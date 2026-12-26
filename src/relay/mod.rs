@@ -1,11 +1,12 @@
 //! The relay connector is a supervised bridge. Only this process has access
 //! to both the local RPC socket and the endpoint's private Noise key.
 mod channel;
-mod gateway;
+#[cfg(feature = "web")]
+mod web;
 
 use crate::{
     Result,
-    config::{self, Bridge, Daemon, Permission, Remote},
+    config::{self, Bridge, Daemon},
 };
 use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
@@ -53,16 +54,10 @@ pub enum Action {
         /// Use this trusted Web origin for this invitation only
         #[arg(long, value_parser = app_origin)]
         app_url: Option<String>,
-        /// Allow messages, uploads and cancellation in trusted projects
-        #[arg(long)]
-        message: bool,
-        /// Allow answering pending decisions
-        #[arg(long)]
-        decide: bool,
     },
     /// Show local registration and connectivity
     Status,
-    /// List approved devices and their permissions
+    /// List paired owner devices
     Devices,
     /// Immediately disconnect and forget an approved browser
     Revoke { device: String },
@@ -114,7 +109,6 @@ struct Settings {
 #[derive(Clone, Serialize, Deserialize)]
 struct Device {
     key: String,
-    permissions: Vec<String>,
     #[serde(skip)]
     revoked: CancellationToken,
 }
@@ -125,21 +119,9 @@ pub(crate) fn configure(state: &Path, daemon: &mut Daemon) -> Result<()> {
     if !state.join("relay/config.json").is_file() {
         return Ok(());
     }
-    if daemon.bridge.iter().any(|b| b.name == "praxis-relay")
-        || daemon
-            .remote
-            .iter()
-            .any(|r| r.channel == "relay" && r.user == "browser")
-    {
-        return Err(
-            "the managed relay reserves bridge praxis-relay and remote relay/browser".into(),
-        );
+    if daemon.bridge.iter().any(|b| b.name == "praxis-relay") {
+        return Err("the managed relay reserves bridge praxis-relay".into());
     }
-    daemon.remote.push(Remote {
-        channel: "relay".into(),
-        user: "browser".into(),
-        allow: vec![Permission::Read, Permission::Message, Permission::Decide],
-    });
     daemon.bridge.push(Bridge {
         name: "praxis-relay".into(),
         command: std::env::current_exe()?.to_string_lossy().into_owned(),
@@ -162,12 +144,14 @@ fn lock(dir: &Path) -> Result<fs::File> {
     Ok(file)
 }
 fn load_devices(dir: &Path) -> Result<Devices> {
-    Ok(serde_json::from_slice(&fs::read(
-        dir.join("devices.json"),
-    )?)?)
+    let file = dir.join("owners.json");
+    if !file.exists() {
+        return Ok(Devices::new());
+    }
+    Ok(serde_json::from_slice(&fs::read(file)?)?)
 }
 fn store_devices(dir: &Path, devices: &Devices) -> Result<()> {
-    config::write_atomic(&dir.join("devices.json"), &serde_json::to_vec(devices)?)
+    config::write_atomic(&dir.join("owners.json"), &serde_json::to_vec(devices)?)
 }
 fn remove_config(dir: &Path) -> Result<()> {
     fs::remove_file(dir.join("config.json"))?;
@@ -273,6 +257,8 @@ pub async fn run(action: Action, state: &Path, config: Option<&Path>) -> Result<
                 settings,
                 dir: dir.clone(),
                 state: state.to_owned(),
+                #[cfg(feature = "web")]
+                web: web::Gateway::new(state, config),
                 http: http()?,
                 access: Mutex::new(Access {
                     online: false,
@@ -290,8 +276,8 @@ pub async fn run(action: Action, state: &Path, config: Option<&Path>) -> Result<
             if devices.is_empty() {
                 println!("No paired devices");
             }
-            for (id, d) in devices {
-                println!("{id}  {}", d.permissions.join(", "));
+            for id in devices.keys() {
+                println!("{id}  owner");
             }
             Ok(())
         }
@@ -316,21 +302,9 @@ pub async fn run(action: Action, state: &Path, config: Option<&Path>) -> Result<
             };
             let mut stream = BufReader::new(connection);
             let cmd = match action {
-                Action::Pair {
-                    message,
-                    decide,
-                    app_url,
-                } => {
+                Action::Pair { app_url } => {
                     let default_app = Daemon::load(config)?.relay.app_url;
-                    let mut permissions = vec!["read"];
-                    if message {
-                        permissions.push("message");
-                    }
-                    if decide {
-                        permissions.push("decide");
-                    }
-                    eprintln!("All trusted projects · {}", permissions.join(", "));
-                    json!({"pair":permissions, "app":app_url, "default_app":default_app})
+                    json!({"pair": true, "app":app_url, "default_app":default_app})
                 }
                 Action::Disable => json!("disable"),
                 Action::Status => json!("status"),
@@ -347,7 +321,7 @@ pub async fn run(action: Action, state: &Path, config: Option<&Path>) -> Result<
                     return Err(error.to_owned().into());
                 }
                 if let Some(id) = line.strip_prefix("confirm ") {
-                    eprint!("Confirm browser fingerprint {id} [y/N] ");
+                    eprint!("Grant full owner access to browser fingerprint {id} [y/N] ");
                     io::stderr().flush()?;
                     let mut answer = String::new();
                     io::stdin().read_line(&mut answer)?;
@@ -388,6 +362,8 @@ fn revoke(dir: &Path, devices: &mut Devices, id: &str) -> Result<()> {
 struct Host {
     dir: PathBuf,
     state: PathBuf,
+    #[cfg(feature = "web")]
+    web: web::Gateway,
     settings: Settings,
     signing: PqdsaKeyPair,
     http: reqwest::Client,
@@ -401,7 +377,6 @@ struct Access {
 struct Invitation {
     token: String,
     expires: Instant,
-    permissions: Vec<String>,
     cli: BufReader<UnixStream>,
 }
 
@@ -457,9 +432,7 @@ impl Host {
                     Ok(()) => "Device revoked".into(),
                     Err(e) => format!("error {e}"),
                 }
-            } else if let Ok(permissions) =
-                serde_json::from_value::<Vec<String>>(cmd["pair"].clone())
-            {
+            } else if cmd["pair"] == true {
                 let app = cmd["app"]
                     .as_str()
                     .or(self.settings.app.as_deref())
@@ -482,7 +455,7 @@ impl Host {
                         if self.settings.down != self.settings.relay {
                             offer["down"] = json!(self.settings.down);
                         }
-                        invite = Some((token, permissions));
+                        invite = Some(token);
                         format!("{}/#offer={}", app, B64.encode(offer.to_string()))
                     }
                 }
@@ -494,11 +467,10 @@ impl Host {
                 .write_all(format!("{response}\n").as_bytes())
                 .await
                 .is_ok()
-                && let Some((token, permissions)) = invite
+                && let Some(token) = invite
             {
                 self.access.lock().unwrap().invite = Some(Invitation {
                     token,
-                    permissions,
                     cli,
                     expires: Instant::now() + Duration::from_secs(180),
                 });

@@ -1,11 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { ChevronRight, Copy, Fingerprint, Laptop, Trash2 } from "lucide-react";
 import { HankoMark } from "../components/HankoMark";
 import { copyText } from "../utils/clipboard";
 import { forgetHost, getHost, listHosts, parseOffer, saveHost } from "./hosts";
-import { ProtocolMismatch, RelayRpc } from "./rpc";
-import { AccessDenied, HostAuthenticationError, connect, createHost, deviceId, type Host } from "./transport";
-import { Workspace } from "./Workspace";
+import { connect, createHost, deviceId, type Host } from "./transport";
+import { openWorkspace } from "./workspace";
 import "./relay.css";
 
 function PairGuide() {
@@ -84,129 +83,36 @@ function Hosts({ missing }: { missing: boolean }) {
   );
 }
 
-function Remote({ initial, invitation }: { initial: Host; invitation?: string }) {
+function Remote({ initial, invitation, mountWorkbench }: { initial: Host; invitation?: string; mountWorkbench: () => Promise<void> }) {
   const [fingerprint, setFingerprint] = useState("");
   const [error, setError] = useState("");
-  const [rpc, setRpc] = useState<RelayRpc>();
-  const [online, setOnline] = useState(false);
-  const [retry, setRetry] = useState(0);
-  const pendingInvite = useRef(invitation);
-  const [paired, setPaired] = useState(!invitation);
-
   useEffect(() => {
-    const usesHttp = initial.relay.startsWith("http:") || initial.down?.startsWith("http:");
-    let invite = pendingInvite.current;
-    let timer: ReturnType<typeof setTimeout>;
-    let active: AbortController;
-    let current: RelayRpc | undefined;
-    let delay = 1000;
-    let stopped = false;
-    let probing = false;
-
+    const controller = new AbortController();
+    const { signal } = controller;
     async function open() {
-      clearTimeout(timer);
-      const controller = new AbortController();
-      active = controller;
-      const { signal } = controller;
-      function close(reason: Error) {
-        if (signal.aborted) return;
-        clearTimeout(timer);
-        controller.abort();
-        current = undefined;
-        setOnline(false);
-        if (usesHttp && reason instanceof TypeError) {
-          setError("无法连接 HTTP 中继。请检查中继地址和浏览器的本地网络访问权限，或为中继配置 HTTPS。");
-        } else {
-          setError(invite ? "配对未完成，请在主机上重新生成邀请。" : reason.message || "与主机的连接已断开。");
-        }
-        if (
-          invite ||
-          reason instanceof ProtocolMismatch ||
-          reason instanceof AccessDenied ||
-          reason instanceof HostAuthenticationError
-        ) {
-          if (reason instanceof HostAuthenticationError) setError(reason.message);
-          setRpc(undefined);
-          if (reason instanceof AccessDenied) setError("此设备未获授权，请在主机上重新配对。");
-          stopped = true;
-          return;
-        }
-        if (document.hidden) return;
-        timer = setTimeout(open, delay);
-        delay = Math.min(15000, delay * 2);
+      switch (invitation) {
+      case undefined:
+        await openWorkspace(initial, (message) => {
+          sessionStorage.setItem(`denied:${initial.alias}`, message);
+          location.reload();
+        });
+        await mountWorkbench();
+        return;
       }
-      try {
-        if (invite) {
-          const id = await deviceId(initial);
-          if (signal.aborted) return;
-          setFingerprint(id);
-        }
-        let client: RelayRpc | undefined;
-        timer = setTimeout(() => close(new Error("连接主机超时")), invite ? 180000 : 30000);
-        const stream = await connect(initial, invite, signal, (json: string) => client?.receive(json), close);
-        if (signal.aborted) return;
-        clearTimeout(timer);
-        client = new RelayRpc(stream.send, stream.permissions, signal, close);
-        if (invite) {
-          try {
-            await saveHost(initial);
-          } catch {
-            if (signal.aborted) return;
-            close(new Error());
-            setError("主机已批准，但无法保存密钥。请允许网站存储并重新配对。");
-            return;
-          }
-          if (signal.aborted) return;
-          history.replaceState(null, "", `/d/${initial.alias}`);
-          invite = undefined;
-          pendingInvite.current = undefined;
-          setPaired(true);
-        }
-        await client.initialize();
-        if (signal.aborted) return;
-        current = client;
-        delay = 1000;
-        setRpc(client);
-        setError("");
-        setOnline(true);
-      } catch (cause) {
-        close(cause as Error);
-      }
+      setFingerprint(await deviceId(initial));
+      await connect(initial, invitation, signal, () => {}, (e) => controller.abort(e));
+      signal.throwIfAborted();
+      await saveHost(initial);
+      location.replace(`/d/${initial.alias}`);
     }
+    const denied = sessionStorage.getItem(`denied:${initial.alias}`);
+    sessionStorage.removeItem(`denied:${initial.alias}`);
+    denied ? setError(denied) : void open().catch((reason) => {
+      !signal.aborted && setError(reason.message);
+    });
+    return () => controller.abort();
+  }, [initial, invitation, mountWorkbench]);
 
-    function resume() {
-      if (document.hidden || stopped || probing) return;
-      if (current?.permissions.includes("read")) {
-        probing = true;
-        void current
-          .call("daemon/status", {}, 8000)
-          .catch(() => {})
-          .finally(() => {
-            probing = false;
-          });
-      } else if (active.signal.aborted) void open();
-    }
-    void open();
-    window.addEventListener("online", resume);
-    window.addEventListener("pageshow", resume);
-    document.addEventListener("visibilitychange", resume);
-    return () => {
-      clearTimeout(timer);
-      active.abort();
-      window.removeEventListener("online", resume);
-      window.removeEventListener("pageshow", resume);
-      document.removeEventListener("visibilitychange", resume);
-    };
-  }, [initial, retry]);
-
-  function reconnect() {
-    setError("");
-    setOnline(false);
-    setRetry((n) => n + 1);
-  }
-
-  if (rpc?.permissions.includes("read"))
-    return <Workspace host={initial} rpc={rpc} online={online} error={error} reconnect={reconnect} />;
   return (
     <main className="relay relay-home">
       <a href="/" className="relay-brand">
@@ -216,11 +122,11 @@ function Remote({ initial, invitation }: { initial: Host; invitation?: string })
       <h1>{initial.name}</h1>
       {error ? (
         <p role="alert">{error}</p>
-      ) : !paired ? (
+      ) : invitation ? (
         <>
           <p>中继服务器 <bdi>{initial.relay}</bdi></p>
           {initial.down && <p>下载地址 <bdi>{initial.down}</bdi></p>}
-          <p>请核对下方设备指纹。与电脑终端显示的内容一致时，在电脑上确认配对。</p>
+          <p>配对后此浏览器拥有主机的完整控制权。请在电脑终端核对设备指纹并确认。</p>
           <div className="relay-fingerprint">
             <Fingerprint size={28} />
             <code>{fingerprint || "正在生成指纹…"}</code>
@@ -228,14 +134,14 @@ function Remote({ initial, invitation }: { initial: Host; invitation?: string })
           <p role="status">等待主机批准…</p>
         </>
       ) : (
-        <p role="status">{online ? "此设备未获读取权限，请在主机上检查授权。" : "正在连接主机…"}</p>
+        <p role="status">正在连接主机…</p>
       )}
-      {error && (paired ? <button onClick={reconnect}>重新连接</button> : <PairGuide />)}
+      {error && (!invitation ? <button onClick={() => location.reload()}>重新连接</button> : <PairGuide />)}
     </main>
   );
 }
 
-export default function RelayApp({ offer = null }: { offer?: string | null }) {
+export default function RelayApp({ offer, mountWorkbench }: { offer: string | null; mountWorkbench: () => Promise<void> }) {
   const alias = location.pathname.match(/^\/d\/([^/]+)\/?$/)?.[1];
   const [target, setTarget] = useState<{ host: Host; invite?: string } | null>();
   const [error, setError] = useState("");
@@ -265,7 +171,7 @@ export default function RelayApp({ offer = null }: { offer?: string | null }) {
     };
   }, [offer, alias]);
 
-  if (target) return <Remote initial={target.host} invitation={target.invite} />;
+  if (target) return <Remote mountWorkbench={mountWorkbench} initial={target.host} invitation={target.invite} />;
   if (target === null || (offer === null && !alias)) return <Hosts missing={target === null} />;
   return (
     <main className="relay relay-home">

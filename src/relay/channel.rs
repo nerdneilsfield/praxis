@@ -1,4 +1,4 @@
-use super::{B64, Device, Host, gateway, store_devices};
+use super::{B64, Device, Host, store_devices};
 use crate::Result;
 use aws_lc_rs::{
     kem::{EncapsulationKey, ML_KEM_768},
@@ -323,7 +323,6 @@ async fn authorize(
     .await??;
     let device = Device {
         key: proof.key,
-        permissions: invitation.permissions,
         revoked: Default::default(),
     };
     {
@@ -364,24 +363,25 @@ async fn session(host: &Host, offer: Notice) -> Result<()> {
     let bridge = async {
         let socket = UnixStream::connect(crate::daemon::socket_path(&host.state)).await?;
         let (rx, mut tx) = socket.into_split();
-        up.send(
-            &keys,
-            json!({"permissions":device.permissions})
-                .to_string()
-                .as_bytes(),
-        )
-        .await?;
-        let (errors, mut rejects) = tokio::sync::mpsc::channel::<String>(8);
+        up.send(&keys, br#"{"owner":true}"#).await?;
+        let (_responses, mut replies) = tokio::sync::mpsc::channel::<String>(8);
         let input = async {
+            #[cfg(feature = "web")]
+            let mut requests = tokio::task::JoinSet::new();
             loop {
                 let message = receive(&mut reader, &keys, MAX_MESSAGE).await?;
-                if !message.is_empty() {
-                    let request = serde_json::from_slice(&message)?;
-                    match gateway::request(request, &device, &id) {
-                        Ok(value) => tx.write_all(format!("{value}\n").as_bytes()).await?,
-                        Err(error) => errors.send(error.to_string()).await?,
-                    }
+                if message.is_empty() {
+                    continue;
                 }
+                let mut frame: serde_json::Value = serde_json::from_slice(&message)?;
+                #[cfg(feature = "web")]
+                if let Some(http) = frame.get_mut("http") {
+                    while requests.try_join_next().is_some() {}
+                    requests.spawn(host.web.request(http.take(), _responses.clone()));
+                    continue;
+                }
+                crate::rpc::owner::browser_frame(&mut frame, None);
+                tx.write_all(format!("{frame}\n").as_bytes()).await?;
             }
         };
         let output = async {
@@ -389,7 +389,7 @@ async fn session(host: &Host, offer: Notice) -> Result<()> {
             loop {
                 let line = tokio::select! {
                     result=lines.next_line()=>result?.ok_or("daemon disconnected")?,
-                    Some(error)=rejects.recv()=>error,
+                    Some(response)=replies.recv()=>response,
                     _=tokio::time::sleep(HEARTBEAT)=>String::new(),
                 };
                 let mut batch = Vec::new();

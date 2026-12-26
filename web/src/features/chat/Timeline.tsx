@@ -32,7 +32,7 @@ import {
   Terminal,
 } from "lucide-react";
 import { rpc, newClientMsgId } from "../../rpc/client";
-import { blobImageUrl, rawWorkspaceFileUrl } from "../../rpc/auth";
+import { blobImageUrl, mintArtifactDownloadUrl, rawWorkspaceFileUrl } from "../../rpc/auth";
 import type { SessionEvent, SessionForkResult, SessionsListResult, UiPanelInfo } from "../../rpc/types.generated";
 import {
   useAppStore,
@@ -149,7 +149,8 @@ interface ChangedFileEntry {
 }
 
 type MediaArtifact = { id: string; mime: string };
-type AssistantMedia = { kind: "image" | "audio"; src?: string; artifact?: MediaArtifact };
+type PreviewMedia = { kind: "image" | "audio"; src?: string; artifact?: MediaArtifact };
+type AssistantMedia = PreviewMedia | { kind: "file"; artifact: MediaArtifact };
 
 const mediaTypes = {
   image: /^image\/(?:png|jpeg|jpg|webp|gif|avif|bmp)$/i,
@@ -182,12 +183,13 @@ function assistantMedia(output: unknown): AssistantMedia[] {
     if (item?.type !== "message" || !Array.isArray(item.content)) continue;
     for (const part of item.content) {
       if (part?.type !== "output_text") continue;
+      if (typeof part.artifact_id === "string" && part.artifact_id) {
+        const mime = typeof part.mime_type === "string" && part.mime_type ? part.mime_type : "application/octet-stream";
+        const kind = mediaTypes.image.test(mime) ? "image" : mediaTypes.audio.test(mime) ? "audio" : "file";
+        media.push({ kind, artifact: { id: part.artifact_id, mime } });
+        continue;
+      }
       for (const kind of ["image", "audio"] as const) {
-        const mime = part.mime_type;
-        if (typeof part.artifact_id === "string" && typeof mime === "string" && mediaTypes[kind].test(mime)) {
-          media.push({ kind, artifact: { id: part.artifact_id, mime } });
-          continue;
-        }
         const url = part[`${kind}_url`];
         if (url == null) continue;
         const match = typeof url === "string" && /^data:([^,]+);base64,[a-z0-9+/]+={0,2}$/i.exec(url);
@@ -201,7 +203,7 @@ function assistantMedia(output: unknown): AssistantMedia[] {
 
 function ArchivedMedia({ sessionId, media, artifact, onOpenLightbox }: {
   sessionId: string;
-  media: AssistantMedia;
+  media: PreviewMedia;
   artifact: MediaArtifact;
   onOpenLightbox: (url: string) => void;
 }) {
@@ -215,11 +217,41 @@ function ArchivedMedia({ sessionId, media, artifact, onOpenLightbox }: {
     媒体归档读取失败，点击重试
   </button>;
   if (!data) return <span className="text-xs">正在读取媒体归档…</span>;
-  return <TimelineMedia media={{ kind: media.kind, src: data }} onOpenLightbox={onOpenLightbox} />;
+  return <MediaPreview media={{ kind: media.kind, src: data }} onOpenLightbox={onOpenLightbox} />;
 }
 
-export function TimelineMedia({ media, onOpenLightbox }: {
+export function TimelineMedia({ sessionId, media, onOpenLightbox }: {
+  sessionId: string;
   media: AssistantMedia;
+  onOpenLightbox: (url: string) => void;
+}) {
+  if (media.kind === "file") {
+    const { id, mime } = media.artifact;
+    const download = async () => {
+      try {
+        const link = document.createElement("a");
+        link.href = await mintArtifactDownloadUrl(id, sessionId);
+        link.click();
+      } catch (err) {
+        useAppStore.getState().pushToast("error", `归档下载失败：${String(err)}`);
+      }
+    };
+    return (
+      <button type="button" onClick={download} title={`下载 ${id}`}
+        className="mt-2 inline-flex max-w-full items-center gap-1 rounded border px-2 py-1 text-xs hover:bg-[var(--bg-hover)]"
+        style={{ borderColor: "var(--border-default)", color: "var(--accent)" }}>
+        <Download size={12} className="shrink-0" />
+        <span className="truncate">下载附件 · {mime}</span>
+      </button>
+    );
+  }
+  return media.artifact ? (
+    <ArchivedMedia sessionId={sessionId} media={media} artifact={media.artifact} onOpenLightbox={onOpenLightbox} />
+  ) : <MediaPreview media={media} onOpenLightbox={onOpenLightbox} />;
+}
+
+function MediaPreview({ media, onOpenLightbox }: {
+  media: PreviewMedia;
   onOpenLightbox: (url: string) => void;
 }) {
   const [failed, setFailed] = useState(false);
@@ -1993,12 +2025,10 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
               />
             </div>
           )}
-          {item.media?.map((media, index) => {
-            const key = `${sessionId}-${item.seq}-${index}`;
-            return media.artifact ? (
-              <ArchivedMedia key={key} sessionId={sessionId} media={media} artifact={media.artifact} onOpenLightbox={onOpenLightbox} />
-            ) : <TimelineMedia key={key} media={media} onOpenLightbox={onOpenLightbox} />;
-          })}
+          {item.media?.map((media, index) => (
+            <TimelineMedia key={`${sessionId}-${item.seq}-${index}`} sessionId={sessionId}
+              media={media} onOpenLightbox={onOpenLightbox} />
+          ))}
           {showCheckpoint && execCount > 0 && (
             <div
               className="mt-2 inline-flex flex-wrap items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px]"
@@ -2505,6 +2535,7 @@ const StreamingTurnTail: React.FC<{
 StreamingTurnTail.displayName = "StreamingTurnTail";
 
 export interface TimelineProps {
+  emptyState?: React.ReactNode;
   sessionId: string;
   workspace: string;
   isPrimary?: boolean;
@@ -2581,6 +2612,7 @@ function timelineItemKey(item: TimelineItem): string {
 }
 
 export const Timeline: React.FC<TimelineProps> = ({
+  emptyState,
   sessionId,
   workspace,
   isPrimary = true,
@@ -3928,7 +3960,7 @@ export const Timeline: React.FC<TimelineProps> = ({
                 关闭会话标签
               </button>
             </div>
-          ) : items.length === 0 && !busy ? (
+          ) : items.length === 0 && !busy ? emptyState ?? (
             <div className="praxis-studio-canvas my-2 rounded-xl border p-4 sm:my-8 sm:rounded-2xl sm:p-10" style={{ borderColor: "var(--border-subtle)" }}>
               <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between sm:gap-6">
                 <div className="space-y-2 sm:space-y-3">

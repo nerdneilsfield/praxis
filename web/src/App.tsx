@@ -1,3 +1,4 @@
+import { BotWelcome } from "./features/bots/BotTasks";
 import { BotsView } from "./features/bots/BotsView";
 import { Bot } from "lucide-react";
 import React, { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -365,6 +366,7 @@ const SplitSecondarySessionPane: React.FC<{
     >
       <Timeline
         key={`split-timeline-${sessionId}`}
+        emptyState={summary?.bot_instructions != null ? <BotWelcome bot={summary} /> : undefined}
         sessionId={sessionId}
         workspace={secWorkspace}
         isPrimary={false}
@@ -988,6 +990,13 @@ export const App: React.FC = () => {
     return () => window.removeEventListener("hashchange", update);
   }, []);
   const botsRoute = /^#\/bots(?:\/([^/]+))?$/.exec(route);
+  const activeBot = botsRoute?.[1]
+    ? directory?.sessions.find((s) => s.session_id === botsRoute[1] && s.bot_instructions != null)
+    : undefined;
+  const botRoute = botsRoute ? activeBot?.session_id ?? null : undefined;
+  React.useLayoutEffect(() => {
+    useAppStore.setState({ botRoute });
+  }, [botRoute]);
   const sessionsData = useMemo(() => directory && ({
     ...directory, sessions: directory.sessions.filter((s) => s.bot_instructions == null),
   }), [directory]);
@@ -2557,11 +2566,17 @@ export const App: React.FC = () => {
 
   if (botsRoute) {
     const bots = directory?.sessions.filter((s) => s.bot_instructions != null) ?? [];
-    const active = bots.find((s) => s.session_id === botsRoute[1]);
+    const active = activeBot;
     return (
       <div className="flex h-full min-h-0 flex-col">
         {desktopTitleBar}
-        <BotsView bots={bots} active={active} workspace={activeWorkspace}>
+        <BotsView
+          chats={sessionsData?.sessions ?? []}
+          onJump={(sid, seq) => void syncRef.current?.jumpWithinSession(sid, seq)}
+          bots={bots}
+          active={active}
+          workspace={activeWorkspace}
+        >
           {(openPermissions) => active && (
             <SplitSecondarySessionPane
               onOpenPermissions={openPermissions}
@@ -2572,7 +2587,7 @@ export const App: React.FC = () => {
               onReloadLatest={(sid) => void syncRef.current?.reloadLatestPage(sid)}
               onStartBtw={(sid, ws, q) => void startBtwFor(sid, ws, q)}
               onCancelBtw={(sid, clear) => void cancelBtwFor(sid, clear)}
-              onJumpToSeq={(sid, seq) => void syncRef.current?.jumpToSeq(sid, seq)}
+              onJumpToSeq={(sid, seq) => void syncRef.current?.jumpWithinSession(sid, seq)}
             />
           )}
         </BotsView>

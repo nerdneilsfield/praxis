@@ -11,6 +11,7 @@ edition = "2024"
 default = ["local", "web"]
 web = [
     "dep:axum",
+    "dep:tower",
     "dep:flate2",
     "dep:rust-embed",
     "dep:mime_guess",
@@ -52,6 +53,7 @@ local = [
 
 [dependencies]
 serde_json = "1"
+tower = { version = "0.5", features = ["util"], optional = true }
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter", "registry"] }
