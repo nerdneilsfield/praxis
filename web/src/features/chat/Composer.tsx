@@ -75,6 +75,17 @@ export function compactSendWarning(message: string, mode: SendMode, busy: boolea
   if (mode !== "auto" || hasExtras) return "请单独发送压缩命令，不要附带图片、文件、评论或排队发送";
 }
 
+export function acpQueuedSteer(input: string, pending: Pick<InboxEntry, "seq" | "text">[]) {
+  const match = /^\/steer(?:\s+([\s\S]*))?$/i.exec(input);
+  if (!match) return null;
+  const arg = match[1] ?? "";
+  const target = /^#(\d+)(?:\s+([\s\S]+))?$/.exec(arg);
+  if (!target) return { text: arg, replaces: undefined };
+  const replaces = Number(target[1]);
+  const text = target[2] ?? pending.find((item) => item.seq === replaces)?.text;
+  return { text, replaces };
+}
+
 export function resolveSendMode(mode: SendMode, live: { busy: boolean; paused: boolean }) {
   if (mode !== "auto") return mode;
   return live.busy || live.paused ? "queue" : "start";
@@ -1162,7 +1173,16 @@ export const Composer: React.FC<ComposerProps> = ({
     const submittedImages = latestDraft.images.slice();
     const rawText = submittedText.trim();
     const remotePrompt = acpCommands ? acpCommandPrompt(submittedText, acpCommands) : null;
-    const message = remotePrompt ?? rawText;
+    const queuedSteer = isAcp && live.busy && mode === "auto" && remotePrompt === null
+      ? acpQueuedSteer(rawText, live.pending)
+      : null;
+    if (queuedSteer && !queuedSteer.text) {
+      pushToast("warn", queuedSteer.replaces === undefined
+        ? "请在 /steer 后输入待排队的内容"
+        : `找不到待交付消息 #${queuedSteer.replaces}`);
+      return;
+    }
+    const message = queuedSteer?.text ?? remotePrompt ?? rawText;
     const commentsBlock = formatDraftComments(latestDraftComments);
     const textWithComments = commentsBlock
       ? message
@@ -1206,6 +1226,7 @@ export const Composer: React.FC<ComposerProps> = ({
       }
       // Slash commands or !sh / !py
       if (
+        queuedSteer === null &&
         remotePrompt === null &&
         mode === "auto" &&
         latestReadyDraftFiles.length === 0 &&
@@ -1251,7 +1272,8 @@ export const Composer: React.FC<ComposerProps> = ({
       if (effectiveMode === "start") {
         await sendComposerMessage("turn/start", { ...common, workspace, turn: { message: text } });
       } else if (effectiveMode === "queue") {
-        await sendComposerMessage("inbox/queue", { ...common, workspace, text });
+        await sendComposerMessage("inbox/queue", { ...common, workspace, text, replaces: queuedSteer?.replaces });
+        if (queuedSteer) pushToast("ok", "已提交排队，ACP 不插入当前回合");
       } else {
         await sendComposerMessage(effectiveMode === "steer" ? "inbox/steer" : "inbox/redirect", {
           ...common,
@@ -2080,7 +2102,7 @@ export const Composer: React.FC<ComposerProps> = ({
                     {c.usage}
                   </span>
                   <span className="truncate" style={{ color: "var(--text-secondary)" }}>
-                    {c.desc}
+                    {isAcp && c.name === "/steer" ? "运行中转为排队，不插入当前回合" : c.desc}
                   </span>
                 </button>
               ))}
@@ -2231,9 +2253,11 @@ export const Composer: React.FC<ComposerProps> = ({
               onPaste={(e) => handleComposerPaste(e, textareaRef.current)}
               placeholder={
                 live.busy
-                  ? isCoarse
-                    ? "运行中，输入消息…"
-                    : "回合运行中 — Enter 排队，或点击下方「引导」「改道」「旁白」· Esc 取消..."
+                  ? isAcp
+                    ? "ACP 运行中，发送或 /steer 将排队，不插入当前回合…"
+                    : isCoarse
+                      ? "运行中，输入消息…"
+                      : "回合运行中 — Enter 排队，或点击下方「引导」「改道」「旁白」· Esc 取消..."
                   : isCoarse
                     ? "输入消息…"
                     : "输入消息、/命令、@文件、$技能，或 !sh / !py 直接执行..."

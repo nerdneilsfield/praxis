@@ -2918,6 +2918,23 @@ fn restoring_images_without_markers_adds_their_markers() {
 }
 
 #[test]
+fn running_acp_steer_queues_text_and_replacements() {
+    let mut a = app();
+    a.backend = Some("acp".into());
+    a.begin(Some("t1".into()));
+    a.apply(event(2, "inbox", "inbox_queued", json!({"text": "first"})));
+    for (input, expected, seq) in [
+        ("/steer More\nCase", "More\nCase", None),
+        ("/steer #2", "first", Some(2)),
+        ("/steer #2 revised", "revised", Some(2)),
+    ] {
+        a.editor.set(input);
+        assert!(matches!(a.key(key(KeyCode::Enter)).as_slice(),
+            [(_, Effect::Send(super::state::InboxAction::Queue { text, replaces, .. }, super::state::Reply::Queued { .. }))] if text == expected && *replaces == seq));
+    }
+}
+
+#[test]
 fn dequeue_and_steer_by_seq_operate_on_pending_inbox_items() {
     let mut app = app();
     let id = app.tabs()[app.active()].id;
@@ -12936,6 +12953,13 @@ fn board_message_and_steer_expand_long_pastes() {
         ),
         "expected Steer with expanded paste"
     );
+
+    app.board.as_mut().unwrap().acp_sessions.insert("p1".into());
+    app.key(key(KeyCode::Char('s')));
+    assert!(matches!(
+        &app.board.as_ref().unwrap().input,
+        Some((_, super::board::Tell::Message, _))
+    ));
 }
 
 #[test]

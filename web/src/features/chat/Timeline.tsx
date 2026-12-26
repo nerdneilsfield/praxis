@@ -148,6 +148,102 @@ interface ChangedFileEntry {
   removed?: number;
 }
 
+type MediaArtifact = { id: string; mime: string };
+type AssistantMedia = { kind: "image" | "audio"; src?: string; artifact?: MediaArtifact };
+
+const mediaTypes = {
+  image: /^image\/(?:png|jpeg|jpg|webp|gif|avif|bmp)$/i,
+  audio: /^audio\/(?:mpeg|mp3|wav|x-wav|ogg|opus|webm|mp4|aac|flac|l16|pcm)(?:;(?:rate|channels)=\d+)*$/i,
+};
+
+// Keep non-final chunks on three-byte boundaries so base64 padding only occurs at EOF.
+export async function readTimelineArtifact(sessionId: string, artifact: MediaArtifact, signal?: AbortSignal) {
+  const chunks: string[] = [];
+  let offset = 0;
+  for (;;) {
+    signal?.throwIfAborted();
+    const part = await rpc.call("artifacts/read", {
+      session_id: sessionId, ref: artifact.id, offset, limit: 65535,
+    });
+    if (part.session_id !== sessionId || part.id !== artifact.id ||
+        (part.mime && part.mime !== artifact.mime) || part.nextOffset <= offset) {
+      throw new Error("媒体归档与当前消息不匹配");
+    }
+    chunks.push(part.data);
+    if (part.eof) return `data:${artifact.mime};base64,${chunks.join("")}`;
+    offset = part.nextOffset;
+  }
+}
+
+function assistantMedia(output: unknown): AssistantMedia[] {
+  const media: AssistantMedia[] = [];
+  if (!Array.isArray(output)) return media;
+  for (const item of output) {
+    if (item?.type !== "message" || !Array.isArray(item.content)) continue;
+    for (const part of item.content) {
+      if (part?.type !== "output_text") continue;
+      for (const kind of ["image", "audio"] as const) {
+        const mime = part.mime_type;
+        if (typeof part.artifact_id === "string" && typeof mime === "string" && mediaTypes[kind].test(mime)) {
+          media.push({ kind, artifact: { id: part.artifact_id, mime } });
+          continue;
+        }
+        const url = part[`${kind}_url`];
+        if (url == null) continue;
+        const match = typeof url === "string" && /^data:([^,]+);base64,[a-z0-9+/]+={0,2}$/i.exec(url);
+        const src = match && mediaTypes[kind].test(match[1]) ? url : undefined;
+        media.push({ kind, src });
+      }
+    }
+  }
+  return media;
+}
+
+function ArchivedMedia({ sessionId, media, artifact, onOpenLightbox }: {
+  sessionId: string;
+  media: AssistantMedia;
+  artifact: MediaArtifact;
+  onOpenLightbox: (url: string) => void;
+}) {
+  const { data, isError, refetch } = useQuery({
+    queryKey: ["timeline-media", sessionId, artifact.id, artifact.mime],
+    queryFn: ({ signal }) => readTimelineArtifact(sessionId, artifact, signal),
+    staleTime: Infinity,
+    retry: false,
+  });
+  if (isError) return <button type="button" className="text-xs underline" onClick={() => void refetch()}>
+    媒体归档读取失败，点击重试
+  </button>;
+  if (!data) return <span className="text-xs">正在读取媒体归档…</span>;
+  return <TimelineMedia media={{ kind: media.kind, src: data }} onOpenLightbox={onOpenLightbox} />;
+}
+
+export function TimelineMedia({ media, onOpenLightbox }: {
+  media: AssistantMedia;
+  onOpenLightbox: (url: string) => void;
+}) {
+  const [failed, setFailed] = useState(false);
+  const { kind, src } = media;
+  const label = kind === "image" ? "图片" : "音频";
+  if (!src || failed) {
+    return <p className="mt-2 text-xs text-[var(--text-muted)]">
+      {label}{failed ? "解码失败或当前设备不支持" : "未加载，仅支持内嵌或归档媒体"}
+      {src && <a href={src} download className="ml-2 underline">下载{label}</a>}
+    </p>;
+  }
+  if (kind === "audio") {
+    return <audio controls preload="none" aria-label="回复音频" className="mt-2 max-w-full"
+      src={src} onError={() => setFailed(true)}>当前设备不支持音频播放</audio>;
+  }
+  return (
+    <button type="button" className="mt-2 block max-w-full overflow-hidden rounded hover:opacity-90"
+      onClick={() => onOpenLightbox(src)} aria-label="放大查看回复图片">
+      <img src={src} alt="回复图片" loading="lazy" decoding="async"
+        className="max-h-80 max-w-full object-contain" onError={() => setFailed(true)} />
+    </button>
+  );
+}
+
 type TimelineItem =
   | { kind: "day"; key: string; label: string }
   | {
@@ -159,7 +255,7 @@ type TimelineItem =
       origin?: string;
       at?: string;
     }
-  | { kind: "assistant"; seq: number; turnId: string; text: string; reasoning?: string; at?: string }
+  | { kind: "assistant"; seq: number; turnId: string; text: string; media?: AssistantMedia[]; reasoning?: string; at?: string }
   | ExecPair
   | { kind: "exec_group"; seq: number; at?: string; items: ExecPair[] }
   | {
@@ -443,12 +539,14 @@ export function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailCo
         const { text: body, reasoning } = extractAssistantFromModelOutput(ev.payload);
         const text = body.trim() ? body : "";
         if (text) lastAssistant = { turnId: ev.turn_id, text };
-        if (text || (reasoning && cfg.showThinking)) {
+        const media = assistantMedia(Array.isArray(ev.payload) ? ev.payload : p.output);
+        if (text || media.length || (reasoning && cfg.showThinking)) {
           raw.push({
             kind: "assistant",
             seq: ev.seq,
             turnId: ev.turn_id,
             text,
+            media,
             reasoning,
             at: ev.at,
           });
@@ -1895,6 +1993,12 @@ const TimelineRow: React.FC<TimelineRowProps> = React.memo(
               />
             </div>
           )}
+          {item.media?.map((media, index) => {
+            const key = `${sessionId}-${item.seq}-${index}`;
+            return media.artifact ? (
+              <ArchivedMedia key={key} sessionId={sessionId} media={media} artifact={media.artifact} onOpenLightbox={onOpenLightbox} />
+            ) : <TimelineMedia key={key} media={media} onOpenLightbox={onOpenLightbox} />;
+          })}
           {showCheckpoint && execCount > 0 && (
             <div
               className="mt-2 inline-flex flex-wrap items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px]"

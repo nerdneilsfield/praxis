@@ -72,6 +72,7 @@ pub enum Tell {
 pub struct Board {
     pub prefs: Preferences,
     pub sessions: Vec<BoardSession>,
+    pub acp_sessions: HashSet<String>,
     pub search: String,
     pub tag: String,
     pub edit: Option<(Edit, String)>,

@@ -103,6 +103,7 @@ type BoardData = (
     Vec<history::BoardSession>,
     Vec<(String, Option<String>)>,
     Vec<(String, GoalBlockInfo)>,
+    HashSet<String>,
 );
 
 type InboxWork = (u64, RpcTarget, Option<Arc<RpcClient>>, InboxAction, Reply);
@@ -2471,7 +2472,10 @@ impl Driver {
                 Vec::new()
             }
             Msg::BoardDone(result) => match result {
-                Ok((rows, busy, blocked)) => {
+                Ok((rows, busy, blocked, acp_sessions)) => {
+                    if let Some(board) = &mut self.app.board {
+                        board.acp_sessions = acp_sessions;
+                    }
                     for row in &rows {
                         self.app.note_name(&row.id, row.name.clone());
                     }
@@ -6342,12 +6346,16 @@ async fn fetch_board(
         .map_err(|e| rpc_error(e).to_string())?;
     let mut busy = Vec::new();
     let mut blocked = Vec::new();
+    let mut acp_sessions = HashSet::new();
     let mut rows: Vec<history::BoardSession> = listed
         .sessions
         .into_iter()
         .map(|s| {
             if s.state == SessionRunState::Running {
                 busy.push((s.session_id.clone(), s.turn_id.clone()));
+            }
+            if s.backend.as_deref() == Some("acp") {
+                acp_sessions.insert(s.session_id.clone());
             }
             if let Some(info) = &s.blocked {
                 blocked.push((s.session_id.clone(), info.clone()));
@@ -6356,7 +6364,7 @@ async fn fetch_board(
         })
         .collect();
     rows.reverse();
-    Ok((rows, busy, blocked))
+    Ok((rows, busy, blocked, acp_sessions))
 }
 
 /// Follow the lifecycle of every session of the workspace for as long as the

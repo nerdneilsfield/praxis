@@ -3086,7 +3086,11 @@ impl Tab {
                         }];
                     }
                 }
-                self.hint = Some(format!("已排队 · #{seq}"));
+                self.hint = Some(if self.backend.as_deref() == Some("acp") && self.busy {
+                    format!("已排队 · #{seq} · ACP 不插入当前回合")
+                } else {
+                    format!("已排队 · #{seq}")
+                });
             }
             Reply::Steered { replaces, .. } => {
                 if let Some(replaces) = replaces {
@@ -3594,7 +3598,14 @@ impl Tab {
             };
             return list
                 .into_iter()
-                .map(|(name, desc)| (name.to_owned(), desc.to_owned()))
+                .map(|(name, desc)| {
+                    let desc = if name == "/steer" && self.backend.as_deref() == Some("acp") {
+                        "运行中转为排队 · 不插入当前回合"
+                    } else {
+                        desc
+                    };
+                    (name.to_owned(), desc.to_owned())
+                })
                 .collect();
         }
         if let Some((_, prefix)) = self.skill_token_at_cursor() {
@@ -5525,7 +5536,8 @@ impl Tab {
                 text: text.clone(),
                 images: images.clone(),
             };
-            let action = if edit.kind == InboxKind::Steer
+            let action = if self.backend.as_deref() != Some("acp")
+                && edit.kind == InboxKind::Steer
                 && self.busy
                 && self.turn_id.is_some()
                 && edit.turn == self.turn_id
@@ -5883,7 +5895,8 @@ impl Tab {
                 if !item.is_editable() {
                     return Err("跨会话/定时消息不支持直接修改".into());
                 }
-                if item.kind == InboxKind::Steer
+                if self.backend.as_deref() != Some("acp")
+                    && item.kind == InboxKind::Steer
                     && self.busy
                     && self.turn_id.is_some()
                     && item.turn == self.turn_id
@@ -6544,6 +6557,9 @@ impl Tab {
         replace_images: bool,
         reply: Reply,
     ) -> Result<Vec<Effect>, String> {
+        if op == "steer" && self.busy && self.backend.as_deref() == Some("acp") {
+            return self.queue(text, replaces, images);
+        }
         let (session, turn) = self
             .session
             .clone()

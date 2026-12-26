@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { rpc, RpcError } from "../../rpc/client";
-import { compactSendWarning, resolveSendMode, sendComposerMessage } from "./Composer";
+import { acpQueuedSteer, compactSendWarning, resolveSendMode, sendComposerMessage } from "./Composer";
 import { acpCommandPrompt, acpSlashCommands, executeSlashOrBang, slashMatchesForToken } from "./slashCommands";
 
 test("default sends respect a paused queue and explicit actions keep their mode", () => {
@@ -99,4 +99,15 @@ test("compact stays separate while ordinary ACP messages can queue intact", () =
   expect(message).toBe("/review Foo\nBar\n");
   expect(compactSendWarning(message, "auto", true, false)).toBeUndefined();
   expect(resolveSendMode("auto", { busy: true, paused: false })).toBe("queue");
+});
+
+
+test("busy ACP queues host steer text and preserves replacement identity", () => {
+  const pending = [{ seq: 7, text: "original" }];
+  expect(acpQueuedSteer("/steer Keep API\nCase", pending)?.text).toBe("Keep API\nCase");
+  expect(acpQueuedSteer("/steer #7", pending)).toEqual({ replaces: 7, text: "original" });
+  expect(acpQueuedSteer("/steer #7 New", pending)).toEqual({ replaces: 7, text: "New" });
+  expect(acpQueuedSteer("/steer #8", pending)?.text).toBeUndefined();
+  expect(acpQueuedSteer("/acp /steer test", pending)).toBeNull();
+  expect(acpQueuedSteer("/steering test", pending)).toBeNull();
 });

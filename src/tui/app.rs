@@ -5055,7 +5055,11 @@ impl App {
                         board.hint = Some("没有活动回合".into());
                         return Vec::new();
                     };
-                    Tell::Steer(turn)
+                    if board.acp_sessions.contains(&session) {
+                        Tell::Message
+                    } else {
+                        Tell::Steer(turn)
+                    }
                 } else {
                     Tell::Message
                 };
