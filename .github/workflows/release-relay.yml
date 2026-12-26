@@ -1,0 +1,16 @@
+name: Release Praxis Relay
+
+on:
+  push:
+    tags: ["relay-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    uses: ./.github/workflows/publish-image.yml
+    with:
+      component: relay

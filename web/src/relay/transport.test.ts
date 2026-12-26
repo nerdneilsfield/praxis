@@ -7,6 +7,7 @@ import { createNoiseResponder, generateNoiseKeyPair, type TransportKeys } from "
 import { connect, createHost, deviceId, HostAuthenticationError } from "./transport";
 
 const originalFetch = globalThis.fetch;
+const hosted = process.env.VITE_PRAXIS_HOSTED;
 const base = process.env.VITE_PRAXIS_RELAY_URL;
 const down = process.env.VITE_PRAXIS_RELAY_DOWN_URL;
 const empty = new Uint8Array();
@@ -14,6 +15,7 @@ const empty = new Uint8Array();
 afterEach(() => {
   globalThis.fetch = originalFetch;
   for (const [key, value] of Object.entries({
+    VITE_PRAXIS_HOSTED: hosted,
     VITE_PRAXIS_RELAY_URL: base,
     VITE_PRAXIS_RELAY_DOWN_URL: down,
   })) {
@@ -201,6 +203,32 @@ test("pair with a signed handshake, ignore pings and preserve UTF-8 across recor
   p.abort.abort();
   expect(p.cancelled()).toBe(true);
   expect(() => send("{}")).toThrow();
+});
+
+test("hosted web loads both endpoints at runtime and validates them before opening a ticket", async () => {
+  const p = await peer();
+  process.env.VITE_PRAXIS_HOSTED = "1";
+  delete process.env.VITE_PRAXIS_RELAY_URL;
+  delete process.env.VITE_PRAXIS_RELAY_DOWN_URL;
+  const relay = globalThis.fetch;
+  let down = "http://invalid.example";
+  let opened = false;
+  globalThis.fetch = (async (url: string, init: RequestInit) => {
+    if (url === "/relay-config.json") {
+      expect(init.cache).toBe("no-store");
+      return Response.json({ url: "https://relay.test/base", down });
+    }
+    opened = true;
+    return relay(url, init);
+  }) as typeof fetch;
+  await expect(p.open()).rejects.toThrow("中继地址无效");
+  expect(opened).toBe(false);
+  down = "http://127.0.0.1:9999/stream";
+  const connecting = p.open();
+  await p.proof.promise;
+  p.write(p.encrypt(Buffer.from('{"permissions":["read"]}')));
+  expect((await connecting).permissions).toEqual(["read"]);
+  p.abort.abort();
 });
 
 test("reconnect omits invite and closes on denied authorization", async () => {

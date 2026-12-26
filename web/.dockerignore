@@ -1,0 +1,16 @@
+*
+!Caddyfile
+!bun.lock
+!package.json
+!index.html
+!tsconfig.json
+!vite.config.ts
+!public
+public/*
+!public/icon.svg
+!public/manifest.webmanifest
+!src
+src/**/*.test.ts
+**/.env*
+**/*.pem
+**/*.key

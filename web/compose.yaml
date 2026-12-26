@@ -1,0 +1,13 @@
+name: praxis-web
+services:
+  web:
+    image: ${PRAXIS_WEB_IMAGE:-ghcr.io/nerdneilsfield/praxis-web:latest}
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports:
+      - "127.0.0.1:43880:8080"
+    environment:
+      PRAXIS_RELAY_URL: ${PRAXIS_RELAY_URL:?Set PRAXIS_RELAY_URL}
+      PRAXIS_RELAY_DOWN_URL: ${PRAXIS_RELAY_DOWN_URL:-}

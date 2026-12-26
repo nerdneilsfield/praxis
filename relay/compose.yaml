@@ -1,9 +1,7 @@
 name: praxis-relay
 services:
   relay:
-    build:
-      context: ..
-      dockerfile: relay/Dockerfile
+    image: ${PRAXIS_RELAY_IMAGE:-ghcr.io/nerdneilsfield/praxis-relay:latest}
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]

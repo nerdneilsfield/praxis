@@ -114,6 +114,23 @@ function endpoint(base: string | undefined) {
   return url.href.replace(/\/$/, "");
 }
 
+async function relayEndpoints(signal: AbortSignal) {
+  let url = import.meta.env.VITE_PRAXIS_RELAY_URL;
+  let down = import.meta.env.VITE_PRAXIS_RELAY_DOWN_URL;
+  if (import.meta.env.VITE_PRAXIS_HOSTED) {
+    const response = await fetch("/relay-config.json", {
+      signal,
+      credentials: "omit",
+      redirect: "error",
+      cache: "no-store",
+    });
+    if (!response.ok) throw new Error("无法读取中继配置");
+    ({ url, down } = await response.json());
+  }
+  const base = endpoint(url);
+  return { base, down: down ? endpoint(down) : base };
+}
+
 export async function connect(
   host: Host,
   invite: string | undefined,
@@ -124,8 +141,6 @@ export async function connect(
   caller.throwIfAborted();
   const pin = hostKey(host.key);
   if (!host.pqRoot) throw new HostAuthenticationError("设备密钥缺失，请重新配对。");
-  const base = endpoint(import.meta.env.VITE_PRAXIS_RELAY_URL);
-  const down = endpoint(import.meta.env.VITE_PRAXIS_RELAY_DOWN_URL || base);
   const controller = new AbortController();
   const signal = controller.signal;
   caller.addEventListener("abort", () => controller.abort(caller.reason), { once: true, signal });
@@ -162,6 +177,7 @@ export async function connect(
 
   try {
     deadline(30_000);
+    const { base, down } = await relayEndpoints(signal);
     const open = await fetch(`${base}/v1/open`, {
       ...options,
       method: "POST",
