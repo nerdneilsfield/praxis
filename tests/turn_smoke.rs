@@ -471,6 +471,47 @@ fn excluded_and_api_key_variables_reach_no_child_process() {
 }
 
 #[test]
+fn unfinished_tool_todos_prompt_once_and_do_not_follow_the_next_question() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let config_path = root.path().join("config.toml");
+    fs::write(&config_path, "")?;
+    let config = Config::load(Options {
+        workspace: Some(root.path().to_path_buf()),
+        config: Some(config_path),
+        state_dir: Some(root.path().join("state")),
+        ..Default::default()
+    })?;
+    let mut session = Session::create(&config)?;
+    let set = json!({"output":[{"type":"function_call","name":"python","call_id":"set","arguments":json!({
+        "command":"await praxis.todo.set(['verify result', {'text':'read input','status':'done'}])"
+    }).to_string()}]});
+    let mut explicit = final_text("planned");
+    explicit["output"][0]["phase"] = "final_answer".into();
+    let mut model = Fixture {
+        replies: vec![
+            set.clone(),
+            final_text("ack"),
+            shell_call(1, "printf checked"),
+            final_text("blocked"),
+            shell_call(2, "printf answer"),
+            final_text("answer"),
+            set,
+            explicit,
+        ]
+        .into_iter(),
+        requests: vec![],
+    };
+    assert_eq!(session.turn(&mut model, "verify")?, "blocked");
+    assert_eq!(model.requests.len(), 4);
+    let note = said(&model.requests[2]);
+    assert!(note.contains("[pending] verify result"), "{note}");
+    assert!(!note.contains("read input"));
+    assert_eq!(session.turn(&mut model, "another question")?, "answer");
+    assert_eq!(session.turn(&mut model, "list the plan")?, "planned");
+    Ok(())
+}
+
+#[test]
 fn goal_done_runs_check_and_the_next_turn_gets_the_goal_note() -> Result<()> {
     let root = tempfile::tempdir()?;
     let workspace = root.path().join("work");

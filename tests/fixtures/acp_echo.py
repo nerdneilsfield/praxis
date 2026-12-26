@@ -103,6 +103,7 @@ for raw in sys.stdin:
     params = msg.get("params") or {}
 
     if method == "initialize":
+        capabilities = params.get("clientCapabilities", {})
         send({
             "jsonrpc": "2.0",
             "id": rid,
@@ -170,6 +171,10 @@ for raw in sys.stdin:
         turn_count += 1
 
         if text == "UNFINISHED_TOOL":
+            assert capabilities["fs"]["readTextFile"] and capabilities["fs"]["writeTextFile"]
+            assert capabilities["terminal"]
+            notify(sid, {"sessionUpdate": "agent_message_chunk",
+                         "content": {"type": "audio", "mimeType": "audio/wav", "data": "UklGRg=="}})
             notify(sid, {
                 "sessionUpdate": "tool_call", "toolCallId": "unfinished",
                 "title": "Test", "kind": "execute", "status": "in_progress",

@@ -1973,6 +1973,9 @@ pub struct Agents {
     /// Named external ACP agent profiles configured by the user.
     #[serde(default)]
     pub profiles: BTreeMap<String, AcpProfileConfig>,
+    #[cfg(feature = "local")]
+    #[serde(skip)]
+    http_mcp_servers: BTreeMap<String, String>,
 }
 
 fn default_max_running() -> u32 {
@@ -1995,6 +1998,8 @@ impl Default for Agents {
             max_unattended_wakes: default_max_unattended_wakes(),
             discover_acp: true,
             profiles: BTreeMap::new(),
+            #[cfg(feature = "local")]
+            http_mcp_servers: BTreeMap::new(),
         }
     }
 }
@@ -2102,6 +2107,11 @@ impl Agents {
             env,
             workspace,
             mcp_servers: Vec::new(),
+            http_mcp_servers: if cfg.inject_mcp == Some(false) {
+                BTreeMap::new()
+            } else {
+                self.http_mcp_servers.clone()
+            },
             inject_mcp: cfg.inject_mcp.unwrap_or(true),
         };
         spec.validate()?;
@@ -2691,13 +2701,17 @@ fn decode<T: serde::de::DeserializeOwned>(table: &toml::Table, path: &Path) -> R
 }
 
 #[cfg(feature = "local")]
+#[path = "acp_mcp.rs"]
+pub(crate) mod acp_mcp;
+
+#[cfg(feature = "local")]
 fn load_mcp(
     config_path: &Path,
     workspace: &Path,
     project_root: &Path,
     project_trusted: bool,
     env_references: &mut BTreeSet<String>,
-) -> Result<Mcp> {
+) -> Result<(Mcp, BTreeMap<String, String>)> {
     let global_path = config_path.with_file_name("mcp.json");
     let mut servers = read_mcp(&global_path)?.servers;
     if project_trusted {
@@ -2728,6 +2742,7 @@ fn load_mcp(
         }
     }
 
+    let http_mcp_servers = acp_mcp::endpoints(&servers);
     for server in servers.values_mut() {
         if server.enabled == Some(false) {
             continue;
@@ -2757,7 +2772,7 @@ fn load_mcp(
             });
         }
     }
-    Ok(Mcp { servers })
+    Ok((Mcp { servers }, http_mcp_servers))
 }
 
 #[cfg(feature = "local")]
@@ -4698,7 +4713,7 @@ impl Config {
             &model_origin("api"),
         );
         let mut mcp_env_references = BTreeSet::new();
-        let mcp = load_mcp(
+        let (mcp, http_mcp_servers) = load_mcp(
             &path,
             &workspace,
             &trust.root,
@@ -4886,7 +4901,10 @@ impl Config {
             mcp_env_references,
             project_root: trust.root,
             project_trusted: project_enabled,
-            agents: g.agents,
+            agents: Agents {
+                http_mcp_servers,
+                ..g.agents
+            },
             log,
             tui: g.tui,
             hooks,

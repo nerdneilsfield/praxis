@@ -2,6 +2,8 @@ pub mod acp;
 #[cfg(feature = "local")]
 pub mod acp_client;
 #[cfg(feature = "local")]
+mod acp_terminal;
+#[cfg(feature = "local")]
 mod agent;
 pub mod auth;
 #[cfg(feature = "local")]
@@ -24,6 +26,8 @@ pub mod forum;
 #[cfg(feature = "local")]
 mod history;
 mod history_types;
+#[cfg(feature = "local")]
+mod media;
 #[cfg(not(feature = "local"))]
 pub(crate) use history_types as history;
 #[cfg(feature = "local")]

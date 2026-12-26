@@ -1475,6 +1475,32 @@ pub(crate) fn attach_session_worktree(
     Ok((session.workspace().to_path_buf(), branch))
 }
 
+fn acp_permissions(svc: &Service, id: &str, config: &Config) -> crate::acp_client::AcpPermissions {
+    let state = svc.state.clone();
+    let registry = Arc::downgrade(&svc.registry);
+    let id = id.to_owned();
+    let defaults = config.sandbox.permissions();
+    Arc::new(move || {
+        let slot = registry.upgrade()?.lock().ok()?.get(&id).cloned();
+        if let Some(slot) = slot
+            && slot
+                .entry
+                .lock()
+                .ok()?
+                .active
+                .as_ref()
+                .is_some_and(|turn| turn.cancellation.is_cancelled())
+        {
+            return None;
+        }
+        Some(crate::agent::effective_permissions(
+            history::session_mode(&state, &id).ok()?,
+            history::session_permissions(&state, &id).ok()?,
+            defaults.clone(),
+        ))
+    })
+}
+
 fn enrich_acp_launch_spec(
     svc: &Service,
     spec: &mut crate::acp_client::AcpLaunchSpec,
@@ -1762,9 +1788,20 @@ pub(crate) fn create_acp_session_op(
         cleanup(session, created_wt);
         return Err(OpError::classify(err));
     }
+    // Negotiate client services under the same permissions the first prompt will use.
+    let full_perms = Permissions::parse("full-access").map_err(OpError::classify)?;
+    if let Err(err) = session.run_control(config, full_perms.clone().into()) {
+        cleanup(session, created_wt);
+        return Err(OpError::classify(err));
+    }
     enrich_acp_launch_spec(svc, &mut spec, &id, &launch_ws);
     let handle =
-        match acp_runtime().block_on(crate::acp_client::AcpSessionHandle::connect(spec, None)) {
+        match acp_runtime().block_on(crate::acp_client::AcpSessionHandle::connect_with_services(
+            spec,
+            None,
+            None,
+            acp_permissions(svc, &id, config),
+        )) {
             Ok(handle) => Arc::new(handle),
             Err(err) => {
                 cleanup(session, created_wt);
@@ -1778,8 +1815,7 @@ pub(crate) fn create_acp_session_op(
     }
     // New ACP sessions default to full-access and switch the external agent to its
     // native full-access / bypass security level when advertised.
-    if let Ok(full_perms) = Permissions::parse("full-access") {
-        let _ = session.run_control(config, full_perms.clone().into());
+    {
         let kind = crate::acp_client::AcpAgentKind::detect(handle.agent_name(), Some(profile));
         if let Err(err) =
             sync_acp_handle_permissions(svc, &handle, &id, kind, &full_perms, Mode::Build, false)
@@ -1891,7 +1927,12 @@ pub(crate) fn fork_acp_session(
         .agents
         .resolve_acp_launch(profile, workspace.to_owned())?;
     enrich_acp_launch_spec(svc, &mut spec, &result.session_id, workspace);
-    let handle = acp_runtime().block_on(crate::acp_client::AcpSessionHandle::fork(spec, source))?;
+    let handle =
+        acp_runtime().block_on(crate::acp_client::AcpSessionHandle::fork_with_services(
+            spec,
+            source,
+            acp_permissions(svc, &result.session_id, config),
+        ))?;
     let bind = || -> Result<()> {
         let _binding = history::external_resume_lock(&svc.state, profile, handle.acp_session_id())?;
         if svc.stopping.load(Ordering::Acquire) {
@@ -1946,10 +1987,11 @@ fn connect_existing_acp(
     enrich_acp_launch_spec(svc, &mut spec, session_id, workspace);
     let resume = acp_session_id.map(str::to_owned);
     let handle = acp_runtime()
-        .block_on(crate::acp_client::AcpSessionHandle::connect_with_cancel(
+        .block_on(crate::acp_client::AcpSessionHandle::connect_with_services(
             spec,
             resume,
             cancel.cloned(),
+            acp_permissions(svc, session_id, config),
         ))
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
     if let Ok(usage) = history::usage_value(&svc.state, session_id)
@@ -2657,7 +2699,7 @@ fn drive_acp_prompt(
         let boundary = match &ev {
             AcpEvent::TextDelta(_) => !segment_reasoning.is_empty(),
             AcpEvent::ThoughtDelta(_) => !segment_text.is_empty(),
-            AcpEvent::ToolCall(_) | AcpEvent::Plan(_) => true,
+            AcpEvent::ToolCall(_) | AcpEvent::Plan(_) | AcpEvent::Media { .. } => true,
             _ => false,
         };
         if boundary {
@@ -2680,6 +2722,17 @@ fn drive_acp_prompt(
                     &json!({"id":id,"status":status}),
                 )?;
                 compactions.insert(id, status);
+            }
+            AcpEvent::Media { text, mime, data } => {
+                let info = crate::runtime::store_artifact_bytes(
+                    &mut active.history,
+                    &data,
+                    None,
+                    Some(&mime),
+                )?;
+                let text = format!("{text} [artifact {}]", info.id);
+                active.record_event_in(&turn.id,"model_output", &json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":text,"artifact_id":info.id,"mime_type":info.mime}]}]))?;
+                full_text.push_str(&text);
             }
             AcpEvent::TextDelta(chunk) if compact => full_text.push_str(&chunk),
             AcpEvent::ThoughtDelta(_) if compact => (),
@@ -6559,9 +6612,14 @@ pub(crate) fn agent_spawn_op(
             .unwrap_or_else(|| config.sandbox.permissions());
         // Release global lifecycle lock before spawning and handshaking with the external ACP child.
         drop(lifecycle);
-        let handle = match acp_runtime()
-            .block_on(crate::acp_client::AcpSessionHandle::connect(spec, None))
-        {
+        let handle = match acp_runtime().block_on(
+            crate::acp_client::AcpSessionHandle::connect_with_services(
+                spec,
+                None,
+                None,
+                acp_permissions(svc, &id, &config),
+            ),
+        ) {
             Ok(handle) => Arc::new(handle),
             Err(error) => {
                 session.abandon(&parent_path, worktree);
@@ -12055,6 +12113,7 @@ args = [{fixture:?}]
                         env: Default::default(),
                         workspace: ws,
                         mcp_servers: Vec::new(),
+                        http_mcp_servers: Default::default(),
                         inject_mcp: false,
                     },
                     None,

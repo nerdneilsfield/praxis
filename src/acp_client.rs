@@ -5,6 +5,11 @@
 //! events, and forwards interactive `session/request_permission` calls without
 //! auto-approving.
 
+#[path = "acp_fs.rs"]
+mod acp_fs;
+
+pub(crate) type AcpPermissions = Arc<dyn Fn() -> Option<crate::config::Permissions> + Send + Sync>;
+
 use crate::Result;
 use agent_client_protocol::{
     AcpAgent, AcpAgentConfig, Agent, Client, JsonRpcRequest, JsonRpcResponse, UntypedMessage,
@@ -17,12 +22,13 @@ use agent_client_protocol::{
             EmbeddedResourceResource, EnvVariable, ForkSessionRequest, ImageContent,
             Implementation, InitializeRequest, LoadSessionRequest, McpServer, McpServerStdio,
             NewSessionRequest, PermissionOptionKind, PlanEntryStatus, PromptRequest,
-            PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
-            RequestPermissionResponse, ResumeSessionRequest, SelectedPermissionOutcome,
-            SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
-            SessionConfigSelectOptions, SessionId, SessionModeState, SessionNotification,
-            SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason,
-            TextContent, ToolCallContent, ToolCallStatus, ToolKind,
+            PromptResponse, ReadTextFileRequest, ReadTextFileResponse, RequestPermissionOutcome,
+            RequestPermissionRequest, RequestPermissionResponse, ResumeSessionRequest,
+            SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
+            SessionConfigOptionCategory, SessionConfigSelectOptions, SessionId, SessionModeState,
+            SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
+            SetSessionModeRequest, StopReason, TextContent, ToolCallContent, ToolCallStatus,
+            ToolKind, WriteTextFileRequest, WriteTextFileResponse,
         },
     },
 };
@@ -84,6 +90,7 @@ pub struct AcpLaunchSpec {
     pub env: BTreeMap<String, String>,
     pub workspace: PathBuf,
     pub mcp_servers: Vec<AcpMcpServerSpec>,
+    pub http_mcp_servers: BTreeMap<String, String>,
     pub inject_mcp: bool,
 }
 
@@ -1678,6 +1685,11 @@ pub struct AcpSlashCommand {
 
 pub enum AcpEvent {
     TextDelta(String),
+    Media {
+        text: String,
+        mime: String,
+        data: String,
+    },
     ThoughtDelta(String),
     ToolCall(AcpToolEvent),
     Plan(Vec<AcpPlanStep>),
@@ -1765,21 +1777,32 @@ impl AcpSessionHandle {
         resume_session_id: Option<String>,
         cancel: Option<crate::cancel::Cancellation>,
     ) -> std::result::Result<Self, String> {
-        let open = resume_session_id.map_or(SessionOpen::New, SessionOpen::Restore);
-        Self::open(spec, open, cancel).await
+        Self::connect_with_services(spec, resume_session_id, cancel, Arc::new(|| None)).await
     }
 
-    pub(crate) async fn fork(
+    pub(crate) async fn connect_with_services(
+        spec: AcpLaunchSpec,
+        resume_session_id: Option<String>,
+        cancel: Option<crate::cancel::Cancellation>,
+        permissions: AcpPermissions,
+    ) -> std::result::Result<Self, String> {
+        let open = resume_session_id.map_or(SessionOpen::New, SessionOpen::Restore);
+        Self::open(spec, open, cancel, permissions).await
+    }
+
+    pub(crate) async fn fork_with_services(
         spec: AcpLaunchSpec,
         source: String,
+        permissions: AcpPermissions,
     ) -> std::result::Result<Self, String> {
-        Self::open(spec, SessionOpen::Fork(source), None).await
+        Self::open(spec, SessionOpen::Fork(source), None, permissions).await
     }
 
     async fn open(
         spec: AcpLaunchSpec,
         open: SessionOpen,
         cancel: Option<crate::cancel::Cancellation>,
+        permissions: AcpPermissions,
     ) -> std::result::Result<Self, String> {
         let resume_session_id = match &open {
             SessionOpen::Restore(id) => Some(id.clone()),
@@ -1789,9 +1812,9 @@ impl AcpSessionHandle {
         let profile = spec.profile.clone();
         let profile_arc: Arc<str> = Arc::from(profile.as_str());
         let workspace = spec.workspace.clone();
-        let acp_mcp_servers = if spec.inject_mcp
-            && AcpAgentKind::detect(None, Some(&profile)).supports_mcp_servers()
-        {
+        let inject_mcp =
+            spec.inject_mcp && AcpAgentKind::detect(None, Some(&profile)).supports_mcp_servers();
+        let mut acp_mcp_servers = if inject_mcp {
             build_acp_mcp_servers(&spec.mcp_servers)
         } else {
             Vec::new()
@@ -1820,6 +1843,24 @@ impl AcpSessionHandle {
         let alive = Arc::new(AtomicBool::new(true));
         let closing_requested = Arc::new(AtomicBool::new(false));
         let session_id_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(resume_session_id));
+
+        let fs_session = session_id_slot.clone();
+        let fs_active = active_tx.clone();
+        let read_fs = Arc::new(acp_fs::FileService::new(
+            &workspace,
+            permissions.clone(),
+            move |id| {
+                !id.is_empty()
+                    && fs_session.lock().unwrap().as_deref() == Some(id)
+                    && fs_active
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|tx| !tx.is_closed())
+            },
+        ));
+        let write_fs = read_fs.clone();
+        let fs_capabilities = read_fs.capabilities.clone();
 
         let (compacting, mut pending_compactions) = tokio::sync::watch::channel(HashSet::new());
         let reset_compactions = compacting.clone();
@@ -1909,9 +1950,11 @@ impl AcpSessionHandle {
             let init_slot = Arc::new(Mutex::new(Some(init_tx)));
             let inner_init = Arc::clone(&init_slot);
             let inner_alive = Arc::clone(&task_alive);
-            let outcome = Client
-                .v1()
-                .name("praxis")
+            let terminals =
+                crate::acp_terminal::Terminals::new(workspace.clone(), permissions.clone());
+            let preset = move || permissions().and_then(|p| p.preset()).unwrap_or_default();
+            let terminal_enabled = crate::acp_terminal::Terminals::enabled(preset(), false);
+            let outcome = crate::acp_terminal::with_terminals!(Client.v1().name("praxis"), terminals)
                 .on_receive_notification(
                     async move |notification: SessionNotification, _cx| {
                         let session = notif_session.lock().unwrap();
@@ -1968,6 +2011,20 @@ impl AcpSessionHandle {
                         Ok(())
                     },
                     agent_client_protocol::on_receive_notification!(),
+                )
+                .on_receive_request(
+                    async move |request: ReadTextFileRequest, responder: Responder<ReadTextFileResponse>, _cx| {
+                        let _ = responder.respond_with_result(read_fs.read(request).map_err(agent_client_protocol::Error::into_internal_error));
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |request: WriteTextFileRequest, responder: Responder<WriteTextFileResponse>, _cx| {
+                        let _ = responder.respond_with_result(write_fs.write(request).map_err(agent_client_protocol::Error::into_internal_error));
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
                 )
                 .on_receive_request(
                     async move |request: RequestPermissionRequest,
@@ -2053,11 +2110,14 @@ impl AcpSessionHandle {
                 )
                 .connect_with(agent, async move |cx: ConnectionTo<Agent>| {
                     let init_req = InitializeRequest::new(ProtocolVersion::V1)
-                        .client_capabilities(ClientCapabilities::new().session(
+                        .client_capabilities(ClientCapabilities::new().terminal(terminal_enabled).fs(fs_capabilities).session(
                             ClientSessionCapabilities::new().compaction(CompactionCapabilities::new()),
                         ))
                         .client_info(Implementation::new("praxis", env!("CARGO_PKG_VERSION")));
                     let init_res = cx.send_request(init_req).block_task().await?;
+                    if inject_mcp && init_res.agent_capabilities.mcp_capabilities.http {
+                        acp_mcp_servers.extend(crate::config::acp_mcp::http_servers(&spec.http_mcp_servers));
+                    }
                     let load_session = init_res.agent_capabilities.load_session;
                     let accepts_images = init_res.agent_capabilities.prompt_capabilities.image;
                     let supports_close =
@@ -2275,6 +2335,7 @@ impl AcpSessionHandle {
                                 if let Ok(mut guard) = task_tools.lock() {
                                     guard.clear();
                                 }
+                                if terminal_enabled { terminals.begin_turn(acp_session_id.0.as_ref(), preset(), false); }
                                 reset_compactions.send_modify(HashSet::clear);
                                 if let Ok(mut guard) = task_active.lock() {
                                     *guard = Some(events_tx);
@@ -2313,6 +2374,7 @@ impl AcpSessionHandle {
                                         .map_err(|e| format_acp_error(&e))
                                     }
                                     _ = &mut cancel_rx => {
+                                        terminals.cancel_all();
                                         let _ = cx.send_notification(CancelNotification::new(
                                             acp_session_id.clone(),
                                         ));
@@ -2348,6 +2410,7 @@ impl AcpSessionHandle {
                                         }
                                     }
                                 };
+                                terminals.cancel_all();
                                 // Detach listener before reporting terminal status so late updates never reopen the turn.
                                 if let Ok(mut guard) = task_active.lock() {
                                     *guard = None;
@@ -3205,7 +3268,25 @@ fn build_permission_request(
 fn translate_update(update: SessionUpdate, active_turn: bool) -> Option<AcpEvent> {
     match update {
         SessionUpdate::AgentMessageChunk(chunk) if active_turn => {
-            content_block_text(&chunk.content).map(AcpEvent::TextDelta)
+            let text = content_block_text(&chunk.content)?;
+            let (mime, data) = match chunk.content {
+                ContentBlock::Image(image) => (image.mime_type, image.data),
+                ContentBlock::Audio(audio) => (audio.mime_type, audio.data),
+                ContentBlock::Resource(resource) => match resource.resource {
+                    EmbeddedResourceResource::BlobResourceContents(blob) => (
+                        blob.mime_type
+                            .unwrap_or_else(|| "application/octet-stream".into()),
+                        blob.blob,
+                    ),
+                    _ => return Some(AcpEvent::TextDelta(text)),
+                },
+                _ => return Some(AcpEvent::TextDelta(text)),
+            };
+            Some(AcpEvent::Media {
+                text,
+                mime: mime.to_string(),
+                data,
+            })
         }
         SessionUpdate::AgentThoughtChunk(chunk) if active_turn => {
             content_block_text(&chunk.content).map(AcpEvent::ThoughtDelta)
@@ -3333,6 +3414,7 @@ mod tests {
             env,
             workspace: std::env::current_dir().unwrap(),
             mcp_servers: Vec::new(),
+            http_mcp_servers: Default::default(),
             inject_mcp: false,
         }
     }
@@ -3346,6 +3428,7 @@ mod tests {
             env: BTreeMap::new(),
             workspace: PathBuf::from("relative"),
             mcp_servers: Vec::new(),
+            http_mcp_servers: Default::default(),
             inject_mcp: false,
         };
         assert!(bad_ws.validate().is_err());
@@ -3357,6 +3440,7 @@ mod tests {
             env: BTreeMap::new(),
             workspace: std::env::current_dir().unwrap(),
             mcp_servers: Vec::new(),
+            http_mcp_servers: Default::default(),
             inject_mcp: false,
         };
         assert!(bad_cmd.validate().is_err());
@@ -3469,7 +3553,12 @@ for line in sys.stdin:
                 returned.into(),
             ];
             let opened = if method == "session/fork" {
-                AcpSessionHandle::fork(spec, "parent".into()).await
+                AcpSessionHandle::fork_with_services(
+                    spec,
+                    "parent".into(),
+                    std::sync::Arc::new(|| None),
+                )
+                .await
             } else {
                 AcpSessionHandle::connect(spec, Some("parent".into())).await
             };
@@ -3582,9 +3671,13 @@ for line in sys.stdin:
     #[tokio::test]
     async fn fork_and_resume_without_load_use_external_child_id() {
         let spec = || fixture_spec(BTreeMap::from([("ACP_FORK_RESUME".into(), "1".into())]));
-        let child = AcpSessionHandle::fork(spec(), "fixture-acp-sess-1".into())
-            .await
-            .unwrap();
+        let child = AcpSessionHandle::fork_with_services(
+            spec(),
+            "fixture-acp-sess-1".into(),
+            std::sync::Arc::new(|| None),
+        )
+        .await
+        .unwrap();
         let id = child.acp_session_id().to_owned();
         assert_eq!(id, "fixture-acp-sess-1-fork");
         child.close().await;

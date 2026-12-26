@@ -11,8 +11,9 @@ use genai::{
     Client, ModelIden, ServiceTarget,
     adapter::AdapterKind,
     chat::{
-        ChatMessage, ChatOptions, ChatRequest, ChatStreamEvent, ContentPart, MessageContent,
-        ReasoningEffort, StreamEnd, Tool, ToolCall, ToolChoice, ToolResponse, Usage as GenaiUsage,
+        Binary, ChatMessage, ChatOptions, ChatRequest, ChatStreamEvent, ContentPart,
+        MessageContent, ReasoningEffort, StreamEnd, Tool, ToolCall, ToolChoice, ToolResponse,
+        Usage as GenaiUsage,
     },
     resolver::{AuthData, Endpoint},
 };
@@ -1465,7 +1466,8 @@ async fn exchange(
             scan_hosted && (raw.contains("web_search_call") || raw.contains("url_citation"));
         let maybe_message = raw.contains("response.output_item.done")
             || raw.contains("response.completed")
-            || raw.contains("response.incomplete");
+            || raw.contains("response.incomplete")
+            || raw.contains("inlineData");
         if !maybe_usage && !maybe_hosted && !maybe_message {
             return;
         }
@@ -1596,6 +1598,7 @@ async fn exchange(
                     )));
                 }
                 let mut res = output(end, first_token_ms, state.reported, state.messages)?;
+                res.output.extend(state.media.into_values());
                 if scan_hosted {
                     let (searches, citations) = state.hosted.finish(hosted_tool);
                     res.web_searches = searches;
@@ -1927,6 +1930,7 @@ fn reasoning_effort(effort: &str) -> Result<ReasoningEffort> {
 struct FrameState {
     refused: bool,
     messages: BTreeMap<u64, Value>,
+    media: BTreeMap<u64, Value>,
     reported: ReportedCache,
     hosted: HostedSearchState,
 }
@@ -1943,10 +1947,35 @@ impl FrameState {
             for (index, item) in items.iter().enumerate() {
                 self.record_message(index as u64, item);
             }
+        } else if let Some(parts) = frame
+            .pointer("/candidates/0/content/parts")
+            .and_then(Value::as_array)
+        {
+            // genai 0.7 discards GeminiPartData::Binary in its streaming adapter.
+            for part in parts {
+                let inline = &part["inlineData"];
+                if let (Some(mime), Some(data)) =
+                    (inline["mimeType"].as_str(), inline["data"].as_str())
+                {
+                    self.media.insert(
+                        self.media.len() as u64,
+                        binary_message(Binary::from_base64(mime, data, None)),
+                    );
+                }
+            }
         }
     }
 
     fn record_message(&mut self, index: u64, item: &Value) {
+        if item["type"] == "image_generation_call"
+            && let Some(data) = item["result"].as_str()
+        {
+            let format = item["output_format"].as_str().unwrap_or("png");
+            let binary = Binary::from_base64(format!("image/{format}"), data, None);
+            // output_item.done and response.completed can carry the same image.
+            self.media.insert(index, binary_message(binary));
+            return;
+        }
         if item["type"] != "message" || item["role"] != "assistant" {
             return;
         }
@@ -1954,19 +1983,26 @@ impl FrameState {
             return;
         };
         self.refused |= content.iter().any(|part| part["type"] == "refusal");
-        let text: String = content
-            .iter()
-            .filter(|part| part["type"] == "output_text")
-            .filter_map(|part| part["text"].as_str())
-            .collect();
-        if text.is_empty() {
+        let mut parts = Vec::new();
+        for part in content.iter().filter(|part| part["type"] == "output_text") {
+            let text = part["text"].as_str().unwrap_or_default();
+            if !text.is_empty() {
+                parts.push(json!({"type":"output_text", "text":text}));
+            }
+            for field in ["image_url", "audio_url"] {
+                if let Some(url) = part[field].as_str().filter(|url| url.starts_with("data:")) {
+                    parts.push(json!({"type":"output_text", "text":"", (field):url}));
+                }
+            }
+        }
+        if parts.is_empty() {
             return;
         }
         let message = self
             .messages
             .entry(index)
             .or_insert_with(|| json!({"type":"message", "role":"assistant"}));
-        message["content"] = json!([{"type":"output_text","text":text}]);
+        message["content"] = Value::Array(parts);
         if let Some(phase) = item["phase"].as_str() {
             message["phase"] = phase.into();
         }
@@ -2184,6 +2220,28 @@ impl HostedSearchState {
     }
 }
 
+fn binary_message(binary: Binary) -> Value {
+    let mime = &binary.content_type;
+    let mut part = json!({"type":"output_text"});
+    let media = if binary.is_image() {
+        Some(("Image", "image_url"))
+    } else if binary.is_audio() {
+        Some(("Audio", "audio_url"))
+    } else {
+        None
+    };
+    part["text"] = format!("[Unsupported binary output: {mime}]").into();
+    if let Some((kind, field)) = media {
+        let label = format!("[{kind} output: {mime}]");
+        let url = binary.into_url();
+        if url.starts_with("data:") {
+            part["text"] = label.into();
+            part[field] = url.into();
+        }
+    }
+    json!({"type":"message", "role":"assistant", "content":[part]})
+}
+
 fn output(
     end: StreamEnd,
     first_token_ms: Option<u64>,
@@ -2246,7 +2304,7 @@ fn output(
             ContentPart::Custom(part) if part.typ() == Some("redacted_thinking") => {
                 custom.push(part.data().clone());
             }
-            ContentPart::Binary(binary) => attachments.push(binary.content_type),
+            ContentPart::Binary(binary) => attachments.push(binary_message(binary)),
             ContentPart::ToolResponse(_) | ContentPart::Custom(_) => {}
         }
     }
@@ -2268,13 +2326,7 @@ fn output(
         output.push(item);
     }
     restore_messages(&mut output, messages);
-    for mime in attachments {
-        output.push(json!({
-            "type": "message",
-            "role": "assistant",
-            "content": [{"type": "output_text", "text": format!("[Unsupported binary output: {mime}]")}]
-        }));
-    }
+    output.extend(attachments);
     for (index, call) in calls.into_iter().enumerate() {
         let mut item = serde_json::json!({
             "type": "function_call",
@@ -2953,7 +3005,7 @@ mod tests {
     }
 
     #[test]
-    fn binary_notice_survives_message_restoration_and_unknown_stop() {
+    fn binary_data_survives_message_restoration_and_unknown_stop() {
         let binary = ContentPart::from_binary_base64("image/png", "AA==", None);
         let end = StreamEnd {
             captured_stop_reason: Some("vendor_stop".to_owned().into()),
@@ -2963,8 +3015,31 @@ mod tests {
         let messages = BTreeMap::from([(0, json!({"type": "message"}))]);
         let res = output(end, None, ReportedCache::default(), messages).unwrap();
         assert_eq!(
-            res.output[1]["content"][0]["text"],
-            "[Unsupported binary output: image/png]"
+            res.output[1]["content"][0]["image_url"],
+            "data:image/png;base64,AA=="
+        );
+    }
+
+    #[test]
+    fn raw_frames_keep_gemini_audio_and_deduplicate_responses_images() {
+        let mut state = FrameState::default();
+        state.scan_messages(&json!({"candidates":[{"content":{"parts":[{
+            "inlineData":{"mimeType":"audio/L16;rate=24000","data":"AQI="}
+        }]}}]}));
+        assert_eq!(
+            state.media[&0]["content"][0]["audio_url"],
+            "data:audio/L16;rate=24000;base64,AQI="
+        );
+        let mut state = FrameState::default();
+        let item = json!({"type":"image_generation_call","result":"AA==","output_format":"webp"});
+        state.scan_messages(
+            &json!({"type":"response.output_item.done","output_index":0,"item":item}),
+        );
+        state.scan_messages(&json!({"type":"response.completed","response":{"output":[item]}}));
+        assert_eq!(state.media.len(), 1);
+        assert_eq!(
+            state.media[&0]["content"][0]["image_url"],
+            "data:image/webp;base64,AA=="
         );
     }
 

@@ -4063,6 +4063,7 @@ pub(crate) fn recover_detailed(state: &Path) -> Result<Vec<RecoveredSession>> {
             )?;
         }
         for (turn, mut payload) in turns {
+            payload["interrupted_by_restart"] = json!(true);
             let resumable:bool=tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM events s JOIN events u ON u.session_id=s.session_id AND u.turn_id=s.turn_id
                  WHERE s.session_id=?1 AND s.turn_id=?2 AND s.kind='turn_started' AND s.payload->>'kind'='message'
@@ -4442,6 +4443,50 @@ impl History {
             .execute("DELETE FROM events WHERE session_id=?1", [&self.session])?;
         self.discard()?;
         Ok(true)
+    }
+
+    // The session writer lock spans this lookup, execution_started and the kernel call.
+    // A successful turn closes the retry window. Providers may reuse ids afterwards.
+    pub(crate) fn replay_tool_call(
+        &mut self,
+        event: &mut Value,
+        program: &crate::agent::Execute,
+    ) -> Result<Option<Value>> {
+        let Some(id) = event["call_id"].as_str() else {
+            return Ok(None);
+        };
+        let prior: Option<String> = self.db.query_row(
+            "SELECT payload FROM events WHERE session_id=?1
+             AND seq > COALESCE((SELECT MAX(seq) FROM events WHERE session_id=?1 AND kind='turn_finished'), 0)
+             AND turn_id IN (SELECT turn_id FROM events WHERE session_id=?1 AND kind='turn_failed'
+                             AND payload->>'interrupted_by_restart'=1)
+             AND kind IN ('execution_started','execution_finished')
+             AND json_extract(payload,'$.execution_id') IS NOT NULL
+             AND json_extract(payload,'$.call_id')=?2 ORDER BY seq DESC LIMIT 1",
+            params![self.session, id], |row| row.get(0),
+        ).optional()?;
+        // command and python are already recorded by run_program on the start event.
+        event["options"] = json!({"reset":program.reset, "timeout_ms":program.timeout_ms,
+            "escalate":program.escalate, "justification":program.justification});
+        let Some(prior) = prior else {
+            return Ok(None);
+        };
+        let prior: Value = serde_json::from_str(&prior)?;
+        let output = if prior["unknown"] == true || prior.get("output").is_none() {
+            UNKNOWN.to_owned()
+        } else if prior["python"] != program.python
+            || prior["command"] != program.command
+            || prior["options"] != event["options"]
+        {
+            "Conflicting arguments for an existing call_id. Tool was not executed.".to_owned()
+        } else {
+            output_text(&prior)
+        };
+        // Pair the repeated model call without creating another execution or masking the original.
+        event["replayed_from"] = prior["execution_id"].clone();
+        event["output"] = Value::String(output);
+        self.event("execution_finished", event)?;
+        Ok(Some(event["output"].take()))
     }
 
     pub fn begin_turn(&mut self) -> Result<()> {
@@ -6593,6 +6638,57 @@ mod tests {
         assert!(
             kinds.iter().all(|kind| kind != "model_usage"),
             "fork copied model_usage: {kinds:?}"
+        );
+    }
+
+    #[test]
+    fn tool_replay_survives_recovery_until_a_successful_turn() {
+        let mut fx = fixture();
+        let h = &mut fx.history;
+        let mut program: crate::agent::Execute =
+            serde_json::from_value(json!({"command":"append"})).unwrap();
+        let call = |id: &str| json!({"call_id":id});
+        h.begin_turn().unwrap();
+        h.event("turn_started", &json!({"kind":"message"})).unwrap();
+        for (id, execution) in [("done", "e1"), ("pending", "e2")] {
+            let mut event = call(id);
+            assert!(h.replay_tool_call(&mut event, &program).unwrap().is_none());
+            event["command"] = json!(program.command);
+            event["python"] = json!(program.python);
+            event["execution_id"] = json!(execution);
+            h.event("execution_started", &event).unwrap();
+            if id == "done" {
+                event["output"] = json!("saved");
+                h.event("execution_finished", &event).unwrap();
+            }
+        }
+        let workspace = h.workspace.clone();
+        let session = h.session.clone();
+        drop(fx.history);
+        recover(&fx.state).unwrap();
+        let mut h = History::open(&workspace, &fx.state, &session, true).unwrap();
+        h.begin_turn().unwrap();
+        assert_eq!(
+            h.replay_tool_call(&mut call("pending"), &program).unwrap(),
+            Some(json!(UNKNOWN))
+        );
+        program.reset = true;
+        let conflict = h
+            .replay_tool_call(&mut call("done"), &program)
+            .unwrap()
+            .unwrap();
+        assert!(conflict.as_str().unwrap().contains("Conflicting"));
+        program.reset = false;
+        assert_eq!(
+            h.replay_tool_call(&mut call("done"), &program).unwrap(),
+            Some(json!("saved"))
+        );
+        h.event("turn_finished", &json!({})).unwrap();
+        h.begin_turn().unwrap();
+        assert!(
+            h.replay_tool_call(&mut call("done"), &program)
+                .unwrap()
+                .is_none()
         );
     }
 

@@ -4279,6 +4279,10 @@ fn artifact_extension(mime: &str, name: Option<&str>) -> &'static str {
         "image/jpeg" => "jpg",
         "image/gif" => "gif",
         "image/webp" => "webp",
+        "audio/mpeg" => "mp3",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "audio/ogg" => "ogg",
+        "audio/mp4" => "m4a",
         "application/json" => "json",
         "text/plain" => "txt",
         _ => match name
@@ -4313,7 +4317,7 @@ fn artifact_info_from_row(row: crate::history::ArtifactRow) -> crate::rpc::types
     }
 }
 
-fn store_artifact_bytes(
+pub(crate) fn store_artifact_bytes(
     history: &mut History,
     data_b64: &str,
     raw_name: Option<&str>,

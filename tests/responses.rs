@@ -107,7 +107,7 @@ fn output_text_message(text: &str) -> Value {
     })
 }
 
-fn text_stream(text: &str) -> String {
+fn text_stream(text: &str, output: Value) -> String {
     let mut stream = String::new();
     stream.push_str(&common::event(
         json!({"type": "response.created", "response": {}}),
@@ -129,7 +129,7 @@ fn text_stream(text: &str) -> String {
         "output_index": 0,
         "item": output_text_message(text)
     })));
-    stream.push_str(&completed(json!([output_text_message(text)])));
+    stream.push_str(&completed(output));
     stream
 }
 
@@ -237,7 +237,10 @@ fn tool_continuation_and_interrupted_stream() {
             "{parsed}"
         );
         assert_eq!(parsed["truncated"], false, "{parsed}");
-        chunked(stream, &text_stream("雪"));
+        chunked(
+            stream,
+            &text_stream("雪", json!([output_text_message("雪")])),
+        );
         let (stream, _) = request(&listener);
         let partial = common::event(
             json!({"type": "response.output_item.done", "output_index": 0, "item": call}),
@@ -268,7 +271,17 @@ fn tool_continuation_and_interrupted_stream() {
             input_text.contains("EOF while parsing an object"),
             "missing parse error feedback in retry input: {input_text}"
         );
-        chunked(stream, &text_stream("recovered"));
+        let mut recovered = output_text_message("recovered");
+        recovered["content"][0]["audio_url"] = "data:audio/L16;rate=24000;base64,AQI=".into();
+        chunked(
+            stream,
+            &text_stream(
+                "recovered",
+                json!([recovered, {
+                    "type":"image_generation_call", "output_format":"png", "result":"iVBORw0KGgo="
+                }]),
+            ),
+        );
         let (stream, _) = request(&listener);
         let data = json!({
             "type": "response.completed",
@@ -348,10 +361,9 @@ fn tool_continuation_and_interrupted_stream() {
         "{}",
         String::from_utf8_lossy(&malformed.stderr)
     );
-    assert_eq!(
-        String::from_utf8(malformed.stdout).unwrap().trim(),
-        "recovered"
-    );
+    let recovered = String::from_utf8(malformed.stdout).unwrap();
+    assert!(recovered.trim().starts_with("recovered"), "{recovered}");
+    assert!(!recovered.contains("base64,"));
     let unterminated = run();
     assert!(!unterminated.status.success());
     assert!(!root.join("unterminated.marker").exists());
@@ -371,6 +383,25 @@ fn tool_continuation_and_interrupted_stream() {
         })
         .unwrap()
     };
+    assert_eq!(count("artifact_added"), 2);
+    for (mime, expected) in [
+        ("audio/L16;rate=24000", &[1u8, 2][..]),
+        ("image/png", &b"\x89PNG\r\n\x1a\n"[..]),
+    ] {
+        let (id, path, payload): (String, String, String) = db
+            .query_row(
+                "SELECT a.id, a.path, e.payload FROM artifacts a JOIN events e
+                 ON e.session_id=a.session_id AND e.turn_id=a.turn_id
+                 WHERE a.session_id=?1 AND a.mime=?2 AND e.kind='model_output'
+                 AND instr(e.payload, a.id)>0",
+                [session.as_str(), mime],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(fs::read(root.join(path)).unwrap(), expected);
+        assert!(payload.contains(&format!("\"artifact_id\":\"{id}\"")));
+        assert!(!payload.contains("base64,"));
+    }
     assert_eq!(count("user_message"), 6);
     let secrets: i64 = db
         .query_row(

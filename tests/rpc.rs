@@ -10976,6 +10976,9 @@ allow = ["read", "message"]
         .await?;
     let events = page["events"].as_array().unwrap();
     assert!(events.iter().any(|e| e["kind"] == "acp_compaction"));
+    assert!(events.iter().any(|e| e["kind"] == "model_output"
+        && e["payload"][0]["content"][0]["mime_type"] == "audio/wav"
+        && e["payload"][0]["content"][0]["artifact_id"].is_string()));
     assert!(events.iter().any(|e| e["kind"] == "todo_updated"));
     assert!(events.iter().any(|e| e["kind"] == "model_output"
         && e["payload"][0]["content"][0]["text"] == "partial cancelled"));
@@ -12192,6 +12195,136 @@ async fn forum_post_reply_update_and_permissions() -> Result<()> {
     assert_eq!(
         praxis::rpc::client::rpc_error_code(&missing).as_deref(),
         Some("not_found")
+    );
+    Ok(())
+}
+
+// Opt in with --ignored. Uses a local model stub and real shell processes.
+#[tokio::test]
+#[ignore = "eight hours of wall time"]
+async fn overnight_wall_clock() -> Result<()> {
+    let root = TempDir::new()?;
+    let mut gateway = StubGateway::start()?;
+    let (workspace, state, config_path, _guard) =
+        setup_gateway_daemon(&root.path, &gateway.base_url())?;
+    let mut client = RpcClient::connect_unix(
+        &daemon::socket_path(&state),
+        "praxis-auto-idle-test",
+        "0.1.0",
+        Some(build_id().to_owned()),
+    )
+    .await?;
+    let created: SessionCreateResult = client
+        .request(
+            "session/create",
+            SessionCreateParams {
+                workspace: workspace.display().to_string(),
+                model: Some("rpc-test".into()),
+                effort: None,
+                base_url: Some(gateway.base_url()),
+                config: Some(config_path.display().to_string()),
+                backend: None,
+                profile: None,
+                worktree: None,
+                branch: None,
+                origin: None,
+            },
+        )
+        .await?;
+    let session_id = created.session_id;
+    let _: Value = client
+        .request(
+            "control/apply",
+            praxis::rpc::types::ControlApplyParams {
+                session_id: session_id.clone(),
+                control: praxis::ControlOp::SetGoal {
+                    text: "ship auto".into(),
+                    check: None,
+                },
+                workspace: Some(workspace.display().to_string()),
+                base_url: None,
+                config: Some(config_path.display().to_string()),
+                origin: None,
+            },
+        )
+        .await?;
+    let seconds =
+        std::env::var("PRAXIS_SOAK_SECONDS").map_or(Ok(8 * 3600), |s| s.parse::<u64>())?;
+    let start = std::time::Instant::now();
+    let _: Value = client
+        .request(
+            "control/apply",
+            praxis::rpc::types::ControlApplyParams {
+                session_id: session_id.clone(),
+                control: praxis::ControlOp::StartAuto {
+                    turns: None,
+                    time_ms: Some(seconds * 1000),
+                    cost_usd: None,
+                    goal: None,
+                    unlimited: false,
+                    overnight: true,
+                },
+                workspace: Some(workspace.display().to_string()),
+                base_url: None,
+                config: Some(config_path.display().to_string()),
+                origin: None,
+            },
+        )
+        .await?;
+    let mut turns = 0;
+    let mut restarted = false;
+    let mut guard = _guard;
+    let db = rusqlite::Connection::open(state.join("history.db"))?;
+    let delay = (seconds / 96).clamp(1, 300);
+    loop {
+        let elapsed = start.elapsed().as_secs();
+        assert!(elapsed < seconds + 45, "missed time limit");
+        if db.query_row("SELECT count(*) FROM events WHERE kind='auto_stopped' AND payload->>'reason' LIKE '%time limit%'", [], |r| r.get::<_,i64>(0))? > 0 { break; }
+        let Ok(Some(req)) =
+            tokio::time::timeout(Duration::from_secs(1), gateway.requests.recv()).await
+        else {
+            continue;
+        };
+        if !restarted && elapsed >= seconds / 2 {
+            let pid = client.daemon_status().await?.pid;
+            assert!(pid > 1);
+            drop(client);
+            assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+            gateway.respond(final_answer("lost reply"))?;
+            drop(guard);
+            guard = spawn_daemon(&state, &config_path)?;
+            client = RpcClient::connect_unix(
+                &daemon::socket_path(&state),
+                "soak",
+                "0.1.0",
+                Some(build_id().to_owned()),
+            )
+            .await?;
+            restarted = true;
+            eprintln!("restarted after {elapsed}s");
+            continue;
+        }
+        if req["input"]
+            .as_array()
+            .and_then(|v| v.last())
+            .is_some_and(|v| v["type"] == "function_call_output")
+        {
+            gateway.respond(final_answer("batch complete"))?;
+        } else {
+            turns += 1;
+            eprintln!("turn {turns} at {elapsed}s");
+            gateway.respond(json!([{"type":"function_call","name":"shell","call_id":format!("step-{turns}"),"arguments":json!({"command":format!("echo {turns} >> batches; sleep {delay}")}).to_string()}]))?;
+        }
+    }
+    let batches = fs::read_to_string(workspace.join("batches"))?;
+    assert!(restarted && turns >= 3 && start.elapsed().as_secs() + 1 >= seconds);
+    assert_eq!(batches.lines().count(), turns);
+    assert_eq!(
+        batches
+            .lines()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        turns
     );
     Ok(())
 }

@@ -2924,6 +2924,40 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
         Ok(())
     }
 
+    // Only a tool's own todo edit can arm a check. A later user edit, steer or
+    // mode switch supersedes it, even if the replacement list is unfinished.
+    fn unfinished_turn_todos(&self, after: i64) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        let payload: Option<String> = self
+            .history
+            .db
+            .query_row(
+                "SELECT payload FROM events AS t WHERE session_id=?1 AND turn_id=?2
+             AND kind='todo_updated' AND seq=(
+                SELECT MAX(seq) FROM events WHERE session_id=?1 AND seq>?3
+                AND kind IN ('todo_updated','user_message','mode_changed','goal_set','goal_done'))
+             AND (SELECT kind FROM events WHERE session_id=?1 AND turn_id=?2 AND seq<t.seq
+                  AND kind IN ('execution_started','execution_finished')
+                  ORDER BY seq DESC LIMIT 1)='execution_started'",
+                rusqlite::params![self.id(), self.history.turn_id(), after],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(payload) = payload else {
+            return Ok(None);
+        };
+        let mut items = todo::parse_items(&serde_json::from_str(&payload)?)?;
+        items.retain(|item| item.status != "done");
+        if items.is_empty()
+            || self.history.mode()? == Mode::Plan
+            || self.history.goal_state()?.is_some_and(|goal| !goal.done)
+            || self.history.auto_state()?.is_some()
+        {
+            return Ok(None);
+        }
+        Ok(Some(todo::list(&items)))
+    }
+
     /// One round of the conversation: ask the model, run the programs it
     /// returns and hand the results back, until it answers with text. Every
     /// record stays in the turn that is open.
@@ -2945,6 +2979,9 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
             .then(|| self.compact_instructions.take().unwrap_or_default());
         let mut overflow_stage: u8 = 0;
         let mut empty_replies: u8 = 0;
+        let mut checked_todos = false;
+        let todo_after = self.history.written_seq();
+        let mut ran_tool = false;
         let mut continuation_calls = HashMap::new();
         let mut continued_text = String::new();
         loop {
@@ -3251,7 +3288,10 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
                 self.measured = None;
             }
             self.cancellation.check()?;
-            let items = deduplicate_calls(response.output, &mut continuation_calls)?;
+            let mut items = deduplicate_calls(response.output, &mut continuation_calls)?;
+            for item in &mut items {
+                crate::media::archive(&mut self.history, item)?;
+            }
             let output_limit = response.output_limit;
             // A truncated response can replay calls already paired with results in input.
             if !output_limit {
@@ -3404,10 +3444,11 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
             }
             let text = final_text(&items);
             // Earlier unphased text cannot finish a response that ends in progress.
-            let ends_in_progress = items
+            let phase = items
                 .iter()
                 .rfind(|item| item["type"] == "message" && item["role"] == "assistant")
-                .is_some_and(|item| item["phase"] == "commentary");
+                .and_then(|item| item["phase"].as_str());
+            let ends_in_progress = phase == Some("commentary");
             let has_text = !ends_in_progress && !text.trim().is_empty();
             if had_calls || output_limit {
                 if !had_calls && !has_text {
@@ -3425,6 +3466,7 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
                 }
                 if had_calls {
                     continued_text.clear();
+                    ran_tool = true;
                 } else if has_text {
                     continued_text.push_str(&text);
                 }
@@ -3486,6 +3528,24 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
                 continue;
             }
             empty_replies = 0;
+            if phase.is_none()
+                && !checked_todos
+                && continued_text.is_empty()
+                && ran_tool
+                && let Some(todos) = self.unfinished_turn_todos(todo_after)?
+            {
+                checked_todos = true;
+                input.push(note_item(
+                    format!("Check the unfinished todos from this turn against the current request. Continue authorized work if needed. If done, blocked, or waiting for the user, give the final answer now.\n{todos}"),
+                    self.history.written_seq(),
+                    self.history.turn_id(),
+                ));
+                if let Some(inbox) = &mut self.inbox {
+                    let steers = inbox.drain_steers();
+                    self.append_steers(input, steers)?;
+                }
+                continue;
+            }
             // The hooks of the turn's end may send the model on with their
             // reason. Anything else they say is shown to the user.
             let plan = self.hooks.plan(HookEvent::TurnEnd);
@@ -3544,6 +3604,9 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
         approver: &mut dyn Approver,
     ) -> Result<Value> {
         let config = self.effective_config()?;
+        if let Some(output) = self.history.replay_tool_call(&mut event, program)? {
+            return Ok(output);
+        }
         // Without a sandbox there is nothing to leave.
         program.escalate &= config.sandbox.mode != SandboxMode::Off;
         if let Err(error) = self.undo.begin(&mut self.history) {
