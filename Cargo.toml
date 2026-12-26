@@ -29,7 +29,7 @@ local = [
     "dep:backon",
     "dep:httpdate",
     "dep:reqwest",
-    "dep:ring",
+    "dep:aws-lc-rs",
     "dep:snow",
     "dep:tokio-util",
     "dep:htmd",
@@ -94,7 +94,7 @@ genai = { version = "0.7", optional = true }
 backon = { version = "1.7", default-features = false, features = ["std"], optional = true }
 httpdate = { version = "1", optional = true }
 url = "2.5.9"
-ring = { version = "0.17", optional = true }
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"], optional = true }
 snow = { version = "0.10", default-features = false, features = ["std", "use-getrandom", "use-sha2", "use-chacha20poly1305", "use-curve25519"], optional = true }
 tokio-util = { version = "0.7", features = ["io", "rt"], optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form", "stream"], optional = true }

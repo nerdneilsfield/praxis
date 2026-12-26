@@ -4,13 +4,13 @@ import type { Host, Offer } from "./transport";
 export function parseOffer(fragment: string): Offer {
   const bytes = base64ToBytes(fragment.replaceAll("-", "+").replaceAll("_", "/"));
   const { v, route, key, invite, name } = JSON.parse(new TextDecoder().decode(bytes));
-  if (v !== 1 || ![route, key, invite, name].every((s) => typeof s === "string" && s)) {
+  if (v !== 2 || ![route, key, invite, name].every((s) => typeof s === "string" && s)) {
     throw new Error("邀请格式无效");
   }
   return { v, route, key, invite, name };
 }
 
-// Wait for commit before publishing the bookmark. IndexedDB clones the CryptoKeyPair directly.
+// Wait for commit before publishing the bookmark. IndexedDB clones the non-extractable device keys.
 function hosts<T>(mode: IDBTransactionMode, action: (store: IDBObjectStore) => IDBRequest<T>) {
   return new Promise<T>((resolve, reject) => {
     const open = indexedDB.open("praxis-relay", 1);
@@ -35,5 +35,5 @@ function hosts<T>(mode: IDBTransactionMode, action: (store: IDBObjectStore) => I
 export const listHosts = () => hosts<Host[]>("readonly", (store) => store.getAll());
 export const getHost = (alias: string) => hosts<Host | undefined>("readonly", (store) => store.get(alias));
 export const forgetHost = (alias: string) => hosts("readwrite", (store) => store.delete(alias));
-export const saveHost = ({ alias, route, key, name, device }: Host) =>
-  hosts("readwrite", (store) => store.add({ alias, route, key, name, device }));
+export const saveHost = ({ alias, route, key, name, device, pqRoot }: Host) =>
+  hosts("readwrite", (store) => store.add({ alias, route, key, name, device, pqRoot }));

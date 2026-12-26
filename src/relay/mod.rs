@@ -7,10 +7,12 @@ use crate::{
     Result,
     config::{self, Bridge, Daemon, Permission, Remote},
 };
+use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
@@ -96,6 +98,7 @@ struct Settings {
     route: String,
     secret: String,
     private: String,
+    signing_seed: String,
     public: String,
 }
 
@@ -211,6 +214,10 @@ pub async fn run(action: Action, state: &Path) -> Result<()> {
             .json::<Registration>()
             .await?;
         let keys = channel::builder()?.generate_keypair()?;
+        let signing = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING)?;
+        // Pin the signing key by digest so the invitation fits in a QR code.
+        let mut public = keys.public;
+        public.extend_from_slice(&Sha256::digest(signing.public_key().as_ref()));
         let settings = Settings {
             down: down_url.unwrap_or_else(|| relay_url.clone()),
             relay: relay_url,
@@ -219,7 +226,8 @@ pub async fn run(action: Action, state: &Path) -> Result<()> {
             route: r.route,
             secret: r.secret,
             private: B64.encode(keys.private),
-            public: B64.encode(keys.public),
+            signing_seed: B64.encode(signing.seed()?.as_ref()),
+            public: B64.encode(public),
         };
         store_devices(&dir, &Devices::new())?;
         config::write_atomic(&path, &serde_json::to_vec(&settings)?)?;
@@ -245,6 +253,10 @@ pub async fn run(action: Action, state: &Path) -> Result<()> {
             }
             let listener = UnixListener::bind(&socket)?;
             let host = Arc::new(Host {
+                signing: PqdsaKeyPair::from_seed(
+                    &ML_DSA_65_SIGNING,
+                    &B64.decode(&settings.signing_seed)?,
+                )?,
                 settings,
                 dir: dir.clone(),
                 state: state.to_owned(),
@@ -359,6 +371,7 @@ struct Host {
     dir: PathBuf,
     state: PathBuf,
     settings: Settings,
+    signing: PqdsaKeyPair,
     http: reqwest::Client,
     access: Mutex<Access>,
 }
@@ -433,7 +446,7 @@ impl Host {
                     "error relay is offline".into()
                 } else {
                     let token = B64.encode(rand::random::<[u8; 32]>());
-                    let offer = json!({"v":1,"route":self.settings.route,"key":self.settings.public,"invite":token,"name":self.settings.name});
+                    let offer = json!({"v":2,"route":self.settings.route,"key":self.settings.public,"invite":token,"name":self.settings.name});
                     invite = Some((token, permissions));
                     format!(
                         "{}/#offer={}",

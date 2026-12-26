@@ -1,11 +1,16 @@
+import { sha256 } from "@noble/hashes/sha2.js";
+import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
+import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
+import { concat } from "./noise/symmetric-state";
 import { base64ToBytes } from "../utils/base64";
 import { frame, messageWriter, readMessage, recordReader } from "./channel";
-import { createNoiseInitiator } from "./noise";
+import { createNoiseInitiator, NoiseProtocolError } from "./noise";
 
 export class AccessDenied extends Error {}
+export class HostAuthenticationError extends Error {}
 
 export interface Offer {
-  v: 1;
+  v: 2;
   route: string;
   key: string;
   invite: string;
@@ -18,6 +23,7 @@ export interface Host {
   key: string;
   name: string;
   device: CryptoKeyPair;
+  pqRoot: CryptoKey;
 }
 
 function base64url(bytes: Uint8Array) {
@@ -29,7 +35,9 @@ function base64url(bytes: Uint8Array) {
 
 function hostKey(key: string) {
   const raw = base64ToBytes(key.replaceAll("-", "+").replaceAll("_", "/"));
-  if (raw.length !== 32 || base64url(raw) !== key) throw new Error("主机公钥无效");
+  if (raw.length !== 64 || base64url(raw) !== key) {
+    throw new HostAuthenticationError("主机公钥无效，请重新配对。");
+  }
   return raw;
 }
 
@@ -39,13 +47,56 @@ export async function createHost({ route, key, name }: Offer): Promise<Host> {
     "sign",
     "verify",
   ]);
-  return { alias: crypto.randomUUID(), route, key, name, device };
+  const root = crypto.getRandomValues(new Uint8Array(32));
+  const pqRoot = await crypto.subtle.importKey("raw", root, "HKDF", false, ["deriveBits"]);
+  root.fill(0);
+  return { alias: crypto.randomUUID(), route, key, name, device, pqRoot };
+}
+
+const encoder = new TextEncoder();
+
+// Keep the root in IndexedDB as a CryptoKey. Only materialize ML-DSA keys
+// when displaying the fingerprint or signing the authenticated transcript.
+async function deviceIdentity(host: Host) {
+  const ec = await crypto.subtle.exportKey("raw", host.device.publicKey);
+  const seed = new Uint8Array(
+    await crypto.subtle.deriveBits(
+      {
+        name: "HKDF",
+        hash: "SHA-256",
+        salt: new Uint8Array(),
+        info: encoder.encode("praxis-relay/2/ml-dsa-65"),
+      },
+      host.pqRoot,
+      256,
+    ),
+  );
+  const { publicKey, secretKey } = ml_dsa65.keygen(seed);
+  seed.fill(0);
+  return { publicKey: concat(new Uint8Array(ec), publicKey), secretKey };
 }
 
 export async function deviceId(host: Host): Promise<string> {
-  const raw = await crypto.subtle.exportKey("raw", host.device.publicKey);
-  const hash = await crypto.subtle.digest("SHA-256", raw);
-  return Array.from(new Uint8Array(hash, 0, 8), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  const { publicKey, secretKey } = await deviceIdentity(host);
+  secretKey.fill(0);
+  return Array.from(sha256(publicKey).subarray(0, 16), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function deviceProof(host: Host, hash: Uint8Array, invite?: string) {
+  const { publicKey, secretKey } = await deviceIdentity(host);
+  const signed = concat(encoder.encode("praxis-relay/2/device"), hash, publicKey);
+  let pqSignature;
+  try {
+    pqSignature = ml_dsa65.sign(signed, secretKey);
+  } finally {
+    secretKey.fill(0);
+  }
+  const ec = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, host.device.privateKey, signed);
+  return JSON.stringify({
+    key: base64url(publicKey),
+    signature: base64url(concat(new Uint8Array(ec), pqSignature)),
+    invite,
+  });
 }
 
 function endpoint(base: string | undefined) {
@@ -71,6 +122,8 @@ export async function connect(
   onClose: (error: Error) => void,
 ): Promise<{ send: (json: string) => void; permissions: string[] }> {
   caller.throwIfAborted();
+  const pin = hostKey(host.key);
+  if (!host.pqRoot) throw new HostAuthenticationError("设备密钥缺失，请重新配对。");
   const base = endpoint(import.meta.env.VITE_PRAXIS_RELAY_URL);
   const down = endpoint(import.meta.env.VITE_PRAXIS_RELAY_DOWN_URL || base);
   const controller = new AbortController();
@@ -134,19 +187,36 @@ export async function connect(
     }
 
     const noise = createNoiseInitiator({
-      remoteStatic: hostKey(host.key),
-      prologue: new TextEncoder().encode(`praxis-relay/1/${host.route}/${id}`),
+      remoteStatic: pin.subarray(0, 32),
+      prologue: encoder.encode(`praxis-relay/2/${host.route}/${id}`),
     });
-    const first = frame(noise.writeMessage(new Uint8Array()));
-    const [stream] = await Promise.all([
-      fetch(`${down}/v1/down`, { ...options, headers: auth }),
-      post(first),
-    ]);
-    if (!stream.ok || !stream.body) throw new Error(`中继接收失败（HTTP ${stream.status}）`);
-    reader = stream.body.getReader();
-    const readRecord = recordReader(reader);
-    if (noise.readMessage(await readRecord()).length) throw new Error("主机握手响应无效");
-    const hash = new Uint8Array(noise.handshakeHash());
+    const kem = ml_kem768.keygen();
+    let ciphertext: Uint8Array;
+    let readRecord: ReturnType<typeof recordReader>;
+    try {
+      const first = frame(noise.writeMessage(kem.publicKey));
+      const [stream] = await Promise.all([
+        fetch(`${down}/v1/down`, { ...options, headers: auth }),
+        post(first),
+      ]);
+      if (!stream.ok || !stream.body) throw new Error(`中继接收失败（HTTP ${stream.status}）`);
+      reader = stream.body.getReader();
+      readRecord = recordReader(reader);
+      const second = await readRecord();
+      if (second.length !== 1088 + 48) {
+        throw new HostAuthenticationError("主机握手响应无效，请检查主机版本。");
+      }
+      ciphertext = second.subarray(0, 1088);
+      const psk = ml_kem768.decapsulate(ciphertext, kem.secretKey);
+      try {
+        noise.readMessage(second.subarray(1088), psk);
+      } finally {
+        psk.fill(0);
+      }
+    } finally {
+      kem.secretKey.fill(0);
+    }
+    const hash = noise.handshakeHash();
     const keys = noise.split();
     signal.addEventListener(
       "abort",
@@ -156,20 +226,20 @@ export async function connect(
       },
       { once: true },
     );
+    const identity = await readRecord();
+    signal.throwIfAborted();
+    const proof = keys.receive.decryptWithAd(new Uint8Array(), identity);
+    const publicKey = proof.subarray(0, 1952);
+    const signed = concat(encoder.encode("praxis-relay/2/host"), hash, ciphertext);
+    if (
+      proof.length !== 1952 + 3309 ||
+      !sha256(publicKey).every((byte, i) => byte === pin[32 + i]) ||
+      !ml_dsa65.verify(proof.subarray(1952), signed, publicKey)
+    ) {
+      throw new HostAuthenticationError("主机后量子身份验证失败，请在主机上核对配对信息。");
+    }
     const send = messageWriter(keys.send, post, close, signal);
-    const key = await crypto.subtle.exportKey("raw", host.device.publicKey);
-    const signature = await crypto.subtle.sign(
-      { name: "ECDSA", hash: "SHA-256" },
-      host.device.privateKey,
-      hash,
-    );
-    send(
-      JSON.stringify({
-        key: base64url(new Uint8Array(key)),
-        signature: base64url(new Uint8Array(signature)),
-        invite,
-      }),
-    );
+    send(await deviceProof(host, hash, invite));
 
     // Keep the peer's download alive even while waiting for local approval.
     ping = setInterval(() => {
@@ -211,7 +281,11 @@ export async function connect(
     void receive().catch(close);
     return { send, permissions: result.permissions };
   } catch (error) {
-    close(error as Error);
+    close(
+      error instanceof NoiseProtocolError
+        ? new HostAuthenticationError("主机握手验证失败，请在主机上核对配对信息。")
+        : (error as Error),
+    );
     throw signal.reason;
   }
 }

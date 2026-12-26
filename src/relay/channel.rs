@@ -1,8 +1,13 @@
 use super::{B64, Device, Host, gateway, store_devices};
 use crate::Result;
+use aws_lc_rs::{
+    kem::{EncapsulationKey, ML_KEM_768},
+    signature::{
+        ECDSA_P256_SHA256_FIXED, KeyPair, ML_DSA_65, ML_DSA_65_SIGNING, UnparsedPublicKey,
+    },
+};
 use base64::Engine;
 use futures_util::{FutureExt, StreamExt, TryStreamExt, stream::FuturesUnordered};
-use ring::signature::{ECDSA_P256_SHA256_FIXED, UnparsedPublicKey};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -26,7 +31,7 @@ type Keys = Mutex<snow::TransportState>;
 
 pub(super) fn builder() -> Result<snow::Builder<'static>> {
     Ok(snow::Builder::new(
-        "Noise_NK_25519_ChaChaPoly_SHA256".parse()?,
+        "Noise_NKpsk2_25519_ChaChaPoly_SHA256".parse()?,
     ))
 }
 
@@ -188,31 +193,70 @@ async fn handshake(
     reader: &mut (impl AsyncRead + Unpin),
 ) -> Result<(Keys, Proof, String)> {
     let key = B64.decode(&host.settings.private)?;
-    let prologue = format!("praxis-relay/1/{}/{id}", host.settings.route);
+    let prologue = format!("praxis-relay/2/{}/{id}", host.settings.route);
     let mut state = builder()?
         .prologue(prologue.as_bytes())?
         .local_private_key(&key)?
         .build_responder()?;
     let first = record(reader).await?;
-    if first.len() != 48 || state.read_message(&first, &mut [])? != 0 {
+    let mut kem_public = [0; 1184];
+    if first.len() != 48 + kem_public.len()
+        || state.read_message(&first, &mut kem_public)? != kem_public.len()
+    {
         return Err("invalid handshake".into());
     }
-    let mut second = vec![0; 50];
-    let size = state.write_message(&[], &mut second[2..])?;
-    second[..2].copy_from_slice(&(size as u16).to_be_bytes());
-    up.post(second).await?;
+    // Carry the KEM ciphertext before message 2 so the browser can set the
+    // NKpsk2 secret before processing that message. Never accept a PSK-less peer.
+    let (ciphertext, secret) = EncapsulationKey::new(&ML_KEM_768, &kem_public)?.encapsulate()?;
+    state.set_psk(2, secret.as_ref())?;
+    let mut second = [0; 48];
+    let size = state.write_message(&[], &mut second)?;
     let hash = state.get_handshake_hash().to_vec();
-    let keys = Mutex::new(state.into_transport_mode()?);
-    let proof: Proof = serde_json::from_slice(&receive(reader, &keys, 2048).await?)?;
+    let mut transport = state.into_transport_mode()?;
+    let mut batch = Vec::new();
+    batch.extend_from_slice(&((ciphertext.as_ref().len() + size) as u16).to_be_bytes());
+    batch.extend_from_slice(ciphertext.as_ref());
+    batch.extend_from_slice(&second[..size]);
+
+    // Authenticate the host before the browser releases any device data.
+    let signed = [
+        b"praxis-relay/2/host".as_slice(),
+        &hash,
+        ciphertext.as_ref(),
+    ]
+    .concat();
+    let mut signature = vec![0; ML_DSA_65_SIGNING.signature_len()];
+    let len = host.signing.sign(&signed, &mut signature)?;
+    let identity = [host.signing.public_key().as_ref(), &signature[..len]].concat();
+    let encrypted = identity.len() + 16;
+    batch.extend_from_slice(&(encrypted as u16).to_be_bytes());
+    let start = batch.len();
+    batch.resize(start + encrypted, 0);
+    transport.write_message(&identity, &mut batch[start..])?;
+    up.post(batch).await?;
+    let keys = Mutex::new(transport);
+    let proof: Proof = serde_json::from_slice(&receive(reader, &keys, 8192).await?)?;
+    let fingerprint = verify_device(&proof, &hash)?;
+    Ok((keys, proof, fingerprint))
+}
+
+fn verify_device(proof: &Proof, hash: &[u8]) -> Result<String> {
     let public = B64.decode(&proof.key)?;
-    UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &public)
-        .verify(&hash, &B64.decode(&proof.signature)?)
-        .map_err(|_| "device proof rejected")?;
-    let fingerprint = Sha256::digest(&public)[..8]
+    let signature = B64.decode(&proof.signature)?;
+    if public.len() != 65 + ML_DSA_65_SIGNING.public_key_len()
+        || public[0] != 4
+        || signature.len() != 64 + ML_DSA_65_SIGNING.signature_len()
+    {
+        return Err("invalid device proof".into());
+    }
+    let signed = [b"praxis-relay/2/device".as_slice(), hash, &public].concat();
+    UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, &public[..65])
+        .verify(&signed, &signature[..64])?;
+    UnparsedPublicKey::new(&ML_DSA_65, &public[65..]).verify(&signed, &signature[64..])?;
+    Ok(Sha256::digest(&public)[..16]
         .iter()
         .map(|b| format!("{b:02x}"))
-        .collect();
-    Ok((keys, proof, fingerprint))
+        .collect())
 }
 
 async fn authorize(
@@ -363,4 +407,39 @@ async fn session(host: &Host, offer: Notice) -> Result<()> {
         tokio::select! {result=input=>result,result=output=>result}
     };
     tokio::select! {biased; _=device.revoked.cancelled()=>Ok(()),result=bridge=>result}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aws_lc_rs::{
+        rand::SystemRandom,
+        signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, PqdsaKeyPair},
+    };
+
+    #[test]
+    fn device_requires_both_signatures_on_the_current_handshake() {
+        let ec = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).unwrap();
+        let pq = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+        let public = [ec.public_key().as_ref(), pq.public_key().as_ref()].concat();
+        let hash = [7; 32];
+        let signed = [b"praxis-relay/2/device".as_slice(), &hash, &public].concat();
+        let ec_sig = ec.sign(&SystemRandom::new(), &signed).unwrap();
+        let mut pq_sig = vec![0; ML_DSA_65_SIGNING.signature_len()];
+        pq.sign(&signed, &mut pq_sig).unwrap();
+        let signature = [ec_sig.as_ref(), &pq_sig].concat();
+        let mut proof = Proof {
+            key: B64.encode(public),
+            signature: B64.encode(&signature),
+            invite: None,
+        };
+        assert!(verify_device(&proof, &hash).is_ok());
+        assert!(verify_device(&proof, &[8; 32]).is_err());
+        for offset in [0, 64] {
+            let mut changed = signature.clone();
+            changed[offset] ^= 1;
+            proof.signature = B64.encode(changed);
+            assert!(verify_device(&proof, &hash).is_err());
+        }
+    }
 }

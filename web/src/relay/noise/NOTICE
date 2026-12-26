@@ -2,5 +2,6 @@ Paseo (@getpaseo/relay) Noise NK implementation
 Copyright (c) 2025-present Mohamed Boudra
 Apache License, Version 2.0 (see LICENSE)
 
-Unmodified TypeScript sources from packages/relay/src/noise at
+Praxis modified index.ts and symmetric-state.ts for Noise NKpsk2.
+Original TypeScript sources from packages/relay/src/noise at
 https://github.com/getpaseo/paseo/tree/098471e7e5df5e73ce3f2ce27c9a71572969469f/packages/relay/src/noise

@@ -1,5 +1,6 @@
+// Modified by Praxis to support Noise NKpsk2 (see NOTICE).
 import { sha256 } from "@noble/hashes/sha2.js";
-import { hmac } from "@noble/hashes/hmac.js";
+import { hkdf } from "@noble/hashes/hkdf.js";
 import { CipherState } from "./cipher-state.js";
 
 /** Noise spec §5.2 SymmetricState for SHA256 (HASHLEN 32). */
@@ -25,9 +26,21 @@ export class SymmetricState {
   }
 
   mixKey(inputKeyMaterial: Uint8Array): void {
-    const [ck, tempK] = hkdf2(this.ck, inputKeyMaterial);
-    this.ck = ck;
-    this.cipher.initializeKey(tempK);
+    this.deriveKey(inputKeyMaterial, false);
+  }
+
+  mixKeyAndHash(psk: Uint8Array): void {
+    this.deriveKey(psk, true);
+  }
+
+  private deriveKey(input: Uint8Array, mixHash: boolean): void {
+    const material = hkdf(sha256, input, this.ck, EMPTY, (mixHash ? 3 : 2) * HASHLEN);
+    this.ck.fill(0);
+    this.ck = material.slice(0, HASHLEN);
+    if (mixHash) this.mixHash(material.subarray(HASHLEN, 2 * HASHLEN));
+    this.cipher.clear();
+    this.cipher.initializeKey(material.slice(-HASHLEN));
+    material.fill(0);
   }
 
   mixHash(data: Uint8Array): void {
@@ -51,27 +64,19 @@ export class SymmetricState {
   }
 
   split(): [CipherState, CipherState] {
-    const [k1, k2] = hkdf2(this.ck, EMPTY);
+    const material = hkdf(sha256, EMPTY, this.ck, EMPTY, 2 * HASHLEN);
     const c1 = new CipherState();
     const c2 = new CipherState();
-    c1.initializeKey(k1);
-    c2.initializeKey(k2);
+    c1.initializeKey(material.slice(0, HASHLEN));
+    c2.initializeKey(material.slice(HASHLEN));
+    material.fill(0);
     this.ck.fill(0);
     this.cipher.clear();
     return [c1, c2];
   }
 }
 
-/** Noise spec §4.3 HKDF with two outputs: HMAC chain with 0x01 and 0x02 info bytes. */
-function hkdf2(chainingKey: Uint8Array, inputKeyMaterial: Uint8Array): [Uint8Array, Uint8Array] {
-  const tempKey = hmac(sha256, chainingKey, inputKeyMaterial);
-  const output1 = hmac(sha256, tempKey, new Uint8Array([0x01]));
-  const output2 = hmac(sha256, tempKey, concat(output1, new Uint8Array([0x02])));
-  tempKey.fill(0);
-  return [output1, output2];
-}
-
-export function concat(...parts: Uint8Array[]): Uint8Array {
+export function concat(...parts: Uint8Array[]): Uint8Array<ArrayBuffer> {
   const total = parts.reduce((sum, part) => sum + part.byteLength, 0);
   const out = new Uint8Array(total);
   let offset = 0;

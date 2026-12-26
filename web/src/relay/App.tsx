@@ -4,7 +4,7 @@ import { HankoMark } from "../components/HankoMark";
 import { copyText } from "../utils/clipboard";
 import { forgetHost, getHost, listHosts, parseOffer, saveHost } from "./hosts";
 import { ProtocolMismatch, RelayRpc } from "./rpc";
-import { AccessDenied, connect, createHost, deviceId, type Host } from "./transport";
+import { AccessDenied, HostAuthenticationError, connect, createHost, deviceId, type Host } from "./transport";
 import { Workspace } from "./Workspace";
 import "./relay.css";
 
@@ -112,7 +112,13 @@ function Remote({ initial, invitation }: { initial: Host; invitation?: string })
         current = undefined;
         setOnline(false);
         setError(invite ? "配对未完成，请在主机上重新生成邀请。" : reason.message || "与主机的连接已断开。");
-        if (invite || reason instanceof ProtocolMismatch || reason instanceof AccessDenied) {
+        if (
+          invite ||
+          reason instanceof ProtocolMismatch ||
+          reason instanceof AccessDenied ||
+          reason instanceof HostAuthenticationError
+        ) {
+          if (reason instanceof HostAuthenticationError) setError(reason.message);
           setRpc(undefined);
           if (reason instanceof AccessDenied) setError("此设备未获授权，请在主机上重新配对。");
           stopped = true;

@@ -1,16 +1,10 @@
 /**
- * Conforming Noise_NK_25519_ChaChaPoly_SHA256 (Noise Protocol Framework rev 34).
- *
- * The pattern is executed token by token from its definition, so the vector
- * tests exercise the same code path as production. Only NK is provided; the
- * daemon's static X25519 key is the responder's `s`, known to the initiator
- * from pairing.
- *
- *   NK:
- *     <- s
- *     ...
- *     -> e, es
- *     <- e, ee
+ * Modified by Praxis for Noise NKpsk2 (rev 34 §9, see NOTICE).
+ *   <- s
+ *   ...
+ *   -> e, es
+ *   <- e, ee, psk
+ * The second message requires the ML-KEM shared secret.
  */
 import { x25519 } from "@noble/curves/ed25519.js";
 import { CipherState, NoiseProtocolError, NOISE_MAX_MESSAGE_BYTES } from "./cipher-state.js";
@@ -23,7 +17,7 @@ export {
   NOISE_TAG_BYTES,
 } from "./cipher-state.js";
 
-export const NOISE_NK_PROTOCOL_NAME = "Noise_NK_25519_ChaChaPoly_SHA256";
+const PROTOCOL_NAME = "Noise_NKpsk2_25519_ChaChaPoly_SHA256";
 export const DH_BYTES = 32;
 
 export interface NoiseKeyPair {
@@ -55,9 +49,9 @@ export interface TransportKeys {
 
 export interface NoiseHandshake {
   /** Builds the next handshake message this side is due to write. */
-  writeMessage(payload: Uint8Array): Uint8Array;
+  writeMessage(payload: Uint8Array, psk?: Uint8Array): Uint8Array;
   /** Consumes the next handshake message this side is due to read; returns its payload. */
-  readMessage(message: Uint8Array): Uint8Array;
+  readMessage(message: Uint8Array, psk?: Uint8Array): Uint8Array;
   /** True once both handshake messages have been processed. */
   isComplete(): boolean;
   handshakeHash(): Uint8Array;
@@ -65,10 +59,10 @@ export interface NoiseHandshake {
   split(): { send: CipherState; receive: CipherState };
 }
 
-type Token = "e" | "es" | "ee";
+type Token = "e" | "es" | "ee" | "psk";
 const NK_MESSAGES: ReadonlyArray<ReadonlyArray<Token>> = [
   ["e", "es"],
-  ["e", "ee"],
+  ["e", "ee", "psk"],
 ];
 
 export function generateNoiseKeyPair(): NoiseKeyPair {
@@ -100,7 +94,7 @@ export function createNoiseResponder(options: NoiseResponderOptions): NoiseHands
 }
 
 class HandshakeState implements NoiseHandshake {
-  private readonly symmetric = new SymmetricState(NOISE_NK_PROTOCOL_NAME);
+  private readonly symmetric = new SymmetricState(PROTOCOL_NAME);
   private readonly initiator: boolean;
   private readonly s: NoiseKeyPair | null;
   private e: NoiseKeyPair | null;
@@ -127,7 +121,7 @@ class HandshakeState implements NoiseHandshake {
     this.symmetric.mixHash(preMessageStatic);
   }
 
-  writeMessage(payload: Uint8Array): Uint8Array {
+  writeMessage(payload: Uint8Array, psk?: Uint8Array): Uint8Array {
     const tokens = this.nextTokens(this.initiator);
     const parts: Uint8Array[] = [];
     for (const token of tokens) {
@@ -136,8 +130,13 @@ class HandshakeState implements NoiseHandshake {
           if (!this.e) this.e = generateNoiseKeyPair();
           parts.push(this.e.publicKey);
           this.symmetric.mixHash(this.e.publicKey);
+          this.symmetric.mixKey(this.e.publicKey);
           break;
         }
+        case "psk":
+          if (psk?.length !== 32) throw new NoiseProtocolError("missing PSK");
+          this.symmetric.mixKeyAndHash(psk);
+          break;
         case "es":
           this.mixDh(this.initiator ? this.e : this.s, this.initiator ? this.rs : this.re);
           break;
@@ -155,7 +154,7 @@ class HandshakeState implements NoiseHandshake {
     return message;
   }
 
-  readMessage(message: Uint8Array): Uint8Array {
+  readMessage(message: Uint8Array, psk?: Uint8Array): Uint8Array {
     if (message.byteLength > NOISE_MAX_MESSAGE_BYTES) {
       throw new NoiseProtocolError("handshake message too large");
     }
@@ -170,8 +169,13 @@ class HandshakeState implements NoiseHandshake {
           this.re = message.slice(offset, offset + DH_BYTES);
           offset += DH_BYTES;
           this.symmetric.mixHash(this.re);
+          this.symmetric.mixKey(this.re);
           break;
         }
+        case "psk":
+          if (psk?.length !== 32) throw new NoiseProtocolError("missing PSK");
+          this.symmetric.mixKeyAndHash(psk);
+          break;
         case "es":
           this.mixDh(this.initiator ? this.e : this.s, this.initiator ? this.rs : this.re);
           break;
