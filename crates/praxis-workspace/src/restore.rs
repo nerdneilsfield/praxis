@@ -288,7 +288,6 @@ fn ensure_parents(root: &Path, parent: &Path) -> Result<()> {
 }
 
 /// What one file looked like: enough to tell the versions of a restore apart.
-/// What one file looked like: enough to tell the versions of a restore apart.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Mark {
     pub mode: u32,
@@ -307,9 +306,6 @@ pub fn mark(version: Option<&Version>) -> Option<Mark> {
 /// One restore in flight. Its journal rows are committed before the first
 /// file changes and deleted by the transaction that records the outcome, so
 /// rows that outlive the lock belong to a restore that was interrupted.
-/// One restore in flight. Its journal rows are committed before the first
-/// file changes and deleted by the transaction that records the outcome, so
-/// rows that outlive the lock belong to a restore that was interrupted.
 pub struct Op {
     pub id: String,
     _lock: OpLock,
@@ -325,7 +321,6 @@ impl Drop for OpLock {
     }
 }
 
-/// `None` while another session is restoring files of this workspace.
 /// `None` while another session is restoring files of this workspace.
 fn lock(state: &Path, workspace: &Path) -> Result<Option<OpLock>> {
     let dir = state.join("locks");

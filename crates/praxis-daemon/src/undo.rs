@@ -1088,6 +1088,8 @@ mod tests {
 
     #[test]
     fn an_interrupted_revert_is_rolled_back_without_losing_later_edits() -> crate::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = tempfile::tempdir()?;
         let (ws, state) = (dir.path().join("ws"), dir.path().join("state"));
         crash(dir.path(), "renamed-2", "revert")?;
@@ -1103,6 +1105,19 @@ mod tests {
         // The user edits a file the interrupted restore had already written.
         fs::write(ws.join("a.txt"), "manual")?;
         let h = super::History::open(&ws, &state, &session_id(&state)?, true)?;
+
+        // A transient read failure must keep the interrupted restore available for retry.
+        let b = ws.join("b.txt");
+        let permissions = fs::metadata(&b)?.permissions();
+        fs::set_permissions(&b, fs::Permissions::from_mode(0o000))?;
+        let result = super::revert_preview(&h, "t1");
+        fs::set_permissions(&b, permissions)?;
+        let error = result.unwrap_err().downcast::<std::io::Error>()?;
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(count(&state, "SELECT count(*) FROM workspace_ops")?, 1);
+        assert_eq!(journal(&state)?, rows);
+        assert_eq!(bodies(&ws)?, ["manual", "v0", "v1"]);
+
         super::revert_preview(&h, "t1")?;
         assert_eq!(bodies(&ws)?, ["manual", "v1", "v1"]);
         assert_eq!(count(&state, "SELECT count(*) FROM workspace_ops")?, 0);
