@@ -1,16 +1,14 @@
 //! ACP terminals belong to one authorized prompt. No process is started during replay.
 use agent_client_protocol::v1::schema::*;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     io,
-    os::unix::process::ExitStatusExt,
+    os::unix::{fs::FileExt, process::ExitStatusExt},
     path::PathBuf,
     process::Stdio,
     sync::{Arc, Mutex},
 };
 use tokio::{
-    io::AsyncReadExt,
-    net::unix::pipe,
     process::Command,
     sync::{oneshot, watch},
 };
@@ -25,30 +23,34 @@ struct State {
     terminals: HashMap<TerminalId, Terminal>,
 }
 struct Terminal {
-    output: Arc<Mutex<Output>>,
+    output: Arc<Output>,
     stop: Option<oneshot::Sender<()>>,
     exit: watch::Receiver<Option<Result<TerminalExitStatus, String>>>,
 }
 struct Output {
-    bytes: VecDeque<u8>,
-    limit: usize,
-    truncated: bool,
+    file: std::fs::File,
+    limit: Option<u64>,
 }
 impl Output {
-    fn append(&mut self, bytes: &[u8]) {
-        self.bytes.extend(bytes);
-        if self.bytes.len() > self.limit {
-            self.truncated = true;
-            self.bytes.drain(..self.bytes.len() - self.limit);
-            while self.bytes.front().is_some_and(|b| b & 0xc0 == 0x80) {
-                self.bytes.pop_front();
+    fn snapshot(&self) -> io::Result<TerminalOutputResponse> {
+        let len = self.file.metadata()?.len();
+        let size = self.limit.unwrap_or(len).min(len);
+        let offset = len - size;
+        let mut bytes = vec![0; size as usize];
+        self.file.read_exact_at(&mut bytes, offset)?;
+        let mut tail = bytes.as_slice();
+        if offset > 0 {
+            while tail.first().is_some_and(|b| b & 0xc0 == 0x80) {
+                tail = &tail[1..];
             }
         }
-    }
-    fn snapshot(&mut self) -> TerminalOutputResponse {
-        let text = String::from_utf8_lossy(self.bytes.make_contiguous());
-        let start = text.ceil_char_boundary(text.len().saturating_sub(self.limit));
-        TerminalOutputResponse::new(&text[start..], self.truncated || start != 0)
+        let mut text = String::from_utf8_lossy(tail).into_owned();
+        let start = text.ceil_char_boundary(
+            text.len()
+                .saturating_sub(self.limit.unwrap_or(u64::MAX) as usize),
+        );
+        text.drain(..start);
+        Ok(TerminalOutputResponse::new(text, offset != 0 || start != 0))
     }
 }
 
@@ -90,27 +92,24 @@ impl Terminals {
             || state.workspace.clone(),
             |path| state.workspace.join(path),
         );
-        // One pipe preserves the relative order of stdout and stderr writes.
-        let (writer, mut reader) = pipe::pipe()?;
-        let writer = writer.into_blocking_fd()?;
+        // stdout and stderr share a file offset. Snapshots use pread and never move it.
+        let output = Arc::new(Output {
+            file: tempfile::tempfile()?,
+            limit: req.output_byte_limit,
+        });
         let mut command = Command::new(req.command);
         command
             .current_dir(cwd)
             .args(req.args)
             .envs(req.env.into_iter().map(|v| (v.name, v.value)))
             .stdin(Stdio::null())
-            .stdout(writer.try_clone()?)
-            .stderr(writer)
+            .stdout(output.file.try_clone()?)
+            .stderr(output.file.try_clone()?)
             .process_group(0)
             .kill_on_drop(true);
         crate::cancel::set_pdeathsig(command.as_std_mut());
         let mut child = command.spawn()?;
         let group = child.id().unwrap() as i32;
-        let output = Arc::new(Mutex::new(Output {
-            bytes: VecDeque::new(),
-            limit: req.output_byte_limit.map_or(usize::MAX, |n| n as usize),
-            truncated: false,
-        }));
         let (stop, mut stopped) = oneshot::channel();
         let (done, exit) = watch::channel(None);
         state.next += 1;
@@ -118,37 +117,24 @@ impl Terminals {
         state.terminals.insert(
             id.clone(),
             Terminal {
-                output: output.clone(),
+                output,
                 stop: Some(stop),
                 exit,
             },
         );
         tokio::spawn(async move {
-            let drain = async {
-                let mut buf = [0; 8192];
-                loop {
-                    let n = reader.read(&mut buf).await?;
-                    if n == 0 {
-                        return Ok::<_, io::Error>(());
-                    }
-                    output.lock().unwrap().append(&buf[..n]);
+            let status = tokio::select! {
+                status = child.wait() => {
+                    // A shell may exit while its children are still writing.
+                    crate::cancel::kill_group(group);
+                    status
+                },
+                _ = &mut stopped => {
+                    crate::cancel::kill_group(group);
+                    child.wait().await
                 }
             };
-            let reap = async {
-                tokio::select! {
-                    status = child.wait() => {
-                        // A shell may exit while its children still hold the pipe.
-                        crate::cancel::kill_group(group);
-                        status
-                    },
-                    _ = &mut stopped => {
-                        crate::cancel::kill_group(group);
-                        child.wait().await
-                    }
-                }
-            };
-            let (status, drained) = tokio::join!(reap, drain);
-            let result = drained.and(status).map(|s| {
+            let result = status.map(|s| {
                 TerminalExitStatus::new()
                     .exit_code(s.code().map(|c| c as u32))
                     .signal(s.signal().map(|n| {
@@ -172,7 +158,9 @@ impl Terminals {
             .clone()
             .transpose()
             .map_err(io::Error::other)?;
-        Ok(t.output.lock().unwrap().snapshot().exit_status(status))
+        let output = t.output.clone();
+        drop(state);
+        Ok(output.snapshot()?.exit_status(status))
     }
     pub(crate) fn kill(&self, req: KillTerminalRequest) -> io::Result<KillTerminalResponse> {
         let mut state = self.authorized(&req.session_id)?;

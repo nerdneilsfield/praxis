@@ -8,7 +8,7 @@ use agent_client_protocol::v1::schema::{
 use std::{
     ffi::{CString, OsStr},
     fs::File,
-    io::{self, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::{ffi::OsStrExt, fs::MetadataExt},
@@ -18,7 +18,6 @@ use std::{
 };
 
 pub(super) struct FileService {
-    root: Option<File>,
     workspace: PathBuf,
     permissions: AcpPermissions,
     active: Arc<dyn Fn(&str) -> bool + Send + Sync>,
@@ -31,16 +30,11 @@ impl FileService {
         permissions: AcpPermissions,
         active: impl Fn(&str) -> bool + Send + Sync + 'static,
     ) -> Self {
-        let mode = permissions().map(|p| p.sandbox);
-        let root = File::open(workspace).ok();
+        let enabled = permissions().is_some();
         let capabilities = FileSystemCapabilities::new()
-            .read_text_file(mode.is_some())
-            .write_text_file(matches!(
-                mode,
-                Some(SandboxMode::WorkspaceWrite | SandboxMode::Off)
-            ));
+            .read_text_file(enabled)
+            .write_text_file(enabled);
         Self {
-            root,
             workspace: workspace.to_owned(),
             permissions,
             active: Arc::new(active),
@@ -67,7 +61,6 @@ impl FileService {
         if write && mode == SandboxMode::ReadOnly {
             return Err(denied());
         }
-        let root = self.root.as_ref().ok_or_else(denied)?;
         let relative = path.strip_prefix(&self.workspace).map_err(|_| denied())?;
         if relative
             .components()
@@ -76,7 +69,7 @@ impl FileService {
             return Err(denied());
         }
         let name = relative.file_name().ok_or_else(denied)?;
-        let mut parent = root.try_clone()?;
+        let mut parent = File::open(&self.workspace)?;
         for component in relative.parent().unwrap().iter() {
             parent = open_child(&parent, component, libc::O_DIRECTORY, write)?;
         }
@@ -104,21 +97,25 @@ impl FileService {
             .ok_or(io::ErrorKind::InvalidInput)?;
         let mut file = self.open(&req.session_id.0, &req.path, false)?;
         let mut text = String::new();
-        file.read_to_string(&mut text)?;
-        if req.line.is_some() || req.limit.is_some() {
-            let mut selected = String::new();
-            for (index, line) in text
+        if req.line.is_none() && req.limit.is_none() {
+            file.read_to_string(&mut text)?;
+        } else {
+            let mut reader = BufReader::new(file);
+            for _ in 0..start {
+                if reader.skip_until(b'\n')? == 0 {
+                    break;
+                }
+            }
+            for (index, line) in reader
                 .lines()
-                .skip(start as usize)
-                .take(req.limit.unwrap_or(u32::MAX) as usize)
+                .take(req.limit.map_or(usize::MAX, |n| n as usize))
                 .enumerate()
             {
                 if index > 0 {
-                    selected.push('\n');
+                    text.push('\n');
                 }
-                selected.push_str(line);
+                text.push_str(&line?);
             }
-            text = selected;
         }
         Ok(ReadTextFileResponse::new(text))
     }
@@ -160,7 +157,7 @@ mod tests {
     fn text_files_require_current_session_and_live_permissions() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("new/file");
-        let policy = Arc::new(Mutex::new(Some(Permissions::parse("auto").unwrap())));
+        let policy = Arc::new(Mutex::new(Some(Permissions::parse("read-only").unwrap())));
         let current = policy.clone();
         let service = FileService::new(
             dir.path(),
@@ -177,6 +174,8 @@ mod tests {
         };
         assert!(write("wrong").is_err());
         assert!(!path.exists());
+        assert!(write("active").is_err());
+        *policy.lock().unwrap() = Some(Permissions::parse("full-access").unwrap());
         write("active").unwrap();
         *policy.lock().unwrap() = Some(Permissions::parse("read-only").unwrap());
         assert!(write("active").is_err());
@@ -188,6 +187,8 @@ mod tests {
             )
         };
         assert_eq!(read().unwrap().content, "二");
+        fs::write(&path, b"\xff\nselected\n\xff").unwrap();
+        assert_eq!(read().unwrap().content, "selected");
         *policy.lock().unwrap() = None;
         assert!(read().is_err());
         let disabled = FileService::new(dir.path(), Arc::new(|| None), |_| true);
