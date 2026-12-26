@@ -1,4 +1,4 @@
-pub use crate::ops::{ControlOp, DEFAULT_AUTO_TIME_MS, DEFAULT_AUTO_TURNS, TurnOp};
+pub use crate::ops::{ControlOp, TurnOp};
 use crate::{
     Provider, Result,
     cancel::Cancellation,
@@ -312,80 +312,18 @@ pub(crate) fn prepare_start_auto(
         return Err("auto cost budget must be non-negative".into());
     }
     let overnight = overnight || auto.as_ref().is_some_and(|a| a.budget.overnight);
-    if overnight && (unlimited || time_ms == Some(0)) {
-        return Err("overnight requires a finite time budget".into());
-    }
-    let (turns, time_ms, cost_usd, started_at, base_turns, base_spent) = match auto {
-        Some(existing) => {
-            let next_turns = if unlimited && turns.is_none() {
-                None
-            } else {
-                match turns {
-                    Some(0) => None,
-                    Some(n) => Some(n),
-                    None => existing.budget.turns,
-                }
-            };
-            let next_time = if unlimited && time_ms.is_none() {
-                None
-            } else {
-                match time_ms {
-                    Some(0) => None,
-                    Some(ms) => Some(ms),
-                    None => existing.budget.time_ms,
-                }
-            };
-            let next_cost = if unlimited && cost_usd.is_none() {
-                None
-            } else {
-                match cost_usd {
-                    Some(0.0) => None,
-                    Some(c) => Some(c),
-                    None => existing.budget.cost_usd,
-                }
-            };
-            (
-                next_turns,
-                next_time,
-                next_cost,
-                existing.started_at,
-                existing.turns_used,
-                existing.spent_usd,
-            )
-        }
-        None => {
-            let next_turns = if unlimited {
-                turns.filter(|&n| n > 0)
-            } else {
-                match turns {
-                    Some(0) => None,
-                    Some(n) => Some(n),
-                    None if overnight => Some(160),
-                    None => Some(DEFAULT_AUTO_TURNS),
-                }
-            };
-            let next_time = if unlimited {
-                time_ms.filter(|&ms| ms > 0)
-            } else {
-                match time_ms {
-                    Some(0) => None,
-                    Some(ms) => Some(ms),
-                    None if overnight => None,
-                    None => Some(DEFAULT_AUTO_TIME_MS),
-                }
-            };
-            let next_cost = cost_usd.filter(|&c| c > 0.0);
-            (
-                next_turns,
-                next_time,
-                next_cost,
-                crate::schedule::now_millis(),
-                0,
-                0.0,
-            )
-        }
-    };
-    let time_ms = time_ms.or_else(|| overnight.then_some(8 * DEFAULT_AUTO_TIME_MS));
+    let (started_at, base_turns, base_spent) = auto.as_ref().map_or_else(
+        || (crate::schedule::now_millis(), 0, 0.0),
+        |a| (a.started_at, a.turns_used, a.spent_usd),
+    );
+    let previous = auto.filter(|_| !unlimited).map(|a| a.budget);
+    let turns = turns
+        .or_else(|| previous.as_ref()?.turns)
+        .filter(|&n| n > 0);
+    let time_ms = time_ms
+        .or_else(|| previous.as_ref()?.time_ms)
+        .filter(|&ms| ms > 0);
+    let cost_usd = cost_usd.or_else(|| previous?.cost_usd).filter(|&c| c > 0.0);
     let budget = crate::history::AutoBudget {
         overnight,
         time_ms,
@@ -720,7 +658,7 @@ impl Session {
         mcp_config: McpConfig,
         skills: Skills,
         hooks: Hooks,
-        max_running: u32,
+        max_running: Option<u32>,
     ) -> Result<Self> {
         catalog.add_env_references(&mut fixed.model.env_references);
         let cancellation = history.cancellation().clone();
@@ -955,13 +893,13 @@ impl Session {
         op.check()?;
         match op {
             TurnOp::Message(text) => {
-                self.run_turn(&text, &[], None, None, None, true, approver, |session| {
+                self.run_turn(&text, &[], None, None, None, approver, |session| {
                     make_model(session)
                 })
             }
             TurnOp::Continue { failed_seq } => {
                 let text = self.continuation(failed_seq)?;
-                self.run_turn(&text, &[], None, None, None, true, approver, |session| {
+                self.run_turn(&text, &[], None, None, None, approver, |session| {
                     make_model(session)
                 })
             }
@@ -1177,7 +1115,6 @@ impl Session {
                     None,
                     None,
                     source.as_ref(),
-                    false,
                     &mut Refuse,
                     |session| {
                         let mut model = session.model()?;
@@ -1899,7 +1836,9 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
             "SELECT CASE WHEN count(*)=count(json_extract(payload,'$.cost_usd')) THEN sum(json_extract(payload,'$.cost_usd')) END,
             sum(json_extract(payload,'$.input_tokens')),
             CASE WHEN count(*)=count(json_extract(payload,'$.cached_input_tokens')) THEN sum(json_extract(payload,'$.cached_input_tokens')) END
-            FROM events WHERE (session_id=?1 OR session_id IN (SELECT id FROM sessions WHERE parent_session=?1)) AND kind='model_usage'",
+            FROM events WHERE session_id IN (WITH RECURSIVE tree(id) AS (
+                SELECT ?1 UNION ALL SELECT s.id FROM sessions s JOIN tree ON s.parent_session=tree.id
+             ) SELECT id FROM tree) AND kind='model_usage'",
             [self.id()],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
@@ -2663,9 +2602,7 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
 
     /// Answer one message. Nobody is asked, so no program leaves the sandbox.
     pub fn turn(&mut self, model: &mut impl Provider, prompt: &str) -> Result<String> {
-        self.run_turn(prompt, &[], None, None, None, true, &mut Refuse, |_| {
-            Ok(model)
-        })
+        self.run_turn(prompt, &[], None, None, None, &mut Refuse, |_| Ok(model))
     }
 
     #[cfg(test)]
@@ -2678,19 +2615,11 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
         source_seq: Option<i64>,
         origin: Option<&Value>,
         source: Option<&AgentSource>,
-        allow_delegation: bool,
         approver: &mut dyn Approver,
     ) -> Result<String> {
-        self.run_turn(
-            prompt,
-            images,
-            source_seq,
-            origin,
-            source,
-            allow_delegation,
-            approver,
-            |_| Ok(model),
-        )
+        self.run_turn(prompt, images, source_seq, origin, source, approver, |_| {
+            Ok(model)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2702,18 +2631,10 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
         source_seq: Option<i64>,
         origin: Option<&Value>,
         source: Option<&AgentSource>,
-        allow_delegation: bool,
         approver: &mut dyn Approver,
     ) -> Result<String> {
         self.run_turn(
-            prompt,
-            images,
-            source_seq,
-            origin,
-            source,
-            allow_delegation,
-            approver,
-            make_model,
+            prompt, images, source_seq, origin, source, approver, make_model,
         )
     }
 
@@ -2725,7 +2646,6 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
         source_seq: Option<i64>,
         origin: Option<&Value>,
         source: Option<&AgentSource>,
-        allow_delegation: bool,
         approver: &mut dyn Approver,
         make_model: impl FnOnce(&mut Self) -> Result<P>,
     ) -> Result<String> {
@@ -2738,14 +2658,7 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
         );
         let _enter = span.enter();
         let result = self.turn_inner(
-            prompt,
-            images,
-            source_seq,
-            origin,
-            source,
-            allow_delegation,
-            approver,
-            make_model,
+            prompt, images, source_seq, origin, source, approver, make_model,
         );
         self.finish_turn(result)
     }
@@ -2758,7 +2671,6 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
         source_seq: Option<i64>,
         origin: Option<&Value>,
         source: Option<&AgentSource>,
-        allow_delegation: bool,
         approver: &mut dyn Approver,
         make_model: impl FnOnce(&mut Self) -> Result<P>,
     ) -> Result<String> {
@@ -2807,7 +2719,7 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
             ));
         }
         let mut model = make_model(self)?;
-        let out = self.converse(&mut model, &mut input, allow_delegation, approver)?;
+        let out = self.converse(&mut model, &mut input, approver)?;
         self.cancellation.check()?;
         let cleanup = self.history.processes().cleanup();
         self.save_changes()?;
@@ -2968,12 +2880,9 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
         &mut self,
         model: &mut impl Provider,
         input: &mut Vec<PromptItem>,
-        allow_delegation: bool,
         approver: &mut dyn Approver,
     ) -> Result<String> {
-        let delegation = allow_delegation
-            .then(|| Delegation::new(self))
-            .transpose()?;
+        let delegation = Delegation::new(self);
         // Automatic compaction stops for the turn once it no longer helps.
         let policy = std::mem::take(&mut self.reuse_compact);
         let mut auto_compact =
@@ -3386,13 +3295,8 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
                         }
                         program.context_status = self.context_status_json(last_estimate)?;
                         let event = json!({"call_id": call_id});
-                        let (output, timed_out) = self.run_program(
-                            event,
-                            program,
-                            &meter,
-                            delegation.as_ref(),
-                            approver,
-                        )?;
+                        let (output, timed_out) =
+                            self.run_program(event, program, &meter, Some(&delegation), approver)?;
                         tool_timed_out |= timed_out;
                         let output = json!({
                             "type": "function_call_output",
@@ -3817,6 +3721,10 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
                 payload,
                 self.history.cancellation(),
                 config.execution.result_bytes,
+                config
+                    .execution
+                    .hook_timeout_ms()
+                    .map(Duration::from_millis),
             ));
         }
         if !plan.files.is_empty() {
@@ -3851,7 +3759,7 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
                     command: wrapped,
                     reset: false,
                     python: true,
-                    timeout_ms: Some(hooks::TIMEOUT.as_millis() as u64),
+                    timeout_ms: config.execution.hook_timeout_ms(),
                     escalate: false,
                     justification: String::new(),
                     context: json!({}),
@@ -3934,7 +3842,10 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
                             program,
                             self.history.cancellation(),
                             config.execution.result_bytes,
-                            hooks::TIMEOUT,
+                            config
+                                .execution
+                                .hook_timeout_ms()
+                                .map(Duration::from_millis),
                         )
                     },
                 );
@@ -4785,7 +4696,7 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
 
 /// Child agents running in this process. The daemon does not use it.
 pub(crate) struct LocalAgents {
-    max_running: u32,
+    max_running: Option<u32>,
     runs: Mutex<Vec<LocalRun>>,
 }
 
@@ -4832,7 +4743,7 @@ impl Inbox for SharedInbox {
 const OWNER_ENDED: &str = "所有者回合已结束";
 
 impl LocalAgents {
-    fn new(max_running: u32) -> Self {
+    fn new(max_running: Option<u32>) -> Self {
         Self {
             max_running,
             runs: Mutex::new(Vec::new()),
@@ -4878,6 +4789,14 @@ impl LocalAgents {
         worktree: bool,
         group: Option<String>,
     ) -> Result<Value> {
+        if history::slot_meta(&parent.state, &parent.session)?
+            .is_some_and(|s| s.parent.is_some() || s.model_fork)
+        {
+            return Err(crate::host::failure(
+                "denied",
+                "nested delegation is not allowed",
+            ));
+        }
         if detach {
             return Err(crate::host::failure(
                 "invalid",
@@ -4909,10 +4828,12 @@ impl LocalAgents {
             .iter()
             .filter(|run| run.running.load(Ordering::Acquire))
             .count() as u32;
-        if running >= self.max_running {
+        if let Some(limit) = self.max_running
+            && running >= limit
+        {
             return Err(crate::host::failure(
                 "limit",
-                format!("max_running {} reached", self.max_running),
+                format!("max_running {limit} reached"),
             ));
         }
         // An empty name means no name, as for the daemon.
@@ -5118,11 +5039,12 @@ pub(crate) struct Delegation {
     mcp_config: McpConfig,
     skills: Skills,
     hooks: Hooks,
+    max_running: Option<u32>,
 }
 
 impl Delegation {
-    fn new(session: &Session) -> Result<Self> {
-        Ok(Self {
+    fn new(session: &Session) -> Self {
+        Self {
             workspace: session.history.workspace.clone(),
             state: session.history.state.clone(),
             parent_session: session.id().to_owned(),
@@ -5132,7 +5054,8 @@ impl Delegation {
             mcp_config: session.mcp.config().clone(),
             skills: session.skills.clone(),
             hooks: session.hooks.clone(),
-        })
+            max_running: session.local.max_running,
+        }
     }
 
     pub(crate) fn child(
@@ -5160,7 +5083,7 @@ impl Delegation {
             self.mcp_config.clone(),
             self.skills.clone(),
             self.hooks.clone(),
-            0,
+            self.max_running,
         )?;
         if history::session_mode(&self.state, &self.parent_session)? == Mode::Plan {
             session.history.set_mode("mode", Mode::Plan)?;
@@ -5251,7 +5174,7 @@ pub(crate) fn open_spawned(
         config.mcp.clone(),
         Skills::from_config(config),
         Hooks::from_config(config),
-        0,
+        None,
     )?;
     let initial_mode = match mode {
         Some(mode) => Some(mode),
@@ -5383,23 +5306,8 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(night["budget"]["turns"], 160);
-        assert_eq!(time, Some(28_800_000));
-        assert!(
-            prepare_start_auto(
-                Some(goal.clone()),
-                None,
-                &fixed,
-                None,
-                Some(0),
-                None,
-                false,
-                true
-            )
-            .is_err()
-        );
-
-        // Fresh unlimited auto clears turns and time defaults.
+        assert!(night["budget"]["turns"].is_null());
+        assert_eq!(time, None);
         let (payload, report, _, _) = prepare_start_auto(
             Some(goal.clone()),
             None,
@@ -5407,13 +5315,13 @@ mod tests {
             None,
             None,
             None,
-            true,
+            false,
             false,
         )
         .unwrap();
         assert_eq!(report, "auto 0/∞");
-        assert!(payload["budget"]["turns"].is_null(), "{payload}");
-        assert!(payload["budget"]["time_ms"].is_null(), "{payload}");
+        assert!(payload["budget"]["turns"].is_null());
+        assert!(payload["budget"]["time_ms"].is_null());
 
         // Live in-place budget update preserves started_at, turns_used, and spent_usd.
         let existing = crate::history::AutoState {
@@ -5427,6 +5335,20 @@ mod tests {
             turns_used: 4,
             spent_usd: 1.25,
         };
+        let (cleared, _, _, time) = prepare_start_auto(
+            Some(goal.clone()),
+            Some(existing.clone()),
+            &fixed,
+            None,
+            None,
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(time, None);
+        assert!(cleared["budget"]["turns"].is_null());
+        assert!(cleared["budget"]["cost_usd"].is_null());
         let (updated, report, started_at, time_ms) = prepare_start_auto(
             Some(goal),
             Some(existing),
@@ -5746,7 +5668,7 @@ mod tests {
         let mut model = script([vec![escalate], vec![text("done")]]);
         let mut asked = Escalations(0);
         session
-            .turn_from(&mut model, "go", &[], None, None, None, true, &mut asked)
+            .turn_from(&mut model, "go", &[], None, None, None, &mut asked)
             .unwrap();
         assert_eq!(asked.0, 0);
         let output = model.requests[1]["input"]

@@ -143,15 +143,9 @@ impl From<Permissions> for ControlOp {
     }
 }
 
-#[cfg(feature = "local")]
-pub const DEFAULT_AUTO_TURNS: u32 = 20;
-#[cfg(feature = "local")]
-pub const DEFAULT_AUTO_TIME_MS: u64 = 3_600_000;
-
 /// Parse and validate `/auto` budget options shared by CLI and TUI.
 /// `Some(0)` for turns, `"0"`/`"none"`/`"unlimited"` for time, or `Some(0.0)`
-/// for cost clears that limit; `None` keeps the default (or existing value on
-/// update).
+/// for cost clears that limit; `None` preserves an existing budget on update.
 pub fn parse_auto_budget(
     turns: Option<u32>,
     time: Option<&str>,

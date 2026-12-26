@@ -270,9 +270,9 @@ pub struct DaemonRuntimeStats {
     pub acp_sessions_active: usize,
     pub watchers_active: usize,
     pub worktrees_count: usize,
-    pub max_running_agents: u32,
-    pub max_wake_depth: u32,
-    pub max_unattended_wakes: u32,
+    pub max_running_agents: Option<u32>,
+    pub max_wake_depth: Option<u32>,
+    pub max_unattended_wakes: Option<u32>,
 }
 
 /// Result for `daemon/status`.
@@ -1999,6 +1999,14 @@ pub struct AgentSpawnParams {
     /// Optional named ACP agent profile from user configuration (`[agents.profiles.<name>]`).
     #[serde(default)]
     pub profile: Option<String>,
+    #[serde(default)]
+    pub acp_connect_ms: Option<u64>,
+    #[serde(default)]
+    pub acp_idle_ms: Option<u64>,
+    #[serde(default)]
+    pub acp_commands_ms: Option<u64>,
+    #[serde(default)]
+    pub acp_compact_ms: Option<u64>,
     /// Optional initial operating mode (`"build"` or `"plan"`).
     #[serde(default)]
     pub mode: Option<String>,

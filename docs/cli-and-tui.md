@@ -100,7 +100,7 @@
 | `reload` | 重新加载指令文件、记忆、项目信任、技能与 `mcp.json` |
 | `model [--json] [NAME]` / `effort [--json] [LEVEL]` | 查询或切换该会话的模型与推理强度 |
 | `goal [--json] [--check <COMMAND>] [<TEXT>\|clear\|--clear]` | 查看、设置或清除会话目标；`--check` 指定 `goal.done` 的检查命令，省略文本时查看当前目标，`clear` 或 `--clear` 清除 |
-| `auto [--overnight] [--turns <N>] [--time <DURATION>] [--cost <USD>] \| off` | 开启、调整预算或关闭自主模式（也可传 `--off` 关闭；默认 `--turns 20`、`--time 1h`；`--turns 0`、`--time 0\|none\|unlimited`、`--cost 0` 可分别解除对应预算限制；CLI 不接受 `--unlimited` 或 `goal=<TEXT>`，这两项仅在 TUI `/auto` 中支持；已开启时可原地追加或修改预算；允许在 `sandbox = off` 下启动；目标没有检查命令时，以当前目标之后的 Todo 全部完成为结束条件）；开启后会话空闲时立即排入第一轮续跑消息 |
+| `auto [--overnight] [--turns <N>] [--time <DURATION>] [--cost <USD>] \| off` | 开启、调整预算或关闭自主模式（也可传 `--off` 关闭；默认不限轮次、时长和费用；`--turns 0`、`--time 0\|none\|unlimited`、`--cost 0` 可分别解除对应预算限制；CLI 不接受 `--unlimited` 或 `goal=<TEXT>`，这两项仅在 TUI `/auto` 中支持；已开启时可原地追加或修改预算；允许在 `sandbox = off` 下启动；目标没有检查命令时，以当前目标之后的 Todo 全部完成为结束条件）；开启后会话空闲时立即排入第一轮续跑消息 |
 | `compact` | 压缩较早的对话回合 |
 | `refine [--global] [--yes]` | 整理项目或全局记忆并展示 diff，确认后写入 |
 | `distill [--global] [--yes] <GOAL>` | 提取可复用的脚本或技能并展示 diff，确认后写入（默认写入当前项目 `.agents/skills/`；传入 `--global` 时直接写入全局 `<config_dir>/skills/<skill-name>/SKILL.md` 及辅助脚本，无需项目信任） |
@@ -275,12 +275,13 @@ ACP 会话可以补全外部 Agent 声明的命令。与内置命令重名时，
 | 上下文、交接与记忆 | `/context`（查看上下文预算与构成）、`/context history`（展开最近 20 次压缩档案）、`/usage`、`/trace`（查看按回合拆分的 Token、Prompt Cache 命中率与费用明细）、`/fold [<seq>]`、`/unfold`、`/pin <seq>`、`/unpin <seq>`、`/compact [保留要求]`、`/memory [list\|search <词>\|add [--global] <标题> :: <内容>\|mode <auto\|pinned\|off>\|pin <ID>\|unpin <ID>\|delete <ID>]`、`/digest [--save]`（从当前会话提炼阶段记忆摘要）、`/handoff [--open] [--file <路径>]... [--output <路径>] [--through-seq <N>] [--before <N>] [--after <N>] [--format prompt\|bundle] [说明]`（`--open` 生成快照并立即在新标签页中以该上下文启动续接会话）/ `/handoff show <ID> [--output <路径>]`、`/advisor [<问题>]`（创建只读顾问会话评审当前上下文或问题）、`/verify [<说明>]`（经只读 `/btw` 核验最近回复中的 `file:line`、符号与引用真实性）、`/ports [list\|forward <端口> [标签]\|close <ID>]`、`/attention`（查看并跳转跨标签页待审批、阻塞或报错会话）、`/reload`、`/refine [global]`、`/distill [global] <goal>`（支持 `global` / `--global` 写入全局 `<config_dir>/skills/`） |
 | 拷问 | `/grill <主题>`：发送一条普通消息，内容是内置模板，要求模型先调研代码，再用 `praxis.ask_user` 每轮问 1–4 个会实质改变结果的问题（第一个选项是推荐项并说明理由），问到没有未决问题为止，最后输出共识摘要并单独列出未定条目 |
 | 目标 | `/goal`（查看）、`/goal [--check "<COMMAND>"] <text>`（设置）、`/goal clear`（清除） |
-| 夜间持续迭代 | Web 和 TUI 使用 `/overnight time=8h turns=160 cost=10 持续优化并实测性能`。参数放在目标前，省略目标沿用未完成的目标。新任务默认最多 8 小时、160 轮，费用上限可选。每批 Todo 完成后继续推进总目标。`/overnight off` 或 `/auto off` 停止续跑，已启动的持久作业需单独停止。CLI 对已有目标使用 `praxis session <ID> auto --overnight`。 |
+| 夜间持续迭代 | Web 和 TUI 使用 `/overnight time=8h turns=160 cost=10 持续优化并实测性能`。参数放在目标前，省略目标沿用未完成的目标。新任务默认不限时长、轮次和费用。每批 Todo 完成后继续推进总目标。`/overnight off` 或 `/auto off` 停止续跑，已启动的持久作业需单独停止。CLI 对已有目标使用 `praxis session <ID> auto --overnight`。 |
 | 自主模式 | `/auto [unlimited] [turns=20\|0\|none] [time=1h\|0\|none] [cost=<美元>\|0\|none] [<goal>]`（开启或运行中原地更新预算；支持在参数中直接附带目标文本；允许 `sandbox = off` 下开启，且在配额暂停 `quota_park` 与 `/redirect` 期间保留 Auto 状态；目标没有检查命令时，当前目标之后的 Todo 全部完成即结束；遇到 `goal_blocked` 时自动暂停）、`/auto off`（关闭） |
 | Todo | `/todo` |
 | 模式 | `/plan [<任务>]`：无参时切换 build / plan 模式；带 `<任务>` 时直接切入 `plan` 模式并提交规划请求（支持中文等非 ASCII 无空格连写，如 `/plan重构认证`）；`plan` 模式下 sandbox 强制只读并禁用越权，回合进行中无参切换经 `mode_changed` 写入（已处于 `plan` 模式时带 `<任务>` 直接排队，处于 `build` 模式时等待回合结束后再切换） |
 | 权限 | `/permissions`（别名 `/permission`，打开交互设置框，可调整预设与会话级 `network`/`gpu`/`writable_roots`）、`/permissions <只读\|默认\|自动\|完全访问\|read-only\|default\|auto\|full-access> [--network\|--no-network] [--gpu\|--no-gpu] [--writable <DIR>]...`（直接设置）：`只读` 为 read-only + on-request，`默认` 为 workspace-write + on-request，`自动` 为 workspace-write + never，`完全访问` 为 off；回合进行中经 steer 队列由运行中的回合在下次模型请求前写入 `sandbox_changed`，并追加当前有效策略说明 |
-| 环境只读查询 | `/config`、`/skills`、`/mcp` |
+| 环境只读查询 | `/settings` | 在本机编辑 ACP、Hook、Shell 和目标检查的默认超时（毫秒，0 关闭） |
+| `/config`、`/skills`、`/mcp` |
 | 项目信任 | `/trust`（打开选择框，标题显示项目根目录与当前状态）、`/trust on`、`/trust off`；经 `workspace/trust` 记录项目信任状态并重载当前会话的配置；回合进行中不可用 |
 | 直接运行程序 | `!sh <command>`、`!py <code>`：前缀之后（可跨多行）的全部内容作为一个回合在会话的 Bash 或 Python 解释器中运行，不调用模型；与模型的 `shell`、`python` 调用共用同一解释器状态，可用 `/cancel` 取消，模型在下一回合看到运行的程序与结果 |
 

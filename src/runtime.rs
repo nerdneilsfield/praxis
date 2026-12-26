@@ -77,15 +77,11 @@ pub(crate) fn exit_code(status: ExitStatus) -> i32 {
         .unwrap_or(-1)
 }
 
-const DEFAULT_SHELL_TIMEOUT_MS: u64 = 600_000;
-const GOAL_CHECK_TIMEOUT: Duration = Duration::from_secs(600);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 const HTTP_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const IPC_POLL_BACKOFF_MS: [libc::c_int; 4] = [2, 5, 15, 25];
-const MAX_UNLIMITED_LINES: usize = 10_000;
-const MAX_UNLIMITED_BYTES: usize = 4 * 1024 * 1024;
 
 static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
     tokio::runtime::Builder::new_multi_thread()
@@ -129,13 +125,13 @@ struct GoalCheck {
 }
 
 /// Run the goal's check command like a command hook: with the session shell
-/// in the workspace, inside the session's sandbox. It has its own ten-minute
-/// limit and follows `cancel`, which ends with the execution's deadline.
+/// in the workspace, inside the session's sandbox. It shares the calling tool's deadline and cancellation.
 fn run_goal_check(
     history: &History,
     config: &crate::config::SessionConfig,
     command: &str,
     cancel: &Cancellation,
+    timeout_ms: Option<u64>,
 ) -> Result<GoalCheck> {
     let ran = crate::hooks::command(
         command,
@@ -149,7 +145,9 @@ fn run_goal_check(
             "",
             cancel,
             config.execution.result_bytes,
-            GOAL_CHECK_TIMEOUT,
+            Some(timeout_ms.unwrap_or(config.execution.timeouts.goal_check_ms))
+                .filter(|&ms| ms != 0)
+                .map(Duration::from_millis),
         )
     })
     .map_err(|error| host::failure("failed", format!("goal check failed: {error}")))?;
@@ -161,16 +159,9 @@ fn run_goal_check(
         output.push('\n');
     }
     output.push_str(&ran.stderr);
-    let exit_code = match ran.code {
-        Some(code) => code as i32,
-        None => {
-            if !output.is_empty() && !output.ends_with('\n') {
-                output.push('\n');
-            }
-            output.push_str("goal check timed out after 600 seconds\n");
-            124
-        }
-    };
+    let exit_code = ran
+        .code
+        .ok_or_else(|| host::failure("failed", "goal check timed out"))? as i32;
     Ok(GoalCheck { exit_code, output })
 }
 
@@ -536,18 +527,6 @@ fn progress_snapshot<'a>(
     Ok(Some(previous.as_str()))
 }
 
-fn execution_timeout_ms(
-    configured: Option<u64>,
-    requested: Option<u64>,
-    python: bool,
-) -> Option<u64> {
-    configured
-        .into_iter()
-        .chain(requested)
-        .min()
-        .or((!python).then_some(DEFAULT_SHELL_TIMEOUT_MS))
-}
-
 impl Kernels {
     pub(crate) fn clear(&mut self) {
         self.bash = None;
@@ -581,7 +560,16 @@ impl Kernels {
         let options = &config.execution;
         let env_references = &config.env_references()[..];
         let started = Instant::now();
-        let deadline = execution_timeout_ms(options.timeout_ms, program.timeout_ms, program.python)
+        let deadline = options
+            .timeout_ms
+            .into_iter()
+            .chain(
+                program
+                    .timeout_ms
+                    .or_else(|| (!program.python).then_some(options.timeouts.shell_ms))
+                    .filter(|&ms| ms != 0),
+            )
+            .min()
             .and_then(|ms| started.checked_add(Duration::from_millis(ms)));
         let (cancel, deadline) = history.cancellation().follow_with_deadline(deadline);
         history.cancellation().check()?;
@@ -1600,7 +1588,7 @@ impl Kernels {
                                         }
                                         serde_json::to_value(goal)?
                                     }
-                                    Request::GoalDone { summary } => {
+                                    Request::GoalDone { summary, timeout_ms } => {
                                         let goal = history
                                             .goal_state()?
                                             .filter(|goal| !goal.done)
@@ -1625,6 +1613,7 @@ impl Kernels {
                                                     config,
                                                     &command,
                                                     &cancellation,
+                                                    timeout_ms,
                                                 )?;
                                                 if check.exit_code == 0 {
                                                     history.event(
@@ -3621,6 +3610,10 @@ fn serve_agent(
 ) -> Result<()> {
     match req {
         Request::AgentSpawn {
+            acp_connect_ms,
+            acp_idle_ms,
+            acp_commands_ms,
+            acp_compact_ms,
             prompt,
             name,
             model,
@@ -3636,6 +3629,10 @@ fn serve_agent(
                     &history.state,
                     "agent/spawn",
                     AgentSpawnParams {
+                        acp_connect_ms,
+                        acp_idle_ms,
+                        acp_commands_ms,
+                        acp_compact_ms,
                         session_id: history.session.clone(),
                         turn_id: history.turn_id().to_owned(),
                         prompt,
@@ -3669,7 +3666,10 @@ fn serve_agent(
             } else {
                 host::respond(
                     stream,
-                    Err(host::failure("denied", "nested delegation is not allowed")),
+                    Err(host::failure(
+                        "denied",
+                        "agent.spawn needs an active model turn",
+                    )),
                 );
             }
         }
@@ -5979,13 +5979,9 @@ fn output_lines(
     let mut reader = BufReader::new(file);
     let mut lines = Vec::new();
     let mut bytes = Vec::new();
-    let mut total_bytes = 0usize;
     let mut next = offset;
     let mut held = false;
-    while limit.map_or(
-        lines.len() < MAX_UNLIMITED_LINES && total_bytes < MAX_UNLIMITED_BYTES,
-        |n| lines.len() < n,
-    ) {
+    while limit.is_none_or(|n| lines.len() < n) {
         bytes.clear();
         if reader.read_until(b'\n', &mut bytes)? == 0 {
             break;
@@ -5998,7 +5994,6 @@ fn output_lines(
         let line = String::from_utf8_lossy(&bytes);
         if contains.as_ref().is_none_or(|s| line.contains(s)) {
             let text = line.trim_end_matches(['\n', '\r']).to_owned();
-            total_bytes = total_bytes.saturating_add(text.len());
             lines.push(text);
         }
     }
@@ -6066,21 +6061,6 @@ mod tests {
         assert_eq!(snapshot(b"0123456789").as_deref(), Some("56789"));
         assert_eq!(snapshot(b"56789"), None);
         assert_eq!(snapshot(b"\xffxy").as_deref(), Some("�xy"));
-    }
-
-    #[test]
-    fn only_unbounded_shell_calls_get_the_default_deadline() {
-        use super::execution_timeout_ms;
-        assert_eq!(execution_timeout_ms(None, None, false), Some(600_000));
-        assert_eq!(execution_timeout_ms(None, None, true), None);
-        assert_eq!(
-            execution_timeout_ms(None, Some(900_000), false),
-            Some(900_000)
-        );
-        assert_eq!(
-            execution_timeout_ms(Some(900_000), None, false),
-            Some(900_000)
-        );
     }
 
     #[test]

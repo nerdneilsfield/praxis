@@ -2505,14 +2505,18 @@ fn drive_acp_turn(
     let compact_only = matches!(op, TurnOp::Compact { .. });
     if compact_only || policy == crate::ops::ReuseCompact::Always {
         // Some agents publish the command set just after session/new or load.
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let started = Instant::now();
+        let ms = handle.timeouts.acp_commands_ms;
         let commands = loop {
             turn.cancellation.check()?;
             if let Some(commands) = handle.commands() {
                 break commands;
             }
-            if !handle.is_alive() || Instant::now() >= deadline {
+            if !handle.is_alive() {
                 return Err("ACP agent did not advertise commands for this session".into());
+            }
+            if ms != 0 && started.elapsed() >= Duration::from_millis(ms) {
+                return Err(format!("ACP command discovery timed out after {ms} ms").into());
             }
             thread::sleep(Duration::from_millis(25));
         };
@@ -2707,7 +2711,31 @@ fn drive_acp_prompt(
         send_all(&mut guard, Frame::Session(Arc::new(notif)));
     };
 
-    while let Some(ev) = events_rx.blocking_recv() {
+    let idle_ms = if compact {
+        handle.timeouts.acp_compact_ms
+    } else {
+        handle.timeouts.acp_idle_ms
+    };
+    loop {
+        // Start a fresh idle interval after each event, excluding time spent awaiting a user decision.
+        let next = acp_runtime().block_on(async {
+            tokio::select! {
+                event = events_rx.recv() => Ok(event),
+                _ = tokio::time::sleep(Duration::from_millis(idle_ms)), if idle_ms != 0 => Err(()),
+            }
+        });
+        let ev = match next {
+            Ok(Some(ev)) => ev,
+            Ok(None) => break,
+            Err(()) => {
+                let operation = if compact { "compaction" } else { "prompt" };
+                disconnect_err = Some(format!(
+                    "ACP {operation} timed out after {idle_ms} ms without progress"
+                ));
+                handle.abort();
+                break;
+            }
+        };
         use crate::acp_client::AcpEvent;
         let boundary = match &ev {
             AcpEvent::TextDelta(_) => !segment_reasoning.is_empty(),
@@ -6218,19 +6246,15 @@ pub(crate) fn refresh_sessions_for_project_root(svc: &Service, root: &std::path:
     }
 }
 
-fn session_project(svc: &Service, id: &str) -> std::result::Result<String, OpError> {
-    if let Some(slot) = svc.registry.lock().unwrap().get(id) {
-        return Ok(slot.project.clone());
+fn delegation_parent(svc: &Service, id: &str) -> std::result::Result<SessionSlot, OpError> {
+    let parent = slot(&svc.registry, &svc.state, id).map_err(OpError::classify)?;
+    if parent.is_subagent() {
+        return Err(OpError::new(
+            crate::rpc::types::RpcErrorCode::Denied,
+            "nested delegation is not allowed",
+        ));
     }
-    history::slot_meta(&svc.state, id)
-        .map_err(OpError::classify)?
-        .map(|meta| meta.project)
-        .ok_or_else(|| {
-            OpError::new(
-                crate::rpc::types::RpcErrorCode::NotFound,
-                format!("unknown session {id}"),
-            )
-        })
+    Ok(parent)
 }
 
 fn running_children(svc: &Service, project: &str) -> u32 {
@@ -6416,35 +6440,30 @@ pub(crate) fn require_fork(
     caller: &str,
     starts_work: bool,
 ) -> std::result::Result<(), OpError> {
-    if matches!(
-        history::identity(&svc.state, caller).map_err(OpError::classify)?,
-        Some((Some(_), _))
-    ) {
-        return Err(OpError::new(
-            crate::rpc::types::RpcErrorCode::Denied,
-            "nested delegation is not allowed",
-        ));
-    }
+    let project = delegation_parent(svc, caller)?.project;
     if !starts_work {
         return Ok(());
     }
     let agents = svc.agents();
-    if agents.max_unattended_wakes == 0 {
+    if agents.max_unattended_wakes == Some(0) {
         return Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Limit,
             "max_unattended_wakes 0 forbids a fork with a prompt",
         ));
     }
-    let project = session_project(svc, caller)?;
     let max = agents.max_running;
-    if running_children(svc, &project) >= max {
+    if let Some(max) = max
+        && running_children(svc, &project) >= max
+    {
         return Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Limit,
             format!("max_running {max} reached"),
         ));
     }
     let wake_limit = agents.max_wake_depth;
-    if sender_depth(svc, caller) >= wake_limit {
+    if let Some(wake_limit) = wake_limit
+        && sender_depth(svc, caller) >= wake_limit
+    {
         return Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Limit,
             format!("max_wake_depth {wake_limit} reached"),
@@ -6453,22 +6472,17 @@ pub(crate) fn require_fork(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn agent_spawn_op(
     svc: &Service,
-    caller: &str,
-    parent_turn: &str,
-    prompt: &str,
-    name: Option<&str>,
-    model: Option<String>,
-    effort: Option<String>,
-    profile: Option<&str>,
-    mode: Option<&str>,
-    detach: bool,
-    notify: Option<bool>,
-    worktree: bool,
-    group: Option<&str>,
+    params: crate::rpc::types::AgentSpawnParams,
 ) -> std::result::Result<String, OpError> {
+    let caller = params.session_id.as_str();
+    let parent_turn = params.turn_id.as_str();
+    let prompt = params.prompt.as_str();
+    let detach = params.detach.unwrap_or(false);
+    let worktree = params.worktree.unwrap_or(false);
+    let group = params.group.as_deref();
+    let notify = params.notify;
     if prompt.trim().is_empty() {
         return Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Invalid,
@@ -6481,11 +6495,17 @@ pub(crate) fn agent_spawn_op(
             "agent.spawn without a turn id",
         ));
     }
-    let name = name.filter(|name| !name.is_empty());
-    let model = model.filter(|model| !model.is_empty());
-    let effort = effort.filter(|effort| !effort.is_empty());
-    let profile = profile.map(str::trim).filter(|profile| !profile.is_empty());
-    let requested_mode = mode
+    let name = params.name.as_deref().filter(|name| !name.is_empty());
+    let model = params.model.filter(|model| !model.is_empty());
+    let effort = params.effort.filter(|effort| !effort.is_empty());
+    let profile = params
+        .profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|profile| !profile.is_empty());
+    let requested_mode = params
+        .mode
+        .as_deref()
         .map(str::trim)
         .filter(|mode| !mode.is_empty())
         .map(|raw| {
@@ -6493,21 +6513,8 @@ pub(crate) fn agent_spawn_op(
                 .map_err(|e| OpError::new(crate::rpc::types::RpcErrorCode::Invalid, e.to_string()))
         })
         .transpose()?;
-    match history::identity(&svc.state, caller).map_err(OpError::classify)? {
-        Some((Some(_), _)) => {
-            return Err(OpError::new(
-                crate::rpc::types::RpcErrorCode::Denied,
-                "nested delegation is not allowed",
-            ));
-        }
-        Some((None, _)) => {}
-        None => {
-            return Err(OpError::new(
-                crate::rpc::types::RpcErrorCode::NotFound,
-                format!("unknown session {caller}"),
-            ));
-        }
-    }
+    let parent = delegation_parent(svc, caller)?;
+    let project = parent.project;
     if let Some(name) = name
         && history::name_taken(&svc.state, name).map_err(OpError::classify)?
     {
@@ -6516,15 +6523,7 @@ pub(crate) fn agent_spawn_op(
             format!("name {name} is already in use"),
         ));
     }
-    let workspace = history::workspace(&svc.state, caller)
-        .map_err(OpError::classify)?
-        .ok_or_else(|| {
-            OpError::new(
-                crate::rpc::types::RpcErrorCode::NotFound,
-                format!("unknown session {caller}"),
-            )
-        })?;
-    let parent_path = PathBuf::from(&workspace);
+    let parent_path = PathBuf::from(&parent.workspace);
     let parent_cfg = history::stored_config(&svc.state, caller).map_err(OpError::classify)?;
     let config = Config::load_for(
         Options {
@@ -6544,9 +6543,10 @@ pub(crate) fn agent_spawn_op(
         ));
     }
     let agents = svc.agents();
-    let project = session_project(svc, caller)?;
     let max = agents.max_running;
-    if running_children(svc, &project) >= max {
+    if let Some(max) = max
+        && running_children(svc, &project) >= max
+    {
         return Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Limit,
             format!("max_running {max} reached"),
@@ -6554,7 +6554,9 @@ pub(crate) fn agent_spawn_op(
     }
     let parent_depth = sender_depth(svc, caller);
     let wake_limit = agents.max_wake_depth;
-    if parent_depth >= wake_limit {
+    if let Some(wake_limit) = wake_limit
+        && parent_depth >= wake_limit
+    {
         return Err(OpError::new(
             crate::rpc::types::RpcErrorCode::Limit,
             format!("max_wake_depth {wake_limit} reached"),
@@ -6578,7 +6580,6 @@ pub(crate) fn agent_spawn_op(
     let owner = if detach {
         None
     } else {
-        let parent = slot(&svc.registry, &svc.state, caller).map_err(OpError::classify)?;
         let guard = parent.entry.lock().unwrap();
         Some(
             guard
@@ -6617,6 +6618,18 @@ pub(crate) fn agent_spawn_op(
                 return Err(OpError::classify(error));
             }
         };
+        if let Some(ms) = params.acp_connect_ms {
+            spec.timeouts.acp_connect_ms = ms;
+        }
+        if let Some(ms) = params.acp_idle_ms {
+            spec.timeouts.acp_idle_ms = ms;
+        }
+        if let Some(ms) = params.acp_commands_ms {
+            spec.timeouts.acp_commands_ms = ms;
+        }
+        if let Some(ms) = params.acp_compact_ms {
+            spec.timeouts.acp_compact_ms = ms;
+        }
         enrich_acp_launch_spec(svc, &mut spec, &id, &child_ws);
         let child_mode = history::session_mode(&svc.state, &id).unwrap_or(Mode::Build);
         let child_perms = history::session_permissions(&svc.state, &id)
@@ -6629,7 +6642,7 @@ pub(crate) fn agent_spawn_op(
             crate::acp_client::AcpSessionHandle::connect_with_services(
                 spec,
                 None,
-                None,
+                owner.as_ref().map(|turn| turn.cancellation.clone()),
                 acp_permissions(svc, &id, &config),
             ),
         ) {
@@ -6681,7 +6694,9 @@ pub(crate) fn agent_spawn_op(
                 "daemon is stopping",
             ));
         }
-        if running_children(svc, &project) >= max {
+        if let Some(max) = max
+            && running_children(svc, &project) >= max
+        {
             drop(lifecycle);
             acp_runtime().block_on(handle.close());
             session.abandon(&parent_path, worktree);
@@ -7516,7 +7531,9 @@ fn sender_depth(svc: &Service, id: &str) -> u32 {
 }
 
 fn depth_blocked(svc: &Service, send: &AgentSend<'_>) -> bool {
-    send.sender_depth >= svc.agents().max_wake_depth
+    svc.agents()
+        .max_wake_depth
+        .is_some_and(|limit| send.sender_depth >= limit)
 }
 
 fn claim_or_append_send(
@@ -7598,7 +7615,7 @@ fn publish_unattended_limit(svc: &Service, slot: &SessionSlot, guard: &mut Entry
 fn admit_unattended(svc: &Service, slot: &SessionSlot, guard: &mut Entry) -> Result<bool> {
     let max = svc.agents().max_unattended_wakes;
     let count = history::unattended_wakes(&svc.state, &slot.id)?;
-    if count >= max {
+    if max.is_some_and(|limit| count >= limit) {
         publish_unattended_limit(svc, slot, guard)?;
         return Ok(false);
     }
@@ -7608,7 +7625,11 @@ fn admit_unattended(svc: &Service, slot: &SessionSlot, guard: &mut Entry) -> Res
 
 fn over_unattended(svc: &Service, slot: &SessionSlot, guard: &mut Entry) -> Result<bool> {
     let count = history::unattended_wakes(&svc.state, &slot.id)?;
-    if count < svc.agents().max_unattended_wakes {
+    if svc
+        .agents()
+        .max_unattended_wakes
+        .is_none_or(|limit| count < limit)
+    {
         return Ok(false);
     }
     publish_unattended_limit(svc, slot, guard)?;
@@ -7777,8 +7798,9 @@ fn post_queue_inner(
     let agents = svc.agents();
     let slot = slot(&svc.registry, &svc.state, id)?;
     let lifecycle = svc.lifecycle.lock().unwrap();
-    let full =
-        !auto && slot.is_subagent() && running_children(svc, &slot.project) >= agents.max_running;
+    let full = agents.max_running.filter(|&limit| {
+        !auto && slot.is_subagent() && running_children(svc, &slot.project) >= limit
+    });
     if svc.stopping.load(Ordering::Relaxed) {
         return Err("daemon is stopping".into());
     }
@@ -7821,8 +7843,8 @@ fn post_queue_inner(
     if guard.working || (!is_quota_park && guard.queue_paused) {
         return queue_busy_send(svc, &slot, &mut guard, id, send, depth);
     }
-    if full {
-        return Err(format!("max_running {} reached", agents.max_running).into());
+    if let Some(limit) = full {
+        return Err(format!("max_running {limit} reached").into());
     }
     let stored = history::stored_config(&svc.state, id)?;
     let config = Config::load_for(
@@ -7840,7 +7862,10 @@ fn post_queue_inner(
     } else {
         None
     };
-    if unattended.is_some_and(|count| count >= agents.max_unattended_wakes) {
+    if unattended
+        .zip(agents.max_unattended_wakes)
+        .is_some_and(|(count, limit)| count >= limit)
+    {
         if reuse.is_some() {
             return Err("max_unattended_wakes reached".into());
         }
@@ -9740,7 +9765,9 @@ pub(crate) fn session_ask_op(
         let _ = history::delete_question(&svc.state, &id);
         let agents = svc.agents();
         let limit = agents.max_wake_depth;
-        if depth >= limit {
+        if let Some(limit) = limit
+            && depth >= limit
+        {
             return Err(OpError::new(
                 crate::rpc::types::RpcErrorCode::Limit,
                 format!("max_wake_depth {limit} reached"),
@@ -9748,7 +9775,9 @@ pub(crate) fn session_ask_op(
         }
         let cap = agents.max_unattended_wakes;
         let wakes = history::unattended_wakes(&svc.state, &target).map_err(OpError::classify)?;
-        if wakes >= cap {
+        if let Some(cap) = cap
+            && wakes >= cap
+        {
             return Err(OpError::new(
                 crate::rpc::types::RpcErrorCode::Limit,
                 format!("max_unattended_wakes {cap} reached"),
@@ -10595,7 +10624,6 @@ fn drive(
     if !slot.is_subagent() {
         session.kernels = slot.kernels.clone();
     }
-    let allow_delegation = slot.parent.is_none();
     let mut session = Some(session);
     loop {
         let Work {
@@ -10706,7 +10734,6 @@ fn drive(
                                 source_seq,
                                 origin.as_ref(),
                                 source.as_ref(),
-                                allow_delegation,
                                 &mut decider,
                             )
                         }
@@ -12127,6 +12154,7 @@ args = [{fixture:?}]
                         workspace: ws,
                         mcp_servers: Vec::new(),
                         http_mcp_servers: Default::default(),
+                        timeouts: Default::default(),
                         inject_mcp: false,
                     },
                     None,
@@ -13564,15 +13592,15 @@ args = [{fixture:?}]
 
         let svc = test_service(&state, Some(cfg_path.clone()));
         let agents = svc.agents();
-        assert_eq!(agents.max_running, 3);
-        assert_eq!(agents.max_wake_depth, 4);
-        assert_eq!(agents.max_unattended_wakes, 5);
+        assert_eq!(agents.max_running, Some(3));
+        assert_eq!(agents.max_wake_depth, Some(4));
+        assert_eq!(agents.max_unattended_wakes, Some(5));
         assert_eq!(svc.decisions().write.timeout, Some(Duration::from_secs(12)));
         assert_eq!(svc.decisions().write.on_timeout, OnTimeout::Accept);
 
         // Invalid TOML keeps the previously loaded settings.
         fs::write(&cfg_path, "not valid toml = [").unwrap();
-        assert_eq!(svc.agents().max_running, 3);
+        assert_eq!(svc.agents().max_running, Some(3));
         assert_eq!(svc.decisions().write.timeout, Some(Duration::from_secs(12)));
 
         // Valid update with changed length/mtime applies on demand.
@@ -13583,9 +13611,9 @@ args = [{fixture:?}]
         )
         .unwrap();
         let updated_agents = svc.agents();
-        assert_eq!(updated_agents.max_running, 9);
-        assert_eq!(updated_agents.max_wake_depth, 7);
-        assert_eq!(updated_agents.max_unattended_wakes, 11);
+        assert_eq!(updated_agents.max_running, Some(9));
+        assert_eq!(updated_agents.max_wake_depth, Some(7));
+        assert_eq!(updated_agents.max_unattended_wakes, Some(11));
         assert_eq!(svc.decisions().write.timeout, Some(Duration::from_secs(45)));
         assert_eq!(svc.decisions().write.on_timeout, OnTimeout::Deny);
     }

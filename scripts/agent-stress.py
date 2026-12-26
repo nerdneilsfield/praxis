@@ -73,7 +73,7 @@ def mock_model(stack):
     return server.server_port
 
 
-def configure(root, port, rounds):
+def configure(root, port):
     # Gate each fixture's first prompt in a wave, including compact-only prompts.
     source = (ROOT / 'tests/fixtures/acp_echo.py').read_text()
     marker = '        text = prompt_text(params)'
@@ -95,9 +95,6 @@ def configure(root, port, rounds):
 name="local"
 base_url="http://127.0.0.1:{port}/v1"
 api_key_env=""
-[agents]
-max_running=12
-max_unattended_wakes={rounds + 1}
 [agents.profiles.echo]
 name="Echo ACP"
 command={json.dumps(sys.executable)}
@@ -227,7 +224,7 @@ def gone(pid):
 def main(rounds, mixed, interval):
     with tempfile.TemporaryDirectory(dir='/tmp', prefix='px-stress-') as tmp, ExitStack() as stack:
         root = Path(tmp).resolve()
-        config = configure(root, mock_model(stack) if mixed else 1, rounds)
+        config = configure(root, mock_model(stack) if mixed else 1)
         env = dict(HOME=str(root), TMPDIR=str(root), PATH=os.environ['PATH'])
         cmd = [EXE, '--state-dir', root, '--config', config, 'daemon', 'run']
         daemon = subprocess.Popen(cmd, cwd=root, env=env, start_new_session=True)

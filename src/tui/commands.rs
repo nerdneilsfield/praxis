@@ -150,6 +150,7 @@ pub enum Command {
     Dequeue(Option<i64>),
     Drop(DropTarget),
     Query(Query),
+    Settings,
     Auth(AuthCommand),
     /// `/login` without a provider: choose one.
     Login,
@@ -980,6 +981,7 @@ pub fn parse(input: &str) -> Result<Command> {
         "/goal" => goal_command(arg),
         "/auto" => auto_command(arg, false),
         "/overnight" => auto_command(arg, true),
+        "/settings" => bare(Command::Settings),
         "/config" => bare(Command::Query(Query::Config)),
         "/trust" if arg.is_empty() => Ok(Command::Trust(None)),
         "/trust" if arg == "on" => Ok(Command::Trust(Some(true))),
@@ -1618,6 +1620,11 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "/grill",
         "让模型调研后逐轮提问，问清方案 · <主题>",
         "让模型先调研代码、再逐轮提问，直到问清方案 · `/grill <主题>`。\n每轮 1–4 个会实质改变结果的问题，最后输出共识摘要并单列未定条目。",
+    ),
+    (
+        "/settings",
+        "设置默认超时",
+        "设置 ACP、Hook、Shell 和目标检查的超时。0 表示不限。",
     ),
     (
         "/config",

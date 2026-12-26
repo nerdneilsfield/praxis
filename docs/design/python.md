@@ -311,7 +311,7 @@ sleep(seconds: float) -> {"elapsed": float, "woken": bool}
 
 `ask_user` 向用户提结构化问题，对应宿主请求 `user.ask {questions}`，只在 Daemon 托管的回合里可用；`exec --foreground` 下返回 `denied`。`questions` 是列表，每项为 `{"question": str, "header": str?, "options": [{"label": str, "description": str?}]?, "multi": bool = False}`，只传一个 dict 时库把它包成列表，空列表返回 `invalid`。Daemon 为这次提问打开 `kind="question"` 的待决定事项，`decision_opened` 带上 `questions`；用户在 TUI 里逐题作答。有选项的题目单选或多选（`multi`），界面总会多给一项“其他（自由输入）”；省略 `options` 或给空列表的题目是可换行的文本框，切到这道题就直接输入，Enter 确定，Shift+Enter 换行，Esc 拒绝回答。返回值与问题一一对应，每项为 `{"choices": [选中的 label], "text": str | None}`，`text` 是“其他”里输入的内容。用户拒绝、提问超时或回合取消时抛出 `Declined`；程序放弃等待（例如被 `asyncio.timeout` 取消或进程退出），或发出请求的这次执行已经结束（例如 `create_task` 之后没有等待）时，宿主按拒绝结案。等待期间同一程序的其他宿主请求照常处理。
 
-`praxis.goal.set(text)` 写入会话事件 `goal_set`，不接受检查命令参数，模型无法修改检查命令；检查命令只能来自用户的 `/goal --check "…" <text>`、CLI 的 `praxis session <ID> goal --check "…" <text>` 或配置 `[goal].check`。`goal.get()` 返回 `{"text", "check", "done", "summary"}`，没有目标时为 `None`；`check` 是生效的检查命令。`goal.done(summary)` 在工作区以会话的 shell（于 sandbox 内）运行检查命令，没有检查命令时直接写入 `goal_done`；检查命令在本次 `goal.done` 执行的期限内运行，受 `[execution].timeout_ms` 约束，最多 10 分钟，回合取消时停止。通过时写入 `goal_done` 并返回 `{"done": true}`；未通过时返回 `{"done": false, "exitCode": ..., "output": ...}`，`output` 是标准输出接着标准错误，各保留最后 `[execution].result_bytes` 字节，截断时以 `[truncated]` 开头。`goal.block(reason, *, category=None)` 在遇到外部阻碍或需要人类决策时写入 `goal_blocked` 事件暂停自主推进（`/auto` 下回合收尾即以 `blocked: <reason>` 停止）。有未完成目标时，回合开始会在输入末尾追加一条 note，内容是目标原文，有 todo 时附上当前 todo。
+`praxis.goal.set(text)` 写入会话事件 `goal_set`，不接受检查命令参数，模型无法修改检查命令；检查命令只能来自用户的 `/goal --check "…" <text>`、CLI 的 `praxis session <ID> goal --check "…" <text>` 或配置 `[goal].check`。`goal.get()` 返回 `{"text", "check", "done", "summary"}`，没有目标时为 `None`；`check` 是生效的检查命令。`goal.done(summary)` 在工作区以会话的 shell（于 sandbox 内）运行检查命令，没有检查命令时直接写入 `goal_done`；检查命令在本次 `goal.done` 执行的期限内运行，受 `[execution].timeout_ms` 约束，回合取消时停止。通过时写入 `goal_done` 并返回 `{"done": true}`；未通过时返回 `{"done": false, "exitCode": ..., "output": ...}`，`output` 是标准输出接着标准错误，各保留最后 `[execution].result_bytes` 字节，截断时以 `[truncated]` 开头。`goal.block(reason, *, category=None)` 在遇到外部阻碍或需要人类决策时写入 `goal_blocked` 事件暂停自主推进（`/auto` 下回合收尾即以 `blocked: <reason>` 停止）。有未完成目标时，回合开始会在输入末尾追加一条 note，内容是目标原文，有 todo 时附上当前 todo。
 
 `praxis.parent` 每次访问读取环境变量 `PRAXIS_PARENT`。有父会话时环境变量设为父会话 ID，向其调用的 `session_id` 对应固定目标 `"parent"`；顶层会话清除该变量，`parent` 为 `None`。`spawn`（支持 `profile` 派生 `[agents.profiles.<name>]` 定义的外部 ACP Agent）、会话和组的 `send` 默认使用 `notify="auto"`，`group` 省略时子会话加入调用方当前所在组；`worktree=True` 时 Daemon 为子会话分配独立 Git worktree（省略或假时不发送该字段）。`delegate` 同样支持 `profile=None`。
 
@@ -319,7 +319,7 @@ sleep(seconds: float) -> {"elapsed": float, "woken": bool}
 
 `fork(prompt=None, *, name=None, turn_id=None, boundary=None)` 走与 `/fork` 相同的已提交历史分叉路径：复制已完成回合、目标、Todo、模式、sandbox 覆盖与上下文快照，排除未结束回合、收件箱待办与自主模式状态；分叉仍是顶层会话，但记录父会话以便调用方通过 `Agent` 句柄 `wait`、`status`、`send`、`cancel` 和 `events` 控制它。`name` 给分叉设置全局唯一名称；`prompt` 非空时作为分叉会话的第一条消息并立即启动一个回合，返回的 `Agent.wait()` 等待该回合；`turn_id` 与 `boundary`（如 `"before"`）控制分叉位置，返回句柄另附 `turn_id`、`boundary`、`through_seq` 与 `draft`。该接口需要 Daemon，`exec --foreground` 下返回 `denied`。
 
-`praxis.auto.start(goal=None, *, check=None, turns=None, time=None, cost=None)` 请求用户批准为当前会话开启自主模式，对应 `kind="auto"` 待决定事项，受 `[decisions.auto]` 的超时规则约束（默认到期拒绝）。`goal` 省略时使用当前未完成目标；提供时先校验非空并可在批准后覆盖目标，`check` 可覆盖该目标的检查命令；预算默认 `turns=20`、`time=1h`，`time` 可用 `humantime` 字符串或秒数，`cost` 为正的美元上限。目标、sandbox、预算和是否已在自主模式都在打开决定前检查。只有用户接受后才写入 `goal_set`（如有覆盖）与 `auto_started`，本回合结束后由 Daemon 按正常自主模式续跑；拒绝、超时或回合取消抛出 `Declined`。`await praxis.auto.stop()` 无需批准，写入 `auto_stopped`（`reason="stopped by model"`）；`auto.start` 需要 Daemon（`exec --foreground` 下返回 `denied`），`auto.stop` 不需要。
+`praxis.auto.start(goal=None, *, check=None, turns=None, time=None, cost=None)` 请求用户批准为当前会话开启自主模式，对应 `kind="auto"` 待决定事项，受 `[decisions.auto]` 的超时规则约束（默认到期拒绝）。`goal` 省略时使用当前未完成目标；提供时先校验非空并可在批准后覆盖目标，`check` 可覆盖该目标的检查命令；默认不限时长、轮次和费用，`time` 可用 `humantime` 字符串或秒数，`cost` 为正的美元上限。目标、sandbox、预算和是否已在自主模式都在打开决定前检查。只有用户接受后才写入 `goal_set`（如有覆盖）与 `auto_started`，本回合结束后由 Daemon 按正常自主模式续跑；拒绝、超时或回合取消抛出 `Declined`。`await praxis.auto.stop()` 无需批准，写入 `auto_stopped`（`reason="stopped by model"`）；`auto.start` 需要 Daemon（`exec --foreground` 下返回 `denied`），`auto.stop` 不需要。
 
 `praxis.refine(global_=False)` 与 `praxis.distill(goal, global_=False)` 把与 `/refine [global]`、`/distill [global] <goal>` 相同的独立回合排到当前回合之后：当前会话写入者在当前回合正常结束后把 `turn_started` 的 kind 记为 `refine` 或 `distill` 并运行原有流程，模型提议的记忆或脚本、技能文件差异仍分别经 `[decisions.write]` 的 `kind="write"` 决定由用户逐个接受（`distill(..., global_=True)` 将技能文件写入全局 `<config_dir>/skills/`，无需项目信任）；当前回合取消、失败或被重定向时排队请求丢弃。调用立即返回 `"queued refine"` 或 `"queued distill"`，需要 Daemon，`exec --foreground` 下返回 `denied`；`distill` 的空目标返回 `invalid`。
 
@@ -364,7 +364,7 @@ print(receipt)
 
 文件放在全局 `config.toml` 同级的 `hooks/` 目录，或项目根目录的 `.praxis/hooks/`（仅项目受信任时加载）。`before_execution` 与 `after_execution` 惰性启动并复用会话级常驻 `hook_kernels`（在 `[sandbox]` 沙盒内运行，每次事件在隔离的 `_ns` 字典中加载并执行钩子函数，结束时关闭临时事件循环并恢复 `cwd`；超时、异常/非零退出或配置重载 `/reload` 时重置 `hook_kernels`）；`turn_end` 每次新建独立 `python3` 进程。钩子按路径顺序加载每个文件、把 `praxis` 放进全局命名空间并调用对应函数，函数可以是 `async def`。一个文件抛出异常不影响其他文件，回溯作为该钩子的输出。
 
-返回值决定会话怎么做：字符串是给模型的 note（`before_execution`、`after_execution` 的 note 紧跟程序输出，`turn_end` 的只展示给用户）；`{"block": "原因"}` 在 `before_execution` 阻止程序运行，在 `turn_end` 让模型带着原因继续当前回合，在 `after_execution` 只作为 note；`None` 无事。超过 60 秒未结束的解释器被停止。
+返回值决定会话怎么做：字符串是给模型的 note（`before_execution`、`after_execution` 的 note 紧跟程序输出，`turn_end` 的只展示给用户）；`{"block": "原因"}` 在 `before_execution` 阻止程序运行，在 `turn_end` 让模型带着原因继续当前回合，在 `after_execution` 只作为 note；`None` 无事。钩子使用配置的执行超时。
 
 例如在每次程序运行之后格式化改动过的 Rust 文件，并在模型忘记限制并行度时拦住它：
 
@@ -469,3 +469,15 @@ Daemon 按发送方、目标会话和回合去重。成功等待子 Agent 或从
 Event 提供 seq、turn_id、at、kind、text 和 payload。calls 只查 execution_finished，
 ToolCall 还包含 turn_id、at、error 和 timed_out。`output` 是最多保留 512 个字符的 `CallOutput` 预览字符串（存在 `outputId` 时可继续调用 `.lines()`、`.tail()`、`.search()` 读取完整归档），错误同样截断至 512 字符，缺失的工具元数据为 None。
 持续订阅用 `peer.events(after=seq)`。这些读取沿用原有会话可见范围。
+
+
+### 按任务设置超时
+
+`praxis.spawn` 和 `praxis.delegate` 创建 ACP 连接时可传 `connect_timeout`、`commands_timeout`、`idle_timeout` 和 `compact_timeout`。Python 参数以秒计，省略继承全局设置，传 `0` 关闭对应计时。重连时重新读取配置。
+
+```python
+child = await praxis.spawn("运行集成测试", profile="codex", connect_timeout=60, idle_timeout=1800)
+result = await child.wait()
+```
+
+`await praxis.goal.done(summary, timeout=120)` 单独设置目标检查命令的期限。`praxis.output.lines` 默认返回 500 行，按 `page.nextOffset` 续读，显式 `limit=None` 读取全部匹配行。

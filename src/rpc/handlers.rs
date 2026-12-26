@@ -5243,22 +5243,7 @@ pub(super) fn agent_spawn(
     svc: &Service,
     params: AgentSpawnParams,
 ) -> std::result::Result<AgentSpawnResult, ErrorObjectOwned> {
-    let session_id = daemon::agent_spawn_op(
-        svc,
-        &params.session_id,
-        &params.turn_id,
-        &params.prompt,
-        params.name.as_deref(),
-        params.model,
-        params.effort,
-        params.profile.as_deref(),
-        params.mode.as_deref(),
-        params.detach.unwrap_or(false),
-        params.notify,
-        params.worktree.unwrap_or(false),
-        params.group.as_deref(),
-    )
-    .map_err(map_op_err)?;
+    let session_id = daemon::agent_spawn_op(svc, params).map_err(map_op_err)?;
     Ok(AgentSpawnResult { session_id })
 }
 

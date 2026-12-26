@@ -8,7 +8,7 @@ description: Read before calling the host from Bash with `praxis host ...` (outp
 Works in both interpreters and in programs they start (Bash children inherit the host channel; a Python subprocess needs `pass_fds=[99]`). Every command prints JSON. It only works inside a running program. In Python prefer the `praxis` module (`praxis-python`, `praxis-agents`).
 
 ```
-praxis host output lines ID [--offset BYTES] [--contains TEXT] [--limit N]
+praxis host output lines ID [--offset BYTES] [--contains TEXT] [--limit N | --all]  # default 500 lines
 praxis host history read [--after SEQ] [--limit N]
 praxis host history search QUERY [--session ID] [--project DIR] [--group NAME] [-k KIND] [-v EXCLUDE] [--since TIME] [--until TIME] [--sort recent|relevance] [--before CURSOR] [-n|--limit N]
 praxis host history around SEQ [--session ID] [--before N] [--after N]

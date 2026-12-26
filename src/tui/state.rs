@@ -336,6 +336,7 @@ pub enum Effect {
     Providers,
     Login(AuthCommand),
     /// A login form was filled in.
+    Settings,
     Form(FormKind, Vec<String>),
     Copy(String),
     DiagramRender(super::vector_diagram::DiagramJob),
@@ -5644,6 +5645,7 @@ impl Tab {
                 | Command::New
                 | Command::Terminal
                 | Command::Close
+                | Command::Settings
                 | Command::Login
                 | Command::Models { .. }
                 | Command::Permissions
@@ -6030,6 +6032,7 @@ impl Tab {
                 self.popups.push(Popup::Jobs(JobsView::new()));
                 Vec::new()
             }
+            Command::Settings => vec![Effect::Settings],
             Command::Auth(command) => vec![Effect::Login(command)],
             Command::Login => vec![Effect::Providers],
             Command::Models { refresh } => vec![Effect::Models {

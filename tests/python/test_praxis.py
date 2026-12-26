@@ -598,8 +598,10 @@ class PraxisTests(unittest.IsolatedAsyncioTestCase):
             raise AssertionError(op)
 
         async with FakeHost(reply) as host:
-            child = await praxis.spawn("inspect repo", name="ext", profile="codex")
-            ans = await praxis.delegate("quick check", profile="codex")
+            child = await praxis.spawn("inspect repo", name="ext", profile="codex", connect_timeout=1.5)
+            ans = await praxis.delegate("quick check", profile="codex", idle_timeout=0)
+        self.assertEqual(host.requests[0][1]["acp_connect_ms"], 1500)
+        self.assertEqual(host.requests[1][1]["acp_idle_ms"], 0)
         self.assertEqual(child.id, "c-acp")
         self.assertEqual(ans, "acp ok")
         self.assertEqual(host.requests[0][1]["profile"], "codex")

@@ -3718,6 +3718,39 @@ impl Driver {
                         Some("远程模式下不支持登录，请在远程主机上运行 praxis auth login".into());
                 }
             }
+            Effect::Settings => {
+                #[cfg(feature = "local")]
+                if cfg.remote.is_none() {
+                    match crate::config::Timeouts::load(&cfg.config_path) {
+                        Ok(t) => {
+                            let fields = [
+                                ("ACP 连接与配置", t.acp_connect_ms),
+                                ("ACP 命令目录", t.acp_commands_ms),
+                                ("ACP 对话空闲", t.acp_idle_ms),
+                                ("ACP 压缩空闲", t.acp_compact_ms),
+                                ("Hook", t.hook_ms),
+                                ("Shell", t.shell_ms),
+                                ("目标检查", t.goal_check_ms),
+                            ]
+                            .into_iter()
+                            .map(|(label, ms)| Field {
+                                label,
+                                value: ms.to_string(),
+                                secret: false,
+                            })
+                            .collect();
+                            self.app.popups.push(Popup::Form(Form::new(
+                                FormKind::Timeouts,
+                                "默认超时 · 毫秒 · 0 不限".into(),
+                                fields,
+                            )));
+                        }
+                        Err(e) => self.app.error(e.to_string()),
+                    }
+                    return;
+                }
+                self.app.error("请在运行 daemon 的主机上打开 /settings");
+            }
             Effect::Login(command) => {
                 #[cfg(feature = "local")]
                 if cfg.remote.is_some() {
@@ -5024,6 +5057,29 @@ impl Driver {
     fn form(&mut self, kind: FormKind, values: Vec<String>) {
         let path = self.app.cfg.config_path.clone();
         match kind {
+            FormKind::Timeouts => {
+                let parsed = values
+                    .iter()
+                    .map(|s| s.trim().parse::<u64>())
+                    .collect::<std::result::Result<Vec<_>, _>>();
+                let Ok(ms) = parsed else {
+                    self.app.error("请输入非负整数毫秒数");
+                    return;
+                };
+                let t = crate::config::Timeouts {
+                    acp_connect_ms: ms[0],
+                    acp_commands_ms: ms[1],
+                    acp_idle_ms: ms[2],
+                    acp_compact_ms: ms[3],
+                    hook_ms: ms[4],
+                    shell_ms: ms[5],
+                    goal_check_ms: ms[6],
+                };
+                match t.save(&path) {
+                    Ok(()) => self.app.notice("已保存，适用于新会话和新 ACP 连接"),
+                    Err(e) => self.app.error(e.to_string()),
+                }
+            }
             FormKind::ApiKey {
                 label,
                 provider,

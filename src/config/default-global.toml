@@ -1,5 +1,15 @@
 # 下面写出的值与省略时相同。没有默认值，或者“不设置”本身有含义的键只写在注释里。
 
+# TUI /settings 可编辑。单位为毫秒，0 关闭该项默认超时。
+[timeouts]
+acp_connect_ms = 30000
+acp_commands_ms = 5000
+acp_idle_ms = 900000
+acp_compact_ms = 120000
+hook_ms = 60000
+shell_ms = 0
+goal_check_ms = 0
+
 [execution]
 shell = "/bin/bash"
 result_bytes = 16384
@@ -61,15 +71,16 @@ max_files = 7
 [agents]
 # 列出和启动 ACP Agent 时探测本机命令，手动配置的同名 profile 优先。
 discover_acp = true
-max_running = 12
-max_wake_depth = 6
-max_unattended_wakes = 50
+# max_running = 12
+# max_wake_depth = 6
+# max_unattended_wakes = 50
 
 # 外部 ACP Agent 配置（供 TUI `/agent`、`Ctrl+X a`、Web 和 `agent.spawn(profile=...)` 使用）。
 # [agents.profiles.opencode]
 # name = "OpenCode"
 # command = "opencode"
 # args = ["acp"]
+# http_mcp = ["docs"]  # 只向该适配器传递列出的 HTTP 服务及其认证头
 # inject_mcp = true  # 默认 true：自动注入 Praxis stdio MCP server，设为 false 可禁用
 #
 # [agents.profiles.kimi]

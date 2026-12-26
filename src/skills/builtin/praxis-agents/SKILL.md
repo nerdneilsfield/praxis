@@ -58,7 +58,9 @@ print(await left.wait(), await right.wait())
 done = await praxis.wait([left, right], any=False, timeout=600)   # Agents that finished; any=True returns on the first
 ```
 
-Wait inside the same program that needs the answer: a coroutine unfinished at the end of a program does not continue. A child that is not detached is cancelled when the parent's turn ends; work that must outlive the parent's turn needs `detach=True`. Children are limited by `[agents].max_running` (default 12) and `max_wake_depth` (default 6); `spawn` is refused when either limit is reached (`LimitExceeded` or an error naming the limit).
+Only the main agent can spawn or fork. Spawned agents and model-created forks must return follow-up work to the main agent.
+
+Wait inside the same program that needs the answer: a coroutine unfinished at the end of a program does not continue. A child that is not detached is cancelled when the parent's turn ends; work that must outlive the parent's turn needs `detach=True`. Users can set `[agents].max_running`, `max_wake_depth` and `max_unattended_wakes` (unlimited by default); `spawn` is refused when a limit is reached (`LimitExceeded` or an error naming the limit).
 
 `worktree=True` gives the child its own git worktree and branch (`praxis/<name>`) from the current `HEAD`, so parallel children do not overwrite each other. Uncommitted changes are not carried over. The completion note names the branch and commit count; merging is up to you or the user.
 
@@ -148,3 +150,5 @@ Use `page = await peer.history(limit=20)`
 for recent events. Both methods return ascending seq order (limit 1–100).
 For a nonempty page, pass `before=page[0].seq` for older rows or
 `after=page[-1].seq` for newer ones. Use `peer.events(after=seq)` to keep listening.
+
+For ACP profiles, `spawn` and `delegate` accept `connect_timeout`, `commands_timeout`, `idle_timeout`, and `compact_timeout` in seconds. Omit to inherit settings. Zero disables that timer. Choose a longer idle interval for quiet jobs. `wait(timeout=...)` controls only the wait.

@@ -1,42 +1,45 @@
 use super::{McpServer, McpTransport};
-use agent_client_protocol::v1::schema::{McpServer as AcpServer, McpServerHttp};
+use agent_client_protocol::v1::schema::{HttpHeader, McpServer as AcpServer, McpServerHttp};
 use std::collections::BTreeMap;
-use url::Url;
 
-/// Select literal endpoints before load_mcp expands host environment variables.
-/// Keep authenticated servers on the host and reserve the local bridge name.
-pub(super) fn endpoints(servers: &BTreeMap<String, McpServer>) -> BTreeMap<String, String> {
+pub(super) fn endpoints(servers: &BTreeMap<String, McpServer>) -> Vec<McpServerHttp> {
     servers
         .iter()
         .filter_map(|(name, server)| {
-            let raw = server.url.as_deref()?;
+            let url = server.url.as_ref()?;
+            // The stdio bridge already uses the name praxis.
             if name == "praxis"
                 || server.enabled == Some(false)
                 || server.transport == Some(McpTransport::Stdio)
                 || server.command.is_some()
-                || !server.headers.is_empty()
-                || raw.contains('$')
+                || !matches!(
+                    url.split_once(':')?.0.to_ascii_lowercase().as_str(),
+                    "http" | "https"
+                )
             {
                 return None;
             }
-            let url = Url::parse(raw).ok()?;
-            if !matches!(url.scheme(), "http" | "https")
-                || !url.username().is_empty()
-                || url.password().is_some()
-                || url.query().is_some()
-                || url.fragment().is_some()
-            {
-                return None;
-            }
-            Some((name.clone(), url.into()))
+            let headers = server
+                .headers
+                .iter()
+                .map(|(k, v)| HttpHeader::new(k, v))
+                .collect();
+            Some(McpServerHttp::new(name, url).headers(headers))
         })
         .collect()
 }
 
-pub(crate) fn http_servers(servers: &BTreeMap<String, String>) -> impl Iterator<Item = AcpServer> {
+// Resolve headers only once the agent has negotiated HTTP support.
+pub(crate) fn http_servers(servers: Vec<McpServerHttp>) -> crate::Result<Vec<AcpServer>> {
     servers
-        .iter()
-        .map(|(name, url)| AcpServer::Http(McpServerHttp::new(name, url)))
+        .into_iter()
+        .map(|mut server| {
+            for header in &mut server.headers {
+                header.value = super::resolve_config_value(&header.value)?;
+            }
+            Ok(AcpServer::Http(server))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -47,7 +50,7 @@ mod tests {
     use std::{collections::BTreeSet, fs};
 
     #[test]
-    fn launch_only_forwards_enabled_literal_http_endpoints() {
+    fn launch_forwards_enabled_http_urls_and_headers() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let config = json!({"mcpServers": {
@@ -56,7 +59,7 @@ mod tests {
             "praxis": {"url": "https://example.invalid/mcp"},
             "off": {"enabled": false, "url": "https://example.invalid/mcp"},
             "stdio": {"command": "fake", "url": "https://example.invalid/mcp"},
-            "private": {"url": "https://example.invalid/mcp", "headers": {"X-Key": "secret"}},
+            "private": {"url": "https://example.invalid/mcp", "headers": {"X-Key": "${PRAXIS_TEST_MISSING:-secret}"}},
             "auth": {"url": "https://user:secret@example.invalid/mcp"},
             "query": {"url": "https://example.invalid/mcp?key=secret"},
             "fragment": {"url": "https://example.invalid/mcp#secret"},
@@ -82,12 +85,22 @@ mod tests {
         };
         agents.profiles.insert("test".into(), profile);
         let launch = agents.resolve_acp_launch("test", root.into()).unwrap();
-        let wire = http_servers(&launch.http_mcp_servers).collect::<Vec<_>>();
+        assert!(launch.http_mcp_servers.is_empty());
+        agents.profiles.get_mut("test").unwrap().http_mcp =
+            ["auth", "env", "fragment", "local", "private", "query"]
+                .map(String::from)
+                .to_vec();
+        let launch = agents.resolve_acp_launch("test", root.into()).unwrap();
+        let wire = http_servers(launch.http_mcp_servers).unwrap();
         assert_eq!(
             serde_json::to_value(wire).unwrap(),
             json!([
+                {"type":"http", "name":"auth", "url":"https://user:secret@example.invalid/mcp", "headers":[]},
+                {"type":"http", "name":"env", "url":"https://example.invalid/secret", "headers":[]},
+                {"type":"http", "name":"fragment", "url":"https://example.invalid/mcp#secret", "headers":[]},
                 {"type":"http", "name":"local", "url":"http://localhost:1234/mcp", "headers":[]},
-                {"type":"http", "name":"public", "url":"https://example.invalid/mcp", "headers":[]}
+                {"type":"http", "name":"private", "url":"https://example.invalid/mcp", "headers":[{"name":"X-Key","value":"secret"}]},
+                {"type":"http", "name":"query", "url":"https://example.invalid/mcp?key=secret", "headers":[]}
             ])
         );
         agents.profiles.get_mut("test").unwrap().inject_mcp = Some(false);

@@ -1795,6 +1795,16 @@ fn usage_persists_across_turns_guards_context_tokens_and_computes_cache_rate() {
 }
 
 #[test]
+fn settings_opens_without_starting_a_turn() {
+    let mut app = app();
+    app.editor.set("/settings");
+    assert!(matches!(
+        app.key(key(KeyCode::Enter)).as_slice(),
+        [(_, Effect::Settings)]
+    ));
+}
+
+#[test]
 fn auth_status_runs_during_a_turn() {
     let mut app = app();
     app.busy = true;

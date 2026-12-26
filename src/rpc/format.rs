@@ -483,11 +483,16 @@ pub(crate) fn daemon_runtime_lines(rt: &DaemonRuntimeStats) -> Vec<String> {
         rt.worktrees_count,
     ));
 
-    if rt.max_running_agents > 0 || rt.max_wake_depth > 0 || rt.max_unattended_wakes > 0 {
-        lines.push(format!(
-            "agents max_running {} · max_wake_depth {} · max_unattended_wakes {}",
-            rt.max_running_agents, rt.max_wake_depth, rt.max_unattended_wakes,
-        ));
+    let limits = [
+        ("max_running", rt.max_running_agents),
+        ("max_wake_depth", rt.max_wake_depth),
+        ("max_unattended_wakes", rt.max_unattended_wakes),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| value.map(|n| format!("{name} {n}")))
+    .collect::<Vec<_>>();
+    if !limits.is_empty() {
+        lines.push(format!("agents {}", limits.join(" · ")));
     }
     lines
 }
@@ -755,9 +760,9 @@ mod tests {
             acp_sessions_active: 1,
             watchers_active: 4,
             worktrees_count: 5,
-            max_running_agents: 12,
-            max_wake_depth: 6,
-            max_unattended_wakes: 50,
+            max_running_agents: Some(12),
+            max_wake_depth: Some(6),
+            max_unattended_wakes: Some(50),
         };
         let full = daemon_status_report(&status);
         for needle in [

@@ -321,7 +321,7 @@ pub struct RecalledMemory {
     pub score: f64,
 }
 
-fn ensure_memory_columns(db: &Connection) -> Result<()> {
+pub(crate) fn ensure_memory_columns(db: &Connection) -> Result<()> {
     let mut stmt = db.prepare("PRAGMA table_info(memories)")?;
     let cols: HashSet<String> = stmt
         .query_map([], |row| row.get::<_, String>(1))?
@@ -363,20 +363,12 @@ fn open_existing_db(state: &Path) -> Result<Option<PooledConnection>> {
     if !state.join("history.db").exists() {
         return Ok(None);
     }
-    let db = open_state(state)?;
-    ensure_memory_columns(&db)?;
-    Ok(Some(db))
+    open_state(state).map(Some)
 }
 
 fn open_or_init_db(state: &Path) -> Result<PooledConnection> {
-    let db = if state.join("history.db").exists() {
-        open_state(state)?
-    } else {
-        fs::create_dir_all(state)?;
-        connect(&state.canonicalize()?)?
-    };
-    ensure_memory_columns(&db)?;
-    Ok(db)
+    fs::create_dir_all(state)?;
+    connect(&state.canonicalize()?)
 }
 
 fn normalize_workspace_path(path: &Path) -> Result<String> {

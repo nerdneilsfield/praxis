@@ -168,10 +168,10 @@ Web 网关（`praxis web`）额外读取以下环境变量（命令行同名参�
 | `[model].context_window` | `128000` | 默认模型上下文窗口大小（须大于 `0` 且大于 `reserve_output_tokens`） |
 | `[model].reserve_output_tokens` | `16384` | 为响应预留的输出上限，须小于 `context_window` |
 | `[execution].shell` | `"/bin/bash"` | 执行 Shell 命令使用的解释器路径 |
-| `[execution].timeout_ms` | 未设置 | 单次执行、MCP 调用与同步委派共享的超时上限（毫秒）。与调用参数同时设置时取较短值。两者均未设置时，前台 Shell 默认 10 分钟，Python 无默认时限。长时间构建可在调用时指定更长时限。 |
+| `[execution].timeout_ms` | 未设置 | 单次执行、MCP 调用与同步委派共享的超时上限（毫秒）。与调用参数同时设置时取较短值。两者均未设置时不限时。 |
 | `[execution].result_bytes` | `16384` | 单次执行返回截断字节上限 |
 | `[execution].env_exclude` | `[]` | 从模型进程与本地 MCP 子进程中移除的环境变量名列表，支持 `*` 通配 |
-| `[goal].check` | 未设置 | 用户在设置目标时未指定检查命令时，`goal.done` 默认运行的检查命令；在工作区经会话 shell 于 sandbox 内执行，在本次 `goal.done` 执行的期限内运行，受 `[execution].timeout_ms` 约束，最多 10 分钟 |
+| `[goal].check` | 未设置 | 用户在设置目标时未指定检查命令时，`goal.done` 默认运行的检查命令；在工作区经会话 shell 于 sandbox 内执行，在本次 `goal.done` 执行的期限内运行，受 `[execution].timeout_ms` 约束 |
 | `[context].auto_compact` | `0.1` | 按模型总 `context_window` 计算主动压缩阈值：预留空间取 `round(context_window * auto_compact)` 与最小保留下限 `min(16384, context_window / 4)` 中的较大值，输入达到 `context_window - 预留空间` 时触发；触发后先尝试折叠较早的未折叠工具输出，折叠后仍超阈值再执行压缩。设为 `0` 仅关闭主动阈值压缩，上游返回上下文超长时仍启用三阶段溢出恢复（模型摘要 → 全部工具输出折叠加摘要 → 紧急本地摘要）。取值须在 `[0, 1)` 内，见 [Core](design/core.md#折叠压缩与用户原话) |
 | `[web].mode` | `"auto"` | 联网搜索与抓取模式：`"auto"`（优先托管搜索或 MCP，不可用时回退本地后端）、`"hosted"`、`"mcp"`、`"praxis"`、`"off"` |
 | `[web].backend` | 未设置 | `[web].mode` 回退到本地模式时使用的搜索后端 ID（如 `"tavily"`、`"brave"`、`"serper"`） |
@@ -196,11 +196,11 @@ Web 网关（`praxis web`）额外读取以下环境变量（命令行同名参�
 | `[log].file` | `<state_dir>/logs/praxis.log` | 日志输出文件基础路径，支持 `~` 与环境变量展开；可由 `PRAXIS_LOG_FILE` 覆盖。文件级别为 `off` 时不创建文件。Unix 下日志目录权限设为 `0700`、日志文件设为 `0600`，文件行内带 `[pid=<N>]` 进程标识；`daemon/logs` RPC 仅限本机访问 |
 | `[log].rotation` | `"daily"` | 日志轮转策略：`"daily"`（按天，生成如 `praxis.2026-12-17.log`）、`"hourly"`（按小时，生成如 `praxis.2026-12-17-21.log`）或 `"never"`（直接写入目标文件名） |
 | `[log].max_files` | `7` | 保留的轮转日志文件数量；`0` 表示不自动清理旧文件 |
-| `[agents].max_running` | `12` | 全局同时运行中的子会话数量上限 |
-| `[agents].max_wake_depth` | `6` | 由用户回合触发的跨会话连锁唤醒深度上限 |
-| `[agents].max_unattended_wakes` | `50` | 自上次用户消息后，允许由其他会话自动唤醒开启回合的最大次数 |
+| `[agents].max_running` | 不限 | 全局同时运行中的子会话数量上限 |
+| `[agents].max_wake_depth` | 不限 | 由用户回合触发的跨会话连锁唤醒深度上限 |
+| `[agents].max_unattended_wakes` | 不限 | 自上次用户消息后，允许由其他会话自动唤醒开启回合的最大次数 |
 | `[agents].discover_acp` | `true` | 列出和启动 ACP Agent 时探测 daemon 所在机器的可执行文件。设为 `false` 时只使用显式配置，`init --global --update` 也会跳过探测结果 |
-| `[agents.profiles.<name>]` | 空 | 命名外部 ACP Agent 配置（`name`、`command`、`args`、`env`、`inject_mcp`），同名配置优先于自动探测结果。模型与客户端只能按 profile 名引用，不能传任意命令或密钥。`inject_mcp` 默认 `true`，自动向外部 ACP Agent 注入 Praxis stdio MCP（`praxis mcp serve`），设为 `false` 可禁用 |
+| `[agents.profiles.<name>]` | 空 | 命名外部 ACP Agent 配置（`name`、`command`、`args`、`env`、`inject_mcp`），同名配置优先于自动探测结果。模型与客户端只能按 profile 名引用，不能传任意命令或密钥。`inject_mcp` 默认 `true`，自动向外部 ACP Agent 注入 Praxis stdio MCP（`praxis mcp serve`），HTTP 服务默认不转交。用 `http_mcp = ["docs"]` 指定要传递的服务，适配器将收到所列服务的 URL 和解析后的请求头（包括认证信息）。设为 `false` 可禁用注入 |
 | `[decisions.write].timeout` | 未设置 | 写入审批等待人工应答的超时时长（`humantime` 格式，如 `"20m"`、`"90s"`） |
 | `[decisions.write].on_timeout` | `"deny"` | 写入超时后的自动结论，取 `"accept"` 或 `"deny"` |
 | `[decisions.undo].timeout` | 未设置 | 撤销确认等待应答的超时时长 |
@@ -259,9 +259,9 @@ timeout = "10m"
 on_timeout = "deny"
 
 [agents]
-max_running = 12
-max_wake_depth = 6
-max_unattended_wakes = 50
+# max_running = 12
+# max_wake_depth = 6
+# max_unattended_wakes = 50
 
 [agents.profiles.codex]
 name = "Codex CLI"
@@ -386,7 +386,7 @@ command = "git diff --quiet --name-only --diff-filter=ACM HEAD -- '*.rs' || carg
 | 退出码 0 | 标准输出非空时，作为 note 紧跟程序输出交给模型；为空则无事 |
 | 退出码 2 | `before_execution`：程序不运行，stderr 为原因；`turn_end`：回合不结束，stderr 作为 note 让模型继续；`after_execution`：程序已经运行，stderr 作为 note |
 | 其他退出码 | 不影响会话，stderr（为空时取标准输出）作为 note 交给模型 |
-| 超过 60 秒或无法启动 | 被停止，说明作为 note 交给模型 |
+| 超过配置的执行时限或无法启动 | 被停止，说明作为 note 交给模型 |
 
 用户用 `!sh`、`!py` 直接运行程序（不经过模型）时没有模型读取 note，`before_execution` 与 `after_execution` 的输出改为写成 `hook_output` 事件展示给用户；`turn_end` 的输出只有让模型继续的原因会交给模型，其余同样写成 `hook_output` 事件。
 
@@ -411,3 +411,20 @@ def after_execution(event):
 函数返回字符串等同于命令钩子的标准输出，返回 `{"block": "原因"}` 等同于退出码 2，返回 `None` 无事。`before_execution` 与 `after_execution` 在会话的 Python 解释器中运行，可以直接使用 `praxis`；`turn_end` 在独立的 `python3` 中运行，没有宿主连接。详见 [Python 库](design/python.md#钩子)。
 
 > 警告：钩子与模型程序一样在 `[sandbox]` 设定的 sandbox 里以当前用户权限运行；`mode = "off"` 时没有任何隔离。sandbox 只限制写入和联网，钩子仍能读取当前用户可读的所有文件。项目目录的 `[[hooks]]` 与 `.praxis/hooks/` 在 `praxis trust allow` 后生效，启用前须确认配置与脚本内容可信。
+
+
+## 默认超时
+
+在本机 TUI 输入 `/settings` 编辑全局 `config.toml` 的 `[timeouts]`。Web 的状态弹窗中可在配置页查看。单位为毫秒，`0` 关闭该项计时。保存后新会话和新连接读取新值，已有连接保留创建时的设置。
+
+| 键 | 默认毫秒 | 计时范围 |
+|---|---:|---|
+| `acp_connect_ms` | 30000 | 建立连接或更新配置 |
+| `acp_commands_ms` | 5000 | 等待命令目录 |
+| `acp_idle_ms` | 900000 | 对话连续没有事件 |
+| `acp_compact_ms` | 120000 | 压缩连续没有事件 |
+| `hook_ms` | 60000 | 单个钩子 |
+| `shell_ms` | 0 | 未指定单次期限的 Shell 命令 |
+| `goal_check_ms` | 0 | 执行目标检查命令 |
+
+ACP 对话和压缩收到事件后重新计时。长时间静默运行的外部任务可以在创建时覆盖默认值。`execution.timeout_ms` 是用户配置的执行上限，仍然生效。

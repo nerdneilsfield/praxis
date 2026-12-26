@@ -42,8 +42,6 @@ use tokio::{
 
 const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
-const DEFAULT_WAIT_TIMEOUT_MS: u64 = 120_000;
-const MAX_WAIT_TIMEOUT_MS: u64 = 600_000;
 const SKILL_URI_PREFIX: &str = "praxis://skill/";
 const STDOUT_CHANNEL_CAPACITY: usize = 64;
 const UNSUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -828,6 +826,10 @@ When you need workflow details, call `praxis_skills_read` with \"praxis-acp\" \
             .rpc_request(
                 "agent/spawn",
                 AgentSpawnParams {
+                    acp_connect_ms: args["acp_connect_ms"].as_u64(),
+                    acp_idle_ms: args["acp_idle_ms"].as_u64(),
+                    acp_commands_ms: args["acp_commands_ms"].as_u64(),
+                    acp_compact_ms: args["acp_compact_ms"].as_u64(),
                     session_id: self.session_id.clone(),
                     turn_id,
                     prompt,
@@ -848,13 +850,8 @@ When you need workflow details, call `praxis_skills_read` with \"praxis-acp\" \
     }
 
     async fn tool_agent_wait(&self, args: &Value) -> std::result::Result<String, String> {
-        let timeout_ms = match args.get("timeout_ms") {
-            None | Some(Value::Null) => DEFAULT_WAIT_TIMEOUT_MS,
-            Some(v) => v
-                .as_u64()
-                .ok_or_else(|| "timeout_ms must be a non-negative integer".to_owned())?
-                .min(MAX_WAIT_TIMEOUT_MS),
-        };
+        let timeout = serde_json::from_value(args["timeout_ms"].clone())
+            .map_err(|e| format!("timeout_ms: {e}"))?;
         let mut targets = match args.get("targets") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(items)) => items
@@ -908,7 +905,7 @@ When you need workflow details, call `praxis_skills_read` with \"praxis-acp\" \
                     session_id: self.session_id.clone(),
                     session_ids: targets,
                     any: Some(false),
-                    timeout: Some(timeout_ms),
+                    timeout,
                 },
                 "agent/wait/unwait",
             )
@@ -918,9 +915,7 @@ When you need workflow details, call `praxis_skills_read` with \"praxis-acp\" \
         let mut finished = Vec::new();
         let mut timed_out = false;
         let mut saw_done = false;
-        let guard = Duration::from_millis(timeout_ms.saturating_add(5_000));
-
-        let wait_result = tokio::time::timeout(guard, async {
+        let wait_result = async {
             while let Some(item) = sub.next().await {
                 match item {
                     Ok(AgentWaitNotification::Event { event }) => events.push(event),
@@ -937,7 +932,7 @@ When you need workflow details, call `praxis_skills_read` with \"praxis-acp\" \
                 }
             }
             Ok::<(), String>(())
-        })
+        }
         .await;
 
         if tokio::time::timeout(UNSUBSCRIBE_TIMEOUT, sub.unsubscribe())
@@ -947,17 +942,11 @@ When you need workflow details, call `praxis_skills_read` with \"praxis-acp\" \
             self.invalidate_client(&client).await;
         }
 
-        match wait_result {
-            Ok(Ok(())) => {
-                if !saw_done {
-                    self.invalidate_client(&client).await;
-                    return Err("agent/wait subscription closed before completion".to_owned());
-                }
-            }
-            Ok(Err(err)) => return Err(err),
-            Err(_) => timed_out = true,
+        wait_result?;
+        if !saw_done {
+            self.invalidate_client(&client).await;
+            return Err("agent/wait subscription closed before completion".to_owned());
         }
-
         pretty_json(&json!({
             "finished": finished,
             "events": events,
@@ -1764,6 +1753,10 @@ fn tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "description": "Optional unique nickname for the child session."
                     },
+                    "acp_connect_ms": {"type": "integer", "minimum": 0, "description": "ACP startup timeout in ms, 0 disables it."},
+                    "acp_idle_ms": {"type": "integer", "minimum": 0, "description": "ACP prompt inactivity timeout in ms, 0 disables it."},
+                    "acp_commands_ms": {"type": "integer", "minimum": 0, "description": "ACP command discovery timeout in ms, 0 disables it."},
+                    "acp_compact_ms": {"type": "integer", "minimum": 0, "description": "ACP compaction inactivity timeout in ms, 0 disables it."},
                     "profile": {
                         "type": "string",
                         "description": "Optional ACP agent profile name from [agents.profiles.<name>]."
@@ -1803,8 +1796,7 @@ fn tool_definitions() -> Vec<Value> {
                     "timeout_ms": {
                         "type": "integer",
                         "minimum": 0,
-                        "maximum": MAX_WAIT_TIMEOUT_MS,
-                        "description": "Maximum wait time in milliseconds (default 120000, max 600000)."
+                        "description": "Optional wait timeout in milliseconds."
                     }
                 },
             },

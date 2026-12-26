@@ -111,7 +111,7 @@ async def _open(op, **fields):
     mine, theirs = socket.socketpair()
     payload = {"op": op, **{k: v for k, v in fields.items() if v is not None}}
     with channel, theirs:
-        reader, writer = await asyncio.open_unix_connection(sock=mine, limit=16 * 1024 * 1024)
+        reader, writer = await asyncio.open_unix_connection(sock=mine)
         # Keep both ends alive until the host has received its descriptor.
         socket.send_fds(channel, [b"p"], [theirs.fileno()])
         await reader.readexactly(1)
@@ -119,6 +119,20 @@ async def _open(op, **fields):
         await writer.drain()
         writer.write_eof()
     return reader, writer
+
+
+async def _read_frame(reader):
+    """Drain large NDJSON events incrementally without disabling transport backpressure."""
+    frame = bytearray()
+    while True:
+        try:
+            frame.extend(await reader.readuntil(b"\n"))
+            return frame
+        except asyncio.LimitOverrunError as exc:
+            frame.extend(await reader.readexactly(exc.consumed))
+        except asyncio.IncompleteReadError as exc:
+            frame.extend(exc.partial)
+            return frame
 
 
 async def _call(op, **fields):
@@ -147,7 +161,7 @@ async def _wait_result(session_ids, *, any=False, timeout=None):
     try:
         result = None
         while True:
-            line = await reader.readline()
+            line = await _read_frame(reader)
             if not line:
                 break
             reply = json.loads(line)
@@ -511,8 +525,8 @@ class output:
     """按 outputId 读取程序输出。"""
 
     @staticmethod
-    async def lines(id, *, offset=0, contains=None, limit=None):
-        """从字节 offset 起读取匹配行。"""
+    async def lines(id, *, offset=0, contains=None, limit=500):
+        """从字节 offset 起读取一页匹配行。用 nextOffset 续读，limit=None 读完。"""
         return _take(
             Page,
             await _call(
@@ -732,13 +746,13 @@ class goal:
         return await _call("goal.set", text=text)
 
     @staticmethod
-    async def done(summary):
+    async def done(summary, *, timeout=None):
         """运行检查命令，通过时写入 goal_done 并返回 {"done": True}。
 
         未通过时返回 {"done": False, "exitCode": ..., "output": ...}。
         没有检查命令时直接完成。
         """
-        return await _call("goal.done", summary=summary)
+        return await _call("goal.done", summary=summary, timeout_ms=_timeout_ms(timeout))
 
     @staticmethod
     async def block(reason, *, category=None):
@@ -1314,7 +1328,7 @@ class Session:
         try:
             result = None
             while True:
-                line = await reader.readline()
+                line = await _read_frame(reader)
                 if not line:
                     break
                 reply = json.loads(line)
@@ -1363,7 +1377,7 @@ class Session:
         reader, writer = await _open("session.events", session=self._wire_id, after=after)
         try:
             while True:
-                line = await reader.readline()
+                line = await _read_frame(reader)
                 if not line:
                     break
                 reply = json.loads(line)
@@ -1492,7 +1506,7 @@ class Group:
         try:
             result = None
             while True:
-                line = await reader.readline()
+                line = await _read_frame(reader)
                 if not line:
                     break
                 reply = json.loads(line)
@@ -1607,7 +1621,7 @@ class auto:
     async def start(goal=None, *, check=None, turns=None, time=None, cost=None, overnight=False):
         """请求用户批准后开启自主模式，返回报告文本。
 
-        overnight=True 时默认持续迭代至多 8 小时、160 轮，单批 Todo 完成后继续。
+        默认不限时长、轮次和费用。overnight=True 时单批 Todo 完成后继续。
         goal 省略时使用当前目标；check 可选，交给用户审批；time 可为
         humantime 字符串或秒数。用户拒绝、超时或回合取消时抛出 Declined。
         """
@@ -1671,6 +1685,14 @@ def __getattr__(name):
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+def _timeout_ms(seconds):
+    if seconds is None or seconds == 0:
+        return seconds
+    if seconds < 0:
+        raise ValueError("timeout must be non-negative")
+    return max(1, round(seconds * 1000))
+
+
 async def spawn(
     prompt,
     *,
@@ -1678,6 +1700,10 @@ async def spawn(
     model=None,
     effort=None,
     profile=None,
+    connect_timeout=None,
+    idle_timeout=None,
+    commands_timeout=None,
+    compact_timeout=None,
     detach=False,
     notify="auto",
     worktree=False,
@@ -1686,6 +1712,7 @@ async def spawn(
     """派生子会话并立即返回 Agent。不等待模型开始工作。
 
     profile 指定时派生已配置的外部 ACP Agent 会话（来自 [agents.profiles.<name>]）。
+    ACP 连接、对话空闲、命令目录与压缩空闲超时以秒计，0 关闭，省略使用配置。
     auto 只提醒未读结果。True 始终回传全文，False 不通知。
     worktree 为真时，子会话在 state/worktrees/<id> 的新分支上工作。
     group 省略时，子会话加入当前会话所在的组；没有组则不加入。
@@ -1697,6 +1724,10 @@ async def spawn(
         model=model,
         effort=effort,
         profile=profile or None,
+        acp_connect_ms=_timeout_ms(connect_timeout),
+        acp_idle_ms=_timeout_ms(idle_timeout),
+        acp_commands_ms=_timeout_ms(commands_timeout),
+        acp_compact_ms=_timeout_ms(compact_timeout),
         detach=detach,
         notify=_notify(notify),
         worktree=True if worktree else None,
@@ -2338,13 +2369,20 @@ async def watches():
     return (await _call("session.watches"))["watches"]
 
 
-async def delegate(prompt, *, model=None, effort=None, profile=None):
+async def delegate(
+    prompt, *, model=None, effort=None, profile=None, connect_timeout=None,
+    idle_timeout=None, commands_timeout=None, compact_timeout=None,
+):
     """spawn 后立即 wait，返回答复文本。
 
     model、effort 和 profile 省略时不发送。spawn 带 notify=False，因为 wait 已经取回答复。
     这个协程被取消时，先取消子会话再继续抛出。
     """
-    agent = await spawn(prompt, model=model, effort=effort, profile=profile, notify=False)
+    agent = await spawn(
+        prompt, model=model, effort=effort, profile=profile, notify=False,
+        connect_timeout=connect_timeout, idle_timeout=idle_timeout,
+        commands_timeout=commands_timeout, compact_timeout=compact_timeout,
+    )
     try:
         return await agent.wait()
     except asyncio.CancelledError:

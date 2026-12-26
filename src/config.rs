@@ -1155,6 +1155,8 @@ pub struct Options {
 pub struct Execution {
     pub shell: String,
     pub timeout_ms: Option<u64>,
+    #[serde(skip)]
+    pub timeouts: Timeouts,
     pub result_bytes: usize,
     pub env_exclude: Vec<String>,
 }
@@ -1163,9 +1165,84 @@ impl Default for Execution {
         Self {
             shell: "/bin/bash".into(),
             timeout_ms: None,
+            timeouts: Timeouts::default(),
             result_bytes: 16384,
             env_exclude: Vec::new(),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Timeouts {
+    pub acp_connect_ms: u64,
+    pub acp_commands_ms: u64,
+    pub acp_idle_ms: u64,
+    pub acp_compact_ms: u64,
+    pub hook_ms: u64,
+    pub shell_ms: u64,
+    pub goal_check_ms: u64,
+}
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            acp_connect_ms: 30_000,
+            acp_commands_ms: 5_000,
+            acp_idle_ms: 900_000,
+            acp_compact_ms: 120_000,
+            hook_ms: 60_000,
+            shell_ms: 0,
+            goal_check_ms: 0,
+        }
+    }
+}
+impl Execution {
+    pub(crate) fn hook_timeout_ms(&self) -> Option<u64> {
+        self.timeout_ms
+            .into_iter()
+            .chain(Some(self.timeouts.hook_ms).filter(|&ms| ms != 0))
+            .min()
+    }
+}
+
+#[cfg(feature = "local")]
+impl Timeouts {
+    pub(crate) fn load(path: &Path) -> Result<Self> {
+        Ok(read_global(path, true)?.timeouts)
+    }
+
+    pub(crate) fn save(&self, path: &Path) -> Result<()> {
+        // Edit only value spans, retaining comments and unrelated user settings.
+        #[derive(Default, Deserialize)]
+        struct Document {
+            #[serde(default)]
+            timeouts: BTreeMap<String, toml::Spanned<toml::Value>>,
+        }
+        let mut text = if path.exists() {
+            fs::read_to_string(path)?
+        } else {
+            String::new()
+        };
+        let doc: Document = toml::from_str(&text)?;
+        let mut edits = Vec::new();
+        let mut missing = String::new();
+        for (key, value) in toml::Table::try_from(self)? {
+            if let Some(old) = doc.timeouts.get(&key) {
+                edits.push((old.span(), value.to_string()));
+            } else {
+                missing.push_str(&format!("{key} = {value}\n"));
+            }
+        }
+        edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+        for (range, value) in edits {
+            text.replace_range(range, &value);
+        }
+        if !missing.is_empty() {
+            text = insert_into_section(&text, "timeouts", &missing)
+                .unwrap_or_else(|| format!("{text}\n[timeouts]\n{missing}"));
+        }
+        let _: Global = toml::from_str(&text)?;
+        write_atomic(path, text.as_bytes())
     }
 }
 
@@ -1466,6 +1543,7 @@ struct Global {
     model: Model,
     #[serde(deserialize_with = "execution_with_defaults")]
     execution: Execution,
+    timeouts: Timeouts,
     goal: Goal,
     context: Context,
     web: Web,
@@ -1942,6 +2020,7 @@ pub struct AcpProfileConfig {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub inject_mcp: Option<bool>,
+    pub http_mcp: Vec<String>,
 }
 
 #[cfg(feature = "local")]
@@ -1953,6 +2032,7 @@ impl From<DetectedAcpProfile> for AcpProfileConfig {
             args: p.args.into_iter().map(String::from).collect(),
             env: p.env.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
             inject_mcp: p.inject_mcp,
+            http_mcp: Vec::new(),
         }
     }
 }
@@ -1961,14 +2041,13 @@ impl From<DetectedAcpProfile> for AcpProfileConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
 pub struct Agents {
-    #[serde(default = "default_max_running")]
-    pub max_running: u32,
+    #[serde(skip)]
+    pub timeouts: Timeouts,
+    pub max_running: Option<u32>,
     /// How many session-to-session wakes may follow a user turn.
-    #[serde(default = "default_max_wake_depth")]
-    pub max_wake_depth: u32,
+    pub max_wake_depth: Option<u32>,
     /// Turns other sessions may start here since the user's last message.
-    #[serde(default = "default_max_unattended_wakes")]
-    pub max_unattended_wakes: u32,
+    pub max_unattended_wakes: Option<u32>,
     /// Include installed ACP agents alongside explicitly configured profiles.
     pub discover_acp: bool,
     /// Named external ACP agent profiles configured by the user.
@@ -1976,31 +2055,20 @@ pub struct Agents {
     pub profiles: BTreeMap<String, AcpProfileConfig>,
     #[cfg(feature = "local")]
     #[serde(skip)]
-    http_mcp_servers: BTreeMap<String, String>,
-}
-
-fn default_max_running() -> u32 {
-    12
-}
-
-fn default_max_wake_depth() -> u32 {
-    6
-}
-
-fn default_max_unattended_wakes() -> u32 {
-    50
+    http_mcp_servers: Vec<agent_client_protocol::v1::schema::McpServerHttp>,
 }
 
 impl Default for Agents {
     fn default() -> Self {
         Self {
-            max_running: default_max_running(),
-            max_wake_depth: default_max_wake_depth(),
-            max_unattended_wakes: default_max_unattended_wakes(),
+            timeouts: Timeouts::default(),
+            max_running: None,
+            max_wake_depth: None,
+            max_unattended_wakes: None,
             discover_acp: true,
             profiles: BTreeMap::new(),
             #[cfg(feature = "local")]
-            http_mcp_servers: BTreeMap::new(),
+            http_mcp_servers: Vec::new(),
         }
     }
 }
@@ -2040,7 +2108,10 @@ impl Agents {
         let (named, _) = resolve(options.config, "PRAXIS_CONFIG", None, "");
         let global = read_global(&path, named.is_none())?;
         validate_agents(&global.agents, &path)?;
-        Ok(global.agents)
+        Ok(Self {
+            timeouts: global.timeouts,
+            ..global.agents
+        })
     }
 
     #[cfg(feature = "local")]
@@ -2103,15 +2174,20 @@ impl Agents {
         }
         let spec = crate::acp_client::AcpLaunchSpec {
             profile: profile.to_owned(),
+            timeouts: self.timeouts,
             command,
             args: cfg.args,
             env,
             workspace,
             mcp_servers: Vec::new(),
             http_mcp_servers: if cfg.inject_mcp == Some(false) {
-                BTreeMap::new()
+                Vec::new()
             } else {
-                self.http_mcp_servers.clone()
+                self.http_mcp_servers
+                    .iter()
+                    .filter(|s| cfg.http_mcp.contains(&s.name))
+                    .cloned()
+                    .collect()
             },
             inject_mcp: cfg.inject_mcp.unwrap_or(true),
         };
@@ -2620,6 +2696,7 @@ pub struct Config {
 const GLOBAL_TOP_LEVEL_KEYS: &[&str] = &[
     "model",
     "execution",
+    "timeouts",
     "goal",
     "context",
     "web",
@@ -2720,7 +2797,7 @@ fn load_mcp(
     project_root: &Path,
     project_trusted: bool,
     env_references: &mut BTreeSet<String>,
-) -> Result<(Mcp, BTreeMap<String, String>)> {
+) -> Result<(Mcp, Vec<agent_client_protocol::v1::schema::McpServerHttp>)> {
     let global_path = config_path.with_file_name("mcp.json");
     let mut servers = read_mcp(&global_path)?.servers;
     if project_trusted {
@@ -2751,7 +2828,6 @@ fn load_mcp(
         }
     }
 
-    let http_mcp_servers = acp_mcp::endpoints(&servers);
     for server in servers.values_mut() {
         if server.enabled == Some(false) {
             continue;
@@ -2781,6 +2857,7 @@ fn load_mcp(
             });
         }
     }
+    let http_mcp_servers = acp_mcp::endpoints(&servers);
     Ok((Mcp { servers }, http_mcp_servers))
 }
 
@@ -4731,7 +4808,8 @@ impl Config {
         )?;
         env_references.extend(mcp_env_references.iter().cloned());
         let mcp_env_references = mcp_env_references.into_iter().collect();
-        let execution = g.execution;
+        let mut execution = g.execution;
+        execution.timeouts = g.timeouts;
         if execution.timeout_ms == Some(0)
             || execution.result_bytes == 0
             || execution.shell.is_empty()
@@ -4740,6 +4818,13 @@ impl Config {
                 "{global}: execution requires shell and positive timeout_ms and result_bytes"
             )
             .into());
+        }
+        for (key, value) in serde_json::to_value(g.timeouts)?.as_object().unwrap() {
+            add(
+                &format!("timeouts.{key}"),
+                value.to_string(),
+                origin("timeouts", key),
+            );
         }
         for (key, value) in serde_json::to_value(&execution)?.as_object().unwrap() {
             add(
@@ -4911,6 +4996,7 @@ impl Config {
             project_root: trust.root,
             project_trusted: project_enabled,
             agents: Agents {
+                timeouts: g.timeouts,
                 http_mcp_servers,
                 ..g.agents
             },
@@ -5070,6 +5156,25 @@ mod tests {
 
     fn config(root: &Path) -> std::path::PathBuf {
         root.join("config.toml")
+    }
+
+    #[test]
+    fn timeout_settings_preserve_unrelated_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = config(dir.path());
+        fs::write(
+            &path,
+            "[timeouts]\nacp_idle_ms = 12 # keep\n[agents]\nmax_running = 3\n",
+        )
+        .unwrap();
+        let mut t = super::Timeouts::load(&path).unwrap();
+        assert_eq!(t.acp_idle_ms, 12);
+        t.acp_idle_ms = 0;
+        t.save(&path).unwrap();
+        assert_eq!(super::Timeouts::load(&path).unwrap(), t);
+        let saved = fs::read_to_string(path).unwrap();
+        assert!(saved.contains("acp_idle_ms = 0 # keep"));
+        assert!(saved.contains("[agents]\nmax_running = 3"));
     }
 
     #[test]
@@ -6116,7 +6221,7 @@ name = "magpie/group/night-work"
         assert_eq!(parsed.tui.max_width, 120);
         assert_eq!(parsed.tui.images, ImageMode::Auto);
         assert_eq!(parsed.tui.density, Density::Auto);
-        assert_eq!(parsed.agents.max_running, 8);
+        assert_eq!(parsed.agents.max_running, Some(8));
         assert_eq!(
             parsed.model.name.as_deref(),
             Some("magpie/group/night-work")
@@ -6288,9 +6393,9 @@ args = ["acp", "--print-logs"]
     #[test]
     fn agents_defaults_allow_parallel_local_workflows() {
         let agents = super::Agents::default();
-        assert_eq!(agents.max_running, 12);
-        assert_eq!(agents.max_wake_depth, 6);
-        assert_eq!(agents.max_unattended_wakes, 50);
+        assert_eq!(agents.max_running, None);
+        assert_eq!(agents.max_wake_depth, None);
+        assert_eq!(agents.max_unattended_wakes, None);
     }
 
     #[test]
@@ -6377,9 +6482,9 @@ extra_memory_opt = "x"
         .unwrap();
         assert_eq!(cfg.model.as_deref(), Some("custom-gw/m1"));
         assert_eq!(cfg.execution.result_bytes, 32768);
-        assert_eq!(cfg.agents.max_running, 16);
-        assert_eq!(cfg.agents.max_wake_depth, 6);
-        assert_eq!(cfg.agents.max_unattended_wakes, 50);
+        assert_eq!(cfg.agents.max_running, Some(16));
+        assert_eq!(cfg.agents.max_wake_depth, None);
+        assert_eq!(cfg.agents.max_unattended_wakes, None);
         assert!(cfg.project_trusted);
         assert_eq!(
             cfg.memory_dir,

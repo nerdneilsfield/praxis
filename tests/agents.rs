@@ -4562,6 +4562,12 @@ fn model_can_fork_with_context_and_queue_refine_and_distill() -> Result<()> {
     assert!(child_text.contains("remember ALPHA"), "{child}");
     assert!(child_text.contains("settled"), "{child}");
     assert!(!child_text.contains("fork and queue"), "{child}");
+    gateway.respond(function_call("praxis host agent spawn deeper"))?;
+    let attempt = gateway.request(Duration::from_secs(10))?;
+    assert!(
+        tool_blob(&attempt).contains("nested delegation is not allowed"),
+        "{attempt}"
+    );
     gateway.respond(final_answer("child done"))?;
 
     let parent_next = gateway.request(Duration::from_secs(10))?;

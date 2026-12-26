@@ -902,6 +902,7 @@ pub struct Pager {
 /// What a submitted form does with its values.
 #[cfg_attr(not(feature = "local"), allow(dead_code))]
 pub enum FormKind {
+    Timeouts,
     /// Save an API key: the key.
     ApiKey {
         label: String,
@@ -909,7 +910,9 @@ pub enum FormKind {
         account: Option<String>,
     },
     /// Connect a custom provider: id, base URL, API format and key.
-    Custom { account: Option<String> },
+    Custom {
+        account: Option<String>,
+    },
     /// Log in to a named account: provider and account name.
     Account,
 }

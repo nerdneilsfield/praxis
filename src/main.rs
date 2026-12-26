@@ -882,13 +882,13 @@ enum SessionOp {
     Auto {
         /// Pass `off` to stop autonomous mode
         mode: Option<String>,
-        /// Continue across completed batches (default 8h, 160 turns)
+        /// Continue across completed batches
         #[arg(long, conflicts_with = "off")]
         overnight: bool,
-        /// Maximum autonomous turns (default 20)
+        /// Maximum autonomous turns
         #[arg(long, conflicts_with = "off")]
         turns: Option<u32>,
-        /// Wall-clock time budget, e.g. 1h or 30m (default 1h)
+        /// Wall-clock time budget, e.g. 1h or 30m
         #[arg(long, conflicts_with = "off")]
         time: Option<String>,
         /// Maximum spend in USD

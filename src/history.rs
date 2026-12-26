@@ -505,6 +505,9 @@ fn ensure_migrated(db: &mut Connection) -> Result<()> {
         }
     }
     ensure_watches_inject_column(db)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    crate::memory::ensure_memory_columns(&tx)?;
+    tx.commit()?;
     backfill_projects(db)?;
     Ok(())
 }
@@ -1565,7 +1568,7 @@ pub(crate) fn list_summaries(
     workspace: Option<&Path>,
     state: &Path,
     children: bool,
-    max_unattended_wakes: u32,
+    max_unattended_wakes: Option<u32>,
     admitted: Option<&[String]>,
     include_archived: bool,
 ) -> Result<Vec<ListSummary>> {
@@ -1605,7 +1608,8 @@ pub(crate) fn list_summaries(
         let pending = pending_inbox_count_on(&db, &id)?;
         let brief = brief_on(&db, &id, include_archived)?;
         let depth = turn_depth_on(&db, &id)?;
-        let limited = unattended >= max_unattended_wakes && unattended_blocked_on(&db, &id)?;
+        let limited = max_unattended_wakes.is_some_and(|limit| unattended >= limit)
+            && unattended_blocked_on(&db, &id)?;
         out.push(ListSummary {
             workspace_bot,
             bot_instructions,
@@ -4767,7 +4771,9 @@ impl History {
                      THEN json_object('duration_ms', json_extract(payload,'$.duration_ms'))
                      ELSE payload END,
                 at
-             FROM events WHERE (session_id=?1 OR session_id IN (SELECT id FROM sessions WHERE parent_session=?1)) AND kind IN ('model_usage','execution_finished')
+             FROM events WHERE session_id IN (WITH RECURSIVE tree(id) AS (
+                SELECT ?1 UNION ALL SELECT s.id FROM sessions s JOIN tree ON s.parent_session=tree.id
+             ) SELECT id FROM tree) AND kind IN ('model_usage','execution_finished')
              ORDER BY seq",
             params![&self.session],
         )

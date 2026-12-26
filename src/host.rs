@@ -408,6 +408,14 @@ pub(crate) enum Request {
         #[serde(default)]
         profile: Option<String>,
         #[serde(default)]
+        acp_connect_ms: Option<u64>,
+        #[serde(default)]
+        acp_idle_ms: Option<u64>,
+        #[serde(default)]
+        acp_commands_ms: Option<u64>,
+        #[serde(default)]
+        acp_compact_ms: Option<u64>,
+        #[serde(default)]
         detach: bool,
         /// Queue the sender when this child turn ends, fails, or opens a decision.
         #[serde(default)]
@@ -729,7 +737,10 @@ pub(crate) enum Request {
     #[serde(rename = "goal.set")]
     GoalSet { text: String },
     #[serde(rename = "goal.done")]
-    GoalDone { summary: String },
+    GoalDone {
+        summary: String,
+        timeout_ms: Option<u64>,
+    },
     #[serde(rename = "goal.block")]
     GoalBlock {
         reason: String,
@@ -1131,8 +1142,10 @@ pub enum Output {
         offset: u64,
         #[arg(long)]
         contains: Option<String>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "all")]
         limit: Option<usize>,
+        #[arg(long)]
+        all: bool,
     },
 }
 #[derive(Subcommand)]
@@ -1267,6 +1280,14 @@ pub enum Agent {
         /// Named external ACP agent profile from user configuration
         #[arg(long)]
         profile: Option<String>,
+        #[arg(long)]
+        acp_connect_ms: Option<u64>,
+        #[arg(long)]
+        acp_idle_ms: Option<u64>,
+        #[arg(long)]
+        acp_commands_ms: Option<u64>,
+        #[arg(long)]
+        acp_compact_ms: Option<u64>,
         /// Keep the child running after this turn ends
         #[arg(long)]
         detach: bool,
@@ -1749,11 +1770,12 @@ fn to_request(action: Action) -> Result<Request> {
             offset,
             contains,
             limit,
+            all,
         }) => Request::OutputLines {
             id,
             offset,
             contains,
-            limit,
+            limit: (!all).then_some(limit.unwrap_or(500)),
         },
         Action::History(History::Read { after, limit }) => Request::HistoryRead {
             after,
@@ -1838,6 +1860,10 @@ fn to_request(action: Action) -> Result<Request> {
             }
         }
         Action::Agent(Agent::Spawn {
+            acp_connect_ms,
+            acp_idle_ms,
+            acp_commands_ms,
+            acp_compact_ms,
             prompt,
             name,
             model,
@@ -1847,6 +1873,10 @@ fn to_request(action: Action) -> Result<Request> {
             worktree,
             group,
         }) => Request::AgentSpawn {
+            acp_connect_ms,
+            acp_idle_ms,
+            acp_commands_ms,
+            acp_compact_ms,
             prompt,
             name,
             model,
@@ -2263,6 +2293,21 @@ mod tests {
         assert_eq!(find_crw("web.crawl")["available"], true);
         assert_eq!(find_crw("web.crawl")["backend"], "mcp:crw:crw_crawl");
         assert!(find_crw("web.crawl")["reason"].is_null());
+
+        for (flags, expected) in [
+            (vec![], Some(500)),
+            (vec!["--limit", "7"], Some(7)),
+            (vec!["--all"], None),
+        ] {
+            let args = ["host", "output", "lines", "id"].into_iter().chain(flags);
+            let parsed = Wrapper::try_parse_from(args).unwrap();
+            let super::Request::OutputLines { limit, .. } =
+                super::to_request(parsed.action).unwrap()
+            else {
+                panic!("expected output.lines")
+            };
+            assert_eq!(limit, expected);
+        }
 
         let parsed = Wrapper::try_parse_from([
             "host",

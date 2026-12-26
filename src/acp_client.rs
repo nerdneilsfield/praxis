@@ -61,10 +61,6 @@ pub const PRAXIS_PERMISSIONS_CONFIG_ID: &str = "__praxis_permissions__";
 /// stop at `auto` and omit an in-session full-bypass choice.
 pub const AGY_FULL_ACCESS_MODE_VALUE: &str = "__praxis_full_access__";
 
-/// How long to wait for an external ACP agent process to complete `initialize`
-/// and `session/new` or `session/load`.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// Base64-encoded image attachment sent to an external ACP agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcpImage {
@@ -84,13 +80,14 @@ pub struct AcpMcpServerSpec {
 /// Structured process launch configuration for an ACP agent profile.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcpLaunchSpec {
+    pub timeouts: crate::config::Timeouts,
     pub profile: String,
     pub command: String,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub workspace: PathBuf,
     pub mcp_servers: Vec<AcpMcpServerSpec>,
-    pub http_mcp_servers: BTreeMap<String, String>,
+    pub http_mcp_servers: Vec<agent_client_protocol::v1::schema::McpServerHttp>,
     pub inject_mcp: bool,
 }
 
@@ -1740,6 +1737,7 @@ type AcpUsageSnapshot = (u64, u64, Option<f64>);
 /// Persistent handle to a single live ACP agent process and session.
 #[derive(Clone)]
 pub struct AcpSessionHandle {
+    pub(crate) timeouts: crate::config::Timeouts,
     profile: String,
     acp_session_id: String,
     load_session: bool,
@@ -1770,8 +1768,7 @@ impl AcpSessionHandle {
         Self::connect_with_cancel(spec, resume_session_id, None).await
     }
 
-    /// Like [`Self::connect`], bounding initialization by [`CONNECT_TIMEOUT`] and
-    /// aborting the handshake immediately if `cancel` is triggered.
+    /// Abort the handshake when the caller cancels the turn.
     pub(crate) async fn connect_with_cancel(
         spec: AcpLaunchSpec,
         resume_session_id: Option<String>,
@@ -1808,6 +1805,7 @@ impl AcpSessionHandle {
             SessionOpen::Restore(id) => Some(id.clone()),
             _ => None,
         };
+        let timeouts = spec.timeouts;
         let agent = spec.build_agent().map_err(|e| e.to_string())?;
         let profile = spec.profile.clone();
         let profile_arc: Arc<str> = Arc::from(profile.as_str());
@@ -1952,8 +1950,7 @@ impl AcpSessionHandle {
             let inner_alive = Arc::clone(&task_alive);
             let terminals =
                 crate::acp_terminal::Terminals::new(workspace.clone(), permissions.clone());
-            let terminal_enabled =
-                permissions().is_some_and(|p| p.sandbox == crate::config::SandboxMode::Off);
+            let terminal_enabled = fs_capabilities.read_text_file;
             let outcome = crate::acp_terminal::with_terminals!(Client.v1().name("praxis"), terminals)
                 .on_receive_notification(
                     async move |notification: SessionNotification, _cx| {
@@ -2116,7 +2113,7 @@ impl AcpSessionHandle {
                         .client_info(Implementation::new("praxis", env!("CARGO_PKG_VERSION")));
                     let init_res = cx.send_request(init_req).block_task().await?;
                     if inject_mcp && init_res.agent_capabilities.mcp_capabilities.http {
-                        acp_mcp_servers.extend(crate::config::acp_mcp::http_servers(&spec.http_mcp_servers));
+                        acp_mcp_servers.extend(crate::config::acp_mcp::http_servers(spec.http_mcp_servers).map_err(|e| agent_client_protocol::Error::internal_error().data(e.to_string()))?);
                     }
                     let load_session = init_res.agent_capabilities.load_session;
                     let accepts_images = init_res.agent_capabilities.prompt_capabilities.image;
@@ -2360,7 +2357,6 @@ impl AcpSessionHandle {
                                         {
                                             tokio::select! {
                                                 _ = pending_compactions.wait_for(HashSet::is_empty) => {}
-                                                _ = tokio::time::sleep(Duration::from_secs(30)) => { desynced = true; }
                                                 _ = &mut cancel_rx => {
                                                     let _ = cx.send_notification(CancelNotification::new(acp_session_id.clone()));
                                                     desynced = true;
@@ -2605,15 +2601,8 @@ impl AcpSessionHandle {
 
         let abort_handle = join.abort_handle();
         let init_outcome = tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(timeouts.acp_connect_ms)), if timeouts.acp_connect_ms != 0 => Err(format!("ACP initialization timed out after {} ms", timeouts.acp_connect_ms)),
             res = init_rx => res.map_err(|_| "ACP agent process exited during initialization".to_owned()),
-            _ = tokio::time::sleep(CONNECT_TIMEOUT) => {
-                tracing::warn!(
-                    profile = %profile,
-                    timeout_secs = CONNECT_TIMEOUT.as_secs(),
-                    "external ACP agent initialization timed out"
-                );
-                Err(format!("ACP agent profile `{profile}` timed out during initialization"))
-            }
             _ = async {
                 match &cancel {
                     Some(token) => token.cancelled().await,
@@ -2636,6 +2625,7 @@ impl AcpSessionHandle {
 
         Ok(Self {
             profile,
+            timeouts,
             acp_session_id: init.acp_session_id,
             load_session: init.load_session,
             agent_name: init.agent_name,
@@ -2788,9 +2778,14 @@ impl AcpSessionHandle {
                 done_tx,
             })
             .map_err(|_| "ACP agent connection closed".to_owned())?;
-        done_rx
-            .await
-            .map_err(|_| "ACP agent exited during config update".to_owned())?
+        let ms = self.timeouts.acp_connect_ms;
+        tokio::select! {
+            result = done_rx => result.map_err(|_| "ACP agent exited during config update".to_owned())?,
+            _ = tokio::time::sleep(Duration::from_millis(ms)), if ms != 0 => {
+                self.abort();
+                Err(format!("ACP configuration timed out after {ms} ms"))
+            }
+        }
     }
 
     pub async fn close(&self) {
@@ -2807,6 +2802,10 @@ impl AcpSessionHandle {
                 "timed out waiting for external ACP agent close"
             );
         }
+        self.abort();
+    }
+
+    pub(crate) fn abort(&self) {
         self.abort_handle.abort();
         self.alive.store(false, Ordering::Release);
     }
@@ -3415,6 +3414,7 @@ mod tests {
             workspace: std::env::current_dir().unwrap(),
             mcp_servers: Vec::new(),
             http_mcp_servers: Default::default(),
+            timeouts: Default::default(),
             inject_mcp: false,
         }
     }
@@ -3429,6 +3429,7 @@ mod tests {
             workspace: PathBuf::from("relative"),
             mcp_servers: Vec::new(),
             http_mcp_servers: Default::default(),
+            timeouts: Default::default(),
             inject_mcp: false,
         };
         assert!(bad_ws.validate().is_err());
@@ -3441,6 +3442,7 @@ mod tests {
             workspace: std::env::current_dir().unwrap(),
             mcp_servers: Vec::new(),
             http_mcp_servers: Default::default(),
+            timeouts: Default::default(),
             inject_mcp: false,
         };
         assert!(bad_cmd.validate().is_err());
@@ -3465,6 +3467,15 @@ mod tests {
             let block = serde_json::from_value(block).unwrap();
             assert_eq!(content_block_text(&block).as_deref(), Some(expected));
         }
+    }
+
+    #[tokio::test]
+    async fn acp_silent_handshake_expires() {
+        let mut spec = fixture_spec(BTreeMap::new());
+        spec.args = vec!["-c".into(), "import time; time.sleep(30)".into()];
+        spec.timeouts.acp_connect_ms = 100;
+        let error = AcpSessionHandle::connect(spec, None).await.err().unwrap();
+        assert!(error.contains("initialization timed out"), "{error}");
     }
 
     #[tokio::test]

@@ -5159,7 +5159,7 @@ async fn jobs_stop_kills_process_group_and_skips_wake() -> Result<()> {
     let child_pid_file = workspace.join("child.pid");
     let release = workspace.join("release");
     let script = format!(
-        "sleep 60 & echo $! > '{}'; printf 'ready\\n'; while [ ! -f '{}' ]; do sleep 0.1; done",
+        "sleep 60 & echo $! > '{0}.tmp' && mv '{0}.tmp' '{0}'; printf 'ready\\n'; while [ ! -f '{1}' ]; do sleep 0.1; done",
         child_pid_file.display(),
         release.display()
     );
@@ -11490,6 +11490,9 @@ async fn rpc_acp_child_agent_spawn_and_queue_communication() -> Result<()> {
         &cfg_path,
         format!(
             r#"
+[timeouts]
+acp_commands_ms = 100
+
 [agents.profiles.echo]
 name = "Echo ACP"
 command = "python3"
@@ -11537,6 +11540,10 @@ args = [{fixture:?}]
         .request(
             "agent/spawn",
             AgentSpawnParams {
+                acp_connect_ms: None,
+                acp_idle_ms: None,
+                acp_commands_ms: None,
+                acp_compact_ms: Some(500),
                 session_id: parent.session_id.clone(),
                 turn_id: "t-parent-1".into(),
                 prompt: "child task 1".into(),
@@ -11714,6 +11721,10 @@ args = [{fixture:?}]
         .request(
             "agent/spawn",
             AgentSpawnParams {
+                acp_connect_ms: None,
+                acp_idle_ms: None,
+                acp_commands_ms: None,
+                acp_compact_ms: None,
                 session_id: parent.session_id.clone(),
                 turn_id: "t-parent-2".into(),
                 prompt: "plan child task".into(),
@@ -11747,6 +11758,65 @@ args = [{fixture:?}]
     assert!(
         plan_turn1_text.contains("echo[1|plan]: plan child task"),
         "{plan_turn1_text}"
+    );
+    // An acknowledged prompt with no terminal compaction update must fail.
+    let _: TurnStartResult = client
+        .request(
+            "turn/start",
+            json!({
+                "session_id": child_id, "workspace": ws_str, "config": cfg_str,
+                "turn": {"compact": {"instructions": "stalled"}}
+            }),
+        )
+        .await?;
+    let (kind, payload) = wait_next_turn_end(&mut sub).await?;
+    assert_eq!(kind, "turn_failed", "{payload}");
+    assert!(
+        payload.to_string().contains("compaction timed out"),
+        "{payload}"
+    );
+    let _: TurnStartResult = client
+        .request(
+            "turn/start",
+            json!({
+                "session_id": plan_spawned.session_id, "workspace": ws_str, "config": cfg_str,
+                "turn": {"compact": {}}
+            }),
+        )
+        .await?;
+    let (kind, payload) = wait_next_turn_end(&mut plan_sub).await?;
+    assert_eq!(kind, "turn_failed", "{payload}");
+    assert!(
+        payload.to_string().contains("command discovery timed out"),
+        "{payload}"
+    );
+    let active: AgentSpawnResult = client
+        .request(
+            "agent/spawn",
+            json!({
+                "session_id": parent.session_id, "turn_id": "active", "profile": "echo",
+                "prompt": "ACTIVE_BEYOND_IDLE", "acp_idle_ms": 400, "detach": true, "notify": false
+            }),
+        )
+        .await?;
+    let mut moving = client.subscribe_session(&active.session_id, 0).await?;
+    let (kind, payload) = wait_next_turn_end(&mut moving).await?;
+    assert_eq!(kind, "turn_finished", "{payload}");
+    let slow: AgentSpawnResult = client
+        .request(
+            "agent/spawn",
+            json!({
+                "session_id": parent.session_id, "turn_id": "slow", "profile": "echo",
+                "prompt": "SLOW_CANCEL", "acp_idle_ms": 150, "detach": true, "notify": false
+            }),
+        )
+        .await?;
+    let mut stalled = client.subscribe_session(&slow.session_id, 0).await?;
+    let (kind, payload) = wait_next_turn_end(&mut stalled).await?;
+    assert_eq!(kind, "turn_failed", "{payload}");
+    assert!(
+        payload.to_string().contains("prompt timed out"),
+        "{payload}"
     );
     Ok(())
 }

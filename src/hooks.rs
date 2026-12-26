@@ -25,9 +25,6 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-/// A hook that has not ended by then is stopped.
-pub(crate) const TIMEOUT: Duration = Duration::from_secs(60);
-
 /// The Python hooks of one event. The host puts the event in `EVENT`, the
 /// files in `FILES` and the result file in `RESULT` before it.
 const RUNNER: &str = include_str!("python/hooks_runner.py");
@@ -290,7 +287,7 @@ pub(crate) fn run(
     input: &str,
     cancellation: &Cancellation,
     limit: usize,
-    timeout: Duration,
+    timeout: Option<Duration>,
 ) -> Result<Output> {
     // Output goes to files, not pipes: a hook that leaves a process behind
     // would otherwise keep the pipes open for good.
@@ -310,14 +307,14 @@ pub(crate) fn run(
     });
     const POLL_BACKOFF_MS: [u64; 3] = [2, 5, 20];
     let mut idle_step = 0usize;
-    let deadline = Instant::now() + timeout;
+    let deadline = timeout.map(|t| Instant::now() + t);
     let code = loop {
         if let Some(code) = group.observe_exit(&child)? {
             break Some(code);
         }
         let wait = Duration::from_millis(POLL_BACKOFF_MS[idle_step]);
         idle_step = (idle_step + 1).min(POLL_BACKOFF_MS.len() - 1);
-        if cancellation.wait(wait) || Instant::now() >= deadline {
+        if cancellation.wait(wait) || deadline.is_some_and(|at| Instant::now() >= at) {
             break None;
         }
     };
@@ -396,13 +393,11 @@ impl Output {
                 tracing::warn!(
                     event = %event.as_str(),
                     hook = %hook,
-                    timeout_secs = TIMEOUT.as_secs(),
                     "hook timed out or was stopped"
                 );
                 Some(Verdict::Note(format!(
-                    "Hook `{hook}` ({}) did not end within {} seconds and was stopped.",
-                    event.as_str(),
-                    TIMEOUT.as_secs()
+                    "Hook `{hook}` ({}) was stopped.",
+                    event.as_str()
                 )))
             }
         }
@@ -417,6 +412,7 @@ pub(crate) fn run_command(
     payload: &Value,
     cancellation: &Cancellation,
     limit: usize,
+    timeout: Option<Duration>,
 ) -> Option<Verdict> {
     let failed = |error: String| {
         Some(Verdict::Note(format!(
@@ -425,7 +421,7 @@ pub(crate) fn run_command(
         )))
     };
     match process
-        .and_then(|process| run(process, &payload.to_string(), cancellation, limit, TIMEOUT))
+        .and_then(|process| run(process, &payload.to_string(), cancellation, limit, timeout))
     {
         Ok(output) => output.verdict(event, hook),
         Err(error) => {
@@ -478,7 +474,6 @@ pub(crate) fn python_verdicts(
     let entries: std::result::Result<Vec<Entry>, String> = if stopped {
         tracing::warn!(
             event = %event.as_str(),
-            timeout_secs = TIMEOUT.as_secs(),
             "Python hooks timed out or were stopped"
         );
         Err("they did not end in time and were stopped".into())
@@ -625,8 +620,7 @@ mod tests {
         assert_eq!(
             verdict(BeforeExecution, "hang", None, "", ""),
             Some(Verdict::Note(
-                "Hook `hang` (before_execution) did not end within 60 seconds and was stopped."
-                    .into()
+                "Hook `hang` (before_execution) was stopped.".into()
             ))
         );
     }

@@ -247,6 +247,10 @@ for raw in sys.stdin:
             send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": reason}})
             continue
 
+        if text == "/compact stalled":
+            notify(sid, {"sessionUpdate": "compaction_update", "compactionId": "pending", "status": "in_progress"})
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+            continue
         if text.startswith("/compact"):
             for status in ("in_progress", "failed" if text == "/compact fail" else "completed"):
                 if status != "in_progress" and text in ("/compact fail", "/compact preserve ID"):
@@ -282,6 +286,12 @@ for raw in sys.stdin:
             notify(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "about to crash"}})
             sys.exit(2)
 
+        if text == "ACTIVE_BEYOND_IDLE":
+            for _ in range(8):
+                notify(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "progress"}})
+                time.sleep(0.08)
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+            continue
         if "SLOW_CANCEL" in text:
             notify(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "working..."}})
             deadline = time.time() + 10.0
