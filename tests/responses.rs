@@ -294,6 +294,25 @@ fn tool_continuation_and_interrupted_stream() {
             "unterminated SSE frame must not execute its tool call before retry"
         );
         bad_request(stream, "unterminated stream");
+        let mut call = call;
+        call["call_id"] = "interrupted-call".into();
+        let (stream, _) = request(&listener);
+        chunked(
+            stream,
+            &common::event(json!({
+                "type": "response.incomplete",
+                "response": {"id":"cut", "model":"real-local", "status":"incomplete",
+                    "incomplete_details":{"reason":"interrupted"}, "output":[call]}
+            })),
+        );
+        let (stream, _) = request(&listener);
+        chunked(
+            stream,
+            &completed(json!([output_text_message("partial"), {
+                "type":"message", "role":"assistant",
+                "content":[{"type":"refusal", "refusal":"declined"}]
+            }])),
+        );
     });
     let run = || {
         Command::new(env!("CARGO_BIN_EXE_praxis"))
@@ -336,6 +355,14 @@ fn tool_continuation_and_interrupted_stream() {
     let unterminated = run();
     assert!(!unterminated.status.success());
     assert!(!root.join("unterminated.marker").exists());
+    for reason in ["interrupted", "refusal"] {
+        let result = run();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && stderr.contains(reason),
+            "{stderr}"
+        );
+    }
     server.join().unwrap();
     let db = Connection::open(root.join("history.db")).unwrap();
     let count = |kind: &str| {
@@ -344,7 +371,7 @@ fn tool_continuation_and_interrupted_stream() {
         })
         .unwrap()
     };
-    assert_eq!(count("user_message"), 4);
+    assert_eq!(count("user_message"), 6);
     let secrets: i64 = db
         .query_row(
             "SELECT count(*) FROM sessions WHERE config LIKE '%local-secret%' \

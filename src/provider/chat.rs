@@ -864,6 +864,7 @@ impl Provider for Chat {
                         break;
                     };
                     match failure {
+                        Failure::ModelStopped(_) => return Err(error),
                         Failure::ContextOverflow(msg) => {
                             return Err(Box::new(ContextOverflow(msg.clone()))
                                 as Box<dyn std::error::Error>);
@@ -1589,8 +1590,12 @@ async fn exchange(
             }
             ChatStreamEvent::End(end) => {
                 let state = std::mem::take(&mut *frame_state.lock().unwrap());
-                let mut res = output(end, first_token_ms, state.reported)?;
-                restore_messages(&mut res.output, state.messages);
+                if state.refused {
+                    return Err(Box::new(Failure::ModelStopped(
+                        "model output filtered: refusal".into(),
+                    )));
+                }
+                let mut res = output(end, first_token_ms, state.reported, state.messages)?;
                 if scan_hosted {
                     let (searches, citations) = state.hosted.finish(hosted_tool);
                     res.web_searches = searches;
@@ -1920,6 +1925,7 @@ fn reasoning_effort(effort: &str) -> Result<ReasoningEffort> {
 
 #[derive(Default)]
 struct FrameState {
+    refused: bool,
     messages: BTreeMap<u64, Value>,
     reported: ReportedCache,
     hosted: HostedSearchState,
@@ -1947,6 +1953,7 @@ impl FrameState {
         let Some(content) = item["content"].as_array() else {
             return;
         };
+        self.refused |= content.iter().any(|part| part["type"] == "refusal");
         let text: String = content
             .iter()
             .filter(|part| part["type"] == "output_text")
@@ -2181,6 +2188,7 @@ fn output(
     end: StreamEnd,
     first_token_ms: Option<u64>,
     reported: ReportedCache,
+    messages: BTreeMap<u64, Value>,
 ) -> Result<ProviderResponse> {
     let stop = end.captured_stop_reason.as_ref().ok_or_else(|| {
         Box::new(Failure::Transient {
@@ -2190,7 +2198,34 @@ fn output(
             http2: false,
         }) as Box<dyn std::error::Error>
     })?;
-    let output_limit = matches!(stop, genai::chat::StopReason::MaxTokens(_));
+    use genai::chat::StopReason;
+    let problem = match stop {
+        StopReason::ContentFilter(_) => Some("model output filtered"),
+        StopReason::Other(reason)
+            if matches!(
+                reason.to_ascii_lowercase().as_str(),
+                "error"
+                    | "failed"
+                    | "interrupted"
+                    | "cancelled"
+                    | "canceled"
+                    | "malformed_function_call"
+                    | "unexpected_tool_call"
+                    | "too_many_tool_calls"
+                    | "no_image"
+            ) =>
+        {
+            Some("model stopped unexpectedly")
+        }
+        _ => None,
+    };
+    if let Some(problem) = problem {
+        return Err(Box::new(Failure::ModelStopped(format!(
+            "{problem}: {}",
+            stop.raw()
+        ))));
+    }
+    let output_limit = stop.is_max_tokens();
     let usage = end
         .captured_usage
         .as_ref()
@@ -2201,6 +2236,7 @@ fn output(
     let mut signatures = Vec::new();
     let mut custom = Vec::new();
     let mut calls = Vec::new();
+    let mut attachments = Vec::new();
     for part in content {
         match part {
             ContentPart::Text(chunk) => text.push_str(&chunk),
@@ -2210,7 +2246,8 @@ fn output(
             ContentPart::Custom(part) if part.typ() == Some("redacted_thinking") => {
                 custom.push(part.data().clone());
             }
-            ContentPart::Binary(_) | ContentPart::ToolResponse(_) | ContentPart::Custom(_) => {}
+            ContentPart::Binary(binary) => attachments.push(binary.content_type),
+            ContentPart::ToolResponse(_) | ContentPart::Custom(_) => {}
         }
     }
     if reasoning.is_empty()
@@ -2229,6 +2266,14 @@ fn output(
             item["reasoning_content"] = std::mem::take(&mut reasoning).into();
         }
         output.push(item);
+    }
+    restore_messages(&mut output, messages);
+    for mime in attachments {
+        output.push(json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": format!("[Unsupported binary output: {mime}]")}]
+        }));
     }
     for (index, call) in calls.into_iter().enumerate() {
         let mut item = serde_json::json!({
@@ -2317,13 +2362,16 @@ enum Failure {
         message: String,
         http2: bool,
     },
+    ModelStopped(String),
     Permanent(String),
 }
 
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ContextOverflow(msg) | Self::Permanent(msg) => f.write_str(msg),
+            Self::ContextOverflow(msg) | Self::ModelStopped(msg) | Self::Permanent(msg) => {
+                f.write_str(msg)
+            }
             Self::AuthRefresh { message, .. }
             | Self::AccountAuth { message, .. }
             | Self::QuotaLimit { message, .. }
@@ -2891,6 +2939,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn filtered_and_failed_stops_are_terminal() {
+        for reason in ["refusal", "SAFETY", "failed", "MALFORMED_FUNCTION_CALL"] {
+            let end = StreamEnd {
+                captured_stop_reason: Some(reason.to_owned().into()),
+                ..Default::default()
+            };
+            let err = output(end, None, ReportedCache::default(), BTreeMap::new()).unwrap_err();
+            assert!(
+                matches!(err.downcast_ref(), Some(Failure::ModelStopped(msg)) if msg.contains(reason))
+            );
+        }
+    }
+
+    #[test]
+    fn binary_notice_survives_message_restoration_and_unknown_stop() {
+        let binary = ContentPart::from_binary_base64("image/png", "AA==", None);
+        let end = StreamEnd {
+            captured_stop_reason: Some("vendor_stop".to_owned().into()),
+            captured_content: Some(binary.into()),
+            ..Default::default()
+        };
+        let messages = BTreeMap::from([(0, json!({"type": "message"}))]);
+        let res = output(end, None, ReportedCache::default(), messages).unwrap();
+        assert_eq!(
+            res.output[1]["content"][0]["text"],
+            "[Unsupported binary output: image/png]"
+        );
+    }
+
+    #[test]
     fn gemini_truncation_requests_continuation() {
         for (reason, truncated) in [("MAX_TOKENS", true), ("STOP", false)] {
             let end = StreamEnd {
@@ -2898,7 +2976,7 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(
-                output(end, None, ReportedCache::default())
+                output(end, None, ReportedCache::default(), BTreeMap::new())
                     .unwrap()
                     .output_limit,
                 truncated
