@@ -10983,6 +10983,42 @@ allow = ["read", "message"]
     assert!(events.iter().any(|e| e["kind"] == "model_output"
         && e["payload"][0]["content"][0]["text"] == "partial cancelled"));
 
+    // Exercise the negotiated client RPCs, then revoke writes on this same connection.
+    let services: TurnStartResult = client
+        .request(
+            "turn/start",
+            start_params(json!({"message": "CHECK_SERVICES"})),
+        )
+        .await?;
+    let result = wait_turn_finished(&mut auto_sub, &services.turn_id).await?;
+    assert_eq!(result["text"], "第二行 | x中ok | exit 7");
+    let sample = ws.join("acp-files/sample.txt");
+    let original = "first\n第二行\nlast";
+    assert_eq!(fs::read_to_string(&sample)?, original);
+
+    let _: ControlApplyResult = client
+        .request(
+            "control/apply",
+            ControlApplyParams {
+                session_id: auto_created.session_id.clone(),
+                control: ControlOp::SetMode(Mode::Plan),
+                workspace: Some(ws_str.clone()),
+                base_url: None,
+                config: Some(cfg_str.clone()),
+                origin: None,
+            },
+        )
+        .await?;
+    let restricted: TurnStartResult = client
+        .request(
+            "turn/start",
+            start_params(json!({"message": "CHECK_READ_ONLY"})),
+        )
+        .await?;
+    let result = wait_turn_finished(&mut auto_sub, &restricted.turn_id).await?;
+    assert_eq!(result["text"], original);
+    assert_eq!(fs::read_to_string(&sample)?, original);
+
     let _: ControlApplyResult = client
         .request(
             "control/apply",

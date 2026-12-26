@@ -50,6 +50,51 @@ def prompt_text(params):
     return "\n".join(parts)
 
 
+def client_request(method, session_id, *, denied=False, **params):
+    global req_seq
+    req_seq += 1
+    request_id = f"service-{req_seq}"
+    send({"jsonrpc": "2.0", "id": request_id, "method": method,
+          "params": {"sessionId": session_id, **params}})
+    response = json.loads(next(sys.stdin))
+    assert response.get("id") == request_id, (method, response)
+    if denied:
+        # A missing method or malformed request must not pass as a policy rejection.
+        error = response["error"]
+        assert error["code"] == -32603, (method, response)
+        if method.startswith("fs/"):
+            assert "permission denied" in error["data"].lower(), error
+        else:
+            expected = "unknown ACP terminal" if denied == "released" else "ACP terminal unavailable"
+            assert expected in error["data"], error
+        return
+    assert "result" in response, (method, response)
+    return response["result"]
+
+
+def check_services(sid, cwd, read_only):
+    path = os.path.join(cwd, "acp-files", "sample.txt")
+    if read_only:
+        client_request("fs/write_text_file", sid, path=path, content="changed", denied=True)
+        client_request("terminal/create", sid, command="/bin/true", denied=True)
+        return client_request("fs/read_text_file", sid, path=path)["content"]
+
+    client_request("fs/write_text_file", sid, path=path, content="first\n第二行\nlast")
+    client_request("fs/read_text_file", "foreign", path=path, denied=True)
+    client_request("fs/write_text_file", "foreign", path=path, content="wrong", denied=True)
+    line = client_request("fs/read_text_file", sid, path=path, line=2, limit=1)["content"]
+    terminal = client_request("terminal/create", sid, command="/bin/sh",
+                              args=["-c", "printf 'prefix中ok'; exit 7"], outputByteLimit=6)
+    tid = terminal["terminalId"]
+    client_request("terminal/output", "foreign", terminalId=tid, denied=True)
+    status = client_request("terminal/wait_for_exit", sid, terminalId=tid)
+    output = client_request("terminal/output", sid, terminalId=tid)
+    assert output["truncated"] and output["exitStatus"]["exitCode"] == status["exitCode"], output
+    client_request("terminal/release", sid, terminalId=tid)
+    client_request("terminal/output", sid, terminalId=tid, denied="released")
+    return f"{line} | {output['output']} | exit {status['exitCode']}"
+
+
 def request_permission(session_id, tool_call_id, title, chooser=False):
     global req_seq
     req_seq += 1
@@ -101,6 +146,9 @@ for raw in sys.stdin:
     method = msg.get("method")
     rid = msg.get("id")
     params = msg.get("params") or {}
+
+    if method in ("session/new", "session/load"):
+        workspace = params["cwd"]
 
     if method == "initialize":
         capabilities = params.get("clientCapabilities", {})
@@ -169,6 +217,13 @@ for raw in sys.stdin:
         cancelled_sessions.discard(sid)
         text = prompt_text(params)
         turn_count += 1
+
+        if text in ("CHECK_SERVICES", "CHECK_READ_ONLY"):
+            result = check_services(sid, workspace, text == "CHECK_READ_ONLY")
+            notify(sid, {"sessionUpdate": "agent_message_chunk",
+                         "content": {"type": "text", "text": result}})
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+            continue
 
         if text == "UNFINISHED_TOOL":
             assert capabilities["fs"]["readTextFile"] and capabilities["fs"]["writeTextFile"]

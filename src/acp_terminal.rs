@@ -15,9 +15,6 @@ use tokio::{
     sync::{oneshot, watch},
 };
 
-const MAX_BYTES: usize = 1024 * 1024;
-const MAX_TERMINALS: usize = 16;
-
 #[derive(Clone)]
 pub(crate) struct Terminals(Arc<Mutex<State>>);
 struct State {
@@ -65,14 +62,10 @@ impl Terminals {
             terminals: HashMap::new(),
         })))
     }
-    pub(crate) fn enabled(preset: &str, plan: bool) -> bool {
-        preset == "full-access" && !plan
-    }
-    pub(crate) fn begin_turn(&self, session_id: &str, preset: &str, plan: bool) {
+    pub(crate) fn begin_turn(&self, session_id: &str) {
         let mut state = self.0.lock().unwrap();
         state.terminals.clear();
-        state.session = (Self::enabled(preset, plan) && !session_id.trim().is_empty())
-            .then(|| session_id.to_owned());
+        state.session = Some(session_id.to_owned());
     }
     pub(crate) fn cancel_all(&self) {
         let mut state = self.0.lock().unwrap();
@@ -82,7 +75,7 @@ impl Terminals {
     fn authorized(&self, session: &SessionId) -> io::Result<std::sync::MutexGuard<'_, State>> {
         let state = self.0.lock().unwrap();
         if state.session.as_deref() != Some(session.0.as_ref())
-            || (state.permissions)().and_then(|p| p.preset()) != Some("full-access")
+            || (state.permissions)().map(|p| p.sandbox) != Some(crate::config::SandboxMode::Off)
         {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -93,26 +86,17 @@ impl Terminals {
     }
     pub(crate) fn create(&self, req: CreateTerminalRequest) -> io::Result<CreateTerminalResponse> {
         let mut state = self.authorized(&req.session_id)?;
-        if state.terminals.len() >= MAX_TERMINALS {
-            return Err(io::Error::other(
-                "release an ACP terminal before creating another",
-            ));
-        }
-        let cwd = req.cwd.as_ref().unwrap_or(&state.workspace);
-        if !cwd.is_absolute() {
-            return Err(io::Error::other("terminal cwd must be absolute"));
-        }
+        let cwd = req.cwd.map_or_else(
+            || state.workspace.clone(),
+            |path| state.workspace.join(path),
+        );
         // One pipe preserves the relative order of stdout and stderr writes.
         let (writer, mut reader) = pipe::pipe()?;
         let writer = writer.into_blocking_fd()?;
         let mut command = Command::new(req.command);
-        command.current_dir(cwd).args(req.args).env_clear();
-        for key in ["PATH", "HOME", "LANG", "TMPDIR", "USER", "SHELL"] {
-            if let Some(value) = std::env::var_os(key) {
-                command.env(key, value);
-            }
-        }
         command
+            .current_dir(cwd)
+            .args(req.args)
             .envs(req.env.into_iter().map(|v| (v.name, v.value)))
             .stdin(Stdio::null())
             .stdout(writer.try_clone()?)
@@ -124,10 +108,7 @@ impl Terminals {
         let group = child.id().unwrap() as i32;
         let output = Arc::new(Mutex::new(Output {
             bytes: VecDeque::new(),
-            limit: req
-                .output_byte_limit
-                .unwrap_or(MAX_BYTES as u64)
-                .min(MAX_BYTES as u64) as usize,
+            limit: req.output_byte_limit.map_or(usize::MAX, |n| n as usize),
             truncated: false,
         }));
         let (stop, mut stopped) = oneshot::channel();
@@ -330,15 +311,9 @@ mod tests {
             .env(vec![EnvVariable::new("VALUE", "甲乙")])
             .output_byte_limit(5u64);
         assert!(terminals.create(request.clone()).is_err());
-        for (sid, preset, plan) in [
-            ("s", "auto", false),
-            ("s", "full-access", true),
-            ("other", "full-access", false),
-        ] {
-            terminals.begin_turn(sid, preset, plan);
-            assert!(terminals.create(request.clone()).is_err());
-        }
-        terminals.begin_turn("s", "full-access", false);
+        terminals.begin_turn("other");
+        assert!(terminals.create(request.clone()).is_err());
+        terminals.begin_turn("s");
         let id = terminals.create(request).unwrap().terminal_id;
         assert!(
             terminals
@@ -369,7 +344,7 @@ mod tests {
             dir.path().to_owned(),
             Arc::new(|| crate::config::Permissions::parse("full-access").ok()),
         );
-        terminals.begin_turn("s", "full-access", false);
+        terminals.begin_turn("s");
         for action in ["kill", "release", "cancel"] {
             let id = terminals
                 .create(

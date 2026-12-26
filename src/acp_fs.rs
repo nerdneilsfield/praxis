@@ -1,25 +1,21 @@
-//! ACP text files are relative to a pinned workspace directory, even for full access.
+//! ACP text files use the current session sandbox.
 use super::AcpPermissions;
+use crate::config::SandboxMode;
 use agent_client_protocol::v1::schema::{
     FileSystemCapabilities, ReadTextFileRequest, ReadTextFileResponse, WriteTextFileRequest,
     WriteTextFileResponse,
 };
 use std::{
     ffi::{CString, OsStr},
-    fs::{File, OpenOptions},
+    fs::File,
     io::{self, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::{
-            ffi::OsStrExt,
-            fs::{MetadataExt, OpenOptionsExt},
-        },
+        unix::{ffi::OsStrExt, fs::MetadataExt},
     },
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
-
-const MAX_BYTES: usize = 8 * 1024 * 1024;
 
 pub(super) struct FileService {
     root: Option<File>,
@@ -29,36 +25,20 @@ pub(super) struct FileService {
     pub capabilities: FileSystemCapabilities,
 }
 
-fn access(permissions: &AcpPermissions) -> (bool, bool) {
-    match permissions().as_ref().and_then(|p| p.preset()) {
-        Some("full-access" | "auto") => (true, true),
-        Some("read-only" | "low") => (true, false),
-        _ => (false, false),
-    }
-}
-
 impl FileService {
     pub fn new(
         workspace: &Path,
         permissions: AcpPermissions,
         active: impl Fn(&str) -> bool + Send + Sync + 'static,
     ) -> Self {
-        let (read, write) = access(&permissions);
-        let root = (read
-            && workspace.is_absolute()
-            && workspace.file_name().is_some()
-            && !workspace.components().any(|c| c == Component::ParentDir))
-        .then(|| {
-            OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                .open(workspace)
-                .ok()
-        })
-        .flatten();
+        let mode = permissions().map(|p| p.sandbox);
+        let root = File::open(workspace).ok();
         let capabilities = FileSystemCapabilities::new()
-            .read_text_file(root.is_some())
-            .write_text_file(root.is_some() && write);
+            .read_text_file(mode.is_some())
+            .write_text_file(matches!(
+                mode,
+                Some(SandboxMode::WorkspaceWrite | SandboxMode::Off)
+            ));
         Self {
             root,
             workspace: workspace.to_owned(),
@@ -70,14 +50,24 @@ impl FileService {
 
     fn open(&self, session: &str, path: &Path, write: bool) -> io::Result<File> {
         let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
-        let root = self.root.as_ref().ok_or_else(denied)?;
         if !(self.active)(session) {
             return Err(denied());
         }
-        let (read, writable) = access(&self.permissions);
-        if !read || (write && !(self.capabilities.write_text_file && writable)) {
+        let mode = (self.permissions)().ok_or_else(denied)?.sandbox;
+        let path = self.workspace.join(path);
+        if mode == SandboxMode::Off {
+            if write {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                return File::create(path);
+            }
+            return File::open(path);
+        }
+        if write && mode == SandboxMode::ReadOnly {
             return Err(denied());
         }
+        let root = self.root.as_ref().ok_or_else(denied)?;
         let relative = path.strip_prefix(&self.workspace).map_err(|_| denied())?;
         if relative
             .components()
@@ -100,6 +90,9 @@ impl FileService {
         if !meta.is_file() || meta.nlink() != 1 {
             return Err(denied());
         }
+        if write {
+            file.set_len(0)?;
+        }
         Ok(file)
     }
 
@@ -109,12 +102,9 @@ impl FileService {
             .unwrap_or(1)
             .checked_sub(1)
             .ok_or(io::ErrorKind::InvalidInput)?;
-        let file = self.open(&req.session_id.0, &req.path, false)?;
+        let mut file = self.open(&req.session_id.0, &req.path, false)?;
         let mut text = String::new();
-        file.take(MAX_BYTES as u64 + 1).read_to_string(&mut text)?;
-        if text.len() > MAX_BYTES {
-            return Err(io::ErrorKind::FileTooLarge.into());
-        }
+        file.read_to_string(&mut text)?;
         if req.line.is_some() || req.limit.is_some() {
             let mut selected = String::new();
             for (index, line) in text
@@ -134,12 +124,7 @@ impl FileService {
     }
 
     pub fn write(&self, req: WriteTextFileRequest) -> io::Result<WriteTextFileResponse> {
-        if req.content.len() > MAX_BYTES {
-            return Err(io::ErrorKind::FileTooLarge.into());
-        }
         let mut file = self.open(&req.session_id.0, &req.path, true)?;
-        // Do not truncate until the opened inode has passed the hard-link check.
-        file.set_len(0)?;
         file.write_all(req.content.as_bytes())?;
         Ok(WriteTextFileResponse::new())
     }
@@ -210,7 +195,7 @@ mod tests {
     }
 
     #[test]
-    fn workspace_links_and_parent_traversal_cannot_read_or_truncate_outside_files() {
+    fn workspace_boundaries_apply_only_with_sandbox_enabled() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir(&root).unwrap();
@@ -221,7 +206,7 @@ mod tests {
         fs::hard_link(&outside, root.join("hard")).unwrap();
         let service = FileService::new(
             &root,
-            Arc::new(|| Some(Permissions::parse("full-access").unwrap())),
+            Arc::new(|| Some(Permissions::parse("auto").unwrap())),
             |_| true,
         );
         for path in [
@@ -230,7 +215,6 @@ mod tests {
             root.join("dir/outside"),
             root.join("link"),
             root.join("hard"),
-            PathBuf::from("relative"),
         ] {
             assert!(
                 service
@@ -243,6 +227,19 @@ mod tests {
                     .is_err()
             );
         }
-        assert_eq!(fs::read_to_string(outside).unwrap(), "original");
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "original");
+        let full = FileService::new(
+            &root,
+            Arc::new(|| Permissions::parse("full-access").ok()),
+            |_| true,
+        );
+        full.write(WriteTextFileRequest::new("active", "link", "changed"))
+            .unwrap();
+        assert_eq!(
+            full.read(ReadTextFileRequest::new("active", outside))
+                .unwrap()
+                .content,
+            "changed"
+        );
     }
 }

@@ -1952,8 +1952,8 @@ impl AcpSessionHandle {
             let inner_alive = Arc::clone(&task_alive);
             let terminals =
                 crate::acp_terminal::Terminals::new(workspace.clone(), permissions.clone());
-            let preset = move || permissions().and_then(|p| p.preset()).unwrap_or_default();
-            let terminal_enabled = crate::acp_terminal::Terminals::enabled(preset(), false);
+            let terminal_enabled =
+                permissions().is_some_and(|p| p.sandbox == crate::config::SandboxMode::Off);
             let outcome = crate::acp_terminal::with_terminals!(Client.v1().name("praxis"), terminals)
                 .on_receive_notification(
                     async move |notification: SessionNotification, _cx| {
@@ -2335,7 +2335,7 @@ impl AcpSessionHandle {
                                 if let Ok(mut guard) = task_tools.lock() {
                                     guard.clear();
                                 }
-                                if terminal_enabled { terminals.begin_turn(acp_session_id.0.as_ref(), preset(), false); }
+                                terminals.begin_turn(acp_session_id.0.as_ref());
                                 reset_compactions.send_modify(HashSet::clear);
                                 if let Ok(mut guard) = task_active.lock() {
                                     *guard = Some(events_tx);
