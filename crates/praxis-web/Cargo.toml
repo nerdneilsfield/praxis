@@ -11,7 +11,7 @@ local = []
 [dependencies]
 tempfile = "3"
 praxis-client = { path = "../praxis-client" }
-praxis-config = { path = "../praxis-config", default-features = false }
+praxis-logging = { path = "../praxis-logging" }
 praxis-policy = { path = "../praxis-policy" }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws", "json", "query"] }
 base64 = "0.23"

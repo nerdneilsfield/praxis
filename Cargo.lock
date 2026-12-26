@@ -4334,7 +4334,7 @@ dependencies = [
  "libc",
  "mime_guess",
  "praxis-client",
- "praxis-config",
+ "praxis-logging",
  "praxis-policy",
  "qrcode",
  "rand 0.10.5",

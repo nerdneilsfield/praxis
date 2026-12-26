@@ -15,6 +15,7 @@ use praxis_client::protocol::{
     SessionUploadWriteResult, WorkspaceFileReadChunkParams, WorkspaceFileReadChunkResult,
     WorkspaceFileReadParams, WorkspaceFileReadResult,
 };
+use praxis_logging::redact_secrets;
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, sync::Arc};
 
@@ -193,7 +194,7 @@ pub async fn artifact_download_handler(
 
     let target = format!(
         "token:{tok_prefix} ref:{}",
-        praxis_config::logging::redact_secrets(&entry.reference)
+        redact_secrets(&entry.reference)
     );
     let first: ArtifactReadResult = match state
         .upstream
@@ -269,7 +270,7 @@ pub async fn artifact_download_handler(
                         artifact_id = %reference,
                         offset = next_offset,
                         timed_out = err.contains("timed out"),
-                        error = %praxis_config::logging::redact_secrets(&err),
+                        error = %redact_secrets(&err),
                         "artifact streaming chunk request failed"
                     );
                     let _ = tx.send(Err(std::io::Error::other(err.to_string()))).await;
@@ -350,7 +351,7 @@ pub async fn file_raw_handler(
     headers: HeaderMap,
     Query(query): Query<RawFileQuery>,
 ) -> Response {
-    let redacted_path = praxis_config::logging::redact_secrets(&query.path).into_owned();
+    let redacted_path = redact_secrets(&query.path).into_owned();
     if !state.auth.is_authenticated(&headers, peer.ip()) {
         tracing::warn!(peer = %peer.ip(), workspace = %query.workspace, path = %redacted_path, "rejected unauthenticated raw file request");
         return (StatusCode::UNAUTHORIZED, "authentication required").into_response();
@@ -419,11 +420,11 @@ async fn serve_remote_raw_file(
     }
 
     let Some(b64) = res.bytes_base64 else {
-        tracing::warn!(endpoint = "file_raw", workspace = %query.workspace, path = %praxis_config::logging::redact_secrets(&res.path), "missing workspace/fileRead payload from daemon");
+        tracing::warn!(endpoint = "file_raw", workspace = %query.workspace, path = %redact_secrets(&res.path), "missing workspace/fileRead payload from daemon");
         return (StatusCode::BAD_GATEWAY, "missing file payload").into_response();
     };
     let Ok(bytes) = STANDARD.decode(&b64) else {
-        tracing::warn!(endpoint = "file_raw", workspace = %query.workspace, path = %praxis_config::logging::redact_secrets(&res.path), "invalid workspace/fileRead base64 from daemon");
+        tracing::warn!(endpoint = "file_raw", workspace = %query.workspace, path = %redact_secrets(&res.path), "invalid workspace/fileRead base64 from daemon");
         return (StatusCode::BAD_GATEWAY, "invalid file base64").into_response();
     };
 
@@ -458,7 +459,7 @@ async fn stream_remote_file_chunks(
     path: &str,
     download: bool,
 ) -> Response {
-    let redacted_path = praxis_config::logging::redact_secrets(path);
+    let redacted_path = redact_secrets(path);
     let target = format!("{workspace}:{redacted_path}");
     let first: WorkspaceFileReadChunkResult = match state
         .upstream
@@ -482,7 +483,7 @@ async fn stream_remote_file_chunks(
         tracing::warn!(
             endpoint = "file_raw",
             workspace = %workspace,
-            path = %praxis_config::logging::redact_secrets(&first.path),
+            path = %redact_secrets(&first.path),
             "invalid base64 in initial workspace/fileReadChunk"
         );
         return (StatusCode::BAD_GATEWAY, "invalid file base64 chunk").into_response();
@@ -520,7 +521,7 @@ async fn stream_remote_file_chunks(
                         endpoint = "file_raw",
                         workspace = %ws,
                         offset = next_offset,
-                        error = %praxis_config::logging::redact_secrets(&err),
+                        error = %redact_secrets(&err),
                         "workspace/fileReadChunk streaming request failed"
                     );
                     let _ = tx.send(Err(std::io::Error::other(err))).await;
@@ -1085,8 +1086,8 @@ fn media_rpc_err_response(endpoint: &str, target: &str, msg: &str) -> Response {
     } else {
         StatusCode::BAD_GATEWAY
     };
-    let redacted_target = praxis_config::logging::redact_secrets(target);
-    let redacted_err = praxis_config::logging::redact_secrets(msg);
+    let redacted_target = redact_secrets(target);
+    let redacted_err = redact_secrets(msg);
     if lower.contains("timed out") {
         tracing::warn!(
             endpoint,
@@ -1282,7 +1283,7 @@ pub async fn upload_handler(
             Err(err) => {
                 tracing::warn!(
                     endpoint = "upload",
-                    target = %praxis_config::logging::redact_secrets(&target),
+                    target = %redact_secrets(&target),
                     error = %err,
                     "failed reading upload body stream"
                 );

@@ -89,7 +89,7 @@ Praxis 为编程智能体提供运行环境。按[设计哲学](../design/SPEC.m
 | client | protocol model | Unix socket 与 SSH 客户端、连接、重连、订阅和协议协商 |
 | rpc-server | protocol application model | JSON-RPC 分发、请求解码、响应映射、订阅投递 |
 | tui | client protocol model | TUI 状态、事件循环、渲染、主题、快照 |
-| web-gateway | client protocol model limits logging | 浏览器认证、WS、HTTP、媒体、端口代理和静态资源 |
+| web-gateway | client protocol model policy limits logging | 浏览器认证、WS、HTTP、媒体、端口代理和静态资源。通过 `policy::owner::browser_frame` 按已认证的设备身份重写浏览器请求 |
 | acp-server | client protocol model | Praxis 作为 ACP Agent 接收编辑器的 stdio 请求 |
 | mcp-server | client protocol model | 现有 MCP stdio 工具入口及调用者上下文转换 |
 | connector | client protocol model limits logging | 主机配对、设备密钥、撤销及密文传输。由根包注入浏览器请求处理函数 |
