@@ -1,5 +1,9 @@
-"""Run isolated 12-way ACP waves on macOS. No provider or web listener required."""
+"""macOS: python3 scripts/agent-stress.py [rounds] [--mixed] (6 native + 6 ACP)."""
+import argparse
 import json
+import re
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 import os
 from pathlib import Path
 import socket
@@ -9,7 +13,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, ExitStack
 
 ROOT = Path(__file__).resolve().parents[1]
 EXE = ROOT / 'target/debug/praxis'
@@ -24,7 +28,52 @@ def wait_for(check):
         time.sleep(.05)
 
 
-def configure(root):
+def mock_model(stack):
+    class Responses(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            items = json.loads(self.rfile.read(int(self.headers['Content-Length'])))['input']
+            user = next(x for x in reversed(items) if x.get('role') == 'user')
+            tag = re.search(r'native-[0-9]+-[0-9]+', user['content'])[0]
+            result = next((x for x in items if x.get('type') == 'function_call_output'
+                           and x.get('call_id') == tag), None)
+            events = []
+            if result:
+                text = tag if 'ran-' + tag in result['output'] else 'bad tool output'
+                events.append(dict(type='response.output_text.delta', output_index=0,
+                                   content_index=0, delta=text))
+                output = dict(type='message', role='assistant',
+                              content=[dict(type='output_text', text=text)])
+            else:
+                # Hold the real tool until all six native and six ACP tasks are running.
+                if int(tag.split('-')[-1]) % 2:
+                    name = 'shell'
+                    args = dict(command=f'echo $$ > {tag}.pid; while test -e gate; do sleep .05; done; echo ran-{tag}')
+                else:
+                    name = 'python'
+                    args = dict(code=f"import os,time,pathlib\npathlib.Path('{tag}.pid').write_text(str(os.getpid()))\n"
+                                     f"while os.path.exists('gate'): time.sleep(.05)\nprint('ran-{tag}')")
+                output = dict(type='function_call', name=name, call_id=tag, arguments=json.dumps(args))
+            events.append(dict(type='response.completed', response=dict(
+                id='resp-' + tag, model='local', status='completed', output=[output])))
+            body = ''.join(f"event: {e['type']}\r\ndata: {json.dumps(e)}\r\n\r\n" for e in events).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = stack.enter_context(ThreadingHTTPServer(('127.0.0.1', 0), Responses))
+    thread = Thread(target=server.serve_forever)
+    thread.start()
+    stack.callback(thread.join)
+    stack.callback(server.shutdown)
+    return server.server_port
+
+
+def configure(root, port, rounds):
     # Gate each fixture's first prompt in a wave, including compact-only prompts.
     source = (ROOT / 'tests/fixtures/acp_echo.py').read_text()
     marker = '        text = prompt_text(params)'
@@ -44,10 +93,11 @@ def configure(root):
     config = root / 'config.toml'
     config.write_text(f'''[model]
 name="local"
-base_url="http://127.0.0.1:1/v1"
+base_url="http://127.0.0.1:{port}/v1"
 api_key_env=""
 [agents]
 max_running=12
+max_unattended_wakes={rounds + 1}
 [agents.profiles.echo]
 name="Echo ACP"
 command={json.dumps(sys.executable)}
@@ -56,7 +106,7 @@ args=[{json.dumps(str(fixture))}]
     return config
 
 
-def exercise(root, config, pid, stream, db, rounds):
+def exercise(root, config, pid, stream, db, rounds, mixed, interval):
     def rpc(method, **params):
         msg = dict(jsonrpc='2.0', id=1, method=method, params=params)
         stream.write(json.dumps(msg).encode() + b'\n')
@@ -76,13 +126,13 @@ def exercise(root, config, pid, stream, db, rounds):
         proc = status['process']
         threads = subprocess.check_output(['ps', '-M', '-p', str(pid)], text=True)
         print(json.dumps(dict(phase=phase, active=len(busy(status)),
-                              fds=status['runtime']['open_fds'], threads=len(threads.splitlines())-1,
+                              db_bytes=status['runtime']['db_bytes'], fds=status['runtime']['open_fds'], threads=len(threads.splitlines())-1,
                               rss=proc['resident_bytes'], children=proc['children']['count'],
                               child_rss=proc['children']['resident_bytes'])), flush=True)
         return busy(status)
 
     rpc('initialize', client=dict(name='stress', version='1'))
-    print(json.dumps(dict(build=rpc('daemon/status')['build'], rounds=rounds)), flush=True)
+    print(json.dumps(dict(build=rpc('daemon/status')['build'], rounds=rounds, mixed=mixed)), flush=True)
     sample('baseline')
     parent = rpc('session/create', workspace=str(root), config=str(config))['session_id']
     workers = set()
@@ -90,17 +140,25 @@ def exercise(root, config, pid, stream, db, rounds):
     log = root / 'requests'
     log.touch()
     for wave in range(rounds + 1):
+        if wave:
+            time.sleep(interval)
         gate = root / 'gate'
         gate.touch()
         log.write_text('')
         cases = {}
         prompts = []
+        pid_files = []
         for i in range(WIDTH):
             case = ('ok', 'cancel', 'fail', 'compact', 'reject', 'ok')[(i+wave) % 6] if wave else 'ok'
             prompt = {'cancel': 'SLOW_CANCEL', 'fail': 'STOP refusal'}.get(case, f'task-{wave}-{i}')
+            native = mixed and i < WIDTH // 2
+            if native:
+                case = 'native_cancel' if wave and i == wave % 6 else 'native_tool'
+                prompt = f'native-{wave}-{i}'
+                pid_files.append(root / (prompt + '.pid'))
             params = dict(session_id=parent, prompt=prompt, notify=False)
             if not wave:
-                child = rpc('agent/spawn', **params, turn_id='stress', profile='echo', detach=True)['session_id']
+                child = rpc('agent/spawn', **params, turn_id='stress', profile=None if native else 'echo', detach=True)['session_id']
                 children.append(child)
             else:
                 child = children[i]
@@ -110,21 +168,26 @@ def exercise(root, config, pid, stream, db, rounds):
                     prompts.append('/compact ' + notes)
                 rpc('agent/reuse', **params, target=child)
             cases[child] = (case, prompt)
-            if case != 'reject':
+            if not native and case != 'reject':
                 prompts.append(prompt)
 
         def all_arrived():
-            return len(log.read_text().splitlines()) == WIDTH
+            return (len(log.read_text().splitlines()) + len(pid_files) == WIDTH
+                    and all(path.exists() and path.stat().st_size for path in pid_files))
 
         wait_for(all_arrived)
+        tools = [int(path.read_text()) for path in pid_files]
+        if len(set(tools)) != len(tools) or any(gone(tool) for tool in tools):
+            raise RuntimeError('expected independent running tools', tools)
         active = sample(f'active-{wave}')
         if set(active) != set(children):
             raise RuntimeError(active)
         for child, (case, _) in cases.items():
-            if case == 'cancel':
+            if case in ('cancel', 'native_cancel'):
                 rpc('agent/cancel', session_id=parent, target=child, turn_id=active[child])
         gate.unlink()
         wait_for(lambda: not busy(rpc('daemon/status')))
+        wait_for(lambda: all(gone(tool) for tool in tools))
         sample(f'idle-{wave}')
         requests = [json.loads(line) for line in log.read_text().splitlines()]
         workers.update(pid for pid, _ in requests)
@@ -137,7 +200,7 @@ def exercise(root, config, pid, stream, db, rounds):
                               (child, active[child]))
             events = [(t,k,json.loads(p)) for t,k,p in rows]
             end = [(t,k,p) for t,k,p in events if k in ('turn_finished','turn_failed','turn_cancelled')]
-            expected = {'cancel':'turn_cancelled','fail':'turn_failed','reject':'turn_failed'}.get(case,'turn_finished')
+            expected = {'native_cancel':'turn_cancelled','cancel':'turn_cancelled','fail':'turn_failed','reject':'turn_failed'}.get(case,'turn_finished')
             if len(end) != 1 or end[0][:2] != (active[child], expected):
                 raise RuntimeError(case, end)
             if expected == 'turn_finished' and not end[0][2]['text'].endswith(prompt):
@@ -161,10 +224,10 @@ def gone(pid):
     return False
 
 
-def main(rounds):
-    with tempfile.TemporaryDirectory(dir='/tmp', prefix='px-stress-') as tmp:
+def main(rounds, mixed, interval):
+    with tempfile.TemporaryDirectory(dir='/tmp', prefix='px-stress-') as tmp, ExitStack() as stack:
         root = Path(tmp).resolve()
-        config = configure(root)
+        config = configure(root, mock_model(stack) if mixed else 1, rounds)
         env = dict(HOME=str(root), TMPDIR=str(root), PATH=os.environ['PATH'])
         cmd = [EXE, '--state-dir', root, '--config', config, 'daemon', 'run']
         daemon = subprocess.Popen(cmd, cwd=root, env=env, start_new_session=True)
@@ -175,7 +238,7 @@ def main(rounds):
                 sock.settimeout(30)
                 sock.connect(str(path))
                 with sock.makefile('rwb') as stream, closing(sqlite3.connect(root / 'history.db')) as db:
-                    workers = exercise(root, config, daemon.pid, stream, db, rounds)
+                    workers = exercise(root, config, daemon.pid, stream, db, rounds, mixed, interval)
         finally:
             (root / 'gate').unlink(missing_ok=True)
             daemon.terminate()
@@ -185,4 +248,8 @@ def main(rounds):
 
 
 if __name__ == '__main__':
-    main(int(sys.argv[1]) if len(sys.argv) > 1 else 6)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('rounds', type=int, nargs='?', default=6)
+    parser.add_argument('--mixed', action='store_true')
+    parser.add_argument('--interval', type=float, default=0, help='idle seconds between waves')
+    main(**vars(parser.parse_args()))
