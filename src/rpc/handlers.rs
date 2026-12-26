@@ -1101,14 +1101,14 @@ pub(super) fn session_fork(
         &params.session_id,
         params.workspace.as_deref(),
     )?;
-    if history::session_backend(&svc.state, &params.session_id)
-        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?
-        .0
-        == "acp"
+    let (backend, profile, external_id) = history::session_backend(&svc.state, &params.session_id)
+        .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
+    if backend == "acp"
+        && (params.turn_id.is_some() || !params.btw_turns.is_empty() || params.by_model)
     {
         return Err(rpc_error(
             RpcErrorCode::Invalid,
-            "ACP sessions do not support session/fork",
+            "ACP session/fork supports only a user fork at the current session tip",
         ));
     }
     if (params.boundary.is_some() && params.turn_id.is_none())
@@ -1157,15 +1157,44 @@ pub(super) fn session_fork(
     let view = Session::read_only(&config, &params.session_id)
         .map_err(|e| rpc_error(RpcErrorCode::NotFound, e.to_string()))?;
     ensure_session_trust_not_revoked(&config, &view, &params.session_id)?;
-    let result = view
-        .fork_at(
+    let result = if backend == "acp" {
+        let (Some(profile), Some(source)) = (profile, external_id) else {
+            return Err(rpc_error(
+                RpcErrorCode::Invalid,
+                "missing ACP session binding",
+            ));
+        };
+        let result = view
+            .history
+            .prepare_fork(None, None, false)
+            .map_err(|e| map_op_err(OpError::classify(e)))?;
+        check_origin(
+            svc,
+            params.origin.as_ref(),
+            Permission::Message,
+            Some(std::path::Path::new(&result.workspace)),
+        )?;
+        daemon::fork_acp_session(
+            svc,
+            &config,
+            &view,
+            &result,
+            &profile,
+            source,
+            name.as_deref(),
+        )
+        .map_err(|e| map_op_err(OpError::classify(e)))?;
+        result
+    } else {
+        view.fork_at(
             params.by_model.then_some(params.session_id.as_str()),
             &params.btw_turns,
             params.turn_id,
             params.boundary,
             name.as_deref(),
         )
-        .map_err(|e| map_op_err(OpError::classify(e)))?;
+        .map_err(|e| map_op_err(OpError::classify(e)))?
+    };
     let session_id = &result.session_id;
     if let Some(prompt) = prompt {
         if params.by_model {
@@ -1548,6 +1577,9 @@ pub(super) fn session_show(
         .show_for(access)
         .map_err(|e| rpc_error(RpcErrorCode::Failed, e.to_string()))?;
     if value["backend"] == "acp" {
+        if let Some(commands) = daemon::acp_commands(svc, &params.session_id) {
+            value["acp_commands"] = json!(commands);
+        }
         let mut options = daemon::acp_config_options(svc, &params.session_id)
             .or_else(|| {
                 crate::history::latest_acp_config_options(&svc.state, &params.session_id)

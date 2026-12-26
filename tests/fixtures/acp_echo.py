@@ -4,6 +4,7 @@ import select
 import sys
 import time
 
+FORK_RESUME = os.environ.get("ACP_FORK_RESUME") == "1"
 NO_LOAD = os.environ.get("ACP_NO_LOAD") == "1"
 SESSION_ID = os.environ.get("ACP_SESSION_ID", "fixture-acp-sess-1")
 mode_value = "build"
@@ -107,7 +108,10 @@ for raw in sys.stdin:
             "id": rid,
             "result": {
                 "protocolVersion": 1,
-                "agentCapabilities": {"loadSession": not NO_LOAD},
+                "agentCapabilities": (
+                    {"sessionCapabilities": {"resume": {}, "fork": {}}}
+                    if FORK_RESUME else {"loadSession": not NO_LOAD}
+                ),
                 "agentInfo": {"name": "fixture-acp", "version": "1.0.0"},
             },
         })
@@ -120,6 +124,11 @@ for raw in sys.stdin:
                 "configOptions": config_options(),
             },
         })
+    elif method == "session/fork" and FORK_RESUME:
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": params["sessionId"] + "-fork"}})
+    elif method == "session/resume" and FORK_RESUME:
+        assert params["sessionId"] == SESSION_ID + "-fork"
+        send({"jsonrpc": "2.0", "id": rid, "result": {"configOptions": config_options()}})
     elif method == "session/load":
         if NO_LOAD:
             send({
@@ -159,6 +168,55 @@ for raw in sys.stdin:
         cancelled_sessions.discard(sid)
         text = prompt_text(params)
         turn_count += 1
+
+        if text == "UNFINISHED_TOOL":
+            notify(sid, {
+                "sessionUpdate": "tool_call", "toolCallId": "unfinished",
+                "title": "Test", "kind": "execute", "status": "in_progress",
+                "content": [{"type": "content", "content": {"type": "text", "text": "last output"}}],
+            })
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+            continue
+
+        if text.startswith("STOP "):
+            reason = text.removeprefix("STOP ")
+            notify(sid, {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": f"partial {reason}"},
+            })
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": reason}})
+            continue
+
+        if text.startswith("/compact"):
+            for status in ("in_progress", "failed" if text == "/compact fail" else "completed"):
+                if status != "in_progress" and text in ("/compact fail", "/compact preserve ID"):
+                    send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+                    time.sleep(0.1)
+                notify(sid, {
+                    "sessionUpdate": "compaction_update",
+                    "compactionId": f"compaction-{turn_count}",
+                    "status": status,
+                })
+            if text in ("/compact fail", "/compact preserve ID"):
+                continue
+        if text in ("CHECK_SESSION", "child follow up"):
+            notify(sid, {
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [{
+                    "name": "compact",
+                    "description": "Compact history",
+                    "input": {"hint": "instructions"},
+                }],
+            })
+        if text == "CHECK_SESSION":
+            other = sid + "-other"
+            notify(other, {"sessionUpdate": "available_commands_update", "availableCommands": []})
+            notify(other, {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "foreign text"},
+            })
+            outcome = request_permission(other, "foreign-edit", "Foreign edit")
+            text = f"foreign permission={outcome['outcome']}"
 
         if "CRASH_EXIT" in text:
             notify(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "about to crash"}})

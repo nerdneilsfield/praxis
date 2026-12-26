@@ -390,6 +390,8 @@ pub fn activity(cells: &[Cell], running: Option<&Running>, width: u16) -> Option
 
 /// An execution that has started and not finished.
 pub struct Running {
+    pub execution_id: String,
+    pub output: String,
     pub language: &'static str,
     pub code: String,
     pub started: std::time::Instant,
@@ -633,6 +635,12 @@ impl Running {
             if keep < source.len() {
                 lines.push(omitted(source.len() - keep));
             }
+            let tail: Vec<_> = self.output.lines().rev().take(5).collect();
+            lines.extend(
+                tail.into_iter()
+                    .rev()
+                    .map(|line| Line::styled(format!("  {line}"), theme::muted())),
+            );
         }
         separated(card(lines, theme::palette().warn))
     }

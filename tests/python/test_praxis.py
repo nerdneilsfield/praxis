@@ -40,13 +40,18 @@ class FakeHost:
 
     async def _serve(self, fd):
         reader, writer = await asyncio.open_unix_connection(sock=socket.socket(fileno=fd))
-        writer.write(b"+")
-        await self._handle(reader, writer)
+        try:
+            writer.write(b"+")
+            await self._handle(reader, writer)
+        finally:
+            writer.close()
+            await writer.wait_closed()
 
     async def __aexit__(self, *_args):
         asyncio.get_running_loop().remove_reader(self.host)
         for task in self.tasks:
             task.cancel()
+        await asyncio.gather(*self.tasks, return_exceptions=True)
         self.host.close()
         self.client.close()
         os.environ.pop("PRAXIS_HOST", None)
@@ -65,8 +70,6 @@ class FakeHost:
         elif reply is not None:
             writer.write(json.dumps(reply).encode())
             await writer.drain()
-        writer.close()
-        await writer.wait_closed()
 
 
 class PraxisTests(unittest.IsolatedAsyncioTestCase):

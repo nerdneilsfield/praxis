@@ -47,6 +47,7 @@ local = [
     "dep:portable-pty",
     "jsonrpsee/server-core",
     "agent-client-protocol/process",
+    "agent-client-protocol/unstable_session_fork",
 ]
 
 [dependencies]

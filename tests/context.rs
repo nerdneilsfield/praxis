@@ -141,14 +141,24 @@ fn fold_and_unfold_keep_raw_outputs_and_session_state() -> Result<()> {
 
 #[test]
 fn long_secondary_compaction_keeps_initial_recent_and_source() -> Result<()> {
+    let constraint = "Keep the wire format unchanged.";
+    let assert_constraint = |request: &Value| {
+        assert_eq!(
+            values(request)
+                .iter()
+                .filter(|item| item["role"] == "user" && item["content"] == constraint)
+                .count(),
+            1
+        );
+    };
     let dir = root("secondary-summary");
     let root = dir.path();
     let config = config(root, None)?;
     let mut model = Fixture {
         replies: VecDeque::from([
-            reply("short one"),
+            reply(&long("first analysis")),
             reply("short two"),
-            reply("short three"),
+            reply(&long("more analysis")),
             reply("short four"),
             reply("short five"),
             reply("short six"),
@@ -162,7 +172,7 @@ fn long_secondary_compaction_keeps_initial_recent_and_source() -> Result<()> {
     let mut session = Session::create(&config)?;
     let id = session.id().to_owned();
     session.turn(&mut model, "initial goal")?;
-    session.turn(&mut model, "second request")?;
+    session.turn(&mut model, constraint)?;
     session.turn(&mut model, "third request")?;
 
     let first = session.compact(&mut model)?;
@@ -187,6 +197,7 @@ fn long_secondary_compaction_keeps_initial_recent_and_source() -> Result<()> {
     assert!(first.compacted_through_seq.is_some());
 
     session.turn(&mut model, "fourth request")?;
+    assert_constraint(model.requests.last().unwrap());
     session.turn(&mut model, "fifth request")?;
     let second = session.compact(&mut model)?;
     assert!(second.compacted_through_seq > first.compacted_through_seq);
@@ -194,6 +205,7 @@ fn long_secondary_compaction_keeps_initial_recent_and_source() -> Result<()> {
     assert!(usage.contains("7 requests · 2 compact"), "{usage}");
     assert!(usage.contains("cached unknown"), "{usage}");
     let second_request = model.requests.last().unwrap();
+    assert_constraint(second_request);
     assert!(second_request.to_string().contains("first handoff"));
     assert!(second_request.to_string().contains("fourth request"));
 
@@ -240,6 +252,7 @@ fn long_secondary_compaction_keeps_initial_recent_and_source() -> Result<()> {
     let mut resumed = Session::resume(&config, &id)?;
     resumed.turn(&mut model, "after reopen")?;
     let restored = model.requests.last().unwrap();
+    assert_constraint(restored);
     assert!(restored.to_string().contains("second handoff"));
     assert_eq!(
         values(restored)

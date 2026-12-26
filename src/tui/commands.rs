@@ -997,7 +997,9 @@ pub fn parse(input: &str) -> Result<Command> {
         "/reload" => bare(Command::Control(ControlOp::Reload {})),
         "/unfold" => bare(Command::Control(ControlOp::Unfold {})),
         "/continue" => bare(Command::Turn(TurnOp::Continue { failed_seq: None })),
-        "/compact" => bare(Command::Turn(TurnOp::Compact {})),
+        "/compact" => Ok(Command::Turn(TurnOp::Compact {
+            instructions: (!arg.is_empty()).then(|| arg.to_owned()),
+        })),
         "/fold" if arg.is_empty() => Ok(Command::Control(ControlOp::Fold { through: None })),
         "/fold" => Ok(Command::Control(ControlOp::Fold {
             through: Some(seq("/fold [seq]")?),
@@ -1524,8 +1526,8 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     (
         "/compact",
-        "压缩上下文",
-        "把较早的对话压缩成检查点，释放上下文空间。",
+        "压缩上下文 · [说明]",
+        "用 /compact [说明] 指定本次压缩需要保留的内容。",
     ),
     (
         "/handoff",
@@ -1717,7 +1719,7 @@ pub const NAV_KEYS: &[(&str, &str, PaletteAction)] = &[
     ),
 ];
 
-pub fn palette_rows() -> Vec<popup::PickerRow> {
+pub fn palette_rows(acp_commands: &[(String, String)]) -> Vec<popup::PickerRow> {
     let row = |name: &str, text: &str, key: &str| popup::PickerRow {
         id: name.into(),
         group: None,
@@ -1751,6 +1753,7 @@ pub fn palette_rows() -> Vec<popup::PickerRow> {
             };
             row(name, text, key)
         })
+        .chain(acp_commands.iter().map(|(name, text)| row(name, text, "")))
         .chain(NAV_KEYS.iter().map(|&(key, text, _)| row(key, text, "")))
         .collect()
 }
@@ -1851,7 +1854,7 @@ pub fn takes_argument(name: &str) -> bool {
     )
 }
 
-fn is_known_command(name: &str) -> bool {
+pub(super) fn is_known_command(name: &str) -> bool {
     COMMANDS.iter().any(|(cmd, ..)| *cmd == name)
         || matches!(
             name,

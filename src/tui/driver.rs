@@ -1507,6 +1507,10 @@ impl Driver {
                     tab.effort = shown["effort"].as_str().map(str::to_owned);
                     tab.backend = shown["backend"].as_str().map(str::to_owned);
                     tab.backend_profile = shown["backend_profile"].as_str().map(str::to_owned);
+                    if tab.backend.as_deref() == Some("acp") {
+                        tab.update_acp_commands(&shown["acp_commands"]);
+                        tab.update_acp_models(&shown["acp_config_options"]);
+                    }
                     tab.context_window = shown["context_window"].as_u64().map(|n| n as usize);
                     tab.context_threshold = shown["context"]["auto_compact_at"].as_u64();
                     tab.capabilities = shown["capabilities"].take();
@@ -2272,7 +2276,9 @@ impl Driver {
             },
             Msg::ModelsDone(tab, preview, result) => {
                 if let Some(tab) = self.app.find(tab) {
-                    if preview && tab.model_query().is_none() {
+                    if tab.backend.as_deref() == Some("acp")
+                        || (preview && tab.model_query().is_none())
+                    {
                         return;
                     }
                     match result {
@@ -3070,6 +3076,15 @@ impl Driver {
                 ensure_mode,
             } => {
                 let generation = self.follow(tab);
+                if self
+                    .app
+                    .find(tab)
+                    .is_some_and(|t| t.backend.as_deref() == Some("acp"))
+                {
+                    cfg.model = None;
+                    cfg.effort = None;
+                    cfg.base_url = None;
+                }
                 if let Some(sid) = &session {
                     let after = self.app.find(tab).map(|t| t.last_seq).unwrap_or_default();
                     self.ensure_subscribed(tab, sid, after, false);
@@ -3669,6 +3684,12 @@ impl Driver {
                 });
             }
             Effect::Models { refresh, preview } => {
+                if let Some(t) = self.app.find(tab)
+                    && t.backend.as_deref() == Some("acp")
+                {
+                    t.show_acp_models(preview);
+                    return;
+                }
                 let current_model = self.app.find(tab).and_then(|t| t.model.clone());
                 if refresh {
                     self.app.notice("正在刷新模型列表、上下文和价格");

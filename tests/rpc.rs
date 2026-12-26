@@ -2140,7 +2140,7 @@ async fn events_watch_receives_lifecycle_and_unwatches() -> Result<()> {
             "turn/start",
             TurnStartParams {
                 workspace: ws_str,
-                turn: TurnOp::Compact {},
+                turn: TurnOp::Compact { instructions: None },
                 session_id: Some(started.session_id.clone()),
                 model: Some("rpc-test".into()),
                 effort: None,
@@ -10552,6 +10552,9 @@ allow = ["read", "message"]
                         payload["at"].is_i64(),
                         "model_usage must include `at`: {payload}"
                     );
+                    assert_eq!(payload["context_used"], 100);
+                    assert_eq!(payload["context_window"], 128000);
+                    assert_eq!(payload["input_tokens"], 0);
                     saw_usage = true;
                 }
                 "turn_finished" => {
@@ -10849,6 +10852,133 @@ allow = ["read", "message"]
     }
     let result = wait_turn_finished(&mut auto_sub, &choice.turn_id).await?;
     assert!(result["text"].as_str().unwrap().contains("perm=second"));
+
+    // Even full access cannot authorize another ACP session on this connection.
+    let start_params = |turn: Value| {
+        json!({
+            "session_id": auto_created.session_id,
+            "workspace": ws_str,
+            "config": cfg_str,
+            "turn": turn,
+        })
+    };
+    let check: TurnStartResult = client
+        .request(
+            "turn/start",
+            start_params(json!({"message": "CHECK_SESSION"})),
+        )
+        .await?;
+    let result = wait_turn_finished(&mut auto_sub, &check.turn_id).await?;
+    assert_eq!(
+        result["text"],
+        "echo[3|build]: foreign permission=cancelled"
+    );
+    let show: Value = client
+        .request(
+            "session/show",
+            json!({"session_id": auto_created.session_id, "workspace": ws_str, "config": cfg_str}),
+        )
+        .await?;
+    assert_eq!(show["acp_commands"][0]["name"], "compact", "{show}");
+    let instructions = "Keep API IDs\nPreserve FooBar";
+    let compact: TurnStartResult = client
+        .request(
+            "turn/start",
+            start_params(json!({"compact": {"instructions": instructions}})),
+        )
+        .await?;
+    let result = wait_turn_finished(&mut auto_sub, &compact.turn_id).await?;
+    assert_eq!(
+        result["text"],
+        format!("echo[4|build]: /compact {instructions}")
+    );
+
+    let unfinished: TurnStartResult = client
+        .request(
+            "turn/start",
+            start_params(json!({"message": "UNFINISHED_TOOL"})),
+        )
+        .await?;
+    let mut closed = false;
+    loop {
+        let notification = tokio::time::timeout(Duration::from_secs(5), auto_sub.next())
+            .await?
+            .ok_or("subscription closed before tool cleanup")??;
+        if let SessionNotification::Event {
+            turn_id,
+            kind,
+            payload,
+            ..
+        } = notification
+            && turn_id == unfinished.turn_id
+        {
+            if kind == "execution_finished" {
+                assert_eq!(payload["execution_id"], "unfinished");
+                assert_eq!(payload["output"], "last output");
+                assert!(payload["error"].is_string());
+                closed = true;
+            }
+            if kind == "turn_finished" {
+                assert!(closed);
+                break;
+            }
+        }
+    }
+
+    for reason in ["refusal", "max_tokens", "max_turn_requests", "cancelled"] {
+        let started: TurnStartResult = client
+            .request(
+                "turn/start",
+                start_params(json!({"message": format!("STOP {reason}")})),
+            )
+            .await?;
+        let mut partial = false;
+        loop {
+            let notification = tokio::time::timeout(Duration::from_secs(5), auto_sub.next())
+                .await?
+                .ok_or("subscription closed before ACP failure")??;
+            if let SessionNotification::Event {
+                turn_id,
+                kind,
+                payload,
+                ..
+            } = notification
+                && turn_id == started.turn_id
+            {
+                match kind.as_str() {
+                    "model_output" => {
+                        assert_eq!(
+                            payload[0]["content"][0]["text"],
+                            format!("partial {reason}")
+                        );
+                        partial = true;
+                    }
+                    "turn_failed" => {
+                        assert!(partial, "lost partial output for {reason}");
+                        let message = payload["reason"].as_str().unwrap();
+                        assert!(message.contains(reason), "{payload}");
+                        break;
+                    }
+                    "turn_finished" | "turn_cancelled" => panic!("{reason}: {kind} {payload}"),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let page: Value = client
+        .request(
+            "session/historyPage",
+            json!({
+                "session_id": auto_created.session_id, "timeline": true, "limit": 120
+            }),
+        )
+        .await?;
+    let events = page["events"].as_array().unwrap();
+    assert!(events.iter().any(|e| e["kind"] == "acp_compaction"));
+    assert!(events.iter().any(|e| e["kind"] == "todo_updated"));
+    assert!(events.iter().any(|e| e["kind"] == "model_output"
+        && e["payload"][0]["content"][0]["text"] == "partial cancelled"));
 
     let _: ControlApplyResult = client
         .request(
@@ -11358,6 +11488,11 @@ args = [{fixture:?}]
         )
         .await?;
 
+    let stale = client.request::<_, AgentSpawnResult>("agent/spawn", json!({
+        "session_id": parent.session_id, "turn_id": "expired", "prompt": "must not run", "detach": false
+    })).await.unwrap_err();
+    assert!(stale.to_string().contains("active parent turn"), "{stale}");
+
     // Spawn an ACP child agent from the native parent session with a nickname.
     let spawned: AgentSpawnResult = client
         .request(
@@ -11475,6 +11610,52 @@ args = [{fixture:?}]
         turn2_text.contains("echo[2|build]: child follow up"),
         "{turn2_text}"
     );
+
+    // A failed compact must not send the queued prompt. The next successful
+    // reuse sees exactly three additional prompts on this same connection.
+    for (notes, expected) in [("fail", "turn_failed"), ("preserve ID", "turn_finished")] {
+        let _: AgentSpawnResult = client.request("agent/reuse", json!({
+            "session_id": parent.session_id, "target": child_id,
+            "prompt": "after compact", "compact": "always", "instructions": notes, "notify": false
+        })).await?;
+        let mut statuses = Vec::new();
+        loop {
+            let Some(notification) =
+                tokio::time::timeout(Duration::from_secs(5), sub.next()).await?
+            else {
+                return Err("ACP reuse subscription closed".into());
+            };
+            if let SessionNotification::Event { kind, payload, .. } = notification? {
+                if kind == "acp_compaction" {
+                    statuses.push(payload["status"].clone());
+                }
+                if matches!(
+                    kind.as_str(),
+                    "turn_failed" | "turn_finished" | "turn_cancelled"
+                ) {
+                    assert_eq!(kind, expected, "{payload}");
+                    let terminal = if notes == "fail" {
+                        "failed"
+                    } else {
+                        "completed"
+                    };
+                    assert_eq!(statuses, [json!("in_progress"), json!(terminal)]);
+                    if notes == "fail" {
+                        let retained: bool = rusqlite::Connection::open(state.join("history.db"))?.query_row(
+                            "SELECT payload->>'paused' FROM events WHERE session_id=?1 AND kind='inbox_queued' AND payload->>'text'='after compact'",
+                            [&child_id], |row| row.get(0))?;
+                        assert!(
+                            retained,
+                            "restart could replay the prompt without compaction"
+                        );
+                    } else {
+                        assert_eq!(payload["text"], "echo[5|build]: after compact");
+                    }
+                    break;
+                }
+            }
+        }
+    }
 
     // Switching parent to Plan mode syncs `plan` mode onto newly spawned ACP children.
     let _: praxis::rpc::types::ControlApplyResult = client

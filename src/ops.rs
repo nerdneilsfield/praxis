@@ -34,7 +34,10 @@ pub enum TurnOp {
         #[serde(default)]
         failed_seq: Option<i64>,
     },
-    Compact {},
+    Compact {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instructions: Option<String>,
+    },
     Refine {
         global: bool,
     },
@@ -57,7 +60,7 @@ impl TurnOp {
     pub(crate) fn kind(&self) -> &'static str {
         match self {
             Self::Message(_) | Self::Continue { .. } => "message",
-            Self::Compact {} => "compact",
+            Self::Compact { .. } => "compact",
             Self::Refine { .. } => "refine",
             Self::Distill { .. } => "distill",
             Self::Execute { .. } => "execute",

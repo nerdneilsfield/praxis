@@ -103,6 +103,35 @@ fn final_text(text: &str) -> Value {
     json!({"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]}]})
 }
 
+#[test]
+fn trailing_commentary_keeps_the_tool_loop_open() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut progress = final_text("checking")["output"][0].clone();
+    progress["phase"] = "commentary".into();
+    let mut model = Fixture {
+        replies: vec![
+            json!({"output":[final_text("ack")["output"][0], progress]}),
+            shell_call(0, "printf verified"),
+            json!({"output":[progress, final_text("done")["output"][0]]}),
+        ]
+        .into_iter(),
+        requests: vec![],
+    };
+    assert_eq!(
+        run_turn(&mut model, root.path(), &root.path().join("state"), "check")?,
+        "done"
+    );
+    let result = model.requests[2]["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call_output")
+        .unwrap();
+    let output: Value = serde_json::from_str(result["output"].as_str().unwrap())?;
+    assert_eq!(output["output"], "verified");
+    Ok(())
+}
+
 struct Call {
     python: bool,
     command: String,
@@ -464,6 +493,10 @@ fn goal_done_runs_check_and_the_next_turn_gets_the_goal_note() -> Result<()> {
             "command":"g = await praxis.goal.set('ship the goal')\nawait praxis.todo.set(['write ready'])\nprint(g['text'], g['done'])"
         }).to_string()}]}),
         final_text("goal set"),
+        final_text(&"progress ".repeat(400)),
+        final_text("first handoff"),
+        final_text("still working"),
+        final_text("second handoff"),
         json!({"output":[{"type":"function_call","name":"python","call_id":"done","arguments":json!({
             "command":"first = await praxis.goal.done('first try')\nprint('FIRST', first)\nopen('ready', 'w').write('ok')\nsecond = await praxis.goal.done('finished')\nprint('SECOND', second)"
         }).to_string()}]}),
@@ -474,15 +507,26 @@ fn goal_done_runs_check_and_the_next_turn_gets_the_goal_note() -> Result<()> {
         requests: vec![],
     };
     assert_eq!(session.turn(&mut model, "set the goal")?, "goal set");
+    session.turn(&mut model, "start work")?;
+    let first = session.compact(&mut model)?.compacted_through_seq.unwrap();
+    session.turn(&mut model, "continue")?;
+    let second = session.compact(&mut model)?.compacted_through_seq.unwrap();
+    assert!(second > first);
+    let id = session.id().to_owned();
+    drop(session);
+    let mut session = Session::resume(&config, &id)?;
     assert_eq!(session.turn(&mut model, "work on it")?, "goal done");
 
-    let input = model.requests[2]["input"].as_array().unwrap();
-    assert_eq!(
-        input.last().unwrap()["content"],
-        "Active goal:\nship the goal\n\nTodo:\n1. [pending] write ready\n",
-        "{input:?}"
-    );
-    let outputs: Vec<Value> = model.requests[3]["input"]
+    let note = "Active goal:\nship the goal\n\nTodo:\n1. [pending] write ready\n";
+    for index in [2, 4, 6] {
+        let input = model.requests[index]["input"].as_array().unwrap();
+        assert_eq!(input.last().unwrap()["content"], note);
+        assert_eq!(
+            input.iter().filter(|item| item["content"] == note).count(),
+            1
+        );
+    }
+    let outputs: Vec<Value> = model.requests.last().unwrap()["input"]
         .as_array()
         .unwrap()
         .iter()

@@ -35,7 +35,7 @@ child = await praxis.reuse(child, "Check the timeout path.", compact="always",
 print(await child.wait())
 ```
 
-`praxis.context.compact()` targets the calling session. External ACP agents manage their own context and cannot be forcibly compacted here.
+`praxis.context.compact()` targets the calling session. External ACP agents manage their own context. Manual compaction requires the session to advertise `/compact`. Supply instructions only when the command accepts input. A failed or unsupported compaction prevents the follow-up prompt. `never` does not disable automatic compaction inside an external agent.
 
 ## Start a new child
 

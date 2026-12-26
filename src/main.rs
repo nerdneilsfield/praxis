@@ -899,7 +899,10 @@ enum SessionOp {
         off: bool,
     },
     /// Compress earlier turns
-    Compact,
+    Compact {
+        /// What to preserve in the summary
+        instructions: Option<String>,
+    },
     /// Propose memory edits for review
     Refine {
         #[arg(long)]
@@ -5527,7 +5530,7 @@ fn session_command(
             Pin { seq } => apply_control(ControlOp::Pin(seq)).await?,
             Unpin { seq } => apply_control(ControlOp::Unpin(seq)).await?,
             Reload => apply_control(ControlOp::Reload {}).await?,
-            Compact => return run_turn(TurnOp::Compact {}, Confirmer::new(false)).await,
+            Compact { instructions } => return run_turn(TurnOp::Compact { instructions }, Confirmer::new(false)).await,
             Refine { global: gl, yes } => {
                 if let Some(ws) = ws.as_deref() {
                     prepare_trust_rpc(&client, ws).await?;

@@ -7,26 +7,28 @@
 
 use crate::Result;
 use agent_client_protocol::{
-    AcpAgent, AcpAgentConfig, Agent, Client,
+    AcpAgent, AcpAgentConfig, Agent, Client, JsonRpcRequest, JsonRpcResponse, UntypedMessage,
     schema::ProtocolVersion,
     v1::{
         ConnectionTo, Responder,
         schema::{
-            CancelNotification, CloseSessionRequest, ContentBlock, EnvVariable, ImageContent,
+            AvailableCommandInput, CancelNotification, ClientCapabilities,
+            ClientSessionCapabilities, CloseSessionRequest, CompactionCapabilities, ContentBlock,
+            EmbeddedResourceResource, EnvVariable, ForkSessionRequest, ImageContent,
             Implementation, InitializeRequest, LoadSessionRequest, McpServer, McpServerStdio,
             NewSessionRequest, PermissionOptionKind, PlanEntryStatus, PromptRequest,
             PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
-            RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigKind,
-            SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOptions,
-            SessionId, SessionModeState, SessionNotification, SessionUpdate,
-            SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason, TextContent,
-            ToolCallContent, ToolCallStatus, ToolKind,
+            RequestPermissionResponse, ResumeSessionRequest, SelectedPermissionOutcome,
+            SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+            SessionConfigSelectOptions, SessionId, SessionModeState, SessionNotification,
+            SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason,
+            TextContent, ToolCallContent, ToolCallStatus, ToolKind,
         },
     },
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -43,6 +45,7 @@ const CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_secs(8);
 /// Synthetic config id used when an agent only advertises legacy `modes`
 /// without a `mode` entry in `configOptions`.
 const LEGACY_MODE_CONFIG_ID: &str = "__legacy_mode__";
+const LEGACY_MODEL_CONFIG_ID: &str = "__legacy_model__";
 
 /// Synthetic config id exposed for ACP agents that do not advertise native
 /// security/permission levels (such as OpenCode `build`/`plan` or generic agents).
@@ -1649,6 +1652,7 @@ pub enum AcpStopReason {
     MaxTokens,
     MaxTurnRequests,
     Refusal,
+    Unknown,
     Cancelled,
 }
 
@@ -1660,9 +1664,16 @@ impl From<StopReason> for AcpStopReason {
             StopReason::MaxTurnRequests => Self::MaxTurnRequests,
             StopReason::Refusal => Self::Refusal,
             StopReason::Cancelled => Self::Cancelled,
-            _ => Self::EndTurn,
+            _ => Self::Unknown,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AcpSlashCommand {
+    pub name: String,
+    pub description: String,
+    pub hint: Option<String>,
 }
 
 pub enum AcpEvent {
@@ -1670,6 +1681,11 @@ pub enum AcpEvent {
     ThoughtDelta(String),
     ToolCall(AcpToolEvent),
     Plan(Vec<AcpPlanStep>),
+    Commands(Vec<AcpSlashCommand>),
+    Compaction {
+        id: String,
+        status: String,
+    },
     ConfigOptions(Vec<AcpConfigOption>),
     ModeChanged(String),
     Usage {
@@ -1719,6 +1735,7 @@ pub struct AcpSessionHandle {
     config_options: Arc<Mutex<Vec<AcpConfigOption>>>,
     config_version: Arc<AtomicU64>,
     persisted_version: Arc<AtomicU64>,
+    commands: Arc<Mutex<Option<Vec<AcpSlashCommand>>>>,
     last_usage: Arc<Mutex<Option<AcpUsageSnapshot>>>,
     last_cost_usd: Arc<Mutex<f64>>,
     alive: Arc<AtomicBool>,
@@ -1726,12 +1743,14 @@ pub struct AcpSessionHandle {
     abort_handle: tokio::task::AbortHandle,
 }
 
+enum SessionOpen {
+    New,
+    Restore(String),
+    Fork(String),
+}
+
 impl AcpSessionHandle {
-    /// Spawn a persistent ACP agent process, run `initialize`, and either create
-    /// a new ACP session or `session/load` an existing one.
-    ///
-    /// If `resume_session_id` is `Some` and the agent does not advertise
-    /// `loadSession`, returns an explicit error without creating a new session.
+    /// Restore an existing session via load or resume without silently starting over.
     pub async fn connect(
         spec: AcpLaunchSpec,
         resume_session_id: Option<String>,
@@ -1746,6 +1765,26 @@ impl AcpSessionHandle {
         resume_session_id: Option<String>,
         cancel: Option<crate::cancel::Cancellation>,
     ) -> std::result::Result<Self, String> {
+        let open = resume_session_id.map_or(SessionOpen::New, SessionOpen::Restore);
+        Self::open(spec, open, cancel).await
+    }
+
+    pub(crate) async fn fork(
+        spec: AcpLaunchSpec,
+        source: String,
+    ) -> std::result::Result<Self, String> {
+        Self::open(spec, SessionOpen::Fork(source), None).await
+    }
+
+    async fn open(
+        spec: AcpLaunchSpec,
+        open: SessionOpen,
+        cancel: Option<crate::cancel::Cancellation>,
+    ) -> std::result::Result<Self, String> {
+        let resume_session_id = match &open {
+            SessionOpen::Restore(id) => Some(id.clone()),
+            _ => None,
+        };
         let agent = spec.build_agent().map_err(|e| e.to_string())?;
         let profile = spec.profile.clone();
         let profile_arc: Arc<str> = Arc::from(profile.as_str());
@@ -1773,18 +1812,21 @@ impl AcpSessionHandle {
         let config_options: Arc<Mutex<Vec<AcpConfigOption>>> = Arc::new(Mutex::new(Vec::new()));
         let config_version = Arc::new(AtomicU64::new(0));
         let persisted_version = Arc::new(AtomicU64::new(0));
+        let commands = Arc::new(Mutex::new(None));
         let last_usage: Arc<Mutex<Option<AcpUsageSnapshot>>> = Arc::new(Mutex::new(None));
         let pending_mode: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let active_tools: Arc<Mutex<HashMap<String, AcpToolEvent>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let alive = Arc::new(AtomicBool::new(true));
         let closing_requested = Arc::new(AtomicBool::new(false));
-        let session_id_slot: Arc<Mutex<Option<String>>> =
-            Arc::new(Mutex::new(resume_session_id.clone()));
+        let session_id_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(resume_session_id));
 
+        let (compacting, mut pending_compactions) = tokio::sync::watch::channel(HashSet::new());
+        let reset_compactions = compacting.clone();
         let notif_active = Arc::clone(&active_tx);
         let notif_configs = Arc::clone(&config_options);
         let notif_config_version = Arc::clone(&config_version);
+        let notif_commands = Arc::clone(&commands);
         let notif_usage = Arc::clone(&last_usage);
         let notif_pending_mode = Arc::clone(&pending_mode);
         let notif_tools = Arc::clone(&active_tools);
@@ -1808,6 +1850,61 @@ impl AcpSessionHandle {
         let exit_closing = Arc::clone(&closing_requested);
         let exit_session = Arc::clone(&session_id_slot);
 
+        // new/fork may announce state before returning the target session ID.
+        let pending = Arc::new(Mutex::new(Vec::new()));
+        let task_pending = Arc::clone(&pending);
+        let apply_update = move |ev: &mut AcpEvent| match ev {
+            AcpEvent::Commands(commands) => {
+                if let Ok(mut guard) = notif_commands.lock() {
+                    *guard = Some(commands.clone());
+                }
+            }
+            AcpEvent::ConfigOptions(opts) => {
+                if let Ok(mut guard) = notif_configs.lock() {
+                    if has_mode_option(opts) {
+                        notif_pending_mode.lock().unwrap().take();
+                    }
+                    preserve_legacy_options(opts, &guard);
+                    *guard = opts.clone();
+                    notif_config_version.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+            AcpEvent::ModeChanged(mode_id) => {
+                let updated = if let Ok(mut guard) = notif_configs.lock() {
+                    let changed = apply_mode_to_options(&mut guard, mode_id);
+                    if changed {
+                        notif_config_version.fetch_add(1, Ordering::AcqRel);
+                    }
+                    changed
+                } else {
+                    false
+                };
+                if !updated && let Ok(mut guard) = notif_pending_mode.lock() {
+                    *guard = Some(mode_id.clone());
+                }
+            }
+            AcpEvent::Usage {
+                used,
+                size,
+                cost_usd,
+            } => {
+                if let Ok(mut guard) = notif_usage.lock() {
+                    *guard = Some((*used, *size, *cost_usd));
+                }
+            }
+            AcpEvent::ToolCall(tool) => {
+                if let Ok(mut guard) = notif_tools.lock() {
+                    if matches!(tool.status.as_deref(), Some("completed" | "failed")) {
+                        guard.remove(&tool.id);
+                    } else {
+                        merge_tool_cache(&mut guard, tool);
+                    }
+                }
+            }
+            _ => {}
+        };
+        let replay_update = apply_update.clone();
+
         let join = tokio::spawn(async move {
             let init_slot = Arc::new(Mutex::new(Some(init_tx)));
             let inner_init = Arc::clone(&init_slot);
@@ -1817,67 +1914,36 @@ impl AcpSessionHandle {
                 .name("praxis")
                 .on_receive_notification(
                     async move |notification: SessionNotification, _cx| {
-                        let tx = notif_active.lock().ok().and_then(|g| g.clone());
-                        let ev = translate_update(notification.update, tx.is_some());
-                        match &ev {
-                            Some(AcpEvent::ConfigOptions(opts)) => {
-                                if let Ok(mut guard) = notif_configs.lock() {
-                                    let preserved_legacy = (!has_mode_option(opts))
-                                        .then(|| {
-                                            guard
-                                                .iter()
-                                                .find(|o| o.id == LEGACY_MODE_CONFIG_ID)
-                                                .cloned()
-                                        })
-                                        .flatten();
-                                    *guard = opts.clone();
-                                    if let Some(legacy) = preserved_legacy {
-                                        guard.push(legacy);
-                                    }
-                                    notif_config_version.fetch_add(1, Ordering::AcqRel);
-                                }
+                        let session = notif_session.lock().unwrap();
+                        let Some(id) = session.as_deref() else {
+                            if let Some(ev @ (AcpEvent::Commands(_) | AcpEvent::ConfigOptions(_)
+                                | AcpEvent::ModeChanged(_) | AcpEvent::Usage { .. })) =
+                                translate_update(notification.update, false)
+                            {
+                                pending.lock().unwrap().push((notification.session_id, ev));
                             }
-                            Some(AcpEvent::ModeChanged(mode_id)) => {
-                                let updated = if let Ok(mut guard) = notif_configs.lock() {
-                                    let changed = apply_mode_to_options(&mut guard, mode_id);
-                                    if changed {
-                                        notif_config_version.fetch_add(1, Ordering::AcqRel);
-                                    }
-                                    changed
-                                } else {
-                                    false
-                                };
-                                if !updated && let Ok(mut guard) = notif_pending_mode.lock() {
-                                    *guard = Some(mode_id.clone());
-                                }
-                            }
-                            Some(AcpEvent::Usage {
-                                used,
-                                size,
-                                cost_usd,
-                            }) => {
-                                if let Ok(mut guard) = notif_usage.lock() {
-                                    *guard = Some((*used, *size, *cost_usd));
-                                }
-                            }
-                            Some(AcpEvent::ToolCall(tool)) => {
-                                if let Ok(mut guard) = notif_tools.lock() {
-                                    if matches!(
-                                        tool.status.as_deref(),
-                                        Some("completed" | "failed")
-                                    ) {
-                                        guard.remove(&tool.id);
-                                    } else {
-                                        merge_tool_cache(&mut guard, tool);
-                                    }
-                                }
-                            }
-                            _ => {}
+                            return Ok(());
+                        };
+                        if id != &*notification.session_id.0 {
+                            return Ok(());
                         }
-                        if let Some(ev) = ev {
+                        drop(session);
+                        let tx = notif_active.lock().ok().and_then(|g| g.clone());
+                        if let Some(mut ev) = translate_update(notification.update, tx.is_some()) {
+                            apply_update(&mut ev);
+                            if tx.is_some() && let AcpEvent::Compaction { id, status } = &ev {
+                                compacting.send_modify(|ids| {
+                                    if status == "in_progress" {
+                                        ids.insert(id.clone());
+                                    } else {
+                                        ids.remove(id);
+                                    }
+                                });
+                            }
                             let is_state_meta = matches!(
                                 ev,
                                 AcpEvent::ConfigOptions(_)
+                                    | AcpEvent::Commands(_)
                                     | AcpEvent::ModeChanged(_)
                                     | AcpEvent::Usage { .. }
                             );
@@ -1907,6 +1973,12 @@ impl AcpSessionHandle {
                     async move |request: RequestPermissionRequest,
                                 responder: Responder<RequestPermissionResponse>,
                                 _cx| {
+                        if perm_session.lock().unwrap().as_deref() != Some(&*request.session_id.0) {
+                            let _ = responder.respond(RequestPermissionResponse::new(
+                                RequestPermissionOutcome::Cancelled,
+                            ));
+                            return Ok(());
+                        }
                         let tx = perm_active.lock().ok().and_then(|g| g.clone());
                         let tool_call_id = (*request.tool_call.tool_call_id.0).to_owned();
                         let Some(tx) = tx else {
@@ -1981,49 +2053,83 @@ impl AcpSessionHandle {
                 )
                 .connect_with(agent, async move |cx: ConnectionTo<Agent>| {
                     let init_req = InitializeRequest::new(ProtocolVersion::V1)
+                        .client_capabilities(ClientCapabilities::new().session(
+                            ClientSessionCapabilities::new().compaction(CompactionCapabilities::new()),
+                        ))
                         .client_info(Implementation::new("praxis", env!("CARGO_PKG_VERSION")));
                     let init_res = cx.send_request(init_req).block_task().await?;
                     let load_session = init_res.agent_capabilities.load_session;
+                    let accepts_images = init_res.agent_capabilities.prompt_capabilities.image;
                     let supports_close =
                         init_res.agent_capabilities.session_capabilities.close.is_some();
                     let agent_name = init_res.agent_info.map(|info| info.name);
 
-                    let (acp_session_id, initial_options, initial_modes) = match resume_session_id {
-                        Some(existing_id) => {
-                            if !load_session {
-                                tracing::warn!(
-                                    profile = &*task_profile,
-                                    session_id = %existing_id,
-                                    agent_name = ?agent_name,
-                                    "ACP agent does not support session/load"
-                                );
-                                if let Some(tx) = inner_init.lock().ok().and_then(|mut g| g.take())
-                                {
-                                    let _ = tx.send(Err(format!(
-                                        "ACP session cannot be reconnected: agent {} does not support session/load",
-                                        agent_name.as_deref().unwrap_or("unknown")
-                                    )));
-                                }
-                                return Ok(());
+                    let capabilities = init_res.agent_capabilities.session_capabilities;
+                    let (acp_session_id, initial_options, initial_modes, legacy_model) = match open {
+                        SessionOpen::Fork(source) => {
+                            if capabilities.fork.is_none() {
+                                return Err(agent_client_protocol::Error::new(
+                                    -32601,
+                                    "ACP sessions do not support session/fork on this agent",
+                                ));
                             }
-                            let loaded = match cx
-                                .send_request(
-                                    LoadSessionRequest::new(
-                                        SessionId::new(existing_id.clone()),
-                                        workspace.clone(),
+                            let (fork, model) = open_session(
+                                &cx,
+                                ForkSessionRequest::new(SessionId::new(source.clone()), workspace)
+                                    .mcp_servers(acp_mcp_servers),
+                            )
+                            .await?;
+                            if fork.session_id.0.trim().is_empty() || fork.session_id.0.as_ref() == source.as_str() {
+                                return Err(agent_client_protocol::Error::new(
+                                    -32603,
+                                    "ACP session/fork did not return an independent session ID",
+                                ));
+                            }
+                            (
+                                fork.session_id,
+                                convert_config_options(fork.config_options),
+                                fork.modes,
+                                model,
+                            )
+                        }
+                        SessionOpen::Restore(existing_id) => {
+                            if !load_session && capabilities.resume.is_none() {
+                                return Err(agent_client_protocol::Error::new(
+                                    -32601,
+                                    format!(
+                                        "ACP agent {} supports neither session/load nor session/resume. Start a new session to continue.",
+                                        agent_name.as_deref().unwrap_or("unknown")
+                                    ),
+                                ));
+                            }
+                            let restore = async |servers: Vec<McpServer>| {
+                                let id = SessionId::new(existing_id.clone());
+                                if load_session {
+                                    open_session(
+                                        &cx,
+                                        LoadSessionRequest::new(id, workspace.clone())
+                                            .mcp_servers(servers),
                                     )
-                                    .mcp_servers(acp_mcp_servers.clone()),
-                                )
-                                .block_task()
-                                .await
-                            {
+                                    .await
+                                    .map(|(r, model)| (r.config_options, r.modes, model))
+                                } else {
+                                    open_session(
+                                        &cx,
+                                        ResumeSessionRequest::new(id, workspace.clone())
+                                            .mcp_servers(servers),
+                                    )
+                                    .await
+                                    .map(|(r, model)| (r.config_options, r.modes, model))
+                                }
+                            };
+                            let (options, modes, model) = match restore(acp_mcp_servers.clone()).await {
                                 Ok(loaded) => loaded,
                                 Err(err) if should_retry_without_mcp(&acp_mcp_servers, &err) => {
                                     tracing::warn!(
                                         profile = &*task_profile,
                                         session_id = %existing_id,
                                         error = %format_acp_error(&err),
-                                        "ACP session/load with mcpServers failed; retrying without mcpServers"
+                                        "ACP restore with mcpServers failed; retrying without mcpServers"
                                     );
                                     if let Ok(mut guard) = task_configs.lock() {
                                         guard.clear();
@@ -2037,21 +2143,14 @@ impl AcpSessionHandle {
                                     if let Ok(mut guard) = task_tools.lock() {
                                         guard.clear();
                                     }
-                                    match cx
-                                        .send_request(LoadSessionRequest::new(
-                                            SessionId::new(existing_id.clone()),
-                                            workspace,
-                                        ))
-                                        .block_task()
-                                        .await
-                                    {
+                                    match restore(Vec::new()).await {
                                         Ok(loaded) => loaded,
                                         Err(retry_err) => {
                                             tracing::warn!(
                                                 profile = &*task_profile,
                                                 session_id = %existing_id,
                                                 error = %format_acp_error(&retry_err),
-                                                "ACP session/load retry without mcpServers failed"
+                                                "ACP restore retry without mcpServers failed"
                                             );
                                             return Err(attach_mcp_retry_context(err, &retry_err));
                                         }
@@ -2061,18 +2160,18 @@ impl AcpSessionHandle {
                             };
                             (
                                 SessionId::new(existing_id),
-                                convert_config_options(loaded.config_options),
-                                loaded.modes,
+                                convert_config_options(options),
+                                modes,
+                                model,
                             )
                         }
-                        None => {
-                            let created = match cx
-                                .send_request(
-                                    NewSessionRequest::new(workspace.clone())
-                                        .mcp_servers(acp_mcp_servers.clone()),
-                                )
-                                .block_task()
-                                .await
+                        SessionOpen::New => {
+                            let (created, model) = match open_session(
+                                &cx,
+                                NewSessionRequest::new(workspace.clone())
+                                    .mcp_servers(acp_mcp_servers.clone()),
+                            )
+                            .await
                             {
                                 Ok(created) => created,
                                 Err(err) if should_retry_without_mcp(&acp_mcp_servers, &err) => {
@@ -2081,10 +2180,7 @@ impl AcpSessionHandle {
                                         error = %format_acp_error(&err),
                                         "ACP session/new with mcpServers failed; retrying without mcpServers"
                                     );
-                                    match cx
-                                        .send_request(NewSessionRequest::new(workspace))
-                                        .block_task()
-                                        .await
+                                    match open_session(&cx, NewSessionRequest::new(workspace)).await
                                     {
                                         Ok(created) => created,
                                         Err(retry_err) => {
@@ -2103,11 +2199,18 @@ impl AcpSessionHandle {
                                 created.session_id,
                                 convert_config_options(created.config_options),
                                 created.modes,
+                                model,
                             )
                         }
                     };
 
                     if let Ok(mut guard) = task_session.lock() {
+                        // Serialize replay with ID binding so a later refresh always wins.
+                        for (id, mut event) in std::mem::take(&mut *task_pending.lock().unwrap()) {
+                            if id == acp_session_id {
+                                replay_update(&mut event);
+                            }
+                        }
                         *guard = Some((*acp_session_id.0).to_owned());
                     }
                     tracing::info!(
@@ -2124,6 +2227,12 @@ impl AcpSessionHandle {
                         // A modes-only reply supplements the options received during replay.
                         if !initial_options.is_empty() {
                             *guard = initial_options;
+                            changed = true;
+                        }
+                        if let Some(model) = legacy_model
+                            && !has_model_option(&guard)
+                        {
+                            guard.push(model);
                             changed = true;
                         }
                         if initial_modes.is_some() && !has_mode_option(&guard) {
@@ -2157,12 +2266,20 @@ impl AcpSessionHandle {
                                 mut cancel_rx,
                                 done_tx,
                             } => {
+                                if !images.is_empty() && !accepts_images {
+                                    let _ = done_tx.send(Err(
+                                        "ACP agent does not support image input (promptCapabilities.image)".into(),
+                                    ));
+                                    continue;
+                                }
                                 if let Ok(mut guard) = task_tools.lock() {
                                     guard.clear();
                                 }
+                                reset_compactions.send_modify(HashSet::clear);
                                 if let Ok(mut guard) = task_active.lock() {
                                     *guard = Some(events_tx);
                                 }
+                                let compact = text.split_whitespace().next() == Some("/compact");
                                 let mut blocks = Vec::with_capacity(1 + images.len());
                                 blocks.push(ContentBlock::Text(TextContent::new(text)));
                                 for image in images {
@@ -2176,6 +2293,19 @@ impl AcpSessionHandle {
                                 let mut desynced = false;
                                 let result = tokio::select! {
                                     res = &mut prompt_fut => {
+                                        // Some agents acknowledge /compact before publishing its final patch.
+                                        if compact && matches!(&res, Ok(r) if r.stop_reason == StopReason::EndTurn)
+                                            && !pending_compactions.borrow().is_empty()
+                                        {
+                                            tokio::select! {
+                                                _ = pending_compactions.wait_for(HashSet::is_empty) => {}
+                                                _ = tokio::time::sleep(Duration::from_secs(30)) => { desynced = true; }
+                                                _ = &mut cancel_rx => {
+                                                    let _ = cx.send_notification(CancelNotification::new(acp_session_id.clone()));
+                                                    desynced = true;
+                                                }
+                                            }
+                                        }
                                         res.map(|r| {
                                             let usage = extract_prompt_usage(&r);
                                             (AcpStopReason::from(r.stop_reason), usage)
@@ -2201,7 +2331,7 @@ impl AcpSessionHandle {
                                                 // Prompt never settled after cancel; drop the connection so the
                                                 // next turn cannot overlap with late frames from this prompt.
                                                 desynced = true;
-                                                Ok((AcpStopReason::Cancelled, None))
+                                                Err(format!("ACP cancellation failed: {}",format_acp_error(&err)))
                                             }
                                             Err(_) => {
                                                 tracing::warn!(
@@ -2213,7 +2343,7 @@ impl AcpSessionHandle {
                                                 // Prompt never settled after cancel; drop the connection so the
                                                 // next turn cannot overlap with late frames from this prompt.
                                                 desynced = true;
-                                                Ok((AcpStopReason::Cancelled, None))
+                                                Err("ACP cancellation timed out; connection dropped".to_owned())
                                             }
                                         }
                                     }
@@ -2253,7 +2383,32 @@ impl AcpSessionHandle {
                                         && task_configs.lock().ok().is_some_and(|g| {
                                             g.iter().any(|o| o.id == LEGACY_MODE_CONFIG_ID)
                                         }));
-                                if use_legacy_mode {
+                                let use_legacy_model = (config_id == LEGACY_MODEL_CONFIG_ID
+                                    || config_id.eq_ignore_ascii_case("model"))
+                                    && task_configs.lock().ok().is_some_and(|g| {
+                                        g.iter().any(|o| o.id == LEGACY_MODEL_CONFIG_ID)
+                                    });
+                                if use_legacy_model {
+                                    let request = UntypedMessage::new(
+                                        "session/set_model",
+                                        serde_json::json!({"sessionId": acp_session_id, "modelId": value}),
+                                    )?;
+                                    let result = cx.send_request(request).block_task().await;
+                                    let opts = result.map(|_| {
+                                        let Ok(mut guard) = task_configs.lock() else {
+                                            return Vec::new();
+                                        };
+                                        if let Some(model) = guard
+                                            .iter_mut()
+                                            .find(|o| o.id == LEGACY_MODEL_CONFIG_ID)
+                                        {
+                                            model.current_value = value;
+                                            task_config_version.fetch_add(1, Ordering::AcqRel);
+                                        }
+                                        guard.clone()
+                                    });
+                                    let _ = done_tx.send(opts.map_err(|err| format_acp_error(&err)));
+                                } else if use_legacy_mode {
                                     let res = cx
                                         .send_request(SetSessionModeRequest::new(
                                             acp_session_id.clone(),
@@ -2292,14 +2447,7 @@ impl AcpSessionHandle {
                                             let mut opts =
                                                 convert_config_options(Some(resp.config_options));
                                             if let Ok(mut guard) = task_configs.lock() {
-                                                if !has_mode_option(&opts)
-                                                    && let Some(legacy) = guard
-                                                        .iter()
-                                                        .find(|o| o.id == LEGACY_MODE_CONFIG_ID)
-                                                        .cloned()
-                                                {
-                                                    opts.push(legacy);
-                                                }
+                                                preserve_legacy_options(&mut opts, &guard);
                                                 *guard = opts.clone();
                                                 task_config_version.fetch_add(1, Ordering::AcqRel);
                                             }
@@ -2431,6 +2579,7 @@ impl AcpSessionHandle {
             config_options,
             config_version,
             persisted_version,
+            commands,
             last_usage,
             last_cost_usd: Arc::new(Mutex::new(0.0)),
             alive,
@@ -2498,6 +2647,11 @@ impl AcpSessionHandle {
 
     pub fn mark_config_persisted(&self, version: u64) {
         self.persisted_version.fetch_max(version, Ordering::AcqRel);
+    }
+
+    /// None until the agent advertises commands, including an explicitly empty list.
+    pub fn commands(&self) -> Option<Vec<AcpSlashCommand>> {
+        self.commands.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn last_usage(&self) -> Option<(u64, u64, Option<f64>)> {
@@ -2639,6 +2793,24 @@ fn build_acp_mcp_servers(specs: &[AcpMcpServerSpec]) -> Vec<McpServer> {
 fn content_block_text(block: &ContentBlock) -> Option<String> {
     match block {
         ContentBlock::Text(t) => Some(t.text.clone()),
+        ContentBlock::Image(image) => Some(match &image.uri {
+            Some(uri) => format!("[Image: {}, {uri}]", image.mime_type),
+            None => format!("[Image: {}]", image.mime_type),
+        }),
+        ContentBlock::Audio(audio) => Some(format!("[Audio: {}]", audio.mime_type)),
+        ContentBlock::Resource(resource) => Some(match &resource.resource {
+            EmbeddedResourceResource::TextResourceContents(text) => {
+                format!("[Resource: {}]\n{}", text.uri, text.text)
+            }
+            EmbeddedResourceResource::BlobResourceContents(blob) => format!(
+                "[Binary resource: {}, {}]",
+                blob.uri,
+                blob.mime_type
+                    .as_deref()
+                    .unwrap_or("application/octet-stream")
+            ),
+            _ => "[Embedded resource]".into(),
+        }),
         ContentBlock::ResourceLink(link) => Some(format!("[{}]({})", link.name, link.uri)),
         _ => None,
     }
@@ -2785,6 +2957,59 @@ pub(crate) fn format_acp_error(err: &agent_client_protocol::Error) -> String {
         (false, _) => base.to_owned(),
         (true, Some(detail)) => detail,
         (true, None) => err.to_string(),
+    }
+}
+
+// The v1 SDK drops the deprecated `models` field when decoding session replies.
+async fn open_session<R: JsonRpcRequest>(
+    cx: &ConnectionTo<Agent>,
+    request: R,
+) -> std::result::Result<(R::Response, Option<AcpConfigOption>), agent_client_protocol::Error> {
+    let raw = cx
+        .send_request(request.to_untyped_message()?)
+        .block_task()
+        .await?;
+    let model = raw.get("models").and_then(legacy_model_option);
+    Ok((R::Response::from_json(request.method(), raw)?, model))
+}
+
+fn legacy_model_option(state: &serde_json::Value) -> Option<AcpConfigOption> {
+    let options = state
+        .get("availableModels")?
+        .as_array()?
+        .iter()
+        .filter_map(|model| {
+            let id = model.get("modelId")?.as_str()?;
+            Some(AcpConfigChoice {
+                value: id.into(),
+                name: model["name"].as_str().unwrap_or(id).into(),
+                description: model["description"].as_str().map(str::to_owned),
+            })
+        })
+        .collect();
+    Some(AcpConfigOption {
+        id: LEGACY_MODEL_CONFIG_ID.into(),
+        name: "Model".into(),
+        description: None,
+        category: Some("model".into()),
+        current_value: state.get("currentModelId")?.as_str()?.into(),
+        options,
+    })
+}
+
+fn has_model_option(options: &[AcpConfigOption]) -> bool {
+    options
+        .iter()
+        .any(|o| o.category.as_deref() == Some("model") || o.id.eq_ignore_ascii_case("model"))
+}
+
+fn preserve_legacy_options(options: &mut Vec<AcpConfigOption>, previous: &[AcpConfigOption]) {
+    for opt in previous {
+        if (opt.id == LEGACY_MODE_CONFIG_ID && !has_mode_option(options))
+            || (opt.id == LEGACY_MODEL_CONFIG_ID && !has_model_option(options))
+        {
+            options.push(opt.clone());
+        }
     }
 }
 
@@ -3051,6 +3276,27 @@ fn translate_update(update: SessionUpdate, active_turn: bool) -> Option<AcpEvent
                 .collect();
             Some(AcpEvent::Plan(steps))
         }
+        SessionUpdate::AvailableCommandsUpdate(update) => Some(AcpEvent::Commands(
+            update
+                .available_commands
+                .into_iter()
+                .map(|command| AcpSlashCommand {
+                    name: command.name,
+                    description: command.description,
+                    hint: match command.input {
+                        Some(AvailableCommandInput::Unstructured(input)) => Some(input.hint),
+                        _ => None,
+                    },
+                })
+                .collect(),
+        )),
+        SessionUpdate::CompactionUpdate(update) => Some(AcpEvent::Compaction {
+            id: update.compaction_id.0.to_string(),
+            status: serde_json::to_value(update.status)
+                .ok()?
+                .as_str()?
+                .to_owned(),
+        }),
         SessionUpdate::ConfigOptionUpdate(cfg) => Some(AcpEvent::ConfigOptions(
             convert_config_options(Some(cfg.config_options)),
         )),
@@ -3116,6 +3362,131 @@ mod tests {
         assert!(bad_cmd.validate().is_err());
     }
 
+    #[test]
+    fn media_outputs_identify_binary_content_and_keep_embedded_text() {
+        for (block, expected) in [
+            (
+                serde_json::json!({"type":"image","mimeType":"image/png","data":"YWJj"}),
+                "[Image: image/png]",
+            ),
+            (
+                serde_json::json!({"type":"resource","resource":{"uri":"file:///a","text":"abc"}}),
+                "[Resource: file:///a]\nabc",
+            ),
+            (
+                serde_json::json!({"type":"resource","resource":{"uri":"file:///b","blob":"YWJj"}}),
+                "[Binary resource: file:///b, application/octet-stream]",
+            ),
+        ] {
+            let block = serde_json::from_value(block).unwrap();
+            assert_eq!(content_block_text(&block).as_deref(), Some(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_model_switch_and_unadvertised_image_rejection() {
+        let mut spec = fixture_spec(BTreeMap::new());
+        spec.args = vec![
+            "-c".into(),
+            r#"
+import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if req["method"] == "initialize":
+        result = dict(protocolVersion=1, agentCapabilities={})
+    elif req["method"] == "session/new":
+        result = dict(sessionId="s", models=dict(currentModelId="a", availableModels=[
+            dict(modelId="a", name="A"), dict(modelId="b", name="B")]))
+    else:
+        assert req["method"] == "session/set_model"
+        assert req["params"] == dict(sessionId="s", modelId="b")
+        result = {}
+    print(json.dumps(dict(jsonrpc="2.0", id=req["id"], result=result)), flush=True)
+"#
+            .into(),
+        ];
+        let handle = AcpSessionHandle::connect(spec, None).await.unwrap();
+        assert_eq!(handle.current_model().as_deref(), Some("a"));
+        let options = handle.config_options();
+        assert_eq!(options[0].options[1].name, "B");
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_cancel, cancel_rx) = oneshot::channel();
+        let image = AcpImage {
+            data: "YWJj".into(),
+            mime: "image/png".into(),
+        };
+        let err = handle
+            .prompt("test".into(), vec![image], tx, cancel_rx)
+            .await
+            .unwrap_err();
+        assert!(err.contains("promptCapabilities.image"));
+        handle
+            .set_config_option(options[0].id.clone(), "b".into())
+            .await
+            .unwrap();
+        assert_eq!(handle.current_model().as_deref(), Some("b"));
+        handle.close().await;
+    }
+
+    #[tokio::test]
+    async fn restore_and_fork_use_advertised_methods_and_external_ids() {
+        for (method, returned) in [
+            ("session/load", "parent"),
+            ("session/resume", "parent"),
+            ("session/fork", "child"),
+            ("session/fork", "parent"),
+        ] {
+            let mut spec = fixture_spec(BTreeMap::new());
+            spec.args = vec![
+                "-c".into(),
+                r#"
+import json, sys
+method, returned = sys.argv[1:]
+for line in sys.stdin:
+    req = json.loads(line)
+    if req['method'] == 'initialize':
+        result = dict(protocolVersion=1, agentCapabilities=dict(
+            loadSession=method == 'session/load', sessionCapabilities=dict(resume={}, fork={})))
+    else:
+        assert req['method'] == method and req['params']['sessionId'] == 'parent'
+        for sid, names in [(returned, ['compact']), (returned, []), ('other', ['compact'])]:
+            update = dict(sessionUpdate='available_commands_update',
+                          availableCommands=[dict(name=n, description=n) for n in names])
+            print(json.dumps(dict(jsonrpc='2.0', method='session/update',
+                                  params=dict(sessionId=sid, update=update))), flush=True)
+        if method == 'session/resume':
+            for update in [dict(sessionUpdate='current_mode_update', currentModeId='plan'),
+                           dict(sessionUpdate='config_option_update', configOptions=[dict(
+                               id='mode', name='Mode', category='mode', type='select',
+                               currentValue='build', options=[dict(value='build', name='Build')])])]:
+                print(json.dumps(dict(jsonrpc='2.0', method='session/update',
+                                      params=dict(sessionId=returned, update=update))), flush=True)
+        result = dict(sessionId=returned) if method == 'session/fork' else {}
+    print(json.dumps(dict(jsonrpc='2.0', id=req['id'], result=result)), flush=True)
+"#
+                .into(),
+                method.into(),
+                returned.into(),
+            ];
+            let opened = if method == "session/fork" {
+                AcpSessionHandle::fork(spec, "parent".into()).await
+            } else {
+                AcpSessionHandle::connect(spec, Some("parent".into())).await
+            };
+            if method == "session/fork" && returned == "parent" {
+                assert!(opened.err().unwrap().contains("independent session ID"));
+            } else {
+                let handle = opened.unwrap();
+                assert_eq!(handle.acp_session_id(), returned);
+                assert_eq!(handle.commands(), Some(vec![]));
+                if method == "session/resume" {
+                    assert_eq!(handle.config_options()[0].current_value, "build");
+                }
+                handle.close().await;
+            }
+        }
+    }
+
     #[tokio::test]
     async fn load_with_legacy_modes_keeps_replayed_config_options() {
         let mut spec = fixture_spec(BTreeMap::new());
@@ -3130,6 +3501,7 @@ def send(**message):
 for line in sys.stdin:
     req = json.loads(line)
     if req["method"] == "initialize":
+        assert req["params"]["clientCapabilities"]["session"]["compaction"] == {}
         send(id=req["id"], result=dict(protocolVersion=1, agentCapabilities=dict(loadSession=True)))
     elif req["method"] == "session/load":
         def update(kind, **fields):
@@ -3140,8 +3512,11 @@ for line in sys.stdin:
             id="model", name="Model", category="model", type="select",
             currentValue="replayed", options=[dict(value="replayed", name="Replayed")])])
         update("current_mode_update", currentModeId="plan")
+        update("available_commands_update", availableCommands=[dict(name="compact", description="Summarize")])
+        update("available_commands_update", availableCommands=[])
         update("usage_update", used=100, size=128000)
-        send(id=req["id"], result=dict(modes=dict(currentModeId="build", availableModes=[
+        send(id=req["id"], result=dict(models=dict(currentModelId="old", availableModels=[]),
+            modes=dict(currentModeId="build", availableModes=[
             dict(id="build", name="Build"), dict(id="plan", name="Plan")])))
 "#
             .into(),
@@ -3161,8 +3536,21 @@ for line in sys.stdin:
                 .iter()
                 .any(|o| o.id == LEGACY_MODE_CONFIG_ID && o.current_value == "plan")
         );
+        assert_eq!(handle.commands(), Some(vec![]));
         assert_eq!(handle.last_usage(), Some((100, 128000, None)));
         handle.close().await;
+    }
+
+    #[test]
+    fn compaction_status_preserves_wire_spelling() {
+        let update = serde_json::from_value(serde_json::json!({
+            "sessionUpdate": "compaction_update", "compactionId": "c1", "status": "in_progress"
+        }))
+        .unwrap();
+        assert!(matches!(
+            translate_update(update, true),
+            Some(AcpEvent::Compaction { id, status }) if id == "c1" && status == "in_progress"
+        ));
     }
 
     #[test]
@@ -3189,6 +3577,23 @@ for line in sys.stdin:
             );
             assert!(translate_update(serde_json::from_value(update).unwrap(), true).is_some());
         }
+    }
+
+    #[tokio::test]
+    async fn fork_and_resume_without_load_use_external_child_id() {
+        let spec = || fixture_spec(BTreeMap::from([("ACP_FORK_RESUME".into(), "1".into())]));
+        let child = AcpSessionHandle::fork(spec(), "fixture-acp-sess-1".into())
+            .await
+            .unwrap();
+        let id = child.acp_session_id().to_owned();
+        assert_eq!(id, "fixture-acp-sess-1-fork");
+        child.close().await;
+        let restored = AcpSessionHandle::connect(spec(), Some(id.clone()))
+            .await
+            .unwrap();
+        assert_eq!(restored.acp_session_id(), id);
+        assert_eq!(restored.config_options()[0].current_value, "build");
+        restored.close().await;
     }
 
     #[tokio::test]

@@ -188,10 +188,10 @@ pub fn plan(app: &App, size: Size) -> Plan {
         if app.detail == Detail::Summary {
             live.extend(cell::activity(
                 &app.cells[app.printed..],
-                app.running.as_ref(),
+                app.running.last(),
                 width,
             ));
-        } else if let Some(running) = &app.running {
+        } else if let Some(running) = app.running.last() {
             live.extend(running.lines(width, app.detail, app.frame));
         }
     }
@@ -720,7 +720,7 @@ fn status_bar(app: &App, width: u16, sidebar: bool) -> Line<'static> {
         } else if let Some(line) = app.activity.line(crate::schedule::now_millis()) {
             line
         } else {
-            match &app.running {
+            match app.running.last() {
                 Some(running) => format!(
                     "执行 {} · {seconds}s",
                     cell::language_name(running.language)
@@ -790,11 +790,16 @@ fn status_bar(app: &App, width: u16, sidebar: bool) -> Line<'static> {
         return cut(Line::from(head), width);
     }
     let model = if app.backend.as_deref() == Some("acp") {
-        app.backend_profile
+        let profile = app
+            .backend_profile
             .as_deref()
             .filter(|s| !s.is_empty())
             .map(|p| format!("acp:{p}"))
-            .unwrap_or_else(|| "acp".to_owned())
+            .unwrap_or_else(|| "acp".to_owned());
+        match &app.model {
+            Some(model) => format!("{profile}·{model}"),
+            None => profile,
+        }
     } else {
         match (&app.model, &app.effort) {
             (Some(model), Some(effort)) => format!("{model}·{effort}"),
@@ -2622,13 +2627,13 @@ fn draw_sessions(app: &App, p: &Picker, area: Rect, buffer: &mut Buffer) {
             Cell::Assistant { text, .. } if !text.trim().is_empty() => Some(text.as_str()),
             _ => None,
         });
-        if question.is_none() && answer.is_none() && tab.running.is_none() {
+        if question.is_none() && answer.is_none() && tab.running.is_empty() {
             detail.push(Line::raw("暂无记录"));
         }
         for (label, text) in [
             ("最近提问", question),
             ("最近回复", answer),
-            ("当前活动", tab.running.as_ref().map(|r| r.code.as_str())),
+            ("当前活动", tab.running.last().map(|r| r.code.as_str())),
         ] {
             if let Some(text) = text {
                 detail.push(Line::raw(""));
@@ -2870,7 +2875,7 @@ fn session_state_label(app: &App) -> (String, ratatui::style::Color) {
         {
             return ("整理上下文".to_owned(), theme::palette().warn);
         }
-        let action = match &app.running {
+        let action = match app.running.last() {
             Some(running) => format!("执行 {}", cell::language_name(running.language)),
             None if app.turn_id.is_none() => "提交中".to_owned(),
             None if app.streaming() => "生成".to_owned(),
@@ -4410,7 +4415,7 @@ fn transcript_tail(tab: &Tab, width: u16, frame: usize) -> Vec<Line<'static>> {
     if tab.streaming() {
         lines.extend(tail(tab, width, None));
     }
-    if let Some(running) = &tab.running {
+    if let Some(running) = tab.running.last() {
         lines.extend(running.lines(width, Detail::Full, frame));
     }
     lines
@@ -4893,11 +4898,9 @@ fn row_state(app: &App, session: &crate::history::BoardSession) -> (String, rata
             "整理上下文".to_owned()
         } else {
             match app.showing(id) {
-                Some(tab) if tab.running.is_some() => format!(
+                Some(tab) if !tab.running.is_empty() => format!(
                     "执行 {}",
-                    cell::language_name(
-                        tab.running.as_ref().map_or("", |running| running.language)
-                    )
+                    cell::language_name(tab.running.last().map_or("", |running| running.language))
                 ),
                 Some(tab) if tab.streaming() => "生成".to_owned(),
                 Some(_) => "等待模型".to_owned(),
@@ -4967,7 +4970,7 @@ fn progress(
         if let Some(q) = tab.questions.last() {
             info.push(q.title());
         }
-        if let Some(r) = &tab.running {
+        if let Some(r) = tab.running.last() {
             info.push(format!("执行 · {}", r.code));
         }
     }
@@ -5054,7 +5057,7 @@ fn preview_tail_lines(
         };
         if group > 0 {
             let running = (at + group == cells.len() && tab.busy)
-                .then_some(tab.running.as_ref())
+                .then_some(tab.running.last())
                 .flatten();
             if running.is_some() {
                 drew_running_group = true;
@@ -5075,8 +5078,8 @@ fn preview_tail_lines(
         lines.extend(cell.lines(width, None, detail_of(detail, open), open));
         at += 1;
     }
-    if detail == Detail::Summary && !drew_running_group && tab.running.is_some() {
-        lines.extend(cell::activity(&[], tab.running.as_ref(), width));
+    if detail == Detail::Summary && !drew_running_group && !tab.running.is_empty() {
+        lines.extend(cell::activity(&[], tab.running.last(), width));
     }
     if !tab.thinking().is_empty() {
         lines.extend(cell::reasoning(tab.thinking(), detail));
@@ -5085,7 +5088,7 @@ fn preview_tail_lines(
         lines.extend(tail(tab, width, None));
     }
     if detail != Detail::Summary
-        && let Some(running) = &tab.running
+        && let Some(running) = tab.running.last()
     {
         lines.extend(running.lines(width, detail, frame));
     }
@@ -5474,7 +5477,7 @@ impl Timeline {
         self.stable_height_half = height_half;
         // The live group needs hit targets every frame, but must not advance
         // the stable row count until the group is closed.
-        if detail == Detail::Summary && (at < tab.cells.len() || tab.running.is_some()) {
+        if detail == Detail::Summary && (at < tab.cells.len() || !tab.running.is_empty()) {
             let stable_rows = self.rows;
             let ctx = GroupCtx {
                 tab,
@@ -5483,7 +5486,7 @@ impl Timeline {
                 pics,
                 pic_rev,
             };
-            self.group(at, tab.cells.len() - at, tab.running.as_ref(), &ctx);
+            self.group(at, tab.cells.len() - at, tab.running.last(), &ctx);
             self.rows = stable_rows;
         }
         let live = self.lines.len();
@@ -5494,7 +5497,7 @@ impl Timeline {
             self.lines.extend(tail(tab, width, height));
         }
         if detail != Detail::Summary
-            && let Some(running) = &tab.running
+            && let Some(running) = tab.running.last()
         {
             self.lines.extend(running.lines(width, detail, frame));
         }

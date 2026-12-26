@@ -125,7 +125,11 @@ fn queued_messages_belong_to_the_daemon_and_ctrl_z_takes_one_back() {
     assert_eq!(dismissed[0].1["source_seq"], queued[1].0);
 
     ui.wait("REPLY-TWO");
-    let screen = ui.wait_idle();
+    // The PTY can deliver the status line before the editor in the same redraw.
+    let screen = ui.wait_for(
+        |s| s.contains("● 空闲") && s.contains("message-three"),
+        "idle with the withdrawn draft",
+    );
     let at = |needle: &str| {
         screen
             .find(needle)

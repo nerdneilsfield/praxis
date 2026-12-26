@@ -24,25 +24,81 @@ impl History {
         restore: Option<&dyn Fn() -> Result<()>>,
     ) -> Result<SessionForkResult> {
         let tx = self.db.unchecked_transaction()?;
+        let result = self.prepare_fork(turn, requested, restore.is_some())?;
+        self.insert_fork(&tx, &result, parent, btw_turns, name, restore)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub(crate) fn prepare_fork(
+        &self,
+        turn: Option<String>,
+        requested: Option<ForkBoundary>,
+        restoring: bool,
+    ) -> Result<SessionForkResult> {
         let (source_workspace, source_project, worktree_branch): (
             String,
             Option<String>,
             Option<String>,
-        ) = tx.query_row(
+        ) = self.db.query_row(
             "SELECT workspace, project, worktree_branch FROM sessions WHERE id=?1",
             [&self.session],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         let project = source_project.unwrap_or_else(|| source_workspace.clone());
         // Ordinary forks leave the isolated worktree. Revert continues where it restored files.
-        let target_workspace = if worktree_branch.is_some() && restore.is_none() {
+        let target_workspace = if worktree_branch.is_some() && !restoring {
             project.clone()
         } else {
             source_workspace
         };
         let mut result = self.fork_position(turn, requested)?;
-        result.workspace = target_workspace.clone();
-        result.project = project.clone();
+        result.workspace = target_workspace;
+        result.project = project;
+        Ok(result)
+    }
+
+    pub(crate) fn bind_acp_fork(
+        &self,
+        result: &SessionForkResult,
+        name: Option<&str>,
+        profile: &str,
+        external_id: &str,
+    ) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        let changed: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE session_id=?1 AND seq>?2)",
+            params![self.session, result.through_seq],
+            |r| r.get(0),
+        )?;
+        if changed {
+            return Err("ACP session changed during fork".into());
+        }
+        self.insert_fork(&tx, result, None, &[], name, None)?;
+        let bound = tx.execute(
+            "UPDATE sessions SET backend='acp', backend_profile=?2, acp_session_id=?3
+             WHERE id=?1 AND NOT EXISTS (SELECT 1 FROM sessions
+             WHERE backend='acp' AND backend_profile=?2 AND acp_session_id=?3)",
+            params![result.session_id, profile, external_id],
+        )?;
+        if bound != 1 {
+            return Err("ACP fork returned an already bound session ID".into());
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn insert_fork(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        result: &SessionForkResult,
+        parent: Option<&str>,
+        btw_turns: &[crate::rpc::types::BtwTurn],
+        name: Option<&str>,
+        restore: Option<&dyn Fn() -> Result<()>>,
+    ) -> Result<()> {
+        let target_workspace = &result.workspace;
+        let project = &result.project;
         let session = &result.session_id;
         let inserted = tx.execute(
             "INSERT INTO sessions(id,workspace,project,config,snapshot_id,parent_session,name) \
@@ -71,7 +127,7 @@ impl History {
         )?;
         // User branches can revert inherited turns only in the same workspace.
         if restore.is_some()
-            || (worktree_branch.is_none() && parent.is_none() && btw_turns.is_empty())
+            || (self.worktree_branch().is_none() && parent.is_none() && btw_turns.is_empty())
         {
             tx.execute(
                 "INSERT INTO workspace_turns(session_id,turn_id,status,created_at)
@@ -94,7 +150,7 @@ impl History {
              AND json_extract(payload,'$.source_seq') IN (SELECT seq FROM events WHERE session_id=?1)",
             params![session, self.session, result.through_seq],
         )?;
-        super::search::index_session_events(&tx, session)?;
+        super::search::index_session_events(tx, session)?;
         tx.execute(
             "INSERT INTO artifacts(id,session_id,path,size,name,mime,turn_id,sha256,created_at) SELECT id,?1,path,size,name,mime,turn_id,sha256,created_at FROM artifacts WHERE session_id=?2
              AND (?3 OR id IN (SELECT json_extract(payload,'$.id') FROM events WHERE session_id=?1 AND kind='artifact_added') OR id IN (SELECT json_extract(json_extract(payload,'$.output'),'$.outputId')
@@ -104,21 +160,21 @@ impl History {
         for turn in btw_turns {
             let turn_id = new_id();
             insert_event_db(
-                &tx,
+                tx,
                 session,
                 &turn_id,
                 "turn_started",
                 &json!({"kind": "message"}),
             )?;
             insert_event_db(
-                &tx,
+                tx,
                 session,
                 &turn_id,
                 "user_message",
                 &json!({"role": "user", "content": turn.question}),
             )?;
             insert_event_db(
-                &tx,
+                tx,
                 session,
                 &turn_id,
                 "model_output",
@@ -129,7 +185,7 @@ impl History {
                 }]),
             )?;
             insert_event_db(
-                &tx,
+                tx,
                 session,
                 &turn_id,
                 "turn_finished",
@@ -151,8 +207,7 @@ impl History {
             )?;
             restore()?;
         }
-        tx.commit()?;
-        Ok(result)
+        Ok(())
     }
 
     fn fork_position(
@@ -199,6 +254,36 @@ impl History {
         }
         Ok(result)
     }
+}
+
+#[test]
+fn acp_fork_binding_is_atomic_and_unique_per_profile() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let state = root.path().join("state");
+    let h = History::create(
+        root.path(),
+        &state,
+        &super::SessionConfig::default(),
+        &json!({}),
+        None,
+    )?;
+    let child = h.prepare_fork(None, None, false)?;
+    h.bind_acp_fork(&child, None, "fixture", "upstream")?;
+    assert_eq!(
+        super::session_backend(&state, &child.session_id)?,
+        (
+            "acp".into(),
+            Some("fixture".into()),
+            Some("upstream".into())
+        )
+    );
+    let duplicate = h.prepare_fork(None, None, false)?;
+    assert!(
+        h.bind_acp_fork(&duplicate, None, "fixture", "upstream")
+            .is_err()
+    );
+    assert!(super::workspace(&state, &duplicate.session_id)?.is_none());
+    Ok(())
 }
 
 #[test]

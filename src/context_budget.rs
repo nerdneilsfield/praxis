@@ -227,7 +227,9 @@ pub(crate) fn project(items: &[PromptItem], through: i64) -> std::borrow::Cow<'_
 pub(crate) fn compaction_input(items: &[PromptItem], request: Option<&str>) -> Vec<Value> {
     let mut content = "Create a handoff summary from the previous summary, new conversation, and \
         latest state. Include the goal, constraints, decisions, completed work, blockers, \
-        next steps, and relevant files. Omit empty categories. Return only the handoff summary."
+        next steps, and relevant files. Carry forward the active goal and user constraints \
+        from earlier summaries unless later messages change or resolve them. Preserve exact \
+        limits and prohibitions. Omit empty categories. Return only the handoff summary."
         .to_owned();
     if let Some(request) = request {
         content.push_str("\n\nThe summary must also follow these instructions:\n");

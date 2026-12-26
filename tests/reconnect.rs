@@ -1297,7 +1297,8 @@ fn context_is_local_and_compact_uses_a_model_handoff() -> Result<()> {
     let mut gateway = Gateway::start()?;
     let mut daemon = Daemon::start(&home, &workspace, &state)?;
 
-    let run = run_client(&home, &workspace, &state, &gateway.base_url())?;
+    let constraint = "Preserve data.txt throughout this task.";
+    let run = run_client_prompt(&home, &workspace, &state, &gateway.base_url(), constraint)?;
     let (session, _) = session_and_turn(run)?;
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["model"], "reconnect-test");
@@ -1305,7 +1306,7 @@ fn context_is_local_and_compact_uses_a_model_handoff() -> Result<()> {
     let request = gateway.request(Duration::from_secs(10))?;
     assert_eq!(request["input"].as_array().map(Vec::len), Some(3));
     assert_meter_status(&request);
-    gateway.respond(final_answer("done"))?;
+    gateway.respond(final_answer(&"done ".repeat(400)))?;
     wait_until_idle(&state, &session)?;
 
     let second = run_client_prompt_session(
@@ -1446,6 +1447,25 @@ fn context_is_local_and_compact_uses_a_model_handoff() -> Result<()> {
         1
     );
 
+    drop(listener);
+    daemon.stop()?;
+    let mut daemon = Daemon::start(&home, &workspace, &state)?;
+    let resumed = run_client_prompt_session(
+        &home,
+        &workspace,
+        &state,
+        &gateway.base_url(),
+        Some(&session),
+        "continue",
+    )?;
+    let request = gateway.request(Duration::from_secs(10))?;
+    let input = request["input"].to_string();
+    assert!(input.contains("use one model handoff"));
+    assert_eq!(input.matches(constraint).count(), 1);
+    assert!(!input.contains("printf 0123456789"));
+    gateway.respond(final_answer("verified"))?;
+    let output = run_with_timeout(resumed, Duration::from_secs(10))?;
+    assert!(output.status.success(), "{output:?}");
     daemon.stop()?;
     Ok(())
 }

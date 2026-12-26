@@ -962,7 +962,10 @@ impl Session {
                     make_model(session)
                 })
             }
-            TurnOp::Compact {} => self.compact_report(&mut make_model(self)?),
+            TurnOp::Compact { instructions } => {
+                self.compact_instructions = instructions;
+                self.compact_report(&mut make_model(self)?)
+            }
             TurnOp::Refine { global } => {
                 self.refine(config, &mut make_model(self)?, global, approver)
             }
@@ -1272,17 +1275,11 @@ impl Session {
         self.history.event_in(turn, "model_output", &json!([item]))
     }
 
-    pub(crate) fn finish_acp_turn(
-        &mut self,
-        turn: &str,
-        text: &str,
-        reasoning: &str,
-    ) -> Result<()> {
-        self.record_acp_model_output(turn, text, reasoning)?;
+    pub(crate) fn finish_acp_turn(&mut self, turn: &str, text: &str) -> Result<()> {
         let cancellation = self.cancellation.clone();
         cancellation.commit(|| {
             self.history
-                .event_in(turn, "turn_finished", &json!({"text": text}))
+                .event_in(turn, "turn_finished", &json!({"text": text, "acp": true}))
         })
     }
 
@@ -3406,7 +3403,12 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
                 ));
             }
             let text = final_text(&items);
-            let has_text = !text.trim().is_empty();
+            // Earlier unphased text cannot finish a response that ends in progress.
+            let ends_in_progress = items
+                .iter()
+                .rfind(|item| item["type"] == "message" && item["role"] == "assistant")
+                .is_some_and(|item| item["phase"] == "commentary");
+            let has_text = !ends_in_progress && !text.trim().is_empty();
             if had_calls || output_limit {
                 if !had_calls && !has_text {
                     empty_replies += 1;
@@ -3473,7 +3475,7 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
                     self.append_steers(input, steers)?;
                 }
                 input.push(note_item(
-                    if items.iter().any(|i| i["phase"] == "commentary") {
+                    if ends_in_progress {
                         "Continue the requested work after your progress update. Use tools as needed or give the final answer when done."
                     } else {
                         "Your previous response contained neither text nor tool calls. Respond with text or call a tool."

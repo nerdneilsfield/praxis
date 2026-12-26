@@ -1304,6 +1304,8 @@ pub(crate) fn read_page(
                AND (kind IN ('turn_finished','turn_failed','turn_cancelled')
                     OR (?3 IS NULL AND kind IN ('user_message','execution_finished'))
                     OR (?3 IS NULL AND ?6 AND kind IN ('turn_started','execution_started','workspace_changed'))
+                    OR (?3 IS NULL AND ?6 AND kind IN ('model_output','todo_updated','acp_compaction')
+                        AND EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND backend='acp'))
                     OR (?3 IS NOT NULL AND kind='model_output'))
              ORDER BY seq DESC LIMIT ?4",
             params![
@@ -1737,8 +1739,11 @@ pub fn children_of(state: &Path, parent: &str) -> Result<Vec<(String, Option<Str
         return Ok(Vec::new());
     }
     let db = connect(&state.canonicalize()?)?;
-    let mut stmt =
-        db.prepare("SELECT id, name FROM sessions WHERE parent_session=?1 ORDER BY rowid")?;
+    let mut stmt = db.prepare(
+        "SELECT id, name FROM sessions
+         WHERE parent_session=?1 OR id IN (SELECT child FROM session_forks WHERE parent=?1)
+         ORDER BY rowid",
+    )?;
     let rows = stmt
         .query_map([parent], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -4591,6 +4596,7 @@ impl History {
             .db
             .query_row(
                 "SELECT seq, payload FROM events WHERE session_id=?1 AND kind='todo_updated'
+                 AND seq > COALESCE((SELECT MAX(seq) FROM events WHERE session_id=?1 AND kind='goal_set'), 0)
                  AND turn_id='todo' ORDER BY seq DESC LIMIT 1",
                 [&self.session],
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
@@ -5162,56 +5168,54 @@ pub(crate) fn mark_job_running(state: &Path, id: &str, pid: u32, started_at: i64
     Ok(())
 }
 
-pub(crate) fn fail_job_start(state: &Path, id: &str, reason: &str, ended_at: i64) -> Result<()> {
-    let db = connect(&state.canonicalize()?)?;
-    db.execute(
-        "UPDATE jobs SET state='failed', reason=?2, wake_status='none', ended_at=?3
-         WHERE id=?1 AND state='starting'",
-        params![id, reason, ended_at],
-    )?;
-    Ok(())
+pub(crate) enum JobEnd<'a> {
+    StartFailed(&'a str),
+    Exited(i64),
+    Stopped(&'a str, Option<&'a str>),
 }
 
-pub(crate) fn settle_job_exit(
+pub(crate) fn settle_job(
     state: &Path,
     id: &str,
-    exit_code: i64,
-    ended_at: i64,
+    end: JobEnd<'_>,
+    notify: impl FnOnce(&Event),
 ) -> Result<Option<JobRow>> {
-    let db = connect(&state.canonicalize()?)?;
-    let next_state = if exit_code == 0 {
-        "succeeded"
-    } else {
-        "failed"
+    let _order = ORDER.lock().unwrap();
+    let mut db = open_state(state)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let ended_at = crate::schedule::now_millis();
+    let changed = match end {
+        JobEnd::StartFailed(reason) => tx.execute(
+            "UPDATE jobs SET state='failed', reason=?2, wake_status='none', ended_at=?3
+             WHERE id=?1 AND state='starting'",
+            params![id, reason, ended_at],
+        )?,
+        JobEnd::Exited(code) => tx.execute(
+            "UPDATE jobs SET state=?2, exit_code=?3, ended_at=?4, wake_status=CASE WHEN wake=1 THEN 'pending' ELSE 'none' END
+             WHERE id=?1 AND state IN ('starting', 'running')",
+            params![id, if code == 0 { "succeeded" } else { "failed" }, code, ended_at],
+        )?,
+        JobEnd::Stopped(by, reason) => tx.execute(
+            "UPDATE jobs SET state='stopped', stopped_by=?2, reason=COALESCE(?3, reason), wake_status='skipped', ended_at=?4
+             WHERE id=?1 AND state IN ('starting', 'running')",
+            params![id, by, reason, ended_at],
+        )?,
     };
-    let changed = db.execute(
-        "UPDATE jobs SET state=?2, exit_code=?3, ended_at=?4, wake_status=CASE WHEN wake=1 THEN 'pending' ELSE 'none' END
-         WHERE id=?1 AND state IN ('starting', 'running')",
-        params![id, next_state, exit_code, ended_at],
-    )?;
     if changed == 0 {
         return Ok(None);
     }
-    get_job_db(&db, id)
-}
-
-pub(crate) fn settle_job_stopped(
-    state: &Path,
-    id: &str,
-    stopped_by: &str,
-    reason: Option<&str>,
-    ended_at: i64,
-) -> Result<Option<JobRow>> {
-    let db = connect(&state.canonicalize()?)?;
-    let changed = db.execute(
-        "UPDATE jobs SET state='stopped', stopped_by=?2, reason=COALESCE(?3, reason), wake_status='skipped', ended_at=?4
-         WHERE id=?1 AND state IN ('starting', 'running')",
-        params![id, stopped_by, reason, ended_at],
+    // Recovery only scans active jobs. A terminal row must already have its watch event.
+    let row = get_job_db(&tx, id)?.ok_or("missing updated job")?;
+    let event = insert_event_db(
+        &tx,
+        &row.session_id,
+        &row.turn_id,
+        "job_exited",
+        &job_exit_payload(&row),
     )?;
-    if changed == 0 {
-        return Ok(None);
-    }
-    get_job_db(&db, id)
+    tx.commit()?;
+    notify(&event);
+    Ok(Some(row))
 }
 
 fn get_job_db(db: &Connection, id: &str) -> Result<Option<JobRow>> {
@@ -6839,6 +6843,39 @@ mod tests {
     }
 
     #[test]
+    fn job_exit_and_watch_event_commit_together() -> Result<()> {
+        let fx = fixture();
+        let session = &fx.history.session;
+        let db = open_state(&fx.state)?;
+        db.execute(
+            "INSERT INTO jobs(id,session_id,turn_id,command,cwd,state,output_id,log_path,wake,created_at)
+             VALUES ('j',?1,'t','true','.','running','out','log',1,1)",
+            [session],
+        )?;
+        db.execute_batch(
+            "CREATE TRIGGER reject_exit BEFORE INSERT ON events WHEN NEW.kind='job_exited'
+             BEGIN SELECT RAISE(ABORT, 'reject exit'); END;",
+        )?;
+        drop(db);
+        let settle = || settle_job(&fx.state, "j", JobEnd::Exited(0), |_| {});
+        assert!(settle().is_err());
+        let row = get_job(&fx.state, "j")?.unwrap();
+        assert_eq!(row.state, "running");
+        assert_eq!(row.wake_status, "none");
+        open_state(&fx.state)?.execute_batch("DROP TRIGGER reject_exit")?;
+        assert_eq!(settle()?.unwrap().wake_status, "pending");
+        assert!(settle()?.is_none());
+        assert!(recover_jobs(&fx.state)?.is_empty());
+        let events = watch_events_since(&fx.state, session, 0)?;
+        let mut exits = events.iter().filter(|event| event.kind == "job_exited");
+        let exit = exits.next().unwrap();
+        assert_eq!(exit.payload["id"], "j");
+        assert_eq!(exit.payload["state"], "succeeded");
+        assert!(exits.next().is_none());
+        Ok(())
+    }
+
+    #[test]
     fn schedule_runs_follow_delivery_to_the_matching_turn() {
         use crate::{rpc::types::ScheduleRunsParams, schedule::ScheduleKind};
         let mut fx = fixture();
@@ -6947,17 +6984,19 @@ mod tests {
             .unwrap();
         fx.history
             .event_in(
-                "t1",
+                "todo",
                 "todo_updated",
                 &json!({"items": [{"id": 1, "text": "done a", "status": "done"}]}),
             )
             .unwrap();
         assert_eq!(todo_items_at(&fx.state, &id).unwrap().len(), 1);
+        assert!(fx.history.latest_user_todo().unwrap().is_some());
 
         fx.history
             .event_in("t2", "goal_set", &json!({"text": "goal B"}))
             .unwrap();
         assert!(todo_items_at(&fx.state, &id).unwrap().is_empty());
+        assert!(fx.history.latest_user_todo().unwrap().is_none());
     }
 
     #[test]

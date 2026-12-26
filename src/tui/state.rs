@@ -640,6 +640,8 @@ pub struct Tab {
     /// Session backend ("native" or "acp") and named ACP profile, when applicable.
     pub backend: Option<String>,
     pub backend_profile: Option<String>,
+    acp_commands: Vec<(String, String)>,
+    acp_models: Vec<PickerRow>,
     pub editor: Editor,
     pub popups: Vec<Popup>,
     pub schedule_runs: Vec<crate::rpc::types::ScheduleRun>,
@@ -663,7 +665,7 @@ pub struct Tab {
     pub panel_updates: Vec<usize>,
     stream: Stream,
     pub(crate) activity: crate::exec::Activity,
-    pub running: Option<Running>,
+    pub running: Vec<Running>,
     pub inbox: Vec<InboxItem>,
     pub queue_paused: bool,
     pub queue_edit: Option<QueueEditState>,
@@ -806,6 +808,8 @@ impl Tab {
             name: None,
             backend: None,
             backend_profile: None,
+            acp_commands: Vec::new(),
+            acp_models: Vec::new(),
             editor: Editor::bare(),
             popups: Vec::new(),
             schedule_runs: Vec::new(),
@@ -823,7 +827,7 @@ impl Tab {
             panel_updates: Vec::new(),
             stream: Stream::default(),
             activity: Default::default(),
-            running: None,
+            running: Vec::new(),
             inbox: Vec::new(),
             queue_paused: false,
             queue_edit: None,
@@ -976,7 +980,7 @@ impl Tab {
         self.log.clear();
         self.calls.clear();
         self.cell_open.clear();
-        self.running = None;
+        self.running.clear();
         self.last_answer = None;
         self.turn_answers.clear();
         self.turn_answer_order.clear();
@@ -1794,7 +1798,7 @@ impl Tab {
                         self.unseen = Some(Unseen::Failed);
                         if self.turn_id.as_deref().is_none_or(|cur| cur == event.turn) {
                             self.woke = None;
-                            self.running = None;
+                            self.running.clear();
                             self.end = Some(End::Failed);
                         }
                         let reason = event.payload["reason"].as_str().unwrap_or("turn failed");
@@ -1982,7 +1986,11 @@ impl Tab {
                 } else {
                     let combined = texts.join("\n\n");
                     let digest = Self::answer_digest(&combined);
-                    if self.turn_answers.get(&event.turn) != Some(&digest) {
+                    // ACP can repeat a segment across tool or plan boundaries.
+                    // `seen` already rejects delivery of the same event twice.
+                    if self.backend.as_deref() == Some("acp")
+                        || self.turn_answers.get(&event.turn) != Some(&digest)
+                    {
                         let before = self.cells.len();
                         self.assistant_message(&event.turn, &combined, &stored_reasoning);
                         if self.cells.len() > before
@@ -2018,16 +2026,34 @@ impl Tab {
                     .get(id)
                     .cloned()
                     .unwrap_or(("shell", String::new()));
-                self.running = Some(Running {
+                self.running.push(Running {
+                    execution_id: payload["execution_id"].as_str().unwrap_or(id).to_owned(),
+                    output: String::new(),
                     language,
                     code,
                     started: Instant::now(),
                 });
             }
+            "execution_progress" => {
+                if let Some(running) = self
+                    .running
+                    .iter_mut()
+                    .find(|r| payload["execution_id"] == r.execution_id)
+                    && let Some(output) = payload["output"].as_str()
+                {
+                    running.output = output.to_owned();
+                }
+            }
+            "acp_compaction" => {
+                if let Some(status) = payload["status"].as_str() {
+                    self.notice(format!("ACP 上下文压缩 · {status}"));
+                }
+            }
             "execution_finished" => {
                 let id = payload["call_id"].as_str().unwrap_or_default();
                 let (language, code) = self.calls.remove(id).unwrap_or(("shell", String::new()));
-                self.running = None;
+                let execution_id = payload["execution_id"].as_str().unwrap_or(id);
+                self.running.retain(|r| r.execution_id != execution_id);
                 let mut exec = Exec::finished(language, code, payload);
                 exec.id = (!id.is_empty()).then(|| id.to_owned());
                 exec.seq = event.seq;
@@ -2084,7 +2110,9 @@ impl Tab {
                     }
                 }
                 if payload["purpose"].as_str().is_none_or(|p| p == "turn")
-                    && let Some(reported) = payload["input_tokens"].as_u64()
+                    && let Some(reported) = payload["context_used"]
+                        .as_u64()
+                        .or_else(|| payload["input_tokens"].as_u64())
                 {
                     self.context_tokens = reported;
                 }
@@ -2142,7 +2170,8 @@ impl Tab {
                     }
                 } else if !text.is_empty() {
                     let digest = Self::answer_digest(text);
-                    if self.turn_answers.get(&event.turn) != Some(&digest) {
+                    if payload["acp"] != true && self.turn_answers.get(&event.turn) != Some(&digest)
+                    {
                         self.assistant_message(&event.turn, text, "");
                         self.record_turn_answer_digest(event.turn.clone(), digest);
                     } else if same_stream {
@@ -2206,7 +2235,7 @@ impl Tab {
                 if same_stream {
                     self.woke = None;
                     self.flush_stream();
-                    self.running = None;
+                    self.running.clear();
                     self.end = Some(End::Cancelled);
                 }
                 self.notice("回合已取消");
@@ -2224,7 +2253,7 @@ impl Tab {
                 if same_stream {
                     self.woke = None;
                     self.flush_stream();
-                    self.running = None;
+                    self.running.clear();
                     self.end = Some(End::Failed);
                 }
                 let reason = payload["reason"].as_str().unwrap_or("turn failed");
@@ -2367,6 +2396,12 @@ impl Tab {
             }
             "goal_set" | "goal_done" | "goal_cleared" => {
                 self.blocked = None;
+            }
+            "acp_commands_updated" if !self.replay => {
+                self.update_acp_commands(&payload["commands"]);
+            }
+            "acp_config_updated" if !self.replay => {
+                self.update_acp_models(&payload["options"]);
             }
             "mode_changed" => {
                 self.mode = serde_json::from_value(payload["mode"].clone()).unwrap_or(Mode::Build);
@@ -2916,6 +2951,10 @@ impl Tab {
     }
 
     pub fn select_model(&mut self, model: Option<String>, effort: Option<String>) {
+        if self.backend.as_deref() == Some("acp") {
+            // ACP selections come from session/show and acp_config_updated.
+            return;
+        }
         if let Some(model) = model {
             self.model = Some(model);
         }
@@ -2956,7 +2995,7 @@ impl Tab {
 
     fn end_state(&mut self) {
         self.activity = Default::default();
-        self.running = None;
+        self.running.clear();
         self.busy = false;
         self.submitting = false;
         self.accepted_turn = None;
@@ -3372,6 +3411,99 @@ impl Tab {
             .collect()
     }
 
+    pub fn update_acp_commands(&mut self, commands: &Value) {
+        let mut seen = HashSet::new();
+        self.acp_commands = commands
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|cmd| {
+                let name = cmd["name"].as_str()?.trim_start_matches('/');
+                if name.is_empty() || name.contains(char::is_whitespace) || !seen.insert(name) {
+                    return None;
+                }
+                let mut key = format!("/{name}");
+                if commands::is_known_command(&key) || key == "/acp" {
+                    key = format!("/acp {key}");
+                }
+                let mut label =
+                    format!("ACP · {}", cmd["description"].as_str().unwrap_or_default());
+                if let Some(hint) = cmd["hint"].as_str() {
+                    label.push_str(&format!(" · {hint}"));
+                }
+                Some((key, label))
+            })
+            .collect();
+        self.menu_index = 0;
+        if let Some(Popup::Picker(p)) = self.popups.last_mut()
+            && p.kind == PickerKind::Palette
+        {
+            p.rows = commands::palette_rows(&self.acp_commands);
+            p.selected = 0;
+            p.cache = Default::default();
+        }
+    }
+
+    pub fn update_acp_models(&mut self, options: &Value) {
+        let options = options.as_array().map(Vec::as_slice).unwrap_or_default();
+        let model = options
+            .iter()
+            .find(|o| o["category"] == "model")
+            .or_else(|| {
+                options.iter().find(|o| {
+                    o["id"]
+                        .as_str()
+                        .is_some_and(|id| id.eq_ignore_ascii_case("model"))
+                })
+            });
+        self.model = model
+            .and_then(|o| o["current_value"].as_str())
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        self.acp_models = model
+            .and_then(|o| o["options"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|choice| {
+                let id = choice["value"].as_str()?;
+                let name = choice["name"].as_str().unwrap_or_default();
+                Some(popup::model_row(
+                    id,
+                    &format!("{id} {name}"),
+                    true,
+                    self.model.as_deref() == Some(id),
+                ))
+            })
+            .collect();
+        if self.model_preview.is_some() {
+            self.model_preview = Some(self.acp_models.clone());
+        }
+        if matches!(self.popups.last(), Some(Popup::Picker(p)) if p.kind == PickerKind::Models) {
+            self.popups.pop();
+            self.show_acp_models(false);
+        }
+    }
+
+    pub fn show_acp_models(&mut self, preview: bool) {
+        if preview {
+            self.model_preview = Some(self.acp_models.clone());
+        } else if self.acp_models.is_empty() {
+            self.hint = Some("当前 ACP 会话未提供可选模型".into());
+        } else {
+            let selected = self
+                .acp_models
+                .iter()
+                .position(|row| self.model.as_ref() == Some(&row.id))
+                .unwrap_or(0);
+            self.show_picker(
+                PickerKind::Models,
+                "ACP 模型",
+                self.acp_models.clone(),
+                selected,
+            );
+        }
+    }
+
     pub fn model_query(&self) -> Option<&str> {
         if self.busy
             || self.queue_edit.is_some()
@@ -3418,6 +3550,26 @@ impl Tab {
             .collect()
     }
 
+    fn command_matches(&self, input: &str) -> Vec<(&str, &str)> {
+        let mut items: Vec<(&str, &str)> = commands::matches(input);
+        if self.backend.as_deref() == Some("acp")
+            && !input.contains(char::is_whitespace)
+            && !commands::is_known_command(input)
+        {
+            if "/acp".starts_with(input) {
+                items.push(("/acp", "直接发送外部命令 · /acp /命令 [参数]"));
+            }
+            items.extend(
+                self.acp_commands
+                    .iter()
+                    .filter(|(name, _)| name.starts_with(input))
+                    .map(|(name, label)| (name.as_str(), label.as_str())),
+            );
+            items.sort_by_key(|(name, _)| (*name != input, !name.starts_with(input)));
+        }
+        items
+    }
+
     fn menu(&self) -> Vec<(String, String)> {
         if self.menu_off || self.editor.browsing_history() {
             return Vec::new();
@@ -3433,8 +3585,8 @@ impl Tab {
                     .map(|(id, label)| (id.to_owned(), label.to_owned()))
                     .collect();
             }
-            let items = commands::matches(input);
-            let list: Vec<(&'static str, &'static str)> = if items.is_empty() {
+            let items = self.command_matches(input);
+            let list: Vec<(&str, &str)> = if items.is_empty() {
                 // Arguments are being typed: keep the command's help on screen.
                 commands::active(input).into_iter().collect()
             } else {
@@ -3464,7 +3616,7 @@ impl Tab {
         if self.queue_edit.is_none()
             && self.editor.single_line().is_some_and(|input| {
                 input.starts_with('/')
-                    && (!commands::matches(input).is_empty() || !self.model_matches().is_empty())
+                    && (!self.command_matches(input).is_empty() || !self.model_matches().is_empty())
             })
         {
             return true;
@@ -3630,7 +3782,7 @@ impl Tab {
             let items = if preview {
                 models
             } else {
-                commands::matches(input)
+                self.command_matches(input)
             };
             if items.is_empty() {
                 return None;
@@ -3656,7 +3808,7 @@ impl Tab {
                     }
                     let name = items[index].0.to_owned();
                     self.menu_index = 0;
-                    if commands::takes_argument(&name) {
+                    if commands::takes_argument(&name) || name == "/acp" {
                         self.editor.set(&format!("{name} "));
                         self.menu_off = true;
                     } else {
@@ -5424,7 +5576,8 @@ impl Tab {
     }
 
     pub fn open_palette(&mut self) {
-        self.show_picker(PickerKind::Palette, "命令面板", commands::palette_rows(), 0);
+        let rows = commands::palette_rows(&self.acp_commands);
+        self.show_picker(PickerKind::Palette, "命令面板", rows, 0);
     }
 
     pub fn restore_palette_draft(&mut self) -> bool {
@@ -5611,7 +5764,24 @@ impl Tab {
     }
 
     fn run(&mut self, text: &str, link: &mut Link) -> Result<Vec<Effect>, String> {
-        let command = commands::parse(text).map_err(|error| error.to_string())?;
+        let input = text.trim_start();
+        let token = input.split_whitespace().next().unwrap_or_default();
+        let command = if self.backend.as_deref() == Some("acp") && token == "/acp" {
+            let message = input[token.len()..].trim_start();
+            if !message.starts_with('/') || message.split_whitespace().next() == Some("/") {
+                return Err("用法: /acp /命令 [参数]".into());
+            }
+            Command::Message(message.to_owned())
+        } else if self.acp_commands.iter().any(|(key, _)| key == token) {
+            Command::Message(input.to_owned())
+        } else {
+            commands::parse(text).map_err(|error| error.to_string())?
+        };
+        if matches!(command, Command::Turn(TurnOp::Compact { .. }))
+            && !self.editor.attached().is_empty()
+        {
+            return Err("压缩不接受图片，请先移除附件".into());
+        }
         if self.busy && !command.runs_during_turn() {
             return Err("等待当前回合结束".into());
         }
@@ -5628,7 +5798,7 @@ impl Tab {
     fn execute_command(&mut self, command: Command) -> Result<Vec<Effect>, String> {
         Ok(match command {
             Command::Message(message) => {
-                if self.model.is_none() {
+                if self.model.is_none() && self.backend.as_deref() != Some("acp") {
                     return self.need_login();
                 }
                 self.message(message)?
@@ -5653,7 +5823,7 @@ impl Tab {
                 Vec::new()
             }
             Command::Timeline => {
-                let rows = super::archive::timeline(&self.cells, self.running.as_ref());
+                let rows = super::archive::timeline(&self.cells, self.running.last());
                 let last = rows.len().saturating_sub(1);
                 self.show_picker(PickerKind::Outline, "会话时间轴", rows, last);
                 Vec::new()
@@ -5873,6 +6043,11 @@ impl Tab {
                 let help = commands::COMMANDS
                     .iter()
                     .map(|(name, text, _)| format!("{name:<width$}  {text}"))
+                    .chain(
+                        self.acp_commands
+                            .iter()
+                            .map(|(name, text)| format!("{name:<width$}  {text}")),
+                    )
                     .collect::<Vec<_>>()
                     .join("\n");
                 self.notice(help);

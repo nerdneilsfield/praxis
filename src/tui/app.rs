@@ -687,10 +687,12 @@ impl App {
         let (model, effort) = match &session {
             Some(_) => selection,
             None => (
-                self.cfg
-                    .model
-                    .clone()
-                    .or_else(|| self.tabs.get(self.active).and_then(|t| t.model.clone())),
+                self.cfg.model.clone().or_else(|| {
+                    self.tabs
+                        .get(self.active)
+                        .filter(|tab| tab.backend.as_deref() != Some("acp"))
+                        .and_then(|tab| tab.model.clone())
+                }),
                 None,
             ),
         };

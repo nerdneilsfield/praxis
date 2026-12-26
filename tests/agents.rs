@@ -821,6 +821,38 @@ fn parent_end_cancels_a_child_that_is_still_running() -> Result<()> {
 }
 
 #[test]
+fn parent_end_spares_a_reused_child_turn() -> Result<()> {
+    let layout = Layout::new()?;
+    let mut gateway = Gateway::start()?;
+    let _daemon = Daemon::start(&layout.home, &layout.workspace, &layout.state)?;
+    let _exec = exec(&layout, &gateway.base_url(), false, "reuse child")?;
+    let timeout = Duration::from_secs(10);
+    gateway.request(timeout)?;
+    gateway.respond(python(
+        "child = await praxis.spawn('original task')\nprint(await child.wait())",
+    ))?;
+    assert_eq!(user_text(&gateway.request(timeout)?), "original task");
+    gateway.respond(final_answer("original done"))?;
+    assert!(tool_blob(&gateway.request(timeout)?).contains("original done"));
+
+    // The serial gateway holds the parent's request while reuse installs the next turn.
+    let (child, _, parent) = children(&layout.state)?.remove(0);
+    rpc_request(
+        &layout.state,
+        "agent/reuse",
+        json!({"session_id": parent, "target": child, "prompt": "second task", "notify": false}),
+    )?;
+    gateway.respond(final_answer("parent done"))?;
+    wait_idle(&layout.state, &parent)?;
+    assert!(has_user(&gateway.request(timeout)?, "second task"));
+    gateway.respond(final_answer("second done"))?;
+    wait_idle(&layout.state, &child)?;
+    assert!(payloads(&layout.state, &child, "turn_cancelled")?.is_empty());
+    assert_eq!(payloads(&layout.state, &child, "turn_finished")?.len(), 2);
+    Ok(())
+}
+
+#[test]
 fn detached_child_survives_the_parent_turn() -> Result<()> {
     let layout = Layout::new()?;
     let mut gateway = Gateway::start()?;
@@ -3437,6 +3469,7 @@ fn a_spawned_child_loads_the_parent_config_file() -> Result<()> {
         json!({
             "session_id": parent_id,
             "turn_id": "t1",
+            "detach": true,
             "prompt": "use the parent catalog",
             "model": "local/parent-only",
         }),
@@ -3476,6 +3509,7 @@ fn grouped_child_finishes_in_its_started_turn() -> Result<()> {
         json!({
             "session_id": parent_id,
             "turn_id": "t1",
+            "detach": true,
             "prompt": "work in group",
             "group": "workers",
         }),
@@ -4658,6 +4692,16 @@ fn model_can_fork_with_context_and_queue_refine_and_distill() -> Result<()> {
     let user_fork = rpc_request(&layout.state, "session/fork", json!({"session_id": parent}))?;
     let user_fork = user_fork["session_id"].as_str().ok_or("no fork id")?;
     assert_eq!(owned(user_fork)?, 0, "user fork is not controllable");
+    let listed = rpc_request(&layout.state, "agent/list", json!({"session_id": parent}))?;
+    let agents = listed["agents"].as_array().ok_or("missing agents")?;
+    assert!(
+        agents.iter().any(|a| a["session_id"] == fork_id),
+        "{listed}"
+    );
+    assert!(
+        !agents.iter().any(|a| a["session_id"] == user_fork),
+        "{listed}"
+    );
     let kinds: Vec<_> = payloads(&layout.state, &parent, "turn_started")?
         .into_iter()
         .filter_map(|item| item["kind"].as_str().map(str::to_owned))

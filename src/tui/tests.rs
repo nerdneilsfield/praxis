@@ -194,7 +194,9 @@ fn summary_groups_calls_across_thoughts_but_keeps_failures() {
     screen.paint(&mut app);
     app.cells.push(Cell::Reasoning("private-thought".into()));
     app.cells.push(exec("second-command", 0));
-    app.running = Some(super::cell::Running {
+    app.running.push(super::cell::Running {
+        execution_id: "e1".into(),
+        output: String::new(),
         code: "third-command".into(),
         language: "shell",
         started: std::time::Instant::now(),
@@ -207,7 +209,7 @@ fn summary_groups_calls_across_thoughts_but_keeps_failures() {
             && !live.contains("second-command")
             && !live.contains("思考 ·")
     );
-    app.running = None;
+    app.running.clear();
     app.cells.push(exec("third-command", 1));
     app.cells.push(exec("last-command", 0));
     app.busy = false;
@@ -11583,6 +11585,137 @@ fn handoff_command_parses_creates_preserves_draft_and_copies_from_pager() {
 }
 
 #[test]
+fn acp_interleaved_progress_survives_either_finish_order() {
+    for (first, remaining) in [("a", "b"), ("b", "a")] {
+        let mut a = app();
+        let tool = |id: &str| json!({"call_id":id,"execution_id":id,"command":id,"acp":true});
+        a.apply(event(1, "t", "execution_started", tool("a")));
+        a.apply(event(2, "t", "execution_started", tool("b")));
+        for (seq, output) in [(3, "old"), (4, "new")] {
+            a.apply(event(
+                seq,
+                "t",
+                "execution_progress",
+                json!({"execution_id":remaining,"output":output}),
+            ));
+        }
+        a.apply(event(5, "t", "execution_finished", tool(first)));
+        let live = a.running.last().unwrap();
+        assert_eq!(live.execution_id, remaining);
+        assert_eq!(live.output, "new");
+        a.apply(event(6, "t", "execution_finished", tool(remaining)));
+        assert!(a.running.is_empty());
+        assert_eq!(
+            a.cells
+                .iter()
+                .filter(|c| matches!(c, Cell::Exec(_)))
+                .count(),
+            2
+        );
+    }
+}
+
+#[test]
+fn acp_replay_keeps_equal_segments_but_skips_duplicate_events_and_summary() {
+    let mut a = app();
+    a.backend = Some("acp".into());
+    let segment = |seq| {
+        event(
+            seq,
+            "t",
+            "model_output",
+            json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}]),
+        )
+    };
+    a.apply_history_window(
+        super::state::HistoryWindowMode::Replace,
+        vec![
+            segment(1),
+            event(2, "t", "todo_updated", json!({"items":[]})),
+            segment(3),
+            event(4, "t", "turn_finished", json!({"acp":true,"text":"OKOK"})),
+        ],
+        false,
+        false,
+    );
+    assert!(!a.apply(segment(3)));
+    assert_eq!(assistant_cells(&a), ["OK", "OK"]);
+}
+
+#[test]
+fn explicit_acp_command_is_not_completed_to_a_longer_host_collision() {
+    let mut a = app();
+    a.backend = Some("acp".into());
+    a.update_acp_commands(&json!([{"name":"compact"}]));
+    a.editor.set("/acp /com");
+    assert!(matches!(a.key(key(KeyCode::Enter)).as_slice(),
+        [(_, Effect::Turn { op: crate::TurnOp::Message(text), .. })] if text == "/com"));
+}
+
+#[test]
+fn compact_and_acp_commands_keep_arguments_and_host_priority() {
+    for backend in [None, Some("acp")] {
+        let mut a = app();
+        a.backend = backend.map(str::to_owned);
+        if backend.is_some() {
+            a.update_acp_commands(&json!([{"name":"compact","description":"Agent"}]));
+        }
+        a.editor.set("/compact Keep API\nCase");
+        assert!(matches!(
+            a.key(key(KeyCode::Enter)).as_slice(),
+            [(_, Effect::Turn {
+                op: crate::TurnOp::Compact { instructions: Some(text) }, images, ..
+            })] if text == "Keep API\nCase" && images.is_empty()
+        ));
+    }
+    for input in ["/acp /help Foo\nBar", "/Review Foo\nBar"] {
+        let mut a = app();
+        a.backend = Some("acp".into());
+        a.model = None;
+        a.update_acp_commands(&json!([{"name":"Review","description":"审查"}]));
+        a.editor.set(input);
+        assert!(matches!(
+            a.key(key(KeyCode::Enter)).as_slice(),
+            [(_, Effect::Turn { op: crate::TurnOp::Message(text), .. })]
+                if text == input.trim_start_matches("/acp ")
+        ));
+    }
+}
+
+#[test]
+fn acp_updates_replace_completions_and_model_choices() {
+    let mut a = app();
+    a.backend = Some("acp".into());
+    a.update_acp_commands(&json!([{"name":"review","description":"审查","hint":"PR"}]));
+    a.editor.set("/review");
+    assert_eq!(a.menu_items().0[0].0, "/review");
+    a.apply(event(
+        1,
+        "t",
+        "acp_commands_updated",
+        json!({"commands":[]}),
+    ));
+    assert!(!a.menu_items().0.iter().any(|(key, _)| key == "/review"));
+    a.apply(event(
+        2,
+        "t",
+        "acp_config_updated",
+        json!({"options":[{"id":"engine","category":"model","current_value":"M",
+            "options":[{"value":"M","name":"Model"}]}]}),
+    ));
+    assert_eq!(a.model.as_deref(), Some("M"));
+    a.show_acp_models(false);
+    assert!(matches!(a.popups.last(), Some(popup::Popup::Picker(p))
+        if p.rows.len() == 1 && p.rows[0].id == "M"));
+    a.update_acp_models(&json!([]));
+    assert!(a.popups.is_empty());
+    assert!(a.model.is_none());
+    a.model = Some("external-only".into());
+    a.new_tab(None);
+    assert!(a.model.is_none());
+}
+
+#[test]
 fn acp_agent_command_shortcut_tab_badge_and_permission_popup() {
     let mut app = app();
     app.cfg.fullscreen = true;
@@ -11735,7 +11868,7 @@ fn after_truncated_window_handles_decisions_failures_and_resets_on_send() {
         true,
     );
     assert!(app.history_window.is_some_and(|w| w.after_truncated));
-    assert!(app.running.is_some());
+    assert!(!app.running.is_empty());
 
     app.apply(event(
         5,
@@ -11758,7 +11891,7 @@ fn after_truncated_window_handles_decisions_failures_and_resets_on_send() {
     assert!(app.questions.is_empty());
 
     app.apply(event(7, "t1", "turn_failed", json!({"reason": "boom"})));
-    assert!(app.running.is_none());
+    assert!(app.running.is_empty());
     assert_eq!(app.hint.as_deref(), Some("回合失败 · boom"));
 
     // Simulate another truncated window with a ghost running bar, then send a new message.
@@ -11773,11 +11906,11 @@ fn after_truncated_window_handles_decisions_failures_and_resets_on_send() {
         false,
         true,
     );
-    assert!(app.running.is_some());
+    assert!(!app.running.is_empty());
     app.editor.set("new msg");
     let effects = app.key(key(KeyCode::Enter));
     assert!(app.history_window.is_none());
-    assert!(app.running.is_none());
+    assert!(app.running.is_empty());
     assert!(effects.iter().any(|(_, e)| matches!(
         e,
         Effect::Attach { session, after: 0, snapshot_only: false } if session == "s1"

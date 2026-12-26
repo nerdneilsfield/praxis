@@ -1426,7 +1426,7 @@ class Agent(Session):
     snapshot: dict | None = None
 
     async def compact(self, instructions=None):
-        """直接压缩空闲子会话并等待报告，不派发新任务。保留最近一轮。"""
+        """直接压缩空闲子会话并等待报告。原生保留最近一轮，ACP 使用外部会话声明的 /compact。"""
         await _call("agent.reuse", target=self.id, compact="always", instructions=instructions)
         self.data = None
         return await self.wait()
