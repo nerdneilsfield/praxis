@@ -3,7 +3,7 @@ import { parseOffer } from "./hosts";
 import { RelayRpc } from "./rpc";
 import { connect, createHost, deviceId } from "./transport";
 
-// Opt in with PRAXIS_RELAY_LIVE=1 and VITE_PRAXIS_RELAY_URL. Pipe a pairing
+// Opt in with PRAXIS_RELAY_LIVE=1. Pipe a pairing
 // link (or just its encoded offer) to stdin, keeping the invite out of argv.
 test.if(process.env.PRAXIS_RELAY_LIVE === "1")(
   "pair, initialize, list sessions, then reconnect with only the approved device",

@@ -15,4 +15,4 @@ COPY Caddyfile /etc/caddy/Caddyfile
 COPY --from=build /build/dist/ /srv/
 USER 65532:65532
 EXPOSE 8080
-CMD ["sh", "-c", ": \"${PRAXIS_RELAY_URL:?Set PRAXIS_RELAY_URL}\"; exec caddy run --config /etc/caddy/Caddyfile"]
+CMD ["caddy", "run", "--config", "/etc/caddy/Caddyfile"]

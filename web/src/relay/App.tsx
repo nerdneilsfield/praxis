@@ -67,7 +67,9 @@ function Hosts({ missing }: { missing: boolean }) {
               <Laptop size={22} />
               <span className="truncate">
                 {host.name}
-                <small>{host.alias.slice(0, 8)}</small>
+                <small className="truncate" title={host.relay}>
+                  {host.alias.slice(0, 8)} · {host.relay}
+                </small>
               </span>
               <ChevronRight size={18} />
             </a>
@@ -211,6 +213,8 @@ function Remote({ initial, invitation }: { initial: Host; invitation?: string })
         <p role="alert">{error}</p>
       ) : !paired ? (
         <>
+          <p>中继服务器 <bdi>{initial.relay}</bdi></p>
+          {initial.down && <p>下载地址 <bdi>{initial.down}</bdi></p>}
           <p>请核对下方设备指纹。与电脑终端显示的内容一致时，在电脑上确认配对。</p>
           <div className="relay-fingerprint">
             <Fingerprint size={28} />

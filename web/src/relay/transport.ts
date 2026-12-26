@@ -9,19 +9,21 @@ import { createNoiseInitiator, NoiseProtocolError } from "./noise";
 export class AccessDenied extends Error {}
 export class HostAuthenticationError extends Error {}
 
-export interface Offer {
-  v: 2;
+interface HostAddress {
+  relay: string;
+  down?: string;
   route: string;
   key: string;
-  invite: string;
   name: string;
 }
 
-export interface Host {
+export interface Offer extends HostAddress {
+  v: 2;
+  invite: string;
+}
+
+export interface Host extends HostAddress {
   alias: string;
-  route: string;
-  key: string;
-  name: string;
   device: CryptoKeyPair;
   pqRoot: CryptoKey;
 }
@@ -41,7 +43,7 @@ function hostKey(key: string) {
   return raw;
 }
 
-export async function createHost({ route, key, name }: Offer): Promise<Host> {
+export async function createHost({ relay, down, route, key, name }: Offer): Promise<Host> {
   hostKey(key);
   const device = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, [
     "sign",
@@ -50,7 +52,7 @@ export async function createHost({ route, key, name }: Offer): Promise<Host> {
   const root = crypto.getRandomValues(new Uint8Array(32));
   const pqRoot = await crypto.subtle.importKey("raw", root, "HKDF", false, ["deriveBits"]);
   root.fill(0);
-  return { alias: crypto.randomUUID(), route, key, name, device, pqRoot };
+  return { alias: crypto.randomUUID(), relay, down, route, key, name, device, pqRoot };
 }
 
 const encoder = new TextEncoder();
@@ -99,8 +101,8 @@ async function deviceProof(host: Host, hash: Uint8Array, invite?: string) {
   });
 }
 
-function endpoint(base: string | undefined) {
-  if (!base) throw new Error("未配置中继地址");
+function endpoint(base: string) {
+  if (typeof base !== "string" || !base) throw new Error("未配置中继地址");
   const url = new URL(base);
   const local = /^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/.test(url.hostname);
   if (
@@ -114,23 +116,6 @@ function endpoint(base: string | undefined) {
   return url.href.replace(/\/$/, "");
 }
 
-async function relayEndpoints(signal: AbortSignal) {
-  let url = import.meta.env.VITE_PRAXIS_RELAY_URL;
-  let down = import.meta.env.VITE_PRAXIS_RELAY_DOWN_URL;
-  if (import.meta.env.VITE_PRAXIS_HOSTED) {
-    const response = await fetch("/relay-config.json", {
-      signal,
-      credentials: "omit",
-      redirect: "error",
-      cache: "no-store",
-    });
-    if (!response.ok) throw new Error("无法读取中继配置");
-    ({ url, down } = await response.json());
-  }
-  const base = endpoint(url);
-  return { base, down: down ? endpoint(down) : base };
-}
-
 export async function connect(
   host: Host,
   invite: string | undefined,
@@ -141,6 +126,8 @@ export async function connect(
   caller.throwIfAborted();
   const pin = hostKey(host.key);
   if (!host.pqRoot) throw new HostAuthenticationError("设备密钥缺失，请重新配对。");
+  const base = endpoint(host.relay);
+  const down = host.down === undefined ? base : endpoint(host.down);
   const controller = new AbortController();
   const signal = controller.signal;
   caller.addEventListener("abort", () => controller.abort(caller.reason), { once: true, signal });
@@ -177,7 +164,6 @@ export async function connect(
 
   try {
     deadline(30_000);
-    const { base, down } = await relayEndpoints(signal);
     const open = await fetch(`${base}/v1/open`, {
       ...options,
       method: "POST",

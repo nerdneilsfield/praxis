@@ -3,11 +3,15 @@ import type { Host, Offer } from "./transport";
 
 export function parseOffer(fragment: string): Offer {
   const bytes = base64ToBytes(fragment.replaceAll("-", "+").replaceAll("_", "/"));
-  const { v, route, key, invite, name } = JSON.parse(new TextDecoder().decode(bytes));
-  if (v !== 2 || ![route, key, invite, name].every((s) => typeof s === "string" && s)) {
+  const { v, relay, down, route, key, invite, name } = JSON.parse(new TextDecoder().decode(bytes));
+  if (
+    v !== 2 ||
+    ![relay, route, key, invite, name].every((s) => typeof s === "string" && s) ||
+    (down !== undefined && (typeof down !== "string" || !down))
+  ) {
     throw new Error("邀请格式无效");
   }
-  return { v, route, key, invite, name };
+  return { v, relay, down, route, key, invite, name };
 }
 
 // Wait for commit before publishing the bookmark. IndexedDB clones the non-extractable device keys.
@@ -35,5 +39,5 @@ function hosts<T>(mode: IDBTransactionMode, action: (store: IDBObjectStore) => I
 export const listHosts = () => hosts<Host[]>("readonly", (store) => store.getAll());
 export const getHost = (alias: string) => hosts<Host | undefined>("readonly", (store) => store.get(alias));
 export const forgetHost = (alias: string) => hosts("readwrite", (store) => store.delete(alias));
-export const saveHost = ({ alias, route, key, name, device, pqRoot }: Host) =>
-  hosts("readwrite", (store) => store.add({ alias, route, key, name, device, pqRoot }));
+export const saveHost = ({ alias, relay, down, route, key, name, device, pqRoot }: Host) =>
+  hosts("readwrite", (store) => store.add({ alias, relay, down, route, key, name, device, pqRoot }));

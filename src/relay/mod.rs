@@ -446,7 +446,17 @@ impl Host {
                     "error relay is offline".into()
                 } else {
                     let token = B64.encode(rand::random::<[u8; 32]>());
-                    let offer = json!({"v":2,"route":self.settings.route,"key":self.settings.public,"invite":token,"name":self.settings.name});
+                    let mut offer = json!({
+                        "v": 2,
+                        "relay": self.settings.relay,
+                        "route": self.settings.route,
+                        "key": self.settings.public,
+                        "invite": token,
+                        "name": self.settings.name,
+                    });
+                    if self.settings.down != self.settings.relay {
+                        offer["down"] = json!(self.settings.down);
+                    }
                     invite = Some((token, permissions));
                     format!(
                         "{}/#offer={}",

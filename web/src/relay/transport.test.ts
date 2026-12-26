@@ -7,27 +7,14 @@ import { createNoiseResponder, generateNoiseKeyPair, type TransportKeys } from "
 import { connect, createHost, deviceId, HostAuthenticationError } from "./transport";
 
 const originalFetch = globalThis.fetch;
-const hosted = process.env.VITE_PRAXIS_HOSTED;
-const base = process.env.VITE_PRAXIS_RELAY_URL;
-const down = process.env.VITE_PRAXIS_RELAY_DOWN_URL;
 const empty = new Uint8Array();
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
-  for (const [key, value] of Object.entries({
-    VITE_PRAXIS_HOSTED: hosted,
-    VITE_PRAXIS_RELAY_URL: base,
-    VITE_PRAXIS_RELAY_DOWN_URL: down,
-  })) {
-    if (value === undefined) delete process.env[key];
-    else process.env[key] = value;
-  }
 });
 
 // Use an independent wire encoder and a real Noise responder, without a listening socket.
 async function peer(fault?: "kem" | "signature" | "pin") {
-  process.env.VITE_PRAXIS_RELAY_URL = "https://relay.test/base";
-  process.env.VITE_PRAXIS_RELAY_DOWN_URL = "http://127.0.0.1:9999/stream";
   const localStatic = generateNoiseKeyPair();
   const signing = ml_dsa65.keygen();
   const pin = createHash("sha256").update(signing.publicKey).digest();
@@ -35,6 +22,8 @@ async function peer(fault?: "kem" | "signature" | "pin") {
   const host = await createHost({
     v: 2,
     name: "Home",
+    relay: "https://relay.test/base",
+    down: "http://127.0.0.1:9999/stream",
     route: "home",
     key: Buffer.concat([localStatic.publicKey, pin]).toString("base64url"),
     invite: "once",
@@ -205,30 +194,31 @@ test("pair with a signed handshake, ignore pings and preserve UTF-8 across recor
   expect(() => send("{}")).toThrow();
 });
 
-test("hosted web loads both endpoints at runtime and validates them before opening a ticket", async () => {
+test("the invitation supplies the host's relay and optional download address", () => {
+  const offer = { v: 2, route: "home", key: "key", invite: "once", name: "Home" };
+  const parse = (urls: object) =>
+    parseOffer(Buffer.from(JSON.stringify({ ...offer, ...urls })).toString("base64url"));
+  const relay = "https://relay.example";
+  const down = "https://down.example";
+  expect(parse({ relay }).relay).toBe(relay);
+  expect(parse({ relay, down }).down).toBe(down);
+  expect(() => parse({})).toThrow();
+  expect(() => parse({ relay, down: null })).toThrow();
+});
+
+test("invalid host endpoints are rejected before the browser contacts a relay", async () => {
   const p = await peer();
-  process.env.VITE_PRAXIS_HOSTED = "1";
-  delete process.env.VITE_PRAXIS_RELAY_URL;
-  delete process.env.VITE_PRAXIS_RELAY_DOWN_URL;
-  const relay = globalThis.fetch;
-  let down = "http://invalid.example";
   let opened = false;
-  globalThis.fetch = (async (url: string, init: RequestInit) => {
-    if (url === "/relay-config.json") {
-      expect(init.cache).toBe("no-store");
-      return Response.json({ url: "https://relay.test/base", down });
-    }
+  globalThis.fetch = (async () => {
     opened = true;
-    return relay(url, init);
+    throw new Error();
   }) as typeof fetch;
+  p.host.down = "http://insecure.example";
+  await expect(p.open()).rejects.toThrow("中继地址无效");
+  delete p.host.down;
+  p.host.relay = "https://user@relay.example";
   await expect(p.open()).rejects.toThrow("中继地址无效");
   expect(opened).toBe(false);
-  down = "http://127.0.0.1:9999/stream";
-  const connecting = p.open();
-  await p.proof.promise;
-  p.write(p.encrypt(Buffer.from('{"permissions":["read"]}')));
-  expect((await connecting).permissions).toEqual(["read"]);
-  p.abort.abort();
 });
 
 test("reconnect omits invite and closes on denied authorization", async () => {
@@ -254,7 +244,7 @@ test("a lost POST response disconnects without replaying the write", async () =>
 });
 
 test("old invitations cannot start a connection", () => {
-  const offer = { v: 1, name: "Home", route: "home", key: "old", invite: "once" };
+  const offer = { v: 1, relay: "https://relay.example", name: "Home", route: "home", key: "old", invite: "once" };
   expect(() => parseOffer(Buffer.from(JSON.stringify(offer)).toString("base64url"))).toThrow();
 });
 

@@ -8,6 +8,3 @@ services:
     security_opt: ["no-new-privileges:true"]
     ports:
       - "127.0.0.1:43880:8080"
-    environment:
-      PRAXIS_RELAY_URL: ${PRAXIS_RELAY_URL:?Set PRAXIS_RELAY_URL}
-      PRAXIS_RELAY_DOWN_URL: ${PRAXIS_RELAY_DOWN_URL:-}

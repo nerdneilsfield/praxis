@@ -5,7 +5,7 @@ import "./styles/global.css";
 
 const root = ReactDOM.createRoot(document.getElementById("root")!);
 
-if (import.meta.env.VITE_PRAXIS_HOSTED || import.meta.env.VITE_PRAXIS_RELAY_URL) {
+if (import.meta.env.VITE_PRAXIS_HOSTED === "1") {
   document.title = "Praxis Relay";
   let generation = 0;
   const openRelay = async () => {
