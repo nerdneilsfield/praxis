@@ -57,6 +57,8 @@ mod provider;
 #[cfg(feature = "local")]
 pub mod pty;
 pub mod refine;
+#[cfg(feature = "local")]
+pub mod relay;
 pub mod rpc;
 #[cfg(feature = "local")]
 mod runtime;

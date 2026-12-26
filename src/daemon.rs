@@ -1088,7 +1088,9 @@ pub fn serve(state: &Path, config: Option<&Path>) -> Result<()> {
         state = %state.display(),
         "daemon starting"
     );
-    let settings = Arc::new(Settings::load(config)?);
+    let mut settings = Settings::load(config)?;
+    crate::relay::configure(&state, &mut settings)?;
+    let settings = Arc::new(settings);
     crate::config::refresh_model_metadata_background(
         state.clone(),
         crate::config::global_config_path(config)?,
@@ -3156,6 +3158,7 @@ fn supervise(
         }
     }
     *bridge_states.lock().unwrap() = states;
+    let relay_config = state.join("relay/config.json");
     Some(thread::spawn(move || {
         const MAX_BACKOFF: Duration = Duration::from_secs(60);
         const HEALTHY_WINDOW: Duration = Duration::from_secs(30);
@@ -3186,7 +3189,11 @@ fn supervise(
                             entry.exited_at = Some(crate::schedule::now_millis());
                             entry.detail = Some(status.to_string());
                         }
-                        if !stop_now {
+                        // A clean exit after relay disable is intentional.
+                        let disabled = status.success()
+                            && slot.config.name == "praxis-relay"
+                            && !relay_config.exists();
+                        if !stop_now && !disabled {
                             slot.next_restart = Some(Instant::now() + slot.backoff);
                             slot.backoff = (slot.backoff * 2).min(MAX_BACKOFF);
                         }

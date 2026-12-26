@@ -548,6 +548,10 @@ enum Action {
     },
     /// Serve the Agent Client Protocol on stdio for an editor
     Acp,
+    /// Pair a remote browser through an encrypted relay
+    #[cfg(feature = "local")]
+    #[command(subcommand)]
+    Relay(praxis::relay::Action),
     /// Serve the embedded Web UI over HTTP and WebSocket
     #[cfg(feature = "web")]
     Web(praxis::web_ui::WebArgs),
@@ -2625,6 +2629,13 @@ fn cli() -> Result<ExitCode> {
             if failed {
                 return Ok(ExitCode::FAILURE);
             }
+        }
+        #[cfg(feature = "local")]
+        Action::Relay(action) => {
+            let RpcTarget::Local { state_dir, .. } = target else {
+                return Err("manage the relay on the daemon host".into());
+            };
+            runtime()?.block_on(praxis::relay::run(action, &state_dir))?;
         }
         Action::Acp => praxis::acp::run(target, opts)?,
         #[cfg(feature = "web")]

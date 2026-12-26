@@ -1,0 +1,180 @@
+/* Hallmark · app screen · modern-minimal · Praxis Japanese avant-garde · v2.0.0 */
+/* The paired host and selected conversation share the local workbench's palette and typography. */
+.relay {
+  min-height: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  & h1 { text-wrap: balance; font: 650 clamp(1.625rem, 5vw, 2.125rem)/1.25 var(--font-display); margin-block: 2rem .75rem; }
+  & h2 { font-size: 1.02rem; font-weight: 600; min-width: 0; }
+  & small, & time { font-size: .78rem; color: var(--text-secondary); }
+  & button, & .relay-brand, & .relay-bar a {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 2.4rem;
+    gap: .45rem;
+    padding-inline: .7rem;
+    font-size: .875rem;
+    font-weight: 500;
+    border-radius: var(--radius-md);
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+  & button:hover:enabled, & a:hover { color: var(--text-primary); background: var(--bg-hover); }
+  & button:disabled { color: var(--text-muted); background: var(--bg-elevated); cursor: not-allowed; }
+  & button:active:enabled { background: var(--bg-active); }
+  & svg { flex: none; }
+  & [role=alert], & .relay-notice { color: var(--danger); font-size: .875rem; }
+  & input, & textarea, & select { min-width: 0; }
+  & select, & textarea { width: 100%; padding: .625rem; background: var(--bg-input); border-radius: var(--radius-md); }
+  & select { margin-top: .5rem; border: 1px solid var(--border-default); }
+  & textarea { display: block; resize: vertical; max-height: 24dvh; field-sizing: content; }
+  & code, & pre { font-family: var(--font-mono); }
+  & pre { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-primary); background: var(--bg-code); padding: .8rem; overflow: auto; border-radius: var(--radius-md); font-size: .85rem; }
+  & summary { font-size: .85rem; color: var(--text-secondary); cursor: pointer; padding-block: .375rem; }
+  & summary:hover { color: var(--accent); }
+  & .relay-brand { padding-inline: 0; color: var(--text-primary); font-size: 1rem; gap: .75rem; }
+  & .relay-primary:enabled { background: var(--accent); color: var(--text-inverse); }
+  & .relay-primary:enabled:hover { background: var(--accent-hover); color: var(--text-inverse); }
+}
+.relay-home {
+  width: min(100%, 37rem);
+  margin-inline: auto;
+  padding: max(8dvh, env(safe-area-inset-top)) 1.4rem max(1.5rem, env(safe-area-inset-bottom));
+  overflow: auto;
+  & p { color: var(--text-secondary); margin-block: .6rem; }
+  & ul { margin-block: 1.8rem; }
+  & li { display: flex; align-items: center; border-bottom: 1px solid var(--border-default); }
+  & li a { padding: 1rem .65rem; display: flex; align-items: center; gap: 1rem; flex: 1; min-width: 0; }
+  & li span { flex: 1; font-weight: 600; }
+  & li small { display: block; font-variant-numeric: tabular-nums; font-weight: 400; }
+  & li svg { color: var(--accent); }
+  & li button svg { color: var(--text-secondary); }
+  & li button:hover svg { color: var(--danger); }
+}
+.relay-guide, .relay-fingerprint {
+  margin-top: 2rem;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  padding: clamp(1rem, 4vw, 1.6rem);
+  & button { background: var(--bg-elevated); width: 100%; margin: .4rem 0; min-height: 3rem; }
+  & code { margin-right: auto; color: var(--accent); text-align: left; }
+}
+.relay-fingerprint { display: flex; align-items: center; gap: 1rem; margin-bottom: 1.5rem; user-select: all; }
+.relay-workspace {
+  height: 100%;
+  width: min(100%, 105rem);
+  margin-inline: auto;
+  display: flex;
+  flex-direction: column;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+.relay-bar, .relay-row { display: flex; gap: .5rem; align-items: center; }
+.relay-bar {
+  justify-content: space-between;
+  border-bottom: 1px solid var(--border-default);
+  padding: .4rem 1rem .4rem .5rem;
+  & a { min-width: 0; }
+  & strong { color: var(--text-primary); font-size: 1rem; }
+  & span { color: var(--ok); font-size: .8rem; display: flex; gap: .375rem; align-items: center; flex: none; }
+}
+.relay-error { background: var(--danger-soft); padding-inline: 1rem; max-height: 20dvh; overflow: auto; }
+.relay-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: clamp(17rem, 25%, 22rem) minmax(0, 1fr);
+  & aside, & .relay-chat { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+  & aside { padding: .85rem; gap: .75rem; background: var(--bg-surface); border-right: 1px solid var(--border-default); }
+  & aside h2 { margin-right: auto; padding-left: .5rem; }
+  & nav { overflow: auto; flex: 1; }
+  & nav button { display: grid; grid-template-columns: minmax(0, 1fr); text-align: left; gap: .2rem; padding-block: .65rem; width: 100%; margin-bottom: .18rem; }
+  & nav [aria-current=true] { background: var(--accent-soft); box-shadow: inset 3px 0 var(--accent); }
+  & nav strong { color: var(--text-primary); font-weight: 500; }
+  & nav span { font-size: .8rem; }
+  & nav small { color: var(--accent); margin-left: auto; flex: none; }
+  & nav p, & aside > small { padding: .5rem; color: var(--text-secondary); }
+  & .relay-back { display: none; }
+}
+.relay-search {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  background: var(--bg-input);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  color: var(--text-secondary);
+  padding: .55rem .75rem;
+  & input { width: 100%; color: var(--text-primary); }
+}
+.relay-heading { flex-wrap: wrap; padding: .8rem 1.25rem; border-bottom: 1px solid var(--border-subtle); }
+.relay-empty {
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  flex: 1;
+  gap: 1rem;
+  padding: 1rem;
+  color: var(--text-secondary);
+  & label { width: min(100%, 34rem); min-width: 0; }
+}
+.relay-scroll { min-height: 0; overflow: auto; flex: 1; }
+.relay-thread, .relay-dock { width: min(100%, 52rem); margin-inline: auto; padding: 1rem 1.5rem; }
+.relay-thread {
+  & article { margin-block: 1.5rem; }
+  & article header { color: var(--assistant-bar); display: flex; align-items: center; gap: .7rem; font-weight: 600; margin-bottom: .45rem; font-size: .9rem; }
+  & time { font-weight: 400; font-variant-numeric: tabular-nums; }
+  & .relay-user { border-radius: var(--radius-md); border: 1px solid var(--border-subtle); padding: .85rem 1rem; background: var(--bg-surface); }
+  & .relay-user header { color: var(--user-bar); }
+  & .relay-user p, & .relay-stream { white-space: pre-wrap; }
+  & img { max-width: 100%; max-height: 60dvh; object-fit: contain; margin-top: .5rem; }
+  & details pre { max-height: 40dvh; }
+  & .praxis-prose { overflow-x: auto; }
+}
+.relay-dock {
+  flex: none;
+  overflow: auto;
+  padding-top: .5rem;
+  max-height: 48dvh;
+  &:empty { display: none; }
+  & > .relay-row { justify-content: space-between; color: var(--text-secondary); margin-bottom: .3rem; }
+  & > .relay-row button { color: var(--danger); }
+}
+.relay-composer {
+  width: min(100%, 52rem);
+  margin-inline: auto;
+  padding: .5rem;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-default);
+  background: var(--bg-input);
+  &:focus-within { border-color: var(--accent); }
+  & .relay-row { align-items: flex-end; }
+  & textarea { padding: .4rem; background: transparent; flex: 1; min-height: 2.6rem; }
+}
+.relay-chat > .relay-composer { width: min(calc(100% - 2rem), 49rem); margin-bottom: 1rem; }
+.relay-decision {
+  margin-bottom: .5rem;
+  padding: .8rem;
+  border: 1px solid var(--warn); border-radius: var(--radius-md);
+  background: var(--warn-soft);
+  & p { white-space: pre-wrap; }
+  & label { display: block; padding-block: .35rem; }
+  & button { margin: .6rem .6rem 0 0; border: 1px solid var(--border-strong); }
+}
+@media (max-width: 767px) {
+  .relay-body { grid-template-columns: minmax(0, 1fr); }
+  .relay-workspace[data-open=false] .relay-chat, .relay-workspace[data-open=true] aside { display: none; }
+  .relay-body .relay-back { display: inline-flex; }
+  .relay-workspace aside { border-right: none; }
+  .relay-heading { padding: .45rem .8rem .45rem .2rem; }
+  .relay-thread { padding: .25rem 1rem; }
+  .relay-thread .praxis-prose { font-size: 1rem; }
+  .relay-dock { padding: .25rem .65rem .6rem; }
+  .relay-bar { padding-inline: .15rem .6rem; }
+  .relay button { min-height: 2.7rem; }
+}
+.relay-thread .relay-file { display: inline; min-height: 0; padding: 0; color: var(--accent); text-decoration: underline; font-size: inherit; }
+.relay-preview { display: block; white-space: pre-wrap; max-height: 40dvh; overflow: auto; background: var(--bg-code); padding: .7rem; font: .85rem/1.6 var(--font-mono); }
+.relay-heading > div { flex: 1; }
+.relay-info { width: 100%; max-height: 18dvh; overflow: auto; }

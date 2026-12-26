@@ -1,0 +1,61 @@
+# 通过一个站点访问多台 Praxis 主机
+
+同一个浏览器可以分别配对多台主机。打开站点首页查看已配对的主机，或收藏 `/d/<alias>` 直接进入某台主机。书签依赖当前浏览器在该站点的 IndexedDB 中保存的设备密钥。换浏览器或清除站点数据后需要重新配对。主机列表不会上传到站点。
+
+## 部署中继
+
+从仓库根目录构建 `praxis-relay` 和 `praxis`。下面使用 macOS 的项目脚本，Linux 使用 `scripts/cargo-slot.sh build -j2 --release --workspace`。
+
+```sh
+scripts/cargo-slot-macos.sh build --release --workspace
+```
+
+将 `target/release/praxis-relay` 放到中继服务器上。把下面的配置保存为 `relay.toml`，替换示例域名，为服务用户准备可写的持久目录。`app_origin` 只包含协议、主机名和可选端口，末尾没有斜杠。
+
+```toml
+bind = "127.0.0.1:43879"
+state_dir = "/var/lib/praxis-relay"
+app_origin = "https://app.example"
+max_routes = 10000
+max_connections = 128
+```
+
+```sh
+praxis-relay serve --config relay.toml
+```
+
+对外开放之前，给中继进程和获准注册的主机上的 `praxis relay enable` 命令提供相同的环境变量 `PRAXIS_RELAY_REGISTRATION_TOKEN`。不要将它注入网页构建或记录在日志中。未设置时允许匿名注册。注册每分钟最多 60 次。登记信息保存在 `routes.sqlite3`，停用主机后登记记录仍计入 `max_routes`。
+
+用 HTTPS 反向代理把 `https://relay.example/v1/` 转发给此进程，保留 `/v1/` 前缀。允许 `OPTIONS`、`GET`、`POST` 和 `Authorization`、`Content-Type`、`X-Sequence` 请求头。关闭缓存和响应缓冲，及时发送响应头，允许至少 256 KiB 的请求体和超过 90 秒的流式连接空闲时间。关闭对上传请求的自动重试。不要记录请求体或授权头。按来源限制注册和打开连接的频率，知道路由标识的人也能消耗该路由的待领取名额。
+
+`/v1/up` 接收按序提交的密文，`/v1/down` 持续返回对端的字节流。可将后者代理到独立域名，同时在构建网页时指定 `VITE_PRAXIS_RELAY_DOWN_URL`，在主机注册时指定 `--down-url`。控制流 `/v1/control` 始终走主地址。两侧的所有请求都要到达同一个中继进程，连接票据和队列只保存在内存中。
+
+## 发布网页
+
+在 `web/` 下执行以下命令。将独立的 `dist-relay/` 发布到 `https://app.example`，为 `/d/*` 配置回退到 `index.html`。保留本地 Web UI 的 `dist/`。常规本地构建无需设置中继变量。
+
+```sh
+bun install --frozen-lockfile
+bun run typecheck
+VITE_PRAXIS_RELAY_URL=https://relay.example bun run vite build --outDir dist-relay
+cp src/relay/noise/LICENSE dist-relay/paseo-LICENSE.txt
+cp src/relay/noise/NOTICE dist-relay/paseo-NOTICE.txt
+```
+
+站点代码可以使用浏览器中的设备密钥并读取已解密内容。请使用受控的 HTTPS 来源，避免第三方脚本。中继无需解密会话就能转发数据，仍能观察连接地址、路由、时间及流量大小。分离上下行不保证通信不可识别。
+
+## 配对和撤销
+
+在每台主机上执行以下命令。使用自定义状态目录时，给每条命令和 daemon 传入相同的 `--state-dir`。
+
+```sh
+praxis relay enable --relay-url https://relay.example --app-url https://app.example --name 工作站
+praxis relay status
+```
+
+注册不会重启正在工作的 daemon。下次启动时 daemon 会管理连接器，已有任务请等空闲后再重启。`praxis relay connect` 供前台运行连接器使用，不能和同一状态目录的托管连接器并行。确认 `status` 显示 `online` 后运行 `praxis relay pair`。
+
+1. 用目标浏览器打开终端中的链接或扫描二维码。邀请限用一次，有效期为 180 秒。页面读取后会清除 URL 中的邀请片段。
+2. 对照网页和终端的 16 位设备指纹。只有相符时才在终端输入 `y`。保持网页打开，直至终端显示 `Paired`。主机在确认后会通过加密通道再次检查浏览器是否在线。
+3. 默认授权为读取该 daemon 的全部受信任项目。需要发送消息、上传和取消时使用 `praxis relay pair --message`。需要回答待处理决策时另加 `--decide`。远程页面不提供终端、端口转发或文件编辑。
+4. 在本机用 `praxis relay devices` 查看设备，执行 `praxis relay revoke <设备指纹>` 断开并撤销该设备。仅从网页移除主机会删除浏览器书签和设备密钥，主机侧仍需撤销。`praxis relay disable` 停用该主机的远程访问并清除本地注册和设备记录。
