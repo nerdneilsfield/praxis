@@ -157,7 +157,7 @@ export const OverviewPanel: React.FC<{
 
   const [goalInput, setGoalInput] = useState("");
   const [goalCheckInput, setGoalCheckInput] = useState("");
-  const [autoTurns, setAutoTurns] = useState("20");
+  const [autoTurns, setAutoTurns] = useState("");
   const [autoCost, setAutoCost] = useState("");
   const [modelFilter, setModelFilter] = useState("");
   const [acpFilters, setAcpFilters] = useState<Record<string, string>>({});
@@ -875,7 +875,7 @@ export const OverviewPanel: React.FC<{
                   ? { stop_auto: {} }
                   : {
                       start_auto: {
-                        turns: Number(autoTurns) > 0 ? Number(autoTurns) : 20,
+                        turns: Number(autoTurns) > 0 ? Number(autoTurns) : null,
                         cost_usd: Number(autoCost) > 0 ? Number(autoCost) : null,
                       },
                     },
@@ -917,7 +917,7 @@ export const OverviewPanel: React.FC<{
             <input
               value={autoTurns}
               onChange={(e) => setAutoTurns(e.target.value)}
-              placeholder="自主轮次 (如 20)"
+              placeholder="轮次上限（可选）"
               className="tabular min-w-0 rounded border px-2 py-0.5"
               style={{ background: "var(--bg-input)", borderColor: "var(--border-subtle)" }}
             />

@@ -705,9 +705,9 @@ export interface DaemonRuntimeStats {
   acp_sessions_active: number;
   watchers_active: number;
   worktrees_count: number;
-  max_running_agents: number;
-  max_wake_depth: number;
-  max_unattended_wakes: number;
+  max_running_agents?: number | null;
+  max_wake_depth?: number | null;
+  max_unattended_wakes?: number | null;
 }
 /**
  * Log configuration, disk footprint, and event counts reported by `daemon/status`.
@@ -772,9 +772,9 @@ export interface DaemonRuntimeStats1 {
   acp_sessions_active: number;
   watchers_active: number;
   worktrees_count: number;
-  max_running_agents: number;
-  max_wake_depth: number;
-  max_unattended_wakes: number;
+  max_running_agents?: number | null;
+  max_wake_depth?: number | null;
+  max_unattended_wakes?: number | null;
 }
 /**
  * Empty result object for `daemon/stop`.
@@ -2737,6 +2737,10 @@ export interface AgentSpawnParams {
    * Optional named ACP agent profile from user configuration (`[agents.profiles.<name>]`).
    */
   profile?: string | null;
+  acp_connect_ms?: number | null;
+  acp_idle_ms?: number | null;
+  acp_commands_ms?: number | null;
+  acp_compact_ms?: number | null;
   /**
    * Optional initial operating mode (`"build"` or `"plan"`).
    */

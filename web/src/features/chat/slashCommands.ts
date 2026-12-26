@@ -726,60 +726,35 @@ export async function executeSlashOrBang(
       await applyControl({ set_goal: { text: goalText || arg, check } });
       return true;
     }
+    case "/auto":
     case "/overnight": {
       if (arg === "off") {
         await applyControl({ stop_auto: {} });
         return true;
       }
-      const budget: { turns?: number; time_ms?: number; cost_usd?: number } = {};
+      const budget: { turns?: number; time_ms?: number; cost_usd?: number; unlimited?: boolean } = {};
       let goal = arg;
       while (goal) {
         const [token] = goal.split(/\s+/, 1);
-        const option = /^(turns|time|cost)=(.*)$/.exec(token);
-        if (!option) break;
-        const [, key, raw] = option;
-        const value = key === "time" ? parseDurationMs(raw) : Number(raw);
-        if (value == null || !Number.isFinite(value) || value <= 0 ||
-            (key !== "cost" && !Number.isSafeInteger(value))) {
-          ctx.onKeepDraft?.();
-          store.pushToast("warn", `无效的夜间预算 ${token}，示例 time=8h turns=160 cost=5`);
-          return true;
+        if (token === "unlimited") {
+          budget.unlimited = true;
+        } else {
+          const option = /^(turns|time|cost)=(.*)$/.exec(token);
+          if (!option) break;
+          const [, key, raw] = option;
+          const value = ["0", "none", "unlimited", "inf"].includes(raw) ? 0
+            : key === "time" ? parseDurationMs(raw) : Number(raw);
+          if (!raw || value == null || !Number.isFinite(value) || value < 0 ||
+              (key !== "cost" && !Number.isSafeInteger(value))) {
+            ctx.onKeepDraft?.();
+            store.pushToast("warn", `无效预算 ${token}，示例 time=8h turns=160 cost=5`);
+            return true;
+          }
+          budget[key === "time" ? "time_ms" : key === "cost" ? "cost_usd" : "turns"] = value;
         }
-        budget[key === "time" ? "time_ms" : key === "cost" ? "cost_usd" : "turns"] = value;
         goal = goal.slice(token.length).trimStart();
       }
-      if (/^(off|unlimited)(\s|$)/.test(goal)) {
-        ctx.onKeepDraft?.();
-        store.pushToast("warn", "夜间模式需要有限时长，停止请使用 /overnight off");
-        return true;
-      }
-      await applyControl({ start_auto: { overnight: true, ...budget, goal: goal || null } });
-      return true;
-    }
-    case "/auto": {
-      if (arg === "off") {
-        await applyControl({ stop_auto: {} });
-        return true;
-      }
-      const turnsMatch = /turns=(\d+)/.exec(arg);
-      const timeMatch = /time=(\S+)/.exec(arg);
-      const costMatch = /cost=([\d.]+)/.exec(arg);
-      const unlimited = arg.includes("unlimited");
-      const leftoverGoal = arg
-        .replace(/turns=\d+/g, "")
-        .replace(/time=\S+/g, "")
-        .replace(/cost=[\d.]+/g, "")
-        .replace(/\bunlimited\b/g, "")
-        .trim();
-      await applyControl({
-        start_auto: {
-          turns: turnsMatch ? Number(turnsMatch[1]) : unlimited ? null : 20,
-          time_ms: timeMatch ? parseDurationMs(timeMatch[1]) : null,
-          cost_usd: costMatch ? Number(costMatch[1]) : null,
-          goal: leftoverGoal || null,
-          unlimited,
-        },
-      });
+      await applyControl({ start_auto: { overnight: cmd === "/overnight", ...budget, goal: goal || null } });
       return true;
     }
     case "/compact":

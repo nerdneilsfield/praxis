@@ -69,7 +69,7 @@ import {
 import { collectBusyOrWaitingSessionIds, workspaceDotColor } from "../../components/TabBar";
 import { SLASH_COMMANDS } from "../chat/slashCommands";
 import { copyText } from "@/utils/clipboard";
-import { DaemonStatusView } from "./DaemonStatusView";
+import { DaemonStatusView, TimeoutSettings } from "./DaemonStatusView";
 
 type AuthActionRpc = {
   call: (
@@ -2286,12 +2286,15 @@ export const Modals: React.FC<{
           )}
 
           {statusTab === "config" && (
-            <pre
-              className="mono m-0 max-h-[58dvh] overflow-auto whitespace-pre-wrap rounded border p-3 text-[11px] leading-relaxed"
-              style={{ background: "var(--bg-code)", borderColor: "var(--border-subtle)" }}
-            >
-              {JSON.stringify(configData, null, 2) ?? "加载配置中..."}
-            </pre>
+            <div className="max-h-[58dvh] overflow-auto">
+              <TimeoutSettings config={configData} />
+              <pre
+                className="mono m-0 whitespace-pre-wrap rounded border p-3 text-[11px] leading-relaxed"
+                style={{ background: "var(--bg-code)", borderColor: "var(--border-subtle)" }}
+              >
+                {JSON.stringify(configData, null, 2) ?? "加载配置中..."}
+              </pre>
+            </div>
           )}
 
           {statusTab === "auth" && (() => {
