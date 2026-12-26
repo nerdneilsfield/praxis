@@ -806,9 +806,14 @@ fn parent_end_cancels_a_child_that_is_still_running() -> Result<()> {
     gateway.respond(function_call(
         "praxis host agent spawn 'sleep please'\nsleep 2",
     ))?;
-    let parent = child_then_parent(&mut gateway, "sleep please", python_sleep(30))?;
+    child_then_parent(&mut gateway, "sleep please", python_sleep(30))?;
+    gateway.respond(final_answer("scout is running"))?;
+    let check = gateway.request(Duration::from_secs(10))?;
+    assert!(
+        check.to_string().contains("Ending this turn cancels"),
+        "{check}"
+    );
     gateway.respond(final_answer("parent done"))?;
-    let _ = parent;
     let child_id = children(&layout.state)?
         .into_iter()
         .next()
@@ -1266,9 +1271,10 @@ fn python_spawn_is_cancelled_when_the_parent_turn_ends() -> Result<()> {
     gateway.respond(python(
         "agent = await praxis.spawn('sleep please')\nimport time\ntime.sleep(2)\nprint(agent.id)\n",
     ))?;
-    let parent = child_then_parent(&mut gateway, "sleep please", python_sleep(30))?;
-    gateway.respond(final_answer("parent done"))?;
-    let _ = parent;
+    child_then_parent(&mut gateway, "sleep please", python_sleep(30))?;
+    let mut done = final_answer("parent done");
+    done[0]["phase"] = json!("final_answer");
+    gateway.respond(done)?;
     let child_id = children(&layout.state)?
         .into_iter()
         .next()

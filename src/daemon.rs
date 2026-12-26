@@ -757,6 +757,19 @@ struct DaemonInbox {
 }
 
 impl Inbox for DaemonInbox {
+    fn has_running_children(&self) -> bool {
+        self.turn
+            .children
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .filter_map(std::sync::Weak::upgrade)
+            .any(|child| {
+                !child.cancellation.is_cancelled() && child.children.lock().unwrap().is_some()
+            })
+    }
+
     fn drain_steers(&mut self) -> Vec<InboxMessage> {
         let mut guard = self.entry.lock().unwrap();
         if guard

@@ -70,6 +70,9 @@ pub(crate) struct AgentSource<'a> {
 }
 
 pub(crate) trait Inbox: Send {
+    fn has_running_children(&self) -> bool {
+        false
+    }
     fn drain_steers(&mut self) -> Vec<InboxMessage>;
     fn close_or_drain(&mut self) -> Vec<InboxMessage>;
 }
@@ -2979,6 +2982,8 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
             .then(|| self.compact_instructions.take().unwrap_or_default());
         let mut overflow_stage: u8 = 0;
         let mut empty_replies: u8 = 0;
+        let mut checked_children = false;
+        let mut tool_timed_out = false;
         let mut checked_todos = false;
         let todo_after = self.history.written_seq();
         let mut ran_tool = false;
@@ -3364,6 +3369,9 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
             let mut deferred_steers = Vec::new();
             let mut mode_notes = Vec::new();
             let had_calls = !planned.is_empty();
+            if had_calls {
+                tool_timed_out = false;
+            }
             for call in &mut planned {
                 self.cancellation.check()?;
                 match call {
@@ -3378,13 +3386,14 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
                         }
                         program.context_status = self.context_status_json(last_estimate)?;
                         let event = json!({"call_id": call_id});
-                        let output = self.run_program(
+                        let (output, timed_out) = self.run_program(
                             event,
                             program,
                             &meter,
                             delegation.as_ref(),
                             approver,
                         )?;
+                        tool_timed_out |= timed_out;
                         let output = json!({
                             "type": "function_call_output",
                             "call_id": call_id,
@@ -3528,15 +3537,29 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
                 continue;
             }
             empty_replies = 0;
-            if phase.is_none()
-                && !checked_todos
-                && continued_text.is_empty()
-                && ran_tool
-                && let Some(todos) = self.unfinished_turn_todos(todo_after)?
-            {
-                checked_todos = true;
+            let mut check = None;
+            if phase.is_none() && continued_text.is_empty() && ran_tool {
+                if !checked_children
+                    && !tool_timed_out
+                    && self
+                        .inbox
+                        .as_ref()
+                        .is_some_and(|i| i.has_running_children())
+                {
+                    checked_children = true;
+                    check = Some("Ending this turn cancels its running child agents. Wait for any results needed for the current request and continue the work. If the remaining work is unnecessary or blocked, give the final answer now.".to_owned());
+                } else if !checked_todos
+                    && let Some(todos) = self.unfinished_turn_todos(todo_after)?
+                {
+                    checked_todos = true;
+                    check = Some(format!(
+                        "Check the unfinished todos from this turn against the current request. Continue authorized work if needed. If done, blocked, or waiting for the user, give the final answer now.\n{todos}"
+                    ));
+                }
+            }
+            if let Some(check) = check {
                 input.push(note_item(
-                    format!("Check the unfinished todos from this turn against the current request. Continue authorized work if needed. If done, blocked, or waiting for the user, give the final answer now.\n{todos}"),
+                    check,
                     self.history.written_seq(),
                     self.history.turn_id(),
                 ));
@@ -3602,10 +3625,10 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
         meter: &str,
         delegation: Option<&Delegation>,
         approver: &mut dyn Approver,
-    ) -> Result<Value> {
+    ) -> Result<(Value, bool)> {
         let config = self.effective_config()?;
         if let Some(output) = self.history.replay_tool_call(&mut event, program)? {
-            return Ok(output);
+            return Ok((output, false));
         }
         // Without a sandbox there is nothing to leave.
         program.escalate &= config.sandbox.mode != SandboxMode::Off;
@@ -3641,7 +3664,7 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
                 event["error"] = json!(reason);
                 event["output"] = json!(output);
                 self.history.event("execution_finished", &event)?;
-                return Ok(json!(output));
+                return Ok((json!(output), false));
             }
         }
         // A program a hook stopped is not put to the user.
@@ -3719,7 +3742,7 @@ For context you can read `await peer.recap()` or `await praxis.history.search(qu
             );
         }
         result?;
-        Ok(event["output"].take())
+        Ok((event["output"].take(), event["timed_out"] == true))
     }
 
     // ---- hooks ------------------------------------------------------------
