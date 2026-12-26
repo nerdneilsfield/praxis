@@ -510,6 +510,32 @@ impl Drop for Files {
     }
 }
 
+fn progress_snapshot<'a>(
+    log: &mut (impl Read + Seek),
+    previous: &'a mut String,
+    limit: usize,
+) -> io::Result<Option<&'a str>> {
+    let position = log.stream_position()?;
+    let end = log.seek(SeekFrom::End(0))?;
+    if end == position {
+        return Ok(None);
+    }
+    // Allow up to three pending UTF-8 bytes beyond the visible tail.
+    let start = end.saturating_sub(limit as u64 + 3);
+    log.seek(SeekFrom::Start(start))?;
+    let mut bytes = vec![0; (end - start) as usize];
+    log.read_exact(&mut bytes)?;
+    let complete = crate::process::output_chunk(&bytes, bytes.len(), false);
+    let text = String::from_utf8_lossy(complete);
+    let tail = &text[text.ceil_char_boundary(text.len().saturating_sub(limit))..];
+    if tail.is_empty() || tail == previous.as_str() {
+        return Ok(None);
+    }
+    previous.clear();
+    previous.push_str(tail);
+    Ok(Some(previous.as_str()))
+}
+
 fn execution_timeout_ms(
     configured: Option<u64>,
     requested: Option<u64>,
@@ -643,6 +669,7 @@ impl Kernels {
                 None => Kernel::start(program.python, history, options, env_references, sandbox)?,
             }
         };
+        let mut log = File::open(&path)?;
         let stderr_offset = kernel.stderr_pos();
         if let Err(err) = writeln!(
             kernel.child.as_mut().unwrap().stdin.as_mut().unwrap(),
@@ -687,6 +714,16 @@ impl Kernels {
         // Set when this execution ends: a `user.ask` it left waiting is over.
         let ended = Arc::new(AtomicBool::new(false));
         let mut idle_step = 0usize;
+        // Only foreground calls start with a recorded operation. Hooks share
+        // History and would otherwise publish under the last execution ID.
+        let execution_id = if program.operations.is_empty() {
+            None
+        } else {
+            history.current_execution()
+        };
+        let mut preview = String::new();
+        let preview_limit = options.result_bytes.min(4096);
+        let mut next_preview = started + Duration::from_millis(200);
         struct EndGuard<'a> {
             ended: &'a AtomicBool,
             cancel: &'a Cancellation,
@@ -726,6 +763,23 @@ impl Kernels {
                     .observe_exit(kernel.child.as_ref().unwrap())?
                 {
                     break Ok((code as i32, false, true, None));
+                }
+                if let Some(id) = &execution_id
+                    && preview_limit > 0
+                    && Instant::now() >= next_preview
+                {
+                    // History persists events. Poll silent logs cheaply and
+                    // coalesce active output into at most one write per second.
+                    if let Some(output) = progress_snapshot(&mut log, &mut preview, preview_limit)?
+                    {
+                        history.event(
+                            "execution_progress",
+                            &json!({"execution_id": id, "output": output}),
+                        )?;
+                        next_preview = Instant::now() + Duration::from_secs(1);
+                    } else {
+                        next_preview = Instant::now() + Duration::from_millis(200);
+                    }
                 }
                 let received = host::receive(&kernel.channel)?;
                 let mut activity = !received.is_empty();
@@ -5987,6 +6041,29 @@ pub(crate) fn remove_stale_dirs(root: &Path) {
 mod tests {
     use super::{exit_code, output_lines, remove_stale_dirs};
     use serde_json::json;
+
+    #[test]
+    fn progress_is_cumulative_and_skips_unchanged_or_partial_text() {
+        let mut log = std::io::Cursor::new(Vec::new());
+        let mut previous = String::new();
+        let mut snapshot = |chunk: &[u8]| {
+            log.get_mut().extend_from_slice(chunk);
+            super::progress_snapshot(&mut log, &mut previous, 5)
+                .unwrap()
+                .map(str::to_owned)
+        };
+        assert_eq!(snapshot(b"a").as_deref(), Some("a"));
+        assert_eq!(snapshot(b""), None);
+        assert_eq!(snapshot(b"\xe4\xb8"), None);
+        assert_eq!(snapshot(b"\xadbc").as_deref(), Some("中bc"));
+        assert_eq!(snapshot(b"\xf0\x9f\x98"), None);
+        assert_eq!(snapshot(b"\x80").as_deref(), Some("c😀"));
+        assert_eq!(snapshot(b"de").as_deref(), Some("de"));
+        assert_eq!(snapshot(b"0123456789").as_deref(), Some("56789"));
+        assert_eq!(snapshot(b"56789"), None);
+        assert_eq!(snapshot(b"\xffxy").as_deref(), Some("�xy"));
+    }
+
     #[test]
     fn only_unbounded_shell_calls_get_the_default_deadline() {
         use super::execution_timeout_ms;

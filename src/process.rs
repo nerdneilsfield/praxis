@@ -396,7 +396,7 @@ fn task_id(args: &[Value]) -> Result<&str> {
     Ok(id)
 }
 
-fn output_chunk(bytes: &[u8], limit: usize, finished: bool) -> &[u8] {
+pub(crate) fn output_chunk(bytes: &[u8], limit: usize, finished: bool) -> &[u8] {
     let end = limit.min(bytes.len());
     if finished && end == bytes.len() {
         return bytes;
