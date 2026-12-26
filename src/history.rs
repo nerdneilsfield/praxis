@@ -4446,6 +4446,7 @@ impl History {
     }
 
     // The session writer lock spans this lookup, execution_started and the kernel call.
+    // Foreground recovery marks unfinished executions unknown without a daemon turn_failed.
     // A successful turn closes the retry window. Providers may reuse ids afterwards.
     pub(crate) fn replay_tool_call(
         &mut self,
@@ -4458,8 +4459,9 @@ impl History {
         let prior: Option<String> = self.db.query_row(
             "SELECT payload FROM events WHERE session_id=?1
              AND seq > COALESCE((SELECT MAX(seq) FROM events WHERE session_id=?1 AND kind='turn_finished'), 0)
-             AND turn_id IN (SELECT turn_id FROM events WHERE session_id=?1 AND kind='turn_failed'
-                             AND payload->>'interrupted_by_restart'=1)
+             AND ((kind='execution_finished' AND payload->>'unknown'=1)
+                  OR turn_id IN (SELECT turn_id FROM events WHERE session_id=?1 AND kind='turn_failed'
+                                 AND payload->>'interrupted_by_restart'=1))
              AND kind IN ('execution_started','execution_finished')
              AND json_extract(payload,'$.execution_id') IS NOT NULL
              AND json_extract(payload,'$.call_id')=?2 ORDER BY seq DESC LIMIT 1",
@@ -6721,6 +6723,7 @@ mod tests {
             .unwrap();
         let before = h.written_seq();
         let state = fx.state.clone();
+        let workspace = h.workspace.clone();
         drop(fx.history);
 
         assert_eq!(recover(&state).unwrap(), std::slice::from_ref(&id));
@@ -6733,6 +6736,25 @@ mod tests {
         assert_eq!(events[0].payload["unknown"], true);
         assert_eq!(events[0].payload["output"], UNKNOWN);
         assert!(recover(&state).unwrap().is_empty());
+
+        let program: crate::agent::Execute =
+            serde_json::from_value(json!({"command":"append"})).unwrap();
+        for _ in 0..2 {
+            let mut h = History::open(&workspace, &state, &id, true).unwrap();
+            h.begin_turn().unwrap();
+            assert!(
+                h.replay_tool_call(&mut json!({"call_id":"c3"}), &program)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                h.replay_tool_call(&mut json!({"call_id":"c2"}), &program)
+                    .unwrap(),
+                Some(json!(UNKNOWN))
+            );
+            drop(h);
+            assert!(recover(&state).unwrap().is_empty());
+        }
     }
 
     #[test]
