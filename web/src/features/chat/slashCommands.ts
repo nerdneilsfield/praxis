@@ -70,7 +70,7 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
     desc: "开启或关闭自主运行模式",
     group: "session",
   },
-  { name: "/compact", usage: "/compact", desc: "压缩当前会话上下文", group: "context" },
+  { name: "/compact", usage: "/compact [保留说明]", desc: "压缩当前会话上下文", group: "context" },
   { name: "/refine", usage: "/refine [global]", desc: "提炼本次经验到记忆", group: "context" },
   { name: "/distill", usage: "/distill [global] <目标>", desc: "围绕目标提炼项目或全局技能", needsArg: true, group: "context" },
   { name: "/fold", usage: "/fold [seq]", desc: "折叠指定或最近一段上下文", group: "context" },
@@ -126,6 +126,45 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   { name: "!sh", usage: "!sh <命令>", desc: "直接在会话持久 Bash 解释器中执行", needsArg: true, group: "tools" },
   { name: "!py", usage: "!py <代码>", desc: "直接在会话持久 Python 解释器中执行", needsArg: true, group: "tools" },
 ];
+
+// The dispatcher also accepts these aliases without advertising them in the menu.
+const hostAliases = new Set(["/resume", "/login", "/logout", "/interrupt"]);
+const hostNames = new Set([...SLASH_COMMANDS.map((c) => c.name), ...hostAliases, "/acp"]);
+
+export function slashMatchesForToken(commands: SlashCommandDef[], token: string) {
+  // An unlisted host alias must still win on Enter over a longer ACP completion.
+  if (hostAliases.has(token)) return [];
+  return commands.filter((c) => c.name.toLowerCase().startsWith(token)).slice(0, 8);
+}
+
+export function acpSlashCommands(commands: { name: string; description: string; hint?: string }[]) {
+  const direct: SlashCommandDef[] = [];
+  const explicit: SlashCommandDef[] = [];
+  const seen = new Set<string>();
+  for (const command of commands) {
+    const name = `/${command.name.replace(/^\//, "")}`;
+    if (seen.has(name)) continue;
+    seen.add(name);
+    const usage = command.hint ? `${name} ${command.hint}` : name;
+    const entry = { name, usage, desc: `ACP · ${command.description}` };
+    explicit.push({ ...entry, name: `/acp ${name}`, usage: `/acp ${usage}` });
+    if (!hostNames.has(name.toLowerCase())) direct.push(entry);
+  }
+  const menu: SlashCommandDef[] = [
+    ...SLASH_COMMANDS,
+    { name: "/acp", usage: "/acp /命令 [参数]", desc: "直接发送给外部 Agent", needsArg: true },
+    ...direct,
+  ];
+  return { menu, explicit, direct };
+}
+
+export function acpCommandPrompt(text: string, commands: ReturnType<typeof acpSlashCommands>) {
+  text = text.trimStart();
+  const explicit = /^\/acp\s+(\/\S+[\s\S]*)$/i.exec(text);
+  if (explicit) return explicit[1];
+  const token = text.split(/\s/, 1)[0];
+  return commands.direct.some((c) => c.name === token) ? text : null;
+}
 
 export interface SlashExecContext {
   sessionId: string;
@@ -747,7 +786,7 @@ export async function executeSlashOrBang(
       await rpc.call("turn/start", {
         workspace: ctx.workspace,
         session_id: ctx.sessionId,
-        turn: { compact: {} },
+        turn: { compact: arg ? { instructions: arg } : {} },
         client_msg_id: newClientMsgId(),
       });
       return true;
@@ -867,10 +906,6 @@ export async function executeSlashOrBang(
       return true;
     }
     case "/fork": {
-      if (await isAcpSession()) {
-        store.pushToast("warn", "ACP 会话暂不支持分叉");
-        return true;
-      }
       const forked = await rpc.call("session/fork", {
         session_id: ctx.sessionId,
         workspace: ctx.workspace,

@@ -1808,7 +1808,7 @@ export const Modals: React.FC<{
 
     const forkAtTurn = async (turnId: string, boundary: "before" | "after", rewind = false) => {
       if (isActiveAcp) {
-        pushToast("warn", "ACP 会话暂不支持分叉");
+        pushToast("warn", "ACP 会话不支持从历史位置分叉");
         return;
       }
       const sourceWorkspace =
@@ -1869,7 +1869,7 @@ export const Modals: React.FC<{
                 color: "var(--warn)",
               }}
             >
-              ACP 会话暂不支持分叉与回溯，仅可查看与跳转大纲。
+              ACP 不支持从历史位置分叉或回溯。支持分叉的 Agent 可用 /fork 从当前进度继续。
             </div>
           )}
         </div>

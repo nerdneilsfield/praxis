@@ -24,7 +24,9 @@ export type TurnOp =
       };
     }
   | {
-      compact: {};
+      compact: {
+        instructions?: string | null;
+      };
     }
   | {
       refine: {

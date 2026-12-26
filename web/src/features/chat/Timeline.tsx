@@ -340,7 +340,7 @@ function parseExecutionOutput(raw: unknown): {
   return { display: raw };
 }
 
-function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailConfig): TimelineItem[] {
+export function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailConfig): TimelineItem[] {
   const raw: TimelineItem[] = [];
   let lastAssistant: { turnId: string; text: string } | undefined;
   const startedMap = new Map<string, number>();
@@ -457,7 +457,10 @@ function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailConfig): 
       }
       case "turn_finished": {
         const text = typeof p.text === "string" ? p.text : "";
-        if (text.trim() && !(lastAssistant?.turnId === ev.turn_id && lastAssistant.text.trim() === text.trim())) {
+        // Timeline pages can contain only the summary, while subscriptions replay segments.
+        const alreadyShown = lastAssistant?.turnId === ev.turn_id &&
+          (p.acp === true || lastAssistant.text.trim() === text.trim());
+        if (text.trim() && !alreadyShown) {
           raw.push({ kind: "assistant", seq: ev.seq, turnId: ev.turn_id, text, at: ev.at });
         }
         flushPendingChanges();
@@ -481,6 +484,14 @@ function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailConfig): 
         };
         startedMap.set(callId, raw.length);
         raw.push(item);
+        break;
+      }
+      case "execution_progress": {
+        const idx = startedMap.get(String(p.execution_id));
+        const item = idx === undefined ? undefined : raw[idx];
+        if (item?.kind === "exec" && item.running && typeof p.output === "string") {
+          item.output = p.output;
+        }
         break;
       }
       case "execution_finished": {
@@ -637,6 +648,31 @@ function buildTimelineItems(events: SessionEvent[], cfg: TimelineDetailConfig): 
           title: String(p.title ?? "发布结果"),
           body: String(p.body ?? p.summary ?? ""),
           artifacts: Array.isArray(p.artifacts) ? p.artifacts.map(String) : [],
+        });
+        break;
+      }
+      case "todo_updated": {
+        if (!cfg.showNotices || !Array.isArray(p.items)) break;
+        const lines = p.items.map(({ status, text }) => {
+          const mark = status === "done" ? "✓" : status === "in_progress" ? "▶" : "○";
+          return mark + " " + text;
+        });
+        raw.push({
+          kind: "notice", seq: ev.seq, at: ev.at, tone: "info",
+          label: "计划更新", text: lines.join("\n") || "已清空",
+        });
+        break;
+      }
+      case "acp_compaction": {
+        const status = String(p.status);
+        const labels: Record<string, string> = {
+          in_progress: "进行中", completed: "已完成", failed: "失败", cancelled: "已取消",
+        };
+        raw.push({
+          kind: "notice", seq: ev.seq, at: ev.at,
+          tone: status === "failed" ? "error" : "info",
+          label: "ACP 上下文压缩",
+          text: `${labels[status] ?? status} · ${p.id}`,
         });
         break;
       }

@@ -1,6 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
 import { rpc, RpcError } from "../../rpc/client";
-import { resolveSendMode, sendComposerMessage } from "./Composer";
+import { compactSendWarning, resolveSendMode, sendComposerMessage } from "./Composer";
+import { acpCommandPrompt, acpSlashCommands, executeSlashOrBang, slashMatchesForToken } from "./slashCommands";
 
 test("default sends respect a paused queue and explicit actions keep their mode", () => {
   const live = { busy: false, paused: true };
@@ -48,4 +49,54 @@ test("editing a timed-out message starts a new send", async () => {
   } finally {
     call.mockRestore();
   }
+});
+
+test("ACP commands preserve arguments, respect host aliases and disappear on replacement", () => {
+  const commands = acpSlashCommands([
+    { name: "review", description: "Review", hint: "<path>" },
+    { name: "help", description: "Remote help" },
+    { name: "resume", description: "Remote resume" },
+  ]);
+  expect(commands.direct.map((c) => c.usage)).toEqual(["/review <path>"]);
+  expect(commands.explicit.map((c) => c.name)).toContain("/acp /help");
+  expect(acpCommandPrompt("/help", commands)).toBeNull();
+  expect(acpCommandPrompt("/acp /help Foo\nBar", commands)).toBe("/help Foo\nBar");
+  expect(acpCommandPrompt("/review A  B\nC", commands)).toBe("/review A  B\nC");
+  expect(acpCommandPrompt("/review", acpSlashCommands([]))).toBeNull();
+});
+
+test("compact sends instructions separately without draft images", async () => {
+  const call = spyOn(rpc, "call").mockResolvedValue({ seq: 1 });
+  try {
+    await executeSlashOrBang("/compact Keep API\n保留接口", {
+      sessionId: "compact", workspace: ".", busy: false, turnId: null, isAcp: true,
+      images: [{ mime: "image/png", data: "AA==" }],
+      onStartBtw: () => {}, onRefreshSession: () => {},
+    });
+    expect(call.mock.calls[0][0]).toBe("turn/start");
+    expect(call.mock.calls[0][1]).toMatchObject({ turn: { compact: { instructions: "Keep API\n保留接口" } } });
+    expect(call.mock.calls[0][1]).not.toHaveProperty("images");
+  } finally {
+    call.mockRestore();
+  }
+});
+
+
+test("Enter on a host alias cannot complete a longer ACP command", () => {
+  const { menu, explicit } = acpSlashCommands([{ name: "resumeTask", description: "Resume task" }]);
+  expect(slashMatchesForToken(menu, "/resume")).toEqual([]);
+  expect(slashMatchesForToken(explicit, "/acp /resume")[0].name).toBe("/acp /resumeTask");
+});
+
+test("compact stays separate while ordinary ACP messages can queue intact", () => {
+  const commands = acpSlashCommands([{ name: "review", description: "Review" }]);
+  const compact = acpCommandPrompt("/acp /compact Keep IDs", commands)!;
+  expect(compactSendWarning(compact, "auto", false, true)).toContain("图片");
+  expect(compactSendWarning("/compact\nKeep IDs", "auto", true, false)).toContain("回合");
+  expect(compactSendWarning("/compact", "queue", false, false)).toBeDefined();
+  expect(compactSendWarning("/compact", "auto", false, false)).toBeUndefined();
+  const message = acpCommandPrompt("  /review Foo\nBar\n", commands)!;
+  expect(message).toBe("/review Foo\nBar\n");
+  expect(compactSendWarning(message, "auto", true, false)).toBeUndefined();
+  expect(resolveSendMode("auto", { busy: true, paused: false })).toBe("queue");
 });

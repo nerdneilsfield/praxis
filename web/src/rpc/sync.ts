@@ -467,7 +467,6 @@ export class SessionSyncManager {
       const id = String(payload.decision_id ?? "");
       if (id) store.removeDecision(id);
     } else if (notif.kind === "turn_finished") {
-      this.deltaQueue.delete(notif.session_id);
       if (this.watchCaughtUp) {
         this.clearBackgroundBusy(store, notif.session_id, notif.turn_id);
       }
@@ -503,7 +502,6 @@ export class SessionSyncManager {
         );
       }
     } else if (notif.kind === "turn_failed") {
-      this.deltaQueue.delete(notif.session_id);
       if (this.watchCaughtUp) {
         this.clearBackgroundBusy(store, notif.session_id, notif.turn_id);
       }
@@ -533,7 +531,6 @@ export class SessionSyncManager {
         );
       }
     } else if (notif.kind === "turn_cancelled") {
-      this.deltaQueue.delete(notif.session_id);
       if (this.watchCaughtUp) {
         this.clearBackgroundBusy(store, notif.session_id, notif.turn_id);
       }
@@ -589,6 +586,7 @@ export class SessionSyncManager {
         notif.kind === "goal_blocked" ||
         (notif.kind === "user_message" && !payload.from) ||
         notif.kind === "mode_changed" ||
+        notif.kind === "acp_commands_updated" ||
         notif.kind === "acp_config_updated" ||
         notif.kind === "sandbox_changed" ||
         notif.kind === "auto_started" ||
@@ -620,6 +618,11 @@ export class SessionSyncManager {
         payload: notif.payload,
       };
       store.applySessionEvent(sessionId, ev);
+      if (ev.kind === "acp_commands_updated") {
+        const { commands } = ev.payload as { commands: unknown[] };
+        this.queryClient.setQueryData<Record<string, unknown>>(["session-show", sessionId],
+          (show) => show && { ...show, acp_commands: commands });
+      }
 
       if (
         ev.kind === "goal_blocked" ||
@@ -711,10 +714,10 @@ export class SessionSyncManager {
     sessionId: string,
     turnId?: string | null,
   ): void {
-    this.deltaQueue.delete(sessionId);
     const existing = store.sessions[sessionId];
     if (!existing?.busy) return;
     if (turnId && existing.turnId && existing.turnId !== turnId) return;
+    this.deltaQueue.delete(sessionId);
     if (existing.loaded) {
       store.applySessionState(sessionId, { busy: false, turn_id: null });
     } else {

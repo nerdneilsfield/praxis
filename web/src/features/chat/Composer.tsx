@@ -48,7 +48,7 @@ import { useAppStore, useSuspendNativeBrowser } from "../../stores/app";
 import { formatDraftComments, type DraftComment } from "../../components/SelectionCommentBar";
 import { ScheduleSendPopover } from "../../components/ScheduleSendPopover";
 import { ZoomLightbox } from "../../components/ZoomLightbox";
-import { SLASH_COMMANDS, executeSlashOrBang } from "./slashCommands";
+import { SLASH_COMMANDS, acpCommandPrompt, acpSlashCommands, executeSlashOrBang, slashMatchesForToken } from "./slashCommands";
 import { ContextRing } from "./ContextRing";
 import { InlineDecisionDock } from "./InlineDecisionDock";
 import {
@@ -68,6 +68,12 @@ interface CatalogModel {
 }
 
 type SendMode = "auto" | "queue" | "steer" | "redirect";
+
+export function compactSendWarning(message: string, mode: SendMode, busy: boolean, hasExtras: boolean) {
+  if (!/^\/compact(?:\s|$)/i.test(message)) return;
+  if (busy) return "请等待当前回合结束再压缩";
+  if (mode !== "auto" || hasExtras) return "请单独发送压缩命令，不要附带图片、文件、评论或排队发送";
+}
 
 export function resolveSendMode(mode: SendMode, live: { busy: boolean; paused: boolean }) {
   if (mode !== "auto") return mode;
@@ -478,23 +484,29 @@ export const Composer: React.FC<ComposerProps> = ({
     el.style.height = `${Math.min(220, Math.max(40, el.scrollHeight))}px`;
   }, [activeInputText, phoneOptions, live.busy]);
 
+  const acpCommands = useMemo(() => isAcp
+    ? acpSlashCommands(Array.isArray(activeShow?.acp_commands) ? activeShow.acp_commands : [])
+    : null, [isAcp, activeShow]);
+
   // Slash command completion
   const slashInfo = useMemo(() => {
     if (isEditingQueue) return null;
     const t = draft.text;
     if (slashDismissed || !t.startsWith("/") || t.includes("\n")) return null;
-    const firstSpace = t.indexOf(" ");
+    const explicit = acpCommands !== null && t.startsWith("/acp ");
+    const commands = explicit ? acpCommands.explicit : acpCommands?.menu ?? SLASH_COMMANDS;
+    const firstSpace = t.indexOf(" ", explicit ? 5 : 0);
     const hasSpace = firstSpace >= 0;
     const rawToken = hasSpace ? t.slice(0, firstSpace) : t;
-    if (rawToken.slice(1).includes("/")) return null;
+    if (!explicit && rawToken.slice(1).includes("/")) return null;
     const token = rawToken.toLowerCase();
-    const exact = SLASH_COMMANDS.find((c) => c.name === token) ?? null;
-    if (hasSpace && exact) {
+    const exact = commands.find((c) => c.name === rawToken || (c.name === token && SLASH_COMMANDS.includes(c))) ?? null;
+    if (hasSpace) {
       return { token, hasSpace, exact, matches: [] as typeof SLASH_COMMANDS };
     }
-    const matches = SLASH_COMMANDS.filter((c) => c.name.startsWith(token)).slice(0, 8);
+    const matches = slashMatchesForToken(commands, token);
     return { token, hasSpace, exact, matches };
-  }, [isEditingQueue, draft.text, slashDismissed]);
+  }, [isEditingQueue, draft.text, slashDismissed, acpCommands]);
   const slashMatches = slashInfo?.matches ?? [];
 
   // `@file` workspace completion
@@ -1102,6 +1114,11 @@ export const Composer: React.FC<ComposerProps> = ({
     if (editingQueueSeq !== null) {
       const editedText = editingQueueText.trim();
       if (!editedText) return;
+      const warning = compactSendWarning(editedText, "queue", false, false);
+      if (warning) {
+        pushToast("warn", warning);
+        return;
+      }
       setComposerSubmitting(sessionId, true);
       try {
         await sendComposerMessage("inbox/queue", {
@@ -1144,12 +1161,14 @@ export const Composer: React.FC<ComposerProps> = ({
     const submittedText = latestDraft.text;
     const submittedImages = latestDraft.images.slice();
     const rawText = submittedText.trim();
+    const remotePrompt = acpCommands ? acpCommandPrompt(submittedText, acpCommands) : null;
+    const message = remotePrompt ?? rawText;
     const commentsBlock = formatDraftComments(latestDraftComments);
     const textWithComments = commentsBlock
-      ? rawText
-        ? `${rawText}\n\n${commentsBlock}`
+      ? message
+        ? `${message}\n\n${commentsBlock}`
         : commentsBlock
-      : rawText;
+      : message;
     const text = composeTextWithFiles(textWithComments, latestDraftFiles);
     const images = submittedImages.map(({ mime, data, name }) => ({ mime, data, name }));
     if (!text && images.length === 0) return;
@@ -1177,8 +1196,17 @@ export const Composer: React.FC<ComposerProps> = ({
 
     setComposerSubmitting(sessionId, true);
     try {
+      const warning = compactSendWarning(
+        message, remotePrompt && live.paused && mode === "auto" ? "queue" : mode, live.busy,
+        images.length > 0 || latestReadyDraftFiles.length > 0 || latestDraftComments.length > 0,
+      );
+      if (warning) {
+        pushToast("warn", warning);
+        return;
+      }
       // Slash commands or !sh / !py
       if (
+        remotePrompt === null &&
         mode === "auto" &&
         latestReadyDraftFiles.length === 0 &&
         latestDraftComments.length === 0 &&

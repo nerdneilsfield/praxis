@@ -131,7 +131,9 @@ export const ContextRing: React.FC<ContextRingProps> = ({
   const circumference = 2 * Math.PI * radius;
   const dashOffset = circumference * (1 - ratio);
 
-  const canCompact = Boolean(sessionId && effectiveWorkspace && !busy && !isAcp && !compacting);
+  const compactUnsupported = isAcp && Array.isArray(activeShow?.acp_commands) &&
+    !activeShow.acp_commands.some((command) => command.name === "compact" || command.name === "/compact");
+  const canCompact = Boolean(sessionId && effectiveWorkspace && !busy && !compactUnsupported && !compacting);
 
   const handleCompact = async () => {
     if (!canCompact) return;
@@ -304,8 +306,8 @@ export const ContextRing: React.FC<ContextRingProps> = ({
               color: "var(--text-primary)",
             }}
             title={
-              isAcp
-                ? "ACP 会话不支持上下文压缩"
+              compactUnsupported
+                ? "当前 Agent 未提供 /compact"
                 : busy
                   ? "请等待当前回合结束再压缩"
                   : "整理历史上下文以释放窗口空间 (/compact)"
